@@ -17,7 +17,7 @@ jobs:
       - run: python3 scripts/check-rune-pins.py
 
   rust:
-    name: Rust check & test (${{ matrix.os }})
+    name: Rust check, clippy, schema & test (${{ matrix.os }})
     needs: rune-pins
     strategy:
       fail-fast: false
@@ -27,11 +27,67 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux UI dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev pkg-config
-      - run: cargo check --workspace --all-targets
-      - run: cargo test --workspace
+      - name: Check Rust formatting
+        run: cargo fmt -p pigcode-protocol -p pigcode-host -p pigcode-client -- --check
+      - name: Run Clippy across workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Rust workspace test suite
+        run: cargo test --workspace
+      - name: Verify schema & Dart protocol drift
+        run: cargo run -p pigcode-protocol --bin export_schema -- --check
+
+  mobile:
+    name: Mobile Dart & Flutter analyze & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.4"
+          channel: "stable"
+          cache: true
+      - name: Resolve Dart/Flutter workspace packages
+        working-directory: apps/mobile
+        run: flutter pub get
+      - name: Analyze & test pigcode_protocol_dart
+        working-directory: apps/mobile/packages/pigcode_protocol_dart
+        run: |
+          dart analyze
+          dart test
+      - name: Analyze & test pigcode_transport
+        working-directory: apps/mobile/packages/pigcode_transport
+        run: |
+          dart analyze
+          dart test
+      - name: Analyze & test Flutter mobile app
+        working-directory: apps/mobile/app
+        run: |
+          flutter analyze
+          flutter test
+
+  interop:
+    name: Rust <-> Dart Noise IK & framing loopback
+    needs: rune-pins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.4"
+          channel: "stable"
+          cache: true
+      - name: Resolve Dart/Flutter workspace packages
+        working-directory: apps/mobile
+        run: flutter pub get
+      - name: Run cross-process Rust <-> Dart loopback test
+        run: cargo test -p pigcode-host --test host_e2e_loop rust_dart_loopback -- --ignored

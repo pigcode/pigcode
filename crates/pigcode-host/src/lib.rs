@@ -1,4 +1,4 @@
-//! Headless Pigcode host kernel.
+//! Headless Pigcode host kernel runtime (`HostRuntime`) and subsystems.
 
 pub mod admin_socket;
 pub mod agents;
@@ -13,31 +13,870 @@ pub mod transport;
 
 pub use config::HostConfig;
 
+use std::ffi::OsString;
+use std::fmt;
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
 
-use pigcode_protocol::{HostSummary, PROTOCOL_VERSION};
+use pigcode_protocol::admin::{AdminRequest, admin_methods};
+use pigcode_protocol::methods::HostSetNameParams;
+use pigcode_protocol::relay::RelayHostLifecycleState;
+use pigcode_protocol::{HostId, HostSummary, PROTOCOL_VERSION};
+use thiserror::Error;
+use tracing::{debug, info, warn};
 
-#[derive(Debug, Clone)]
-pub struct HostRuntime {
-    config: HostConfig,
+use crate::admin_socket::{
+    AdminBoxFuture, AdminDispatchOutcome, AdminRequestHandler, AdminSocketClient, AdminSocketError,
+    AdminSocketServer, HostAdminHandler, HostStopSignal,
+};
+use crate::agents::acp::AcpAdapter;
+use crate::agents::claude::ClaudeAdapter;
+use crate::agents::{
+    AgentAdapter, AgentRegistry, DEFAULT_TERMINATE_GRACE, McpBridge, McpBridgeEndpoint,
+    McpBridgeError, ProcessTreeError, ProcessTreeRegistry, RunScheduler, SchedulerConfig,
+    SweepReport, sweep_orphaned_processes_with_grace,
+};
+use crate::config::{AdminSocketEndpoint, ConfigError};
+use crate::crypto::{AgentSecretStore, CryptoError, MasterKey};
+use crate::git::{CheckpointEngine, GitCli};
+use crate::lock::{HostLockGuard, LockAcquireOptions, LockError};
+use crate::rpc::{
+    DesktopRpcDeps, DesktopRpcDispatcher, InstanceSyncConfig, MobileRpcConfig, MobileRpcDispatcher,
+    RoleRpcDispatcher, RoleRpcError, load_mobile_agent_instances,
+};
+use crate::settings::{SettingsError, SettingsStore};
+use crate::storage::{RecoveryReport, StorageError, StorageHandle};
+use crate::transport::{
+    DeviceStore, DeviceStoreError, LanServerConfig, ReadySessionHandler, RelayConnectOptions,
+    RelayTimingConfig, TransportConfig, TransportError, TransportService,
+    ensure_rustls_ring_provider,
+};
+
+/// Timeout applied when probing the user's login shell for `PATH` on POSIX hosts.
+#[cfg(unix)]
+const SHELL_PATH_CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Errors produced during [`HostRuntime`] bootstrap or lifecycle management.
+#[derive(Debug, Error)]
+pub enum HostRuntimeError {
+    #[error("host configuration error: {0}")]
+    Config(#[from] ConfigError),
+
+    #[error("host lock error: {0}")]
+    Lock(#[from] LockError),
+
+    #[error("settings persistence error: {0}")]
+    Settings(#[from] SettingsError),
+
+    #[error("local credential crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+
+    #[error("storage engine error: {0}")]
+    Storage(#[from] StorageError),
+
+    #[error("process tree recovery error: {0}")]
+    ProcessTree(#[from] ProcessTreeError),
+
+    #[error("local MCP bridge error: {0}")]
+    McpBridge(#[from] McpBridgeError),
+
+    #[error("device store error: {0}")]
+    DeviceStore(#[from] DeviceStoreError),
+
+    #[error("transport service error: {0}")]
+    Transport(#[from] TransportError),
+
+    #[error("role RPC dispatcher error: {0}")]
+    RoleRpc(#[from] RoleRpcError),
+
+    #[error("local admin socket error: {0}")]
+    AdminSocket(#[from] AdminSocketError),
+
+    #[error("startup blocking task join failed: {0}")]
+    StartupJoin(String),
 }
 
-impl HostRuntime {
-    pub fn new(config: HostConfig) -> Self {
-        Self { config }
-    }
+/// Summary of startup self-healing and two-stage crash recovery executed before opening RPC.
+#[derive(Debug, Clone)]
+pub struct StartupRecoveryReport {
+    /// Non-`None` when a corrupt `settings.json` was quarantined and rebuilt as `{}`.
+    pub recovered_settings_backup: Option<PathBuf>,
+    /// Stage-1 SQLite single-transaction crash recovery summary (`storage::recovery`).
+    pub db_recovery: RecoveryReport,
+    /// Stage-2 orphaned Agent process tree sweep summary (`agents::process_tree`).
+    pub process_sweep: SweepReport,
+}
 
-    pub fn summary(&self) -> HostSummary {
-        HostSummary {
-            id: self.config.host_id.clone(),
-            name: self.config.display_name.clone(),
-            is_local: true,
-            protocol_version: PROTOCOL_VERSION,
+/// Configuration knobs passed to [`HostRuntime::start_with_options`].
+#[derive(Clone)]
+pub struct HostStartOptions {
+    /// Core host configuration (`profile_dir`, `db_path`, `runtime`, `shell_path`, `lan_port`, etc.).
+    pub config: HostConfig,
+    /// When `Some`, persists this display name onto `settings.json["host.name"]` on startup
+    /// (used by `pigcode start --name <DISPLAY_NAME>`).
+    pub explicit_display_name: Option<String>,
+    /// Optional explicit LAN server configuration override (`Some(None)` disables LAN;
+    /// `None` derives LAN config from `config.lan_port`).
+    pub lan_config_override: Option<Option<LanServerConfig>>,
+    /// Dial options for `relay.probe` and `RelayClient`.
+    pub relay_connect_options: RelayConnectOptions,
+    /// Optional Relay heartbeat and reconnect backoff timing overrides.
+    pub relay_timing: RelayTimingConfig,
+    /// Timeout for each Noise IK / pairing / hello handshake step.
+    pub handshake_step_timeout: Duration,
+    /// Grace window between `SIGTERM` and `SIGKILL` during Stage-2 startup orphan sweeping.
+    pub orphan_sweep_grace: Duration,
+    /// Grace window for active run / process tree termination during graceful shutdown.
+    pub shutdown_grace: Duration,
+    /// Fixed-window coalescing interval for Mobile `thread.delta` notifications (default 50ms).
+    pub mobile_delta_throttle_window: Duration,
+    /// Optional explicit [`SchedulerConfig`] (`host_id` is always bound to the canonical Host ID).
+    pub scheduler_config: Option<SchedulerConfig>,
+    /// Optional explicit [`MasterKey`] overriding `PIGCODE_CREDENTIAL_KEY` / `credential.key`.
+    pub master_key_override: Option<MasterKey>,
+    /// Optional extra [`AgentAdapter`] implementations registered alongside `claude` and `acp`.
+    pub extra_adapters: Vec<Arc<dyn AgentAdapter>>,
+}
+
+impl fmt::Debug for HostStartOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostStartOptions")
+            .field("config", &self.config)
+            .field("explicit_display_name", &self.explicit_display_name)
+            .field("lan_config_override", &self.lan_config_override)
+            .field("orphan_sweep_grace", &self.orphan_sweep_grace)
+            .field("shutdown_grace", &self.shutdown_grace)
+            .field("extra_adapters_count", &self.extra_adapters.len())
+            .finish()
+    }
+}
+
+impl HostStartOptions {
+    /// Creates standard startup options wrapping `config` with RFC 01/02 production defaults.
+    #[must_use]
+    pub fn new(config: HostConfig) -> Self {
+        Self {
+            config,
+            explicit_display_name: None,
+            lan_config_override: None,
+            relay_connect_options: RelayConnectOptions::default(),
+            relay_timing: RelayTimingConfig::default(),
+            handshake_step_timeout: TransportConfig::default().handshake_step_timeout,
+            orphan_sweep_grace: DEFAULT_TERMINATE_GRACE,
+            shutdown_grace: DEFAULT_TERMINATE_GRACE,
+            mobile_delta_throttle_window: MobileRpcConfig::default().delta_throttle_window,
+            scheduler_config: None,
+            master_key_override: None,
+            extra_adapters: Vec::new(),
+        }
+    }
+}
+
+/// Captures the user's login shell `PATH` without mutating global process environment variables.
+///
+/// On POSIX systems, runs `<$SHELL> -lc 'printf "%s" "$PATH"'` with a bounded 2-second timeout.
+/// On non-Unix platforms (Windows) or on probe failure, returns `None` so [`HostConfig::effective_path`]
+/// falls back cleanly to the inherited `PATH` plus common tool directories.
+pub async fn capture_login_shell_path() -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+
+        let mut cmd = tokio::process::Command::new(&shell);
+        cmd.args(["-lc", "printf '%s' \"$PATH\""])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let output = match tokio::time::timeout(SHELL_PATH_CAPTURE_TIMEOUT, cmd.output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(err)) => {
+                debug!(shell = %shell, error = %err, "failed to invoke login shell for PATH capture");
+                return None;
+            }
+            Err(_) => {
+                debug!(shell = %shell, "login shell PATH capture timed out");
+                return None;
+            }
+        };
+
+        if !output.status.success() {
+            debug!(
+                shell = %shell,
+                status = ?output.status.code(),
+                "login shell PATH capture exited with non-zero status"
+            );
+            return None;
+        }
+
+        let captured = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if captured.is_empty() {
+            None
+        } else {
+            Some(OsString::from(captured))
         }
     }
 
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+struct RuntimeAdminHandler {
+    inner: HostAdminHandler,
+    mobile_rpc: MobileRpcDispatcher,
+}
+
+impl AdminRequestHandler for RuntimeAdminHandler {
+    fn handle(&self, request: AdminRequest) -> AdminBoxFuture<'static, AdminDispatchOutcome> {
+        let method = request.method.clone();
+        let inner = self.inner.clone();
+        let mobile_rpc = self.mobile_rpc.clone();
+        Box::pin(async move {
+            let outcome = inner.dispatch_request(request).await;
+            if outcome.response.ok && method == admin_methods::HOST_SET_NAME {
+                mobile_rpc.notify_host_status_changed().await;
+            }
+            outcome
+        })
+    }
+}
+
+/// Live subsystems owned by an active [`HostRuntime`].
+///
+/// Field declaration order ensures that even on an implicit [`Drop`], `lock_guard` is released LAST
+/// after `admin_server`, `mcp_bridge`, `transport`, `scheduler`, and `storage`.
+struct RunningHost {
+    admin_server: AdminSocketServer,
+    role_dispatcher: Arc<RoleRpcDispatcher>,
+    transport: Arc<TransportService>,
+    scheduler: RunScheduler,
+    acp_adapter: Arc<AcpAdapter>,
+    mcp_bridge: McpBridge,
+    storage: StorageHandle,
+    git_cli: GitCli,
+    checkpoints: CheckpointEngine,
+    recovery_report: StartupRecoveryReport,
+    lock_guard: HostLockGuard,
+}
+
+/// Pigcode host kernel runtime.
+///
+/// Supports both:
+/// - Synchronous lightweight descriptor construction via [`HostRuntime::new`] (preserving M0
+///   desktop PoC compatibility without starting network listeners or locking `profileDir`), and
+/// - Full asynchronous production kernel bootstrap via [`HostRuntime::start`] /
+///   [`HostRuntime::start_with_options`] and five-step graceful shutdown via
+///   [`HostRuntime::shutdown`] / [`HostRuntime::shutdown_with_reason`].
+pub struct HostRuntime {
+    config: HostConfig,
+    running: Option<RunningHost>,
+}
+
+impl fmt::Debug for HostRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostRuntime")
+            .field("config", &self.config)
+            .field("running", &self.running.is_some())
+            .finish()
+    }
+}
+
+impl HostRuntime {
+    /// Creates an unstarted lightweight [`HostRuntime`] descriptor for `config`.
+    ///
+    /// Call [`HostRuntime::start`] or [`HostRuntime::start_with_options`] to boot the full
+    /// headless host kernel.
+    #[must_use]
+    pub fn new(config: HostConfig) -> Self {
+        Self {
+            config,
+            running: None,
+        }
+    }
+
+    /// Starts the complete Pigcode host kernel using default [`HostStartOptions`] for `config`.
+    pub async fn start(config: HostConfig) -> Result<Self, HostRuntimeError> {
+        Self::start_with_options(HostStartOptions::new(config)).await
+    }
+
+    /// Starts the complete Pigcode host kernel strictly following RFC 02 startup order:
+    ///
+    /// 1. Idempotently install `rustls::crypto::ring::default_provider()`
+    /// 2. Prepare `profileDir` (`0o700` POSIX) and resolve local admin socket endpoint
+    /// 3. Acquire cross-runtime single-instance `host.lock`
+    /// 4. Load `SettingsStore` and `local:v1:` `MasterKey`, ensuring persistent Host Noise identity
+    /// 5. Open SQLite WAL DB actor and execute Stage-1 database crash recovery (`storage::recovery`)
+    /// 6. Execute Stage-2 orphaned Agent process tree sweep (`agents::process_tree`)
+    /// 7. Initialize `GitCli` and `CheckpointEngine`
+    /// 8. Start shared loopback Streamable HTTP `McpBridge` (`thread_read`)
+    /// 9. Assemble `AgentRegistry` (`ClaudeAdapter` + `AcpAdapter`) and start `RunScheduler`
+    /// 10. Start `TransportService` (Relay v1 + LAN WS) and wire `RoleRpcDispatcher`
+    ///     (`DesktopRpcDispatcher` + `MobileRpcDispatcher`)
+    /// 11. Bind `AdminSocketServer` (`host.sock` / Named Pipe)
+    pub async fn start_with_options(options: HostStartOptions) -> Result<Self, HostRuntimeError> {
+        // Step 1: Idempotently install `rustls` ring CryptoProvider.
+        ensure_rustls_ring_provider();
+
+        let mut config = options.config;
+
+        // Step 2: Ensure `profileDir` (`0o700` POSIX) and resolve local admin socket endpoint.
+        config.ensure_profile_dir()?;
+        let admin_endpoint = config.admin_socket_endpoint()?;
+        let lock_socket_path = admin_endpoint.to_lock_socket_path()?;
+
+        // Step 3: Acquire `host.lock` before touching persistent databases or sockets.
+        let lock_profile_dir = config.profile_dir.clone();
+        let lock_options = LockAcquireOptions::new(config.runtime.clone(), lock_socket_path);
+        let lock_guard = tokio::task::spawn_blocking(move || {
+            HostLockGuard::acquire(&lock_profile_dir, lock_options)
+        })
+        .await
+        .map_err(|err| HostRuntimeError::StartupJoin(err.to_string()))??;
+
+        // Step 4: Load `SettingsStore` (with corrupt-file recovery) and `local:v1:` `MasterKey`.
+        let settings_store = SettingsStore::in_profile_dir(&config.profile_dir);
+        let settings_outcome = settings_store.load()?;
+        let recovered_settings_backup = settings_outcome.recovered_corrupt_path;
+        if let Some(ref backup_path) = recovered_settings_backup {
+            warn!(
+                backup_path = %backup_path.display(),
+                "recovered corrupt settings.json during host startup"
+            );
+        }
+
+        let master_key = match options.master_key_override {
+            Some(key) => key,
+            None => MasterKey::load_or_create(&config.profile_dir)?,
+        };
+
+        // Ensure persistent Host Noise identity exists so `McpBridge`, `RunScheduler`,
+        // `TransportService`, and both RPC dispatchers all share the exact 64-hex `HostId`.
+        let bootstrap_identity = DeviceStore::load_or_init(
+            settings_store.clone(),
+            master_key.clone(),
+            config.display_name.clone(),
+        )?;
+        let host_id = bootstrap_identity.host_id();
+        let effective_host_name = match options.explicit_display_name.as_deref() {
+            Some(name) => bootstrap_identity.set_host_name(name)?,
+            None => bootstrap_identity.host_name(),
+        };
+        drop(bootstrap_identity);
+
+        config.host_id = host_id.clone();
+        config.display_name = effective_host_name.clone();
+
+        // Step 5: Open SQLite WAL DB actor and execute Stage-1 DB crash recovery.
+        let storage = StorageHandle::open(config.db_path())?;
+        let db_recovery = match storage.recover().await {
+            Ok(report) => report,
+            Err(err) => {
+                if let Err(shut_err) = storage.shutdown().await {
+                    debug!(error = %shut_err, "storage shutdown failed after Stage-1 recovery error");
+                }
+                return Err(HostRuntimeError::Storage(err));
+            }
+        };
+        if !db_recovery.is_clean() {
+            info!(
+                orphaned_requests = db_recovery.orphaned_requests.len(),
+                interrupted_runs = db_recovery.interrupted_runs.len(),
+                affected_threads = db_recovery.affected_threads.len(),
+                orphaned_sessions = db_recovery.orphaned_sessions.len(),
+                "Stage-1 DB crash recovery completed"
+            );
+        }
+
+        // Step 6: Execute Stage-2 orphaned Agent process tree sweep strictly AFTER DB recovery.
+        let process_sweep = match sweep_orphaned_processes_with_grace(
+            &config.profile_dir,
+            options.orphan_sweep_grace,
+        )
+        .await
+        {
+            Ok(report) => report,
+            Err(err) => {
+                if let Err(shut_err) = storage.shutdown().await {
+                    debug!(error = %shut_err, "storage shutdown failed after Stage-2 sweep error");
+                }
+                return Err(HostRuntimeError::ProcessTree(err));
+            }
+        };
+        if process_sweep.total_terminated() > 0 || process_sweep.recovered_corrupt_snapshot {
+            info!(
+                terminated_gracefully = process_sweep.terminated_gracefully.len(),
+                killed_forcibly = process_sweep.killed_forcibly.len(),
+                already_exited = process_sweep.already_exited.len(),
+                skipped_pid_reused = process_sweep.skipped_pid_reused.len(),
+                recovered_corrupt_snapshot = process_sweep.recovered_corrupt_snapshot,
+                "Stage-2 orphan process tree sweep completed"
+            );
+        }
+
+        // Step 7: Initialize Git CLI and zero-pollution CheckpointEngine.
+        let git_cli = GitCli::new();
+        let checkpoints = CheckpointEngine::new(git_cli.clone());
+
+        // Step 8: Start shared loopback Streamable HTTP MCP bridge with built-in `thread_read`.
+        let mcp_bridge = match McpBridge::start_with_storage(storage.clone(), host_id.clone()).await
+        {
+            Ok(bridge) => bridge,
+            Err(err) => {
+                if let Err(shut_err) = storage.shutdown().await {
+                    debug!(error = %shut_err, "storage shutdown failed after McpBridge start error");
+                }
+                return Err(HostRuntimeError::McpBridge(err));
+            }
+        };
+
+        // Step 9: Assemble AgentRegistry (`ClaudeAdapter` + `AcpAdapter`) and start RunScheduler.
+        let process_tree = ProcessTreeRegistry::new(&config.profile_dir);
+        let claude_adapter = Arc::new(ClaudeAdapter::with_process_tree(process_tree.clone()));
+        let acp_adapter = Arc::new(AcpAdapter::new());
+
+        let registry = AgentRegistry::new();
+        registry.register(claude_adapter);
+        registry.register(Arc::clone(&acp_adapter) as Arc<dyn AgentAdapter>);
+        for extra in options.extra_adapters {
+            registry.register(extra);
+        }
+
+        let mut scheduler_cfg = options.scheduler_config.unwrap_or_default();
+        scheduler_cfg.host_id = host_id.clone();
+        scheduler_cfg.shutdown_grace = options.shutdown_grace;
+
+        let scheduler = RunScheduler::with_runtime_integrations(
+            storage.clone(),
+            checkpoints.clone(),
+            registry,
+            scheduler_cfg,
+            Some(mcp_bridge.endpoint()),
+            Some(process_tree),
+        );
+
+        // Step 10: Start TransportService (Relay v1 + LAN WS) and attach RoleRpcDispatcher.
+        let role_dispatcher = Arc::new(RoleRpcDispatcher::new_deferred());
+        let lan_cfg = match options.lan_config_override {
+            Some(explicit) => explicit,
+            None => config.lan_port.map(LanServerConfig::with_port),
+        };
+        let transport_cfg = TransportConfig {
+            default_host_name: effective_host_name.clone(),
+            runtime_name: config.runtime.clone(),
+            lan: lan_cfg,
+            relay_connect_options: options.relay_connect_options,
+            relay_timing: options.relay_timing,
+            handshake_step_timeout: options.handshake_step_timeout,
+        };
+
+        let transport = match TransportService::start(
+            transport_cfg,
+            settings_store.clone(),
+            master_key.clone(),
+            Arc::clone(&role_dispatcher) as Arc<dyn ReadySessionHandler>,
+        )
+        .await
+        {
+            Ok(service) => Arc::new(service),
+            Err(err) => {
+                scheduler.shutdown().await;
+                mcp_bridge.shutdown().await;
+                if let Err(shut_err) = storage.shutdown().await {
+                    debug!(error = %shut_err, "storage shutdown failed after TransportService start error");
+                }
+                return Err(HostRuntimeError::Transport(err));
+            }
+        };
+
+        let desktop_deps = DesktopRpcDeps::from_host_components(
+            &config,
+            storage.clone(),
+            scheduler.clone(),
+            Arc::clone(&transport),
+            settings_store.clone(),
+            master_key.clone(),
+        );
+        let desktop_rpc = DesktopRpcDispatcher::new(desktop_deps);
+
+        let instance_sync = InstanceSyncConfig {
+            settings_store: settings_store.clone(),
+            secret_store: AgentSecretStore::in_profile_dir(&config.profile_dir, master_key),
+            profile_dir: config.profile_dir.clone(),
+            effective_path: Some(config.effective_path()),
+        };
+        let initial_instances = load_mobile_agent_instances(&instance_sync);
+        let mobile_cfg = MobileRpcConfig {
+            runtime_name: config.runtime.clone(),
+            delta_throttle_window: options.mobile_delta_throttle_window,
+            instances: initial_instances,
+            ..MobileRpcConfig::default()
+        };
+        let mobile_rpc = MobileRpcDispatcher::new(
+            storage.clone(),
+            scheduler.clone(),
+            Arc::clone(transport.device_store()),
+            mobile_cfg,
+        );
+
+        if let Err(err) = role_dispatcher.attach(
+            desktop_rpc,
+            mobile_rpc.clone(),
+            Some(&scheduler),
+            Some(instance_sync),
+        ) {
+            transport.shutdown(None).await;
+            role_dispatcher.shutdown().await;
+            scheduler.shutdown().await;
+            mcp_bridge.shutdown().await;
+            if let Err(shut_err) = storage.shutdown().await {
+                debug!(error = %shut_err, "storage shutdown failed after RoleRpcDispatcher attach error");
+            }
+            return Err(HostRuntimeError::RoleRpc(err));
+        }
+
+        // Step 11: Bind local `AdminSocketServer` (`host.sock` / Named Pipe).
+        let admin_handler = Arc::new(RuntimeAdminHandler {
+            inner: HostAdminHandler::new(
+                Arc::clone(&transport),
+                storage.clone(),
+                config.runtime.clone(),
+            ),
+            mobile_rpc,
+        });
+        let admin_server = match AdminSocketServer::bind_endpoint(admin_endpoint, admin_handler)
+            .await
+        {
+            Ok(server) => server,
+            Err(err) => {
+                transport.shutdown(None).await;
+                role_dispatcher.shutdown().await;
+                scheduler.shutdown().await;
+                acp_adapter.dispose_all().await;
+                mcp_bridge.shutdown().await;
+                if let Err(shut_err) = storage.shutdown().await {
+                    debug!(error = %shut_err, "storage shutdown failed after AdminSocketServer bind error");
+                }
+                return Err(HostRuntimeError::AdminSocket(err));
+            }
+        };
+
+        let recovery_report = StartupRecoveryReport {
+            recovered_settings_backup,
+            db_recovery,
+            process_sweep,
+        };
+
+        info!(
+            host_id = %transport.host_id().0,
+            host_name = %transport.host_name(),
+            profile_dir = %config.profile_dir.display(),
+            lan_addr = ?transport.lan_local_addr(),
+            "Pigcode HostRuntime started"
+        );
+
+        Ok(Self {
+            config,
+            running: Some(RunningHost {
+                admin_server,
+                role_dispatcher,
+                transport,
+                scheduler,
+                acp_adapter,
+                mcp_bridge,
+                storage,
+                git_cli,
+                checkpoints,
+                recovery_report,
+                lock_guard,
+            }),
+        })
+    }
+
+    /// Returns `true` if this runtime was booted via [`Self::start`] / [`Self::start_with_options`]
+    /// and has not yet been shut down.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Returns a summary of this host instance (reflecting live `host_id` and `host_name` when running).
+    #[must_use]
+    pub fn summary(&self) -> HostSummary {
+        if let Some(running) = &self.running {
+            HostSummary {
+                id: running.transport.host_id(),
+                name: running.transport.host_name(),
+                is_local: true,
+                protocol_version: PROTOCOL_VERSION,
+            }
+        } else {
+            HostSummary {
+                id: self.config.host_id.clone(),
+                name: self.config.display_name.clone(),
+                is_local: true,
+                protocol_version: PROTOCOL_VERSION,
+            }
+        }
+    }
+
+    /// Returns the resolved [`HostConfig`] for this runtime.
+    #[must_use]
+    pub fn config(&self) -> &HostConfig {
+        &self.config
+    }
+
+    /// Returns the configured `profileDir` path.
+    #[must_use]
     pub fn profile_dir(&self) -> &PathBuf {
         &self.config.profile_dir
+    }
+
+    /// Returns the canonical 64-hex [`HostId`] when running (or configured fallback ID otherwise).
+    #[must_use]
+    pub fn host_id(&self) -> HostId {
+        self.running
+            .as_ref()
+            .map_or_else(|| self.config.host_id.clone(), |r| r.transport.host_id())
+    }
+
+    /// Returns the current display name of this Host.
+    #[must_use]
+    pub fn host_name(&self) -> String {
+        self.running.as_ref().map_or_else(
+            || self.config.display_name.clone(),
+            |r| r.transport.host_name(),
+        )
+    }
+
+    /// Updates the persisted Host display name when running.
+    pub fn set_host_name(&self, host_name: impl Into<String>) -> Result<String, HostRuntimeError> {
+        let Some(running) = &self.running else {
+            return Ok(self.config.display_name.clone());
+        };
+        let result = running.transport.set_host_name(HostSetNameParams {
+            host_name: host_name.into(),
+        })?;
+        Ok(result.host_name)
+    }
+
+    /// Returns the startup two-stage crash recovery summary when running.
+    #[must_use]
+    pub fn startup_recovery(&self) -> Option<&StartupRecoveryReport> {
+        self.running.as_ref().map(|r| &r.recovery_report)
+    }
+
+    /// Returns the live SQLite WAL [`StorageHandle`] when running.
+    #[must_use]
+    pub fn storage(&self) -> Option<&StorageHandle> {
+        self.running.as_ref().map(|r| &r.storage)
+    }
+
+    /// Returns the live [`RunScheduler`] when running.
+    #[must_use]
+    pub fn scheduler(&self) -> Option<&RunScheduler> {
+        self.running.as_ref().map(|r| &r.scheduler)
+    }
+
+    /// Returns the live [`TransportService`] when running.
+    #[must_use]
+    pub fn transport(&self) -> Option<&Arc<TransportService>> {
+        self.running.as_ref().map(|r| &r.transport)
+    }
+
+    /// Returns the unified [`RoleRpcDispatcher`] when running.
+    #[must_use]
+    pub fn role_dispatcher(&self) -> Option<&Arc<RoleRpcDispatcher>> {
+        self.running.as_ref().map(|r| &r.role_dispatcher)
+    }
+
+    /// Returns the attached [`DesktopRpcDispatcher`] when running.
+    #[must_use]
+    pub fn desktop_rpc(&self) -> Option<&DesktopRpcDispatcher> {
+        self.running
+            .as_ref()
+            .and_then(|r| r.role_dispatcher.desktop())
+    }
+
+    /// Returns the attached [`MobileRpcDispatcher`] when running.
+    #[must_use]
+    pub fn mobile_rpc(&self) -> Option<&MobileRpcDispatcher> {
+        self.running
+            .as_ref()
+            .and_then(|r| r.role_dispatcher.mobile())
+    }
+
+    /// Returns the [`GitCli`] instance used by the runtime when running.
+    #[must_use]
+    pub fn git_cli(&self) -> Option<&GitCli> {
+        self.running.as_ref().map(|r| &r.git_cli)
+    }
+
+    /// Returns the [`CheckpointEngine`] instance used by the runtime when running.
+    #[must_use]
+    pub fn checkpoints(&self) -> Option<&CheckpointEngine> {
+        self.running.as_ref().map(|r| &r.checkpoints)
+    }
+
+    /// Returns the bound local Streamable HTTP [`McpBridgeEndpoint`] when running.
+    #[must_use]
+    pub fn mcp_endpoint(&self) -> Option<McpBridgeEndpoint> {
+        self.running.as_ref().map(|r| r.mcp_bridge.endpoint())
+    }
+
+    /// Returns the bound local [`AdminSocketEndpoint`] when running.
+    #[must_use]
+    pub fn admin_endpoint(&self) -> Option<&AdminSocketEndpoint> {
+        self.running.as_ref().map(|r| r.admin_server.endpoint())
+    }
+
+    /// Creates a pre-configured [`AdminSocketClient`] targeting this running host's control channel.
+    #[must_use]
+    pub fn admin_client(&self) -> Option<AdminSocketClient> {
+        self.running
+            .as_ref()
+            .map(|r| AdminSocketClient::from_endpoint(r.admin_server.endpoint().clone()))
+    }
+
+    /// Waits for a `host.stop` graceful shutdown signal over the local admin socket.
+    pub async fn wait_for_stop_signal(&self) -> HostStopSignal {
+        match &self.running {
+            Some(running) => running.admin_server.wait_for_stop().await,
+            None => HostStopSignal {
+                reason: RelayHostLifecycleState::Exited,
+            },
+        }
+    }
+
+    /// Runs the host foreground loop until either an OS termination signal (`SIGINT`/`SIGTERM` on
+    /// POSIX, `Ctrl+C` on Windows) or a `host.stop` admin socket command arrives, then performs the
+    /// five-step graceful shutdown sequence and returns the final departure lifecycle state.
+    pub async fn run_until_shutdown(mut self) -> RelayHostLifecycleState {
+        if self.running.is_none() {
+            return RelayHostLifecycleState::Exited;
+        }
+
+        let reason = tokio::select! {
+            biased;
+            stop = self.wait_for_stop_signal() => {
+                info!(reason = ?stop.reason, "received host.stop over local admin socket");
+                stop.reason
+            }
+            () = wait_for_os_signal() => {
+                info!("received OS termination signal; initiating graceful shutdown");
+                RelayHostLifecycleState::Exited
+            }
+        };
+
+        self.shutdown_with_reason(reason).await;
+        reason
+    }
+
+    /// Executes the five-step graceful shutdown sequence with departure state `exited`.
+    pub async fn shutdown(&mut self) {
+        self.shutdown_with_reason(RelayHostLifecycleState::Exited)
+            .await;
+    }
+
+    /// Executes the five-step graceful shutdown sequence (RFC 02 §6):
+    ///
+    /// 1. Deliver `relay.hostState(reason)` and stop accepting new peer connections (close Relay + LAN + RPC hub)
+    /// 2. Reject all pending approval/question requests and terminate active Agent runs & process trees
+    /// 3. Stop local `McpBridge` and `AdminSocketServer`
+    /// 4. Drain queued SQLite jobs, run `TRUNCATE` WAL checkpoint, and close the DB actor
+    /// 5. Release `<profileDir>/host.lock`
+    pub async fn shutdown_with_reason(&mut self, reason: RelayHostLifecycleState) {
+        let Some(running) = self.running.take() else {
+            return;
+        };
+
+        info!(
+            host_id = %running.transport.host_id().0,
+            reason = ?reason,
+            "starting five-step graceful HostRuntime shutdown"
+        );
+
+        // Step 1: Notify relay (`relay.hostState`), reject new connections, close LAN & Relay.
+        running.transport.shutdown(Some(reason)).await;
+        running.role_dispatcher.shutdown().await;
+
+        // Step 2: Reject all pending approvals and terminate active Agent runs & process trees.
+        running.scheduler.shutdown().await;
+        running.acp_adapter.dispose_all().await;
+
+        // Step 3: Stop shared local MCP bridge and local admin socket server.
+        running.mcp_bridge.shutdown().await;
+        running.admin_server.shutdown().await;
+
+        // Step 4: Drain and close SQLite WAL DB actor (with TRUNCATE checkpoint).
+        if let Err(err) = running.storage.shutdown().await {
+            warn!(error = %err, "DB actor shutdown returned error during HostRuntime shutdown");
+        }
+
+        // Step 5: Release `host.lock` (`instanceId`-guarded).
+        if let Err(err) = running.lock_guard.release() {
+            warn!(error = %err, "failed to release host.lock during HostRuntime shutdown");
+        }
+
+        info!("HostRuntime five-step graceful shutdown complete");
+    }
+}
+
+async fn wait_for_os_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(sig) => Some(sig),
+            Err(err) => {
+                warn!(error = %err, "failed to install SIGTERM handler");
+                None
+            }
+        };
+        let mut sigint = match signal(SignalKind::interrupt()) {
+            Ok(sig) => Some(sig),
+            Err(err) => {
+                warn!(error = %err, "failed to install SIGINT handler");
+                None
+            }
+        };
+
+        match (sigterm.as_mut(), sigint.as_mut()) {
+            (Some(term), Some(int)) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = int.recv() => {}
+                }
+            }
+            (Some(term), None) => {
+                let _signal = term.recv().await;
+            }
+            (None, Some(int)) => {
+                let _signal = int.recv().await;
+            }
+            (None, None) => {
+                if let Err(err) = tokio::signal::ctrl_c().await {
+                    warn!(error = %err, "failed to wait for Ctrl+C signal");
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            warn!(error = %err, "failed to wait for Ctrl+C signal");
+        }
     }
 }
 
@@ -53,5 +892,6 @@ mod tests {
         assert_eq!(summary.id, HostId("local".into()));
         assert_eq!(summary.protocol_version, PROTOCOL_VERSION);
         assert!(summary.is_local);
+        assert!(!host.is_running());
     }
 }
