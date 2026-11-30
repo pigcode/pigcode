@@ -1,0 +1,476 @@
+//! Desktop thread listing, draft options, idempotent creation, updates, subscriptions,
+//! and pure `seq`-paginated event timeline RPC handlers.
+
+use pigcode_protocol::domain::{CommandReceipt, HostEvent, RunId, ThreadId, ThreadSummary};
+use pigcode_protocol::methods::{
+    self, ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsResult, ThreadEventsParams,
+    ThreadEventsResult, ThreadListParams, ThreadListResult, ThreadSubscribeParams,
+    ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateParams,
+    ThreadUpdateResult,
+};
+use pigcode_protocol::rpc::{ErrorCode, RpcError};
+use serde_json::{Value, json};
+use tracing::debug;
+
+use crate::agents::StartRunRequest;
+use crate::rpc::desktop::management::{collect_agent_instances, resolve_agent_instance};
+use crate::rpc::desktop::{
+    CallContext, DesktopRpcInner, RpcResult, decode_optional_params, decode_required_params,
+    encode_result, map_scheduler_error, map_storage_error,
+};
+use crate::storage::{
+    NewThread, ReceiptLookup, ThreadEventsQuery, ThreadListQuery, ThreadPatch,
+    compute_request_fingerprint,
+};
+
+/// Maximum UTF-8 character count for an auto-derived thread title.
+const MAX_DERIVED_TITLE_CHARS: usize = 80;
+
+/// `thread.list` — lists threads ordered by `pinned DESC, updated_at DESC, id DESC`.
+pub(crate) async fn thread_list(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: ThreadListParams = decode_optional_params(params)?;
+    if parsed.limit == Some(0) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "limit must be greater than zero",
+        ));
+    }
+
+    let page = inner
+        .deps
+        .storage
+        .list_threads(ThreadListQuery {
+            host_id: inner.host_id(),
+            project_id: parsed.project_id,
+            include_archived: parsed.include_archived.unwrap_or(false),
+            cursor: parsed.cursor,
+            limit: parsed.limit,
+        })
+        .await
+        .map_err(map_storage_error)?;
+
+    encode_result(&ThreadListResult {
+        threads: page.threads,
+        next_cursor: page.next_cursor,
+    })
+}
+
+/// `thread.draftOptions` — returns available Agent instances, models, and default instance selection.
+pub(crate) async fn thread_draft_options(inner: &DesktopRpcInner) -> RpcResult {
+    let instances = collect_agent_instances(inner).await?;
+    let default_instance_id = instances
+        .iter()
+        .find(|inst| inst.available)
+        .or_else(|| instances.first())
+        .map(|inst| inst.id.clone());
+
+    encode_result(&ThreadDraftOptionsResult {
+        instances,
+        default_instance_id,
+    })
+}
+
+/// `thread.create` — idempotently creates a new thread and starts its initial Agent run.
+pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: ThreadCreateParams = decode_required_params(params)?;
+    if parsed.command_id.0.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "commandId must not be empty",
+        ));
+    }
+    if parsed.project_id.0.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "projectId must not be empty",
+        ));
+    }
+    if parsed.instance_id.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "instanceId must not be empty",
+        ));
+    }
+    if parsed.text.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "text must not be empty",
+        ));
+    }
+
+    let _cmd_guard = inner.lock_command_id(&parsed.command_id).await;
+
+    let canonical_params = serde_json::to_value(&parsed).map_err(|err| {
+        RpcError::new(
+            ErrorCode::InternalError,
+            format!("failed to canonicalize thread.create params: {err}"),
+        )
+    })?;
+    let fingerprint =
+        compute_request_fingerprint(methods::shared::THREAD_CREATE, &canonical_params);
+
+    match inner
+        .deps
+        .storage
+        .check_command_receipt(parsed.command_id.clone(), Some(fingerprint.clone()))
+        .await
+        .map_err(map_storage_error)?
+    {
+        ReceiptLookup::Replayed(receipt) => {
+            let replayed = reconstruct_thread_create_replay(inner, receipt).await?;
+            return encode_result(&replayed);
+        }
+        ReceiptLookup::Missing => {}
+    }
+
+    let project = inner
+        .deps
+        .storage
+        .get_project(parsed.project_id.clone())
+        .await
+        .map_err(map_storage_error)?
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("project not found: {}", parsed.project_id.0),
+            )
+        })?;
+    if project.archived_at.is_some() {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            format!("project `{}` is archived", project.id.0),
+        ));
+    }
+
+    let resolved_agent = resolve_agent_instance(inner, &parsed.instance_id)?;
+    let title = derive_thread_title(&parsed.text);
+    let plan_mode = parsed.plan_mode.unwrap_or(false);
+
+    let created_thread = inner
+        .deps
+        .storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: project.id,
+            parent_thread_id: None,
+            worktree_id: None,
+            title,
+            default_agent_id: resolved_agent.agent_id.clone(),
+            default_instance_id: Some(resolved_agent.instance_id.clone()),
+            permission_mode: parsed.permission_mode,
+            plan_mode,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .map_err(map_storage_error)?;
+
+    let mut start_req = StartRunRequest::new(created_thread.id.clone(), parsed.text.clone());
+    start_req.agent_id = Some(resolved_agent.agent_id);
+    start_req.instance_id = Some(resolved_agent.instance_id);
+    start_req.model_id = parsed.model_id.or(resolved_agent.default_model_id);
+    start_req.permission_mode = Some(parsed.permission_mode);
+    start_req.plan_mode = Some(plan_mode);
+    start_req.launch_config = Some(resolved_agent.launch_config);
+
+    let started = match inner.deps.scheduler.start_run(start_req).await {
+        Ok(started) => started,
+        Err(err) => {
+            if let Err(cleanup_err) = inner
+                .deps
+                .storage
+                .delete_thread(created_thread.id.clone())
+                .await
+            {
+                debug!(
+                    thread_id = %created_thread.id.0,
+                    error = %cleanup_err,
+                    "failed to roll back newly created thread after start_run failure"
+                );
+            }
+            return Err(map_scheduler_error(err));
+        }
+    };
+
+    let host_id = inner.host_id();
+    let thread_summary = inner
+        .deps
+        .storage
+        .get_thread_summary(created_thread.id.clone(), host_id.clone())
+        .await
+        .map_err(map_storage_error)?
+        .unwrap_or_else(|| created_thread.into_summary(host_id));
+
+    let stored_payload = json!({
+        "threadId": thread_summary.id,
+        "runId": started.run_id,
+        "thread": &thread_summary,
+    });
+    let receipt = inner
+        .deps
+        .storage
+        .record_command_receipt(parsed.command_id, Some(fingerprint), stored_payload)
+        .await
+        .map_err(map_storage_error)?
+        .into_receipt();
+
+    inner.emit_host_event(HostEvent::ThreadChanged {
+        thread: thread_summary.clone(),
+    });
+
+    encode_result(&ThreadCreateResult {
+        receipt,
+        thread: thread_summary,
+        run_id: started.run_id,
+    })
+}
+
+/// `thread.update` — updates `pinned`, `archived`, and/or `readSeq` watermark, broadcasting `thread.changed`.
+pub(crate) async fn thread_update(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: ThreadUpdateParams = decode_required_params(params)?;
+    if parsed.thread_id.0.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "threadId must not be empty",
+        ));
+    }
+
+    let updated = inner
+        .deps
+        .storage
+        .update_thread(
+            parsed.thread_id,
+            ThreadPatch {
+                pinned: parsed.pinned,
+                archived: parsed.archived,
+                read_seq: parsed.read_seq,
+                ..ThreadPatch::default()
+            },
+        )
+        .await
+        .map_err(map_storage_error)?
+        .into_summary(inner.host_id());
+
+    inner.emit_host_event(HostEvent::ThreadChanged {
+        thread: updated.clone(),
+    });
+
+    encode_result(&ThreadUpdateResult { thread: updated })
+}
+
+/// `thread.subscribe` — returns initial/catch-up timeline events + active run metadata and
+/// registers live event delivery for the calling remote Desktop peer.
+pub(crate) async fn thread_subscribe(
+    inner: &DesktopRpcInner,
+    ctx: &CallContext,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: ThreadSubscribeParams = decode_required_params(params)?;
+    if parsed.thread_id.0.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "threadId must not be empty",
+        ));
+    }
+    if parsed.limit == Some(0) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "limit must be greater than zero",
+        ));
+    }
+
+    // Verify the thread exists before registering live subscription delivery.
+    if inner
+        .deps
+        .storage
+        .get_thread(parsed.thread_id.clone())
+        .await
+        .map_err(map_storage_error)?
+        .is_none()
+    {
+        return Err(RpcError::new(
+            ErrorCode::NotFound,
+            format!("thread not found: {}", parsed.thread_id.0),
+        ));
+    }
+
+    // Register live event delivery BEFORE reading the snapshot so real-time `thread.event` and
+    // `thread.delta` emitted during the DB read window cannot be dropped.
+    let newly_subscribed = ctx
+        .peer_connection_id
+        .is_some_and(|conn_id| inner.subscribe_peer_thread(conn_id, parsed.thread_id.clone()));
+
+    let snapshot = async {
+        let page = inner
+            .deps
+            .storage
+            .query_events(ThreadEventsQuery {
+                thread_id: parsed.thread_id.clone(),
+                before_seq: None,
+                after_seq: parsed.after_seq,
+                limit: parsed.limit,
+            })
+            .await
+            .map_err(map_storage_error)?;
+
+        let active_run = inner
+            .deps
+            .storage
+            .get_active_run_for_thread(parsed.thread_id.clone())
+            .await
+            .map_err(map_storage_error)?
+            .map(|run| run.to_summary());
+
+        Ok((page, active_run))
+    }
+    .await;
+
+    let (page, active_run) = match snapshot {
+        Ok(res) => res,
+        Err(err) => {
+            if newly_subscribed && let Some(conn_id) = ctx.peer_connection_id {
+                let _rolled_back = inner.unsubscribe_peer_thread(conn_id, &parsed.thread_id);
+            }
+            return Err(err);
+        }
+    };
+
+    encode_result(&ThreadSubscribeResult {
+        events: page.events,
+        latest_seq: page.latest_seq,
+        has_more: page.has_more,
+        active_run,
+    })
+}
+
+/// `thread.unsubscribe` — detaches live `thread.event` / `thread.delta` delivery for a thread.
+pub(crate) async fn thread_unsubscribe(
+    inner: &DesktopRpcInner,
+    ctx: &CallContext,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: ThreadUnsubscribeParams = decode_required_params(params)?;
+    if parsed.thread_id.0.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "threadId must not be empty",
+        ));
+    }
+
+    let unsubscribed = match ctx.peer_connection_id {
+        Some(conn_id) => inner.unsubscribe_peer_thread(conn_id, &parsed.thread_id),
+        None => true,
+    };
+
+    encode_result(&ThreadUnsubscribeResult { unsubscribed })
+}
+
+/// `thread.events` — pure monotonic `seq` forward/backward cursor pagination over `thread_events`.
+pub(crate) async fn thread_events(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: ThreadEventsParams = decode_required_params(params)?;
+    if parsed.thread_id.0.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "threadId must not be empty",
+        ));
+    }
+    if parsed.limit == Some(0) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "limit must be greater than zero",
+        ));
+    }
+
+    let page = inner
+        .deps
+        .storage
+        .query_events(ThreadEventsQuery {
+            thread_id: parsed.thread_id,
+            before_seq: parsed.before_seq,
+            after_seq: parsed.after_seq,
+            limit: parsed.limit,
+        })
+        .await
+        .map_err(map_storage_error)?;
+
+    encode_result(&ThreadEventsResult {
+        events: page.events,
+        latest_seq: page.latest_seq,
+        has_more: page.has_more,
+    })
+}
+
+async fn reconstruct_thread_create_replay(
+    inner: &DesktopRpcInner,
+    receipt: CommandReceipt,
+) -> Result<ThreadCreateResult, RpcError> {
+    let run_id = receipt
+        .result
+        .get("runId")
+        .and_then(Value::as_str)
+        .map(|s| RunId(s.to_owned()))
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::InternalError,
+                "stored thread.create receipt is missing runId",
+            )
+        })?;
+
+    let thread_id = receipt
+        .result
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(|s| ThreadId(s.to_owned()));
+
+    let stored_thread = receipt
+        .result
+        .get("thread")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<ThreadSummary>(v).ok());
+
+    let thread = match thread_id {
+        Some(tid) => match inner
+            .deps
+            .storage
+            .get_thread_summary(tid, inner.host_id())
+            .await
+            .map_err(map_storage_error)?
+        {
+            Some(live) => live,
+            None => stored_thread.ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::InternalError,
+                    "stored thread.create receipt is missing thread summary",
+                )
+            })?,
+        },
+        None => stored_thread.ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::InternalError,
+                "stored thread.create receipt is missing thread summary",
+            )
+        })?,
+    };
+
+    Ok(ThreadCreateResult {
+        receipt,
+        thread,
+        run_id,
+    })
+}
+
+fn derive_thread_title(text: &str) -> String {
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("New Thread");
+
+    let mut chars = first_line.chars();
+    let truncated: String = chars.by_ref().take(MAX_DERIVED_TITLE_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
