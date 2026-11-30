@@ -1,0 +1,357 @@
+//! Mobile sidebar & host status RPC handlers (`host.status`, `relay.acknowledge`,
+//! `project.list` with strict path redaction, `thread.list`, and `thread.draftOptions`).
+
+use std::sync::Arc;
+
+use pigcode_protocol::PROTOCOL_VERSION;
+use pigcode_protocol::domain::{AgentInstanceOption, DeviceRole};
+use pigcode_protocol::methods::{
+    HostStatusResult, ProjectListParams, ProjectListResult, RelayAcknowledgeParams,
+    ThreadDraftOptionsResult, ThreadListParams, ThreadListResult,
+};
+use pigcode_protocol::rpc::{ErrorCode, RpcError, RpcMessage};
+use serde_json::Value;
+use tracing::{debug, warn};
+
+use crate::agents::{AgentDetection, AgentLaunchConfig, build_instance_option};
+use crate::storage::{ProjectListQuery, ThreadListQuery};
+use crate::transport::AuthenticatedPeer;
+
+use super::{
+    AgentInstanceConfig, MobileRpcDispatcher, map_device_store_error, map_storage_error,
+    parse_optional_params, parse_required_params, rpc_err, rpc_ok,
+};
+
+/// Resolved Agent target returned when mapping a client `instanceId` to a registered adapter.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedInstance {
+    pub(crate) agent_id: String,
+    pub(crate) instance_id: String,
+    pub(crate) launch_config: AgentLaunchConfig,
+}
+
+/// Handles `host.status`.
+pub(crate) async fn handle_host_status(
+    dispatcher: &MobileRpcDispatcher,
+    peer: &AuthenticatedPeer,
+    id: String,
+) -> RpcMessage {
+    let inner = dispatcher.inner();
+    let active_runs = match inner.storage.count_active_runs().await {
+        Ok(count) => count,
+        Err(err) => return map_storage_error(id, err),
+    };
+    let pending_requests = match inner.storage.count_pending_requests().await {
+        Ok(count) => count,
+        Err(err) => return map_storage_error(id, err),
+    };
+
+    let result = HostStatusResult {
+        host_id: inner.device_store.host_id(),
+        host_name: inner.device_store.host_name(),
+        device_id: Some(peer.device_id.clone()),
+        runtime: inner.runtime_name.clone(),
+        protocol_version: PROTOCOL_VERSION,
+        active_runs,
+        pending_requests,
+    };
+    rpc_ok(id, &result)
+}
+
+/// Handles `relay.acknowledge`.
+pub(crate) async fn handle_relay_acknowledge(
+    dispatcher: &MobileRpcDispatcher,
+    peer: &AuthenticatedPeer,
+    id: String,
+    params: Option<Value>,
+) -> RpcMessage {
+    let parsed: RelayAcknowledgeParams = match parse_required_params(&id, params) {
+        Ok(p) => p,
+        Err(err_msg) => return err_msg,
+    };
+    if parsed.relay_revision.trim().is_empty() {
+        return rpc_err(
+            id,
+            ErrorCode::InvalidParams,
+            "relayRevision must not be empty",
+        );
+    }
+
+    let device_store = Arc::clone(&dispatcher.inner().device_store);
+    let device_id = peer.device_id.clone();
+    let relay_revision = parsed.relay_revision;
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        device_store.acknowledge_relay_revision(&device_id, &relay_revision)
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(result)) => rpc_ok(id, &result),
+        Ok(Err(err)) => map_device_store_error(id, err),
+        Err(join_err) => {
+            warn!(error = %join_err, "spawn_blocking failed for relay.acknowledge");
+            rpc_err(id, ErrorCode::InternalError, "internal host state error")
+        }
+    }
+}
+
+/// Handles `project.list`, strictly stripping host filesystem `rootPath` for Mobile clients.
+pub(crate) async fn handle_project_list(
+    dispatcher: &MobileRpcDispatcher,
+    id: String,
+    params: Option<Value>,
+) -> RpcMessage {
+    let parsed: ProjectListParams = match parse_optional_params(&id, params) {
+        Ok(p) => p,
+        Err(err_msg) => return err_msg,
+    };
+
+    let page = match dispatcher
+        .inner()
+        .storage
+        .list_projects(ProjectListQuery {
+            include_archived: false,
+            cursor: parsed.cursor,
+            limit: parsed.limit,
+        })
+        .await
+    {
+        Ok(page) => page,
+        Err(err) => return map_storage_error(id, err),
+    };
+
+    // Enforce strict Mobile role redaction: `rootPath` is unconditionally stripped (`None`).
+    let projects = page
+        .projects
+        .iter()
+        .map(|project| project.for_role(DeviceRole::Mobile))
+        .collect();
+
+    let result = ProjectListResult {
+        projects,
+        next_cursor: page.next_cursor,
+    };
+    rpc_ok(id, &result)
+}
+
+/// Handles `thread.list`.
+pub(crate) async fn handle_thread_list(
+    dispatcher: &MobileRpcDispatcher,
+    id: String,
+    params: Option<Value>,
+) -> RpcMessage {
+    let parsed: ThreadListParams = match parse_optional_params(&id, params) {
+        Ok(p) => p,
+        Err(err_msg) => return err_msg,
+    };
+
+    let inner = dispatcher.inner();
+    let page = match inner
+        .storage
+        .list_threads(ThreadListQuery {
+            host_id: inner.device_store.host_id(),
+            project_id: parsed.project_id,
+            include_archived: parsed.include_archived.unwrap_or(false),
+            cursor: parsed.cursor,
+            limit: parsed.limit,
+        })
+        .await
+    {
+        Ok(page) => page,
+        Err(err) => return map_storage_error(id, err),
+    };
+
+    let result = ThreadListResult {
+        threads: page.threads,
+        next_cursor: page.next_cursor,
+    };
+    rpc_ok(id, &result)
+}
+
+/// Handles `thread.draftOptions`, projecting configured/registered Agent instances without
+/// exposing any local executable paths or credentials.
+pub(crate) async fn handle_thread_draft_options(
+    dispatcher: &MobileRpcDispatcher,
+    id: String,
+) -> RpcMessage {
+    let inner = dispatcher.inner();
+    let catalog = inner
+        .catalog
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+
+    let registry = inner.scheduler.registry();
+    let configs: Vec<AgentInstanceConfig> = if catalog.instances.is_empty() {
+        registry
+            .list()
+            .into_iter()
+            .map(|adapter| AgentInstanceConfig::new(adapter.id(), adapter.id()))
+            .collect()
+    } else {
+        catalog.instances
+    };
+
+    let mut instances = Vec::with_capacity(configs.len());
+    for cfg in configs {
+        if let Some(adapter) = registry.get(&cfg.agent_id) {
+            let detection = match adapter.detect(&cfg.launch_config).await {
+                Ok(det) => det,
+                Err(err) => {
+                    debug!(
+                        instance_id = %cfg.id,
+                        agent_id = %cfg.agent_id,
+                        error = %err,
+                        "agent detect failed while building thread.draftOptions"
+                    );
+                    AgentDetection {
+                        available: false,
+                        version: None,
+                        binary_path: None,
+                        auth: None,
+                        reason: None,
+                    }
+                }
+            };
+
+            let models = match adapter.list_models(&cfg.launch_config).await {
+                Ok(list) => list,
+                Err(err) => {
+                    debug!(
+                        instance_id = %cfg.id,
+                        agent_id = %cfg.agent_id,
+                        error = %err,
+                        "agent list_models failed while building thread.draftOptions"
+                    );
+                    Vec::new()
+                }
+            };
+
+            let default_model_id = cfg
+                .default_model_id
+                .clone()
+                .or_else(|| models.first().map(|m| m.id.clone()));
+
+            // `build_instance_option` intentionally omits `binary_path`, `auth`, and `reason`.
+            instances.push(build_instance_option(
+                adapter.as_ref(),
+                cfg.id,
+                cfg.display_name,
+                &detection,
+                models,
+                default_model_id,
+            ));
+        } else {
+            instances.push(AgentInstanceOption {
+                id: cfg.id.clone(),
+                agent_id: cfg.agent_id.clone(),
+                display_name: cfg.display_name.unwrap_or(cfg.agent_id),
+                available: false,
+                models: Vec::new(),
+                default_model_id: cfg.default_model_id,
+                supported_permission_modes: Vec::new(),
+                supports_plan_mode: false,
+            });
+        }
+    }
+
+    let default_instance_id = catalog
+        .default_instance_id
+        .filter(|target| instances.iter().any(|inst| &inst.id == target))
+        .or_else(|| {
+            instances
+                .iter()
+                .find(|inst| inst.available)
+                .map(|inst| inst.id.clone())
+        })
+        .or_else(|| instances.first().map(|inst| inst.id.clone()));
+
+    let result = ThreadDraftOptionsResult {
+        instances,
+        default_instance_id,
+    };
+    rpc_ok(id, &result)
+}
+
+/// Resolves a client-provided `instance_id` against the configured catalog or directly registered
+/// adapters in `AgentRegistry`.
+pub(crate) fn resolve_instance(
+    dispatcher: &MobileRpcDispatcher,
+    requested_instance_id: &str,
+) -> Result<ResolvedInstance, RpcError> {
+    let trimmed = requested_instance_id.trim();
+    if trimmed.is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "instanceId must not be empty",
+        ));
+    }
+
+    let inner = dispatcher.inner();
+    let registry = inner.scheduler.registry();
+    let catalog = inner
+        .catalog
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+
+    if let Some(cfg) = catalog.instances.into_iter().find(|c| c.id == trimmed) {
+        if !registry.contains(&cfg.agent_id) {
+            return Err(RpcError::new(
+                ErrorCode::AgentUnavailable,
+                format!("agent adapter `{}` is unavailable", cfg.agent_id),
+            ));
+        }
+        let mut launch_config = cfg.launch_config;
+        if launch_config.instance_id.is_none() {
+            launch_config.instance_id = Some(cfg.id.clone());
+        }
+        return Ok(ResolvedInstance {
+            agent_id: cfg.agent_id,
+            instance_id: cfg.id,
+            launch_config,
+        });
+    }
+
+    if registry.contains(trimmed) {
+        let launch_config = AgentLaunchConfig {
+            instance_id: Some(trimmed.to_owned()),
+            ..AgentLaunchConfig::default()
+        };
+        return Ok(ResolvedInstance {
+            agent_id: trimmed.to_owned(),
+            instance_id: trimmed.to_owned(),
+            launch_config,
+        });
+    }
+
+    Err(RpcError::new(
+        ErrorCode::AgentUnavailable,
+        format!("agent instance `{trimmed}` is unavailable"),
+    ))
+}
+
+/// Looks up any configured [`AgentLaunchConfig`] matching `instance_id` (used when `run.start`
+/// inherits the thread's default instance).
+pub(crate) fn lookup_launch_config(
+    dispatcher: &MobileRpcDispatcher,
+    instance_id: Option<&str>,
+) -> Option<AgentLaunchConfig> {
+    let target = instance_id?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let catalog = dispatcher
+        .inner()
+        .catalog
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    catalog.instances.iter().find(|c| c.id == target).map(|c| {
+        let mut cfg = c.launch_config.clone();
+        if cfg.instance_id.is_none() {
+            cfg.instance_id = Some(c.id.clone());
+        }
+        cfg
+    })
+}
