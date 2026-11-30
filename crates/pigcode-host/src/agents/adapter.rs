@@ -1,0 +1,815 @@
+//! Unified [`AgentAdapter`] trait, capability flags, locked execution policy snapshots,
+//! normalized adapter events, and interaction callbacks shared by `claude/` (M1-10) and `acp/` (M1-11).
+
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+
+use pigcode_protocol::{
+    AgentInstanceOption, AgentModelOption, ApprovalDecision, ApprovalPayload, DeltaKind, ErrorCode,
+    NoticeLevel, PermissionMode, PlanStep, QuestionAnswer, QuestionItem, RunId, ThreadId,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::watch;
+
+use crate::agents::mcp_bridge::McpBridgeEndpoint;
+
+/// Dyn-compatible boxed future returned by async [`AgentAdapter`] and callback trait methods.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Number of boolean capability hint flags exposed by [`AgentFeatures`] (RFC 02 §5.1).
+pub const AGENT_FEATURE_FLAG_COUNT: usize = 14;
+
+/// 14 UI and orchestration capability flags declared by each [`AgentAdapter`] (RFC 02 §5.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFeatures {
+    /// Emits incremental assistant text deltas (`DeltaKind::Text`).
+    pub streaming_text: bool,
+    /// Emits incremental or completed reasoning/thinking blocks.
+    pub reasoning: bool,
+    /// Emits structured tool start/completion lifecycle events.
+    pub tool_calls: bool,
+    /// Tracks nested subagent executions linked via `parent_tool_use_id`.
+    pub subagents: bool,
+    /// Supports independent `plan_mode` toggling and structured plan updates.
+    pub plan_mode: bool,
+    /// Supports interactive tool execution approval prompts.
+    pub tool_approvals: bool,
+    /// Supports `allow-for-session` grants (e.g. Claude `updatedPermissions` or ACP session grants).
+    pub session_grants: bool,
+    /// Supports structured interactive user questions (e.g. `AskUserQuestion` or ACP `interaction_`).
+    pub interactive_questions: bool,
+    /// Supports graceful protocol-level interruption prior to process-tree signal escalation.
+    pub graceful_interrupt: bool,
+    /// Supports resuming persisted native CLI/protocol sessions across turns or restarts.
+    pub session_resume: bool,
+    /// Supports forking an existing native session into a branched conversation.
+    pub session_fork: bool,
+    /// Supports runtime model discovery and explicit model selection.
+    pub model_selection: bool,
+    /// Supports configurable reasoning effort tiers.
+    pub effort_levels: bool,
+    /// Supports local Streamable HTTP MCP bridge injection (falls back to stdio when `false`).
+    pub mcp_http: bool,
+}
+
+impl AgentFeatures {
+    /// Returns an ordered array of all 14 `(flag_name, enabled)` pairs for diagnostics/UI projection.
+    #[must_use]
+    pub const fn as_pairs(self) -> [(&'static str, bool); AGENT_FEATURE_FLAG_COUNT] {
+        [
+            ("streamingText", self.streaming_text),
+            ("reasoning", self.reasoning),
+            ("toolCalls", self.tool_calls),
+            ("subagents", self.subagents),
+            ("planMode", self.plan_mode),
+            ("toolApprovals", self.tool_approvals),
+            ("sessionGrants", self.session_grants),
+            ("interactiveQuestions", self.interactive_questions),
+            ("gracefulInterrupt", self.graceful_interrupt),
+            ("sessionResume", self.session_resume),
+            ("sessionFork", self.session_fork),
+            ("modelSelection", self.model_selection),
+            ("effortLevels", self.effort_levels),
+            ("mcpHttp", self.mcp_http),
+        ]
+    }
+}
+
+/// Immutable execution policy snapshot locked at the moment a run starts (RFC 02 §5.1).
+///
+/// Combines the four canonical [`PermissionMode`] tiers (`approval-required`,
+/// `auto-accept-edits`, `auto`, `full-access`) with the orthogonal `plan_mode` boolean
+/// plus optional model and reasoning effort overrides.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionPolicySnapshot {
+    pub permission_mode: PermissionMode,
+    pub plan_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl ExecutionPolicySnapshot {
+    /// Creates a new locked policy snapshot for a run.
+    #[must_use]
+    pub fn new(permission_mode: PermissionMode, plan_mode: bool) -> Self {
+        Self {
+            permission_mode,
+            plan_mode,
+            model_id: None,
+            effort: None,
+        }
+    }
+
+    /// Attaches an explicit model identifier to this snapshot.
+    #[must_use]
+    pub fn with_model(mut self, model_id: Option<String>) -> Self {
+        self.model_id = model_id;
+        self
+    }
+
+    /// Attaches an explicit reasoning effort tier to this snapshot.
+    #[must_use]
+    pub fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.effort = effort;
+        self
+    }
+
+    /// Returns whether this snapshot forbids auto-approving interactive permissions or mode switches.
+    #[must_use]
+    pub const fn requires_explicit_approval_for_mode_switch(&self) -> bool {
+        // RFC 02 §5.3: `plan_mode` and mode transitions are never auto-approved.
+        true
+    }
+}
+
+/// All four canonical permission modes supported by the Pigcode host kernel.
+pub const ALL_PERMISSION_MODES: [PermissionMode; 4] = [
+    PermissionMode::ApprovalRequired,
+    PermissionMode::AutoAcceptEdits,
+    PermissionMode::Auto,
+    PermissionMode::FullAccess,
+];
+
+/// Configuration passed to an [`AgentAdapter`] when detecting binaries, listing models/commands,
+/// or spawning a native Agent session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLaunchConfig {
+    /// Configured instance identifier (allows multiple distinct profiles of the same adapter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// Optional explicit executable path overriding `PATH` discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<PathBuf>,
+    /// User-supplied extra CLI arguments (adapters filter managed flags).
+    #[serde(default)]
+    pub launch_args: Vec<String>,
+    /// Explicit environment variables injected ONLY into the child process (never global env).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Optional explicit API key (only injected when explicitly configured so local login state is preserved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Pre-augmented `PATH` value computed by `HostConfig::effective_path()`.
+    #[serde(skip)]
+    pub effective_path: Option<OsString>,
+    /// Profile directory path used for tracking live child processes in `agent-processes.json`.
+    #[serde(skip)]
+    pub profile_dir: Option<PathBuf>,
+    /// Adapter-specific configuration payload (e.g. custom ACP command definition).
+    #[serde(default)]
+    pub extra: Value,
+}
+
+/// Authentication state discovered during [`AgentAdapter::detect`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAuthStatus {
+    pub logged_in: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+}
+
+/// Availability and diagnostic probe returned by [`AgentAdapter::detect`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDetection {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AgentAuthStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Slash command metadata advertised by an [`AgentAdapter`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSlashCommand {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+}
+
+/// Parameters passed to [`AgentAdapter::create_session`].
+#[derive(Debug, Clone)]
+pub struct CreateSessionRequest {
+    /// Host `agent_sessions.id` primary key assigned to this session record.
+    pub host_session_id: String,
+    pub thread_id: ThreadId,
+    /// Working directory where the Agent operates (project root or Git worktree `cwd`).
+    pub cwd: PathBuf,
+    /// Previously captured native CLI/protocol session ID to resume, if any.
+    pub resume_native_session_id: Option<String>,
+    /// Whether to fork the resumed native session instead of continuing in place.
+    pub fork_session: bool,
+    /// Locked execution policy snapshot for this run.
+    pub policy: ExecutionPolicySnapshot,
+    /// Adapter launch configuration and child-process environment overrides.
+    pub launch_config: AgentLaunchConfig,
+    /// Optional local Streamable HTTP MCP bridge endpoint for shared host tools.
+    pub mcp_endpoint: Option<McpBridgeEndpoint>,
+}
+
+/// Live adapter session handle returned by [`AgentAdapter::create_session`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterSessionHandle {
+    /// Adapter-internal session handle key passed to `send`, `interrupt`, and `dispose`.
+    pub session_id: String,
+    /// Native CLI/protocol session identifier if already known during session creation.
+    pub native_session_id: Option<String>,
+    /// Indicates whether this session can only be reused while the underlying live process
+    /// remains resident (e.g. ACP `liveOnly` sessions without persistent disk resume).
+    pub live_only: bool,
+}
+
+/// Cooperative cancellation signal shared between the scheduler and an active adapter turn.
+#[derive(Clone)]
+pub struct CancelSignal {
+    rx: watch::Receiver<bool>,
+}
+
+impl fmt::Debug for CancelSignal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelSignal")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl CancelSignal {
+    /// Creates a new `(CancelController, CancelSignal)` pair.
+    #[must_use]
+    pub fn channel() -> (CancelController, Self) {
+        let (tx, rx) = watch::channel(false);
+        (CancelController { tx }, Self { rx })
+    }
+
+    /// Returns `true` if cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// Resolves once cancellation is triggered (or immediately if already cancelled).
+    pub async fn cancelled(&self) {
+        let mut rx = self.rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
+}
+
+/// Sender half of [`CancelSignal`] held by the scheduler to interrupt a running turn.
+#[derive(Clone)]
+pub struct CancelController {
+    tx: watch::Sender<bool>,
+}
+
+impl fmt::Debug for CancelController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelController")
+            .field("cancelled", &*self.tx.borrow())
+            .finish()
+    }
+}
+
+impl CancelController {
+    /// Signals cancellation to all holders of the paired [`CancelSignal`].
+    pub fn cancel(&self) {
+        let _ = self.tx.send_replace(true);
+    }
+
+    /// Returns `true` if cancellation was already triggered.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+    }
+}
+
+/// Interactive tool approval request raised by an [`AgentAdapter`] mid-turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequest {
+    /// Adapter-native request identifier (e.g. Claude `control_request.request_id` or ACP RPC id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_request_id: Option<String>,
+    /// Canonical user-facing tool approval payload.
+    pub payload: ApprovalPayload,
+    /// Optional adapter-supplied permission update rules returned on `allow-for-session`
+    /// (e.g. Claude `permission_suggestions` -> `updatedPermissions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_suggestions: Option<Value>,
+    /// `true` for plan/permission mode transitions (e.g. `ExitPlanMode` / ACP `switch_mode`),
+    /// which MUST NEVER be auto-approved.
+    #[serde(default)]
+    pub is_mode_switch: bool,
+}
+
+/// Resolution returned to an [`AgentAdapter`] after an approval callback settles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalResolution {
+    pub decision: ApprovalDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Optional permission grants to echo back to the CLI on `allow-for-session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_permissions: Option<Value>,
+    /// Optional rewritten tool input payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_input: Option<Value>,
+    /// `true` when satisfied automatically without user intervention (e.g. built-in `thread_read`).
+    #[serde(default)]
+    pub auto_approved: bool,
+}
+
+impl ApprovalResolution {
+    /// Constructs an automatic allow-once decision for safe built-in read-only tools.
+    #[must_use]
+    pub fn auto_allow() -> Self {
+        Self {
+            decision: ApprovalDecision::AllowOnce,
+            reason: None,
+            updated_permissions: None,
+            updated_input: None,
+            auto_approved: true,
+        }
+    }
+
+    /// Constructs a safe deny resolution with an explanatory reason.
+    #[must_use]
+    pub fn denied(reason: impl Into<String>) -> Self {
+        Self {
+            decision: ApprovalDecision::Deny,
+            reason: Some(reason.into()),
+            updated_permissions: None,
+            updated_input: None,
+            auto_approved: false,
+        }
+    }
+
+    /// Returns `true` if the tool call was permitted (`allow-once` or `allow-for-session`).
+    #[must_use]
+    pub const fn is_allowed(&self) -> bool {
+        matches!(
+            self.decision,
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession
+        )
+    }
+}
+
+/// Interactive user question request raised by an [`AgentAdapter`] mid-turn
+/// (e.g. Claude `AskUserQuestion` or ACP `interaction_` permission prompt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_request_id: Option<String>,
+    pub questions: Vec<QuestionItem>,
+}
+
+/// Resolution returned to an [`AgentAdapter`] after a user question callback settles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionResolution {
+    /// `true` when the user supplied answers; `false` when cancelled/interrupted/shutting down.
+    pub answered: bool,
+    #[serde(default)]
+    pub answers: Vec<QuestionAnswer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl QuestionResolution {
+    /// Constructs a fulfilled user answer payload.
+    #[must_use]
+    pub fn answered(answers: Vec<QuestionAnswer>) -> Self {
+        Self {
+            answered: true,
+            answers,
+            reason: None,
+        }
+    }
+
+    /// Constructs a safe cancelled/unanswered resolution (used on run interrupt or host shutdown).
+    #[must_use]
+    pub fn cancelled(reason: impl Into<String>) -> Self {
+        Self {
+            answered: false,
+            answers: Vec::new(),
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+/// Callback interface injected into [`SendTurnRequest`] allowing adapters to request
+/// interactive tool approvals and user questions through the host's `ApprovalBridge`.
+pub trait AgentInteractionHandler: Send + Sync {
+    /// Requests approval for a tool invocation, blocking until resolved, interrupted, or auto-approved.
+    fn request_approval<'a>(
+        &'a self,
+        request: ApprovalRequest,
+    ) -> BoxFuture<'a, Result<ApprovalResolution, AgentError>>;
+
+    /// Presents structured questions to the user, blocking until answered or interrupted.
+    fn request_question<'a>(
+        &'a self,
+        request: QuestionRequest,
+    ) -> BoxFuture<'a, Result<QuestionResolution, AgentError>>;
+}
+
+/// Parameters passed to [`AgentAdapter::send`] to execute one turn on a session.
+pub struct SendTurnRequest {
+    /// Adapter session handle ID returned by [`AgentAdapter::create_session`].
+    pub session_id: String,
+    /// Host `agent_sessions.id` record identifier.
+    pub host_session_id: String,
+    /// Native CLI/protocol session ID if already known.
+    pub native_session_id: Option<String>,
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    pub cwd: PathBuf,
+    /// Effective prompt text (either original user prompt or handoff-augmented prompt).
+    pub prompt: String,
+    /// Locked execution policy snapshot for this run.
+    pub policy: ExecutionPolicySnapshot,
+    /// Optional local Streamable HTTP MCP bridge endpoint.
+    pub mcp_endpoint: Option<McpBridgeEndpoint>,
+    /// Cooperative cancellation token triggered on user interrupt or host shutdown.
+    pub cancel: CancelSignal,
+    /// Interactive approval and question callback bridge.
+    pub interactions: Arc<dyn AgentInteractionHandler>,
+}
+
+impl fmt::Debug for SendTurnRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendTurnRequest")
+            .field("session_id", &self.session_id)
+            .field("host_session_id", &self.host_session_id)
+            .field("native_session_id", &self.native_session_id)
+            .field("thread_id", &self.thread_id)
+            .field("run_id", &self.run_id)
+            .field("cwd", &self.cwd)
+            .field("policy", &self.policy)
+            .field("has_mcp_endpoint", &self.mcp_endpoint.is_some())
+            .field("cancelled", &self.cancel.is_cancelled())
+            .finish()
+    }
+}
+
+/// Normalized event emitted by an [`AgentAdapter`] during [`AgentAdapter::send`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentEvent {
+    /// Emitted as soon as the native CLI/protocol assigns or confirms a session ID.
+    SessionStarted {
+        native_session_id: String,
+        model_id: Option<String>,
+    },
+    /// Ephemeral streaming delta forwarded via `HostEvent::ThreadDelta` (not persisted per chunk).
+    Delta {
+        kind: DeltaKind,
+        delta: String,
+        tool_id: Option<String>,
+        parent_tool_use_id: Option<String>,
+    },
+    /// Completed assistant message persisted to `thread_events` and projected into `thread_items`.
+    MessageAssistant {
+        text: String,
+        parent_tool_use_id: Option<String>,
+    },
+    /// Completed reasoning block persisted to `thread_events`.
+    Reasoning {
+        text: String,
+        parent_tool_use_id: Option<String>,
+    },
+    /// Structured tool invocation start.
+    ToolStarted {
+        tool_id: String,
+        tool_name: String,
+        summary: Option<String>,
+        input: Option<Value>,
+        parent_tool_use_id: Option<String>,
+    },
+    /// Structured tool invocation completion.
+    ToolCompleted {
+        tool_id: String,
+        tool_name: String,
+        is_error: bool,
+        output: Option<String>,
+        parent_tool_use_id: Option<String>,
+    },
+    /// Nested subagent task start.
+    SubagentStarted {
+        tool_id: String,
+        name: Option<String>,
+        prompt: Option<String>,
+    },
+    /// Nested subagent task completion.
+    SubagentCompleted {
+        tool_id: String,
+        is_error: bool,
+        summary: Option<String>,
+    },
+    /// Structured plan step list update.
+    PlanUpdated { steps: Vec<PlanStep> },
+    /// Informational, warning, or error notice persisted to `thread_events`.
+    Notice {
+        key: Option<String>,
+        message: String,
+        level: Option<NoticeLevel>,
+    },
+    /// Reports an agent-initiated execution mode transition (e.g. `ExitPlanMode`).
+    PolicyModeChanged {
+        permission_mode: Option<PermissionMode>,
+        plan_mode: Option<bool>,
+    },
+    /// Non-visible liveness pulse resetting the run stall timer.
+    Activity,
+}
+
+/// Async sink passed to [`AgentAdapter::send`] to receive normalized [`AgentEvent`]s.
+pub trait RunEventSink: Send + Sync {
+    /// Emits a normalized event to the host scheduler and persistence layer.
+    fn emit<'a>(&'a self, event: AgentEvent) -> BoxFuture<'a, Result<(), AgentError>>;
+}
+
+/// Terminal summary returned by [`AgentAdapter::send`] when a turn completes normally.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnOutcome {
+    /// Final native session ID (if created or updated during the turn).
+    pub native_session_id: Option<String>,
+    /// Final assistant response text if not already emitted as a `MessageAssistant` event.
+    pub final_text: Option<String>,
+    /// Optional stop/finish reason reported by the CLI/protocol.
+    pub stop_reason: Option<String>,
+    /// Whether the underlying adapter session should be disposed after this turn
+    /// rather than kept alive for immediate reuse.
+    pub dispose_after_turn: bool,
+}
+
+/// Structured error type returned by [`AgentAdapter`] implementations.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AgentError {
+    #[error("agent adapter not found: {agent_id}")]
+    AdapterNotFound { agent_id: String },
+
+    #[error("agent unavailable: {message}")]
+    Unavailable { message: String },
+
+    #[error("native agent session not found: {message}")]
+    SessionNotFound {
+        native_session_id: Option<String>,
+        message: String,
+    },
+
+    #[error("agent authentication required: {message}")]
+    AuthRequired { message: String },
+
+    #[error("agent run interrupted: {reason}")]
+    Interrupted { reason: String },
+
+    #[error("agent protocol error (code {code:?}): {message}")]
+    Protocol { code: Option<i64>, message: String },
+
+    #[error("agent process error: {message}")]
+    Process { message: String },
+
+    #[error("agent operation timed out: {message}")]
+    Timeout { message: String },
+
+    #[error("invalid agent configuration: {message}")]
+    InvalidConfig { message: String },
+
+    #[error("internal agent error: {message}")]
+    Internal { message: String },
+}
+
+impl AgentError {
+    /// Maps this adapter error onto the canonical wire [`ErrorCode`].
+    #[must_use]
+    pub const fn to_error_code(&self) -> ErrorCode {
+        match self {
+            Self::AdapterNotFound { .. } | Self::Unavailable { .. } | Self::AuthRequired { .. } => {
+                ErrorCode::AgentUnavailable
+            }
+            Self::InvalidConfig { .. } => ErrorCode::InvalidParams,
+            Self::SessionNotFound { .. }
+            | Self::Interrupted { .. }
+            | Self::Protocol { .. }
+            | Self::Process { .. }
+            | Self::Timeout { .. }
+            | Self::Internal { .. } => ErrorCode::InternalError,
+        }
+    }
+
+    /// Returns `true` if this error represents user or host interruption.
+    #[must_use]
+    pub const fn is_interrupted(&self) -> bool {
+        matches!(self, Self::Interrupted { .. })
+    }
+}
+
+/// Unified Agent adapter contract implemented by `ClaudeAdapter` (M1-10), `AcpAdapter` (M1-11),
+/// and test mock adapters (RFC 02 §5.1).
+pub trait AgentAdapter: Send + Sync {
+    /// Stable adapter identifier (e.g. `"claude"`, `"acp"`).
+    fn id(&self) -> &str;
+
+    /// Human-readable display name shown in UI selectors.
+    fn display_name(&self) -> &str;
+
+    /// 14 UI and orchestration capability hint flags.
+    fn features(&self) -> AgentFeatures;
+
+    /// Permission modes supported by this adapter.
+    fn execution_modes(&self) -> Vec<PermissionMode> {
+        ALL_PERMISSION_MODES.to_vec()
+    }
+
+    /// Key identifying whether two runs can reuse the same native session continuation.
+    fn continuation_key(&self, config: &AgentLaunchConfig) -> String {
+        match config.instance_id.as_deref() {
+            Some(instance_id) if !instance_id.trim().is_empty() => {
+                format!("{}:{instance_id}", self.id())
+            }
+            _ => self.id().to_owned(),
+        }
+    }
+
+    /// Returns `true` if this adapter natively accepts image attachments.
+    fn handles_images(&self) -> bool {
+        false
+    }
+
+    /// Probes binary availability, version, and authentication state.
+    fn detect<'a>(
+        &'a self,
+        config: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<AgentDetection, AgentError>>;
+
+    /// Lists selectable models exposed by this adapter.
+    fn list_models<'a>(
+        &'a self,
+        config: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>>;
+
+    /// Lists slash commands exposed by this adapter.
+    fn list_commands<'a>(
+        &'a self,
+        config: &'a AgentLaunchConfig,
+    ) -> BoxFuture<'a, Result<Vec<AgentSlashCommand>, AgentError>>;
+
+    /// Creates or resumes a native Agent session.
+    fn create_session<'a>(
+        &'a self,
+        request: CreateSessionRequest,
+    ) -> BoxFuture<'a, Result<AdapterSessionHandle, AgentError>>;
+
+    /// Executes one turn on an active session, streaming normalized events to `sink`.
+    fn send<'a>(
+        &'a self,
+        request: SendTurnRequest,
+        sink: Arc<dyn RunEventSink>,
+    ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>>;
+
+    /// Requests graceful interruption of an in-flight turn.
+    fn interrupt<'a>(
+        &'a self,
+        session_id: &'a str,
+        run_id: &'a RunId,
+    ) -> BoxFuture<'a, Result<(), AgentError>>;
+
+    /// Releases live resources associated with an adapter session.
+    fn dispose<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), AgentError>>;
+
+    /// Detects whether an error indicates that a resumed native session no longer exists,
+    /// triggering rule-based 16k-token handoff recovery and a single fresh-session retry.
+    fn is_session_not_found(&self, error: &AgentError) -> bool {
+        matches!(error, AgentError::SessionNotFound { .. })
+    }
+}
+
+/// Projects an [`AgentAdapter`] plus probe results into the wire [`AgentInstanceOption`] DTO.
+#[must_use]
+pub fn build_instance_option(
+    adapter: &dyn AgentAdapter,
+    instance_id: impl Into<String>,
+    display_name: Option<String>,
+    detection: &AgentDetection,
+    models: Vec<AgentModelOption>,
+    default_model_id: Option<String>,
+) -> AgentInstanceOption {
+    AgentInstanceOption {
+        id: instance_id.into(),
+        agent_id: adapter.id().to_owned(),
+        display_name: display_name.unwrap_or_else(|| adapter.display_name().to_owned()),
+        available: detection.available,
+        models,
+        default_model_id,
+        supported_permission_modes: adapter.execution_modes(),
+        supports_plan_mode: adapter.features().plan_mode,
+    }
+}
+
+/// Thread-safe registry of installed [`AgentAdapter`] implementations keyed by `adapter.id()`.
+#[derive(Clone, Default)]
+pub struct AgentRegistry {
+    adapters: Arc<RwLock<HashMap<String, Arc<dyn AgentAdapter>>>>,
+}
+
+impl fmt::Debug for AgentRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids: Vec<String> = self
+            .adapters
+            .read()
+            .map(|guard| {
+                let mut keys: Vec<String> = guard.keys().cloned().collect();
+                keys.sort();
+                keys
+            })
+            .unwrap_or_default();
+        f.debug_struct("AgentRegistry")
+            .field("adapters", &ids)
+            .finish()
+    }
+}
+
+impl AgentRegistry {
+    /// Creates an empty [`AgentRegistry`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an [`AgentAdapter`], replacing any previously registered adapter with the same ID.
+    pub fn register(&self, adapter: Arc<dyn AgentAdapter>) {
+        let id = adapter.id().to_owned();
+        if let Ok(mut guard) = self.adapters.write() {
+            guard.insert(id, adapter);
+        } else {
+            let mut guard = self
+                .adapters
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(id, adapter);
+        }
+    }
+
+    /// Looks up an adapter by its canonical `agent_id`.
+    #[must_use]
+    pub fn get(&self, agent_id: &str) -> Option<Arc<dyn AgentAdapter>> {
+        let guard = self
+            .adapters
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(agent_id).cloned()
+    }
+
+    /// Returns `true` if an adapter with `agent_id` is registered.
+    #[must_use]
+    pub fn contains(&self, agent_id: &str) -> bool {
+        let guard = self
+            .adapters
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.contains_key(agent_id)
+    }
+
+    /// Returns all registered adapters sorted deterministically by `id()`.
+    #[must_use]
+    pub fn list(&self) -> Vec<Arc<dyn AgentAdapter>> {
+        let guard = self
+            .adapters
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut items: Vec<Arc<dyn AgentAdapter>> = guard.values().cloned().collect();
+        items.sort_by(|a, b| a.id().cmp(b.id()));
+        items
+    }
+}
