@@ -524,6 +524,13 @@ pub struct PtySession {
 
 impl PtySession {
     pub fn spawn_shell(size: TerminalSize) -> Result<Self, TerminalError> {
+        Self::spawn_shell_with_wake(size, None)
+    }
+
+    pub fn spawn_shell_with_wake(
+        size: TerminalSize,
+        on_output: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, TerminalError> {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| {
             if cfg!(windows) {
                 "powershell.exe".to_owned()
@@ -535,12 +542,20 @@ impl PtySession {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("LANG", "en_US.UTF-8");
-        Self::spawn_command(cmd, size)
+        Self::spawn_command_with_wake(cmd, size, on_output)
     }
 
     pub fn spawn_command(
         cmd: CommandBuilder,
         size: TerminalSize,
+    ) -> Result<Self, TerminalError> {
+        Self::spawn_command_with_wake(cmd, size, None)
+    }
+
+    pub fn spawn_command_with_wake(
+        cmd: CommandBuilder,
+        size: TerminalSize,
+        on_output: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, TerminalError> {
         let size = TerminalSize::clamped(size.cols, size.rows);
         let pty_system = native_pty_system();
@@ -582,12 +597,18 @@ impl PtySession {
                             if let Ok(mut emu) = reader_emu.lock() {
                                 emu.feed(&buf[..n]);
                             }
+                            if let Some(wake) = &on_output {
+                                wake();
+                            }
                         }
                         Err(_) => break,
                     }
                 }
                 if let Ok(mut emu) = reader_emu.lock() {
                     emu.mark_exited();
+                }
+                if let Some(wake) = &on_output {
+                    wake();
                 }
             })
             .map_err(TerminalError::Io)?;
@@ -694,7 +715,7 @@ mod tests {
         let mut payload = String::with_capacity(350_000);
         for i in 1..=50_000 {
             use std::fmt::Write as _;
-            let _ = writeln!(&mut payload, "{i}");
+            writeln!(&mut payload, "{i}").expect("write to String never fails");
         }
         let start = Instant::now();
         emu.feed(payload.as_bytes());
@@ -727,5 +748,47 @@ mod tests {
         assert_eq!(encode_special_key(SpecialKey::Escape, false), vec![0x1b]);
         assert_eq!(encode_special_key(SpecialKey::Up, false), b"\x1b[A");
         assert_eq!(encode_special_key(SpecialKey::Up, true), b"\x1bOA");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_pty_streams_cjk_output_wakes_callback_and_resizes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("printf '\\033[32m中文PTY输出\\033[0m\\n'; sleep 0.05");
+        cmd.env("LANG", "en_US.UTF-8");
+
+        let pty = PtySession::spawn_command_with_wake(
+            cmd,
+            TerminalSize { cols: 40, rows: 8 },
+            Some(Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            })),
+        )
+        .expect("spawn live pty");
+
+        pty.resize(TerminalSize { cols: 60, rows: 12 })
+            .expect("resize live pty");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut found = false;
+        while Instant::now() < deadline {
+            let snap = pty.snapshot();
+            let text = snap.extract_selection((0, 0), (snap.rows - 1, snap.cols - 1));
+            if text.contains("中文PTY输出") {
+                found = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(found, "live PTY output did not contain expected CJK text");
+        assert!(wakes.load(Ordering::Relaxed) >= 1, "wake callback did not fire");
+        let snap = pty.snapshot();
+        assert_eq!((snap.cols, snap.rows), (60, 12));
     }
 }
