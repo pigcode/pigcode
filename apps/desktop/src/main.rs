@@ -1,197 +1,30 @@
-//! Pigcode native GPU desktop shell & M0 Gate PoC (Chinese IME + Embedded PTY Terminal + Frosted Sidebar).
+//! Pigcode native GPU desktop shell (Rust + Rune).
+//!
+//! Integrates M0 Gates (Chinese IME Composer + Embedded GPU PTY Terminal) with the M2 Desktop UI
+//! design system specified in RFC 04 (`docs/rfcs/04-m2-desktop-ui-design-system.md`):
+//! - Frosted outer ring (40px topbar + drag-resizable 48px<->176px icon rail + 6px right/bottom)
+//!   backed by native macOS `NSVisualEffectView(.sidebar)` (`WindowOptions { transparent: true }`)
+//!   and Windows 11 Mica.
+//! - Single unified rounded-12, 0.5px hairline, zero-shadow content container with draggable
+//!   splitters (sidebar, right workbench, bottom terminal) and synchronized panel collapse motion.
+//! - Primary left rail: Home + Settings (bottom).
+//! - Mixed local/remote projects & flat thread sidebar, New Thread & Active Thread views,
+//!   `anomalyco/opencode-rune`-inspired dynamic multi-tab right workbench, collapsible PTY drawer,
+//!   Settings pages (with live Light/Dark/System & Accent switching), and `⌘K` Command Palette.
 
 mod composer;
+mod state;
 mod terminal_view;
+mod ui;
+mod workspace_fs;
 
 use std::sync::Arc;
 
-use pigcode_client::ClientStore;
-use pigcode_host::{HostConfig, HostRuntime};
-use pigcode_protocol::{
-    HostEvent, PermissionMode, ProjectId, ThreadId, ThreadStatus, ThreadSummary,
-};
-use rune::{App, AppSpec, Color, Cx, El, Ime, SystemMaterial, Tx, col, el, row, text};
-use rune_kit::{Badge, BadgeVariant, Divider, Kit, Switch};
+use rune::{App, AppSpec, ColorScheme, Ime, Titlebar, WindowBackdrop, WindowOptions};
 
-use crate::composer::{ComposerState, build_composer_pane};
-use crate::terminal_view::{TerminalViewState, build_terminal_pane};
-
-struct DesktopState {
-    store: ClientStore,
-    composer: ComposerState,
-    terminal: TerminalViewState,
-    sidebar_frosted: bool,
-    pty_status: String,
-}
-
-impl Default for DesktopState {
-    fn default() -> Self {
-        let host = HostRuntime::new(HostConfig::local_default());
-        let host_summary = host.summary();
-        let mut store = ClientStore::new();
-        store.register_host(host_summary.clone());
-        store.apply_event(HostEvent::ThreadChanged {
-            thread: ThreadSummary {
-                id: ThreadId("th_gate_poc".into()),
-                host_id: host_summary.id,
-                project_id: ProjectId("proj_local".into()),
-                title: "M0 门禁：IME + PTY 终端".into(),
-                status: ThreadStatus::Running,
-                pinned: false,
-                archived: false,
-                unread: false,
-                read_seq: 0,
-                latest_seq: 0,
-                default_agent_id: "claude".into(),
-                default_instance_id: None,
-                last_agent_id: None,
-                last_model_id: None,
-                permission_mode: PermissionMode::FullAccess,
-                plan_mode: false,
-                last_run_id: None,
-                worktree_id: None,
-                pending_kind: None,
-                updated_at: "2026-11-30T00:00:00Z".into(),
-            },
-        });
-        Self {
-            store,
-            composer: ComposerState::default(),
-            terminal: TerminalViewState::default(),
-            sidebar_frosted: true,
-            pty_status: "Headless 确定性仿真器".into(),
-        }
-    }
-}
-
-impl DesktopState {
-    fn focus_terminal(&mut self, tx: &mut Tx) {
-        self.composer.edit.focused = false;
-        self.terminal.focused = true;
-        tx.focus("terminal_surface", false);
-    }
-
-    fn on_ime(&mut self, ime: &Ime, _tx: &mut Tx) -> bool {
-        self.terminal.handle_ime(ime)
-    }
-}
-
-fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
-    let k = Kit::neutral(cx.system_dark());
-    let mut layer: Vec<El> = Vec::new();
-    let host_count = state.store.hosts().count();
-
-    let mut sidebar = col()
-        .key("sidebar")
-        .w(232.0)
-        .h_full()
-        .padding(14.0)
-        .gap(12.0);
-
-    if state.sidebar_frosted {
-        sidebar = sidebar
-            .fill(k.c.layer_01.alpha(0.68))
-            .system_material(SystemMaterial::Sidebar);
-    } else {
-        sidebar = sidebar.fill(k.c.layer_01);
-    }
-
-    sidebar = sidebar
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(text("Pigcode").font(k.ty.ui_medium).color(k.c.text_base))
-                .child(Badge::new("M0 PoC").variant(BadgeVariant::Accent).build(&k)),
-        )
-        .child(
-            text(format!("主机：{host_count} · {}", state.pty_status))
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
-        )
-        .child(Divider::horizontal().build(&k))
-        .child(
-            col()
-                .key("thread_list")
-                .w_full()
-                .gap(6.0)
-                .child(
-                    text("活动会话")
-                        .font(k.ty.ui_compact)
-                        .color(k.c.text_faint),
-                )
-                .children(state.store.threads().map(|th| {
-                    col()
-                        .key(format!("thread_{}", th.id.0))
-                        .w_full()
-                        .padding(10.0)
-                        .gap(4.0)
-                        .radius(k.radius.md)
-                        .fill(k.c.layer_02)
-                        .border(1.0, k.c.border_muted)
-                        .child(
-                            text(th.title.clone())
-                                .font(k.ty.ui_compact)
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text("本地主机 · Rune 门禁验证")
-                                .font(k.ty.ui_compact)
-                                .color(k.c.text_faint),
-                        )
-                })),
-        )
-        .child(el().grow(1.0))
-        .child(Divider::horizontal().build(&k))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    Switch::new(state.sidebar_frosted)
-                        .label("侧栏系统磨砂")
-                        .on_toggle(|s: &mut DesktopState| {
-                            s.sidebar_frosted = !s.sidebar_frosted;
-                        })
-                        .build(&k),
-                ),
-        );
-
-    let composer_pane = build_composer_pane::<DesktopState>(
-        &k,
-        &state.composer,
-        &mut layer,
-        |s| &mut s.composer,
-        DesktopState::focus_terminal,
-    );
-
-    let terminal_pane = build_terminal_pane::<DesktopState>(
-        &k,
-        &state.terminal,
-        |s| &mut s.terminal,
-        DesktopState::focus_terminal,
-    );
-
-    let body = row()
-        .key("workbench_root")
-        .w_full()
-        .h_full()
-        .fill(if state.sidebar_frosted {
-            Color::TRANSPARENT
-        } else {
-            k.c.bg_base
-        })
-        .child(sidebar)
-        .child(Divider::vertical().build(&k))
-        .child(composer_pane)
-        .child(Divider::vertical().build(&k))
-        .child(terminal_pane);
-
-    rune_kit::root(body, layer)
-}
+use crate::state::{DesktopState, HomeView, SettingsSection};
+use crate::ui::theme::ThemeMode;
+use crate::ui::view;
 
 fn scene_ime_preedit(s: &mut DesktopState) {
     s.composer.edit.replace_text("请帮我重构 ");
@@ -211,25 +44,161 @@ fn scene_mention_popup(s: &mut DesktopState) {
 
 fn scene_terminal_50k(s: &mut DesktopState) {
     s.composer.edit.focused = false;
-    s.terminal.focused = true;
-    s.terminal.run_50k_stress();
+    s.terminal_drawer_open = true;
+    if let Some(term) = s.active_bottom_terminal_mut() {
+        term.focused = true;
+        term.run_50k_stress();
+    }
+}
+
+fn scene_new_thread(s: &mut DesktopState) {
+    s.home_view = HomeView::NewThread;
+    s.terminal_drawer_open = false;
+    s.workbench.open = false;
+}
+
+fn scene_new_thread_narrow(s: &mut DesktopState) {
+    s.home_view = HomeView::NewThread;
+    s.sidebar_open = true;
+    s.workbench.open = true;
+    s.terminal_drawer_open = true;
+    let _ = s.open_new_workbench_terminal();
+}
+
+fn scene_single_tab_new_thread(s: &mut DesktopState) {
+    s.home_view = HomeView::NewThread;
+    s.sidebar_open = true;
+    s.workbench.open = true;
+    s.terminal_drawer_open = false;
+    s.composer.edit.replace_text("为核心状态机补充单元与回归测试");
+    s.composer.edit.set_caret(s.composer.edit.text.len());
+    s.composer.edit.focused = true;
+    // Leave ONLY the single Files tab open to verify compact non-stretched tab + adjacent `+`.
+    let to_close: Vec<String> = s
+        .workbench
+        .tabs
+        .iter()
+        .filter(|t| t.id != "tab:files")
+        .map(|t| t.id.clone())
+        .collect();
+    for id in to_close {
+        s.workbench.close_tab(&id);
+    }
+    s.workbench.select_tab("tab:files");
+}
+
+fn scene_workbench_terminal(s: &mut DesktopState) {
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.workbench.open = true;
+    s.terminal_drawer_open = true;
+    let _ = s.open_new_workbench_terminal();
+}
+
+fn scene_workbench_empty(s: &mut DesktopState) {
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.workbench.open = true;
+    let ids: Vec<String> = s.workbench.tabs.iter().map(|t| t.id.clone()).collect();
+    for id in ids {
+        s.workbench.close_tab(&id);
+    }
+}
+
+fn scene_workbench_code_and_checkpoints(s: &mut DesktopState) {
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.workbench.open = true;
+    s.workbench.files.select_file("Cargo.toml");
+    s.workbench.select_tab("tab:files");
+}
+
+fn scene_thread_details_and_bottom_tabs(s: &mut DesktopState) {
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.thread_details_open = true;
+    s.terminal_drawer_open = true;
+    let _ = s.open_new_bottom_terminal();
+}
+
+fn scene_workbench_closed(s: &mut DesktopState) {
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.workbench.open = false;
+    s.workbench.maximized = false;
+    s.terminal_drawer_open = false;
+}
+
+fn scene_workbench_maximized(s: &mut DesktopState) {
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.workbench.open = true;
+    s.workbench.maximized = true;
+    s.workbench.select_tab("tab:files");
+}
+
+fn scene_settings(s: &mut DesktopState) {
+    s.open_settings(SettingsSection::Agents);
+}
+
+fn scene_dark_diff(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Dark;
+    for tab in &mut s.bottom_terminals {
+        tab.terminal.set_light_theme(false);
+    }
+    for term in s.workbench.terminals.values_mut() {
+        term.set_light_theme(false);
+    }
+    s.workbench.open = true;
+    s.workbench.select_tab("tab:diff");
+}
+
+fn scene_command_palette(s: &mut DesktopState) {
+    s.palette.open = true;
+    s.palette.query.focused = true;
 }
 
 fn main() {
     let mut spec = AppSpec::<DesktopState>::new(
-        "Pigcode — M0 Gate PoC",
-        (1280.0, 760.0),
+        "Pigcode",
+        (1360.0, 860.0),
         DesktopState::default,
         view,
     );
+    spec.min_size = Some((960.0, 620.0));
     spec.scenes = &[
         ("ime-preedit", scene_ime_preedit),
         ("mention-popup", scene_mention_popup),
         ("terminal-50k", scene_terminal_50k),
+        ("new-thread", scene_new_thread),
+        ("new-thread-narrow", scene_new_thread_narrow),
+        ("single-tab-new-thread", scene_single_tab_new_thread),
+        ("workbench-terminal", scene_workbench_terminal),
+        ("workbench-empty", scene_workbench_empty),
+        ("workbench-code", scene_workbench_code_and_checkpoints),
+        ("thread-details", scene_thread_details_and_bottom_tabs),
+        ("workbench-closed", scene_workbench_closed),
+        ("workbench-maximized", scene_workbench_maximized),
+        ("settings", scene_settings),
+        ("dark-diff", scene_dark_diff),
+        ("command-palette", scene_command_palette),
     ];
-    spec.poll = Some(|s: &mut DesktopState, _now, _tx| s.terminal.poll_updates());
+    spec.poll = Some(|s: &mut DesktopState, _now, _tx| s.poll_terminals());
 
-    let app = App::new(spec).on_ime(DesktopState::on_ime);
+    let mut app = App::new(spec)
+        .titlebar(Titlebar::new(40.0).traffic_lights(14.0, 14.0))
+        .color_scheme(ColorScheme::Light)
+        .on_focus(|s: &mut DesktopState, focused, _tx| {
+            s.window_focused = focused;
+        })
+        .on_ime(DesktopState::on_ime);
+
+    // Enable native transparent window surface on macOS (for `NSVisualEffectView(.sidebar)`)
+    // and Windows 11 (for `WindowBackdrop::Mica`).
+    if cfg!(target_os = "macos") || cfg!(target_os = "windows") {
+        app = app.window_options(WindowOptions {
+            transparent: true,
+            ..Default::default()
+        });
+    }
+    if cfg!(target_os = "windows") {
+        app = app.window_backdrop(WindowBackdrop::Mica);
+    }
+
     let handle = app.handle();
     let wake_handle = handle.clone();
 
@@ -237,9 +206,13 @@ fn main() {
         let wh = wake_handle.clone();
         handle.update(move |s, _tx| {
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wh.wake());
-            match s.terminal.attach_live_pty(wake_cb) {
-                Ok(()) => s.pty_status = "本机 PTY 已就绪".into(),
-                Err(err) => s.pty_status = format!("PTY 启动失败: {err}"),
+            s.wake_cb = Some(Arc::clone(&wake_cb));
+            let cwd = s.workbench.files.root.clone();
+            if let Some(term) = s.active_bottom_terminal_mut() {
+                match term.attach_live_pty(Some(&cwd), wake_cb) {
+                    Ok(()) => s.pty_status = "本机 PTY 已就绪".into(),
+                    Err(err) => s.pty_status = format!("PTY 启动失败: {err}"),
+                }
             }
         });
     })
@@ -249,7 +222,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+    use crate::state::{
+        MAIN_MIN_W, PaletteFilter, PrimaryNav, RAIL_COLLAPSED_W, RAIL_EXPANDED_W,
+        SIDEBAR_DEFAULT_W, WORKBENCH_DEFAULT_W, WorkbenchTab, WorkbenchTabKind,
+    };
+    use crate::ui::command_palette::{filtered_entries, handle_palette_key};
+    use rune::{Cursor, Env, Key, KeyEvent, Mods, Runtime, SystemMaterial};
 
     fn key(k: Key) -> KeyEvent {
         KeyEvent {
@@ -281,8 +259,14 @@ mod tests {
         rt.key(key(Key::Escape));
         rt.key(key(Key::Down));
         rt.frame(0.0);
-        assert_eq!(rt.state.composer.submit_count, 0, "Preedit Enter must never send message");
-        assert_eq!(rt.state.composer.popup_active, 0, "Preedit Down must not hijack popup selection");
+        assert_eq!(
+            rt.state.composer.submit_count, 0,
+            "Preedit Enter must never send message"
+        );
+        assert_eq!(
+            rt.state.composer.popup_active, 0,
+            "Preedit Down must not hijack popup selection"
+        );
 
         // Commit Chinese text via IME.
         rt.ime(Ime::Commit("中文".into()));
@@ -303,7 +287,10 @@ mod tests {
         rt.key(key(Key::Down));
         rt.key(key(Key::Enter));
         rt.frame(0.0);
-        assert_eq!(rt.state.composer.submit_count, 0, "Enter on popup chooses candidate, not submit");
+        assert_eq!(
+            rt.state.composer.submit_count, 0,
+            "Enter on popup chooses candidate, not submit"
+        );
         assert_eq!(rt.state.composer.edit.pills().count(), 1);
 
         // Shift+Enter inserts newline without submitting.
@@ -337,34 +324,50 @@ mod tests {
         assert!(rt.find("terminal_surface").is_some());
         assert!(rt.find("terminal_grid").is_some());
         assert!(
-            rt.state.terminal.resize_count >= 1,
+            rt.state
+                .active_bottom_terminal()
+                .expect("bottom terminal")
+                .resize_count
+                >= 1,
             "on_layout should fit terminal to pane size"
         );
-        let initial_size = rt.state.terminal.size;
+        let initial_size = rt.state.active_bottom_terminal().expect("bottom terminal").size;
 
         // Shrink window and confirm terminal cols/rows shrink cleanly without grid_el blocking flex shrink.
         rt.set_viewport((960.0, 600.0), 2.0);
         rt.frame(2.0 / 60.0);
         rt.frame(3.0 / 60.0);
+        let shrunk_size = rt.state.active_bottom_terminal().expect("bottom terminal").size;
         assert!(
-            rt.state.terminal.size.cols < initial_size.cols
-                && rt.state.terminal.size.rows < initial_size.rows,
+            shrunk_size.cols < initial_size.cols && shrunk_size.rows < initial_size.rows,
             "expected terminal to shrink from {:?}, got {:?}",
             initial_size,
-            rt.state.terminal.size
+            shrunk_size
         );
 
         // Trigger 50k throughput burst and verify grid renders cleanly with row-level reuse on next frame.
-        rt.update(|s, _| s.terminal.run_50k_stress());
+        rt.update(|s, _| s.active_bottom_terminal_mut().expect("term").run_50k_stress());
         rt.frame(4.0 / 60.0);
-        assert!(rt.state.terminal.snapshot.history_lines > 1000);
-        let misses_after_burst = rt.state.terminal.cache_misses;
+        assert!(
+            rt.state
+                .active_bottom_terminal()
+                .expect("term")
+                .snapshot
+                .history_lines
+                > 1000
+        );
+        let misses_after_burst = rt.state.active_bottom_terminal().expect("term").cache_misses;
         assert!(misses_after_burst > 0);
 
         // Rebuilding with no new bytes hits 100% of cached Rc<GridRow> rows.
-        rt.update(|s, _| s.terminal.rebuild_grid_rows());
-        assert_eq!(rt.state.terminal.cache_misses, 0);
-        assert_eq!(rt.state.terminal.cache_hits, rt.state.terminal.snapshot.rows);
+        rt.update(|s, _| {
+            s.active_bottom_terminal_mut()
+                .expect("term")
+                .rebuild_grid_rows()
+        });
+        let term = rt.state.active_bottom_terminal().expect("term");
+        assert_eq!(term.cache_misses, 0);
+        assert_eq!(term.cache_hits, term.snapshot.rows);
 
         // Focus terminal and send Ctrl+C and Escape.
         rt.update(|s, tx| s.focus_terminal(tx));
@@ -378,22 +381,653 @@ mod tests {
         });
         rt.key(key(Key::Escape));
         rt.frame(6.0 / 60.0);
-        assert!(rt.state.terminal.sent_bytes_log.iter().any(|b| b == &[0x03]));
-        assert!(rt.state.terminal.sent_bytes_log.iter().any(|b| b == &[0x1b]));
+        let term = rt.state.active_bottom_terminal().expect("term");
+        assert!(term.sent_bytes_log.iter().any(|b| b == &[0x03]));
+        assert!(term.sent_bytes_log.iter().any(|b| b == &[0x1b]));
 
         // Verify CJK selection extraction works cleanly on the rendered grid.
         rt.update(|s, _| {
-            if let terminal_view::TerminalBackend::InMemory(emu) = &mut s.terminal.backend {
+            let t = s.active_bottom_terminal_mut().expect("term");
+            if let terminal_view::TerminalBackend::InMemory(emu) = &mut t.backend {
                 emu.feed("\x1b[2J\x1b[H你好世界 Rust\r\n".as_bytes());
             }
-            s.terminal.refresh_snapshot();
-            s.terminal.selection_anchor = Some((0, 0));
-            s.terminal.selection_head = Some((0, 12));
-            s.terminal.rebuild_grid_rows();
+            t.refresh_snapshot();
+            t.selection_anchor = Some((0, 0));
+            t.selection_head = Some((0, 12));
+            t.rebuild_grid_rows();
         });
         assert_eq!(
-            rt.state.terminal.selected_text().as_deref(),
+            rt.state
+                .active_bottom_terminal()
+                .expect("term")
+                .selected_text()
+                .as_deref(),
             Some("你好世界 Rust")
         );
+    }
+
+    #[test]
+    fn m2_primary_rail_only_has_home_and_settings_and_snaps_cleanly() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+
+        assert!(rt.find("rail-nav-home").is_some());
+        assert!(rt.find("rail-nav-settings").is_some());
+        assert!(rt.find("topbar-search-pill").is_some());
+        assert!(rt.find("unified-content-container").is_some());
+
+        rt.update(|s, _| {
+            s.rail_width = 130.0;
+            s.snap_rail_after_drag();
+        });
+        assert_eq!(rt.state.rail_width, RAIL_EXPANDED_W);
+        assert!(rt.state.rail_is_expanded());
+
+        rt.update(|s, _| {
+            s.rail_width = 80.0;
+            s.snap_rail_after_drag();
+        });
+        assert_eq!(rt.state.rail_width, RAIL_COLLAPSED_W);
+        assert!(!rt.state.rail_is_expanded());
+    }
+
+    #[test]
+    fn m2_new_thread_fits_inside_center_column_with_sidebar_and_workbench_open() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1280.0, 760.0), env);
+        rt.frame(0.0);
+
+        // Simulate clicking "新会话" in sidebar while BOTH sidebar & workbench & terminal are open.
+        let (nx, ny) = rt.find("sidebar-new-thread").expect("sidebar-new-thread button");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(0.0);
+        assert_eq!(rt.state.home_view, HomeView::NewThread);
+
+        let (main_rect, _) = rt.presented("home-main-column").expect("home-main-column");
+        let (frame_rect, _) = rt
+            .presented("new-thread-composer-frame")
+            .expect("new-thread-composer-frame");
+        let (send_rect, _) = rt.presented("composer-send-btn").expect("composer-send-btn");
+
+        assert!(
+            frame_rect[0] >= main_rect[0] - 0.5,
+            "composer left {} overflowed past main column left {}",
+            frame_rect[0],
+            main_rect[0]
+        );
+        assert!(
+            frame_rect[0] + frame_rect[2] <= main_rect[0] + main_rect[2] + 0.5,
+            "composer right {} overflowed past main column right {}",
+            frame_rect[0] + frame_rect[2],
+            main_rect[0] + main_rect[2]
+        );
+        assert!(
+            send_rect[0] + send_rect[2] <= frame_rect[0] + frame_rect[2] + 0.5,
+            "send button right {} clipped outside composer frame right {}",
+            send_rect[0] + send_rect[2],
+            frame_rect[0] + frame_rect[2]
+        );
+    }
+
+    #[test]
+    fn m2_splitters_drag_sidebar_workbench_and_terminal_within_bounds() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // Drag sidebar splitter right by +60pt.
+        let (sx, sy) = rt
+            .find("sidebar-splitter-handle")
+            .expect("sidebar-splitter-handle");
+        rt.pointer_down(sx, sy);
+        rt.frame(0.0);
+        rt.pointer_move(sx + 60.0, sy);
+        rt.frame(0.0);
+        rt.pointer_up(sx + 60.0, sy);
+        rt.frame(0.0);
+        assert!(
+            (rt.state.sidebar_width - (SIDEBAR_DEFAULT_W + 60.0)).abs() < 2.0,
+            "expected sidebar_width ~{}, got {}",
+            SIDEBAR_DEFAULT_W + 60.0,
+            rt.state.sidebar_width
+        );
+
+        // Drag workbench splitter left by -70pt (widens right workbench by +70pt).
+        let (wx, wy) = rt
+            .find("workbench-splitter-handle")
+            .expect("workbench-splitter-handle");
+        rt.pointer_down(wx, wy);
+        rt.frame(0.0);
+        rt.pointer_move(wx - 70.0, wy);
+        rt.frame(0.0);
+        rt.pointer_up(wx - 70.0, wy);
+        rt.frame(0.0);
+        assert!(
+            (rt.state.workbench.width - (WORKBENCH_DEFAULT_W + 70.0)).abs() < 2.0,
+            "expected workbench.width ~{}, got {}",
+            WORKBENCH_DEFAULT_W + 70.0,
+            rt.state.workbench.width
+        );
+
+        // Extreme drag must still keep center pane >= MAIN_MIN_W.
+        rt.update(|s, _| s.set_workbench_width(2000.0));
+        rt.frame(0.0);
+        let (main_rect, _) = rt.presented("home-main-column").expect("home-main-column");
+        assert!(
+            main_rect[2] >= MAIN_MIN_W - 2.0,
+            "center pane crushed below MAIN_MIN_W: {}",
+            main_rect[2]
+        );
+
+        // Drag bottom terminal splitter up by -80pt (increases drawer fraction).
+        let before_frac = rt.state.terminal_drawer_frac;
+        let (tx, ty) = rt
+            .find("terminal-splitter-handle")
+            .expect("terminal-splitter-handle");
+        rt.pointer_down(tx, ty);
+        rt.frame(0.0);
+        rt.pointer_move(tx, ty - 80.0);
+        rt.frame(0.0);
+        rt.pointer_up(tx, ty - 80.0);
+        rt.frame(0.0);
+        assert!(
+            rt.state.terminal_drawer_frac > before_frac + 0.05,
+            "expected terminal_drawer_frac to increase from {before_frac}, got {}",
+            rt.state.terminal_drawer_frac
+        );
+    }
+
+    #[test]
+    fn m2_terminal_collapse_and_expand_stays_locked_to_composer_every_frame() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // Click the thread-header terminal toggle button to collapse.
+        let (bx, by) = rt
+            .find("panel-terminal-toggle")
+            .expect("panel-terminal-toggle");
+        let stack = rt.elements_at(bx, by);
+        rt.pointer_move(bx, by);
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.state.terminal_drawer_open,
+            "click at ({bx}, {by}) did not toggle terminal; stack={stack:?}"
+        );
+
+        let mut saw_mid_frame = false;
+        for step in 0..40 {
+            rt.frame(1.0 / 60.0);
+            let (body_r, _) = rt.presented("active-thread-body").expect("active-thread-body");
+            let (dock_r, _) = rt.presented("thread-composer-dock").expect("thread-composer-dock");
+            let (term_r, _) = rt.presented("terminal-drawer").expect("terminal-drawer");
+            if term_r[3] > 10.0 && term_r[3] < 160.0 {
+                saw_mid_frame = true;
+            }
+            let body_bottom = body_r[1] + body_r[3];
+            let dock_bottom = dock_r[1] + dock_r[3];
+            assert!(
+                (term_r[1] - body_bottom).abs() <= 2.0,
+                "collapse frame {step}: body_bottom={body_bottom}, term_top={}",
+                term_r[1]
+            );
+            assert!(
+                (term_r[1] - dock_bottom).abs() <= 2.0,
+                "collapse frame {step}: composer_dock_bottom={dock_bottom}, term_top={}",
+                term_r[1]
+            );
+        }
+        assert!(saw_mid_frame, "expected smooth intermediate collapse animation frames");
+
+        // Click the real topbar terminal toggle button again to expand.
+        rt.pointer_move(bx, by);
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.terminal_drawer_open);
+
+        let mut saw_expand_mid = false;
+        for step in 0..40 {
+            rt.frame(1.0 / 60.0);
+            let (body_r, _) = rt.presented("active-thread-body").expect("active-thread-body");
+            let (dock_r, _) = rt.presented("thread-composer-dock").expect("thread-composer-dock");
+            let (term_r, _) = rt.presented("terminal-drawer").expect("terminal-drawer");
+            if term_r[3] > 10.0 && term_r[3] < 160.0 {
+                saw_expand_mid = true;
+            }
+            let body_bottom = body_r[1] + body_r[3];
+            let dock_bottom = dock_r[1] + dock_r[3];
+            assert!(
+                (term_r[1] - body_bottom).abs() <= 2.0,
+                "expand frame {step}: body_bottom={body_bottom}, term_top={}",
+                term_r[1]
+            );
+            assert!(
+                (term_r[1] - dock_bottom).abs() <= 2.0,
+                "expand frame {step}: composer_dock_bottom={dock_bottom}, term_top={}",
+                term_r[1]
+            );
+        }
+        assert!(saw_expand_mid, "expected smooth intermediate expand animation frames");
+    }
+
+    #[test]
+    fn m2_frosted_chrome_registers_light_popover_material_and_omits_sidebar_host_footer() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+
+        if cfg!(target_os = "macos") {
+            let mats = rt.system_materials();
+            assert!(
+                mats.iter().any(|m| m.material == SystemMaterial::Popover),
+                "expected lighter SystemMaterial::Popover on frosted outer ring, got {mats:?}"
+            );
+        }
+
+        // Duplicate collapse button inside workbench and host footer in sidebar must both be gone.
+        assert!(rt.find("workbench-collapse-btn").is_none());
+        assert!(rt.find("sidebar-host-footer").is_none());
+
+        rt.update(|s, _| s.frosted_chrome = false);
+        rt.frame(0.0);
+        assert!(rt.system_materials().is_empty());
+    }
+
+    #[test]
+    fn m2_bottom_terminal_drawer_multi_tab_new_close_and_reopen_matches_electron() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.bottom_terminals.len(), 1);
+        assert_eq!(rt.state.workbench.tabs.len(), 3);
+
+        // Clicking `+` inside the bottom terminal drawer creates a second tab IN the bottom drawer
+        // (NOT in the right workbench), with deduplicated folder title `pigcode (2)`.
+        let (px, py) = rt
+            .find("terminal-drawer-new-tab")
+            .expect("terminal-drawer-new-tab");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert_eq!(rt.state.bottom_terminals.len(), 2);
+        assert_eq!(rt.state.workbench.tabs.len(), 3);
+        let titles = rt.state.bottom_terminal_titles();
+        assert_eq!(titles.len(), 2);
+        assert!(
+            titles[1].ends_with("(2)"),
+            "expected deduplicated second title ending with (2), got {titles:?}"
+        );
+
+        // Closing all bottom terminal tabs collapses the drawer; reopening spawns a fresh tab.
+        let seqs: Vec<usize> = rt.state.bottom_terminals.iter().map(|t| t.seq).collect();
+        rt.update(|s, _| {
+            for seq in seqs {
+                s.close_bottom_terminal(seq);
+            }
+        });
+        assert!(!rt.state.terminal_drawer_open);
+        assert!(rt.state.bottom_terminals.is_empty());
+
+        rt.update(|s, _| s.toggle_terminal_drawer());
+        assert!(rt.state.terminal_drawer_open);
+        assert_eq!(rt.state.bottom_terminals.len(), 1);
+    }
+
+    #[test]
+    fn m2_sidebar_project_collapse_menu_and_thread_header_details_work() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // Clicking a project row collapses and re-expands its thread list.
+        assert!(rt.find("thread-row-th_showcase").is_some());
+        let (px, py) = rt.find("proj-row-proj_pigcode").expect("proj-row-proj_pigcode");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert!(!rt.state.expanded_projects.contains("proj_pigcode"));
+        assert!(rt.find("thread-row-th_showcase").is_none());
+
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert!(rt.state.expanded_projects.contains("proj_pigcode"));
+        assert!(rt.find("thread-row-th_showcase").is_some());
+
+        // Thread header has compact main tab + details toggle popover (no legacy "已就绪" status).
+        assert!(rt.find("thread-tab-main").is_some());
+        let (dx, dy) = rt
+            .find("thread-details-toggle")
+            .expect("thread-details-toggle");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        assert!(rt.state.thread_details_open);
+        assert!(rt.find("thread-details-card").is_some());
+    }
+
+    #[test]
+    fn m2_panel_layout_controls_relocate_maximize_and_use_trailing_tab_close() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // Panel toggles no longer live in the outer window titlebar.
+        assert!(rt.find("topbar-terminal-toggle").is_none());
+        assert!(rt.find("topbar-workbench-toggle").is_none());
+
+        // When workbench is open: main header has terminal toggle only; workbench bar has maximize + right toggle.
+        assert!(rt.find("panel-terminal-toggle").is_some());
+        assert!(rt.find("panel-right-toggle").is_none());
+        assert!(rt.find("workbench-maximize-btn").is_some());
+        assert!(rt.find("workbench-right-toggle").is_some());
+
+        // Right workbench active tab close button sits on the TRAILING (right) side, unified with bottom terminal.
+        let (tab_r, _) = rt.presented("wb-tab-tab:files").expect("wb-tab-tab:files");
+        let (close_r, _) = rt
+            .presented("wb-tab-close-tab:files")
+            .expect("wb-tab-close-tab:files");
+        assert!(
+            close_r[0] > tab_r[0] + tab_r[2] * 0.5,
+            "close button ({close_r:?}) should sit at trailing right of tab ({tab_r:?})"
+        );
+
+        // Clicking maximize hides main pane & workbench splitter and expands workbench full width.
+        let (before_wb, _) = rt.presented("right-workbench").expect("right-workbench");
+        let (mx, my) = rt
+            .find("workbench-maximize-btn")
+            .expect("workbench-maximize-btn");
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        for _ in 0..35 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.workbench.maximized);
+        assert!(rt.find("home-main-column").is_none());
+        assert!(rt.find("workbench-splitter-handle").is_none());
+        let (max_wb, _) = rt.presented("right-workbench").expect("maximized workbench");
+        assert!(
+            max_wb[2] > before_wb[2] + 300.0,
+            "expected maximized workbench width ({}) > docked width ({}) + 300",
+            max_wb[2],
+            before_wb[2]
+        );
+
+        // Clicking workbench-right-toggle closes workbench, resets maximize, and moves right toggle into main header.
+        let (rx, ry) = rt
+            .find("workbench-right-toggle")
+            .expect("workbench-right-toggle");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+        assert!(!rt.state.workbench.open);
+        assert!(!rt.state.workbench.maximized);
+        assert!(rt.find("home-main-column").is_some());
+        assert!(rt.find("panel-right-toggle").is_some());
+
+        // Clicking panel-right-toggle in main header re-opens workbench cleanly.
+        let (ox, oy) = rt.find("panel-right-toggle").expect("panel-right-toggle");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(0.0);
+        assert!(rt.state.workbench.open);
+        assert!(rt.find("panel-right-toggle").is_none());
+        assert!(rt.find("workbench-right-toggle").is_some());
+    }
+
+    #[test]
+    fn m2_workbench_multi_tab_preview_close_and_reopen_stack() {
+        let mut state = DesktopState::default();
+        assert_eq!(state.workbench.tabs.len(), 3);
+
+        // Preview tab replaces existing preview tab instead of accumulating duplicates.
+        state.workbench.open_file_preview("Cargo.toml", false);
+        assert_eq!(state.workbench.tabs.len(), 3);
+        assert_eq!(
+            state.workbench.active_tab_id.as_deref(),
+            Some("tab:file:Cargo.toml")
+        );
+
+        // Promoting preview turns it into a pinned tab; next preview appends a new slot.
+        state.workbench.promote_preview("tab:file:Cargo.toml");
+        state.workbench.open_file_preview("src/index.ts", false);
+        assert_eq!(state.workbench.tabs.len(), 4);
+
+        // Closing pushes into recently_closed; reopen restores it cleanly.
+        state.workbench.close_tab("tab:diff");
+        assert_eq!(state.workbench.tabs.len(), 3);
+        assert_eq!(state.workbench.recently_closed.len(), 1);
+
+        state.reopen_last_closed_workbench_tab();
+        assert_eq!(state.workbench.tabs.len(), 4);
+        assert_eq!(state.workbench.active_tab_id.as_deref(), Some("tab:diff"));
+
+        // Opening multiple terminal instances creates unique tab ids and real TerminalViewState entries.
+        let seq1 = state.open_new_workbench_terminal();
+        let seq2 = state.open_new_workbench_terminal();
+        assert_ne!(seq1, seq2);
+        assert!(state.workbench.terminals.contains_key(&seq1));
+        assert!(state.workbench.terminals.contains_key(&seq2));
+        assert!(
+            state
+                .workbench
+                .tabs
+                .iter()
+                .filter(|t| matches!(t.kind, WorkbenchTabKind::Terminal(_)))
+                .count()
+                == 2
+        );
+
+        // Closing all tabs keeps workbench open on the empty SurfaceLauncher (matching Electron).
+        let ids: Vec<String> = state.workbench.tabs.iter().map(|t| t.id.clone()).collect();
+        for id in ids {
+            state.workbench.close_tab(&id);
+        }
+        assert!(state.workbench.open);
+        assert!(state.workbench.tabs.is_empty());
+        assert!(state.workbench.terminals.is_empty());
+        state.workbench.open_or_focus(WorkbenchTab {
+            id: "tab:files".into(),
+            kind: WorkbenchTabKind::Files,
+            title: "文件".into(),
+            badge: None,
+            closable: true,
+            preview: false,
+        });
+        assert!(state.workbench.open);
+        assert_eq!(state.workbench.tabs.len(), 1);
+    }
+
+    #[test]
+    fn m2_splitter_hover_sets_resize_cursor_matching_left_rail() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        for (key, expected) in [
+            ("icon-rail-resize-grip", Cursor::ResizeEw),
+            ("sidebar-splitter-handle", Cursor::ResizeEw),
+            ("workbench-splitter-handle", Cursor::ResizeEw),
+            ("terminal-splitter-handle", Cursor::ResizeNs),
+        ] {
+            let (cx, cy) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_move(cx, cy);
+            rt.frame(0.0);
+            assert_eq!(
+                rt.cursor(),
+                expected,
+                "hovering center of {key} at ({cx}, {cy}) should set {expected:?}"
+            );
+            // Also verify +/- 2.5pt offset inside the unoccluded 9px grip zone for splitters.
+            if key != "icon-rail-resize-grip" {
+                let (ox, oy) = if expected == Cursor::ResizeEw {
+                    (cx + 2.5, cy)
+                } else {
+                    (cx, cy + 2.5)
+                };
+                rt.pointer_move(ox, oy);
+                rt.frame(0.0);
+                assert_eq!(
+                    rt.cursor(),
+                    expected,
+                    "hovering offset of {key} at ({ox}, {oy}) should remain {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn m2_workbench_single_tab_stays_compact_with_adjacent_add_button() {
+        let env = Env::new(false, 2.0);
+        let mut state = DesktopState::default();
+        scene_single_tab_new_thread(&mut state);
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let (tab_r, _) = rt.presented("wb-tab-tab:files").expect("wb-tab-tab:files");
+        let (add_r, _) = rt
+            .presented("workbench-add-tab-btn")
+            .expect("workbench-add-tab-btn");
+        let (bar_r, _) = rt.presented("workbench-top-bar").expect("workbench-top-bar");
+
+        assert!(
+            tab_r[2] <= 172.0,
+            "single tab must stay compact (<= 172pt), got width={}",
+            tab_r[2]
+        );
+        let tab_right = tab_r[0] + tab_r[2];
+        assert!(
+            (add_r[0] - tab_right).abs() < 16.0,
+            "+ button ({}) must sit immediately next to single tab right ({tab_right})",
+            add_r[0]
+        );
+        assert!(
+            add_r[0] + add_r[2] <= bar_r[0] + bar_r[2] + 0.5,
+            "+ button must remain inside top bar"
+        );
+
+        // Open 6 more terminal tabs to force horizontal overflow; `+` must stay inside top bar.
+        rt.update(|s, _| {
+            for _ in 0..6 {
+                let _ = s.open_new_workbench_terminal();
+            }
+        });
+        rt.frame(0.0);
+        let (add_r_many, _) = rt
+            .presented("workbench-add-tab-btn")
+            .expect("workbench-add-tab-btn after overflow");
+        assert!(
+            add_r_many[0] + add_r_many[2] <= bar_r[0] + bar_r[2] + 0.5,
+            "+ button clipped past workbench top bar on tab overflow: {add_r_many:?} vs {bar_r:?}"
+        );
+    }
+
+    #[test]
+    fn m2_real_files_viewer_and_workbench_terminal_render_cleanly() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // Real workspace directory entries are loaded from disk.
+        let rows = rt.state.workbench.files.visible_tree_rows();
+        assert!(
+            rows.iter().any(|(e, _)| e.name == "Cargo.toml"),
+            "expected real workspace Cargo.toml in tree, got {rows:?}"
+        );
+        assert!(rt.find("wb-files-toolbar").is_some());
+        assert!(rt.find("wb-file-explorer").is_some());
+
+        // Select Cargo.toml and confirm real file contents load into the code viewer.
+        rt.update(|s, _| s.workbench.files.select_file("Cargo.toml"));
+        rt.frame(0.0);
+        let loaded = rt
+            .state
+            .workbench
+            .files
+            .loaded_file("Cargo.toml")
+            .expect("Cargo.toml loaded");
+        assert!(!loaded.lines.is_empty());
+        assert!(loaded.content.contains("[workspace]"));
+        assert!(rt.find("wb-file-viewer-code-Cargo.toml").is_some());
+
+        // Open a real GPU terminal tab in the right workbench and verify its surface & grid mount.
+        let mut seq = 0;
+        rt.update(|s, _| {
+            seq = s.open_new_workbench_terminal();
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&format!("wb_terminal_surface_{seq}")).is_some());
+        assert!(rt.find(&format!("wb_terminal_grid_{seq}")).is_some());
+
+        // Closing all tabs renders the empty SurfaceLauncher cleanly.
+        rt.update(|s, _| {
+            let ids: Vec<String> = s.workbench.tabs.iter().map(|t| t.id.clone()).collect();
+            for id in ids {
+                s.workbench.close_tab(&id);
+            }
+        });
+        rt.frame(0.0);
+        assert!(rt.find("wb-empty-launcher").is_some());
+    }
+
+    #[test]
+    fn m2_views_and_command_palette_render_across_light_dark_and_settings() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+
+        // Switch to New Thread empty state.
+        rt.update(|s, tx| s.open_new_thread(tx));
+        rt.frame(0.1);
+        assert!(rt.find("new-thread-composer-frame").is_some());
+        assert!(rt.find("composer_box").is_some());
+
+        // Switch to Settings -> Appearance & RemoteHosts & Agents.
+        rt.update(|s, _| s.open_settings(SettingsSection::Appearance));
+        rt.frame(0.2);
+        assert_eq!(rt.state.nav, PrimaryNav::Settings);
+        assert!(rt.find("settings-appearance-card").is_some());
+
+        rt.update(|s, _| s.settings.section = SettingsSection::RemoteHosts);
+        rt.frame(0.3);
+        assert!(rt.find("settings-pairing-card").is_some());
+
+        rt.update(|s, _| {
+            s.settings.section = SettingsSection::Agents;
+            s.theme_mode = ThemeMode::Dark;
+        });
+        rt.frame(0.4);
+        assert!(rt.find("settings-agents-card").is_some());
+
+        // Open Command Palette, filter via Tab + query, execute action.
+        rt.update(|s, tx| s.open_command_palette(tx));
+        rt.frame(0.5);
+        assert!(rt.find("command-palette-card").is_some());
+        assert!(!filtered_entries(&rt.state).is_empty());
+
+        rt.update(|s, tx| {
+            let _ = handle_palette_key(s, &key(Key::Tab), tx);
+        });
+        assert_eq!(rt.state.palette.filter, PaletteFilter::Threads);
+
+        rt.update(|s, tx| {
+            let _ = handle_palette_key(s, &key(Key::Escape), tx);
+        });
+        assert!(!rt.state.palette.open);
     }
 }

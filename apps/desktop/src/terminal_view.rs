@@ -3,6 +3,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -12,8 +13,8 @@ use pigcode_terminal::{
     encode_special_key,
 };
 use rune::tok::TextStyle;
-use rune::{Color, Drag, El, GridRow, Ime, Key, KeyEvent, Phase, Span, Tx, WheelEvent, col, el, grid, row, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
+use rune::{Color, Drag, El, GridRow, Ime, Key, KeyEvent, Phase, Span, Tx, WheelEvent, col, el, grid, text};
+use rune_kit::Kit;
 
 const FONT_SIZE: f32 = 13.0;
 const FALLBACK_CELL_W: f32 = 7.8;
@@ -68,7 +69,10 @@ pub enum TerminalBackend {
 
 pub struct TerminalViewState {
     pub backend: TerminalBackend,
+    pub shell_name: String,
+    pub cwd_name: String,
     pub focused: bool,
+    pub light_theme: bool,
     pub size: TerminalSize,
     pub cell_w: f32,
     pub snapshot: TerminalSnapshot,
@@ -97,7 +101,10 @@ impl Default for TerminalViewState {
         let last_generation = snapshot.generation;
         let mut state = Self {
             backend: TerminalBackend::InMemory(Box::new(emu)),
+            shell_name: String::new(),
+            cwd_name: "pigcode".into(),
             focused: false,
+            light_theme: true,
             size,
             cell_w,
             snapshot,
@@ -121,13 +128,21 @@ impl Default for TerminalViewState {
 }
 
 impl TerminalViewState {
-    pub fn attach_live_pty(&mut self, on_output: Arc<dyn Fn() + Send + Sync>) -> Result<(), String> {
-        let pty = PtySession::spawn_shell_with_wake(self.size, Some(on_output))
+    pub fn attach_live_pty(
+        &mut self,
+        cwd: Option<&Path>,
+        on_output: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(), String> {
+        let pty = PtySession::spawn_shell_in_dir_with_wake(self.size, cwd, Some(on_output))
             .map_err(|err| err.to_string())?;
-        // Run an initial UTF-8 CJK + ANSI greeting so the terminal opens with immediate visual confirmation.
-        drop(pty.write_bytes(
-            b"printf '\\033[1;36mPigcode PTY Ready\\033[0m | \\033[32m\xe4\xb8\xad\xe6\x96\x87\xe5\xae\xbd\xe5\xad\x97\xe7\xac\xa6\xe5\xaf\xb9\xe9\xbd\x90 OK\\033[0m\\n'\r",
-        ));
+        self.shell_name = pty.shell_name().to_owned();
+        if let Some(name) = cwd
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+        {
+            self.cwd_name = name.to_owned();
+        }
         self.snapshot = pty.snapshot();
         self.last_generation = self.snapshot.generation;
         self.backend = TerminalBackend::LivePty(pty);
@@ -136,8 +151,8 @@ impl TerminalViewState {
         Ok(())
     }
 
-    pub fn is_live_pty(&self) -> bool {
-        matches!(self.backend, TerminalBackend::LivePty(_))
+    pub fn is_exited(&self) -> bool {
+        self.snapshot.exited
     }
 
     /// Poll backend for any newly produced PTY output; returns `true` only when the screen changed.
@@ -305,6 +320,10 @@ impl TerminalViewState {
     }
 
     pub fn handle_layout(&mut self, rect: [f32; 4]) {
+        // Ignore collapsed or mid-collapse zero-height rects so closing the drawer never shrinks PTY rows.
+        if rect[2] < 48.0 || rect[3] < 40.0 {
+            return;
+        }
         let cell_w = measure_cell_width();
         self.cell_w = cell_w;
         let inner_w = (rect[2] - 2.0 * PAD).max(cell_w * 10.0);
@@ -418,25 +437,52 @@ impl TerminalViewState {
         self.built_rows.clone()
     }
 
+    pub fn set_light_theme(&mut self, light: bool) {
+        if self.light_theme != light {
+            self.light_theme = light;
+            self.cached_rows.clear();
+            self.rebuild_grid_rows();
+        }
+    }
+
     /// Rebuilds only rows whose hash changed, reusing cached `Rc<GridRow>` for untouched lines.
     pub fn rebuild_grid_rows(&mut self) {
         let started = Instant::now();
         let style = TextStyle::new(FONT_SIZE, 400.0).mono().lh(CELL_H);
         let default_fg = self.snapshot.default_fg;
         let default_bg = self.snapshot.default_bg;
+        let light_theme = self.light_theme;
         let cursor = self.snapshot.cursor;
         let show_cursor = cursor.visible && self.snapshot.display_offset == 0;
-        let cursor_color = Color {
-            r: 0.25,
-            g: 0.65,
-            b: 1.0,
-            a: if self.focused { 0.85 } else { 0.35 },
+        let cursor_color = if light_theme {
+            Color {
+                r: 0.02,
+                g: 0.02,
+                b: 0.02,
+                a: if self.focused { 0.45 } else { 0.18 },
+            }
+        } else {
+            Color {
+                r: 0.85,
+                g: 0.85,
+                b: 0.88,
+                a: if self.focused { 0.55 } else { 0.22 },
+            }
         };
-        let sel_color = Color {
-            r: 0.20,
-            g: 0.45,
-            b: 0.90,
-            a: 0.40,
+        let sel_color = if light_theme {
+            Color {
+                r: 0.02,
+                g: 0.02,
+                b: 0.02,
+                a: 0.12,
+            }
+        } else {
+            Color {
+                r: 0.85,
+                g: 0.85,
+                b: 0.88,
+                a: 0.20,
+            }
         };
 
         let mut next_cache = Vec::with_capacity(self.snapshot.lines.len());
@@ -447,7 +493,7 @@ impl TerminalViewState {
         for (row_idx, line) in self.snapshot.lines.iter().enumerate() {
             let sel = self.selection_bounds_for_row(row_idx);
             let cursor_col = (show_cursor && cursor.row == row_idx).then_some(cursor.col as u16);
-            let hash = hash_row(line, sel, cursor_col, self.focused);
+            let hash = hash_row(line, sel, cursor_col, self.focused, light_theme);
 
             if let Some(prev) = self.cached_rows.get(row_idx)
                 && prev.hash == hash
@@ -467,6 +513,7 @@ impl TerminalViewState {
                 style,
                 default_fg,
                 default_bg,
+                light_theme,
                 sel,
                 sel_color,
                 cursor_col,
@@ -489,11 +536,13 @@ fn hash_row(
     sel: Option<(u16, u16)>,
     cursor_col: Option<u16>,
     focused: bool,
+    light_theme: bool,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     sel.hash(&mut h);
     cursor_col.hash(&mut h);
     focused.hash(&mut h);
+    light_theme.hash(&mut h);
     for cell in &line.cells {
         cell.ch.hash(&mut h);
         (cell.fg.r, cell.fg.g, cell.fg.b).hash(&mut h);
@@ -503,12 +552,39 @@ fn hash_row(
     h.finish()
 }
 
+fn resolve_fg(fg: Rgb, bg: Rgb, default_fg: Rgb, default_bg: Rgb, light_theme: bool) -> Color {
+    // When a terminal program draws an explicit cell background (e.g., Powerlevel10k/Starship
+    // prompt pill or tmux status bar), keep its authored foreground untouched for readability.
+    if !light_theme || bg != default_bg {
+        return rgb_to_rune(fg);
+    }
+    if fg == default_fg {
+        return rgb_to_rune(Rgb {
+            r: 0x26,
+            g: 0x26,
+            b: 0x26,
+        });
+    }
+    // Remap bright ANSI foregrounds so terminal output stays high-contrast on light `content_bg`.
+    let lum = 0.2126 * f32::from(fg.r) + 0.7152 * f32::from(fg.g) + 0.0722 * f32::from(fg.b);
+    if lum > 175.0 {
+        rgb_to_rune(Rgb {
+            r: (f32::from(fg.r) * 0.45) as u8,
+            g: (f32::from(fg.g) * 0.45) as u8,
+            b: (f32::from(fg.b) * 0.45) as u8,
+        })
+    } else {
+        rgb_to_rune(fg)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_grid_row(
     line: &TerminalRow,
     base_style: TextStyle,
     default_fg: Rgb,
     default_bg: Rgb,
+    light_theme: bool,
     sel: Option<(u16, u16)>,
     sel_color: Color,
     cursor_col: Option<u16>,
@@ -516,7 +592,7 @@ fn build_grid_row(
 ) -> GridRow {
     let mut narrow_text = String::with_capacity(line.cells.len());
     let mut spans: Vec<Span> = Vec::new();
-    let mut wide_cells: Vec<(u16, char, Rgb, bool, bool)> = Vec::new();
+    let mut wide_cells: Vec<(u16, char, Rgb, Rgb, bool, bool)> = Vec::new();
     let mut bg_runs: Vec<(u16, u16, Rgb)> = Vec::new();
 
     for (col_idx, cell) in line.cells.iter().enumerate() {
@@ -540,7 +616,7 @@ fn build_grid_row(
             // Leave a space in the narrow line so columns after this wide CJK char never drift;
             // the wide glyph itself is pinned at `col_u16` spanning 2 columns via `GridRow::cell`.
             narrow_text.push(' ');
-            wide_cells.push((col_u16, cell.ch, cell.fg, cell.bold, cell.italic));
+            wide_cells.push((col_u16, cell.ch, cell.fg, cell.bg, cell.bold, cell.italic));
             continue;
         }
 
@@ -548,9 +624,10 @@ fn build_grid_row(
         narrow_text.push(cell.ch);
         let end = narrow_text.len();
 
-        let needs_span = cell.fg != default_fg || cell.bold || cell.italic || cell.underline;
+        let needs_span =
+            light_theme || cell.fg != default_fg || cell.bold || cell.italic || cell.underline;
         if needs_span {
-            let color = rgb_to_rune(cell.fg);
+            let color = resolve_fg(cell.fg, cell.bg, default_fg, default_bg, light_theme);
             let mut span = Span::new(start, end).color(color);
             if cell.bold {
                 span = span.bold();
@@ -575,7 +652,7 @@ fn build_grid_row(
     if let Some(c) = cursor_col {
         row = row.fill(c, c + 1, cursor_color);
     }
-    for (col_u16, ch, fg, bold, italic) in wide_cells {
+    for (col_u16, ch, fg, bg, bold, italic) in wide_cells {
         let mut cell_style = if bold {
             TextStyle::new(FONT_SIZE, 600.0).mono().lh(CELL_H)
         } else {
@@ -584,110 +661,87 @@ fn build_grid_row(
         if italic {
             cell_style = cell_style.italic();
         }
-        row = row.cell(col_u16, 2, ch.to_string(), cell_style, rgb_to_rune(fg));
+        row = row.cell(
+            col_u16,
+            2,
+            ch.to_string(),
+            cell_style,
+            resolve_fg(fg, bg, default_fg, default_bg, light_theme),
+        );
     }
     row
 }
 
-pub fn build_terminal_pane<S: 'static>(
+/// Element key set for one embedded GPU terminal instance so bottom drawer & workbench
+/// terminal tabs never collide in Rune's node tree.
+#[derive(Debug, Clone)]
+pub struct TerminalSurfaceKeys {
+    pub surface: String,
+    pub grid: String,
+    pub ime_caret: String,
+    pub preedit: String,
+}
+
+impl Default for TerminalSurfaceKeys {
+    fn default() -> Self {
+        Self {
+            surface: "terminal_surface".into(),
+            grid: "terminal_grid".into(),
+            ime_caret: "terminal_ime_caret".into(),
+            preedit: "terminal_preedit_overlay".into(),
+        }
+    }
+}
+
+impl TerminalSurfaceKeys {
+    #[must_use]
+    pub fn workbench(seq: usize) -> Self {
+        Self {
+            surface: format!("wb_terminal_surface_{seq}"),
+            grid: format!("wb_terminal_grid_{seq}"),
+            ime_caret: format!("wb_terminal_ime_caret_{seq}"),
+            preedit: format!("wb_terminal_preedit_overlay_{seq}"),
+        }
+    }
+}
+
+/// Compact GPU terminal surface with custom element keys & fallible state accessor
+/// (used for both the bottom terminal drawer and multi-instance workbench terminal tabs).
+pub fn build_terminal_surface_with_keys<S: 'static, FGet, FFocus>(
     k: &Kit,
     state: &TerminalViewState,
-    get: fn(&mut S) -> &mut TerminalViewState,
-    on_focus_terminal: fn(&mut S, &mut Tx),
-) -> El {
+    keys: TerminalSurfaceKeys,
+    bg_override: Option<Color>,
+    get: FGet,
+    on_focus_terminal: FFocus,
+) -> El
+where
+    FGet: Fn(&mut S) -> Option<&mut TerminalViewState> + Copy + 'static,
+    FFocus: Fn(&mut S, &mut Tx) + Copy + 'static,
+{
     let snap = &state.snapshot;
-    let term_bg = rgb_to_rune(snap.default_bg);
-    let term_fg = rgb_to_rune(snap.default_fg);
-
-    let mode_badge = if state.is_live_pty() {
-        Badge::new("Live PTY").variant(BadgeVariant::Accent).build(k)
-    } else {
-        Badge::new("Headless Emu").variant(BadgeVariant::Subtle).build(k)
-    };
-
-    let header = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(
-            text("门禁 2：PTY 终端")
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base),
-        )
-        .child(mode_badge)
-        .child(
-            Badge::new(format!("{}×{}", snap.cols, snap.rows))
-                .variant(BadgeVariant::Neutral)
-                .build(k),
-        )
-        .child(el().grow(1.0))
-        .child(
-            Button::new("50k 压测")
-                .control_size(ControlSize::Regular)
-                .variant(ButtonVariant::Neutral)
-                .on_press(move |s: &mut S| get(s).run_50k_stress())
-                .build(k),
-        )
-        .child(
-            Button::new("Ctrl+C")
-                .control_size(ControlSize::Regular)
-                .variant(ButtonVariant::Ghost)
-                .on_press(move |s: &mut S| get(s).send_special_key(SpecialKey::Ctrl('c')))
-                .build(k),
-        );
-
-    let copied_preview = state
-        .last_copied
-        .as_deref()
-        .map(|s| {
-            let single = s.replace('\n', " ⏎ ");
-            let truncated: String = single.chars().take(28).collect();
-            format!("已复制: \"{truncated}\"")
+    let term_bg = bg_override.unwrap_or_else(|| {
+        if state.light_theme {
+            Color::WHITE
+        } else {
+            rgb_to_rune(snap.default_bg)
+        }
+    });
+    let term_fg = if state.light_theme {
+        rgb_to_rune(Rgb {
+            r: 0x26,
+            g: 0x26,
+            b: 0x26,
         })
-        .unwrap_or_else(|| "拖拽网格可跨行复制含中文内容".into());
-
-    let telemetry = col()
-        .key("terminal_telemetry")
-        .w_full()
-        .padding(10.0)
-        .gap(4.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .child(
-            text(format!(
-                "构帧: {} µs (复用 {}/{} 行) · cell_w={:.2}pt · 历史 {} 行 (偏移 {}) · Resize {} 次",
-                state.last_build_us,
-                state.cache_hits,
-                state.cache_hits + state.cache_misses,
-                state.cell_w,
-                snap.history_lines,
-                snap.display_offset,
-                state.resize_count
-            ))
-            .font(k.ty.ui_compact)
-            .color(k.c.text_muted)
-            .wrap()
-            .w_full(),
-        )
-        .child(
-            text(format!(
-                "焦点: {} · 累计字节: {} · {}",
-                if state.focused { "已聚焦" } else { "未聚焦 (点击终端激活)" },
-                snap.bytes_processed,
-                copied_preview
-            ))
-            .font(k.ty.ui_compact)
-            .color(k.c.text_faint)
-            .wrap()
-            .w_full(),
-        );
+    } else {
+        rgb_to_rune(snap.default_fg)
+    };
 
     let cell_w = state.cell_w;
     let grid_w = snap.cols as f32 * cell_w;
     let grid_h = snap.rows as f32 * CELL_H;
     let mut grid_el = grid(snap.cols as u16, cell_w, CELL_H, state.grid_rows())
-        .key("terminal_grid")
+        .key(keys.grid)
         .absolute(PAD, PAD)
         .color(term_fg)
         .w(grid_w)
@@ -696,11 +750,10 @@ pub fn build_terminal_pane<S: 'static>(
         grid_el = grid_el.grid_caret(snap.cursor.col as u16, snap.cursor.row as u16);
     }
 
-    // Caret anchor element carrying `ime_cursor` + `ime_option_as_alt(true)` when terminal is focused.
     let cursor_x = PAD + snap.cursor.col as f32 * cell_w;
     let cursor_y = PAD + snap.cursor.row as f32 * CELL_H;
     let mut ime_anchor = el()
-        .key("terminal_ime_caret")
+        .key(keys.ime_caret)
         .absolute(cursor_x, cursor_y)
         .size(cell_w.max(2.0), CELL_H);
     if state.focused {
@@ -708,36 +761,35 @@ pub fn build_terminal_pane<S: 'static>(
     }
 
     let mut terminal_surface = col()
-        .key("terminal_surface")
+        .key(keys.surface)
         .label("内嵌 PTY 终端")
         .focusable(true)
         .grow(1.0)
         .shrink()
         .w_full()
         .min_w(0.0)
-        .min_h(160.0)
-        .radius(k.radius.lg)
+        .min_h(0.0)
         .fill(term_bg)
-        .border(
-            1.0,
-            if state.focused {
-                k.c.border_focus
-            } else {
-                k.c.border_base
-            },
-        )
         .clip_soft(0.0)
         .on_press_tx(move |s: &mut S, tx| on_focus_terminal(s, tx))
-        .on_key(move |s: &mut S, ev, tx| get(s).handle_key(ev, tx))
-        .on_wheel(move |s: &mut S, wheel, _tx| get(s).handle_wheel(wheel))
-        .on_drag(move |s: &mut S, drag, tx| get(s).handle_drag(drag, tx))
-        .on_layout(move |s: &mut S, rect| get(s).handle_layout(rect))
+        .on_key(move |s: &mut S, ev, tx| get(s).is_some_and(|t| t.handle_key(ev, tx)))
+        .on_wheel(move |s: &mut S, wheel, _tx| get(s).is_some_and(|t| t.handle_wheel(wheel)))
+        .on_drag(move |s: &mut S, drag, tx| {
+            if let Some(t) = get(s) {
+                t.handle_drag(drag, tx);
+            }
+        })
+        .on_layout(move |s: &mut S, rect| {
+            if let Some(t) = get(s) {
+                t.handle_layout(rect);
+            }
+        })
         .child(grid_el)
         .child(ime_anchor);
 
     if let Some(preedit) = &state.ime_preedit {
         terminal_surface = terminal_surface.child(
-            el().key("terminal_preedit_overlay")
+            el().key(keys.preedit)
                 .absolute(cursor_x, cursor_y)
                 .px(4.0)
                 .h(CELL_H)
@@ -751,35 +803,15 @@ pub fn build_terminal_pane<S: 'static>(
         );
     }
 
-    col()
-        .key("terminal_pane")
-        .grow(1.0)
-        .shrink()
-        .min_w(360.0)
-        .h_full()
-        .padding(14.0)
-        .gap(10.0)
-        .fill(k.c.bg_base)
-        .child(header)
-        .child(telemetry)
-        .child(terminal_surface)
+    terminal_surface
 }
 
 pub fn sample_cjk_ansi_banner() -> String {
     [
-        "\x1b[1;36m╭────────────────────────────────────────────────────╮\x1b[0m",
-        "\x1b[1;36m│\x1b[0m \x1b[1;37mPigcode Terminal PoC\x1b[0m  (\x1b[32malacritty + rune::grid\x1b[0m)    \x1b[1;36m│\x1b[0m",
-        "\x1b[1;36m╰────────────────────────────────────────────────────╯\x1b[0m",
-        "",
-        "\x1b[1m列对齐验证（CJK 双宽字符 vs ASCII 窄字符）：\x1b[0m",
-        "  | 0123456789 | ABCDEFGH | status |",
-        "  | 中文宽字符 | 汉字对齐 | \x1b[32mPASS  \x1b[0m |",
-        "  | 混排A中B文 | 12测试34 | \x1b[33mWARN  \x1b[0m |",
-        "",
-        "\x1b[1mANSI 色彩与背景块：\x1b[0m \x1b[41;97m ERR \x1b[0m \x1b[42;30m OK \x1b[0m \x1b[44;97m INFO \x1b[0m \x1b[38;2;255;140;80mTrueColor 橙色\x1b[0m",
-        "$ echo \"你好，Pigcode Rust + Rune!\"",
-        "你好，Pigcode Rust + Rune!",
-        "$ ",
+        "user@macbook:~/pigcode$ cargo test -p pigcode-protocol",
+        "   Compiling pigcode-protocol v0.1.0",
+        "running 12 tests ... \x1b[32mok\x1b[0m (0.14s) · 中文终端网格就绪",
+        "user@macbook:~/pigcode$ ",
     ]
     .join("\r\n")
 }

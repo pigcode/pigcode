@@ -4,6 +4,7 @@
 //! decoupled from any UI framework so the Rune main thread only consumes lightweight snapshots.
 
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -221,10 +222,20 @@ pub fn encode_special_key(key: SpecialKey, app_cursor: bool) -> Vec<u8> {
 }
 
 #[derive(Clone, Default)]
-struct NoopListener;
+struct TermEventListener {
+    pty_writer: Option<Arc<Mutex<Box<dyn Write + Send>>>>,
+}
 
-impl EventListener for NoopListener {
-    fn send_event(&self, _event: Event) {}
+impl EventListener for TermEventListener {
+    fn send_event(&self, event: Event) {
+        if let Event::PtyWrite(text) = event
+            && let Some(writer) = &self.pty_writer
+            && let Ok(mut w) = writer.lock()
+        {
+            drop(w.write_all(text.as_bytes()));
+            drop(w.flush());
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -336,7 +347,7 @@ impl Rgb {
 
 /// Pure in-memory terminal emulator backed by `alacritty_terminal`.
 pub struct TerminalEmulator {
-    term: Term<NoopListener>,
+    term: Term<TermEventListener>,
     parser: ansi::Processor,
     palette: TerminalPalette,
     generation: u64,
@@ -346,6 +357,22 @@ pub struct TerminalEmulator {
 
 impl TerminalEmulator {
     pub fn new(size: TerminalSize) -> Self {
+        Self::with_listener(size, TermEventListener::default())
+    }
+
+    pub fn with_pty_writer(
+        size: TerminalSize,
+        pty_writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    ) -> Self {
+        Self::with_listener(
+            size,
+            TermEventListener {
+                pty_writer: Some(pty_writer),
+            },
+        )
+    }
+
+    fn with_listener(size: TerminalSize, listener: TermEventListener) -> Self {
         let size = TerminalSize::clamped(size.cols, size.rows);
         let dims = SimpleDimensions {
             cols: usize::from(size.cols),
@@ -356,7 +383,7 @@ impl TerminalEmulator {
             ..TermConfig::default()
         };
         Self {
-            term: Term::new(config, &dims, NoopListener),
+            term: Term::new(config, &dims, listener),
             parser: ansi::Processor::new(),
             palette: TerminalPalette::default(),
             generation: 0,
@@ -519,16 +546,26 @@ impl TerminalEmulator {
 pub struct PtySession {
     emulator: Arc<Mutex<TerminalEmulator>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    shell_name: String,
+    cwd: Option<PathBuf>,
 }
 
 impl PtySession {
     pub fn spawn_shell(size: TerminalSize) -> Result<Self, TerminalError> {
-        Self::spawn_shell_with_wake(size, None)
+        Self::spawn_shell_in_dir_with_wake(size, None, None)
     }
 
     pub fn spawn_shell_with_wake(
         size: TerminalSize,
+        on_output: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, TerminalError> {
+        Self::spawn_shell_in_dir_with_wake(size, None, on_output)
+    }
+
+    pub fn spawn_shell_in_dir_with_wake(
+        size: TerminalSize,
+        cwd: Option<&Path>,
         on_output: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, TerminalError> {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| {
@@ -538,11 +575,20 @@ impl PtySession {
                 "/bin/sh".to_owned()
             }
         });
+        let shell_name = Path::new(&shell)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&shell)
+            .to_owned();
         let mut cmd = CommandBuilder::new(shell);
+        if let Some(dir) = cwd {
+            cmd.cwd(dir);
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("LANG", "en_US.UTF-8");
-        Self::spawn_command_with_wake(cmd, size, on_output)
+        Self::spawn_command_inner(cmd, size, shell_name, cwd.map(Path::to_path_buf), on_output)
     }
 
     pub fn spawn_command(
@@ -555,6 +601,16 @@ impl PtySession {
     pub fn spawn_command_with_wake(
         cmd: CommandBuilder,
         size: TerminalSize,
+        on_output: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, TerminalError> {
+        Self::spawn_command_inner(cmd, size, "shell".into(), None, on_output)
+    }
+
+    fn spawn_command_inner(
+        cmd: CommandBuilder,
+        size: TerminalSize,
+        shell_name: String,
+        cwd: Option<PathBuf>,
         on_output: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, TerminalError> {
         let size = TerminalSize::clamped(size.cols, size.rows);
@@ -578,12 +634,16 @@ impl PtySession {
             .master
             .try_clone_reader()
             .map_err(|err| TerminalError::OpenPty(err.to_string()))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|err| TerminalError::OpenPty(err.to_string()))?;
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
+            pair.master
+                .take_writer()
+                .map_err(|err| TerminalError::OpenPty(err.to_string()))?,
+        ));
 
-        let emulator = Arc::new(Mutex::new(TerminalEmulator::new(size)));
+        let emulator = Arc::new(Mutex::new(TerminalEmulator::with_pty_writer(
+            size,
+            Arc::clone(&writer),
+        )));
         let reader_emu = Arc::clone(&emulator);
 
         thread::Builder::new()
@@ -616,8 +676,18 @@ impl PtySession {
         Ok(Self {
             emulator,
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            writer,
+            shell_name,
+            cwd,
         })
+    }
+
+    pub fn shell_name(&self) -> &str {
+        &self.shell_name
+    }
+
+    pub fn cwd(&self) -> Option<&Path> {
+        self.cwd.as_deref()
     }
 
     pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), TerminalError> {
@@ -740,6 +810,33 @@ mod tests {
             .find(|s| !s.trim().is_empty())
             .unwrap_or_default();
         assert_eq!(last_non_empty.trim(), "50000");
+    }
+
+    #[test]
+    fn emulator_replies_to_primary_device_attributes_query() {
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("buf lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let captured = SharedBuf::default();
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(captured.clone())));
+        let mut emu = TerminalEmulator::with_pty_writer(TerminalSize { cols: 80, rows: 24 }, writer);
+        // Primary Device Attributes (DA1) query sent by fish/zsh/vim on startup.
+        emu.feed(b"\x1b[c");
+        let reply = String::from_utf8(captured.0.lock().expect("buf").clone()).expect("utf8");
+        assert!(
+            reply.starts_with("\x1b[?") && reply.ends_with('c'),
+            "expected DA1 reply (CSI ? ... c), got {reply:?}"
+        );
     }
 
     #[test]

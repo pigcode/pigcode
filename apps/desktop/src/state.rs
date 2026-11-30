@@ -1,0 +1,1474 @@
+//! Desktop UI state machine backing the Pigcode Rune desktop shell.
+//!
+//! Bridges `pigcode_client::ClientStore`, M0 Gate 1 (`ComposerState`), and M0 Gate 2
+//! (`TerminalViewState`) with the M2 desktop shell:
+//! - Primary rail (Home + Settings at bottom, drag-resizable 48px <-> 176px)
+//! - Mixed local/remote hosts & flat thread sidebar
+//! - New-thread composer & active-thread transcript + approval card
+//! - `anomalyco/opencode-rune`-inspired multi-tab workbench + bottom terminal drawer
+//! - Settings pages (General, Appearance, Mobile, Remote Hosts, Agent) & `⌘K` command palette.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use pigcode_client::ClientStore;
+use pigcode_host::{HostConfig, HostRuntime};
+use pigcode_protocol::{
+    HostEvent, HostId, HostSummary, PROTOCOL_VERSION, PermissionMode, ProjectId, ProjectSummary,
+    ThreadId, ThreadStatus, ThreadSummary,
+};
+use rune::{Ime, PointerPress, TextEdit, Tx};
+use rune_kit::diff::{DiffMode, DiffState, parse as parse_diff};
+
+use crate::composer::ComposerState;
+use crate::terminal_view::TerminalViewState;
+use crate::ui::theme::{AccentPreset, HostDotColor, ThemeMode};
+use crate::workspace_fs::{WorkspaceFilesState, diff_stats, load_workspace_git_diff};
+
+pub const RAIL_COLLAPSED_W: f32 = 48.0;
+pub const RAIL_EXPANDED_W: f32 = 176.0;
+pub const RAIL_SNAP_THRESHOLD: f32 = 110.0;
+pub const SIDEBAR_DEFAULT_W: f32 = 260.0;
+pub const SIDEBAR_MIN_W: f32 = 190.0;
+pub const SIDEBAR_MAX_W: f32 = 400.0;
+pub const WORKBENCH_DEFAULT_W: f32 = 420.0;
+pub const WORKBENCH_MIN_W: f32 = 280.0;
+pub const WORKBENCH_MAX_W: f32 = 680.0;
+pub const MAIN_MIN_W: f32 = 340.0;
+pub const TERMINAL_DRAWER_DEFAULT_FRAC: f32 = 0.24;
+pub const TERMINAL_DRAWER_MIN_FRAC: f32 = 0.14;
+pub const TERMINAL_DRAWER_MAX_FRAC: f32 = 0.65;
+pub const RECENTLY_CLOSED_LIMIT: usize = 30;
+
+/// Which split divider is currently being dragged or hovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitterId {
+    Sidebar,
+    Workbench,
+    Terminal,
+}
+
+/// Primary icon rail navigation (first phase: Home + bottom Settings only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrimaryNav {
+    #[default]
+    Home,
+    Settings,
+}
+
+/// Active view inside Home (New Thread empty state, Schedules view, or Active Thread).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeView {
+    NewThread,
+    Schedules,
+    Thread(String),
+}
+
+/// Sidebar grouping mode matching legacy `SidebarGrouping`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarGrouping {
+    #[default]
+    Project,
+    Updated,
+    Status,
+}
+
+impl SidebarGrouping {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Project => "按项目",
+            Self::Updated => "按更新时间",
+            Self::Status => "按状态",
+        }
+    }
+}
+
+/// Sidebar thread sorting mode matching legacy `SidebarThreadOrder`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarThreadOrder {
+    #[default]
+    Updated,
+    Status,
+}
+
+/// Sidebar status filter scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarStatusScope {
+    #[default]
+    All,
+    Attention,
+    Unread,
+}
+
+/// Active right-click context menu target inside the secondary sidebar.
+#[derive(Debug, Clone)]
+pub enum SidebarContextMenu {
+    Project {
+        project_id: String,
+        point: PointerPress,
+    },
+    Thread {
+        thread_id: String,
+        point: PointerPress,
+    },
+}
+
+/// Ordered project record rendered in the secondary sidebar.
+#[derive(Debug, Clone)]
+pub struct ProjectUiItem {
+    pub id: String,
+    pub name: String,
+    pub host_id: String,
+    pub root_path: Option<String>,
+}
+
+/// One live tab inside the bottom terminal drawer (matching legacy `terminal-drawer.tsx`).
+pub struct BottomTerminalTab {
+    pub seq: usize,
+    pub terminal: TerminalViewState,
+}
+
+/// Secondary navigation sections inside Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    General,
+    Appearance,
+    Mobile,
+    RemoteHosts,
+    #[default]
+    Agents,
+    Daemon,
+}
+
+impl SettingsSection {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "通用",
+            Self::Appearance => "外观",
+            Self::Mobile => "手机端",
+            Self::RemoteHosts => "远程主机",
+            Self::Agents => "Agent",
+            Self::Daemon => "守护进程、中继与识别色",
+        }
+    }
+}
+
+/// Host connection presentation metadata (used for mixed-host sidebar & settings).
+#[derive(Debug, Clone)]
+pub struct HostUiMeta {
+    pub id: String,
+    pub name: String,
+    pub is_local: bool,
+    pub online: bool,
+    pub channel_label: String,
+    pub dot: HostDotColor,
+}
+
+/// Approval state for the sample pending command card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalDecision {
+    #[default]
+    Pending,
+    AllowedOnce,
+    AllowedSession,
+    Denied,
+}
+
+/// One UI-ready thread record combining `ClientStore` identity with presentation metadata.
+#[derive(Debug, Clone)]
+pub struct ThreadDisplay {
+    pub id: String,
+    pub project_id: String,
+    pub host_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub time_label: String,
+    pub agent_name: String,
+    pub status: ThreadStatus,
+    pub pinned: bool,
+    pub archived: bool,
+    pub unread: bool,
+    pub updated_rank: u32,
+}
+
+/// Dynamic tab types inside the right multi-tab workbench (referencing `anomalyco/opencode-rune`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkbenchTabKind {
+    Files,
+    Diff,
+    FilePreview(String),
+    Terminal(usize),
+    Browser,
+    Checkpoints,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkbenchTab {
+    pub id: String,
+    pub kind: WorkbenchTabKind,
+    pub title: String,
+    pub badge: Option<String>,
+    pub closable: bool,
+    pub preview: bool,
+}
+
+/// Checkpoint creation phase matching legacy Pigcode Electron & Host `CheckpointPhase`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointPhase {
+    Baseline,
+    Final,
+    Manual,
+}
+
+impl CheckpointPhase {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Baseline => "基线",
+            Self::Final => "结束",
+            Self::Manual => "手动",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckpointItem {
+    pub id: String,
+    pub phase: CheckpointPhase,
+    pub label: Option<String>,
+    pub created_at: String,
+}
+
+pub struct WorkbenchState {
+    pub open: bool,
+    pub maximized: bool,
+    pub width: f32,
+    pub rendered_width: f32,
+    pub tabs: Vec<WorkbenchTab>,
+    pub active_tab_id: Option<String>,
+    pub recently_closed: Vec<WorkbenchTab>,
+    pub add_menu_open: bool,
+    pub files: WorkspaceFilesState,
+    pub terminals: HashMap<usize, TerminalViewState>,
+    pub diff_state: DiffState,
+    pub diff_file_count: usize,
+    pub diff_added: usize,
+    pub diff_removed: usize,
+    pub diff_is_live_git: bool,
+    pub checkpoints: Vec<CheckpointItem>,
+    pub confirming_checkpoint_id: Option<String>,
+    pub next_terminal_seq: usize,
+}
+
+impl WorkbenchState {
+    pub fn sample() -> Self {
+        let files = WorkspaceFilesState::default();
+        let initial_file = files
+            .selected_path
+            .clone()
+            .unwrap_or_else(|| "README.md".into());
+        let initial_file_name = initial_file
+            .rsplit('/')
+            .next()
+            .unwrap_or(&initial_file)
+            .to_owned();
+
+        let (patch_text, is_live_git) = if cfg!(test) {
+            (SAMPLE_DIFF_PATCH.to_owned(), false)
+        } else {
+            match load_workspace_git_diff(&files.root) {
+                Some(live) => (live, true),
+                None => (SAMPLE_DIFF_PATCH.to_owned(), false),
+            }
+        };
+        let (diff_file_count, diff_added, diff_removed) = diff_stats(&patch_text);
+        let mut diff_state = DiffState::new(parse_diff(&patch_text));
+        diff_state.set_mode(DiffMode::Unified);
+
+        let diff_badge = (diff_file_count > 0).then(|| diff_file_count.to_string());
+
+        Self {
+            open: true,
+            maximized: false,
+            width: WORKBENCH_DEFAULT_W,
+            rendered_width: WORKBENCH_DEFAULT_W,
+            tabs: vec![
+                WorkbenchTab {
+                    id: "tab:files".into(),
+                    kind: WorkbenchTabKind::Files,
+                    title: "文件".into(),
+                    badge: None,
+                    closable: true,
+                    preview: false,
+                },
+                WorkbenchTab {
+                    id: "tab:diff".into(),
+                    kind: WorkbenchTabKind::Diff,
+                    title: "改动".into(),
+                    badge: diff_badge,
+                    closable: true,
+                    preview: false,
+                },
+                WorkbenchTab {
+                    id: format!("tab:file:{initial_file}"),
+                    kind: WorkbenchTabKind::FilePreview(initial_file),
+                    title: initial_file_name,
+                    badge: None,
+                    closable: true,
+                    preview: true,
+                },
+            ],
+            active_tab_id: Some("tab:files".into()),
+            recently_closed: Vec::new(),
+            add_menu_open: false,
+            files,
+            terminals: HashMap::new(),
+            diff_state,
+            diff_file_count,
+            diff_added,
+            diff_removed,
+            diff_is_live_git: is_live_git,
+            checkpoints: vec![
+                CheckpointItem {
+                    id: "cp_final_1".into(),
+                    phase: CheckpointPhase::Final,
+                    label: Some("重构桌面工作台与多标签布局".into()),
+                    created_at: "刚刚".into(),
+                },
+                CheckpointItem {
+                    id: "cp_manual_1".into(),
+                    phase: CheckpointPhase::Manual,
+                    label: Some("修改分割器与焦点边框前".into()),
+                    created_at: "14:20".into(),
+                },
+                CheckpointItem {
+                    id: "cp_base_1".into(),
+                    phase: CheckpointPhase::Baseline,
+                    label: None,
+                    created_at: "13:05".into(),
+                },
+            ],
+            confirming_checkpoint_id: None,
+            next_terminal_seq: 1,
+        }
+    }
+
+    pub fn active_tab(&self) -> Option<&WorkbenchTab> {
+        let id = self.active_tab_id.as_deref()?;
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn select_tab(&mut self, id: &str) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
+            if let WorkbenchTabKind::FilePreview(path) = &tab.kind {
+                let p = path.clone();
+                self.files.ensure_loaded(&p);
+            }
+            self.active_tab_id = Some(id.to_owned());
+            self.open = true;
+        }
+    }
+
+    pub fn promote_preview(&mut self, id: &str) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.preview = false;
+        }
+    }
+
+    pub fn open_or_focus(&mut self, tab: WorkbenchTab) {
+        self.open = true;
+        if let WorkbenchTabKind::FilePreview(ref path) = tab.kind {
+            self.files.ensure_loaded(path);
+        }
+        if let Some(existing) = self.tabs.iter().find(|t| t.id == tab.id) {
+            self.active_tab_id = Some(existing.id.clone());
+            return;
+        }
+        // Replace existing preview tab when opening a new preview file, matching opencode-rune.
+        if tab.preview
+            && let Some(pos) = self.tabs.iter().position(|t| t.preview)
+        {
+            self.tabs[pos] = tab.clone();
+            self.active_tab_id = Some(tab.id);
+            return;
+        }
+        self.active_tab_id = Some(tab.id.clone());
+        self.tabs.push(tab);
+    }
+
+    pub fn open_file_preview(&mut self, path: &str, pin: bool) {
+        self.files.select_file(path);
+        let file_name = path.rsplit('/').next().unwrap_or(path);
+        self.open_or_focus(WorkbenchTab {
+            id: format!("tab:file:{path}"),
+            kind: WorkbenchTabKind::FilePreview(path.to_owned()),
+            title: file_name.to_owned(),
+            badge: None,
+            closable: true,
+            preview: !pin,
+        });
+    }
+
+    pub fn open_new_terminal_tab_with_pty(
+        &mut self,
+        light_theme: bool,
+        cwd: Option<&Path>,
+        wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> usize {
+        let seq = self.next_terminal_seq;
+        self.next_terminal_seq += 1;
+        let mut term = TerminalViewState::default();
+        term.set_light_theme(light_theme);
+        if let Some(cb) = wake_cb {
+            drop(term.attach_live_pty(cwd, cb));
+        }
+        self.terminals.insert(seq, term);
+        let id = format!("tab:terminal:{seq}");
+        self.open_or_focus(WorkbenchTab {
+            id,
+            kind: WorkbenchTabKind::Terminal(seq),
+            title: format!("终端 {seq}"),
+            badge: None,
+            closable: true,
+            preview: false,
+        });
+        seq
+    }
+
+    pub fn close_tab(&mut self, id: &str) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let removed = self.tabs.remove(idx);
+        if let WorkbenchTabKind::Terminal(seq) = removed.kind {
+            self.terminals.remove(&seq);
+        }
+        self.recently_closed.push(removed);
+        if self.recently_closed.len() > RECENTLY_CLOSED_LIMIT {
+            self.recently_closed.remove(0);
+        }
+        if self.active_tab_id.as_deref() == Some(id) {
+            let next_idx = idx.min(self.tabs.len().saturating_sub(1));
+            self.active_tab_id = self.tabs.get(next_idx).map(|t| t.id.clone());
+        }
+    }
+
+    pub fn reopen_last_closed_with_pty(
+        &mut self,
+        light_theme: bool,
+        cwd: Option<&Path>,
+        wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        if let Some(tab) = self.recently_closed.pop() {
+            if let WorkbenchTabKind::Terminal(seq) = tab.kind {
+                let mut term = TerminalViewState::default();
+                term.set_light_theme(light_theme);
+                if let Some(cb) = wake_cb {
+                    drop(term.attach_live_pty(cwd, cb));
+                }
+                self.terminals.insert(seq, term);
+            }
+            self.open_or_focus(tab);
+        }
+    }
+
+    pub fn refresh_diff(&mut self) {
+        let mode = self.diff_state.mode();
+        let (patch_text, is_live_git) = match load_workspace_git_diff(&self.files.root) {
+            Some(live) => (live, true),
+            None => (SAMPLE_DIFF_PATCH.to_owned(), false),
+        };
+        let (files, added, removed) = diff_stats(&patch_text);
+        let mut next = DiffState::new(parse_diff(&patch_text));
+        next.set_mode(mode);
+        self.diff_state = next;
+        self.diff_file_count = files;
+        self.diff_added = added;
+        self.diff_removed = removed;
+        self.diff_is_live_git = is_live_git;
+        if let Some(diff_tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| matches!(t.kind, WorkbenchTabKind::Diff))
+        {
+            diff_tab.badge = (files > 0).then(|| files.to_string());
+        }
+    }
+}
+
+/// Filter pills inside the `⌘K` command palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaletteFilter {
+    #[default]
+    All,
+    Threads,
+    Projects,
+    Commands,
+}
+
+impl PaletteFilter {
+    pub const ALL: &'static [Self] = &[Self::All, Self::Threads, Self::Projects, Self::Commands];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Threads => "会话",
+            Self::Projects => "项目",
+            Self::Commands => "命令",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Threads,
+            Self::Threads => Self::Projects,
+            Self::Projects => Self::Commands,
+            Self::Commands => Self::All,
+        }
+    }
+}
+
+pub struct CommandPaletteState {
+    pub open: bool,
+    pub query: TextEdit,
+    pub filter: PaletteFilter,
+    pub selected: usize,
+}
+
+impl Default for CommandPaletteState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: TextEdit::new(""),
+            filter: PaletteFilter::All,
+            selected: 0,
+        }
+    }
+}
+
+/// Windows / Linux cascading hamburger app menu state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppSubmenu {
+    File,
+    Edit,
+    View,
+    Window,
+    Help,
+}
+
+#[derive(Debug, Default)]
+pub struct AppMenuState {
+    pub open: bool,
+    pub submenu: Option<AppSubmenu>,
+}
+
+/// Agent configuration item inside Settings -> Agent.
+#[derive(Debug, Clone)]
+pub struct AgentModelItem {
+    pub id: String,
+    pub is_default: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentConfigItem {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub installed: bool,
+    pub enabled: bool,
+    pub install_hint: Option<&'static str>,
+    pub binary_path: String,
+    pub config_dir: String,
+    pub models: Vec<AgentModelItem>,
+}
+
+pub struct SettingsState {
+    pub section: SettingsSection,
+    pub search_edit: TextEdit,
+    pub active_host_id: String,
+    pub selected_agent_idx: usize,
+    pub agents: Vec<AgentConfigItem>,
+    pub new_model_edit: TextEdit,
+    pub restore_last_thread: bool,
+    pub lan_enabled: bool,
+    pub relay_enabled: bool,
+    pub pairing_role_mobile: bool,
+}
+
+impl SettingsState {
+    fn sample() -> Self {
+        Self {
+            section: SettingsSection::Agents,
+            search_edit: TextEdit::new(""),
+            active_host_id: "host_local".into(),
+            selected_agent_idx: 0,
+            agents: vec![
+                AgentConfigItem {
+                    id: "claude",
+                    name: "Claude Code",
+                    installed: false,
+                    enabled: false,
+                    install_hint: Some("先安装 Claude Code，再运行 claude auth login 登录"),
+                    binary_path: "claude".into(),
+                    config_dir: "~/.claude".into(),
+                    models: vec![
+                        AgentModelItem {
+                            id: "Default".into(),
+                            is_default: true,
+                            enabled: true,
+                        },
+                        AgentModelItem {
+                            id: "Opus".into(),
+                            is_default: false,
+                            enabled: true,
+                        },
+                        AgentModelItem {
+                            id: "Sonnet".into(),
+                            is_default: false,
+                            enabled: true,
+                        },
+                        AgentModelItem {
+                            id: "Haiku".into(),
+                            is_default: false,
+                            enabled: true,
+                        },
+                    ],
+                },
+                AgentConfigItem {
+                    id: "codex",
+                    name: "Codex",
+                    installed: true,
+                    enabled: true,
+                    install_hint: None,
+                    binary_path: "codex".into(),
+                    config_dir: "~/.codex".into(),
+                    models: vec![
+                        AgentModelItem {
+                            id: "gpt-5.3-codex".into(),
+                            is_default: true,
+                            enabled: true,
+                        },
+                        AgentModelItem {
+                            id: "o4-mini".into(),
+                            is_default: false,
+                            enabled: true,
+                        },
+                    ],
+                },
+                AgentConfigItem {
+                    id: "antigravity",
+                    name: "Antigravity",
+                    installed: true,
+                    enabled: true,
+                    install_hint: None,
+                    binary_path: "agy".into(),
+                    config_dir: "~/.gemini/antigravity".into(),
+                    models: vec![AgentModelItem {
+                        id: "Default".into(),
+                        is_default: true,
+                        enabled: true,
+                    }],
+                },
+                AgentConfigItem {
+                    id: "fake",
+                    name: "Fake Agent",
+                    installed: true,
+                    enabled: false,
+                    install_hint: None,
+                    binary_path: "fake-agent".into(),
+                    config_dir: "~/.pigcode/fake".into(),
+                    models: vec![AgentModelItem {
+                        id: "Fake Sage".into(),
+                        is_default: true,
+                        enabled: true,
+                    }],
+                },
+            ],
+            new_model_edit: TextEdit::new(""),
+            restore_last_thread: true,
+            lan_enabled: true,
+            relay_enabled: true,
+            pairing_role_mobile: true,
+        }
+    }
+}
+
+/// Complete desktop application state.
+pub struct DesktopState {
+    pub store: ClientStore,
+    pub composer: ComposerState,
+    // Bottom terminal drawer multi-tab state (matching legacy `terminal-drawer.tsx`)
+    pub bottom_terminals: Vec<BottomTerminalTab>,
+    pub active_bottom_terminal_seq: Option<usize>,
+    pub next_bottom_terminal_seq: usize,
+    // Appearance & window chrome
+    pub theme_mode: ThemeMode,
+    pub accent: AccentPreset,
+    pub frosted_chrome: bool,
+    pub window_focused: bool,
+    // Primary & secondary navigation
+    pub nav: PrimaryNav,
+    pub home_view: HomeView,
+    pub rail_width: f32,
+    pub rail_drag_origin_w: Option<f32>,
+    pub rail_hovered: Option<PrimaryNav>,
+    pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    pub sidebar_drag_origin_w: Option<f32>,
+    pub workbench_drag_origin_w: Option<f32>,
+    pub terminal_drag_origin_frac: Option<f32>,
+    pub active_splitter: Option<SplitterId>,
+    pub hovered_splitter: Option<SplitterId>,
+    pub content_width: f32,
+    pub main_col_height: f32,
+    // Secondary sidebar arrangement, expand state, and context menus
+    pub projects: Vec<ProjectUiItem>,
+    pub expanded_projects: HashSet<String>,
+    pub sidebar_menu_open: bool,
+    pub sidebar_grouping: SidebarGrouping,
+    pub sidebar_thread_order: SidebarThreadOrder,
+    pub sidebar_status_scope: SidebarStatusScope,
+    pub sidebar_show_time: bool,
+    pub sidebar_show_archived: bool,
+    pub sidebar_context_menu: Option<SidebarContextMenu>,
+    // Multi-host + thread display data + thread header details
+    pub hosts: Vec<HostUiMeta>,
+    pub threads: Vec<ThreadDisplay>,
+    pub selected_project_name: String,
+    pub selected_host_name: String,
+    pub selected_branch: String,
+    pub selected_agent_label: String,
+    pub process_expanded: bool,
+    pub approval_decision: ApprovalDecision,
+    pub active_thread_tab: String,
+    pub thread_details_open: bool,
+    // Workbench + bottom terminal drawer
+    pub workbench: WorkbenchState,
+    pub terminal_drawer_open: bool,
+    pub terminal_drawer_frac: f32,
+    pub pty_status: String,
+    pub wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    // Settings, command palette & Windows app menu
+    pub settings: SettingsState,
+    pub palette: CommandPaletteState,
+    pub app_menu: AppMenuState,
+    pub toast_message: Option<String>,
+}
+
+impl Default for DesktopState {
+    fn default() -> Self {
+        let host_runtime = HostRuntime::new(HostConfig::local_default());
+        let local_summary = host_runtime.summary();
+        let mut store = ClientStore::new();
+        store.register_host(local_summary.clone());
+
+        let remote_linux_id = HostId("host_linux_build".into());
+        let remote_nas_id = HostId("host_nas_arm64".into());
+        let remote_win_id = HostId("host_office_win11".into());
+        store.register_host(HostSummary {
+            id: remote_linux_id.clone(),
+            name: "linux-build".into(),
+            is_local: false,
+            protocol_version: PROTOCOL_VERSION,
+        });
+        store.register_host(HostSummary {
+            id: remote_nas_id.clone(),
+            name: "nas-arm64".into(),
+            is_local: false,
+            protocol_version: PROTOCOL_VERSION,
+        });
+        store.register_host(HostSummary {
+            id: remote_win_id.clone(),
+            name: "office-win11".into(),
+            is_local: false,
+            protocol_version: PROTOCOL_VERSION,
+        });
+
+        let proj_pigcode = ProjectSummary {
+            id: ProjectId("proj_pigcode".into()),
+            name: "pigcode".into(),
+            root_path: Some("~/workspace/rust/pigcode".into()),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            archived_at: None,
+        };
+        let proj_relay = ProjectSummary {
+            id: ProjectId("proj_relay".into()),
+            name: "pigcode-relay".into(),
+            root_path: Some("/srv/pigcode/relay".into()),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            archived_at: None,
+        };
+        let proj_homelab = ProjectSummary {
+            id: ProjectId("proj_homelab".into()),
+            name: "homelab-ops".into(),
+            root_path: Some("/volume1/homelab-ops".into()),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            archived_at: None,
+        };
+        for p in [&proj_pigcode, &proj_relay, &proj_homelab] {
+            store.apply_event(HostEvent::ProjectChanged {
+                project: p.clone(),
+                removed: false,
+            });
+        }
+
+        let threads = vec![
+            ThreadDisplay {
+                id: "th_showcase".into(),
+                project_id: proj_pigcode.id.0.clone(),
+                host_id: local_summary.id.0.clone(),
+                title: "showcase".into(),
+                subtitle: "检查 README 是否需要更新".into(),
+                time_label: "刚刚".into(),
+                agent_name: "Claude Code".into(),
+                status: ThreadStatus::Running,
+                pinned: false,
+                archived: false,
+                unread: false,
+                updated_rank: 5,
+            },
+            ThreadDisplay {
+                id: "th_approve".into(),
+                project_id: proj_pigcode.id.0.clone(),
+                host_id: local_summary.id.0.clone(),
+                title: "approve".into(),
+                subtitle: "审批流与会话权限检查".into(),
+                time_label: "刚刚".into(),
+                agent_name: "Claude Code".into(),
+                status: ThreadStatus::Idle,
+                pinned: false,
+                archived: false,
+                unread: false,
+                updated_rank: 4,
+            },
+            ThreadDisplay {
+                id: "th_ws_slow".into(),
+                project_id: proj_relay.id.0.clone(),
+                host_id: remote_linux_id.0.clone(),
+                title: "WS 慢消费者隔离".into(),
+                subtitle: "为中继会话背压增加有界队列".into(),
+                time_label: "10:42".into(),
+                agent_name: "Codex".into(),
+                status: ThreadStatus::WaitingApproval,
+                pinned: false,
+                archived: false,
+                unread: true,
+                updated_rank: 3,
+            },
+            ThreadDisplay {
+                id: "th_tls".into(),
+                project_id: proj_relay.id.0.clone(),
+                host_id: remote_linux_id.0.clone(),
+                title: "TLS 证书加载".into(),
+                subtitle: "验证 rustls 热重载边界".into(),
+                time_label: "周一".into(),
+                agent_name: "Codex".into(),
+                status: ThreadStatus::Completed,
+                pinned: false,
+                archived: false,
+                unread: false,
+                updated_rank: 2,
+            },
+            ThreadDisplay {
+                id: "th_docker".into(),
+                project_id: proj_homelab.id.0.clone(),
+                host_id: remote_nas_id.0.clone(),
+                title: "Docker 备份脚本".into(),
+                subtitle: "自动化增量快照校验".into(),
+                time_label: "周日".into(),
+                agent_name: "Claude Code".into(),
+                status: ThreadStatus::Idle,
+                pinned: false,
+                archived: false,
+                unread: false,
+                updated_rank: 1,
+            },
+        ];
+
+        let projects = vec![
+            ProjectUiItem {
+                id: proj_pigcode.id.0.clone(),
+                name: proj_pigcode.name.clone(),
+                host_id: local_summary.id.0.clone(),
+                root_path: proj_pigcode.root_path.clone(),
+            },
+            ProjectUiItem {
+                id: proj_relay.id.0.clone(),
+                name: proj_relay.name.clone(),
+                host_id: remote_linux_id.0.clone(),
+                root_path: proj_relay.root_path.clone(),
+            },
+            ProjectUiItem {
+                id: proj_homelab.id.0.clone(),
+                name: proj_homelab.name.clone(),
+                host_id: remote_nas_id.0.clone(),
+                root_path: proj_homelab.root_path.clone(),
+            },
+        ];
+        let expanded_projects: HashSet<String> = projects.iter().map(|p| p.id.clone()).collect();
+
+        for th in &threads {
+            store.apply_event(HostEvent::ThreadChanged {
+                thread: ThreadSummary {
+                    id: ThreadId(th.id.clone()),
+                    host_id: HostId(th.host_id.clone()),
+                    project_id: ProjectId(th.project_id.clone()),
+                    title: th.title.clone(),
+                    status: th.status,
+                    pinned: false,
+                    archived: false,
+                    unread: false,
+                    read_seq: 0,
+                    latest_seq: 1,
+                    default_agent_id: "claude".into(),
+                    default_instance_id: None,
+                    last_agent_id: None,
+                    last_model_id: None,
+                    permission_mode: PermissionMode::FullAccess,
+                    plan_mode: false,
+                    last_run_id: None,
+                    worktree_id: None,
+                    pending_kind: None,
+                    updated_at: "2026-12-01T00:00:00Z".into(),
+                },
+            });
+        }
+
+        let hosts = vec![
+            HostUiMeta {
+                id: local_summary.id.0.clone(),
+                name: "MacBook Pro".into(),
+                is_local: true,
+                online: true,
+                channel_label: "本机内核".into(),
+                dot: HostDotColor::Blue,
+            },
+            HostUiMeta {
+                id: remote_linux_id.0.clone(),
+                name: "linux-build".into(),
+                is_local: false,
+                online: true,
+                channel_label: "直连 LAN".into(),
+                dot: HostDotColor::Violet,
+            },
+            HostUiMeta {
+                id: remote_nas_id.0.clone(),
+                name: "nas-arm64".into(),
+                is_local: false,
+                online: true,
+                channel_label: "经中继".into(),
+                dot: HostDotColor::Slate,
+            },
+            HostUiMeta {
+                id: remote_win_id.0,
+                name: "office-win11".into(),
+                is_local: false,
+                online: false,
+                channel_label: "2 小时前断开 · 仅可读缓存".into(),
+                dot: HostDotColor::Slate,
+            },
+        ];
+
+        let mut settings = SettingsState::sample();
+        settings.active_host_id = local_summary.id.0;
+
+        let workbench = WorkbenchState::sample();
+        let mut initial_term = TerminalViewState::default();
+        initial_term.cwd_name = workbench.files.root_name.clone();
+
+        Self {
+            store,
+            composer: ComposerState::default(),
+            bottom_terminals: vec![BottomTerminalTab {
+                seq: 1,
+                terminal: initial_term,
+            }],
+            active_bottom_terminal_seq: Some(1),
+            next_bottom_terminal_seq: 2,
+            theme_mode: ThemeMode::Light,
+            accent: AccentPreset::Graphite,
+            frosted_chrome: true,
+            window_focused: true,
+            nav: PrimaryNav::Home,
+            home_view: HomeView::Thread("th_showcase".into()),
+            rail_width: RAIL_COLLAPSED_W,
+            rail_drag_origin_w: None,
+            rail_hovered: None,
+            sidebar_open: true,
+            sidebar_width: SIDEBAR_DEFAULT_W,
+            sidebar_drag_origin_w: None,
+            workbench_drag_origin_w: None,
+            terminal_drag_origin_frac: None,
+            active_splitter: None,
+            hovered_splitter: None,
+            content_width: 1306.0,
+            main_col_height: 814.0,
+            projects,
+            expanded_projects,
+            sidebar_menu_open: false,
+            sidebar_grouping: SidebarGrouping::Project,
+            sidebar_thread_order: SidebarThreadOrder::Updated,
+            sidebar_status_scope: SidebarStatusScope::All,
+            sidebar_show_time: true,
+            sidebar_show_archived: false,
+            sidebar_context_menu: None,
+            hosts,
+            threads,
+            selected_project_name: "pigcode".into(),
+            selected_host_name: "MacBook Pro".into(),
+            selected_branch: "main".into(),
+            selected_agent_label: "Fake Sage".into(),
+            process_expanded: true,
+            approval_decision: ApprovalDecision::Pending,
+            active_thread_tab: "main".into(),
+            thread_details_open: false,
+            workbench,
+            terminal_drawer_open: true,
+            terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
+            pty_status: "Headless 确定性仿真器".into(),
+            wake_cb: None,
+            settings,
+            palette: CommandPaletteState::default(),
+            app_menu: AppMenuState::default(),
+            toast_message: None,
+        }
+    }
+}
+
+impl DesktopState {
+    #[must_use]
+    pub fn rail_is_expanded(&self) -> bool {
+        self.rail_width >= RAIL_SNAP_THRESHOLD
+    }
+
+    pub fn snap_rail_after_drag(&mut self) {
+        self.rail_width = if self.rail_width >= RAIL_SNAP_THRESHOLD {
+            RAIL_EXPANDED_W
+        } else {
+            RAIL_COLLAPSED_W
+        };
+        self.rail_drag_origin_w = None;
+    }
+
+    /// Clamps sidebar width while guaranteeing the center pane keeps at least `MAIN_MIN_W`.
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        let right_used = if self.nav == PrimaryNav::Home && self.workbench.open {
+            self.workbench.width
+        } else {
+            0.0
+        };
+        let avail_max = (self.content_width - right_used - MAIN_MIN_W)
+            .clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+        self.sidebar_width = width.clamp(SIDEBAR_MIN_W, avail_max);
+    }
+
+    /// Clamps right workbench width while guaranteeing the center pane keeps at least `MAIN_MIN_W`.
+    pub fn set_workbench_width(&mut self, width: f32) {
+        let left_used = if self.sidebar_open {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        let avail_max = (self.content_width - left_used - MAIN_MIN_W)
+            .clamp(WORKBENCH_MIN_W, WORKBENCH_MAX_W);
+        self.workbench.width = width.clamp(WORKBENCH_MIN_W, avail_max);
+    }
+
+    pub fn set_terminal_frac(&mut self, frac: f32) {
+        self.terminal_drawer_frac = frac.clamp(TERMINAL_DRAWER_MIN_FRAC, TERMINAL_DRAWER_MAX_FRAC);
+    }
+
+    pub fn host_meta(&self, host_id: &str) -> Option<&HostUiMeta> {
+        self.hosts.iter().find(|h| h.id == host_id)
+    }
+
+    #[must_use]
+    pub fn online_host_counts(&self) -> (usize, usize) {
+        let online = self.hosts.iter().filter(|h| h.online).count();
+        let total = self.store.hosts().count().max(self.hosts.len());
+        (online, total)
+    }
+
+    pub fn active_thread(&self) -> Option<&ThreadDisplay> {
+        match &self.home_view {
+            HomeView::Thread(id) => self.threads.iter().find(|t| &t.id == id),
+            HomeView::NewThread | HomeView::Schedules => None,
+        }
+    }
+
+    pub fn project_by_id(&self, project_id: &str) -> Option<&ProjectUiItem> {
+        self.projects.iter().find(|p| p.id == project_id)
+    }
+
+    pub fn open_new_thread(&mut self, tx: &mut Tx) {
+        self.nav = PrimaryNav::Home;
+        self.home_view = HomeView::NewThread;
+        self.thread_details_open = false;
+        self.unfocus_all_terminals();
+        self.composer.edit.focused = true;
+        tx.focus_when_shown("composer_input", false);
+    }
+
+    pub fn open_new_thread_for_project(&mut self, project_id: &str, tx: &mut Tx) {
+        if let Some(proj) = self.project_by_id(project_id).cloned() {
+            self.selected_project_name = proj.name;
+            if let Some(host) = self.host_meta(&proj.host_id) {
+                self.selected_host_name = host.name.clone();
+            }
+        }
+        self.open_new_thread(tx);
+    }
+
+    pub fn open_schedules(&mut self) {
+        self.nav = PrimaryNav::Home;
+        self.home_view = HomeView::Schedules;
+        self.thread_details_open = false;
+        self.unfocus_all_terminals();
+    }
+
+    pub fn open_thread(&mut self, thread_id: &str) {
+        self.nav = PrimaryNav::Home;
+        self.home_view = HomeView::Thread(thread_id.to_owned());
+        self.active_thread_tab = "main".into();
+        self.thread_details_open = false;
+        if let Some(th) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            th.unread = false;
+        }
+    }
+
+    pub fn toggle_project_expanded(&mut self, project_id: &str) {
+        if self.expanded_projects.contains(project_id) {
+            self.expanded_projects.remove(project_id);
+        } else {
+            self.expanded_projects.insert(project_id.to_owned());
+        }
+    }
+
+    pub fn move_project_by(&mut self, project_id: &str, delta: isize) {
+        let Some(idx) = self.projects.iter().position(|p| p.id == project_id) else {
+            return;
+        };
+        let target = idx as isize + delta;
+        if target < 0 || target >= self.projects.len() as isize {
+            return;
+        }
+        self.projects.swap(idx, target as usize);
+    }
+
+    pub fn remove_project(&mut self, project_id: &str) {
+        if let Some(idx) = self.projects.iter().position(|p| p.id == project_id) {
+            let removed = self.projects.remove(idx);
+            self.expanded_projects.remove(project_id);
+            self.show_toast(format!("已从侧栏移除项目「{}」", removed.name));
+        }
+    }
+
+    pub fn toggle_thread_pinned(&mut self, thread_id: &str) {
+        if let Some(th) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            th.pinned = !th.pinned;
+        }
+    }
+
+    pub fn toggle_thread_archived(&mut self, thread_id: &str) {
+        if let Some(th) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            th.archived = !th.archived;
+        }
+    }
+
+    pub fn toggle_thread_unread(&mut self, thread_id: &str) {
+        if let Some(th) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            th.unread = !th.unread;
+        }
+    }
+
+    pub fn mark_all_threads_read(&mut self) {
+        for th in &mut self.threads {
+            th.unread = false;
+        }
+    }
+
+    pub fn open_settings(&mut self, section: SettingsSection) {
+        self.nav = PrimaryNav::Settings;
+        self.settings.section = section;
+        self.rail_hovered = None;
+        self.sidebar_menu_open = false;
+        self.sidebar_context_menu = None;
+    }
+
+    pub fn open_command_palette(&mut self, tx: &mut Tx) {
+        self.palette.open = true;
+        self.palette.selected = 0;
+        self.palette.query.focused = true;
+        self.composer.edit.focused = false;
+        self.unfocus_all_terminals();
+        tx.focus_when_shown("palette_search_input", false);
+    }
+
+    pub fn close_command_palette(&mut self) {
+        self.palette.open = false;
+        self.palette.query.focused = false;
+    }
+
+    // ---- Bottom terminal drawer multi-tab operations (matching legacy `terminal-drawer.tsx`) ----
+
+    #[cfg(test)]
+    pub fn active_bottom_terminal(&self) -> Option<&TerminalViewState> {
+        let active_seq = self.active_bottom_terminal_seq;
+        self.bottom_terminals
+            .iter()
+            .find(|t| Some(t.seq) == active_seq)
+            .or_else(|| self.bottom_terminals.first())
+            .map(|t| &t.terminal)
+    }
+
+    pub fn active_bottom_terminal_mut(&mut self) -> Option<&mut TerminalViewState> {
+        let active_seq = self.active_bottom_terminal_seq;
+        let idx = self
+            .bottom_terminals
+            .iter()
+            .position(|t| Some(t.seq) == active_seq)
+            .or_else(|| (!self.bottom_terminals.is_empty()).then_some(0))?;
+        Some(&mut self.bottom_terminals[idx].terminal)
+    }
+
+    /// Computes legacy Electron deduplicated bottom terminal tab titles (`pigcode`, `pigcode (2)`).
+    #[must_use]
+    pub fn bottom_terminal_titles(&self) -> Vec<String> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        self.bottom_terminals
+            .iter()
+            .map(|tab| {
+                let base = if tab.terminal.cwd_name.is_empty() {
+                    format!("终端 {}", tab.seq)
+                } else {
+                    tab.terminal.cwd_name.clone()
+                };
+                let count = counts.entry(base.clone()).or_insert(0);
+                *count += 1;
+                if *count > 1 {
+                    format!("{base} ({count})")
+                } else {
+                    base
+                }
+            })
+            .collect()
+    }
+
+    pub fn open_new_bottom_terminal(&mut self) -> usize {
+        let seq = self.next_bottom_terminal_seq;
+        self.next_bottom_terminal_seq += 1;
+        let light = self.theme_mode != ThemeMode::Dark;
+        let cwd = self.workbench.files.root.clone();
+        let mut term = TerminalViewState::default();
+        term.set_light_theme(light);
+        term.cwd_name = self.workbench.files.root_name.clone();
+        if let Some(cb) = self.wake_cb.clone() {
+            drop(term.attach_live_pty(Some(&cwd), cb));
+        }
+        self.bottom_terminals
+            .push(BottomTerminalTab { seq, terminal: term });
+        self.active_bottom_terminal_seq = Some(seq);
+        self.terminal_drawer_open = true;
+        seq
+    }
+
+    pub fn select_bottom_terminal(&mut self, seq: usize) {
+        if self.bottom_terminals.iter().any(|t| t.seq == seq) {
+            self.active_bottom_terminal_seq = Some(seq);
+        }
+    }
+
+    pub fn close_bottom_terminal(&mut self, seq: usize) {
+        let Some(pos) = self.bottom_terminals.iter().position(|t| t.seq == seq) else {
+            return;
+        };
+        self.bottom_terminals.remove(pos);
+        if self.bottom_terminals.is_empty() {
+            self.active_bottom_terminal_seq = None;
+            self.terminal_drawer_open = false;
+            return;
+        }
+        if self.active_bottom_terminal_seq == Some(seq) {
+            let next = self
+                .bottom_terminals
+                .get(pos)
+                .or_else(|| pos.checked_sub(1).and_then(|i| self.bottom_terminals.get(i)))
+                .or_else(|| self.bottom_terminals.first());
+            self.active_bottom_terminal_seq = next.map(|t| t.seq);
+        }
+    }
+
+    pub fn toggle_terminal_drawer(&mut self) {
+        self.terminal_drawer_open = !self.terminal_drawer_open;
+        if self.terminal_drawer_open && self.bottom_terminals.is_empty() {
+            let _ = self.open_new_bottom_terminal();
+        }
+    }
+
+    pub fn toggle_workbench(&mut self) {
+        self.workbench.open = !self.workbench.open;
+        if !self.workbench.open {
+            self.workbench.maximized = false;
+        } else if self.workbench.tabs.is_empty() {
+            self.reopen_last_closed_workbench_tab();
+        }
+    }
+
+    pub fn toggle_workbench_maximize(&mut self) {
+        if self.workbench.open {
+            self.workbench.maximized = !self.workbench.maximized;
+        }
+    }
+
+    pub fn open_new_workbench_terminal(&mut self) -> usize {
+        let light = self.theme_mode != ThemeMode::Dark;
+        let cwd = self.workbench.files.root.clone();
+        let wake = self.wake_cb.clone();
+        self.workbench
+            .open_new_terminal_tab_with_pty(light, Some(&cwd), wake)
+    }
+
+    pub fn reopen_last_closed_workbench_tab(&mut self) {
+        let light = self.theme_mode != ThemeMode::Dark;
+        let cwd = self.workbench.files.root.clone();
+        let wake = self.wake_cb.clone();
+        self.workbench
+            .reopen_last_closed_with_pty(light, Some(&cwd), wake);
+    }
+
+    fn unfocus_all_terminals(&mut self) {
+        for tab in &mut self.bottom_terminals {
+            tab.terminal.focused = false;
+        }
+        for term in self.workbench.terminals.values_mut() {
+            term.focused = false;
+        }
+    }
+
+    pub fn focus_terminal(&mut self, tx: &mut Tx) {
+        self.composer.edit.focused = false;
+        self.palette.query.focused = false;
+        self.unfocus_all_terminals();
+        self.terminal_drawer_open = true;
+        if self.bottom_terminals.is_empty() {
+            let _ = self.open_new_bottom_terminal();
+        }
+        if let Some(term) = self.active_bottom_terminal_mut() {
+            term.focused = true;
+        }
+        tx.focus("terminal_surface", false);
+    }
+
+    pub fn focus_workbench_terminal(&mut self, seq: usize, tx: &mut Tx) {
+        self.composer.edit.focused = false;
+        self.palette.query.focused = false;
+        self.unfocus_all_terminals();
+        if let Some(term) = self.workbench.terminals.get_mut(&seq) {
+            term.focused = true;
+        }
+        tx.focus(format!("wb_terminal_surface_{seq}"), false);
+    }
+
+    pub fn poll_terminals(&mut self) -> bool {
+        let mut changed = false;
+        let mut exited_bottom = Vec::new();
+        for tab in &mut self.bottom_terminals {
+            if tab.terminal.poll_updates() {
+                changed = true;
+            }
+            if tab.terminal.is_exited() {
+                exited_bottom.push(tab.seq);
+            }
+        }
+        for seq in exited_bottom {
+            self.close_bottom_terminal(seq);
+            changed = true;
+        }
+        for term in self.workbench.terminals.values_mut() {
+            if term.poll_updates() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn on_ime(&mut self, ime: &Ime, _tx: &mut Tx) -> bool {
+        if let Some(term) = self.active_bottom_terminal_mut()
+            && term.handle_ime(ime)
+        {
+            return true;
+        }
+        for term in self.workbench.terminals.values_mut() {
+            if term.handle_ime(ime) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn submit_composer(&mut self) {
+        let had_content = !self.composer.edit.text.trim().is_empty()
+            || self.composer.edit.pills().next().is_some();
+        self.composer.submit();
+        if had_content && matches!(self.home_view, HomeView::NewThread) {
+            self.home_view = HomeView::Thread("th_showcase".into());
+        }
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, tx: &mut Tx) {
+        self.theme_mode = mode;
+        let light = mode != ThemeMode::Dark;
+        for tab in &mut self.bottom_terminals {
+            tab.terminal.set_light_theme(light);
+        }
+        for term in self.workbench.terminals.values_mut() {
+            term.set_light_theme(light);
+        }
+        tx.set_color_scheme(mode.color_scheme());
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast_message = Some(msg.into());
+    }
+}
+
+pub const SAMPLE_DIFF_PATCH: &str = "\
+diff --git a/crates/pigcode-protocol/src/protocol.rs b/crates/pigcode-protocol/src/protocol.rs
+index 1f48b01..9a3e202 100644
+--- a/crates/pigcode-protocol/src/protocol.rs
++++ b/crates/pigcode-protocol/src/protocol.rs
+@@ -14,5 +14,7 @@ pub fn build_client() -> Result<Client, ProtocolError> {
+     let config = ClientConfig::default();
+     let mut client = Client::new(config);
+-    let timeout = Duration::from_secs(5);
++    let timeout = Duration::from_secs(30);
++    let retry_limit: u8 = 3;
+     client.set_timeout(timeout);
++    client.set_retries(retry_limit);
+     Ok(client)
+ }
+diff --git a/README.md b/README.md
+index 821d331..aa9120e 100644
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,5 @@
+ # Demo
+ 
+ A small project for screenshots.
++
++Run `cargo run --bin showcase` to preview the desktop shell.
+diff --git a/Cargo.toml b/Cargo.toml
+index 3a90f12..c409e2a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -4,3 +4,5 @@ name = \"pigcode-showcase\"
+ version = \"0.1.0\"
+ edition = \"2024\"
++
++# M2 desktop UI preview configuration
+";
