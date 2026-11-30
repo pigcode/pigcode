@@ -1,0 +1,1983 @@
+//! Non-blocking bridge between the Rune GPU UI thread and the async Tokio runtime hosting
+//! the embedded `pigcode_host::HostRuntime` plus any paired `RemoteRpcSession` peers.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
+
+use pigcode_client::{
+    HostChannel, HostSlot, OfflineSnapshot, RemoteHostCredentials, RemotePairingUpdate,
+    RemoteRpcSession,
+};
+use pigcode_host::crypto::MasterKey;
+use pigcode_host::rpc::desktop::DesktopRpcDispatcher;
+use pigcode_host::settings::SettingsStore;
+use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
+use pigcode_protocol::methods::{
+    AgentConfigureParams, AgentConfigureResult, AgentListResult, CheckpointCreateParams,
+    CheckpointCreateResult, CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams,
+    CheckpointListResult, CheckpointRestoreParams, CheckpointRestoreResult, DevicesListResult,
+    DevicesRevokeParams, HostSetNameParams, HostSetNameResult, HostStatusResult,
+    PairingCancelParams, PairingConfirmParams, PairingConfirmResult, PairingStartParams,
+    PairingStartResult, PairingViewResult, ProjectAddParams, ProjectAddResult, ProjectListResult,
+    ProjectRemoveParams, RelayClearResult, RelayTestAndSaveParams, RelayTestAndSaveResult,
+    RelayViewResult, RunAnswerQuestionParams, RunInterruptParams, RunRespondApprovalParams,
+    RunStartParams, RunStartResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult, ThreadListParams,
+    ThreadListResult, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams,
+    WorktreeListParams, WorktreeListResult, desktop_only, shared,
+};
+use pigcode_protocol::noise::{StaticKeypair, StaticPrivateKey};
+use pigcode_protocol::pairing::{DesktopPairPayload, TransportChannel};
+use pigcode_protocol::rpc::{RpcMessage, RpcRequest};
+use pigcode_protocol::{
+    AgentInstanceOption, ApprovalDecision, CheckpointId, CheckpointSummary, CommandId, DeviceId,
+    DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, PROTOCOL_VERSION, PermissionMode,
+    ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId, ThreadId, ThreadSummary,
+    WorktreeSummary,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::mpsc as tokio_mpsc;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+const KEY_DESKTOP_UI_PREFS: &str = "desktop.uiPrefs";
+const KEY_DESKTOP_CLIENT_KEY: &str = "desktop.clientIdentity";
+const KEY_DESKTOP_REMOTE_HOSTS: &str = "desktop.remoteHosts";
+const OFFLINE_CACHE_FILE_NAME: &str = "desktop-cache.json";
+
+/// Persisted desktop UI preferences stored in `<profileDir>/settings.json["desktop.uiPrefs"]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopUiPrefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frosted_chrome: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_last_thread: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub host_colors: HashMap<String, String>,
+}
+
+/// Complete initial/refreshed snapshot hydrated from a single Host (local or remote).
+#[derive(Debug, Clone)]
+pub struct HostHydrationPayload {
+    pub slot: HostSlot,
+    pub projects: Vec<ProjectSummary>,
+    pub threads: Vec<ThreadSummary>,
+    pub agents: Vec<AgentInstanceOption>,
+    pub default_instance_id: Option<String>,
+    pub relay_view: Option<RelayViewResult>,
+    pub pairing_view: Option<PairingViewResult>,
+    pub devices: Vec<DeviceSummary>,
+}
+
+/// Commands dispatched asynchronously from the Rune UI thread to the Host runtime thread.
+#[derive(Debug)]
+pub enum BridgeCommand {
+    PickProjectFolder {
+        host_id: HostId,
+    },
+    ProjectAdd {
+        host_id: HostId,
+        root_path: String,
+        name: Option<String>,
+    },
+    ProjectRemove {
+        host_id: HostId,
+        project_id: ProjectId,
+    },
+    WorktreeList {
+        host_id: HostId,
+        project_id: ProjectId,
+    },
+    ThreadOpen {
+        host_id: HostId,
+        thread_id: ThreadId,
+        after_seq: Option<u64>,
+    },
+    ThreadLoadOlder {
+        host_id: HostId,
+        thread_id: ThreadId,
+        before_seq: u64,
+    },
+    ThreadCreate {
+        host_id: HostId,
+        project_id: ProjectId,
+        instance_id: String,
+        model_id: Option<String>,
+        permission_mode: PermissionMode,
+        plan_mode: bool,
+        text: String,
+    },
+    ThreadUpdate {
+        host_id: HostId,
+        thread_id: ThreadId,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+        read_seq: Option<u64>,
+    },
+    RunStart {
+        host_id: HostId,
+        thread_id: ThreadId,
+        text: String,
+        instance_id: Option<String>,
+        model_id: Option<String>,
+        permission_mode: Option<PermissionMode>,
+        plan_mode: Option<bool>,
+    },
+    RunInterrupt {
+        host_id: HostId,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+    },
+    RespondApproval {
+        host_id: HostId,
+        request_id: RequestId,
+        decision: ApprovalDecision,
+        reason: Option<String>,
+    },
+    AnswerQuestion {
+        host_id: HostId,
+        request_id: RequestId,
+        answers: Vec<QuestionAnswer>,
+    },
+    CheckpointList {
+        host_id: HostId,
+        thread_id: ThreadId,
+    },
+    CheckpointCreate {
+        host_id: HostId,
+        thread_id: ThreadId,
+        label: Option<String>,
+    },
+    CheckpointDiff {
+        host_id: HostId,
+        thread_id: ThreadId,
+        from_checkpoint_id: Option<CheckpointId>,
+        to_checkpoint_id: Option<CheckpointId>,
+    },
+    CheckpointRestore {
+        host_id: HostId,
+        thread_id: ThreadId,
+        checkpoint_id: CheckpointId,
+    },
+    AgentRefresh {
+        host_id: HostId,
+    },
+    AgentConfigure {
+        host_id: HostId,
+        instance_id: Option<String>,
+        agent_id: String,
+        display_name: Option<String>,
+        config: Value,
+    },
+    HostSetName {
+        host_id: HostId,
+        host_name: String,
+    },
+    RelayTestAndSave {
+        host_id: HostId,
+        relay_url: String,
+        relay_token: String,
+    },
+    RelayClear {
+        host_id: HostId,
+    },
+    PairingStart {
+        host_id: HostId,
+        role: DeviceRole,
+    },
+    PairingView {
+        host_id: HostId,
+    },
+    PairingConfirm {
+        host_id: HostId,
+        session_id: Option<String>,
+        verification_code: String,
+    },
+    PairingCancel {
+        host_id: HostId,
+        session_id: Option<String>,
+    },
+    DeviceRevoke {
+        host_id: HostId,
+        device_id: DeviceId,
+    },
+    PairRemoteHost {
+        payload_input: String,
+    },
+    ReconnectRemoteHost {
+        host_id: HostId,
+    },
+    RemoveRemoteHost {
+        host_id: HostId,
+    },
+    SaveUiPrefs(DesktopUiPrefs),
+    SaveOfflineSnapshot(OfflineSnapshot),
+    Shutdown,
+}
+
+/// Asynchronous events pushed back from the Host runtime thread to the Rune UI thread.
+#[derive(Debug)]
+pub enum BridgeEvent {
+    UiPrefsLoaded(DesktopUiPrefs),
+    OfflineSnapshotLoaded(OfflineSnapshot),
+    LocalHostReady {
+        host_id: HostId,
+        lan_addr: Option<String>,
+        profile_dir: PathBuf,
+    },
+    LocalHostError(String),
+    HostHydrated(Box<HostHydrationPayload>),
+    HostDisconnected {
+        host_id: HostId,
+        reason: String,
+    },
+    HostEvent {
+        host_id: HostId,
+        event: HostEvent,
+    },
+    ProjectAdded {
+        host_id: HostId,
+        project: ProjectSummary,
+    },
+    WorktreesLoaded {
+        project_id: ProjectId,
+        worktrees: Vec<WorktreeSummary>,
+    },
+    ThreadSubscribed {
+        thread_id: ThreadId,
+        snapshot: ThreadSubscribeResult,
+    },
+    ThreadEventsLoaded {
+        thread_id: ThreadId,
+        page: ThreadEventsResult,
+    },
+    ThreadCreated {
+        host_id: HostId,
+        result: ThreadCreateResult,
+    },
+    CheckpointsLoaded {
+        thread_id: ThreadId,
+        checkpoints: Vec<CheckpointSummary>,
+    },
+    CheckpointDiffLoaded {
+        thread_id: ThreadId,
+        diff: CheckpointDiffResult,
+    },
+    CheckpointRestored {
+        thread_id: ThreadId,
+        checkpoint_id: CheckpointId,
+    },
+    AgentsUpdated {
+        host_id: HostId,
+        instances: Vec<AgentInstanceOption>,
+    },
+    HostNameUpdated {
+        host_id: HostId,
+        host_name: String,
+    },
+    RelayUpdated {
+        host_id: HostId,
+        view: RelayViewResult,
+        toast: Option<String>,
+    },
+    PairingStarted {
+        host_id: HostId,
+        started: PairingStartResult,
+        view: Option<PairingViewResult>,
+    },
+    PairingViewUpdated {
+        host_id: HostId,
+        view: PairingViewResult,
+    },
+    PairingConfirmed {
+        host_id: HostId,
+        result: PairingConfirmResult,
+        devices: Vec<DeviceSummary>,
+    },
+    DevicesUpdated {
+        host_id: HostId,
+        devices: Vec<DeviceSummary>,
+    },
+    RemotePairingAwaitingApproval {
+        host_name: String,
+        verification_code: String,
+    },
+    RemotePairingFailed(String),
+    RemoteHostRemoved(HostId),
+    Toast(String),
+    Error(String),
+}
+
+/// Non-blocking handle owned by `DesktopState` to communicate with the embedded Host runtime.
+pub struct HostBridge {
+    cmd_tx: tokio_mpsc::UnboundedSender<BridgeCommand>,
+    event_rx: mpsc::Receiver<BridgeEvent>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl HostBridge {
+    /// Boots the embedded production `HostRuntime` using resolved platform `profileDir` and
+    /// current machine hostname.
+    #[must_use]
+    pub fn start_default(wake_cb: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let mut cfg = HostConfig::resolve(None).unwrap_or_else(|_| HostConfig::local_default());
+        cfg.runtime = "desktop".into();
+        if let Ok(name) = sysinfo::System::host_name() {
+            let trimmed = name.trim().trim_end_matches(".local").to_owned();
+            if !trimmed.is_empty() {
+                cfg.display_name = trimmed;
+            }
+        }
+        Self::start_with_options(HostStartOptions::new(cfg), wake_cb)
+    }
+
+    /// Boots the embedded `HostRuntime` with custom [`HostStartOptions`] (used for isolated
+    /// `TempDir` + mock `AgentAdapter` integration tests).
+    #[must_use]
+    pub fn start_with_options(
+        options: HostStartOptions,
+        wake_cb: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let emitter = UiEmitter {
+            tx: event_tx,
+            wake: wake_cb,
+        };
+
+        let worker = std::thread::Builder::new()
+            .name("pigcode-host-bridge".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        emitter.send(BridgeEvent::LocalHostError(format!(
+                            "Tokio 运行时初始化失败: {err}"
+                        )));
+                        return;
+                    }
+                };
+                rt.block_on(run_bridge_actor(options, cmd_rx, emitter));
+            })
+            .ok();
+
+        Self {
+            cmd_tx,
+            event_rx,
+            worker,
+        }
+    }
+
+    /// Sends a non-blocking command to the async Host runtime thread.
+    pub fn send(&self, cmd: BridgeCommand) {
+        if self.cmd_tx.send(cmd).is_err() {
+            debug!("HostBridge command dropped: runtime thread exited");
+        }
+    }
+
+    /// Drains all pending [`BridgeEvent`]s without blocking the Rune UI thread.
+    pub fn drain_events(&self) -> Vec<BridgeEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.event_rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    /// Gracefully shuts down the embedded Host runtime and joins its background thread.
+    pub fn shutdown(&mut self) {
+        drop(self.cmd_tx.send(BridgeCommand::Shutdown));
+        if let Some(handle) = self.worker.take() {
+            drop(handle.join());
+        }
+    }
+}
+
+impl Drop for HostBridge {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Clone)]
+struct UiEmitter {
+    tx: mpsc::Sender<BridgeEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl UiEmitter {
+    fn send(&self, event: BridgeEvent) {
+        if self.tx.send(event).is_ok() {
+            (self.wake)();
+        }
+    }
+}
+
+struct BridgeContext {
+    local_host_id: HostId,
+    local_rpc: DesktopRpcDispatcher,
+    profile_dir: PathBuf,
+    settings_store: SettingsStore,
+    client_private_key: Option<StaticPrivateKey>,
+    remote_creds: HashMap<HostId, RemoteHostCredentials>,
+    remote_sessions: HashMap<HostId, RemoteRpcSession>,
+    allow_insecure_loopback: bool,
+    emitter: UiEmitter,
+    cmd_tx: tokio_mpsc::UnboundedSender<InternalMsg>,
+}
+
+enum InternalMsg {
+    RemoteConnected {
+        creds: RemoteHostCredentials,
+        session: Box<RemoteRpcSession>,
+    },
+    RemoteDisconnected {
+        host_id: HostId,
+        reason: String,
+    },
+}
+
+async fn run_bridge_actor(
+    options: HostStartOptions,
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<BridgeCommand>,
+    emitter: UiEmitter,
+) {
+    let profile_dir = options.config.profile_dir.clone();
+    let allow_insecure_loopback = options.relay_connect_options.allow_insecure_loopback;
+    let settings_store = SettingsStore::in_profile_dir(&profile_dir);
+
+    // Load desktop UI preferences and offline remote-host cache immediately.
+    if let Ok(outcome) = settings_store.load()
+        && let Ok(Some(prefs)) = outcome.document.get_typed::<DesktopUiPrefs>(KEY_DESKTOP_UI_PREFS)
+    {
+        emitter.send(BridgeEvent::UiPrefsLoaded(prefs));
+    }
+    if let Some(snapshot) = read_offline_snapshot(&profile_dir) {
+        emitter.send(BridgeEvent::OfflineSnapshotLoaded(snapshot));
+    }
+
+    let mut host = match HostRuntime::start_with_options(options).await {
+        Ok(host) => host,
+        Err(err) => {
+            emitter.send(BridgeEvent::LocalHostError(format!(
+                "本机 Host 内核启动失败（请检查是否有其他 Pigcode 进程占用同一目录）：{err}"
+            )));
+            while let Some(cmd) = cmd_rx.recv().await {
+                if matches!(cmd, BridgeCommand::Shutdown) {
+                    break;
+                }
+            }
+            return;
+        }
+    };
+
+    let local_host_id = host.host_id();
+    let lan_addr = host
+        .transport()
+        .and_then(|t| t.lan_local_addr())
+        .map(|a| format!("ws://{a}/ws"));
+    let Some(local_rpc) = host.desktop_rpc().cloned() else {
+        emitter.send(BridgeEvent::LocalHostError(
+            "本机 Host 未挂载 DesktopRpcDispatcher".into(),
+        ));
+        host.shutdown().await;
+        return;
+    };
+
+    emitter.send(BridgeEvent::LocalHostReady {
+        host_id: local_host_id.clone(),
+        lan_addr,
+        profile_dir: profile_dir.clone(),
+    });
+
+    // Forward live local Host events to UI.
+    let mut local_events = local_rpc.subscribe_events();
+    let local_emitter = emitter.clone();
+    let local_hid = local_host_id.clone();
+    let event_pump = tokio::spawn(async move {
+        loop {
+            match local_events.recv().await {
+                Ok(event) => local_emitter.send(BridgeEvent::HostEvent {
+                    host_id: local_hid.clone(),
+                    event,
+                }),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    warn!(skipped = n, "desktop UI lagged local HostEvent stream");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let master_key = MasterKey::load_or_create(&profile_dir).ok();
+    let client_private_key = master_key
+        .as_ref()
+        .and_then(|mk| load_or_create_desktop_client_key(&settings_store, mk).ok());
+
+    let saved_remotes = load_saved_remote_hosts(&settings_store);
+    let mut remote_creds = HashMap::new();
+    for cred in &saved_remotes {
+        remote_creds.insert(cred.host_id.clone(), cred.clone());
+    }
+
+    let (internal_tx, mut internal_rx) = tokio_mpsc::unbounded_channel();
+    let mut ctx = BridgeContext {
+        local_host_id: local_host_id.clone(),
+        local_rpc: local_rpc.clone(),
+        profile_dir: profile_dir.clone(),
+        settings_store,
+        client_private_key,
+        remote_creds,
+        remote_sessions: HashMap::new(),
+        allow_insecure_loopback,
+        emitter: emitter.clone(),
+        cmd_tx: internal_tx.clone(),
+    };
+
+    // Hydrate local host immediately.
+    if let Ok(hydrated) = hydrate_local_host(&ctx.local_rpc, &ctx.local_host_id).await {
+        ctx.emitter.send(BridgeEvent::HostHydrated(Box::new(hydrated)));
+    }
+
+    // Attempt background reconnect to any saved remote hosts.
+    if let Some(priv_key) = ctx.client_private_key.clone() {
+        for cred in saved_remotes {
+            spawn_remote_reconnect(
+                priv_key.clone(),
+                cred,
+                ctx.allow_insecure_loopback,
+                internal_tx.clone(),
+                emitter.clone(),
+            );
+        }
+    }
+
+    // Main command + internal event loop.
+    loop {
+        tokio::select! {
+            biased;
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    break;
+                };
+                if matches!(cmd, BridgeCommand::Shutdown) {
+                    break;
+                }
+                handle_command(&mut ctx, cmd).await;
+            }
+            maybe_internal = internal_rx.recv() => {
+                let Some(msg) = maybe_internal else {
+                    continue;
+                };
+                match msg {
+                    InternalMsg::RemoteConnected { creds, session } => {
+                        let session = *session;
+                        let hid = creds.host_id.clone();
+                        ctx.remote_creds.insert(hid.clone(), creds.clone());
+                        save_remote_hosts(&ctx.settings_store, &ctx.remote_creds);
+                        if let Some(old) = ctx.remote_sessions.insert(hid.clone(), session.clone()) {
+                            old.close();
+                        }
+                        spawn_remote_event_pump(
+                            hid.clone(),
+                            session.clone(),
+                            ctx.emitter.clone(),
+                            ctx.cmd_tx.clone(),
+                        );
+                        match hydrate_remote_host(&session).await {
+                            Ok(hydrated) => {
+                                ctx.emitter.send(BridgeEvent::HostHydrated(Box::new(hydrated)));
+                            }
+                            Err(err) => {
+                                ctx.emitter.send(BridgeEvent::Error(format!(
+                                    "远程主机 {} 数据拉取失败: {err}",
+                                    creds.host_name
+                                )));
+                            }
+                        }
+                    }
+                    InternalMsg::RemoteDisconnected { host_id, reason } => {
+                        let _ = ctx.remote_sessions.remove(&host_id);
+                        ctx.emitter.send(BridgeEvent::HostDisconnected { host_id, reason });
+                    }
+                }
+            }
+        }
+    }
+
+    for session in ctx.remote_sessions.values() {
+        session.close();
+    }
+    event_pump.abort();
+    host.shutdown().await;
+}
+
+async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
+    match cmd {
+        BridgeCommand::PickProjectFolder { host_id } => {
+            if host_id != ctx.local_host_id {
+                ctx.emitter.send(BridgeEvent::Toast(
+                    "远程主机请通过路径或远程 CLI 添加项目".into(),
+                ));
+                return;
+            }
+            let picked = tokio::task::spawn_blocking(pick_native_folder)
+                .await
+                .ok()
+                .flatten();
+            let Some(path) = picked else {
+                return;
+            };
+            let path_str = path.to_string_lossy().into_owned();
+            let res: Result<ProjectAddResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::PROJECT_ADD,
+                Some(&ProjectAddParams {
+                    root_path: path_str,
+                    name: None,
+                }),
+            )
+            .await;
+            match res {
+                Ok(added) => {
+                    ctx.emitter.send(BridgeEvent::ProjectAdded {
+                        host_id,
+                        project: added.project,
+                    });
+                }
+                Err(err) => ctx.emitter.send(BridgeEvent::Error(format!("添加项目失败: {err}"))),
+            }
+        }
+        BridgeCommand::ProjectAdd {
+            host_id,
+            root_path,
+            name,
+        } => {
+            let res: Result<ProjectAddResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::PROJECT_ADD,
+                Some(&ProjectAddParams { root_path, name }),
+            )
+            .await;
+            match res {
+                Ok(added) => {
+                    ctx.emitter.send(BridgeEvent::ProjectAdded {
+                        host_id,
+                        project: added.project,
+                    });
+                }
+                Err(err) => ctx.emitter.send(BridgeEvent::Error(format!("添加项目失败: {err}"))),
+            }
+        }
+        BridgeCommand::ProjectRemove {
+            host_id,
+            project_id,
+        } => {
+            let res: Result<Value, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::PROJECT_REMOVE,
+                Some(&ProjectRemoveParams { project_id }),
+            )
+            .await;
+            if let Err(err) = res {
+                ctx.emitter
+                    .send(BridgeEvent::Error(format!("移除项目失败: {err}")));
+            }
+        }
+        BridgeCommand::WorktreeList {
+            host_id,
+            project_id,
+        } => {
+            let res: Result<WorktreeListResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::WORKTREE_LIST,
+                Some(&WorktreeListParams {
+                    project_id: project_id.clone(),
+                }),
+            )
+            .await;
+            if let Ok(list) = res {
+                ctx.emitter.send(BridgeEvent::WorktreesLoaded {
+                    project_id,
+                    worktrees: list.worktrees,
+                });
+            }
+        }
+        BridgeCommand::ThreadOpen {
+            host_id,
+            thread_id,
+            after_seq,
+        } => {
+            let sub: Result<ThreadSubscribeResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                shared::THREAD_SUBSCRIBE,
+                Some(&ThreadSubscribeParams {
+                    thread_id: thread_id.clone(),
+                    after_seq,
+                    limit: Some(200),
+                }),
+            )
+            .await;
+            match sub {
+                Ok(snapshot) => {
+                    let latest_seq = snapshot.latest_seq;
+                    ctx.emitter.send(BridgeEvent::ThreadSubscribed {
+                        thread_id: thread_id.clone(),
+                        snapshot,
+                    });
+                    if latest_seq > 0 {
+                        drop(
+                            dispatch_typed::<_, Value>(
+                                ctx,
+                                &host_id,
+                                shared::THREAD_UPDATE,
+                                Some(&ThreadUpdateParams {
+                                    thread_id: thread_id.clone(),
+                                    pinned: None,
+                                    archived: None,
+                                    read_seq: Some(latest_seq),
+                                }),
+                            )
+                            .await,
+                        );
+                    }
+                    if let Ok(cps) = dispatch_typed::<_, CheckpointListResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::CHECKPOINT_LIST,
+                        Some(&CheckpointListParams {
+                            thread_id: thread_id.clone(),
+                        }),
+                    )
+                    .await
+                    {
+                        ctx.emitter.send(BridgeEvent::CheckpointsLoaded {
+                            thread_id: thread_id.clone(),
+                            checkpoints: cps.checkpoints,
+                        });
+                    }
+                    if let Ok(diff) = dispatch_typed::<_, CheckpointDiffResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::CHECKPOINT_DIFF,
+                        Some(&CheckpointDiffParams {
+                            thread_id: thread_id.clone(),
+                            from_checkpoint_id: None,
+                            to_checkpoint_id: None,
+                            cursor: None,
+                            limit_bytes: Some(256 * 1024),
+                        }),
+                    )
+                    .await
+                    {
+                        ctx.emitter.send(BridgeEvent::CheckpointDiffLoaded {
+                            thread_id,
+                            diff,
+                        });
+                    }
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("加载会话失败: {err}"))),
+            }
+        }
+        BridgeCommand::ThreadLoadOlder {
+            host_id,
+            thread_id,
+            before_seq,
+        } => {
+            if let Ok(page) = dispatch_typed::<_, ThreadEventsResult>(
+                ctx,
+                &host_id,
+                shared::THREAD_EVENTS,
+                Some(&ThreadEventsParams {
+                    thread_id: thread_id.clone(),
+                    before_seq: Some(before_seq),
+                    after_seq: None,
+                    limit: Some(100),
+                }),
+            )
+            .await
+            {
+                ctx.emitter
+                    .send(BridgeEvent::ThreadEventsLoaded { thread_id, page });
+            }
+        }
+        BridgeCommand::ThreadCreate {
+            host_id,
+            project_id,
+            instance_id,
+            model_id,
+            permission_mode,
+            plan_mode,
+            text,
+        } => {
+            let res: Result<ThreadCreateResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                shared::THREAD_CREATE,
+                Some(&ThreadCreateParams {
+                    command_id: CommandId(Uuid::new_v4().to_string()),
+                    project_id,
+                    instance_id,
+                    model_id,
+                    permission_mode,
+                    plan_mode: Some(plan_mode),
+                    text,
+                }),
+            )
+            .await;
+            match res {
+                Ok(created) => {
+                    let tid = created.thread.id.clone();
+                    ctx.emitter.send(BridgeEvent::ThreadCreated {
+                        host_id: host_id.clone(),
+                        result: created,
+                    });
+                    if let Ok(snapshot) = dispatch_typed::<_, ThreadSubscribeResult>(
+                        ctx,
+                        &host_id,
+                        shared::THREAD_SUBSCRIBE,
+                        Some(&ThreadSubscribeParams {
+                            thread_id: tid.clone(),
+                            after_seq: None,
+                            limit: Some(200),
+                        }),
+                    )
+                    .await
+                    {
+                        ctx.emitter.send(BridgeEvent::ThreadSubscribed {
+                            thread_id: tid,
+                            snapshot,
+                        });
+                    }
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("发起新会话失败: {err}"))),
+            }
+        }
+        BridgeCommand::ThreadUpdate {
+            host_id,
+            thread_id,
+            pinned,
+            archived,
+            read_seq,
+        } => {
+            if let Err(err) = dispatch_typed::<_, Value>(
+                ctx,
+                &host_id,
+                shared::THREAD_UPDATE,
+                Some(&ThreadUpdateParams {
+                    thread_id,
+                    pinned,
+                    archived,
+                    read_seq,
+                }),
+            )
+            .await
+            {
+                ctx.emitter
+                    .send(BridgeEvent::Error(format!("更新会话状态失败: {err}")));
+            }
+        }
+        BridgeCommand::RunStart {
+            host_id,
+            thread_id,
+            text,
+            instance_id,
+            model_id,
+            permission_mode,
+            plan_mode,
+        } => {
+            let res: Result<RunStartResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                shared::RUN_START,
+                Some(&RunStartParams {
+                    command_id: CommandId(Uuid::new_v4().to_string()),
+                    thread_id,
+                    text,
+                    instance_id,
+                    model_id,
+                    permission_mode,
+                    plan_mode,
+                }),
+            )
+            .await;
+            if let Err(err) = res {
+                ctx.emitter
+                    .send(BridgeEvent::Error(format!("发送消息失败: {err}")));
+            }
+        }
+        BridgeCommand::RunInterrupt {
+            host_id,
+            thread_id,
+            run_id,
+        } => {
+            if let Err(err) = dispatch_typed::<_, Value>(
+                ctx,
+                &host_id,
+                shared::RUN_INTERRUPT,
+                Some(&RunInterruptParams { thread_id, run_id }),
+            )
+            .await
+            {
+                ctx.emitter
+                    .send(BridgeEvent::Error(format!("中断运行失败: {err}")));
+            }
+        }
+        BridgeCommand::RespondApproval {
+            host_id,
+            request_id,
+            decision,
+            reason,
+        } => {
+            if let Err(err) = dispatch_typed::<_, Value>(
+                ctx,
+                &host_id,
+                shared::RUN_RESPOND_APPROVAL,
+                Some(&RunRespondApprovalParams {
+                    request_id,
+                    decision,
+                    reason,
+                }),
+            )
+            .await
+            {
+                ctx.emitter
+                    .send(BridgeEvent::Error(format!("审批操作失败: {err}")));
+            }
+        }
+        BridgeCommand::AnswerQuestion {
+            host_id,
+            request_id,
+            answers,
+        } => {
+            if let Err(err) = dispatch_typed::<_, Value>(
+                ctx,
+                &host_id,
+                shared::RUN_ANSWER_QUESTION,
+                Some(&RunAnswerQuestionParams {
+                    request_id,
+                    answers,
+                }),
+            )
+            .await
+            {
+                ctx.emitter
+                    .send(BridgeEvent::Error(format!("提交回答失败: {err}")));
+            }
+        }
+        BridgeCommand::CheckpointList { host_id, thread_id } => {
+            if let Ok(res) = dispatch_typed::<_, CheckpointListResult>(
+                ctx,
+                &host_id,
+                desktop_only::CHECKPOINT_LIST,
+                Some(&CheckpointListParams {
+                    thread_id: thread_id.clone(),
+                }),
+            )
+            .await
+            {
+                ctx.emitter.send(BridgeEvent::CheckpointsLoaded {
+                    thread_id,
+                    checkpoints: res.checkpoints,
+                });
+            }
+        }
+        BridgeCommand::CheckpointCreate {
+            host_id,
+            thread_id,
+            label,
+        } => {
+            let res: Result<CheckpointCreateResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::CHECKPOINT_CREATE,
+                Some(&CheckpointCreateParams {
+                    thread_id: thread_id.clone(),
+                    label,
+                }),
+            )
+            .await;
+            match res {
+                Ok(_) => {
+                    ctx.emitter
+                        .send(BridgeEvent::Toast("已创建工作区检查点".into()));
+                    if let Ok(list) = dispatch_typed::<_, CheckpointListResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::CHECKPOINT_LIST,
+                        Some(&CheckpointListParams {
+                            thread_id: thread_id.clone(),
+                        }),
+                    )
+                    .await
+                    {
+                        ctx.emitter.send(BridgeEvent::CheckpointsLoaded {
+                            thread_id,
+                            checkpoints: list.checkpoints,
+                        });
+                    }
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("创建检查点失败: {err}"))),
+            }
+        }
+        BridgeCommand::CheckpointDiff {
+            host_id,
+            thread_id,
+            from_checkpoint_id,
+            to_checkpoint_id,
+        } => {
+            if let Ok(diff) = dispatch_typed::<_, CheckpointDiffResult>(
+                ctx,
+                &host_id,
+                desktop_only::CHECKPOINT_DIFF,
+                Some(&CheckpointDiffParams {
+                    thread_id: thread_id.clone(),
+                    from_checkpoint_id,
+                    to_checkpoint_id,
+                    cursor: None,
+                    limit_bytes: Some(256 * 1024),
+                }),
+            )
+            .await
+            {
+                ctx.emitter
+                    .send(BridgeEvent::CheckpointDiffLoaded { thread_id, diff });
+            }
+        }
+        BridgeCommand::CheckpointRestore {
+            host_id,
+            thread_id,
+            checkpoint_id,
+        } => {
+            let res: Result<CheckpointRestoreResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::CHECKPOINT_RESTORE,
+                Some(&CheckpointRestoreParams {
+                    thread_id: thread_id.clone(),
+                    checkpoint_id: checkpoint_id.clone(),
+                }),
+            )
+            .await;
+            match res {
+                Ok(restored) => {
+                    ctx.emitter.send(BridgeEvent::CheckpointRestored {
+                        thread_id: thread_id.clone(),
+                        checkpoint_id: restored.checkpoint_id,
+                    });
+                    if let Ok(diff) = dispatch_typed::<_, CheckpointDiffResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::CHECKPOINT_DIFF,
+                        Some(&CheckpointDiffParams {
+                            thread_id: thread_id.clone(),
+                            from_checkpoint_id: None,
+                            to_checkpoint_id: None,
+                            cursor: None,
+                            limit_bytes: Some(256 * 1024),
+                        }),
+                    )
+                    .await
+                    {
+                        ctx.emitter
+                            .send(BridgeEvent::CheckpointDiffLoaded { thread_id, diff });
+                    }
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("恢复检查点失败: {err}"))),
+            }
+        }
+        BridgeCommand::AgentRefresh { host_id } => {
+            let res: Result<AgentListResult, String> =
+                dispatch_typed::<Value, _>(ctx, &host_id, desktop_only::AGENT_LIST, None).await;
+            match res {
+                Ok(list) => {
+                    ctx.emitter.send(BridgeEvent::AgentsUpdated {
+                        host_id,
+                        instances: list.instances,
+                    });
+                    ctx.emitter
+                        .send(BridgeEvent::Toast("已刷新 Agent 检测结果".into()));
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("扫描 Agent 失败: {err}"))),
+            }
+        }
+        BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id,
+            agent_id,
+            display_name,
+            config,
+        } => {
+            let res: Result<AgentConfigureResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::AGENT_CONFIGURE,
+                Some(&AgentConfigureParams {
+                    instance_id,
+                    agent_id,
+                    display_name,
+                    config,
+                }),
+            )
+            .await;
+            match res {
+                Ok(cfg) => {
+                    ctx.emitter.send(BridgeEvent::Toast(format!(
+                        "已保存 Agent「{}」配置",
+                        cfg.instance.display_name
+                    )));
+                    if let Ok(list) =
+                        dispatch_typed::<Value, AgentListResult>(ctx, &host_id, desktop_only::AGENT_LIST, None)
+                            .await
+                    {
+                        ctx.emitter.send(BridgeEvent::AgentsUpdated {
+                            host_id,
+                            instances: list.instances,
+                        });
+                    }
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("配置 Agent 失败: {err}"))),
+            }
+        }
+        BridgeCommand::HostSetName { host_id, host_name } => {
+            let res: Result<HostSetNameResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::HOST_SET_NAME,
+                Some(&HostSetNameParams { host_name }),
+            )
+            .await;
+            match res {
+                Ok(updated) => {
+                    ctx.emitter.send(BridgeEvent::HostNameUpdated {
+                        host_id,
+                        host_name: updated.host_name,
+                    });
+                    ctx.emitter.send(BridgeEvent::Toast("主机名称已保存".into()));
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("修改主机名失败: {err}"))),
+            }
+        }
+        BridgeCommand::RelayTestAndSave {
+            host_id,
+            relay_url,
+            relay_token,
+        } => {
+            let res: Result<RelayTestAndSaveResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::RELAY_TEST_AND_SAVE,
+                Some(&RelayTestAndSaveParams {
+                    relay_url,
+                    relay_token,
+                }),
+            )
+            .await;
+            match res {
+                Ok(saved) => {
+                    let view = dispatch_typed::<Value, RelayViewResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::RELAY_VIEW,
+                        None,
+                    )
+                    .await
+                    .unwrap_or(RelayViewResult {
+                        configured: true,
+                        relay_url: Some(saved.relay_url),
+                        relay_revision: Some(saved.relay_revision),
+                        connected: true,
+                    });
+                    ctx.emitter.send(BridgeEvent::RelayUpdated {
+                        host_id,
+                        view,
+                        toast: Some("中继连接测试通过并已保存".into()),
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("中继测试失败: {err}"))),
+            }
+        }
+        BridgeCommand::RelayClear { host_id } => {
+            let res: Result<RelayClearResult, String> =
+                dispatch_typed::<Value, _>(ctx, &host_id, desktop_only::RELAY_CLEAR, None).await;
+            match res {
+                Ok(_) => {
+                    let view = dispatch_typed::<Value, RelayViewResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::RELAY_VIEW,
+                        None,
+                    )
+                    .await
+                    .unwrap_or(RelayViewResult {
+                        configured: false,
+                        relay_url: None,
+                        relay_revision: None,
+                        connected: false,
+                    });
+                    ctx.emitter.send(BridgeEvent::RelayUpdated {
+                        host_id,
+                        view,
+                        toast: Some("已清除中继配置".into()),
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("清除中继失败: {err}"))),
+            }
+        }
+        BridgeCommand::PairingStart { host_id, role } => {
+            let res: Result<PairingStartResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::PAIRING_START,
+                Some(&PairingStartParams {
+                    role,
+                    ttl_seconds: Some(180),
+                }),
+            )
+            .await;
+            match res {
+                Ok(started) => {
+                    let view = dispatch_typed::<Value, PairingViewResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::PAIRING_VIEW,
+                        None,
+                    )
+                    .await
+                    .ok();
+                    ctx.emitter.send(BridgeEvent::PairingStarted {
+                        host_id,
+                        started,
+                        view,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("开启配对失败: {err}"))),
+            }
+        }
+        BridgeCommand::PairingView { host_id } => {
+            if let Ok(view) = dispatch_typed::<Value, PairingViewResult>(
+                ctx,
+                &host_id,
+                desktop_only::PAIRING_VIEW,
+                None,
+            )
+            .await
+            {
+                ctx.emitter
+                    .send(BridgeEvent::PairingViewUpdated { host_id, view });
+            }
+        }
+        BridgeCommand::PairingConfirm {
+            host_id,
+            session_id,
+            verification_code,
+        } => {
+            let res: Result<PairingConfirmResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::PAIRING_CONFIRM,
+                Some(&PairingConfirmParams {
+                    session_id,
+                    verification_code,
+                }),
+            )
+            .await;
+            match res {
+                Ok(result) => {
+                    let devices = dispatch_typed::<Value, DevicesListResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::DEVICES_LIST,
+                        None,
+                    )
+                    .await
+                    .map(|d| d.devices)
+                    .unwrap_or_default();
+                    ctx.emitter.send(BridgeEvent::PairingConfirmed {
+                        host_id,
+                        result,
+                        devices,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("确认配对失败: {err}"))),
+            }
+        }
+        BridgeCommand::PairingCancel {
+            host_id,
+            session_id,
+        } => {
+            drop(
+                dispatch_typed::<_, Value>(
+                    ctx,
+                    &host_id,
+                    desktop_only::PAIRING_CANCEL,
+                    Some(&PairingCancelParams { session_id }),
+                )
+                .await,
+            );
+            if let Ok(view) = dispatch_typed::<Value, PairingViewResult>(
+                ctx,
+                &host_id,
+                desktop_only::PAIRING_VIEW,
+                None,
+            )
+            .await
+            {
+                ctx.emitter
+                    .send(BridgeEvent::PairingViewUpdated { host_id, view });
+            }
+        }
+        BridgeCommand::DeviceRevoke { host_id, device_id } => {
+            let res: Result<Value, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::DEVICES_REVOKE,
+                Some(&DevicesRevokeParams { device_id }),
+            )
+            .await;
+            match res {
+                Ok(_) => {
+                    if let Ok(list) = dispatch_typed::<Value, DevicesListResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::DEVICES_LIST,
+                        None,
+                    )
+                    .await
+                    {
+                        ctx.emitter.send(BridgeEvent::DevicesUpdated {
+                            host_id,
+                            devices: list.devices,
+                        });
+                    }
+                    ctx.emitter.send(BridgeEvent::Toast("已吊销配对设备".into()));
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("吊销设备失败: {err}"))),
+            }
+        }
+        BridgeCommand::PairRemoteHost { payload_input } => {
+            let payload = match DesktopPairPayload::from_uri_or_json(&payload_input) {
+                Ok(p) => p,
+                Err(err) => {
+                    ctx.emitter
+                        .send(BridgeEvent::RemotePairingFailed(format!("配对凭据格式无效: {err}")));
+                    return;
+                }
+            };
+            let Some(priv_key) = ctx.client_private_key.clone() else {
+                ctx.emitter.send(BridgeEvent::RemotePairingFailed(
+                    "本机客户端密钥未初始化".into(),
+                ));
+                return;
+            };
+            let device_name = sysinfo::System::host_name()
+                .ok()
+                .map(|s| s.trim().trim_end_matches(".local").to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Pigcode Desktop".into());
+            let allow_loopback = ctx.allow_insecure_loopback;
+            let emitter = ctx.emitter.clone();
+            let internal_tx = ctx.cmd_tx.clone();
+            drop(tokio::spawn(async move {
+                let cb_emitter = emitter.clone();
+                match RemoteRpcSession::pair_desktop(
+                    &priv_key,
+                    &device_name,
+                    &payload,
+                    allow_loopback,
+                    move |update| match update {
+                        RemotePairingUpdate::AwaitingApproval {
+                            host_name,
+                            verification_code,
+                            ..
+                        } => {
+                            cb_emitter.send(BridgeEvent::RemotePairingAwaitingApproval {
+                                host_name,
+                                verification_code,
+                            });
+                        }
+                    },
+                )
+                .await
+                {
+                    Ok((creds, session)) => {
+                        drop(internal_tx.send(InternalMsg::RemoteConnected {
+                            creds,
+                            session: Box::new(session),
+                        }));
+                    }
+                    Err(err) => {
+                        emitter.send(BridgeEvent::RemotePairingFailed(err.to_string()));
+                    }
+                }
+            }));
+        }
+        BridgeCommand::ReconnectRemoteHost { host_id } => {
+            let Some(creds) = ctx.remote_creds.get(&host_id).cloned() else {
+                ctx.emitter
+                    .send(BridgeEvent::Error("未找到该远程主机的已保存凭据".into()));
+                return;
+            };
+            let Some(priv_key) = ctx.client_private_key.clone() else {
+                return;
+            };
+            spawn_remote_reconnect(
+                priv_key,
+                creds,
+                ctx.allow_insecure_loopback,
+                ctx.cmd_tx.clone(),
+                ctx.emitter.clone(),
+            );
+        }
+        BridgeCommand::RemoveRemoteHost { host_id } => {
+            if let Some(session) = ctx.remote_sessions.remove(&host_id) {
+                session.close();
+            }
+            let _ = ctx.remote_creds.remove(&host_id);
+            save_remote_hosts(&ctx.settings_store, &ctx.remote_creds);
+            ctx.emitter.send(BridgeEvent::RemoteHostRemoved(host_id));
+        }
+        BridgeCommand::SaveUiPrefs(prefs) => {
+            if let Err(err) = ctx
+                .settings_store
+                .update(|doc| doc.set_typed(KEY_DESKTOP_UI_PREFS, &prefs))
+            {
+                debug!(error = %err, "failed to persist desktop UI prefs");
+            }
+        }
+        BridgeCommand::SaveOfflineSnapshot(snap) => {
+            write_offline_snapshot(&ctx.profile_dir, &snap);
+        }
+        BridgeCommand::Shutdown => {}
+    }
+}
+
+async fn dispatch_typed<P: Serialize, R: serde::de::DeserializeOwned>(
+    ctx: &BridgeContext,
+    host_id: &HostId,
+    method: &str,
+    params: Option<&P>,
+) -> Result<R, String> {
+    let params_val = match params {
+        Some(p) => Some(serde_json::to_value(p).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    if host_id == &ctx.local_host_id {
+        let req = RpcRequest::new(
+            format!("local-{}", Uuid::new_v4().simple()),
+            method.to_owned(),
+            params_val,
+        );
+        match ctx.local_rpc.dispatch_local(req).await {
+            RpcMessage::Success(ok) => {
+                serde_json::from_value(ok.result).map_err(|e| e.to_string())
+            }
+            RpcMessage::Failure(fail) => Err(fail.error.message),
+            _ => Err("unexpected JSON-RPC reply".into()),
+        }
+    } else if let Some(remote) = ctx.remote_sessions.get(host_id) {
+        let raw = remote
+            .call_raw(method, params_val)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::from_value(raw).map_err(|e| e.to_string())
+    } else {
+        Err("远程主机当前离线（仅只读缓存可用）".into())
+    }
+}
+
+async fn local_call<P: Serialize, R: serde::de::DeserializeOwned>(
+    rpc: &DesktopRpcDispatcher,
+    method: &str,
+    params: Option<&P>,
+) -> Result<R, String> {
+    let val = match params {
+        Some(p) => Some(serde_json::to_value(p).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let req = RpcRequest::new(
+        format!("hydrate-{}", Uuid::new_v4().simple()),
+        method.to_owned(),
+        val,
+    );
+    match rpc.dispatch_local(req).await {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).map_err(|e| e.to_string()),
+        RpcMessage::Failure(fail) => Err(fail.error.message),
+        _ => Err("unexpected JSON-RPC reply".into()),
+    }
+}
+
+async fn hydrate_local_host(
+    rpc: &DesktopRpcDispatcher,
+    host_id: &HostId,
+) -> Result<HostHydrationPayload, String> {
+    let status: HostStatusResult = local_call::<Value, _>(rpc, shared::HOST_STATUS, None).await?;
+    let projects: ProjectListResult =
+        local_call::<Value, _>(rpc, shared::PROJECT_LIST, None).await?;
+    let threads: ThreadListResult = local_call(
+        rpc,
+        shared::THREAD_LIST,
+        Some(&ThreadListParams {
+            project_id: None,
+            include_archived: Some(true),
+            cursor: None,
+            limit: Some(200),
+        }),
+    )
+    .await?;
+    let draft: ThreadDraftOptionsResult =
+        local_call::<Value, _>(rpc, shared::THREAD_DRAFT_OPTIONS, None)
+            .await
+            .unwrap_or(ThreadDraftOptionsResult {
+                instances: Vec::new(),
+                default_instance_id: None,
+            });
+    let relay_view = local_call::<Value, RelayViewResult>(rpc, desktop_only::RELAY_VIEW, None)
+        .await
+        .ok();
+    let pairing_view =
+        local_call::<Value, PairingViewResult>(rpc, desktop_only::PAIRING_VIEW, None)
+            .await
+            .ok();
+    let devices = local_call::<Value, DevicesListResult>(rpc, desktop_only::DEVICES_LIST, None)
+        .await
+        .map(|d| d.devices)
+        .unwrap_or_default();
+
+    let summary = HostSummary {
+        id: host_id.clone(),
+        name: status.host_name.clone(),
+        is_local: true,
+        protocol_version: status.protocol_version,
+    };
+    let slot = HostSlot {
+        summary,
+        online: true,
+        channel: HostChannel::LocalKernel,
+        runtime: status.runtime,
+        active_runs: status.active_runs,
+        pending_requests: status.pending_requests,
+        agents: draft.instances.clone(),
+        default_instance_id: draft.default_instance_id.clone(),
+        relay_view: relay_view.clone(),
+        pairing_view: pairing_view.clone(),
+        devices: devices.clone(),
+        last_error: None,
+    };
+
+    Ok(HostHydrationPayload {
+        slot,
+        projects: projects.projects,
+        threads: threads.threads,
+        agents: draft.instances,
+        default_instance_id: draft.default_instance_id,
+        relay_view,
+        pairing_view,
+        devices,
+    })
+}
+
+async fn hydrate_remote_host(session: &RemoteRpcSession) -> Result<HostHydrationPayload, String> {
+    let welcome = session.welcome();
+    let status: HostStatusResult = session
+        .call_typed::<Value, _>(shared::HOST_STATUS, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let projects: ProjectListResult = session
+        .call_typed::<Value, _>(shared::PROJECT_LIST, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let threads: ThreadListResult = session
+        .call_typed(
+            shared::THREAD_LIST,
+            Some(&ThreadListParams {
+                project_id: None,
+                include_archived: Some(true),
+                cursor: None,
+                limit: Some(200),
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let draft: ThreadDraftOptionsResult = session
+        .call_typed::<Value, _>(shared::THREAD_DRAFT_OPTIONS, None)
+        .await
+        .unwrap_or(ThreadDraftOptionsResult {
+            instances: Vec::new(),
+            default_instance_id: None,
+        });
+    let relay_view = session
+        .call_typed::<Value, RelayViewResult>(desktop_only::RELAY_VIEW, None)
+        .await
+        .ok();
+    let pairing_view = session
+        .call_typed::<Value, PairingViewResult>(desktop_only::PAIRING_VIEW, None)
+        .await
+        .ok();
+    let devices = session
+        .call_typed::<Value, DevicesListResult>(desktop_only::DEVICES_LIST, None)
+        .await
+        .map(|d| d.devices)
+        .unwrap_or_default();
+
+    let channel = match welcome.channel {
+        TransportChannel::Lan => HostChannel::LanDirect,
+        TransportChannel::Relay => HostChannel::Relay,
+    };
+    let summary = HostSummary {
+        id: welcome.host_id.clone(),
+        name: status.host_name.clone(),
+        is_local: false,
+        protocol_version: PROTOCOL_VERSION,
+    };
+    let slot = HostSlot {
+        summary,
+        online: true,
+        channel,
+        runtime: status.runtime,
+        active_runs: status.active_runs,
+        pending_requests: status.pending_requests,
+        agents: draft.instances.clone(),
+        default_instance_id: draft.default_instance_id.clone(),
+        relay_view: relay_view.clone(),
+        pairing_view: pairing_view.clone(),
+        devices: devices.clone(),
+        last_error: None,
+    };
+
+    Ok(HostHydrationPayload {
+        slot,
+        projects: projects.projects,
+        threads: threads.threads,
+        agents: draft.instances,
+        default_instance_id: draft.default_instance_id,
+        relay_view,
+        pairing_view,
+        devices,
+    })
+}
+
+fn spawn_remote_reconnect(
+    priv_key: StaticPrivateKey,
+    creds: RemoteHostCredentials,
+    allow_insecure_loopback: bool,
+    internal_tx: tokio_mpsc::UnboundedSender<InternalMsg>,
+    emitter: UiEmitter,
+) {
+    drop(tokio::spawn(async move {
+        match RemoteRpcSession::connect_desktop(&priv_key, &creds, allow_insecure_loopback).await {
+            Ok(session) => {
+                drop(internal_tx.send(InternalMsg::RemoteConnected {
+                    creds,
+                    session: Box::new(session),
+                }));
+            }
+            Err(err) => {
+                emitter.send(BridgeEvent::HostDisconnected {
+                    host_id: creds.host_id,
+                    reason: format!("重连失败: {err}"),
+                });
+            }
+        }
+    }));
+}
+
+fn spawn_remote_event_pump(
+    host_id: HostId,
+    session: RemoteRpcSession,
+    emitter: UiEmitter,
+    internal_tx: tokio_mpsc::UnboundedSender<InternalMsg>,
+) {
+    let mut events_rx = session.subscribe_events();
+    let mut disconnected = session.disconnected_rx();
+    drop(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = disconnected.changed() => {
+                    if *disconnected.borrow() {
+                        break;
+                    }
+                }
+                res = events_rx.recv() => {
+                    match res {
+                        Ok(event) => emitter.send(BridgeEvent::HostEvent {
+                            host_id: host_id.clone(),
+                            event,
+                        }),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+        drop(internal_tx.send(InternalMsg::RemoteDisconnected {
+            host_id,
+            reason: "连接已断开 · 只读缓存".into(),
+        }));
+    }));
+}
+
+fn load_or_create_desktop_client_key(
+    settings_store: &SettingsStore,
+    master_key: &MasterKey,
+) -> Result<StaticPrivateKey, String> {
+    if let Ok(outcome) = settings_store.load()
+        && let Ok(Some(sealed)) = outcome.document.get_typed::<String>(KEY_DESKTOP_CLIENT_KEY)
+        && let Ok(raw) = master_key.unseal_bytes(&sealed)
+        && raw.len() == 32
+    {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&raw);
+        return Ok(StaticPrivateKey::from_bytes(arr));
+    }
+
+    let kp = StaticKeypair::generate().map_err(|e| e.to_string())?;
+    let sealed = master_key
+        .seal_bytes(kp.private.as_bytes())
+        .map_err(|e| e.to_string())?;
+    drop(settings_store.update(|doc| doc.set_typed(KEY_DESKTOP_CLIENT_KEY, &sealed)));
+    Ok(kp.private)
+}
+
+fn load_saved_remote_hosts(settings_store: &SettingsStore) -> Vec<RemoteHostCredentials> {
+    settings_store
+        .load()
+        .ok()
+        .and_then(|o| {
+            o.document
+                .get_typed::<Vec<RemoteHostCredentials>>(KEY_DESKTOP_REMOTE_HOSTS)
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default()
+}
+
+fn save_remote_hosts(
+    settings_store: &SettingsStore,
+    map: &HashMap<HostId, RemoteHostCredentials>,
+) {
+    let mut list: Vec<RemoteHostCredentials> = map.values().cloned().collect();
+    list.sort_by(|a, b| a.host_name.cmp(&b.host_name));
+    drop(settings_store.update(|doc| doc.set_typed(KEY_DESKTOP_REMOTE_HOSTS, &list)));
+}
+
+fn read_offline_snapshot(profile_dir: &Path) -> Option<OfflineSnapshot> {
+    let path = profile_dir.join(OFFLINE_CACHE_FILE_NAME);
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_offline_snapshot(profile_dir: &Path, snap: &OfflineSnapshot) {
+    let path = profile_dir.join(OFFLINE_CACHE_FILE_NAME);
+    if let Ok(bytes) = serde_json::to_vec(snap) {
+        drop(std::fs::write(path, bytes));
+    }
+}
+
+/// Opens a native OS folder selection dialog without blocking the Rune UI thread.
+fn pick_native_folder() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                r#"POSIX path of (choose folder with prompt "选择要添加到 Pigcode 的项目文件夹")"#,
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title=选择项目文件夹"])
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getexistingdirectory"])
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }";
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    }
+}
+
+/// Builds a JSON config value suitable for `agent.configure` with optional fields.
+#[must_use]
+pub fn build_agent_configure_payload(
+    binary_path: Option<&str>,
+    default_model_id: Option<&str>,
+    api_key: Option<&str>,
+    preset_id: Option<&str>,
+    custom_models: &[String],
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(bin) = binary_path
+        && !bin.trim().is_empty()
+    {
+        obj.insert("binaryPath".into(), json!(bin.trim()));
+    }
+    if let Some(model) = default_model_id
+        && !model.trim().is_empty()
+    {
+        obj.insert("defaultModelId".into(), json!(model.trim()));
+    }
+    if let Some(key) = api_key
+        && !key.trim().is_empty()
+    {
+        obj.insert("apiKey".into(), json!(key.trim()));
+    }
+    if let Some(preset) = preset_id
+        && !preset.trim().is_empty()
+    {
+        obj.insert("presetId".into(), json!(preset.trim()));
+    }
+    if !custom_models.is_empty() {
+        let models: Vec<Value> = custom_models
+            .iter()
+            .map(|id| json!({ "id": id, "displayName": id }))
+            .collect();
+        obj.insert("models".into(), Value::Array(models));
+    }
+    Value::Object(obj)
+}
+
+/// Formats an ISO-8601 RFC3339 timestamp string into a concise Chinese relative label.
+#[must_use]
+pub fn format_relative_timestamp(iso: &str) -> String {
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(iso) else {
+        return iso.to_owned();
+    };
+    let now = chrono::Utc::now();
+    let delta = now.signed_duration_since(parsed.with_timezone(&chrono::Utc));
+    if delta.num_seconds() < 90 {
+        return "刚刚".into();
+    }
+    if delta.num_minutes() < 60 {
+        return format!("{} 分钟前", delta.num_minutes());
+    }
+    let local_dt = parsed.with_timezone(&chrono::Local);
+    let local_now = chrono::Local::now();
+    if local_dt.date_naive() == local_now.date_naive() {
+        return local_dt.format("%H:%M").to_string();
+    }
+    if (local_now.date_naive() - local_dt.date_naive()).num_days() == 1 {
+        return "昨天".into();
+    }
+    if delta.num_days() < 7 {
+        use chrono::Datelike;
+        return match local_dt.weekday() {
+            chrono::Weekday::Mon => "周一",
+            chrono::Weekday::Tue => "周二",
+            chrono::Weekday::Wed => "周三",
+            chrono::Weekday::Thu => "周四",
+            chrono::Weekday::Fri => "周五",
+            chrono::Weekday::Sat => "周六",
+            chrono::Weekday::Sun => "周日",
+        }
+        .into();
+    }
+    local_dt.format("%m-%d").to_string()
+}
+
+/// Resolves the current Git branch name for a local directory (best effort, non-panicking).
+#[must_use]
+pub fn detect_git_branch(dir: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch)
+    }
+}

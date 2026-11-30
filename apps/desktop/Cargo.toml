@@ -7,12 +7,23 @@ repository.workspace = true
 description = "Native GPU desktop client for Pigcode built on anomalyco/rune."
 
 [dependencies]
+chrono = { workspace = true }
 pigcode-client = { workspace = true }
 pigcode-host = { workspace = true }
 pigcode-protocol = { workspace = true }
 pigcode-terminal = { workspace = true }
+qrcode = { workspace = true }
 rune = { workspace = true }
 rune-kit = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sysinfo = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

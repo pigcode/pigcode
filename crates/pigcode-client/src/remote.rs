@@ -1,0 +1,846 @@
+//! Remote Pigcode Host Noise IK initiator client (LAN direct WS & Relay v1)
+//! supporting Desktop pairing (`device.pair`) and persistent authenticated JSON-RPC 2.0 sessions.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use pigcode_protocol::framing::{
+    FrameReassembler, FramingError, encode_frames, encode_json_for_role,
+};
+use pigcode_protocol::methods::{
+    self, ProjectChangedParams, RequestPendingParams, RequestResolvedParams, ThreadChangedParams,
+    ThreadDeltaParams, ThreadEventParams, notifications,
+};
+use pigcode_protocol::noise::{
+    NoiseError, NoiseHandshake, NoiseTransport, StaticPrivateKey, StaticPublicKey,
+};
+use pigcode_protocol::pairing::{
+    DesktopPairPayload, HANDSHAKE_STEP_TIMEOUT_SECS, HandshakeControlFrame, NoiseMsg0Payload,
+    NoiseMsg1Payload, PairingError, TransportChannel,
+};
+use pigcode_protocol::relay::{
+    RELAY_PROTOCOL_VERSION, RELAY_WS_PATH, RelayControlFrame, RelayResultStatus,
+    normalize_relay_url,
+};
+use pigcode_protocol::rpc::{ErrorCode, RpcError, RpcMessage, RpcNotification, RpcRequest};
+use pigcode_protocol::{
+    DeviceId, DevicePlatform, DeviceRole, HostEvent, HostId, MAX_PROTOCOL_VERSION,
+    MIN_PROTOCOL_VERSION,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tracing::debug;
+use url::Url;
+use uuid::Uuid;
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_HANDSHAKE_CONTROL_BYTES: usize = 32 * 1024;
+
+type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+type PendingRpcMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcError>>>>>;
+
+/// Serializable credentials for reconnecting to a previously paired remote Pigcode Host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHostCredentials {
+    pub host_id: HostId,
+    pub host_name: String,
+    pub host_public_key: String,
+    #[serde(default)]
+    pub lan_addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_revision: Option<String>,
+}
+
+/// Progress update emitted during an interactive 5-stage Desktop pairing handshake.
+#[derive(Debug, Clone)]
+pub enum RemotePairingUpdate {
+    /// Connected to remote Host and verified proof; awaiting operator confirmation on Host.
+    AwaitingApproval {
+        host_name: String,
+        verification_code: String,
+        channel: TransportChannel,
+    },
+}
+
+/// Metadata negotiated on `session.welcome` once a remote session enters `ready` state.
+#[derive(Debug, Clone)]
+pub struct RemoteSessionWelcome {
+    pub protocol_version: u32,
+    pub host_id: HostId,
+    pub host_name: String,
+    pub device_id: DeviceId,
+    pub runtime: String,
+    pub channel: TransportChannel,
+    pub lan_addresses: Vec<String>,
+}
+
+/// Errors returned by [`RemoteRpcSession`] connection, pairing, or JSON-RPC calls.
+#[derive(Debug, Error)]
+pub enum RemoteClientError {
+    #[error("pairing payload error: {0}")]
+    Pairing(#[from] PairingError),
+    #[error("invalid host public key: {0}")]
+    Noise(#[from] NoiseError),
+    #[error("framing error: {0}")]
+    Framing(#[from] FramingError),
+    #[error("invalid JSON frame: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("WebSocket transport error: {0}")]
+    WebSocket(String),
+    #[error("relay URL error: {0}")]
+    RelayUrl(String),
+    #[error("relay rejected peer admission: {0:?}")]
+    RelayRejected(RelayResultStatus),
+    #[error("connection failed across all LAN and Relay routes: {0}")]
+    AllRoutesFailed(String),
+    #[error("remote device has been revoked by the host")]
+    DeviceRevoked,
+    #[error("pairing rejected by host: {0}")]
+    PairingRejected(String),
+    #[error("incompatible protocol version range [{min}, {max}]")]
+    IncompatibleVersion { min: u32, max: u32 },
+    #[error("unexpected handshake control frame: {0}")]
+    UnexpectedControlFrame(&'static str),
+    #[error("handshake timed out")]
+    Timeout,
+    #[error("remote session closed")]
+    Closed,
+    #[error("RPC error ({code:?}): {message}")]
+    Rpc { code: ErrorCode, message: String },
+}
+
+/// Active authenticated JSON-RPC 2.0 session to one remote Pigcode Host (`DeviceRole::Desktop`).
+#[derive(Clone)]
+pub struct RemoteRpcSession {
+    welcome: RemoteSessionWelcome,
+    outbound_tx: mpsc::Sender<RpcMessage>,
+    pending: PendingRpcMap,
+    events_tx: broadcast::Sender<HostEvent>,
+    disconnected_tx: watch::Sender<bool>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for RemoteRpcSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteRpcSession")
+            .field("host_id", &self.welcome.host_id)
+            .field("host_name", &self.welcome.host_name)
+            .field("channel", &self.welcome.channel)
+            .finish()
+    }
+}
+
+impl RemoteRpcSession {
+    /// Returns negotiated remote host identity and channel metadata.
+    #[must_use]
+    pub fn welcome(&self) -> &RemoteSessionWelcome {
+        &self.welcome
+    }
+
+    /// Subscribes to live [`HostEvent`] push notifications decoded from remote JSON-RPC notifications.
+    #[must_use]
+    pub fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Returns a watch receiver that turns `true` when the underlying remote transport disconnects.
+    #[must_use]
+    pub fn disconnected_rx(&self) -> watch::Receiver<bool> {
+        self.disconnected_tx.subscribe()
+    }
+
+    /// Returns `true` if the session is still open.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        !*self.disconnected_tx.borrow()
+    }
+
+    /// Closes the remote session cleanly.
+    pub fn close(&self) {
+        let _prev = self.shutdown_tx.send_replace(true);
+    }
+
+    /// Sends a typed JSON-RPC 2.0 request and awaits the typed result.
+    pub async fn call_typed<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Option<&P>,
+    ) -> Result<R, RemoteClientError> {
+        let encoded_params = match params {
+            Some(p) => Some(serde_json::to_value(p)?),
+            None => None,
+        };
+        let raw = self.call_raw(method, encoded_params).await?;
+        Ok(serde_json::from_value(raw)?)
+    }
+
+    /// Sends a raw JSON-RPC 2.0 request and awaits its JSON result payload.
+    pub async fn call_raw(
+        &self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, RemoteClientError> {
+        if !self.is_connected() {
+            return Err(RemoteClientError::Closed);
+        }
+        let id = format!("rpc-{}", Uuid::new_v4().simple());
+        let request = RpcRequest::new(id.clone(), method.to_owned(), params);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        {
+            let mut guard = self.pending.lock().await;
+            guard.insert(id.clone(), reply_tx);
+        }
+        if self
+            .outbound_tx
+            .send(RpcMessage::Request(request))
+            .await
+            .is_err()
+        {
+            let mut guard = self.pending.lock().await;
+            let _ = guard.remove(&id);
+            return Err(RemoteClientError::Closed);
+        }
+
+        let waited = timeout(DEFAULT_RPC_TIMEOUT, reply_rx).await;
+        match waited {
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(err))) => Err(RemoteClientError::Rpc {
+                code: err.code,
+                message: err.message,
+            }),
+            Ok(Err(_)) => Err(RemoteClientError::Closed),
+            Err(_) => {
+                let mut guard = self.pending.lock().await;
+                let _ = guard.remove(&id);
+                Err(RemoteClientError::Timeout)
+            }
+        }
+    }
+
+    /// Pairs this Desktop device with a remote Host using a `DesktopPairPayload` (from
+    /// `pigcode://pair?...` URI or JSON), emitting the 6-digit verification code once awaiting
+    /// Host approval, and returns both persistent [`RemoteHostCredentials`] and the live session.
+    pub async fn pair_desktop(
+        local_private_key: &StaticPrivateKey,
+        device_name: &str,
+        payload: &DesktopPairPayload,
+        allow_insecure_loopback: bool,
+        on_update: impl Fn(RemotePairingUpdate) + Send + Sync,
+    ) -> Result<(RemoteHostCredentials, Self), RemoteClientError> {
+        payload.validate(None, allow_insecure_loopback)?;
+        let host_public = StaticPublicKey::from_base64url(&payload.host_key)?;
+        let host_id = host_public.to_host_id();
+
+        let (mut ws, channel) = dial_best_route(
+            &payload.lan_addresses,
+            payload.relay_url.as_deref(),
+            payload.relay_token.as_deref(),
+            &host_id,
+            allow_insecure_loopback,
+        )
+        .await?;
+
+        let msg0_payload = NoiseMsg0Payload::DevicePair {
+            device_name: device_name.to_owned(),
+            role: DeviceRole::Desktop,
+            platform: current_desktop_platform(),
+            secret: payload.secret.clone(),
+        };
+        let mut hs = NoiseHandshake::new_initiator(local_private_key, &host_public)?;
+        let msg0 = hs.write_message(&serde_json::to_vec(&msg0_payload)?)?;
+        send_binary(&mut ws, msg0).await?;
+
+        let step_timeout = Duration::from_secs(HANDSHAKE_STEP_TIMEOUT_SECS);
+        let msg1 = recv_binary_with_timeout(&mut ws, step_timeout).await?;
+        let msg1_plain = hs.read_message(&msg1)?;
+        check_msg1_revocation(&msg1_plain)?;
+
+        let mut transport = hs.into_transport()?;
+        let verification_code = transport.verification_code().to_owned();
+
+        // Stage 2: proof (`device.confirm`)
+        send_encrypted_control(&mut ws, &mut transport, &HandshakeControlFrame::DeviceConfirm)
+            .await?;
+
+        let mut ctrl_reassembler = FrameReassembler::new(MAX_HANDSHAKE_CONTROL_BYTES);
+        let check_frame =
+            recv_encrypted_control(&mut ws, &mut transport, &mut ctrl_reassembler, step_timeout)
+                .await?;
+        match check_frame {
+            HandshakeControlFrame::DeviceCheck => {}
+            HandshakeControlFrame::DeviceRejected { reason } => {
+                return Err(RemoteClientError::PairingRejected(
+                    reason.unwrap_or_else(|| "rejected".into()),
+                ));
+            }
+            _ => {
+                return Err(RemoteClientError::UnexpectedControlFrame(
+                    "expected device.check",
+                ));
+            }
+        }
+
+        on_update(RemotePairingUpdate::AwaitingApproval {
+            host_name: payload.host_name.clone(),
+            verification_code,
+            channel,
+        });
+
+        // Stage 3: approval (`device.approved` or `device.rejected`) — allow up to 3 minutes for user confirm.
+        let approval_frame = recv_encrypted_control(
+            &mut ws,
+            &mut transport,
+            &mut ctrl_reassembler,
+            Duration::from_secs(200),
+        )
+        .await?;
+        let (approved_host_id, approved_host_name, relay_revision) = match approval_frame {
+            HandshakeControlFrame::DeviceApproved {
+                host_id,
+                host_name,
+                relay_revision,
+            } => (host_id, host_name, relay_revision),
+            HandshakeControlFrame::DeviceRejected { reason } => {
+                return Err(RemoteClientError::PairingRejected(
+                    reason.unwrap_or_else(|| "pairing rejected".into()),
+                ));
+            }
+            HandshakeControlFrame::DeviceRevoked => return Err(RemoteClientError::DeviceRevoked),
+            _ => {
+                return Err(RemoteClientError::UnexpectedControlFrame(
+                    "expected device.approved",
+                ));
+            }
+        };
+
+        // Stage 4: hello -> welcome
+        let welcome = complete_hello_stage(
+            &mut ws,
+            &mut transport,
+            &mut ctrl_reassembler,
+            channel,
+            step_timeout,
+        )
+        .await?;
+
+        let mut lan_addresses = welcome.lan_addresses.clone();
+        if lan_addresses.is_empty() {
+            lan_addresses.clone_from(&payload.lan_addresses);
+        }
+
+        let creds = RemoteHostCredentials {
+            host_id: approved_host_id,
+            host_name: approved_host_name,
+            host_public_key: payload.host_key.clone(),
+            lan_addresses,
+            relay_url: payload.relay_url.clone(),
+            relay_token: payload.relay_token.clone(),
+            relay_revision: Some(relay_revision),
+        };
+        let session = spawn_ready_session(ws, transport, welcome);
+        Ok((creds, session))
+    }
+
+    /// Reconnects to an already-paired remote Host (`device.connect`), racing/falling back across
+    /// LAN addresses first and then Relay.
+    pub async fn connect_desktop(
+        local_private_key: &StaticPrivateKey,
+        creds: &RemoteHostCredentials,
+        allow_insecure_loopback: bool,
+    ) -> Result<Self, RemoteClientError> {
+        let host_public = StaticPublicKey::from_base64url(&creds.host_public_key)?;
+        let (mut ws, channel) = dial_best_route(
+            &creds.lan_addresses,
+            creds.relay_url.as_deref(),
+            creds.relay_token.as_deref(),
+            &creds.host_id,
+            allow_insecure_loopback,
+        )
+        .await?;
+
+        let msg0_payload = NoiseMsg0Payload::DeviceConnect {
+            revocation_notice: Some(true),
+        };
+        let mut hs = NoiseHandshake::new_initiator(local_private_key, &host_public)?;
+        let msg0 = hs.write_message(&serde_json::to_vec(&msg0_payload)?)?;
+        send_binary(&mut ws, msg0).await?;
+
+        let step_timeout = Duration::from_secs(HANDSHAKE_STEP_TIMEOUT_SECS);
+        let msg1 = recv_binary_with_timeout(&mut ws, step_timeout).await?;
+        let msg1_plain = hs.read_message(&msg1)?;
+        check_msg1_revocation(&msg1_plain)?;
+
+        let mut transport = hs.into_transport()?;
+        let mut ctrl_reassembler = FrameReassembler::new(MAX_HANDSHAKE_CONTROL_BYTES);
+        let welcome = complete_hello_stage(
+            &mut ws,
+            &mut transport,
+            &mut ctrl_reassembler,
+            channel,
+            step_timeout,
+        )
+        .await?;
+
+        Ok(spawn_ready_session(ws, transport, welcome))
+    }
+}
+
+/// Decodes a canonical JSON-RPC 2.0 server notification into a strongly-typed [`HostEvent`].
+#[must_use]
+pub fn notification_to_host_event(notification: &RpcNotification) -> Option<HostEvent> {
+    let params = notification.params.clone();
+    match notification.method.as_str() {
+        notifications::PROJECT_CHANGED => {
+            let p: ProjectChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::ProjectChanged {
+                project: p.project,
+                removed: p.removed.unwrap_or(false),
+            })
+        }
+        notifications::THREAD_CHANGED => {
+            let p: ThreadChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::ThreadChanged { thread: p.thread })
+        }
+        notifications::THREAD_EVENT => {
+            let p: ThreadEventParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::ThreadEvent { event: p.event })
+        }
+        notifications::THREAD_DELTA => {
+            let p: ThreadDeltaParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::ThreadDelta {
+                thread_id: p.thread_id,
+                run_id: p.run_id,
+                revision: p.revision,
+                kind: p.kind,
+                delta: p.delta,
+                tool_id: p.tool_id,
+            })
+        }
+        notifications::REQUEST_PENDING => {
+            let p: RequestPendingParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::RequestPending { request: p.request })
+        }
+        notifications::REQUEST_RESOLVED => {
+            let p: RequestResolvedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::RequestResolved {
+                request_id: p.request_id,
+                thread_id: p.thread_id,
+                run_id: p.run_id,
+                state: p.state,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Returns the current Desktop OS platform enum for pairing handshakes.
+#[must_use]
+pub const fn current_desktop_platform() -> DevicePlatform {
+    if cfg!(target_os = "macos") {
+        DevicePlatform::Macos
+    } else if cfg!(target_os = "windows") {
+        DevicePlatform::Windows
+    } else {
+        DevicePlatform::Linux
+    }
+}
+
+async fn dial_best_route(
+    lan_addresses: &[String],
+    relay_url: Option<&str>,
+    relay_token: Option<&str>,
+    host_id: &HostId,
+    allow_insecure_loopback: bool,
+) -> Result<(WsStream, TransportChannel), RemoteClientError> {
+    let mut last_err = String::from("no LAN or Relay endpoint configured");
+
+    // 1. Prefer LAN direct WebSocket connections first (short connect timeout so WAN falls back fast).
+    for addr in lan_addresses {
+        match timeout(Duration::from_secs(3), connect_async(addr)).await {
+            Ok(Ok((ws, _))) => return Ok((ws, TransportChannel::Lan)),
+            Ok(Err(err)) => {
+                last_err = format!("LAN `{addr}`: {err}");
+                debug!(addr = %addr, error = %err, "LAN connect attempt failed");
+            }
+            Err(_) => {
+                last_err = format!("LAN `{addr}`: timed out");
+            }
+        }
+    }
+
+    // 2. Fall back to blind Relay v1 (`GET /ws/v1/connect` + `relay.peer` routing frame).
+    if let (Some(url_str), Some(token)) = (relay_url, relay_token) {
+        let normalized = normalize_relay_url(url_str, allow_insecure_loopback)
+            .map_err(|err| RemoteClientError::RelayUrl(err.to_string()))?;
+        let parsed_url =
+            Url::parse(&normalized).map_err(|err| RemoteClientError::RelayUrl(err.to_string()))?;
+        let ws_url = build_relay_ws_url(&parsed_url)?;
+        match timeout(DEFAULT_CONNECT_TIMEOUT, connect_async(ws_url.as_str())).await {
+            Ok(Ok((mut ws, _))) => {
+                let peer_frame = RelayControlFrame::Peer {
+                    version: RELAY_PROTOCOL_VERSION,
+                    token: token.to_owned(),
+                    host_id: host_id.clone(),
+                };
+                let encoded = serde_json::to_string(&peer_frame)?;
+                ws.send(Message::Text(encoded.into()))
+                    .await
+                    .map_err(|e| RemoteClientError::WebSocket(e.to_string()))?;
+
+                let reply_raw =
+                    recv_text_with_timeout(&mut ws, Duration::from_secs(HANDSHAKE_STEP_TIMEOUT_SECS))
+                        .await?;
+                let reply: RelayControlFrame = serde_json::from_str(&reply_raw)?;
+                match reply {
+                    RelayControlFrame::Result {
+                        status: RelayResultStatus::Ok,
+                        ..
+                    } => return Ok((ws, TransportChannel::Relay)),
+                    RelayControlFrame::Result { status, .. } => {
+                        return Err(RemoteClientError::RelayRejected(status));
+                    }
+                    _ => {
+                        return Err(RemoteClientError::UnexpectedControlFrame(
+                            "expected relay.result",
+                        ));
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                last_err = format!("Relay `{ws_url}`: {err}");
+            }
+            Err(_) => {
+                last_err = format!("Relay `{ws_url}`: timed out");
+            }
+        }
+    }
+
+    Err(RemoteClientError::AllRoutesFailed(last_err))
+}
+
+fn build_relay_ws_url(base_http_or_ws: &Url) -> Result<Url, RemoteClientError> {
+    let mut url = base_http_or_ws.clone();
+    let next_scheme = match url.scheme() {
+        "https" | "wss" => "wss",
+        "http" | "ws" => "ws",
+        other => {
+            return Err(RemoteClientError::RelayUrl(format!(
+                "unsupported relay scheme `{other}`"
+            )));
+        }
+    };
+    url.set_scheme(next_scheme)
+        .map_err(|()| RemoteClientError::RelayUrl("failed to switch scheme to ws/wss".into()))?;
+    url.set_path(RELAY_WS_PATH);
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+fn check_msg1_revocation(msg1_plain: &[u8]) -> Result<(), RemoteClientError> {
+    if msg1_plain.is_empty() {
+        return Ok(());
+    }
+    if let Ok(NoiseMsg1Payload::DeviceRevoked) = serde_json::from_slice::<NoiseMsg1Payload>(msg1_plain)
+    {
+        return Err(RemoteClientError::DeviceRevoked);
+    }
+    Ok(())
+}
+
+async fn complete_hello_stage(
+    ws: &mut WsStream,
+    transport: &mut NoiseTransport,
+    ctrl_reassembler: &mut FrameReassembler,
+    channel: TransportChannel,
+    step_timeout: Duration,
+) -> Result<RemoteSessionWelcome, RemoteClientError> {
+    let hello = HandshakeControlFrame::SessionHello {
+        min_version: MIN_PROTOCOL_VERSION,
+        max_version: MAX_PROTOCOL_VERSION,
+        role: DeviceRole::Desktop,
+        capabilities: vec![methods::RESERVED_EXTENSION_NAMESPACES[0].to_owned()],
+    };
+    send_encrypted_control(ws, transport, &hello).await?;
+
+    let frame = recv_encrypted_control(ws, transport, ctrl_reassembler, step_timeout).await?;
+    match frame {
+        HandshakeControlFrame::SessionWelcome {
+            version,
+            host_id,
+            host_name,
+            device_id,
+            runtime,
+            lan_addresses,
+            ..
+        } => Ok(RemoteSessionWelcome {
+            protocol_version: version,
+            host_id,
+            host_name,
+            device_id,
+            runtime,
+            channel,
+            lan_addresses,
+        }),
+        HandshakeControlFrame::SessionIncompatible {
+            min_version,
+            max_version,
+        } => Err(RemoteClientError::IncompatibleVersion {
+            min: min_version,
+            max: max_version,
+        }),
+        HandshakeControlFrame::DeviceRevoked => Err(RemoteClientError::DeviceRevoked),
+        _ => Err(RemoteClientError::UnexpectedControlFrame(
+            "expected session.welcome",
+        )),
+    }
+}
+
+fn spawn_ready_session(
+    ws: WsStream,
+    mut transport: NoiseTransport,
+    welcome: RemoteSessionWelcome,
+) -> RemoteRpcSession {
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<RpcMessage>(256);
+    let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
+    let (events_tx, _) = broadcast::channel::<HostEvent>(512);
+    let (disconnected_tx, _) = watch::channel(false);
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let pending_bg = Arc::clone(&pending);
+    let events_bg = events_tx.clone();
+    let disconnected_bg = disconnected_tx.clone();
+
+    let _join = tokio::spawn(async move {
+        let (mut ws_sink, mut ws_stream) = ws.split();
+        let mut reassembler = FrameReassembler::for_role(DeviceRole::Desktop);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = wait_true(&mut shutdown_rx) => {
+                    drop(ws_sink.send(Message::Close(None)).await);
+                    break;
+                }
+                maybe_out = outbound_rx.recv() => {
+                    let Some(msg) = maybe_out else {
+                        break;
+                    };
+                    let Ok(frames) = encode_json_for_role(&msg, DeviceRole::Desktop) else {
+                        continue;
+                    };
+                    let mut send_failed = false;
+                    for frame in frames {
+                        let Ok(ct) = transport.encrypt(&frame) else {
+                            send_failed = true;
+                            break;
+                        };
+                        if ws_sink.send(Message::Binary(ct.into())).await.is_err() {
+                            send_failed = true;
+                            break;
+                        }
+                    }
+                    if send_failed {
+                        break;
+                    }
+                }
+                maybe_in = ws_stream.next() => {
+                    let Some(Ok(ws_msg)) = maybe_in else {
+                        break;
+                    };
+                    match ws_msg {
+                        Message::Binary(bytes) => {
+                            let Ok(plain) = transport.decrypt(&bytes) else {
+                                break;
+                            };
+                            let Ok(maybe_logical) = reassembler.push_frame(&plain) else {
+                                break;
+                            };
+                            let Some(logical) = maybe_logical else {
+                                continue;
+                            };
+                            if let Ok(HandshakeControlFrame::DeviceRevoked) =
+                                serde_json::from_slice::<HandshakeControlFrame>(&logical)
+                            {
+                                break;
+                            }
+                            let Ok(rpc_msg) = serde_json::from_slice::<RpcMessage>(&logical) else {
+                                continue;
+                            };
+                            match rpc_msg {
+                                RpcMessage::Success(ok) => {
+                                    let tx = {
+                                        let mut guard = pending_bg.lock().await;
+                                        guard.remove(&ok.id)
+                                    };
+                                    if let Some(tx) = tx {
+                                        drop(tx.send(Ok(ok.result)));
+                                    }
+                                }
+                                RpcMessage::Failure(fail) => {
+                                    let tx = {
+                                        let mut guard = pending_bg.lock().await;
+                                        guard.remove(&fail.id)
+                                    };
+                                    if let Some(tx) = tx {
+                                        drop(tx.send(Err(fail.error)));
+                                    }
+                                }
+                                RpcMessage::Notification(notif) => {
+                                    if let Some(event) = notification_to_host_event(&notif) {
+                                        drop(events_bg.send(event));
+                                    }
+                                }
+                                RpcMessage::Request(_) => {}
+                            }
+                        }
+                        Message::Text(txt) => {
+                            if let Ok(RelayControlFrame::Ping) = serde_json::from_str(&txt)
+                                && let Ok(pong) = serde_json::to_string(&RelayControlFrame::Pong)
+                            {
+                                drop(ws_sink.send(Message::Text(pong.into())).await);
+                            }
+                        }
+                        Message::Ping(payload) => {
+                            drop(ws_sink.send(Message::Pong(payload)).await);
+                        }
+                        Message::Close(_) => break,
+                        Message::Pong(_) | Message::Frame(_) => {}
+                    }
+                }
+            }
+        }
+
+        let _prev = disconnected_bg.send_replace(true);
+        let mut guard = pending_bg.lock().await;
+        guard.clear();
+    });
+
+    RemoteRpcSession {
+        welcome,
+        outbound_tx,
+        pending,
+        events_tx,
+        disconnected_tx,
+        shutdown_tx,
+    }
+}
+
+async fn wait_true(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn send_binary(ws: &mut WsStream, bytes: Vec<u8>) -> Result<(), RemoteClientError> {
+    ws.send(Message::Binary(bytes.into()))
+        .await
+        .map_err(|e| RemoteClientError::WebSocket(e.to_string()))
+}
+
+async fn recv_binary_with_timeout(
+    ws: &mut WsStream,
+    limit: Duration,
+) -> Result<Vec<u8>, RemoteClientError> {
+    let fut = async {
+        while let Some(item) = ws.next().await {
+            let msg = item.map_err(|e| RemoteClientError::WebSocket(e.to_string()))?;
+            match msg {
+                Message::Binary(bytes) => return Ok(bytes.to_vec()),
+                Message::Ping(p) => {
+                    drop(ws.send(Message::Pong(p)).await);
+                }
+                Message::Text(txt) => {
+                    if let Ok(RelayControlFrame::Ping) = serde_json::from_str(&txt)
+                        && let Ok(pong) = serde_json::to_string(&RelayControlFrame::Pong)
+                    {
+                        drop(ws.send(Message::Text(pong.into())).await);
+                    }
+                }
+                Message::Close(_) => return Err(RemoteClientError::Closed),
+                Message::Pong(_) | Message::Frame(_) => {}
+            }
+        }
+        Err(RemoteClientError::Closed)
+    };
+    timeout(limit, fut)
+        .await
+        .map_err(|_| RemoteClientError::Timeout)?
+}
+
+async fn recv_text_with_timeout(
+    ws: &mut WsStream,
+    limit: Duration,
+) -> Result<String, RemoteClientError> {
+    let fut = async {
+        while let Some(item) = ws.next().await {
+            let msg = item.map_err(|e| RemoteClientError::WebSocket(e.to_string()))?;
+            match msg {
+                Message::Text(txt) => return Ok(txt.to_string()),
+                Message::Ping(p) => {
+                    drop(ws.send(Message::Pong(p)).await);
+                }
+                Message::Close(_) => return Err(RemoteClientError::Closed),
+                _ => {}
+            }
+        }
+        Err(RemoteClientError::Closed)
+    };
+    timeout(limit, fut)
+        .await
+        .map_err(|_| RemoteClientError::Timeout)?
+}
+
+async fn send_encrypted_control(
+    ws: &mut WsStream,
+    transport: &mut NoiseTransport,
+    frame: &HandshakeControlFrame,
+) -> Result<(), RemoteClientError> {
+    let bytes = serde_json::to_vec(frame)?;
+    let chunks = encode_frames(&bytes, MAX_HANDSHAKE_CONTROL_BYTES)?;
+    for chunk in chunks {
+        let ct = transport.encrypt(&chunk)?;
+        send_binary(ws, ct).await?;
+    }
+    Ok(())
+}
+
+async fn recv_encrypted_control(
+    ws: &mut WsStream,
+    transport: &mut NoiseTransport,
+    reassembler: &mut FrameReassembler,
+    limit: Duration,
+) -> Result<HandshakeControlFrame, RemoteClientError> {
+    let fut = async {
+        loop {
+            let ct = recv_binary_with_timeout(ws, limit).await?;
+            let plain = transport.decrypt(&ct)?;
+            if let Some(logical) = reassembler.push_frame(&plain)? {
+                let frame: HandshakeControlFrame = serde_json::from_slice(&logical)?;
+                return Ok(frame);
+            }
+        }
+    };
+    timeout(limit, fut)
+        .await
+        .map_err(|_| RemoteClientError::Timeout)?
+}

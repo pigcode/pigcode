@@ -1241,7 +1241,7 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .radius(5.0)
                 .center()
                 .hover(t.hover)
-                .on_press(|s: &mut DesktopState| s.workbench.refresh_diff())
+                .on_press(|s: &mut DesktopState| s.refresh_active_diff())
                 .child(icon(&icons::REFRESH, 12.0).color(t.text_muted)),
         )
         .child(
@@ -1268,12 +1268,28 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 ),
         );
 
-    let diff_view = DiffView::<DesktopState>::new(
-        |s| &s.workbench.diff_state,
-        |s| &mut s.workbench.diff_state,
-    )
-    .key("wb-diff-view")
-    .build(state, &t.kit);
+    let body = if file_count == 0 && state.workbench.diff_is_live_git {
+        col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(6.0)
+            .child(icon(&icons::CHECK, 20.0).color(t.text_muted))
+            .child(text("工作区暂无未提交改动").font(t.ty_ui).color(t.text_secondary))
+            .child(
+                text("编辑文件或让 Agent 改动代码后将在此实时显示 Diff")
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
+            )
+    } else {
+        let diff_view = DiffView::<DesktopState>::new(
+            |s| &s.workbench.diff_state,
+            |s| &mut s.workbench.diff_state,
+        )
+        .key("wb-diff-view")
+        .build(state, &t.kit);
+        el().w_full().grow(1.0).shrink().min_h(0.0).child(diff_view)
+    };
 
     col()
         .key("wb-diff-pane")
@@ -1283,7 +1299,7 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .min_h(0.0)
         .child(summary_bar)
         .child(hairline(t.hairline).w_full())
-        .child(el().w_full().grow(1.0).shrink().min_h(0.0).child(diff_view))
+        .child(body)
 }
 
 // ============================================================================
@@ -1369,8 +1385,37 @@ fn build_browser_tab_body(t: &PigcodeTheme) -> El {
 }
 
 fn build_checkpoints_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let toolbar = row()
+        .key("wb-checkpoints-toolbar")
+        .w_full()
+        .h(34.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(format!("{} 个检查点", state.workbench.checkpoints.len()))
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .grow(1.0),
+        )
+        .child(
+            row()
+                .key("wb-checkpoint-create-btn")
+                .role("button")
+                .h(22.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .border(0.5, t.control_border)
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| s.create_manual_checkpoint())
+                .child(icon(&icons::PLUS, 11.0).color(t.text_secondary))
+                .child(text("创建快照").font(t.ty_small).color(t.text_secondary)),
+        );
+
     let mut list = col()
-        .key("wb-checkpoints-pane")
+        .key("wb-checkpoints-list")
         .w_full()
         .grow(1.0)
         .shrink()
@@ -1380,7 +1425,7 @@ fn build_checkpoints_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .scroll(ScrollSpec { stick_bottom: false });
 
     if state.workbench.checkpoints.is_empty() {
-        return list.center().child(
+        list = list.center().child(
             col()
                 .center()
                 .gap(6.0)
@@ -1392,14 +1437,23 @@ fn build_checkpoints_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .color(t.text_muted),
                 ),
         );
+    } else {
+        for cp in &state.workbench.checkpoints {
+            let confirming =
+                state.workbench.confirming_checkpoint_id.as_deref() == Some(cp.id.as_str());
+            list = list.child(checkpoint_card(cp, confirming, t));
+        }
     }
 
-    for cp in &state.workbench.checkpoints {
-        let confirming = state.workbench.confirming_checkpoint_id.as_deref() == Some(cp.id.as_str());
-        list = list.child(checkpoint_card(cp, confirming, t));
-    }
-
-    list
+    col()
+        .key("wb-checkpoints-pane")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(toolbar)
+        .child(hairline(t.hairline).w_full())
+        .child(list)
 }
 
 fn checkpoint_card(cp: &CheckpointItem, confirming: bool, t: &PigcodeTheme) -> El {
@@ -1479,8 +1533,7 @@ fn checkpoint_card(cp: &CheckpointItem, confirming: bool, t: &PigcodeTheme) -> E
                     .center()
                     .fill(t.danger)
                     .on_press(move |s: &mut DesktopState| {
-                        s.workbench.confirming_checkpoint_id = None;
-                        s.show_toast(format!("已恢复检查点「{label_desc}」"));
+                        s.restore_checkpoint(&confirm_id, &label_desc);
                     })
                     .child(text("确认恢复").font(t.ty_small).color(Color::WHITE)),
             )

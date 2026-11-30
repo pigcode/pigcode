@@ -20,43 +20,63 @@ pub struct ActiveTrigger {
 
 #[derive(Debug, Clone)]
 pub struct CandidateItem {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub insert_text: &'static str,
-    pub description: &'static str,
+    pub id: String,
+    pub label: String,
+    pub insert_text: String,
+    pub description: String,
     pub kind: TriggerKind,
 }
 
-const FILE_CANDIDATES: &[CandidateItem] = &[
-    CandidateItem {
+struct StaticCandidate {
+    id: &'static str,
+    label: &'static str,
+    insert_text: &'static str,
+    description: &'static str,
+    kind: TriggerKind,
+}
+
+impl StaticCandidate {
+    fn to_item(&self) -> CandidateItem {
+        CandidateItem {
+            id: self.id.to_owned(),
+            label: self.label.to_owned(),
+            insert_text: self.insert_text.to_owned(),
+            description: self.description.to_owned(),
+            kind: self.kind,
+        }
+    }
+}
+
+const FILE_CANDIDATES: &[StaticCandidate] = &[
+    StaticCandidate {
         id: "file:crates/pigcode-host/src/lib.rs",
         label: "@crates/pigcode-host/src/lib.rs",
         insert_text: "@pigcode-host/lib.rs",
         description: "无界面宿主内核",
         kind: TriggerKind::Mention,
     },
-    CandidateItem {
+    StaticCandidate {
         id: "file:crates/pigcode-terminal/src/lib.rs",
         label: "@crates/pigcode-terminal/src/lib.rs",
         insert_text: "@pigcode-terminal/lib.rs",
         description: "PTY 与 alacritty_terminal 网格引擎",
         kind: TriggerKind::Mention,
     },
-    CandidateItem {
+    StaticCandidate {
         id: "file:apps/desktop/src/composer.rs",
         label: "@apps/desktop/src/composer.rs",
         insert_text: "@desktop/composer.rs",
         description: "中文 IME 与 Composer 交互",
         kind: TriggerKind::Mention,
     },
-    CandidateItem {
+    StaticCandidate {
         id: "file:apps/desktop/src/terminal_view.rs",
         label: "@apps/desktop/src/terminal_view.rs",
         insert_text: "@desktop/terminal_view.rs",
         description: "Rune GridRow 终端渲染器",
         kind: TriggerKind::Mention,
     },
-    CandidateItem {
+    StaticCandidate {
         id: "file:Cargo.toml",
         label: "@Cargo.toml",
         insert_text: "@Cargo.toml",
@@ -65,29 +85,29 @@ const FILE_CANDIDATES: &[CandidateItem] = &[
     },
 ];
 
-const COMMAND_CANDIDATES: &[CandidateItem] = &[
-    CandidateItem {
+const COMMAND_CANDIDATES: &[StaticCandidate] = &[
+    StaticCandidate {
         id: "cmd:review",
         label: "/review",
         insert_text: "/review ",
         description: "审阅当前分支代码变更",
         kind: TriggerKind::Command,
     },
-    CandidateItem {
+    StaticCandidate {
         id: "cmd:plan",
         label: "/plan",
         insert_text: "/plan ",
         description: "切换计划模式并拆解实现步骤",
         kind: TriggerKind::Command,
     },
-    CandidateItem {
+    StaticCandidate {
         id: "cmd:checkpoint",
         label: "/checkpoint",
         insert_text: "/checkpoint ",
         description: "创建或恢复工作区检查点",
         kind: TriggerKind::Command,
     },
-    CandidateItem {
+    StaticCandidate {
         id: "cmd:clear",
         label: "/clear",
         insert_text: "/clear",
@@ -110,6 +130,8 @@ pub struct ComposerState {
     pub event_log: Vec<String>,
     pub submit_count: usize,
     pub blocked_during_preedit: usize,
+    /// Dynamic `@` mention candidates synced from the active workspace's real file index.
+    pub workspace_files: Vec<String>,
 }
 
 impl Default for ComposerState {
@@ -127,6 +149,7 @@ impl Default for ComposerState {
             event_log: vec!["Composer 初始化完成（rich + pill + IME 保护就绪）".into()],
             submit_count: 0,
             blocked_during_preedit: 0,
+            workspace_files: Vec::new(),
         }
     }
 }
@@ -189,24 +212,48 @@ impl ComposerState {
         })
     }
 
-    pub fn filtered_candidates(&self) -> Vec<&'static CandidateItem> {
+    pub fn filtered_candidates(&self) -> Vec<CandidateItem> {
         let Some(trigger) = self.active_trigger() else {
             return Vec::new();
         };
-        let pool = match trigger.kind {
-            TriggerKind::Mention => FILE_CANDIDATES,
-            TriggerKind::Command => COMMAND_CANDIDATES,
-        };
         let q = trigger.query.to_lowercase();
-        if q.is_empty() {
-            return pool.iter().collect();
+        match trigger.kind {
+            TriggerKind::Mention => {
+                if !self.workspace_files.is_empty() {
+                    return self
+                        .workspace_files
+                        .iter()
+                        .filter(|p| q.is_empty() || p.to_lowercase().contains(&q))
+                        .take(30)
+                        .map(|path| CandidateItem {
+                            id: format!("file:{path}"),
+                            label: format!("@{path}"),
+                            insert_text: format!("@{path}"),
+                            description: "工作区文件".into(),
+                            kind: TriggerKind::Mention,
+                        })
+                        .collect();
+                }
+                FILE_CANDIDATES
+                    .iter()
+                    .filter(|item| {
+                        q.is_empty()
+                            || item.label.to_lowercase().contains(&q)
+                            || item.description.to_lowercase().contains(&q)
+                    })
+                    .map(StaticCandidate::to_item)
+                    .collect()
+            }
+            TriggerKind::Command => COMMAND_CANDIDATES
+                .iter()
+                .filter(|item| {
+                    q.is_empty()
+                        || item.label.to_lowercase().contains(&q)
+                        || item.description.to_lowercase().contains(&q)
+                })
+                .map(StaticCandidate::to_item)
+                .collect(),
         }
-        pool.iter()
-            .filter(|item| {
-                item.label.to_lowercase().contains(&q)
-                    || item.description.to_lowercase().contains(&q)
-            })
-            .collect()
     }
 
     pub fn sync_after_change(&mut self) {
@@ -240,7 +287,7 @@ impl ComposerState {
         match item.kind {
             TriggerKind::Mention => {
                 self.edit
-                    .replace_with_pill(trigger.range, item.id, item.insert_text);
+                    .replace_with_pill(trigger.range, &item.id, &item.insert_text);
                 self.edit.insert(" ");
                 self.push_log(format!("插入文件引用 Pill：{}", item.insert_text));
             }
@@ -250,8 +297,9 @@ impl ComposerState {
                     self.edit.clear();
                     self.push_log("执行命令 /clear：已清空消息列表");
                 } else {
-                    self.edit.set_selection(trigger.range.start, trigger.range.end);
-                    self.edit.insert(item.insert_text);
+                    self.edit
+                        .set_selection(trigger.range.start, trigger.range.end);
+                    self.edit.insert(&item.insert_text);
                     self.push_log(format!("选择命令：{}", item.label));
                 }
             }
@@ -335,8 +383,10 @@ impl ComposerState {
                     return true;
                 }
                 Key::Enter | Key::Tab if !ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl => {
-                    let chosen = candidates[self.popup_active.min(candidates.len() - 1)].id;
-                    self.apply_candidate(chosen);
+                    let chosen = candidates[self.popup_active.min(candidates.len() - 1)]
+                        .id
+                        .clone();
+                    self.apply_candidate(&chosen);
                     return true;
                 }
                 Key::Escape => {

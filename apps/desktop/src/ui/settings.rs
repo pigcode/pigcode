@@ -1,13 +1,25 @@
 //! Settings main pane on unified `content_bg` (720px centered single column, zero shadows,
 //! zero "返回应用" button, tile-free monochrome Agent icons, live Light/Dark/System & Accent switcher,
-//! and Glossary-aligned Remote Hosts / Mobile pairing screens).
+//! and real Host RPC wiring for Agents, Mobile, Remote Hosts, Pairing QR, Relay, and Daemon).
 
+use pigcode_protocol::{DevicePlatform, DeviceRole, PermissionMode};
+use qrcode::QrCode;
 use rune::{Color, El, Icon, ScrollSpec, Tx, col, el, hairline, icon, row, text};
 use rune_kit::{SegmentedControl, Switch, TextInput};
 
-use crate::state::{DesktopState, SettingsSection};
+use crate::host_bridge::format_relative_timestamp;
+use crate::state::{DesktopState, RemotePairingBanner, SettingsSection};
 use crate::ui::icons;
 use crate::ui::theme::{AccentPreset, HostDotColor, PigcodeTheme, ThemeMode};
+
+const ACP_PRESETS: &[(&str, &str)] = &[
+    ("codex-acp", "Codex (ACP)"),
+    ("gemini-acp", "Gemini CLI (ACP)"),
+    ("opencode-acp", "OpenCode (ACP)"),
+    ("claude-acp", "Claude Code (ACP)"),
+    ("goose-acp", "Goose (ACP)"),
+    ("kiro-acp", "Kiro (ACP)"),
+];
 
 pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme) -> El {
     let page = match state.settings.section {
@@ -40,7 +52,12 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme) -> El {
         )
 }
 
-fn section_header(title: &'static str, subtitle: &'static str, trailing: Option<El>, t: &PigcodeTheme) -> El {
+fn section_header(
+    title: &'static str,
+    subtitle: &'static str,
+    trailing: Option<El>,
+    t: &PigcodeTheme,
+) -> El {
     row()
         .w_full()
         .center_y()
@@ -67,7 +84,7 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .border(0.5, t.control_border)
         .hover(t.hover)
         .press(t.selected)
-        .on_press(|s: &mut DesktopState| s.show_toast("已重新扫描本机 Agent 可执行文件"))
+        .on_press(|s: &mut DesktopState| s.refresh_settings_agents())
         .child(icon(&icons::REFRESH, 13.0).color(t.text_secondary))
         .child(text("重新扫描").font(t.ty_caption).color(t.text_body));
 
@@ -80,7 +97,7 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme) -> El {
 
     for (idx, agent) in state.settings.agents.iter().enumerate() {
         let selected = state.settings.selected_agent_idx == idx;
-        let glyph = agent_glyph(agent.id);
+        let glyph = agent_glyph(&agent.id);
         let status_dot = if agent.installed {
             t.success
         } else {
@@ -104,6 +121,9 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             })
             .on_press(move |s: &mut DesktopState| {
                 s.settings.selected_agent_idx = idx;
+                if let Some(a) = s.settings.agents.get(idx) {
+                    s.settings.agent_binary_edit.replace_text(&a.binary_path);
+                }
             })
             .child(icon(glyph, 16.0).color(if selected {
                 t.text_primary
@@ -117,9 +137,10 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .min_w(0.0)
                     .gap(2.0)
                     .child(
-                        text(agent.name)
+                        text(agent.name.clone())
                             .font(if selected { t.ty_ui_medium } else { t.ty_ui })
-                            .color(t.text_primary),
+                            .color(t.text_primary)
+                            .truncate(),
                     )
                     .child(
                         row()
@@ -158,9 +179,38 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .center_y()
         .radius(8.0)
         .hover(t.hover)
-        .on_press(|s: &mut DesktopState| s.show_toast("自定义 Agent 接入将在后续版本开放"))
+        .on_press(|s: &mut DesktopState| {
+            s.settings.add_agent_menu_open = !s.settings.add_agent_menu_open;
+        })
         .child(icon(&icons::PLUS, 13.0).color(t.text_secondary))
-        .child(text("添加 Agent").font(t.ty_caption).color(t.text_secondary));
+        .child(text("添加 ACP Agent").font(t.ty_caption).color(t.text_secondary));
+
+    let mut add_box = col().w_full().padding(6.0).gap(4.0).child(add_agent_row);
+    if state.settings.add_agent_menu_open {
+        for &(preset_id, display_name) in ACP_PRESETS {
+            add_box = add_box.child(
+                row()
+                    .key(format!("add-acp-preset-{preset_id}"))
+                    .role("button")
+                    .w_full()
+                    .h(28.0)
+                    .px(10.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover(t.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.add_acp_preset_agent(preset_id, display_name);
+                    })
+                    .child(icon(&icons::BOT, 12.0).color(t.text_muted))
+                    .child(
+                        text(display_name)
+                            .font(t.ty_caption)
+                            .color(t.text_primary),
+                    ),
+            );
+        }
+    }
 
     let left_col = col()
         .w(232.0)
@@ -168,198 +218,278 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(left_list)
         .child(el().grow(1.0))
         .child(hairline(t.hairline).w_full())
-        .child(el().padding(6.0).child(add_agent_row));
+        .child(add_box);
 
     // Right column: selected agent details + model switches + startup paths.
-    let agent_idx = state
-        .settings
-        .selected_agent_idx
-        .min(state.settings.agents.len().saturating_sub(1));
-    let agent = &state.settings.agents[agent_idx];
+    let right_col = if state.settings.agents.is_empty() {
+        col()
+            .key("settings-agent-empty")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .center()
+            .padding(24.0)
+            .gap(8.0)
+            .child(icon(&icons::BOT, 22.0).color(t.text_muted))
+            .child(text("正在检测本机 Agent…").font(t.ty_ui).color(t.text_secondary))
+            .child(
+                text("点击右上角「重新扫描」或左侧「添加 ACP Agent」配置实例")
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
+            )
+    } else {
+        let agent_idx = state
+            .settings
+            .selected_agent_idx
+            .min(state.settings.agents.len().saturating_sub(1));
+        let agent = &state.settings.agents[agent_idx];
 
-    let mut right_col = col()
-        .key("settings-agent-detail")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .padding(18.0)
-        .gap(14.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(icon(agent_glyph(agent.id), 18.0).color(t.text_primary))
-                .child(
-                    text(agent.name)
-                        .font(t.ty_heading)
-                        .color(t.text_primary)
-                        .grow(1.0),
-                )
-                .child(
-                    row()
-                        .gap(5.0)
-                        .center_y()
-                        .child(el().size(6.0, 6.0).radius(3.0).fill(if agent.installed {
-                            t.success
-                        } else {
-                            t.text_muted.alpha(0.55)
-                        }))
-                        .child(
-                            text(if agent.installed { "已检测到" } else { "未安装" })
-                                .font(t.ty_caption)
-                                .color(t.text_secondary),
-                        ),
-                ),
-        );
+        let mut detail = col()
+            .key("settings-agent-detail")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .padding(18.0)
+            .gap(14.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(agent_glyph(&agent.id), 18.0).color(t.text_primary))
+                    .child(
+                        text(agent.name.clone())
+                            .font(t.ty_heading)
+                            .color(t.text_primary)
+                            .grow(1.0),
+                    )
+                    .child(
+                        row()
+                            .gap(5.0)
+                            .center_y()
+                            .child(el().size(6.0, 6.0).radius(3.0).fill(if agent.installed {
+                                t.success
+                            } else {
+                                t.text_muted.alpha(0.55)
+                            }))
+                            .child(
+                                text(if agent.installed { "已检测到" } else { "未安装" })
+                                    .font(t.ty_caption)
+                                    .color(t.text_secondary),
+                            ),
+                    ),
+            );
 
-    if let Some(hint) = agent.install_hint {
-        right_col = right_col.child(
-            el().w_full()
-                .px(12.0)
-                .py(9.0)
-                .radius(8.0)
-                .fill(t.field_bg)
-                .border(0.5, t.hairline)
-                .child(text(hint).font(t.ty_caption).color(t.text_secondary).wrap()),
-        );
-    }
-
-    let mut models_box = col()
-        .w_full()
-        .radius(10.0)
-        .border(0.5, t.hairline)
-        .fill(t.content_bg);
-
-    for (m_idx, m) in agent.models.iter().enumerate() {
-        if m_idx > 0 {
-            models_box = models_box.child(hairline(t.hairline).w_full());
+        if let Some(hint) = &agent.install_hint {
+            detail = detail.child(
+                el().w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .radius(8.0)
+                    .fill(t.field_bg)
+                    .border(0.5, t.hairline)
+                    .child(text(hint.clone()).font(t.ty_caption).color(t.text_secondary).wrap()),
+            );
         }
-        let m_row = row()
-            .key(format!("agent-{agent_idx}-model-{m_idx}"))
+
+        let mut models_box = col()
             .w_full()
-            .h(38.0)
-            .px(12.0)
+            .radius(10.0)
+            .border(0.5, t.hairline)
+            .fill(t.content_bg);
+
+        if agent.models.is_empty() {
+            models_box = models_box.child(
+                el().w_full().px(12.0).py(10.0).child(
+                    text("尚未发现内置模型，可在下方添加自定义模型 ID")
+                        .font(t.ty_caption)
+                        .color(t.text_muted),
+                ),
+            );
+        } else {
+            for (m_idx, m) in agent.models.iter().enumerate() {
+                if m_idx > 0 {
+                    models_box = models_box.child(hairline(t.hairline).w_full());
+                }
+                let mid_for_default = m.id.clone();
+                let m_row = row()
+                    .key(format!("agent-{agent_idx}-model-{m_idx}"))
+                    .role("button")
+                    .w_full()
+                    .h(38.0)
+                    .px(12.0)
+                    .gap(8.0)
+                    .center_y()
+                    .hover(t.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.set_selected_agent_default_model(&mid_for_default);
+                    })
+                    .child(
+                        text(m.display_name.clone())
+                            .font(t.ty_ui)
+                            .color(t.text_primary)
+                            .grow(1.0),
+                    )
+                    .children(m.is_default.then(|| {
+                        text("默认").font(t.ty_small).color(t.text_muted)
+                    }))
+                    .child(
+                        Switch::new(m.enabled)
+                            .flat()
+                            .label(format!("启用模型 {}", m.id))
+                            .hide_label()
+                            .on_toggle(move |s: &mut DesktopState| {
+                                if let Some(a) = s.settings.agents.get_mut(agent_idx)
+                                    && let Some(model) = a.models.get_mut(m_idx)
+                                {
+                                    model.enabled = !model.enabled;
+                                }
+                            })
+                            .build(&t.kit),
+                    );
+                models_box = models_box.child(m_row);
+            }
+        }
+
+        let add_model_row = row()
+            .w_full()
             .gap(8.0)
             .center_y()
             .child(
-                text(m.id.clone())
-                    .font(t.ty_ui)
-                    .color(t.text_primary)
-                    .grow(1.0),
+                el().grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .radius(8.0)
+                    .fill(t.content_bg)
+                    .border(0.5, t.control_border)
+                    .child(
+                        TextInput::new(&state.settings.new_model_edit)
+                            .plain()
+                            .label("自定义模型 ID")
+                            .placeholder("添加自定义模型 ID，例如 claude-sonnet-4-6")
+                            .width(None)
+                            .on_edit(|s: &mut DesktopState| &mut s.settings.new_model_edit)
+                            .build(&t.kit),
+                    ),
             )
-            .children(m.is_default.then(|| {
-                text("默认").font(t.ty_small).color(t.text_muted)
-            }))
             .child(
-                Switch::new(m.enabled)
-                    .flat()
-                    .label(format!("启用模型 {}", m.id))
-                    .hide_label()
-                    .on_toggle(move |s: &mut DesktopState| {
-                        if let Some(a) = s.settings.agents.get_mut(agent_idx)
-                            && let Some(model) = a.models.get_mut(m_idx)
-                        {
-                            model.enabled = !model.enabled;
+                el().key("settings-add-model-btn")
+                    .role("button")
+                    .h(32.0)
+                    .px(12.0)
+                    .radius(6.0)
+                    .center()
+                    .fill(t.primary_bg)
+                    .on_press(move |s: &mut DesktopState| {
+                        let id = s.settings.new_model_edit.text.trim().to_owned();
+                        if id.is_empty() {
+                            return;
                         }
+                        s.settings.new_model_edit.replace_text("");
+                        s.save_selected_agent_config(Some(id));
                     })
-                    .build(&t.kit),
+                    .child(text("添加").font(t.ty_caption).color(t.primary_fg)),
             );
-        models_box = models_box.child(m_row);
-    }
 
-    let add_model_row = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            el().grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .radius(8.0)
-                .fill(t.content_bg)
-                .border(0.5, t.control_border)
-                .child(
-                    TextInput::new(&state.settings.new_model_edit)
-                        .plain()
-                        .label("自定义模型 ID")
-                        .placeholder("添加自定义模型 ID，例如 claude-sonnet-4-6")
-                        .width(None)
-                        .on_edit(|s: &mut DesktopState| &mut s.settings.new_model_edit)
-                        .build(&t.kit),
-                ),
-        )
-        .child(
-            el().key("settings-add-model-btn")
-                .role("button")
-                .h(32.0)
-                .px(12.0)
-                .radius(6.0)
-                .center()
-                .fill(t.primary_bg)
-                .on_press(move |s: &mut DesktopState| {
-                    let id = s.settings.new_model_edit.text.trim().to_owned();
-                    if id.is_empty() {
-                        return;
-                    }
-                    if let Some(a) = s.settings.agents.get_mut(agent_idx) {
-                        a.models.push(crate::state::AgentModelItem {
-                            id,
-                            is_default: false,
-                            enabled: true,
-                        });
-                    }
-                    s.settings.new_model_edit.replace_text("");
-                })
-                .child(text("添加").font(t.ty_caption).color(t.primary_fg)),
-        );
+        let startup_card = col()
+            .w_full()
+            .padding(12.0)
+            .gap(10.0)
+            .radius(10.0)
+            .fill(t.code_inset_bg)
+            .border(0.5, t.hairline)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("可执行路径")
+                            .font(t.ty_caption)
+                            .color(t.text_muted)
+                            .w(80.0),
+                    )
+                    .child(
+                        el().grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .radius(6.0)
+                            .fill(t.content_bg)
+                            .border(0.5, t.control_border)
+                            .child(
+                                TextInput::new(&state.settings.agent_binary_edit)
+                                    .plain()
+                                    .label("可执行路径")
+                                    .placeholder(agent.binary_path.clone())
+                                    .width(None)
+                                    .on_edit(|s: &mut DesktopState| {
+                                        &mut s.settings.agent_binary_edit
+                                    })
+                                    .build(&t.kit),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("API Key")
+                            .font(t.ty_caption)
+                            .color(t.text_muted)
+                            .w(80.0),
+                    )
+                    .child(
+                        el().grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .radius(6.0)
+                            .fill(t.content_bg)
+                            .border(0.5, t.control_border)
+                            .child(
+                                TextInput::new(&state.settings.agent_api_key_edit)
+                                    .plain()
+                                    .label("API Key")
+                                    .placeholder("可选：使用 local:v1: 本机密钥加密保存")
+                                    .width(None)
+                                    .on_edit(|s: &mut DesktopState| {
+                                        &mut s.settings.agent_api_key_edit
+                                    })
+                                    .build(&t.kit),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(
+                        text(format!("配置目录：{}", agent.config_dir))
+                            .font(t.ty_small)
+                            .color(t.text_muted)
+                            .grow(1.0),
+                    )
+                    .child(
+                        el().key("settings-save-agent-btn")
+                            .role("button")
+                            .h(26.0)
+                            .px(12.0)
+                            .radius(6.0)
+                            .center()
+                            .fill(t.primary_bg)
+                            .on_press(|s: &mut DesktopState| s.save_selected_agent_config(None))
+                            .child(text("保存配置").font(t.ty_caption).color(t.primary_fg)),
+                    ),
+            );
 
-    let startup_card = col()
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .radius(10.0)
-        .fill(t.code_inset_bg)
-        .border(0.5, t.hairline)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text("可执行命令")
-                        .font(t.ty_caption)
-                        .color(t.text_muted)
-                        .w(88.0),
-                )
-                .child(
-                    text(agent.binary_path.clone())
-                        .font(t.ty_mono)
-                        .color(t.text_primary),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text("配置目录")
-                        .font(t.ty_caption)
-                        .color(t.text_muted)
-                        .w(88.0),
-                )
-                .child(
-                    text(agent.config_dir.clone())
-                        .font(t.ty_mono)
-                        .color(t.text_secondary),
-                ),
-        );
-
-    right_col = right_col
-        .child(text("可用模型").font(t.ty_caption).color(t.text_muted))
-        .child(models_box)
-        .child(add_model_row)
-        .child(text("启动配置").font(t.ty_caption).color(t.text_muted))
-        .child(startup_card);
+        detail
+            .child(text("可用模型（点击设为默认）").font(t.ty_caption).color(t.text_muted))
+            .child(models_box)
+            .child(add_model_row)
+            .child(text("启动与凭据配置").font(t.ty_caption).color(t.text_muted))
+            .child(startup_card)
+    };
 
     let card = row()
         .key("settings-agents-card")
@@ -377,7 +507,7 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .gap(16.0)
         .child(section_header(
             "Agent",
-            "管理当前主机上已安装的代码 Agent、可用模型与默认启动项",
+            "管理当前主机上已安装的代码 Agent、可用模型与加密启动凭据",
             Some(rescan_btn),
             t,
         ))
@@ -385,13 +515,14 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme) -> El {
 }
 
 fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let theme_seg = SegmentedControl::new(&["跟随系统", "浅色", "深色"], Some(state.theme_mode.index()))
-        .label("主题模式")
-        .fit()
-        .on_pick(|s: &mut DesktopState, idx, tx: &mut Tx| {
-            s.set_theme_mode(ThemeMode::from_index(idx), tx);
-        })
-        .build(&t.kit);
+    let theme_seg =
+        SegmentedControl::new(&["跟随系统", "浅色", "深色"], Some(state.theme_mode.index()))
+            .label("主题模式")
+            .fit()
+            .on_pick(|s: &mut DesktopState, idx, tx: &mut Tx| {
+                s.set_theme_mode(ThemeMode::from_index(idx), tx);
+            })
+            .build(&t.kit);
 
     let mut accent_row = row().gap(8.0).center_y();
     for preset in AccentPreset::ALL {
@@ -415,6 +546,7 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                 )
                 .on_press(move |s: &mut DesktopState| {
                     s.accent = *preset;
+                    s.persist_ui_prefs();
                 })
                 .child(
                     el().size(18.0, 18.0)
@@ -455,6 +587,7 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .hide_label()
                 .on_toggle(|s: &mut DesktopState| {
                     s.frosted_chrome = !s.frosted_chrome;
+                    s.persist_ui_prefs();
                 })
                 .build(&t.kit),
             t,
@@ -484,14 +617,37 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         if idx > 0 {
             hosts_card = hosts_card.child(hairline(t.hairline).w_full());
         }
+        let hid_reconnect = host.id.clone();
+        let hid_remove = host.id.clone();
         let status_el = if host.online {
-            row()
-                .gap(6.0)
+            let mut st = row()
+                .gap(8.0)
                 .center_y()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(t.success))
-                .child(text("在线").font(t.ty_caption).color(t.text_secondary))
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(t.success))
+                        .child(text("在线").font(t.ty_caption).color(t.text_secondary)),
+                );
+            if !host.is_local && state.live_mode {
+                st = st.child(
+                    el().key(format!("host-remove-{}", host.id))
+                        .role("button")
+                        .h(24.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .center()
+                        .hover(t.hover)
+                        .on_press(move |s: &mut DesktopState| {
+                            s.remove_remote_host(&hid_remove);
+                        })
+                        .child(text("移除").font(t.ty_small).color(t.danger)),
+                );
+            }
+            st
         } else {
-            row()
+            let mut st = row()
                 .gap(8.0)
                 .center_y()
                 .child(text("离线 · 只读缓存").font(t.ty_caption).color(t.text_muted))
@@ -505,13 +661,26 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .border(0.5, t.control_border)
                         .hover(t.hover)
                         .on_press(move |s: &mut DesktopState| {
-                            if let Some(h) = s.hosts.get_mut(idx) {
-                                h.online = true;
-                                h.channel_label = "经中继 · 已重连".into();
-                            }
+                            s.reconnect_remote_host(&hid_reconnect);
                         })
                         .child(text("重连").font(t.ty_small).color(t.text_body)),
-                )
+                );
+            if !host.is_local && state.live_mode {
+                st = st.child(
+                    el().key(format!("host-remove-{}", host.id))
+                        .role("button")
+                        .h(24.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .center()
+                        .hover(t.hover)
+                        .on_press(move |s: &mut DesktopState| {
+                            s.remove_remote_host(&hid_remove);
+                        })
+                        .child(text("移除").font(t.ty_small).color(t.danger)),
+                );
+            }
+            st
         };
 
         let host_row = row()
@@ -554,7 +723,87 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         hosts_card = hosts_card.child(host_row);
     }
 
-    // Pairing card with role selector, deterministic crisp 9x9 monochrome QR matrix, and 6-digit code.
+    // Connect a new remote Host (paste `pigcode://pair?v=1&...` URI or JSON).
+    let mut connect_remote_card = col()
+        .key("settings-connect-remote-card")
+        .w_full()
+        .padding(16.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(t.content_bg)
+        .border(0.5, t.hairline)
+        .child(text("连接远程主机").font(t.ty_ui_medium).color(t.text_primary))
+        .child(
+            text("在远程机器运行 `pigcode host pair --role desktop`，将生成的 pigcode://pair 链接或 JSON 粘贴到此处")
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .radius(8.0)
+                        .fill(t.content_bg)
+                        .border(0.5, t.control_border)
+                        .child(
+                            TextInput::new(&state.settings.remote_pair_input)
+                                .plain()
+                                .label("远程主机配对链接")
+                                .placeholder("pigcode://pair?v=1&d=...")
+                                .width(None)
+                                .on_edit(|s: &mut DesktopState| &mut s.settings.remote_pair_input)
+                                .build(&t.kit),
+                        ),
+                )
+                .child(
+                    el().key("remote-pair-connect-btn")
+                        .role("button")
+                        .h(32.0)
+                        .px(12.0)
+                        .radius(6.0)
+                        .center()
+                        .fill(t.primary_bg)
+                        .on_press(|s: &mut DesktopState| s.start_remote_host_pairing())
+                        .child(text("配对并连接").font(t.ty_caption).color(t.primary_fg)),
+                ),
+        );
+
+    if let Some(banner) = &state.settings.remote_pairing_banner {
+        let banner_el = match banner {
+            RemotePairingBanner::Connecting => text("正在通过 LAN / 中继建立 Noise IK 加密握手…")
+                .font(t.ty_caption)
+                .color(t.text_secondary),
+            RemotePairingBanner::AwaitingApproval {
+                host_name,
+                verification_code,
+            } => text(format!(
+                "已连接「{host_name}」，请在远程主机确认 6 位验证码：{}",
+                format_six_digit_code(verification_code)
+            ))
+            .font(t.ty_ui_medium)
+            .color(t.text_primary),
+            RemotePairingBanner::Failed(err) => text(format!("连接失败：{err}"))
+                .font(t.ty_caption)
+                .color(t.danger)
+                .wrap(),
+        };
+        connect_remote_card = connect_remote_card.child(
+            el().w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(t.field_bg)
+                .child(banner_el),
+        );
+    }
+
+    // Host-side pairing invitation card (real QR code + live 6-digit confirmation!).
     let role_seg = SegmentedControl::new(
         &["手机端 · 受限权限", "远程主机 · 完整控制"],
         Some(usize::from(!state.settings.pairing_role_mobile)),
@@ -563,10 +812,177 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {
     .fit()
     .on_pick(|s: &mut DesktopState, idx, _tx: &mut Tx| {
         s.settings.pairing_role_mobile = idx == 0;
+        if s.live_mode && s.settings.active_pairing.is_some() {
+            let role = if s.settings.pairing_role_mobile {
+                DeviceRole::Mobile
+            } else {
+                DeviceRole::Desktop
+            };
+            s.start_pairing(role);
+        }
     })
     .build(&t.kit);
 
-    let qr_card = build_monochrome_qr_preview(t);
+    let active_pairing = state.settings.active_pairing.as_ref();
+    let qr_payload = active_pairing.map(|p| {
+        p.started
+            .pairing_uri
+            .as_deref()
+            .unwrap_or(p.started.payload_json.as_str())
+    });
+    let qr_card = match qr_payload {
+        Some(data) => build_real_qr_matrix(data, t),
+        None => build_monochrome_qr_preview(t),
+    };
+
+    let incoming_code = active_pairing
+        .and_then(|p| p.view.as_ref())
+        .and_then(|v| v.verification_code.as_deref());
+    let incoming_device = active_pairing
+        .and_then(|p| p.view.as_ref())
+        .and_then(|v| v.device_name.as_deref());
+
+    let copy_value = active_pairing
+        .map(|p| {
+            p.started
+                .pairing_uri
+                .clone()
+                .unwrap_or_else(|| p.started.payload_json.clone())
+        })
+        .unwrap_or_else(|| "482916".into());
+
+    let mut right_pairing_col = col().grow(1.0).gap(10.0);
+    if !state.live_mode {
+        right_pairing_col = right_pairing_col
+            .child(text("一次性配对码").font(t.ty_caption).color(t.text_muted))
+            .child(text("482 916").font(t.ty_greeting).color(t.text_primary));
+    } else if let Some(code) = incoming_code {
+        let dev_label = incoming_device.unwrap_or("新设备");
+        right_pairing_col = right_pairing_col
+            .child(
+                text(format!("设备「{dev_label}」请求配对 · 请核对 6 位验证码"))
+                    .font(t.ty_caption)
+                    .color(t.warning),
+            )
+            .child(
+                text(format_six_digit_code(code))
+                    .font(t.ty_greeting)
+                    .color(t.text_primary),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        el().key("pairing-confirm-btn")
+                            .role("button")
+                            .h(28.0)
+                            .px(12.0)
+                            .radius(6.0)
+                            .center()
+                            .fill(t.primary_bg)
+                            .on_press(|s: &mut DesktopState| s.confirm_pairing())
+                            .child(text("确认配对").font(t.ty_caption).color(t.primary_fg)),
+                    )
+                    .child(
+                        el().key("pairing-cancel-btn")
+                            .role("button")
+                            .h(28.0)
+                            .px(10.0)
+                            .radius(6.0)
+                            .center()
+                            .border(0.5, t.control_border)
+                            .hover(t.hover)
+                            .on_press(|s: &mut DesktopState| s.cancel_pairing())
+                            .child(text("取消").font(t.ty_caption).color(t.text_body)),
+                    ),
+            );
+    } else if active_pairing.is_some() {
+        right_pairing_col = right_pairing_col
+            .child(text("配对二维码已就绪").font(t.ty_ui_medium).color(t.text_primary))
+            .child(
+                text("请使用 Pigcode 手机端扫码，或复制链接粘贴到另一台桌面端；对端连接后将自动弹出 6 位验证码。")
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+    } else {
+        right_pairing_col = right_pairing_col
+            .child(text("尚未开启配对会话").font(t.ty_ui_medium).color(t.text_primary))
+            .child(
+                text("点击「开启配对」生成有效期 3 分钟的一次性配对二维码与链接。")
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+    }
+
+    right_pairing_col = right_pairing_col
+        .child(
+            text(if state.settings.pairing_role_mobile {
+                "权限：手机端仅允许查看会话、审批与发送消息（需先在下方守护进程页配置中继）"
+            } else {
+                "权限：远程主机允许完整文件、终端与守护进程管理（支持 LAN 直连或中继）"
+            })
+            .font(t.ty_caption)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    el().key("pairing-copy-code")
+                        .role("button")
+                        .h(28.0)
+                        .px(12.0)
+                        .radius(6.0)
+                        .center()
+                        .fill(t.primary_bg)
+                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                            if s.live_mode && s.settings.active_pairing.is_none() {
+                                let role = if s.settings.pairing_role_mobile {
+                                    DeviceRole::Mobile
+                                } else {
+                                    DeviceRole::Desktop
+                                };
+                                s.start_pairing(role);
+                            } else {
+                                tx.copy(&copy_value);
+                                s.show_toast("已复制配对凭据");
+                            }
+                        })
+                        .child(
+                            text(if state.live_mode && active_pairing.is_none() {
+                                "开启配对"
+                            } else if state.live_mode {
+                                "复制配对链接"
+                            } else {
+                                "复制配对码"
+                            })
+                            .font(t.ty_caption)
+                            .color(t.primary_fg),
+                        ),
+                )
+                .child(
+                    el().key("pairing-refresh-code")
+                        .role("button")
+                        .h(28.0)
+                        .px(10.0)
+                        .radius(6.0)
+                        .center()
+                        .border(0.5, t.control_border)
+                        .hover(t.hover)
+                        .on_press(|s: &mut DesktopState| {
+                            let role = if s.settings.pairing_role_mobile {
+                                DeviceRole::Mobile
+                            } else {
+                                DeviceRole::Desktop
+                            };
+                            s.start_pairing(role);
+                        })
+                        .child(text("刷新").font(t.ty_caption).color(t.text_body)),
+                ),
+        );
 
     let pairing_card = col()
         .key("settings-pairing-card")
@@ -584,9 +1000,9 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                     col()
                         .grow(1.0)
                         .gap(2.0)
-                        .child(text("快速配对").font(t.ty_ui_medium).color(t.text_primary))
+                        .child(text("快速配对（本机）").font(t.ty_ui_medium).color(t.text_primary))
                         .child(
-                            text("扫码或输入 6 位配对码，自动优先局域网直连，跨网走盲转中继")
+                            text("扫码或复制配对链接，自动优先局域网直连，跨网走盲转中继")
                                 .font(t.ty_caption)
                                 .color(t.text_secondary),
                         ),
@@ -600,64 +1016,7 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .gap(20.0)
                 .center_y()
                 .child(qr_card)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(10.0)
-                        .child(text("一次性配对码").font(t.ty_caption).color(t.text_muted))
-                        .child(
-                            text("482 916")
-                                .font(t.ty_greeting)
-                                .color(t.text_primary),
-                        )
-                        .child(
-                            text(if state.settings.pairing_role_mobile {
-                                "权限：手机端仅允许查看会话、审批与发送消息"
-                            } else {
-                                "权限：远程主机允许完整文件、终端与守护进程管理"
-                            })
-                            .font(t.ty_caption)
-                            .color(t.text_secondary),
-                        )
-                        .child(
-                            row()
-                                .gap(8.0)
-                                .child(
-                                    el().key("pairing-copy-code")
-                                        .role("button")
-                                        .h(28.0)
-                                        .px(12.0)
-                                        .radius(6.0)
-                                        .center()
-                                        .fill(t.primary_bg)
-                                        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-                                            tx.copy("482916");
-                                            s.show_toast("已复制配对码 482 916");
-                                        })
-                                        .child(
-                                            text("复制配对码")
-                                                .font(t.ty_caption)
-                                                .color(t.primary_fg),
-                                        ),
-                                )
-                                .child(
-                                    el().key("pairing-refresh-code")
-                                        .role("button")
-                                        .h(28.0)
-                                        .px(10.0)
-                                        .radius(6.0)
-                                        .center()
-                                        .border(0.5, t.control_border)
-                                        .hover(t.hover)
-                                        .on_press(|s: &mut DesktopState| {
-                                            s.show_toast("配对码有效期已刷新为 5 分钟");
-                                        })
-                                        .child(
-                                            text("刷新").font(t.ty_caption).color(t.text_body),
-                                        ),
-                                ),
-                        ),
-                ),
+                .child(right_pairing_col),
         );
 
     let (online_hosts, total_hosts) = state.online_host_counts();
@@ -682,10 +1041,26 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             t,
         ))
         .child(hosts_card)
+        .child(connect_remote_card)
         .child(pairing_card)
 }
 
 fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let lan_desc = state
+        .local_lan_addr
+        .as_deref()
+        .map(|a| format!("局域网监听中：{a}"))
+        .unwrap_or_else(|| "与手机端处于同一局域网时跳过中继直接建立加密连接".into());
+    let relay_desc = match &state.settings.relay_view {
+        Some(rv) if rv.configured && rv.connected => {
+            format!("已连接中继：{}", rv.relay_url.as_deref().unwrap_or(""))
+        }
+        Some(rv) if rv.configured => {
+            format!("已配置中继（重连中）：{}", rv.relay_url.as_deref().unwrap_or(""))
+        }
+        _ => "未配置中继；前往「守护进程、中继与识别色」填写中继地址后可外网访问".into(),
+    };
+
     let channel_card = col()
         .w_full()
         .radius(12.0)
@@ -693,52 +1068,111 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .border(0.5, t.hairline)
         .child(settings_row(
             "局域网直连（LAN）",
-            "与手机端处于同一局域网时跳过中继直接建立加密连接",
-            Switch::new(state.settings.lan_enabled)
-                .flat()
-                .label("局域网直连")
-                .hide_label()
-                .on_toggle(|s: &mut DesktopState| {
-                    s.settings.lan_enabled = !s.settings.lan_enabled;
-                })
-                .build(&t.kit),
+            &lan_desc,
+            text(if state.local_lan_addr.is_some() || !state.live_mode {
+                "运行中"
+            } else {
+                "已关闭"
+            })
+            .font(t.ty_caption)
+            .color(t.success),
             t,
         ))
         .child(hairline(t.hairline).w_full())
         .child(settings_row(
             "盲转中继（Relay）",
-            "外出时经 E2EE 中继转发审批、通知与会话增量",
-            Switch::new(state.settings.relay_enabled)
-                .flat()
-                .label("盲转中继")
-                .hide_label()
-                .on_toggle(|s: &mut DesktopState| {
-                    s.settings.relay_enabled = !s.settings.relay_enabled;
-                })
-                .build(&t.kit),
+            &relay_desc,
+            text(
+                if state
+                    .settings
+                    .relay_view
+                    .as_ref()
+                    .is_some_and(|r| r.connected)
+                {
+                    "已连接"
+                } else if state
+                    .settings
+                    .relay_view
+                    .as_ref()
+                    .is_some_and(|r| r.configured)
+                {
+                    "已配置"
+                } else {
+                    "未配置"
+                },
+            )
+            .font(t.ty_caption)
+            .color(t.text_secondary),
             t,
         ));
 
-    let devices_card = col()
+    let mut devices_card = col()
         .w_full()
         .radius(12.0)
         .fill(t.content_bg)
-        .border(0.5, t.hairline)
-        .child(paired_device_row(
-            "dev-iphone",
-            &icons::SMARTPHONE,
-            "iPhone 16 Pro",
-            "手机端 · 受限权限 · 3 分钟前活跃",
-            t,
-        ))
-        .child(hairline(t.hairline).w_full())
-        .child(paired_device_row(
-            "dev-studio",
-            &icons::LAPTOP,
-            "Studio Mac",
-            "远程桌面 · 完整控制 · 昨天活跃",
-            t,
-        ));
+        .border(0.5, t.hairline);
+
+    if state.live_mode {
+        if state.settings.devices.is_empty() {
+            devices_card = devices_card.child(
+                el().w_full().px(16.0).py(16.0).child(
+                    text("尚未配对任何手机端或远程桌面设备")
+                        .font(t.ty_caption)
+                        .color(t.text_muted),
+                ),
+            );
+        } else {
+            for (idx, dev) in state.settings.devices.iter().enumerate() {
+                if idx > 0 {
+                    devices_card = devices_card.child(hairline(t.hairline).w_full());
+                }
+                let glyph = match dev.platform {
+                    DevicePlatform::Ios | DevicePlatform::Android => &icons::SMARTPHONE,
+                    DevicePlatform::Macos | DevicePlatform::Linux | DevicePlatform::Windows => {
+                        &icons::LAPTOP
+                    }
+                };
+                let role_txt = match dev.role {
+                    DeviceRole::Mobile => "手机端 · 受限权限",
+                    DeviceRole::Desktop => "远程桌面 · 完整控制",
+                };
+                let seen_txt = if dev.online {
+                    "当前在线".into()
+                } else if let Some(seen) = &dev.last_seen_at {
+                    format!("最近活跃 {}", format_relative_timestamp(seen))
+                } else {
+                    "离线".into()
+                };
+                devices_card = devices_card.child(paired_device_row(
+                    dev.device_id.0.clone(),
+                    glyph,
+                    dev.name.clone(),
+                    format!("{role_txt} · {seen_txt}"),
+                    dev.online,
+                    t,
+                ));
+            }
+        }
+    } else {
+        devices_card = devices_card
+            .child(paired_device_row(
+                "dev-iphone".into(),
+                &icons::SMARTPHONE,
+                "iPhone 16 Pro".into(),
+                "手机端 · 受限权限 · 3 分钟前活跃".into(),
+                true,
+                t,
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(paired_device_row(
+                "dev-studio".into(),
+                &icons::LAPTOP,
+                "Studio Mac".into(),
+                "远程桌面 · 完整控制 · 昨天活跃".into(),
+                false,
+                t,
+            ));
+    }
 
     let pair_link = row()
         .key("mobile-go-pair")
@@ -767,7 +1201,7 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .gap(16.0)
         .child(section_header(
             "手机端",
-            "配置连接通道与已配对的手机端和远程桌面设备",
+            "查看连接通道与已配对的手机端和远程桌面设备",
             None,
             t,
         ))
@@ -778,6 +1212,26 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
 }
 
 fn build_general_section(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let perm_idx = match state.settings.default_permission_mode {
+        PermissionMode::FullAccess => 0,
+        PermissionMode::AutoAcceptEdits => 1,
+        PermissionMode::ApprovalRequired | PermissionMode::Auto => 2,
+    };
+    let perm_seg = SegmentedControl::new(&["完全访问", "自动编辑", "执行前确认"], Some(perm_idx))
+        .label("默认权限策略")
+        .fit()
+        .on_pick(|s: &mut DesktopState, idx, _tx: &mut Tx| {
+            let mode = match idx {
+                0 => PermissionMode::FullAccess,
+                1 => PermissionMode::AutoAcceptEdits,
+                _ => PermissionMode::ApprovalRequired,
+            };
+            s.settings.default_permission_mode = mode;
+            s.selected_permission_mode = mode;
+            s.persist_ui_prefs();
+        })
+        .build(&t.kit);
+
     let card = col()
         .w_full()
         .radius(12.0)
@@ -792,6 +1246,7 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .hide_label()
                 .on_toggle(|s: &mut DesktopState| {
                     s.settings.restore_last_thread = !s.settings.restore_last_thread;
+                    s.persist_ui_prefs();
                 })
                 .build(&t.kit),
             t,
@@ -799,8 +1254,8 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(hairline(t.hairline).w_full())
         .child(settings_row(
             "默认权限策略",
-            "新会话默认在执行破坏性命令前弹出审批卡片",
-            text("执行前确认").font(t.ty_caption).color(t.text_secondary),
+            "新建会话时默认采用的 Agent 工具执行权限级别",
+            perm_seg,
             t,
         ))
         .child(hairline(t.hairline).w_full())
@@ -824,16 +1279,22 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme) -> El {
 }
 
 fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let active_idx = state
+    let active_host = state
         .hosts
         .iter()
-        .position(|h| h.id == state.settings.active_host_id)
-        .unwrap_or(0);
-    let active_host = &state.hosts[active_idx];
+        .find(|h| h.id == state.settings.active_host_id)
+        .or_else(|| state.hosts.first());
+
+    let active_host_id = active_host
+        .map(|h| h.id.clone())
+        .unwrap_or_else(|| state.settings.active_host_id.clone());
+    let active_dot = active_host.map_or(HostDotColor::Blue, |h| h.dot);
+    let active_online = active_host.is_some_and(|h| h.online);
 
     let mut dots = row().gap(8.0).center_y();
     for dot in HostDotColor::ALL {
-        let selected = active_host.dot == *dot;
+        let selected = active_dot == *dot;
+        let hid = active_host_id.clone();
         dots = dots.child(
             el().key(format!("host-dot-pick-{dot:?}"))
                 .role("button")
@@ -849,19 +1310,60 @@ fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                     },
                 )
                 .on_press(move |s: &mut DesktopState| {
-                    if let Some(h) = s.hosts.get_mut(active_idx) {
-                        h.dot = *dot;
-                    }
+                    s.set_host_dot_color(&hid, *dot);
                 })
                 .child(el().size(14.0, 14.0).radius(7.0).fill(dot.color(t.dark))),
         );
     }
 
-    let card = col()
+    let host_name_control = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            el().w(180.0)
+                .radius(6.0)
+                .fill(t.content_bg)
+                .border(0.5, t.control_border)
+                .child(
+                    TextInput::new(&state.settings.host_name_edit)
+                        .plain()
+                        .label("主机名称")
+                        .placeholder("主机显示名称")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopState| &mut s.settings.host_name_edit)
+                        .build(&t.kit),
+                ),
+        )
+        .child(
+            el().key("settings-save-host-name")
+                .role("button")
+                .h(28.0)
+                .px(10.0)
+                .radius(6.0)
+                .center()
+                .fill(t.primary_bg)
+                .on_press(|s: &mut DesktopState| s.save_host_name())
+                .child(text("保存").font(t.ty_caption).color(t.primary_fg)),
+        );
+
+    let profile_desc = state
+        .local_profile_dir
+        .as_ref()
+        .map(|p| format!("数据目录：{}", p.display()))
+        .unwrap_or_else(|| "通过本地内核或 E2EE 通道保持项目与 PTY 持久运行".into());
+
+    let mut card = col()
         .w_full()
         .radius(12.0)
         .fill(t.content_bg)
         .border(0.5, t.hairline)
+        .child(settings_row(
+            "主机显示名称",
+            "在手机端与其他远程桌面端展示的当前主机名称",
+            host_name_control,
+            t,
+        ))
+        .child(hairline(t.hairline).w_full())
         .child(settings_row(
             "主机识别色",
             "仅在侧栏远端会话元信息行与主机列表以 6px 小圆点呈现",
@@ -871,14 +1373,14 @@ fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(hairline(t.hairline).w_full())
         .child(settings_row(
             "主机守护进程状态",
-            "通过本地内核或 E2EE 通道保持项目与 PTY 持久运行",
-            text(if active_host.online {
+            &profile_desc,
+            text(if active_online {
                 "运行中 · v1"
             } else {
                 "离线 · 仅本地缓存"
             })
             .font(t.ty_caption)
-            .color(if active_host.online {
+            .color(if active_online {
                 t.success
             } else {
                 t.text_muted
@@ -886,19 +1388,151 @@ fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             t,
         ));
 
+    if let Some(err) = &state.local_host_error {
+        card = card
+            .child(hairline(t.hairline).w_full())
+            .child(
+                el().w_full().px(16.0).py(12.0).child(
+                    text(err.clone())
+                        .font(t.ty_caption)
+                        .color(t.danger)
+                        .wrap(),
+                ),
+            );
+    }
+
+    let relay_status_txt = match &state.settings.relay_view {
+        Some(rv) if rv.connected => "已连接",
+        Some(rv) if rv.configured => "已保存（重连中）",
+        _ => "未配置",
+    };
+
+    let relay_card = col()
+        .key("settings-relay-card")
+        .w_full()
+        .padding(16.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(t.content_bg)
+        .border(0.5, t.hairline)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text("盲转中继（Relay）配置")
+                        .font(t.ty_ui_medium)
+                        .color(t.text_primary)
+                        .grow(1.0),
+                )
+                .child(
+                    text(relay_status_txt)
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("中继地址")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .w(68.0),
+                )
+                .child(
+                    el().grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .radius(6.0)
+                        .fill(t.content_bg)
+                        .border(0.5, t.control_border)
+                        .child(
+                            TextInput::new(&state.settings.relay_url_edit)
+                                .plain()
+                                .label("中继地址")
+                                .placeholder("https://relay.example.com")
+                                .width(None)
+                                .on_edit(|s: &mut DesktopState| &mut s.settings.relay_url_edit)
+                                .build(&t.kit),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("访问令牌")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .w(68.0),
+                )
+                .child(
+                    el().grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .radius(6.0)
+                        .fill(t.content_bg)
+                        .border(0.5, t.control_border)
+                        .child(
+                            TextInput::new(&state.settings.relay_token_edit)
+                                .plain()
+                                .label("访问令牌")
+                                .placeholder("填写中继服务端配置的 Token")
+                                .width(None)
+                                .on_edit(|s: &mut DesktopState| &mut s.settings.relay_token_edit)
+                                .build(&t.kit),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    el().key("settings-relay-clear")
+                        .role("button")
+                        .h(28.0)
+                        .px(10.0)
+                        .radius(6.0)
+                        .center()
+                        .border(0.5, t.control_border)
+                        .hover(t.hover)
+                        .on_press(|s: &mut DesktopState| s.clear_relay_config())
+                        .child(text("清除").font(t.ty_caption).color(t.text_secondary)),
+                )
+                .child(
+                    el().key("settings-relay-save")
+                        .role("button")
+                        .h(28.0)
+                        .px(12.0)
+                        .radius(6.0)
+                        .center()
+                        .fill(t.primary_bg)
+                        .on_press(|s: &mut DesktopState| s.save_relay_config())
+                        .child(text("测试并保存").font(t.ty_caption).color(t.primary_fg)),
+                ),
+        );
+
     col()
         .w_full()
         .gap(16.0)
         .child(section_header(
             "守护进程、中继与识别色",
-            "配置当前所选主机的识别圆点颜色与后台运行状态",
+            "配置当前所选主机的名称、识别圆点颜色、盲转中继与后台状态",
             None,
             t,
         ))
         .child(card)
+        .child(relay_card)
 }
 
-fn settings_row(title: &'static str, desc: &'static str, control: El, t: &PigcodeTheme) -> El {
+fn settings_row(title: &'static str, desc: &str, control: El, t: &PigcodeTheme) -> El {
     row()
         .w_full()
         .px(16.0)
@@ -912,20 +1546,22 @@ fn settings_row(title: &'static str, desc: &'static str, control: El, t: &Pigcod
                 .min_w(0.0)
                 .gap(3.0)
                 .child(text(title).font(t.ty_ui_medium).color(t.text_primary))
-                .child(text(desc).font(t.ty_caption).color(t.text_secondary).wrap()),
+                .child(text(desc.to_owned()).font(t.ty_caption).color(t.text_secondary).wrap()),
         )
         .child(control)
 }
 
 fn paired_device_row(
-    key: &'static str,
+    device_id: String,
     glyph: &'static Icon,
-    name: &'static str,
-    meta: &'static str,
+    name: String,
+    meta: String,
+    online: bool,
     t: &PigcodeTheme,
 ) -> El {
+    let revoke_id = device_id.clone();
     row()
-        .key(key)
+        .key(format!("paired-dev-{device_id}"))
         .w_full()
         .px(16.0)
         .py(12.0)
@@ -936,21 +1572,63 @@ fn paired_device_row(
             col()
                 .grow(1.0)
                 .gap(2.0)
-                .child(text(name).font(t.ty_ui_medium).color(t.text_primary))
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(text(name).font(t.ty_ui_medium).color(t.text_primary))
+                        .children(online.then(|| {
+                            el().size(6.0, 6.0).radius(3.0).fill(t.success)
+                        })),
+                )
                 .child(text(meta).font(t.ty_caption).color(t.text_muted)),
         )
         .child(
-            el().role("button")
+            el().key(format!("dev-revoke-{device_id}"))
+                .role("button")
                 .h(26.0)
                 .px(10.0)
                 .radius(6.0)
                 .center()
                 .hover(t.hover)
                 .on_press(move |s: &mut DesktopState| {
-                    s.show_toast(format!("已准备吊销设备「{name}」"));
+                    s.revoke_device(&revoke_id);
                 })
                 .child(text("吊销").font(t.ty_caption).color(t.danger)),
         )
+}
+
+/// Renders a real scannable monochrome QR code from `payload` using the `qrcode` crate.
+fn build_real_qr_matrix(payload: &str, t: &PigcodeTheme) -> El {
+    let Ok(code) = QrCode::new(payload.as_bytes()) else {
+        return build_monochrome_qr_preview(t);
+    };
+    let width = code.width();
+    let colors = code.to_colors();
+    let target_px = 148.0_f32;
+    let cell = (target_px / (width.max(1) as f32)).clamp(2.0, 6.0);
+    let dark_fill = crate::ui::theme::hex_rgb(0x14, 0x14, 0x14);
+
+    let mut grid = col()
+        .key("real-pairing-qr")
+        .padding(8.0)
+        .radius(10.0)
+        .fill(Color::WHITE)
+        .border(0.5, t.hairline);
+
+    for r in 0..width {
+        let mut r_el = row();
+        for c in 0..width {
+            let is_dark = matches!(colors[r * width + c], qrcode::Color::Dark);
+            r_el = r_el.child(el().size(cell, cell).fill(if is_dark {
+                dark_fill
+            } else {
+                Color::WHITE
+            }));
+        }
+        grid = grid.child(r_el);
+    }
+    grid
 }
 
 fn build_monochrome_qr_preview(t: &PigcodeTheme) -> El {
@@ -988,12 +1666,24 @@ fn build_monochrome_qr_preview(t: &PigcodeTheme) -> El {
     grid
 }
 
+fn format_six_digit_code(code: &str) -> String {
+    let digits: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    if digits.len() == 6 {
+        format!("{} {}", &digits[..3], &digits[3..])
+    } else {
+        code.to_owned()
+    }
+}
+
 fn agent_glyph(id: &str) -> &'static Icon {
-    match id {
-        "claude" => &icons::SPARK,
-        "codex" => &icons::LAYERS,
-        "antigravity" => &icons::CUBE_LOGO,
-        _ => &icons::BOT,
+    if id.starts_with("claude") {
+        &icons::SPARK
+    } else if id.starts_with("codex") {
+        &icons::LAYERS
+    } else if id.starts_with("antigravity") || id.starts_with("gemini") {
+        &icons::CUBE_LOGO
+    } else {
+        &icons::BOT
     }
 }
 

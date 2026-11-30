@@ -13,7 +13,9 @@
 //!   Settings pages (with live Light/Dark/System & Accent switching), and `⌘K` Command Palette.
 
 mod composer;
+mod host_bridge;
 mod state;
+mod state_sync;
 mod terminal_view;
 mod ui;
 mod workspace_fs;
@@ -22,6 +24,7 @@ use std::sync::Arc;
 
 use rune::{App, AppSpec, ColorScheme, Ime, Titlebar, WindowBackdrop, WindowOptions};
 
+use crate::host_bridge::HostBridge;
 use crate::state::{DesktopState, HomeView, SettingsSection};
 use crate::ui::theme::ThemeMode;
 use crate::ui::view;
@@ -177,7 +180,9 @@ fn main() {
         ("dark-diff", scene_dark_diff),
         ("command-palette", scene_command_palette),
     ];
-    spec.poll = Some(|s: &mut DesktopState, _now, _tx| s.poll_terminals());
+    spec.poll = Some(|s: &mut DesktopState, _now, _tx| s.poll_runtime());
+
+    let is_snap_mode = std::env::args().any(|arg| arg == "--snap");
 
     let mut app = App::new(spec)
         .titlebar(Titlebar::new(40.0).traffic_lights(14.0, 14.0))
@@ -207,6 +212,10 @@ fn main() {
         handle.update(move |s, _tx| {
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wh.wake());
             s.wake_cb = Some(Arc::clone(&wake_cb));
+            if !is_snap_mode {
+                let bridge = HostBridge::start_default(Arc::clone(&wake_cb));
+                s.attach_host_bridge(bridge);
+            }
             let cwd = s.workbench.files.root.clone();
             if let Some(term) = s.active_bottom_terminal_mut() {
                 match term.attach_live_pty(Some(&cwd), wake_cb) {
@@ -1029,5 +1038,543 @@ mod tests {
             let _ = handle_palette_key(s, &key(Key::Escape), tx);
         });
         assert!(!rt.state.palette.open);
+    }
+
+    struct MockDesktopAgent;
+
+    impl pigcode_host::agents::AgentAdapter for MockDesktopAgent {
+        fn id(&self) -> &str {
+            "mock-e2e"
+        }
+
+        fn display_name(&self) -> &str {
+            "Mock E2E Agent"
+        }
+
+        fn features(&self) -> pigcode_host::agents::AgentFeatures {
+            pigcode_host::agents::AgentFeatures::default()
+        }
+
+        fn detect<'a>(
+            &'a self,
+            _config: &'a pigcode_host::agents::AgentLaunchConfig,
+        ) -> pigcode_host::agents::BoxFuture<
+            'a,
+            Result<pigcode_host::agents::AgentDetection, pigcode_host::agents::AgentError>,
+        > {
+            Box::pin(async {
+                Ok(pigcode_host::agents::AgentDetection {
+                    available: true,
+                    version: Some("1.0.0".into()),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn list_models<'a>(
+            &'a self,
+            _config: &'a pigcode_host::agents::AgentLaunchConfig,
+        ) -> pigcode_host::agents::BoxFuture<
+            'a,
+            Result<Vec<pigcode_protocol::AgentModelOption>, pigcode_host::agents::AgentError>,
+        > {
+            Box::pin(async {
+                Ok(vec![pigcode_protocol::AgentModelOption {
+                    id: "mock-v1".into(),
+                    display_name: "Mock V1".into(),
+                    context_window: Some(128_000),
+                }])
+            })
+        }
+
+        fn list_commands<'a>(
+            &'a self,
+            _config: &'a pigcode_host::agents::AgentLaunchConfig,
+        ) -> pigcode_host::agents::BoxFuture<
+            'a,
+            Result<Vec<pigcode_host::agents::AgentSlashCommand>, pigcode_host::agents::AgentError>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn create_session<'a>(
+            &'a self,
+            request: pigcode_host::agents::CreateSessionRequest,
+        ) -> pigcode_host::agents::BoxFuture<
+            'a,
+            Result<pigcode_host::agents::AdapterSessionHandle, pigcode_host::agents::AgentError>,
+        > {
+            Box::pin(async move {
+                Ok(pigcode_host::agents::AdapterSessionHandle {
+                    session_id: format!("sess-{}", request.host_session_id),
+                    native_session_id: Some("native-e2e-1".into()),
+                    live_only: false,
+                })
+            })
+        }
+
+        fn send<'a>(
+            &'a self,
+            request: pigcode_host::agents::SendTurnRequest,
+            sink: Arc<dyn pigcode_host::agents::RunEventSink>,
+        ) -> pigcode_host::agents::BoxFuture<
+            'a,
+            Result<pigcode_host::agents::TurnOutcome, pigcode_host::agents::AgentError>,
+        > {
+            Box::pin(async move {
+                use pigcode_host::agents::{AgentEvent, ApprovalRequest};
+                use pigcode_protocol::{
+                    ApprovalPayload, DeltaKind, PlanStep, PlanStepStatus,
+                };
+                use serde_json::json;
+
+                sink.emit(AgentEvent::PlanUpdated {
+                    steps: vec![
+                        PlanStep {
+                            id: Some("1".into()),
+                            title: "读取 README.md".into(),
+                            status: PlanStepStatus::Completed,
+                        },
+                        PlanStep {
+                            id: Some("2".into()),
+                            title: "执行回归测试".into(),
+                            status: PlanStepStatus::InProgress,
+                        },
+                    ],
+                })
+                .await?;
+                sink.emit(AgentEvent::ToolStarted {
+                    tool_id: "tool_read_1".into(),
+                    tool_name: "Read".into(),
+                    summary: Some("README.md".into()),
+                    input: Some(json!({ "file_path": "README.md" })),
+                    parent_tool_use_id: None,
+                })
+                .await?;
+                sink.emit(AgentEvent::ToolCompleted {
+                    tool_id: "tool_read_1".into(),
+                    tool_name: "Read".into(),
+                    is_error: false,
+                    output: Some("# Demo Repo".into()),
+                    parent_tool_use_id: None,
+                })
+                .await?;
+                sink.emit(AgentEvent::Delta {
+                    kind: DeltaKind::Text,
+                    delta: "正在验证测试命令…".into(),
+                    tool_id: None,
+                    parent_tool_use_id: None,
+                })
+                .await?;
+
+                let decision = request
+                    .interactions
+                    .request_approval(ApprovalRequest {
+                        agent_request_id: Some("mock-appr-1".into()),
+                        payload: ApprovalPayload {
+                            tool_name: "Bash".into(),
+                            summary: Some("运行单元测试".into()),
+                            command: Some("cargo test".into()),
+                            input: Some(json!({ "command": "cargo test" })),
+                            risk_level: Some("medium".into()),
+                            allows_session_grant: true,
+                        },
+                        permission_suggestions: None,
+                        is_mode_switch: false,
+                    })
+                    .await?;
+
+                let reply = if decision.is_allowed() {
+                    "## 验证完成\n\n已通过 `cargo test`，所有检查通过。"
+                } else {
+                    "已按用户要求跳过命令执行。"
+                };
+                sink.emit(AgentEvent::MessageAssistant {
+                    text: reply.into(),
+                    parent_tool_use_id: None,
+                })
+                .await?;
+
+                Ok(pigcode_host::agents::TurnOutcome {
+                    native_session_id: Some("native-e2e-1".into()),
+                    final_text: Some(reply.into()),
+                    stop_reason: Some("end_turn".into()),
+                    dispose_after_turn: false,
+                })
+            })
+        }
+
+        fn interrupt<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _run_id: &'a pigcode_protocol::RunId,
+        ) -> pigcode_host::agents::BoxFuture<'a, Result<(), pigcode_host::agents::AgentError>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn dispose<'a>(
+            &'a self,
+            _session_id: &'a str,
+        ) -> pigcode_host::agents::BoxFuture<'a, Result<(), pigcode_host::agents::AgentError>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn poll_until(
+        rt: &mut Runtime<DesktopState>,
+        timeout: std::time::Duration,
+        pred: impl Fn(&DesktopState) -> bool,
+    ) -> bool {
+        let start = std::time::Instant::now();
+        let mut t = 0.0_f64;
+        while start.elapsed() < timeout {
+            rt.update(|s, _| {
+                let _ = s.poll_runtime();
+            });
+            rt.frame(t);
+            t += 1.0 / 60.0;
+            if pred(&rt.state) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        false
+    }
+
+    fn init_temp_git_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("temp git repo");
+        std::fs::write(dir.path().join("README.md"), "# Pigcode E2E Repo\n").expect("write readme");
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@pigcode.local"]);
+        run_git(&["config", "user.name", "Pigcode Test"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        dir
+    }
+
+    #[test]
+    fn m2_live_host_end_to_end_project_thread_stream_approval_and_checkpoint() {
+        use pigcode_host::{HostConfig, HostStartOptions};
+        use pigcode_protocol::{
+            ApprovalDecision as ProtoApprovalDecision, PermissionMode, ThreadStatus,
+        };
+
+        let profile_dir = tempfile::tempdir().expect("temp profile dir");
+        let repo_dir = init_temp_git_repo();
+
+        let mut cfg = HostConfig::local_default();
+        cfg.profile_dir = profile_dir.path().to_path_buf();
+        cfg.runtime = "desktop".into();
+        cfg.display_name = "Test Mac".into();
+        cfg.lan_port = None;
+
+        let mut opts = HostStartOptions::new(cfg);
+        opts.lan_config_override = Some(None);
+        opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
+
+        let bridge = HostBridge::start_with_options(opts, Arc::new(|| {}));
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.update(|s, _| s.attach_host_bridge(bridge));
+        rt.frame(0.0);
+
+        // 1. Local host hydrates cleanly with our mock adapter available.
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.local_host_id.is_some()
+                    && s.composer_agent_options()
+                        .iter()
+                        .any(|a| a.id == "mock-e2e" && a.available)
+            }),
+            "local host and mock adapter should hydrate"
+        );
+
+        // 2. Register real local git repo as project -> workbench switches to its root.
+        let repo_path_str = repo_dir.path().to_string_lossy().into_owned();
+        rt.update(|s, _| s.add_project_path(repo_path_str, Some("e2e-repo".into())));
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.projects.iter().any(|p| p.name == "e2e-repo")
+            }),
+            "newly added project should appear in sidebar"
+        );
+        assert_eq!(rt.state.selected_project_name, "e2e-repo");
+        assert_eq!(rt.state.selected_branch, "main");
+        assert!(!rt.state.composer.workspace_files.is_empty());
+
+        // 3. Select mock-e2e agent with ApprovalRequired and submit New Thread prompt.
+        rt.update(|s, _| {
+            s.select_composer_agent("mock-e2e", Some("mock-v1".into()));
+            s.selected_permission_mode = PermissionMode::ApprovalRequired;
+            s.composer.edit.replace_text("请检查 README 并运行测试");
+            s.submit_composer();
+        });
+
+        // 4. Thread is created, live timeline populates, and interactive Approval card renders!
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                matches!(s.home_view, HomeView::Thread(_))
+                    && s.active_timeline()
+                        .and_then(|tl| tl.first_pending_request())
+                        .is_some()
+            }),
+            "live agent turn should pause at real pending approval card"
+        );
+        rt.frame(1.0);
+        assert!(
+            rt.find("thread-approval-card").is_some(),
+            "real Approval card must render above composer"
+        );
+        assert!(
+            rt.find("composer-stop-btn").is_some(),
+            "running turn must show Stop button"
+        );
+
+        // 5. Approve once -> agent finishes and renders final Markdown answer.
+        rt.update(|s, _| s.respond_pending_approval(ProtoApprovalDecision::AllowOnce));
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.active_thread()
+                    .is_some_and(|th| th.status == ThreadStatus::Completed)
+                    && s.active_timeline()
+                        .is_some_and(|tl| tl.first_pending_request().is_none())
+            }),
+            "approved run should complete cleanly"
+        );
+        rt.frame(2.0);
+        assert!(rt.find("thread-approval-card").is_none());
+        let projected = rt
+            .state
+            .active_timeline()
+            .expect("timeline")
+            .projected_items();
+        assert!(
+            projected.iter().any(|item| matches!(
+                item,
+                pigcode_client::TimelineItem::AssistantMessage { text, streaming: false, .. }
+                    if text.contains("验证完成")
+            )),
+            "final assistant Markdown message should be present in timeline"
+        );
+
+        // 6. Create manual zero-pollution Git checkpoint and confirm it loads into Checkpoints tab.
+        rt.update(|s, _| s.create_manual_checkpoint());
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.workbench
+                    .checkpoints
+                    .iter()
+                    .any(|cp| cp.phase == crate::state::CheckpointPhase::Manual)
+            }),
+            "manual checkpoint should appear in workbench checkpoints tab"
+        );
+
+        // 7. Graceful shutdown releases `host.lock`.
+        if let Some(mut b) = rt.state.host_bridge.take() {
+            b.shutdown();
+        }
+        assert!(
+            !profile_dir.path().join("host.lock").exists(),
+            "host.lock must be released after graceful HostBridge shutdown"
+        );
+    }
+
+    #[test]
+    fn m2_remote_host_lan_noise_ik_pairing_and_mixed_sidebar() {
+        use pigcode_host::transport::LanServerConfig;
+        use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
+        use pigcode_protocol::methods::{
+            PairingConfirmParams, PairingStartParams, PairingStartResult, ProjectAddParams,
+            desktop_only,
+        };
+        use pigcode_protocol::rpc::{RpcMessage, RpcRequest};
+        use pigcode_protocol::DeviceRole;
+
+        let remote_profile = tempfile::tempdir().expect("remote profile");
+        let remote_repo = init_temp_git_repo();
+        let local_profile = tempfile::tempdir().expect("local profile");
+
+        // Boot real Remote Host B on ephemeral LAN port (loopback allowed for test).
+        let remote_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("remote tokio rt");
+
+        let (mut remote_host, pair_uri, remote_host_id) = remote_rt.block_on(async {
+            let mut cfg = HostConfig::local_default();
+            cfg.profile_dir = remote_profile.path().to_path_buf();
+            cfg.runtime = "headless".into();
+            cfg.display_name = "Remote Linux Build".into();
+            cfg.lan_port = Some(0);
+
+            let mut opts = HostStartOptions::new(cfg);
+            opts.lan_config_override = Some(Some(LanServerConfig::loopback_ephemeral()));
+            opts.relay_connect_options.allow_insecure_loopback = true;
+
+            let host = HostRuntime::start_with_options(opts)
+                .await
+                .expect("start remote host");
+            let lan_local = host
+                .transport()
+                .and_then(|t| t.lan_local_addr())
+                .expect("remote LAN local addr");
+            let rpc = host.desktop_rpc().expect("remote desktop rpc").clone();
+
+            // Register a project on Remote Host B.
+            let add_reply = rpc
+                .dispatch_local(RpcRequest::new(
+                    "add-1",
+                    desktop_only::PROJECT_ADD,
+                    Some(
+                        serde_json::to_value(ProjectAddParams {
+                            root_path: remote_repo.path().to_string_lossy().into_owned(),
+                            name: Some("remote-svc".into()),
+                        })
+                        .expect("json"),
+                    ),
+                ))
+                .await;
+            assert!(matches!(add_reply, RpcMessage::Success(_)));
+
+            // Start Desktop pairing invitation on Remote Host B.
+            let pair_reply = rpc
+                .dispatch_local(RpcRequest::new(
+                    "pair-1",
+                    desktop_only::PAIRING_START,
+                    Some(
+                        serde_json::to_value(PairingStartParams {
+                            role: DeviceRole::Desktop,
+                            ttl_seconds: Some(120),
+                        })
+                        .expect("json"),
+                    ),
+                ))
+                .await;
+            let RpcMessage::Success(ok) = pair_reply else {
+                panic!("expected pairing.start success: {pair_reply:?}");
+            };
+            let started: PairingStartResult =
+                serde_json::from_value(ok.result).expect("decode pairing.start");
+            let mut payload =
+                pigcode_protocol::DesktopPairPayload::from_uri_or_json(&started.payload_json)
+                    .expect("parse desktop pair payload");
+            // Point the pairing payload directly at the loopback test socket.
+            payload.lan_addresses = vec![format!("ws://{lan_local}/ws")];
+            let uri = payload.to_uri().expect("encode pair uri");
+            let hid = host.host_id();
+            (host, uri, hid)
+        });
+
+        // Boot Local Desktop A with HostBridge and initiate pairing with Remote Host B.
+        let mut local_cfg = HostConfig::local_default();
+        local_cfg.profile_dir = local_profile.path().to_path_buf();
+        local_cfg.runtime = "desktop".into();
+        local_cfg.display_name = "Local Mac".into();
+        local_cfg.lan_port = None;
+
+        let mut local_opts = HostStartOptions::new(local_cfg);
+        local_opts.lan_config_override = Some(None);
+        local_opts.relay_connect_options.allow_insecure_loopback = true;
+
+        let bridge = HostBridge::start_with_options(local_opts, Arc::new(|| {}));
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.update(|s, _| s.attach_host_bridge(bridge));
+
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.local_host_id.is_some()
+            }),
+            "local desktop host should boot"
+        );
+
+        // Paste pairing URI in Settings -> Remote Hosts and connect.
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::RemoteHosts);
+            s.settings.remote_pair_input.replace_text(&pair_uri);
+            s.start_remote_host_pairing();
+        });
+
+        // Wait for Desktop A to reach Stage 3 approval and surface the 6-digit code.
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                matches!(
+                    s.settings.remote_pairing_banner,
+                    Some(crate::state::RemotePairingBanner::AwaitingApproval { .. })
+                )
+            }),
+            "desktop should reach AwaitingApproval over LAN Noise IK"
+        );
+        let verification_code = match &rt.state.settings.remote_pairing_banner {
+            Some(crate::state::RemotePairingBanner::AwaitingApproval {
+                verification_code,
+                ..
+            }) => verification_code.clone(),
+            other => panic!("unexpected banner state: {other:?}"),
+        };
+        assert_eq!(verification_code.len(), 6);
+
+        // Confirm the 6-digit verification code on Remote Host B!
+        remote_rt.block_on(async {
+            let rpc = remote_host.desktop_rpc().expect("rpc").clone();
+            let confirm_reply = rpc
+                .dispatch_local(RpcRequest::new(
+                    "confirm-1",
+                    desktop_only::PAIRING_CONFIRM,
+                    Some(
+                        serde_json::to_value(PairingConfirmParams {
+                            session_id: None,
+                            verification_code,
+                        })
+                        .expect("json"),
+                    ),
+                ))
+                .await;
+            assert!(
+                matches!(confirm_reply, RpcMessage::Success(_)),
+                "pairing.confirm must succeed: {confirm_reply:?}"
+            );
+        });
+
+        // Desktop A finishes handshake, hydrates Remote Host B, and mixes `remote-svc` into sidebar!
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.hosts
+                    .iter()
+                    .any(|h| h.id == remote_host_id.0 && !h.is_local && h.online)
+                    && s.projects
+                        .iter()
+                        .any(|p| p.name == "remote-svc" && p.host_id == remote_host_id.0)
+            }),
+            "remote host and its project should appear live in mixed multi-host sidebar"
+        );
+
+        // Render Home sidebar & Settings -> Remote Hosts frames to ensure zero UI panics.
+        rt.update(|s, _| s.nav = PrimaryNav::Home);
+        rt.frame(1.0);
+        assert!(rt.find("work-sidebar").is_some());
+
+        if let Some(mut b) = rt.state.host_bridge.take() {
+            b.shutdown();
+        }
+        remote_rt.block_on(async {
+            remote_host.shutdown().await;
+        });
     }
 }

@@ -1,0 +1,1566 @@
+//! Live synchronization and RPC dispatch methods bridging `DesktopState`, `pigcode_client::ClientStore`,
+//! and the embedded/remote `HostBridge`.
+
+use std::path::Path;
+
+use pigcode_client::{HostChannel, ThreadTimeline};
+use pigcode_protocol::{
+    AgentInstanceOption, ApprovalDecision as ProtoApprovalDecision, CheckpointId,
+    CheckpointPhase as ProtoCheckpointPhase, DeviceRole, HostEvent, HostId, PermissionMode,
+    ProjectId, QuestionAnswer, RunId, ThreadEventPayload, ThreadId, ThreadStatus, WorktreeStatus,
+};
+use rune::KeyEvent;
+
+use crate::host_bridge::{
+    BridgeCommand, BridgeEvent, DesktopUiPrefs, HostBridge, build_agent_configure_payload,
+    detect_git_branch, format_relative_timestamp,
+};
+use crate::state::{
+    ActivePairingState, AgentConfigItem, AgentModelItem, CheckpointItem, CheckpointPhase,
+    DesktopState, HomeView, HostUiMeta, PrimaryNav, ProjectUiItem, RemotePairingBanner,
+    SettingsSection, ThreadDisplay,
+};
+use crate::ui::theme::{AccentPreset, HostDotColor, ThemeMode};
+
+impl DesktopState {
+    /// Attaches a live `HostBridge`, clearing sample showcase placeholders and entering real Host mode.
+    pub fn attach_host_bridge(&mut self, bridge: HostBridge) {
+        self.live_mode = true;
+        self.host_bridge = Some(bridge);
+        self.store = pigcode_client::ClientStore::new();
+        self.hosts.clear();
+        self.projects.clear();
+        self.threads.clear();
+        self.expanded_projects.clear();
+        self.workbench.checkpoints.clear();
+        self.workbench.confirming_checkpoint_id = None;
+        self.composer.messages.clear();
+        self.composer.submit_count = 0;
+        self.selected_project_id = None;
+        self.selected_project_name = "未选择项目".into();
+        self.selected_host_name = "本机".into();
+        self.selected_worktree_id = None;
+        self.selected_instance_id = None;
+        self.selected_model_id = None;
+        self.selected_agent_label = "Agent".into();
+        self.home_view = HomeView::NewThread;
+        self.settings.agents.clear();
+        self.settings.devices.clear();
+        self.settings.active_pairing = None;
+        self.settings.remote_pairing_banner = None;
+        self.restored_initial_thread = false;
+    }
+
+    /// Unified Rune `spec.poll` hook draining both live PTY terminals and async HostBridge events.
+    pub fn poll_runtime(&mut self) -> bool {
+        let mut changed = self.poll_terminals();
+        if self.poll_host_bridge() {
+            changed = true;
+        }
+        // Poll pairing.view periodically while a live pairing invitation is visible in Settings.
+        if self.live_mode
+            && self.nav == PrimaryNav::Settings
+            && matches!(
+                self.settings.section,
+                SettingsSection::RemoteHosts | SettingsSection::Mobile
+            )
+            && self.settings.active_pairing.is_some()
+        {
+            self.pairing_poll_counter = self.pairing_poll_counter.wrapping_add(1);
+            if self.pairing_poll_counter.is_multiple_of(45) {
+                let host_id = self.settings_target_host_id();
+                self.send_bridge(BridgeCommand::PairingView { host_id });
+            }
+        }
+        changed
+    }
+
+    /// Drains pending `BridgeEvent`s from `HostBridge` and applies them to `DesktopState`.
+    pub fn poll_host_bridge(&mut self) -> bool {
+        let events = match &self.host_bridge {
+            Some(bridge) => bridge.drain_events(),
+            None => return false,
+        };
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            self.apply_bridge_event(ev);
+        }
+        true
+    }
+
+    /// Applies one `BridgeEvent` cleanly into `ClientStore` and derived UI state.
+    pub fn apply_bridge_event(&mut self, event: BridgeEvent) {
+        match event {
+            BridgeEvent::UiPrefsLoaded(prefs) => self.apply_ui_prefs(prefs),
+            BridgeEvent::OfflineSnapshotLoaded(snap) => {
+                self.store.load_offline_snapshot(snap);
+                self.sync_from_store();
+            }
+            BridgeEvent::LocalHostReady {
+                host_id,
+                lan_addr,
+                profile_dir,
+            } => {
+                self.local_host_id = Some(host_id.clone());
+                self.local_lan_addr = lan_addr;
+                self.local_profile_dir = Some(profile_dir);
+                self.local_host_error = None;
+                self.selected_host_id = host_id.0.clone();
+                if self.settings.active_host_id.is_empty()
+                    || self.settings.active_host_id == "local"
+                    || self.settings.active_host_id == "host_local"
+                {
+                    self.settings.active_host_id = host_id.0;
+                }
+            }
+            BridgeEvent::LocalHostError(msg) => {
+                self.local_host_error = Some(msg.clone());
+                self.show_toast(msg);
+            }
+            BridgeEvent::HostHydrated(payload) => {
+                let host_id = payload.slot.summary.id.clone();
+                let is_remote = !payload.slot.summary.is_local;
+                let host_name = payload.slot.summary.name.clone();
+                self.store.upsert_host_slot(payload.slot);
+                for p in &payload.projects {
+                    self.expanded_projects.insert(p.id.0.clone());
+                }
+                self.store.set_host_projects(&host_id, payload.projects);
+                self.store.set_host_threads(&host_id, payload.threads);
+                self.store.set_host_agents(
+                    &host_id,
+                    payload.agents,
+                    payload.default_instance_id,
+                );
+                if let Some(slot) = self.store.host_slot_mut(&host_id) {
+                    slot.relay_view = payload.relay_view;
+                    slot.pairing_view = payload.pairing_view;
+                    slot.devices = payload.devices;
+                }
+                if self.settings.active_host_id == host_id.0 {
+                    self.settings.host_name_edit.replace_text(&host_name);
+                }
+                self.sync_from_store();
+                self.ensure_initial_selections();
+
+                // Restore last active thread once after local host hydrates if enabled.
+                if !self.restored_initial_thread
+                    && self.settings.restore_last_thread
+                    && let Some(target_tid) = self.pending_restore_thread_id.clone()
+                    && self.store.thread(&ThreadId(target_tid.clone())).is_some()
+                {
+                    self.restored_initial_thread = true;
+                    self.open_thread(&target_tid);
+                }
+
+                if is_remote {
+                    self.settings.remote_pairing_banner = None;
+                    self.show_toast(format!("已连接远程主机「{host_name}」"));
+                    let snap = self.store.export_remote_snapshot();
+                    self.send_bridge(BridgeCommand::SaveOfflineSnapshot(snap));
+                }
+            }
+            BridgeEvent::HostDisconnected { host_id, reason } => {
+                self.store.set_host_offline(&host_id, Some(reason));
+                self.sync_from_store();
+                let snap = self.store.export_remote_snapshot();
+                self.send_bridge(BridgeCommand::SaveOfflineSnapshot(snap));
+            }
+            BridgeEvent::HostEvent { host_id, event } => {
+                let mut should_refresh_thread_artifacts = None;
+                let mut newly_added_project = None;
+                match &event {
+                    HostEvent::ProjectChanged { project, removed } if !removed => {
+                        self.expanded_projects.insert(project.id.0.clone());
+                        newly_added_project = Some(project.id.0.clone());
+                    }
+                    HostEvent::ThreadEvent { event: tev } => {
+                        let is_active_thread = matches!(
+                            &self.home_view,
+                            HomeView::Thread(tid) if tid == &tev.thread_id.0
+                        );
+                        if is_active_thread
+                            && matches!(
+                                tev.payload,
+                                ThreadEventPayload::RunCompleted { .. }
+                                    | ThreadEventPayload::CheckpointCreated { .. }
+                            )
+                        {
+                            should_refresh_thread_artifacts =
+                                Some((host_id.clone(), tev.thread_id.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+
+                self.store.apply_event_for_host(&host_id, event);
+                self.sync_from_store();
+
+                if self.selected_project_id.is_none()
+                    && let Some(pid) = newly_added_project
+                {
+                    self.select_project(&pid);
+                }
+
+                if let Some((hid, tid)) = should_refresh_thread_artifacts {
+                    self.send_bridge(BridgeCommand::CheckpointList {
+                        host_id: hid.clone(),
+                        thread_id: tid.clone(),
+                    });
+                    self.send_bridge(BridgeCommand::CheckpointDiff {
+                        host_id: hid,
+                        thread_id: tid,
+                        from_checkpoint_id: None,
+                        to_checkpoint_id: None,
+                    });
+                    self.workbench.files.refresh();
+                }
+            }
+            BridgeEvent::ProjectAdded { host_id, project } => {
+                let pid = project.id.0.clone();
+                let name = project.name.clone();
+                self.expanded_projects.insert(pid.clone());
+                self.store.apply_event_for_host(
+                    &host_id,
+                    HostEvent::ProjectChanged {
+                        project,
+                        removed: false,
+                    },
+                );
+                self.sync_from_store();
+                self.select_project(&pid);
+                self.show_toast(format!("已添加项目「{name}」"));
+            }
+            BridgeEvent::WorktreesLoaded {
+                project_id,
+                worktrees,
+            } => {
+                self.store.set_project_worktrees(&project_id, worktrees);
+            }
+            BridgeEvent::ThreadSubscribed {
+                thread_id,
+                snapshot,
+            } => {
+                self.store.apply_thread_subscribe(&thread_id, snapshot);
+                self.sync_from_store();
+            }
+            BridgeEvent::ThreadEventsLoaded { thread_id, page } => {
+                self.store.apply_thread_events(&thread_id, page);
+                self.sync_from_store();
+            }
+            BridgeEvent::ThreadCreated { host_id, result } => {
+                let tid = result.thread.id.0.clone();
+                self.store.apply_event_for_host(
+                    &host_id,
+                    HostEvent::ThreadChanged {
+                        thread: result.thread,
+                    },
+                );
+                self.sync_from_store();
+                self.home_view = HomeView::Thread(tid.clone());
+                self.active_thread_tab = "main".into();
+                self.thread_details_open = false;
+                self.sync_workspace_for_thread(&tid);
+                self.persist_ui_prefs();
+            }
+            BridgeEvent::CheckpointsLoaded {
+                thread_id,
+                checkpoints,
+            } => {
+                self.store.set_thread_checkpoints(&thread_id, checkpoints);
+                if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0) {
+                    self.sync_active_thread_checkpoints(&thread_id);
+                }
+            }
+            BridgeEvent::CheckpointDiffLoaded { thread_id, diff } => {
+                if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0) {
+                    self.workbench.apply_patch_text(&diff.patch, true);
+                }
+            }
+            BridgeEvent::CheckpointRestored {
+                thread_id,
+                checkpoint_id,
+            } => {
+                self.workbench.confirming_checkpoint_id = None;
+                self.workbench.files.refresh();
+                self.show_toast(format!("已恢复检查点 {}", short_id(&checkpoint_id.0)));
+                if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0) {
+                    self.workbench.refresh_diff();
+                }
+            }
+            BridgeEvent::AgentsUpdated { host_id, instances } => {
+                self.store.set_host_agents(&host_id, instances, None);
+                self.sync_from_store();
+                self.ensure_selected_agent_valid();
+            }
+            BridgeEvent::HostNameUpdated { host_id, host_name } => {
+                if let Some(slot) = self.store.host_slot_mut(&host_id) {
+                    slot.summary.name = host_name.clone();
+                }
+                if self.settings.active_host_id == host_id.0 {
+                    self.settings.host_name_edit.replace_text(&host_name);
+                }
+                self.sync_from_store();
+            }
+            BridgeEvent::RelayUpdated {
+                host_id,
+                view,
+                toast,
+            } => {
+                if let Some(slot) = self.store.host_slot_mut(&host_id) {
+                    slot.relay_view = Some(view);
+                }
+                self.sync_from_store();
+                if let Some(msg) = toast {
+                    self.show_toast(msg);
+                }
+            }
+            BridgeEvent::PairingStarted {
+                host_id,
+                started,
+                view,
+            } => {
+                if let Some(slot) = self.store.host_slot_mut(&host_id) {
+                    slot.pairing_view.clone_from(&view);
+                }
+                if self.settings.active_host_id == host_id.0 {
+                    self.settings.active_pairing = Some(ActivePairingState { started, view });
+                    self.settings.confirm_code_edit.replace_text("");
+                }
+                self.show_toast("配对会话已开启（3 分钟内有效）");
+            }
+            BridgeEvent::PairingViewUpdated { host_id, view } => {
+                if let Some(slot) = self.store.host_slot_mut(&host_id) {
+                    slot.pairing_view = Some(view.clone());
+                }
+                if self.settings.active_host_id == host_id.0 {
+                    if !view.active {
+                        self.settings.active_pairing = None;
+                    } else if let Some(active) = &mut self.settings.active_pairing {
+                        active.view = Some(view);
+                    }
+                }
+            }
+            BridgeEvent::PairingConfirmed {
+                host_id,
+                result,
+                devices,
+            } => {
+                if let Some(slot) = self.store.host_slot_mut(&host_id) {
+                    slot.devices = devices;
+                    slot.pairing_view = None;
+                }
+                if self.settings.active_host_id == host_id.0 {
+                    self.settings.active_pairing = None;
+                    self.settings.confirm_code_edit.replace_text("");
+                }
+                self.sync_from_store();
+                if result.approved {
+                    let dev_name = result
+                        .device
+                        .as_ref()
+                        .map_or("新设备", |d| d.name.as_str());
+                    self.show_toast(format!("已确认并配对设备「{dev_name}」"));
+                }
+            }
+            BridgeEvent::DevicesUpdated { host_id, devices } => {
+                if let Some(slot) = self.store.host_slot_mut(&host_id) {
+                    slot.devices = devices;
+                }
+                self.sync_from_store();
+            }
+            BridgeEvent::RemotePairingAwaitingApproval {
+                host_name,
+                verification_code,
+            } => {
+                self.settings.remote_pairing_banner = Some(RemotePairingBanner::AwaitingApproval {
+                    host_name,
+                    verification_code,
+                });
+            }
+            BridgeEvent::RemotePairingFailed(err) => {
+                self.settings.remote_pairing_banner = Some(RemotePairingBanner::Failed(err.clone()));
+                self.show_toast(format!("远程主机配对失败: {err}"));
+            }
+            BridgeEvent::RemoteHostRemoved(host_id) => {
+                self.store.remove_host(&host_id);
+                self.sync_from_store();
+                self.show_toast("已移除远程主机");
+            }
+            BridgeEvent::Toast(msg) => self.show_toast(msg),
+            BridgeEvent::Error(err) => self.show_toast(err),
+        }
+    }
+
+    /// Rebuilds derived UI collections (`hosts`, `projects`, `threads`, `settings`, `checkpoints`)
+    /// directly from the authoritative `ClientStore`.
+    pub fn sync_from_store(&mut self) {
+        if !self.live_mode {
+            return;
+        }
+
+        // 1. Hosts (local first, then remotes alphabetically).
+        let mut slots: Vec<_> = self.store.host_slots().cloned().collect();
+        slots.sort_by(|a, b| {
+            b.summary
+                .is_local
+                .cmp(&a.summary.is_local)
+                .then_with(|| a.summary.name.cmp(&b.summary.name))
+        });
+
+        self.hosts = slots
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                let default_dot = if slot.summary.is_local {
+                    HostDotColor::Blue
+                } else {
+                    HostDotColor::ALL[(idx % (HostDotColor::ALL.len() - 1)) + 1]
+                };
+                let dot = self
+                    .host_colors
+                    .get(&slot.summary.id.0)
+                    .copied()
+                    .unwrap_or(default_dot);
+                let channel_label = if slot.online {
+                    slot.channel.label().to_owned()
+                } else {
+                    slot.last_error
+                        .clone()
+                        .unwrap_or_else(|| HostChannel::OfflineCache.label().to_owned())
+                };
+                HostUiMeta {
+                    id: slot.summary.id.0.clone(),
+                    name: slot.summary.name.clone(),
+                    is_local: slot.summary.is_local,
+                    online: slot.online,
+                    channel_label,
+                    dot,
+                }
+            })
+            .collect();
+
+        if !self.hosts.is_empty()
+            && !self
+                .hosts
+                .iter()
+                .any(|h| h.id == self.settings.active_host_id)
+        {
+            self.settings.active_host_id = self.hosts[0].id.clone();
+            self.settings
+                .host_name_edit
+                .replace_text(&self.hosts[0].name);
+        }
+
+        // 2. Projects (local host projects first, then remote projects by name).
+        let mut projects: Vec<ProjectUiItem> = self
+            .store
+            .projects()
+            .map(|p| {
+                let hid = self
+                    .store
+                    .project_host(&p.id)
+                    .map(|h| h.0.clone())
+                    .or_else(|| self.local_host_id.as_ref().map(|h| h.0.clone()))
+                    .unwrap_or_default();
+                ProjectUiItem {
+                    id: p.id.0.clone(),
+                    name: p.name.clone(),
+                    host_id: hid,
+                    root_path: p.root_path.clone(),
+                }
+            })
+            .collect();
+        projects.sort_by(|a, b| {
+            let a_local = self.host_meta(&a.host_id).is_some_and(|h| h.is_local);
+            let b_local = self.host_meta(&b.host_id).is_some_and(|h| h.is_local);
+            b_local
+                .cmp(&a_local)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        self.projects = projects;
+
+        // 3. Threads sorted by updated_at descending -> assign monotonic `updated_rank`.
+        let mut raw_threads: Vec<_> = self.store.threads().cloned().collect();
+        raw_threads.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.id.0.cmp(&b.id.0)));
+        self.threads = raw_threads
+            .into_iter()
+            .enumerate()
+            .map(|(idx, th)| {
+                let agent_name = self.resolve_agent_display_name(
+                    &th.host_id,
+                    th.last_agent_id.as_deref().unwrap_or(&th.default_agent_id),
+                    th.default_instance_id.as_deref(),
+                );
+                let unread = th.unread || th.latest_seq > th.read_seq;
+                ThreadDisplay {
+                    id: th.id.0,
+                    project_id: th.project_id.0,
+                    host_id: th.host_id.0,
+                    title: th.title,
+                    subtitle: String::new(),
+                    time_label: format_relative_timestamp(&th.updated_at),
+                    agent_name,
+                    status: th.status,
+                    pinned: th.pinned,
+                    archived: th.archived,
+                    unread,
+                    updated_rank: (idx + 1) as u32,
+                }
+            })
+            .collect();
+
+        // 4. Sync Settings (agents, devices, relay view) for `settings.active_host_id`.
+        let settings_hid = HostId(self.settings.active_host_id.clone());
+        if let Some(slot) = self.store.host_slot(&settings_hid).cloned() {
+            self.settings.agents = slot
+                .agents
+                .iter()
+                .map(agent_option_to_config_item)
+                .collect();
+            if self.settings.selected_agent_idx >= self.settings.agents.len() {
+                self.settings.selected_agent_idx = 0;
+            }
+            self.settings.devices = slot.devices;
+            self.settings.relay_view = slot.relay_view.clone();
+            if let Some(rv) = &slot.relay_view {
+                if self.settings.relay_url_edit.text.is_empty()
+                    && let Some(url) = &rv.relay_url
+                {
+                    self.settings.relay_url_edit.replace_text(url);
+                }
+                self.settings.relay_enabled = rv.configured;
+            }
+        }
+
+        // 5. Sync active thread checkpoints if a thread is open.
+        if let HomeView::Thread(tid) = &self.home_view {
+            let tid = ThreadId(tid.clone());
+            self.sync_active_thread_checkpoints(&tid);
+        }
+    }
+
+    fn sync_active_thread_checkpoints(&mut self, thread_id: &ThreadId) {
+        let Some(tl) = self.store.timeline(thread_id) else {
+            self.workbench.checkpoints.clear();
+            return;
+        };
+        let mut cps: Vec<CheckpointItem> = tl
+            .checkpoints
+            .iter()
+            .rev()
+            .map(|cp| CheckpointItem {
+                id: cp.id.0.clone(),
+                phase: match cp.phase {
+                    ProtoCheckpointPhase::Baseline => CheckpointPhase::Baseline,
+                    ProtoCheckpointPhase::Final => CheckpointPhase::Final,
+                    ProtoCheckpointPhase::Manual => CheckpointPhase::Manual,
+                },
+                label: cp.label.clone(),
+                created_at: format_relative_timestamp(&cp.created_at),
+            })
+            .collect();
+        if cps.is_empty() {
+            // Also reflect inline CheckpointCreated events if checkpoint.list hasn't returned yet.
+            for ev in tl.events.iter().rev() {
+                if let ThreadEventPayload::CheckpointCreated {
+                    checkpoint_id,
+                    phase,
+                    label,
+                } = &ev.payload
+                {
+                    cps.push(CheckpointItem {
+                        id: checkpoint_id.0.clone(),
+                        phase: match phase {
+                            ProtoCheckpointPhase::Baseline => CheckpointPhase::Baseline,
+                            ProtoCheckpointPhase::Final => CheckpointPhase::Final,
+                            ProtoCheckpointPhase::Manual => CheckpointPhase::Manual,
+                        },
+                        label: label.clone(),
+                        created_at: format_relative_timestamp(&ev.created_at),
+                    });
+                }
+            }
+        }
+        self.workbench.checkpoints = cps;
+    }
+
+    fn ensure_initial_selections(&mut self) {
+        if self.selected_project_id.is_none()
+            && let Some(first_proj) = self.projects.first().cloned()
+        {
+            self.select_project(&first_proj.id);
+        } else if let Some(pid) = self.selected_project_id.clone()
+            && let Some(proj) = self.project_by_id(&pid).cloned()
+        {
+            self.selected_project_name = proj.name;
+            if let Some(h) = self.host_meta(&proj.host_id) {
+                self.selected_host_name = h.name.clone();
+            }
+        } else if let Some(h) = self.hosts.first() {
+            self.selected_host_id = h.id.clone();
+            self.selected_host_name = h.name.clone();
+        }
+        self.ensure_selected_agent_valid();
+    }
+
+    fn ensure_selected_agent_valid(&mut self) {
+        let host_id = HostId(self.selected_host_id.clone());
+        let Some(slot) = self.store.host_slot(&host_id) else {
+            return;
+        };
+        if slot.agents.is_empty() {
+            return;
+        }
+        let chosen = self
+            .selected_instance_id
+            .as_deref()
+            .and_then(|id| slot.agents.iter().find(|a| a.id == id))
+            .or_else(|| {
+                slot.default_instance_id
+                    .as_deref()
+                    .and_then(|id| slot.agents.iter().find(|a| a.id == id))
+            })
+            .or_else(|| slot.agents.iter().find(|a| a.available))
+            .or_else(|| slot.agents.first())
+            .cloned();
+
+        if let Some(inst) = chosen {
+            let model_id = self
+                .selected_model_id
+                .as_deref()
+                .filter(|mid| inst.models.iter().any(|m| m.id == *mid))
+                .map(ToOwned::to_owned)
+                .or_else(|| inst.default_model_id.clone())
+                .or_else(|| inst.models.first().map(|m| m.id.clone()));
+            self.selected_instance_id = Some(inst.id.clone());
+            self.selected_model_id = model_id.clone();
+            self.selected_agent_label = format_agent_chip_label(&inst, model_id.as_deref());
+        }
+    }
+
+    /// Selects a project for New Thread creation, switching local workbench files, git branch,
+    /// `@` mention candidates, and fetching managed Git worktrees.
+    pub fn select_project(&mut self, project_id: &str) {
+        let Some(proj) = self.project_by_id(project_id).cloned() else {
+            return;
+        };
+        self.selected_project_id = Some(proj.id.clone());
+        self.selected_project_name = proj.name;
+        self.selected_host_id = proj.host_id.clone();
+        self.selected_worktree_id = None;
+        if let Some(host) = self.host_meta(&proj.host_id) {
+            self.selected_host_name = host.name.clone();
+        }
+        let is_local = self.host_meta(&proj.host_id).is_some_and(|h| h.is_local);
+        if is_local && let Some(root) = &proj.root_path {
+            self.sync_local_workspace(Path::new(root));
+        }
+        self.ensure_selected_agent_valid();
+        if self.live_mode {
+            self.send_bridge(BridgeCommand::WorktreeList {
+                host_id: HostId(proj.host_id),
+                project_id: ProjectId(proj.id),
+            });
+        }
+    }
+
+    pub(crate) fn on_thread_opened_live(&mut self, thread_id: &str) {
+        if !self.live_mode {
+            return;
+        }
+        let Some(th) = self.store.thread(&ThreadId(thread_id.to_owned())).cloned() else {
+            return;
+        };
+        self.selected_host_id = th.host_id.0.clone();
+        self.selected_project_id = Some(th.project_id.0.clone());
+        self.selected_permission_mode = th.permission_mode;
+        self.selected_plan_mode = th.plan_mode;
+        if let Some(inst_id) = th.default_instance_id.clone() {
+            self.selected_instance_id = Some(inst_id);
+        } else {
+            self.selected_instance_id = Some(th.default_agent_id.clone());
+        }
+        if let Some(mid) = th.last_model_id.clone() {
+            self.selected_model_id = Some(mid);
+        }
+        self.ensure_selected_agent_valid();
+        self.sync_workspace_for_thread(thread_id);
+        self.sync_active_thread_checkpoints(&th.id);
+        self.send_bridge(BridgeCommand::ThreadOpen {
+            host_id: th.host_id,
+            thread_id: th.id,
+            after_seq: None,
+        });
+        self.persist_ui_prefs();
+    }
+
+    fn sync_workspace_for_thread(&mut self, thread_id: &str) {
+        let Some(th) = self.store.thread(&ThreadId(thread_id.to_owned())).cloned() else {
+            return;
+        };
+        if let Some(proj) = self.project_by_id(&th.project_id.0).cloned() {
+            self.selected_project_name = proj.name;
+            if let Some(host) = self.host_meta(&proj.host_id) {
+                self.selected_host_name = host.name.clone();
+            }
+            let is_local = self.host_meta(&proj.host_id).is_some_and(|h| h.is_local);
+            if is_local {
+                let wt_path = th.worktree_id.as_ref().and_then(|wt_id| {
+                    self.store
+                        .worktrees_for_project(&th.project_id)
+                        .iter()
+                        .find(|w| &w.id == wt_id && w.status == WorktreeStatus::Active)
+                        .map(|w| w.cwd.clone().unwrap_or_else(|| w.path.clone()))
+                });
+                if let Some(path) = wt_path.or(proj.root_path) {
+                    self.sync_local_workspace(Path::new(&path));
+                }
+            }
+        }
+    }
+
+    fn sync_local_workspace(&mut self, root: &Path) {
+        if !root.is_dir() {
+            return;
+        }
+        self.workbench.switch_workspace_root(root.to_path_buf());
+        self.selected_branch = detect_git_branch(root).unwrap_or_else(|| "main".into());
+        let files = self.workbench.files.file_index_paths().to_vec();
+        self.composer.workspace_files = files;
+    }
+
+    /// Returns the active thread's `ThreadTimeline` from `ClientStore` when in live mode.
+    #[must_use]
+    pub fn active_timeline(&self) -> Option<&ThreadTimeline> {
+        if !self.live_mode {
+            return None;
+        }
+        let HomeView::Thread(tid) = &self.home_view else {
+            return None;
+        };
+        self.store.timeline(&ThreadId(tid.clone()))
+    }
+
+    /// Returns whether the currently viewed thread has an active queued/running Agent turn.
+    #[must_use]
+    pub fn is_active_thread_running(&self) -> bool {
+        if !self.live_mode {
+            return false;
+        }
+        let HomeView::Thread(tid) = &self.home_view else {
+            return false;
+        };
+        let th_running = self.store.thread(&ThreadId(tid.clone())).is_some_and(|t| {
+            matches!(
+                t.status,
+                ThreadStatus::Queued | ThreadStatus::Running | ThreadStatus::WaitingApproval
+            )
+        });
+        let tl_running = self
+            .store
+            .timeline(&ThreadId(tid.clone()))
+            .is_some_and(ThreadTimeline::is_active);
+        th_running || tl_running
+    }
+
+    /// Returns available Agent instances for the currently selected Host in the Composer.
+    #[must_use]
+    pub fn composer_agent_options(&self) -> &[AgentInstanceOption] {
+        self.store
+            .host_slot(&HostId(self.selected_host_id.clone()))
+            .map_or(&[], |s| s.agents.as_slice())
+    }
+
+    /// Selects an Agent instance (and optional model) in the Composer.
+    pub fn select_composer_agent(&mut self, instance_id: &str, model_id: Option<String>) {
+        self.selected_instance_id = Some(instance_id.to_owned());
+        self.selected_model_id = model_id.clone();
+        if let Some(inst) = self
+            .composer_agent_options()
+            .iter()
+            .find(|a| a.id == instance_id)
+            .cloned()
+        {
+            let eff_model = model_id
+                .or_else(|| inst.default_model_id.clone())
+                .or_else(|| inst.models.first().map(|m| m.id.clone()));
+            self.selected_model_id = eff_model.clone();
+            self.selected_agent_label = format_agent_chip_label(&inst, eff_model.as_deref());
+        }
+        self.agent_picker_open = false;
+    }
+
+    /// Handles a key event inside the Composer `TextArea`, automatically routing Enter submission
+    /// to real `thread.create` / `run.start` RPCs in live mode while preserving M0 Gate 1 behavior.
+    pub fn handle_composer_key(&mut self, ev: &KeyEvent) -> bool {
+        let before = self.composer.submit_count;
+        let handled = self.composer.handle_key(ev);
+        if self.composer.submit_count > before {
+            if self.live_mode {
+                if let Some(msg) = self.composer.messages.last().cloned() {
+                    self.dispatch_submitted_text(msg.text);
+                }
+            } else if matches!(self.home_view, HomeView::NewThread) {
+                self.home_view = HomeView::Thread("th_showcase".into());
+            }
+        }
+        handled
+    }
+
+    pub(crate) fn submit_composer_live(&mut self) {
+        if self.composer.is_composing() {
+            self.composer.blocked_during_preedit += 1;
+            return;
+        }
+        let body = self.composer.edit.text.trim().to_owned();
+        if body.is_empty() {
+            return;
+        }
+        if self.composer.submit() {
+            self.dispatch_submitted_text(body);
+        }
+    }
+
+    fn dispatch_submitted_text(&mut self, text: String) {
+        match self.home_view.clone() {
+            HomeView::NewThread | HomeView::Schedules => {
+                let Some(project_id) = self.selected_project_id.clone() else {
+                    self.show_toast("请先点击侧栏「添加项目」选择一个文件夹");
+                    return;
+                };
+                let host_id = self
+                    .project_by_id(&project_id)
+                    .map(|p| p.host_id.clone())
+                    .unwrap_or_else(|| self.selected_host_id.clone());
+                let instance_id = self
+                    .selected_instance_id
+                    .clone()
+                    .unwrap_or_else(|| "claude".into());
+                self.send_bridge(BridgeCommand::ThreadCreate {
+                    host_id: HostId(host_id),
+                    project_id: ProjectId(project_id),
+                    instance_id,
+                    model_id: self.selected_model_id.clone(),
+                    permission_mode: self.selected_permission_mode,
+                    plan_mode: self.selected_plan_mode,
+                    text,
+                });
+            }
+            HomeView::Thread(tid) => {
+                let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned() else {
+                    self.show_toast("当前会话尚未就绪");
+                    return;
+                };
+                self.send_bridge(BridgeCommand::RunStart {
+                    host_id: th.host_id,
+                    thread_id: th.id,
+                    text,
+                    instance_id: self.selected_instance_id.clone(),
+                    model_id: self.selected_model_id.clone(),
+                    permission_mode: Some(self.selected_permission_mode),
+                    plan_mode: Some(self.selected_plan_mode),
+                });
+            }
+        }
+    }
+
+    /// Sends `run.interrupt` for the currently active thread.
+    pub fn interrupt_active_run(&mut self) {
+        let HomeView::Thread(tid) = &self.home_view else {
+            return;
+        };
+        let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned() else {
+            return;
+        };
+        let run_id: Option<RunId> = self
+            .store
+            .timeline(&th.id)
+            .and_then(|tl| tl.active_run.as_ref().map(|r| r.id.clone()))
+            .or(th.last_run_id);
+        self.send_bridge(BridgeCommand::RunInterrupt {
+            host_id: th.host_id,
+            thread_id: th.id,
+            run_id,
+        });
+        self.show_toast("正在停止当前运行…");
+    }
+
+    /// Responds to the first pending approval request on the active thread.
+    pub fn respond_pending_approval(&mut self, decision: ProtoApprovalDecision) {
+        let HomeView::Thread(tid) = &self.home_view else {
+            return;
+        };
+        let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned() else {
+            return;
+        };
+        let Some(req) = self
+            .store
+            .timeline(&th.id)
+            .and_then(ThreadTimeline::first_pending_request)
+            .cloned()
+        else {
+            return;
+        };
+        self.send_bridge(BridgeCommand::RespondApproval {
+            host_id: th.host_id,
+            request_id: req.id,
+            decision,
+            reason: None,
+        });
+    }
+
+    /// Toggles an option for a pending `AskUserQuestion` prompt.
+    pub fn toggle_question_option(&mut self, question_id: &str, label: &str, multi_select: bool) {
+        let entry = self
+            .question_draft_selected
+            .entry(question_id.to_owned())
+            .or_default();
+        if multi_select {
+            if let Some(pos) = entry.iter().position(|x| x == label) {
+                entry.remove(pos);
+            } else {
+                entry.push(label.to_owned());
+            }
+        } else {
+            entry.clear();
+            entry.push(label.to_owned());
+        }
+    }
+
+    /// Submits all drafted answers for the first pending `AskUserQuestion` request.
+    pub fn submit_pending_question(&mut self) {
+        let HomeView::Thread(tid) = &self.home_view else {
+            return;
+        };
+        let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned() else {
+            return;
+        };
+        let Some(req) = self
+            .store
+            .timeline(&th.id)
+            .and_then(ThreadTimeline::first_pending_request)
+            .cloned()
+        else {
+            return;
+        };
+        let questions = req.questions.unwrap_or_default();
+        let answers: Vec<QuestionAnswer> = questions
+            .iter()
+            .map(|q| {
+                let selected = self
+                    .question_draft_selected
+                    .get(&q.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let custom = self
+                    .question_draft_custom
+                    .get(&q.id)
+                    .map(|e| e.text.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                QuestionAnswer {
+                    question_id: q.id.clone(),
+                    selected,
+                    custom_text: custom,
+                }
+            })
+            .collect();
+        self.question_draft_selected.clear();
+        self.question_draft_custom.clear();
+        self.send_bridge(BridgeCommand::AnswerQuestion {
+            host_id: th.host_id,
+            request_id: req.id,
+            answers,
+        });
+    }
+
+    /// Opens native OS folder picker and registers the chosen directory via `project.add`.
+    pub fn pick_and_add_project(&mut self) {
+        if !self.live_mode {
+            self.show_toast("请运行完整桌面端以选择本地项目文件夹");
+            return;
+        }
+        let host_id = self
+            .local_host_id
+            .clone()
+            .unwrap_or_else(|| HostId(self.selected_host_id.clone()));
+        self.send_bridge(BridgeCommand::PickProjectFolder { host_id });
+    }
+
+    /// Adds a local project directory programmatically via `project.add` (used by tests & CLI).
+    #[allow(dead_code)]
+    pub fn add_project_path(&mut self, root_path: impl Into<String>, name: Option<String>) {
+        let host_id = self
+            .local_host_id
+            .clone()
+            .unwrap_or_else(|| HostId(self.selected_host_id.clone()));
+        self.send_bridge(BridgeCommand::ProjectAdd {
+            host_id,
+            root_path: root_path.into(),
+            name,
+        });
+    }
+
+    pub(crate) fn remove_project_live(&mut self, project_id: &str) {
+        let host_id = self
+            .project_by_id(project_id)
+            .map(|p| HostId(p.host_id.clone()))
+            .or_else(|| self.local_host_id.clone())
+            .unwrap_or_else(|| HostId(self.selected_host_id.clone()));
+        self.send_bridge(BridgeCommand::ProjectRemove {
+            host_id,
+            project_id: ProjectId(project_id.to_owned()),
+        });
+    }
+
+    pub(crate) fn update_thread_live(
+        &mut self,
+        thread_id: &str,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+        read_seq: Option<u64>,
+    ) {
+        if !self.live_mode {
+            return;
+        }
+        let Some(th) = self.store.thread(&ThreadId(thread_id.to_owned())).cloned() else {
+            return;
+        };
+        self.send_bridge(BridgeCommand::ThreadUpdate {
+            host_id: th.host_id,
+            thread_id: th.id,
+            pinned,
+            archived,
+            read_seq,
+        });
+    }
+
+    /// Loads older timeline history page (`thread.events(beforeSeq)`).
+    pub fn load_older_thread_events(&mut self) {
+        let HomeView::Thread(tid) = &self.home_view else {
+            return;
+        };
+        let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned() else {
+            return;
+        };
+        let Some(oldest) = self
+            .store
+            .timeline(&th.id)
+            .and_then(|tl| tl.events.first().map(|e| e.seq))
+        else {
+            return;
+        };
+        self.send_bridge(BridgeCommand::ThreadLoadOlder {
+            host_id: th.host_id,
+            thread_id: th.id,
+            before_seq: oldest,
+        });
+    }
+
+    /// Creates a manual zero-pollution workspace checkpoint on the active thread.
+    pub fn create_manual_checkpoint(&mut self) {
+        if !self.live_mode {
+            self.show_toast("已创建手动检查点（演示模式）");
+            return;
+        }
+        let HomeView::Thread(tid) = &self.home_view else {
+            self.show_toast("请先打开一个会话再创建检查点");
+            return;
+        };
+        let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned() else {
+            return;
+        };
+        self.send_bridge(BridgeCommand::CheckpointCreate {
+            host_id: th.host_id,
+            thread_id: th.id,
+            label: Some("手动检查点".into()),
+        });
+    }
+
+    /// Restores the workspace to `checkpoint_id` via `checkpoint.restore`.
+    pub fn restore_checkpoint(&mut self, checkpoint_id: &str, label_desc: &str) {
+        self.workbench.confirming_checkpoint_id = None;
+        if !self.live_mode {
+            self.show_toast(format!("已恢复检查点「{label_desc}」"));
+            return;
+        }
+        let HomeView::Thread(tid) = &self.home_view else {
+            return;
+        };
+        let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned() else {
+            return;
+        };
+        self.send_bridge(BridgeCommand::CheckpointRestore {
+            host_id: th.host_id,
+            thread_id: th.id,
+            checkpoint_id: CheckpointId(checkpoint_id.to_owned()),
+        });
+    }
+
+    /// Refreshes the Diff tab (using Host `checkpoint.diff` when viewing a live thread, else local Git).
+    pub fn refresh_active_diff(&mut self) {
+        if self.live_mode
+            && let HomeView::Thread(tid) = &self.home_view
+            && let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned()
+        {
+            self.send_bridge(BridgeCommand::CheckpointDiff {
+                host_id: th.host_id,
+                thread_id: th.id,
+                from_checkpoint_id: None,
+                to_checkpoint_id: None,
+            });
+            return;
+        }
+        self.workbench.refresh_diff();
+    }
+
+    // ---- Settings RPC actions ----
+
+    pub fn settings_target_host_id(&self) -> HostId {
+        if !self.settings.active_host_id.is_empty() {
+            HostId(self.settings.active_host_id.clone())
+        } else {
+            self.local_host_id
+                .clone()
+                .unwrap_or_else(|| HostId("local".into()))
+        }
+    }
+
+    pub fn refresh_settings_agents(&mut self) {
+        if !self.live_mode {
+            self.show_toast("已重新扫描本机 Agent 可执行文件");
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentRefresh { host_id });
+    }
+
+    pub fn add_acp_preset_agent(&mut self, preset_id: &str, display_name: &str) {
+        self.settings.add_agent_menu_open = false;
+        if !self.live_mode {
+            self.show_toast(format!("已添加 Agent 预设「{display_name}」"));
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        let config = build_agent_configure_payload(None, None, None, Some(preset_id), &[]);
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(preset_id.to_owned()),
+            agent_id: "acp".into(),
+            display_name: Some(display_name.to_owned()),
+            config,
+        });
+    }
+
+    pub fn save_selected_agent_config(&mut self, add_custom_model: Option<String>) {
+        let Some(agent) = self
+            .settings
+            .agents
+            .get_mut(self.settings.selected_agent_idx)
+        else {
+            return;
+        };
+        if let Some(model_id) = add_custom_model {
+            let trimmed = model_id.trim().to_owned();
+            if !trimmed.is_empty() && !agent.models.iter().any(|m| m.id == trimmed) {
+                agent.models.push(AgentModelItem {
+                    id: trimmed.clone(),
+                    display_name: trimmed,
+                    is_default: false,
+                    enabled: true,
+                });
+            }
+        }
+        if !self.live_mode {
+            return;
+        }
+        let instance_id = Some(agent.id.clone());
+        let agent_id = agent.agent_id.clone();
+        let display_name = Some(agent.name.clone());
+        let default_model_id = agent
+            .models
+            .iter()
+            .find(|m| m.is_default)
+            .map(|m| m.id.clone())
+            .or_else(|| agent.default_model_id.clone());
+        let custom_models: Vec<String> = agent
+            .models
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.id.clone())
+            .collect();
+        let bin = self.settings.agent_binary_edit.text.trim().to_owned();
+        let key = self.settings.agent_api_key_edit.text.trim().to_owned();
+        let config = build_agent_configure_payload(
+            (!bin.is_empty()).then_some(bin.as_str()),
+            default_model_id.as_deref(),
+            (!key.is_empty()).then_some(key.as_str()),
+            None,
+            &custom_models,
+        );
+        self.settings.agent_api_key_edit.replace_text("");
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id,
+            agent_id,
+            display_name,
+            config,
+        });
+    }
+
+    pub fn set_selected_agent_default_model(&mut self, model_id: &str) {
+        if let Some(agent) = self
+            .settings
+            .agents
+            .get_mut(self.settings.selected_agent_idx)
+        {
+            for m in &mut agent.models {
+                m.is_default = m.id == model_id;
+            }
+            agent.default_model_id = Some(model_id.to_owned());
+        }
+        self.save_selected_agent_config(None);
+    }
+
+    pub fn save_host_name(&mut self) {
+        let name = self.settings.host_name_edit.text.trim().to_owned();
+        if name.is_empty() {
+            self.show_toast("主机名不能为空");
+            return;
+        }
+        if !self.live_mode {
+            if let Some(h) = self
+                .hosts
+                .iter_mut()
+                .find(|h| h.id == self.settings.active_host_id)
+            {
+                h.name = name;
+            }
+            self.show_toast("主机名称已更新");
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::HostSetName {
+            host_id,
+            host_name: name,
+        });
+    }
+
+    pub fn save_relay_config(&mut self) {
+        let url = self.settings.relay_url_edit.text.trim().to_owned();
+        let token = self.settings.relay_token_edit.text.trim().to_owned();
+        if url.is_empty() || token.is_empty() {
+            self.show_toast("请填写中继地址与访问令牌");
+            return;
+        }
+        if !self.live_mode {
+            self.show_toast("中继配置已保存（演示模式）");
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::RelayTestAndSave {
+            host_id,
+            relay_url: url,
+            relay_token: token,
+        });
+    }
+
+    pub fn clear_relay_config(&mut self) {
+        self.settings.relay_url_edit.replace_text("");
+        self.settings.relay_token_edit.replace_text("");
+        if !self.live_mode {
+            self.show_toast("已清除中继配置");
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::RelayClear { host_id });
+    }
+
+    pub fn start_pairing(&mut self, role: DeviceRole) {
+        if !self.live_mode {
+            self.show_toast("配对码有效期已刷新为 5 分钟");
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::PairingStart { host_id, role });
+    }
+
+    pub fn confirm_pairing(&mut self) {
+        let code = self.settings.confirm_code_edit.text.trim().to_owned();
+        let fallback_code = self
+            .settings
+            .active_pairing
+            .as_ref()
+            .and_then(|p| p.view.as_ref())
+            .and_then(|v| v.verification_code.clone());
+        let final_code = if code.is_empty() {
+            fallback_code.unwrap_or_default()
+        } else {
+            code
+        };
+        if final_code.is_empty() {
+            self.show_toast("请输入 6 位确认码");
+            return;
+        }
+        let session_id = self
+            .settings
+            .active_pairing
+            .as_ref()
+            .map(|p| p.started.session_id.clone());
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::PairingConfirm {
+            host_id,
+            session_id,
+            verification_code: final_code,
+        });
+    }
+
+    pub fn cancel_pairing(&mut self) {
+        let session_id = self
+            .settings
+            .active_pairing
+            .take()
+            .map(|p| p.started.session_id);
+        if !self.live_mode {
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::PairingCancel {
+            host_id,
+            session_id,
+        });
+    }
+
+    pub fn revoke_device(&mut self, device_id: &str) {
+        if !self.live_mode {
+            self.show_toast(format!("已吊销设备 {device_id}"));
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::DeviceRevoke {
+            host_id,
+            device_id: pigcode_protocol::DeviceId(device_id.to_owned()),
+        });
+    }
+
+    pub fn start_remote_host_pairing(&mut self) {
+        let raw = self.settings.remote_pair_input.text.trim().to_owned();
+        if raw.is_empty() {
+            self.show_toast("请先粘贴远程主机的 pigcode://pair 链接或 JSON");
+            return;
+        }
+        self.settings.remote_pairing_banner = Some(RemotePairingBanner::Connecting);
+        self.settings.remote_pair_input.replace_text("");
+        if !self.live_mode {
+            return;
+        }
+        self.send_bridge(BridgeCommand::PairRemoteHost { payload_input: raw });
+    }
+
+    pub fn reconnect_remote_host(&mut self, host_id: &str) {
+        if !self.live_mode {
+            if let Some(h) = self.hosts.iter_mut().find(|h| h.id == host_id) {
+                h.online = true;
+                h.channel_label = "经中继 · 已重连".into();
+            }
+            return;
+        }
+        self.send_bridge(BridgeCommand::ReconnectRemoteHost {
+            host_id: HostId(host_id.to_owned()),
+        });
+        self.show_toast("正在尝试重连远程主机…");
+    }
+
+    pub fn remove_remote_host(&mut self, host_id: &str) {
+        if !self.live_mode {
+            return;
+        }
+        self.send_bridge(BridgeCommand::RemoveRemoteHost {
+            host_id: HostId(host_id.to_owned()),
+        });
+    }
+
+    /// Saves desktop UI preferences (`theme_mode`, `accent`, `frosted_chrome`, `last_thread_id`,
+    /// `host_colors`) into `<profileDir>/settings.json["desktop.uiPrefs"]`.
+    pub fn persist_ui_prefs(&self) {
+        if !self.live_mode {
+            return;
+        }
+        let last_thread_id = match &self.home_view {
+            HomeView::Thread(tid) => Some(tid.clone()),
+            _ => None,
+        };
+        let host_colors = self
+            .host_colors
+            .iter()
+            .map(|(k, v)| (k.clone(), format!("{v:?}")))
+            .collect();
+        self.send_bridge(BridgeCommand::SaveUiPrefs(DesktopUiPrefs {
+            theme_mode: Some(format!("{:?}", self.theme_mode)),
+            accent: Some(format!("{:?}", self.accent)),
+            frosted_chrome: Some(self.frosted_chrome),
+            restore_last_thread: Some(self.settings.restore_last_thread),
+            last_thread_id,
+            default_permission_mode: Some(self.settings.default_permission_mode),
+            host_colors,
+        }));
+    }
+
+    fn apply_ui_prefs(&mut self, prefs: DesktopUiPrefs) {
+        if let Some(mode) = prefs.theme_mode.as_deref() {
+            self.theme_mode = match mode {
+                "System" => ThemeMode::System,
+                "Dark" => ThemeMode::Dark,
+                _ => ThemeMode::Light,
+            };
+            let light = self.theme_mode != ThemeMode::Dark;
+            for tab in &mut self.bottom_terminals {
+                tab.terminal.set_light_theme(light);
+            }
+            for term in self.workbench.terminals.values_mut() {
+                term.set_light_theme(light);
+            }
+        }
+        if let Some(accent) = prefs.accent.as_deref() {
+            self.accent = match accent {
+                "Cobalt" => AccentPreset::Cobalt,
+                "Violet" => AccentPreset::Violet,
+                "Emerald" => AccentPreset::Emerald,
+                "Amber" => AccentPreset::Amber,
+                _ => AccentPreset::Graphite,
+            };
+        }
+        if let Some(frosted) = prefs.frosted_chrome {
+            self.frosted_chrome = frosted;
+        }
+        if let Some(restore) = prefs.restore_last_thread {
+            self.settings.restore_last_thread = restore;
+        }
+        if let Some(perm) = prefs.default_permission_mode {
+            self.settings.default_permission_mode = perm;
+            self.selected_permission_mode = perm;
+        }
+        self.pending_restore_thread_id = prefs.last_thread_id;
+        for (k, v) in prefs.host_colors {
+            let dot = match v.as_str() {
+                "Violet" => HostDotColor::Violet,
+                "Teal" => HostDotColor::Teal,
+                "Amber" => HostDotColor::Amber,
+                "Slate" => HostDotColor::Slate,
+                _ => HostDotColor::Blue,
+            };
+            self.host_colors.insert(k, dot);
+        }
+    }
+
+    pub fn set_host_dot_color(&mut self, host_id: &str, dot: HostDotColor) {
+        self.host_colors.insert(host_id.to_owned(), dot);
+        if let Some(h) = self.hosts.iter_mut().find(|h| h.id == host_id) {
+            h.dot = dot;
+        }
+        self.persist_ui_prefs();
+    }
+
+    fn resolve_agent_display_name(
+        &self,
+        host_id: &HostId,
+        agent_id: &str,
+        instance_id: Option<&str>,
+    ) -> String {
+        if let Some(slot) = self.store.host_slot(host_id) {
+            if let Some(iid) = instance_id
+                && let Some(found) = slot.agents.iter().find(|a| a.id == iid)
+            {
+                return found.display_name.clone();
+            }
+            if let Some(found) = slot.agents.iter().find(|a| a.agent_id == agent_id) {
+                return found.display_name.clone();
+            }
+        }
+        match agent_id {
+            "claude" => "Claude Code".into(),
+            "acp" => "ACP Agent".into(),
+            other => other.to_owned(),
+        }
+    }
+
+    pub(crate) fn send_bridge(&self, cmd: BridgeCommand) {
+        if let Some(bridge) = &self.host_bridge {
+            bridge.send(cmd);
+        }
+    }
+
+    /// Opens a workspace file path (relative or absolute) in the right workbench Files tab.
+    pub fn open_workspace_file_from_trace(&mut self, raw_path: &str) {
+        let root = self.workbench.files.root.clone();
+        let rel = Path::new(raw_path)
+            .strip_prefix(&root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| raw_path.trim_start_matches("./").replace('\\', "/"));
+        if root.join(&rel).is_file() {
+            self.workbench.open_file_preview(&rel, false);
+        }
+    }
+}
+
+fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
+    let default_id = opt.default_model_id.as_deref();
+    let models = opt
+        .models
+        .iter()
+        .map(|m| AgentModelItem {
+            id: m.id.clone(),
+            display_name: m.display_name.clone(),
+            is_default: default_id == Some(m.id.as_str()),
+            enabled: true,
+        })
+        .collect();
+    let install_hint = (!opt.available).then(|| match opt.agent_id.as_str() {
+        "claude" => "未检测到 claude CLI：安装 Claude Code 并运行 claude auth login 登录".into(),
+        "acp" => "未检测到对应的 ACP 可执行文件：可在下方填写二进制路径或选择预设".into(),
+        _ => "未检测到该 Agent 可执行文件".into(),
+    });
+    let config_dir = match opt.agent_id.as_str() {
+        "claude" => "~/.claude".into(),
+        _ => "由 Host settings.json 管理".into(),
+    };
+    AgentConfigItem {
+        id: opt.id.clone(),
+        agent_id: opt.agent_id.clone(),
+        name: opt.display_name.clone(),
+        installed: opt.available,
+        enabled: opt.available,
+        install_hint,
+        binary_path: opt.id.clone(),
+        config_dir,
+        default_model_id: opt.default_model_id.clone(),
+        models,
+    }
+}
+
+fn format_agent_chip_label(inst: &AgentInstanceOption, model_id: Option<&str>) -> String {
+    if let Some(mid) = model_id
+        && let Some(model) = inst.models.iter().find(|m| m.id == mid)
+    {
+        return format!("{} · {}", inst.display_name, model.display_name);
+    }
+    inst.display_name.clone()
+}
+
+fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+/// Human-readable Chinese label for [`PermissionMode`].
+#[must_use]
+pub const fn permission_mode_label(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::FullAccess => "完全访问",
+        PermissionMode::AutoAcceptEdits => "自动接受编辑",
+        PermissionMode::Auto => "自动",
+        PermissionMode::ApprovalRequired => "执行前确认",
+    }
+}

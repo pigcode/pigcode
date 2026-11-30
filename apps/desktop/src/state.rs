@@ -9,19 +9,21 @@
 //! - Settings pages (General, Appearance, Mobile, Remote Hosts, Agent) & `⌘K` command palette.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pigcode_client::ClientStore;
 use pigcode_host::{HostConfig, HostRuntime};
+use pigcode_protocol::methods::{PairingStartResult, PairingViewResult, RelayViewResult};
 use pigcode_protocol::{
-    HostEvent, HostId, HostSummary, PROTOCOL_VERSION, PermissionMode, ProjectId, ProjectSummary,
-    ThreadId, ThreadStatus, ThreadSummary,
+    DeviceSummary, HostEvent, HostId, HostSummary, PROTOCOL_VERSION, PermissionMode, ProjectId,
+    ProjectSummary, ThreadId, ThreadStatus, ThreadSummary,
 };
 use rune::{Ime, PointerPress, TextEdit, Tx};
 use rune_kit::diff::{DiffMode, DiffState, parse as parse_diff};
 
 use crate::composer::ComposerState;
+use crate::host_bridge::HostBridge;
 use crate::terminal_view::TerminalViewState;
 use crate::ui::theme::{AccentPreset, HostDotColor, ThemeMode};
 use crate::workspace_fs::{WorkspaceFilesState, diff_stats, load_workspace_git_diff};
@@ -475,14 +477,10 @@ impl WorkbenchState {
         }
     }
 
-    pub fn refresh_diff(&mut self) {
+    pub fn apply_patch_text(&mut self, patch_text: &str, is_live_git: bool) {
         let mode = self.diff_state.mode();
-        let (patch_text, is_live_git) = match load_workspace_git_diff(&self.files.root) {
-            Some(live) => (live, true),
-            None => (SAMPLE_DIFF_PATCH.to_owned(), false),
-        };
-        let (files, added, removed) = diff_stats(&patch_text);
-        let mut next = DiffState::new(parse_diff(&patch_text));
+        let (files, added, removed) = diff_stats(patch_text);
+        let mut next = DiffState::new(parse_diff(patch_text));
         next.set_mode(mode);
         self.diff_state = next;
         self.diff_file_count = files;
@@ -496,6 +494,35 @@ impl WorkbenchState {
         {
             diff_tab.badge = (files > 0).then(|| files.to_string());
         }
+    }
+
+    pub fn refresh_diff(&mut self) {
+        let (patch_text, is_live_git) = match load_workspace_git_diff(&self.files.root) {
+            Some(live) => (live, true),
+            None => (String::new(), true),
+        };
+        self.apply_patch_text(&patch_text, is_live_git);
+    }
+
+    pub fn switch_workspace_root(&mut self, root: PathBuf) {
+        if self.files.root == root {
+            return;
+        }
+        let explorer_open = self.files.explorer_open;
+        let markdown_preview = self.files.markdown_preview;
+        let mut next_files = WorkspaceFilesState::from_root(root);
+        next_files.explorer_open = explorer_open;
+        next_files.markdown_preview = markdown_preview;
+        self.files = next_files;
+        // Close stale file-preview tabs belonging to the previous workspace root.
+        self.tabs
+            .retain(|t| !matches!(t.kind, WorkbenchTabKind::FilePreview(_)));
+        if let Some(active) = self.active_tab_id.as_deref()
+            && !self.tabs.iter().any(|t| t.id == active)
+        {
+            self.active_tab_id = self.tabs.first().map(|t| t.id.clone());
+        }
+        self.refresh_diff();
     }
 }
 
@@ -571,20 +598,41 @@ pub struct AppMenuState {
 #[derive(Debug, Clone)]
 pub struct AgentModelItem {
     pub id: String,
+    pub display_name: String,
     pub is_default: bool,
     pub enabled: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct AgentConfigItem {
-    pub id: &'static str,
-    pub name: &'static str,
+    pub id: String,
+    pub agent_id: String,
+    pub name: String,
     pub installed: bool,
     pub enabled: bool,
-    pub install_hint: Option<&'static str>,
+    pub install_hint: Option<String>,
     pub binary_path: String,
     pub config_dir: String,
+    pub default_model_id: Option<String>,
     pub models: Vec<AgentModelItem>,
+}
+
+/// Active host-side pairing invitation started via `pairing.start`.
+#[derive(Debug, Clone)]
+pub struct ActivePairingState {
+    pub started: PairingStartResult,
+    pub view: Option<PairingViewResult>,
+}
+
+/// Outbound desktop-to-remote-host pairing status shown in Settings -> Remote Hosts.
+#[derive(Debug, Clone)]
+pub enum RemotePairingBanner {
+    Connecting,
+    AwaitingApproval {
+        host_name: String,
+        verification_code: String,
+    },
+    Failed(String),
 }
 
 pub struct SettingsState {
@@ -594,8 +642,20 @@ pub struct SettingsState {
     pub selected_agent_idx: usize,
     pub agents: Vec<AgentConfigItem>,
     pub new_model_edit: TextEdit,
+    pub agent_binary_edit: TextEdit,
+    pub agent_api_key_edit: TextEdit,
+    pub add_agent_menu_open: bool,
+    pub host_name_edit: TextEdit,
+    pub relay_url_edit: TextEdit,
+    pub relay_token_edit: TextEdit,
+    pub relay_view: Option<RelayViewResult>,
+    pub remote_pair_input: TextEdit,
+    pub remote_pairing_banner: Option<RemotePairingBanner>,
+    pub active_pairing: Option<ActivePairingState>,
+    pub confirm_code_edit: TextEdit,
+    pub devices: Vec<DeviceSummary>,
     pub restore_last_thread: bool,
-    pub lan_enabled: bool,
+    pub default_permission_mode: PermissionMode,
     pub relay_enabled: bool,
     pub pairing_role_mobile: bool,
 }
@@ -609,89 +669,117 @@ impl SettingsState {
             selected_agent_idx: 0,
             agents: vec![
                 AgentConfigItem {
-                    id: "claude",
-                    name: "Claude Code",
+                    id: "claude".into(),
+                    agent_id: "claude".into(),
+                    name: "Claude Code".into(),
                     installed: false,
                     enabled: false,
-                    install_hint: Some("先安装 Claude Code，再运行 claude auth login 登录"),
+                    install_hint: Some("先安装 Claude Code，再运行 claude auth login 登录".into()),
                     binary_path: "claude".into(),
                     config_dir: "~/.claude".into(),
+                    default_model_id: Some("Default".into()),
                     models: vec![
                         AgentModelItem {
                             id: "Default".into(),
+                            display_name: "Default".into(),
                             is_default: true,
                             enabled: true,
                         },
                         AgentModelItem {
                             id: "Opus".into(),
+                            display_name: "Opus".into(),
                             is_default: false,
                             enabled: true,
                         },
                         AgentModelItem {
                             id: "Sonnet".into(),
+                            display_name: "Sonnet".into(),
                             is_default: false,
                             enabled: true,
                         },
                         AgentModelItem {
                             id: "Haiku".into(),
+                            display_name: "Haiku".into(),
                             is_default: false,
                             enabled: true,
                         },
                     ],
                 },
                 AgentConfigItem {
-                    id: "codex",
-                    name: "Codex",
+                    id: "codex".into(),
+                    agent_id: "acp".into(),
+                    name: "Codex".into(),
                     installed: true,
                     enabled: true,
                     install_hint: None,
-                    binary_path: "codex".into(),
+                    binary_path: "codex-acp".into(),
                     config_dir: "~/.codex".into(),
+                    default_model_id: Some("gpt-5.3-codex".into()),
                     models: vec![
                         AgentModelItem {
                             id: "gpt-5.3-codex".into(),
+                            display_name: "gpt-5.3-codex".into(),
                             is_default: true,
                             enabled: true,
                         },
                         AgentModelItem {
                             id: "o4-mini".into(),
+                            display_name: "o4-mini".into(),
                             is_default: false,
                             enabled: true,
                         },
                     ],
                 },
                 AgentConfigItem {
-                    id: "antigravity",
-                    name: "Antigravity",
+                    id: "antigravity".into(),
+                    agent_id: "acp".into(),
+                    name: "Antigravity".into(),
                     installed: true,
                     enabled: true,
                     install_hint: None,
                     binary_path: "agy".into(),
                     config_dir: "~/.gemini/antigravity".into(),
+                    default_model_id: Some("Default".into()),
                     models: vec![AgentModelItem {
                         id: "Default".into(),
+                        display_name: "Default".into(),
                         is_default: true,
                         enabled: true,
                     }],
                 },
                 AgentConfigItem {
-                    id: "fake",
-                    name: "Fake Agent",
+                    id: "fake".into(),
+                    agent_id: "acp".into(),
+                    name: "Fake Agent".into(),
                     installed: true,
                     enabled: false,
                     install_hint: None,
                     binary_path: "fake-agent".into(),
                     config_dir: "~/.pigcode/fake".into(),
+                    default_model_id: Some("Fake Sage".into()),
                     models: vec![AgentModelItem {
                         id: "Fake Sage".into(),
+                        display_name: "Fake Sage".into(),
                         is_default: true,
                         enabled: true,
                     }],
                 },
             ],
             new_model_edit: TextEdit::new(""),
+            agent_binary_edit: TextEdit::new(""),
+            agent_api_key_edit: TextEdit::new(""),
+            add_agent_menu_open: false,
+            host_name_edit: TextEdit::new("MacBook Pro"),
+            relay_url_edit: TextEdit::new(""),
+            relay_token_edit: TextEdit::new(""),
+            relay_view: None,
+            remote_pair_input: TextEdit::new(""),
+            remote_pairing_banner: None,
+            active_pairing: None,
+            confirm_code_edit: TextEdit::new(""),
+            devices: Vec::new(),
             restore_last_thread: true,
-            lan_enabled: true,
+            default_permission_mode: PermissionMode::FullAccess,
             relay_enabled: true,
             pairing_role_mobile: true,
         }
@@ -701,6 +789,13 @@ impl SettingsState {
 /// Complete desktop application state.
 pub struct DesktopState {
     pub store: ClientStore,
+    pub live_mode: bool,
+    pub host_bridge: Option<HostBridge>,
+    pub local_host_id: Option<HostId>,
+    pub local_lan_addr: Option<String>,
+    pub local_profile_dir: Option<PathBuf>,
+    pub local_host_error: Option<String>,
+    pub host_colors: HashMap<String, HostDotColor>,
     pub composer: ComposerState,
     // Bottom terminal drawer multi-tab state (matching legacy `terminal-drawer.tsx`)
     pub bottom_terminals: Vec<BottomTerminalTab>,
@@ -736,17 +831,33 @@ pub struct DesktopState {
     pub sidebar_show_time: bool,
     pub sidebar_show_archived: bool,
     pub sidebar_context_menu: Option<SidebarContextMenu>,
-    // Multi-host + thread display data + thread header details
+    // Multi-host + thread display data + active composer selections
     pub hosts: Vec<HostUiMeta>,
     pub threads: Vec<ThreadDisplay>,
+    pub selected_project_id: Option<String>,
+    pub selected_host_id: String,
     pub selected_project_name: String,
     pub selected_host_name: String,
+    pub selected_worktree_id: Option<String>,
     pub selected_branch: String,
+    pub selected_instance_id: Option<String>,
+    pub selected_model_id: Option<String>,
+    pub selected_permission_mode: PermissionMode,
+    pub selected_plan_mode: bool,
     pub selected_agent_label: String,
+    pub project_picker_open: bool,
+    pub workdir_picker_open: bool,
+    pub agent_picker_open: bool,
     pub process_expanded: bool,
+    pub expanded_tool_ids: HashSet<String>,
     pub approval_decision: ApprovalDecision,
+    pub question_draft_selected: HashMap<String, Vec<String>>,
+    pub question_draft_custom: HashMap<String, TextEdit>,
     pub active_thread_tab: String,
     pub thread_details_open: bool,
+    pub pending_restore_thread_id: Option<String>,
+    pub restored_initial_thread: bool,
+    pub pairing_poll_counter: u32,
     // Workbench + bottom terminal drawer
     pub workbench: WorkbenchState,
     pub terminal_drawer_open: bool,
@@ -975,7 +1086,8 @@ impl Default for DesktopState {
         ];
 
         let mut settings = SettingsState::sample();
-        settings.active_host_id = local_summary.id.0;
+        let local_id_str = local_summary.id.0.clone();
+        settings.active_host_id = local_id_str.clone();
 
         let workbench = WorkbenchState::sample();
         let mut initial_term = TerminalViewState::default();
@@ -983,6 +1095,13 @@ impl Default for DesktopState {
 
         Self {
             store,
+            live_mode: false,
+            host_bridge: None,
+            local_host_id: None,
+            local_lan_addr: None,
+            local_profile_dir: None,
+            local_host_error: None,
+            host_colors: HashMap::new(),
             composer: ComposerState::default(),
             bottom_terminals: vec![BottomTerminalTab {
                 seq: 1,
@@ -1019,14 +1138,30 @@ impl Default for DesktopState {
             sidebar_context_menu: None,
             hosts,
             threads,
+            selected_project_id: Some(proj_pigcode.id.0),
+            selected_host_id: local_id_str,
             selected_project_name: "pigcode".into(),
             selected_host_name: "MacBook Pro".into(),
+            selected_worktree_id: None,
             selected_branch: "main".into(),
+            selected_instance_id: Some("claude".into()),
+            selected_model_id: None,
+            selected_permission_mode: PermissionMode::FullAccess,
+            selected_plan_mode: false,
             selected_agent_label: "Fake Sage".into(),
+            project_picker_open: false,
+            workdir_picker_open: false,
+            agent_picker_open: false,
             process_expanded: true,
+            expanded_tool_ids: HashSet::new(),
             approval_decision: ApprovalDecision::Pending,
+            question_draft_selected: HashMap::new(),
+            question_draft_custom: HashMap::new(),
             active_thread_tab: "main".into(),
             thread_details_open: false,
+            pending_restore_thread_id: None,
+            restored_initial_thread: false,
+            pairing_poll_counter: 0,
             workbench,
             terminal_drawer_open: true,
             terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
@@ -1109,18 +1244,16 @@ impl DesktopState {
         self.nav = PrimaryNav::Home;
         self.home_view = HomeView::NewThread;
         self.thread_details_open = false;
+        self.project_picker_open = false;
+        self.workdir_picker_open = false;
+        self.agent_picker_open = false;
         self.unfocus_all_terminals();
         self.composer.edit.focused = true;
         tx.focus_when_shown("composer_input", false);
     }
 
     pub fn open_new_thread_for_project(&mut self, project_id: &str, tx: &mut Tx) {
-        if let Some(proj) = self.project_by_id(project_id).cloned() {
-            self.selected_project_name = proj.name;
-            if let Some(host) = self.host_meta(&proj.host_id) {
-                self.selected_host_name = host.name.clone();
-            }
-        }
+        self.select_project(project_id);
         self.open_new_thread(tx);
     }
 
@@ -1136,9 +1269,15 @@ impl DesktopState {
         self.home_view = HomeView::Thread(thread_id.to_owned());
         self.active_thread_tab = "main".into();
         self.thread_details_open = false;
+        self.project_picker_open = false;
+        self.workdir_picker_open = false;
+        self.agent_picker_open = false;
+        self.question_draft_selected.clear();
+        self.question_draft_custom.clear();
         if let Some(th) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             th.unread = false;
         }
+        self.on_thread_opened_live(thread_id);
     }
 
     pub fn toggle_project_expanded(&mut self, project_id: &str) {
@@ -1161,6 +1300,10 @@ impl DesktopState {
     }
 
     pub fn remove_project(&mut self, project_id: &str) {
+        if self.live_mode {
+            self.remove_project_live(project_id);
+            return;
+        }
         if let Some(idx) = self.projects.iter().position(|p| p.id == project_id) {
             let removed = self.projects.remove(idx);
             self.expanded_projects.remove(project_id);
@@ -1169,26 +1312,58 @@ impl DesktopState {
     }
 
     pub fn toggle_thread_pinned(&mut self, thread_id: &str) {
+        let mut next = None;
         if let Some(th) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             th.pinned = !th.pinned;
+            next = Some(th.pinned);
+        }
+        if let Some(pinned) = next {
+            self.update_thread_live(thread_id, Some(pinned), None, None);
         }
     }
 
     pub fn toggle_thread_archived(&mut self, thread_id: &str) {
+        let mut next = None;
         if let Some(th) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             th.archived = !th.archived;
+            next = Some(th.archived);
+        }
+        if let Some(archived) = next {
+            self.update_thread_live(thread_id, None, Some(archived), None);
         }
     }
 
     pub fn toggle_thread_unread(&mut self, thread_id: &str) {
+        let mut next_read_seq = None;
         if let Some(th) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             th.unread = !th.unread;
+            let latest = self
+                .store
+                .thread(&ThreadId(thread_id.to_owned()))
+                .map_or(0, |t| t.latest_seq);
+            next_read_seq = Some(if th.unread { 0 } else { latest });
+        }
+        if let Some(seq) = next_read_seq {
+            self.update_thread_live(thread_id, None, None, Some(seq));
         }
     }
 
     pub fn mark_all_threads_read(&mut self) {
+        let ids: Vec<String> = self
+            .threads
+            .iter()
+            .filter(|th| th.unread)
+            .map(|th| th.id.clone())
+            .collect();
         for th in &mut self.threads {
             th.unread = false;
+        }
+        for tid in ids {
+            let latest = self
+                .store
+                .thread(&ThreadId(tid.clone()))
+                .map_or(0, |t| t.latest_seq);
+            self.update_thread_live(&tid, None, None, Some(latest));
         }
     }
 
@@ -1412,6 +1587,10 @@ impl DesktopState {
     }
 
     pub fn submit_composer(&mut self) {
+        if self.live_mode {
+            self.submit_composer_live();
+            return;
+        }
         let had_content = !self.composer.edit.text.trim().is_empty()
             || self.composer.edit.pills().next().is_some();
         self.composer.submit();
@@ -1430,6 +1609,7 @@ impl DesktopState {
             term.set_light_theme(light);
         }
         tx.set_color_scheme(mode.color_scheme());
+        self.persist_ui_prefs();
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>) {

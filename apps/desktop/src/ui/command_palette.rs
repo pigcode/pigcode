@@ -16,6 +16,7 @@ use crate::ui::theme::{HostDotColor, PigcodeTheme, ThemeMode};
 pub enum PaletteAction {
     OpenThread(String),
     SelectProject(String),
+    AddProject,
     NewThread,
     ToggleTheme,
     OpenDiff,
@@ -72,22 +73,25 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
     }
 
     if matches!(filter, PaletteFilter::All | PaletteFilter::Projects) {
-        let projects = [
-            ("pigcode", "MacBook Pro · 本地主机"),
-            ("pigcode-relay", "linux-build · 直连 LAN"),
-            ("homelab-ops", "nas-arm64 · 经中继"),
-        ];
-        for (name, desc) in projects {
-            if q.is_empty() || name.to_lowercase().contains(&q) || desc.to_lowercase().contains(&q)
+        for proj in &state.projects {
+            let host = state.host_meta(&proj.host_id);
+            let desc = match host {
+                Some(h) => format!("{} · {}", h.name, h.channel_label),
+                None => proj.root_path.clone().unwrap_or_default(),
+            };
+            if q.is_empty()
+                || proj.name.to_lowercase().contains(&q)
+                || desc.to_lowercase().contains(&q)
             {
+                let host_dot = host.and_then(|h| (!h.is_local).then(|| (h.dot, h.name.clone())));
                 out.push(PaletteEntry {
                     category: PaletteFilter::Projects,
-                    title: name.into(),
-                    subtitle: Some(desc.into()),
-                    host_dot: None,
+                    title: proj.name.clone(),
+                    subtitle: Some(desc),
+                    host_dot,
                     shortcut: None,
                     glyph: &icons::FOLDER,
-                    action: PaletteAction::SelectProject(name.into()),
+                    action: PaletteAction::SelectProject(proj.id.clone()),
                 });
             }
         }
@@ -103,6 +107,13 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
                 PaletteAction::NewThread,
             ),
             (
+                "添加项目文件夹",
+                "从本机选择一个项目目录并注册到 Pigcode",
+                "",
+                &icons::FOLDER_PLUS,
+                PaletteAction::AddProject,
+            ),
+            (
                 "切换浅色 / 深色模式",
                 "即时切换统一内容画布与石墨控件明暗主题",
                 "",
@@ -111,7 +122,7 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
             ),
             (
                 "打开改动（Diff）标签页",
-                "在右侧工作台查看 3 个文件的统一 / 分栏差异",
+                "在右侧工作台查看当前工作区的统一 / 分栏差异",
                 if cfg!(target_os = "macos") { "⇧⌘R" } else { "Ctrl Shift R" },
                 &icons::DIFF_PM,
                 PaletteAction::OpenDiff,
@@ -163,10 +174,10 @@ pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut 
     state.close_command_palette();
     match action {
         PaletteAction::OpenThread(id) => state.open_thread(&id),
-        PaletteAction::SelectProject(name) => {
-            state.selected_project_name = name;
-            state.open_new_thread(tx);
+        PaletteAction::SelectProject(id) => {
+            state.open_new_thread_for_project(&id, tx);
         }
+        PaletteAction::AddProject => state.pick_and_add_project(),
         PaletteAction::NewThread => state.open_new_thread(tx),
         PaletteAction::ToggleTheme => {
             let next = match state.theme_mode {
@@ -176,14 +187,17 @@ pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut 
             state.set_theme_mode(next, tx);
         }
         PaletteAction::OpenDiff => {
+            let badge = (state.workbench.diff_file_count > 0)
+                .then(|| state.workbench.diff_file_count.to_string());
             state.workbench.open_or_focus(WorkbenchTab {
                 id: "tab:diff".into(),
                 kind: WorkbenchTabKind::Diff,
                 title: "改动".into(),
-                badge: Some("3".into()),
+                badge,
                 closable: true,
                 preview: false,
             });
+            state.refresh_active_diff();
         }
         PaletteAction::ToggleTerminal => {
             state.toggle_terminal_drawer();

@@ -249,7 +249,7 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         .child(
             small_icon_btn("sidebar-add-project-btn", "添加项目", &icons::FOLDER_PLUS, t)
                 .on_press(|s: &mut DesktopState| {
-                    s.show_toast("将在 M2 接入原生文件夹选择器");
+                    s.pick_and_add_project();
                 }),
         );
 
@@ -286,6 +286,40 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
 
     match state.sidebar_grouping {
         SidebarGrouping::Project => {
+            if state.projects.is_empty() {
+                let empty_projects = col()
+                    .key("sidebar-empty-projects")
+                    .w_full()
+                    .px(10.0)
+                    .py(12.0)
+                    .gap(8.0)
+                    .child(
+                        text("还没有项目")
+                            .font(t.ty_caption)
+                            .color(t.text_muted),
+                    )
+                    .child(
+                        row()
+                            .key("sidebar-empty-add-project")
+                            .role("button")
+                            .h(28.0)
+                            .px(10.0)
+                            .gap(6.0)
+                            .center_y()
+                            .radius(7.0)
+                            .border(0.5, t.control_border)
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .on_press(|s: &mut DesktopState| s.pick_and_add_project())
+                            .child(icon(&icons::FOLDER_PLUS, 13.0).color(t.text_secondary))
+                            .child(
+                                text("添加项目文件夹")
+                                    .font(t.ty_caption)
+                                    .color(t.text_body),
+                            ),
+                    );
+                list_groups = list_groups.child(empty_projects);
+            }
             for proj in &state.projects {
                 let open = state.expanded_projects.contains(&proj.id);
                 let proj_threads: Vec<&ThreadDisplay> = unpinned
@@ -643,9 +677,7 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                         .icon(&icons::FOLDER)
                         .on_select(move |s: &mut DesktopState| {
                             s.sidebar_context_menu = None;
-                            if let Some(proj) = s.project_by_id(&p_browse) {
-                                s.selected_project_name = proj.name.clone();
-                            }
+                            s.select_project(&p_browse);
                             s.workbench.open = true;
                             s.workbench.open_or_focus(WorkbenchTab {
                                 id: "tab:files".into(),
@@ -777,7 +809,12 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .position(|h| h.id == s.settings.active_host_id)
                     .unwrap_or(0);
                 let next = (idx + 1) % s.hosts.len();
-                s.settings.active_host_id = s.hosts[next].id.clone();
+                let next_id = s.hosts[next].id.clone();
+                let next_name = s.hosts[next].name.clone();
+                s.settings.active_host_id = next_id;
+                s.settings.host_name_edit.replace_text(&next_name);
+                s.settings.active_pairing = None;
+                s.sync_from_store();
             }
         })
         .child(el().size(6.0, 6.0).radius(3.0).fill(host_dot.color(t.dark)))

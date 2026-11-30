@@ -155,6 +155,12 @@ impl WorkspaceFilesState {
         }
     }
 
+    /// Ensures the flat relative-path search index is populated and returns it (used by `@` mentions).
+    pub fn file_index_paths(&mut self) -> &[String] {
+        self.ensure_search_index();
+        &self.all_files_index
+    }
+
     pub fn select_file(&mut self, rel_path: &str) {
         self.selected_path = Some(rel_path.to_owned());
         self.ensure_loaded(rel_path);
