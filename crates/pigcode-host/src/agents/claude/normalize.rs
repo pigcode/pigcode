@@ -1,0 +1,1150 @@
+//! Bidirectional `stream-json` NDJSON parsing, bounded line reading, event normalization,
+//! `parent_tool_use_id` subagent attribution, `lastText` deduplication, forward-compatible
+//! unknown-event degradation, and `is_session_not_found` classification (RFC 02 D5 & §5.2).
+//!
+//! Wire shapes follow the MIT-licensed `anthropics/claude-agent-sdk-python` reference protocol.
+
+use std::collections::{HashMap, HashSet};
+
+use pigcode_protocol::{DeltaKind, NoticeLevel, PlanStep, PlanStepStatus};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tracing::debug;
+
+use crate::agents::adapter::{AgentError, AgentEvent, TurnOutcome};
+
+/// Hard per-line byte cap for stdout NDJSON frames (`16 MiB`) preventing unbounded OOM allocation.
+pub const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Tool names emitted by Claude Code CLI when launching a nested subagent task.
+const SUBAGENT_TOOL_NAMES: &[&str] = &["Task", "Agent"];
+
+/// Error returned while reading bounded NDJSON lines from child `stdout`.
+#[derive(Debug, Error)]
+pub enum LineReadError {
+    #[error("I/O error while reading Claude stream-json line: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Claude stream-json line exceeded maximum limit of {max_bytes} bytes")]
+    LineTooLong { max_bytes: usize },
+}
+
+/// Reads one newline-delimited UTF-8 line incrementally, failing immediately if the line exceeds
+/// `max_bytes` BEFORE allocating beyond the cap.
+///
+/// Returns `Ok(None)` on clean EOF with no trailing bytes.
+pub async fn read_bounded_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, LineReadError>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(newline_pos) > max_bytes {
+                reader.consume(newline_pos + 1);
+                return Err(LineReadError::LineTooLong { max_bytes });
+            }
+            buf.extend_from_slice(&available[..newline_pos]);
+            reader.consume(newline_pos + 1);
+            break;
+        }
+
+        let chunk_len = available.len();
+        if buf.len().saturating_add(chunk_len) > max_bytes {
+            reader.consume(chunk_len);
+            return Err(LineReadError::LineTooLong { max_bytes });
+        }
+        buf.extend_from_slice(available);
+        reader.consume(chunk_len);
+    }
+
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// Builds the outbound `stdin` NDJSON payload for sending a user prompt turn (RFC 02 §5.2).
+#[must_use]
+pub fn build_user_message_json(prompt: &str) -> Value {
+    json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": prompt,
+        },
+        "parent_tool_use_id": Value::Null,
+    })
+}
+
+/// Top-level inbound Claude Code CLI `stream-json` message envelope.
+///
+/// Unknown event types degrade safely to [`ClaudeWireMessage::Unknown`] via `#[serde(other)]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClaudeWireMessage {
+    System(SystemMessage),
+    StreamEvent(StreamEventMessage),
+    Assistant(AssistantMessageEnvelope),
+    User(UserMessageEnvelope),
+    Result(ResultMessage),
+    ControlRequest(InboundControlRequest),
+    ControlResponse(InboundControlResponse),
+    /// Forward-compatible sink for unknown event types introduced by future CLI versions.
+    #[serde(other)]
+    Unknown,
+}
+
+/// `type: "system"` frame (e.g. `subtype: "init"`, `status`, `task_progress`, etc.).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SystemMessage {
+    #[serde(default)]
+    pub subtype: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub slash_commands: Vec<Value>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+}
+
+/// `type: "stream_event"` wrapper carrying Anthropic Messages API streaming deltas.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StreamEventMessage {
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub parent_tool_use_id: Option<String>,
+    #[serde(default)]
+    pub event: Value,
+}
+
+/// `type: "assistant"` message frame carrying completed text, thinking, and `tool_use` blocks.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AssistantMessageEnvelope {
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub parent_tool_use_id: Option<String>,
+    #[serde(default)]
+    pub message: AssistantMessageBody,
+    #[serde(default)]
+    pub error: Option<Value>,
+}
+
+/// Inner `message` body of an `assistant` envelope.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AssistantMessageBody {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub content: Vec<Value>,
+}
+
+/// `type: "user"` message frame carrying `tool_result` blocks (or echoed user text).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UserMessageEnvelope {
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub parent_tool_use_id: Option<String>,
+    #[serde(default)]
+    pub message: UserMessageBody,
+}
+
+/// Inner `message` body of a `user` envelope (`content` may be a string or block array).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UserMessageBody {
+    #[serde(default)]
+    pub content: Value,
+}
+
+/// `type: "result"` terminal turn frame.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ResultMessage {
+    #[serde(default)]
+    pub subtype: Option<String>,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub errors: Vec<Value>,
+}
+
+/// Inbound `type: "control_request"` sent by Claude Code CLI to the host over `stdout`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InboundControlRequest {
+    pub request_id: String,
+    pub request: InboundControlRequestPayload,
+}
+
+/// Typed `request` payload inside an inbound `control_request`.
+///
+/// Unknown subtypes degrade safely to [`InboundControlRequestPayload::Unknown`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+pub enum InboundControlRequestPayload {
+    CanUseTool {
+        tool_name: String,
+        #[serde(default)]
+        input: Value,
+        #[serde(default)]
+        permission_suggestions: Option<Value>,
+        #[serde(default)]
+        blocked_path: Option<String>,
+        #[serde(default)]
+        decision_reason: Option<String>,
+        #[serde(default)]
+        tool_use_id: Option<String>,
+        #[serde(default)]
+        agent_id: Option<String>,
+    },
+    /// Forward-compatible fallback for unrecognized control request subtypes.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Inbound `type: "control_response"` sent by Claude Code CLI replying to a host `control_request`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InboundControlResponse {
+    pub response: InboundControlResponseBody,
+}
+
+/// Typed `response` body inside an inbound `control_response`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+pub enum InboundControlResponseBody {
+    Success {
+        request_id: String,
+        #[serde(default)]
+        response: Option<Value>,
+    },
+    Error {
+        request_id: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// Forward-compatible fallback for unrecognized control response subtypes.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Typed Anthropic content block inside `assistant.message.content`, with `#[serde(other)]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AssistantContentBlock {
+    Text {
+        #[serde(default)]
+        text: String,
+    },
+    Thinking {
+        #[serde(default)]
+        thinking: String,
+    },
+    ToolUse {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        input: Value,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+/// Typed Anthropic stream event inside `stream_event.event`, with `#[serde(other)]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicStreamEvent {
+    ContentBlockStart {
+        #[serde(default)]
+        index: usize,
+        #[serde(default)]
+        content_block: Value,
+    },
+    ContentBlockDelta {
+        #[serde(default)]
+        index: usize,
+        #[serde(default)]
+        delta: AnthropicDelta,
+    },
+    ContentBlockStop {
+        #[serde(default)]
+        index: usize,
+    },
+    MessageStop,
+    #[serde(other)]
+    Other,
+}
+
+/// Typed delta payload inside `content_block_delta.delta`, with `#[serde(other)]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicDelta {
+    TextDelta {
+        #[serde(default)]
+        text: String,
+    },
+    ThinkingDelta {
+        #[serde(default)]
+        thinking: String,
+    },
+    InputJsonDelta {
+        #[serde(default)]
+        partial_json: String,
+    },
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Parses a single `stdout` NDJSON line into [`ClaudeWireMessage`].
+///
+/// If the line is valid JSON whose structure diverges from a known variant (e.g. a future CLI
+/// revision alters an optional field type), degrades cleanly to [`ClaudeWireMessage::Unknown`]
+/// instead of crashing the turn. Returns `Err` only when the line is not valid JSON.
+pub fn parse_wire_message(line: &str) -> Result<ClaudeWireMessage, serde_json::Error> {
+    let trimmed = line.trim();
+    match serde_json::from_str::<ClaudeWireMessage>(trimmed) {
+        Ok(msg) => Ok(msg),
+        Err(typed_err) => match serde_json::from_str::<Value>(trimmed) {
+            Ok(_) => {
+                debug!(
+                    error = %typed_err,
+                    "degrading unrecognized/incompatible Claude stream-json frame to Unknown"
+                );
+                Ok(ClaudeWireMessage::Unknown)
+            }
+            Err(json_err) => Err(json_err),
+        },
+    }
+}
+
+/// Action returned by [`StreamNormalizer::normalize_message`] for each inbound wire message.
+#[derive(Debug)]
+pub enum NormalizedAction {
+    /// Zero or more normalized [`AgentEvent`]s to forward to the host sink.
+    Events(Vec<AgentEvent>),
+    /// An inbound CLI `control_request` (e.g. `can_use_tool`) requiring a `control_response`.
+    ControlRequest(InboundControlRequest),
+    /// An inbound CLI `control_response` replying to a host-initiated `control_request`.
+    ControlResponse(InboundControlResponse),
+    /// Normal turn completion (`type: "result"`, `is_error: false`).
+    Completed {
+        events: Vec<AgentEvent>,
+        outcome: TurnOutcome,
+    },
+    /// Terminal turn failure (`type: "result"`, `is_error: true` or error subtype).
+    Failed {
+        events: Vec<AgentEvent>,
+        error: AgentError,
+    },
+}
+
+/// Stateful per-turn normalizer converting Claude Code CLI `stream-json` frames into Pigcode's
+/// canonical [`AgentEvent`] stream with `parent_tool_use_id` subagent grouping and `lastText`
+/// deduplication.
+#[derive(Debug, Default)]
+pub struct StreamNormalizer {
+    native_session_id: Option<String>,
+    model_id: Option<String>,
+    last_text_by_scope: HashMap<Option<String>, String>,
+    last_reasoning_by_scope: HashMap<Option<String>, String>,
+    seen_tool_ids: HashSet<String>,
+    tool_names: HashMap<String, String>,
+    subagent_tool_ids: HashSet<String>,
+    stream_tool_blocks: HashMap<(Option<String>, usize), String>,
+    last_assistant_error: Option<String>,
+}
+
+impl StreamNormalizer {
+    /// Creates a new normalizer optionally seeded with a resumed `native_session_id`.
+    #[must_use]
+    pub fn new(initial_native_session_id: Option<String>) -> Self {
+        Self {
+            native_session_id: initial_native_session_id,
+            ..Self::default()
+        }
+    }
+
+    /// Returns the most recently observed native Claude session ID.
+    #[must_use]
+    pub fn native_session_id(&self) -> Option<&str> {
+        self.native_session_id.as_deref()
+    }
+
+    /// Returns the last emitted assistant text recorded for the given `parent_tool_use_id` scope.
+    #[must_use]
+    pub fn last_text(&self, parent_tool_use_id: Option<&str>) -> Option<&str> {
+        let key = parent_tool_use_id.map(ToOwned::to_owned);
+        self.last_text_by_scope.get(&key).map(String::as_str)
+    }
+
+    /// Processes a single parsed [`ClaudeWireMessage`] and returns normalized events or control actions.
+    pub fn normalize_message(&mut self, msg: ClaudeWireMessage) -> NormalizedAction {
+        match msg {
+            ClaudeWireMessage::System(sys) => self.normalize_system(sys),
+            ClaudeWireMessage::StreamEvent(ev) => self.normalize_stream_event(ev),
+            ClaudeWireMessage::Assistant(env) => self.normalize_assistant(env),
+            ClaudeWireMessage::User(env) => self.normalize_user(env),
+            ClaudeWireMessage::Result(res) => self.normalize_result(res),
+            ClaudeWireMessage::ControlRequest(req) => NormalizedAction::ControlRequest(req),
+            ClaudeWireMessage::ControlResponse(resp) => NormalizedAction::ControlResponse(resp),
+            ClaudeWireMessage::Unknown => NormalizedAction::Events(vec![AgentEvent::Activity]),
+        }
+    }
+
+    fn normalize_system(&mut self, sys: SystemMessage) -> NormalizedAction {
+        if let Some(sid) = non_empty_trimmed(sys.session_id) {
+            self.native_session_id = Some(sid);
+        }
+        if let Some(model) = non_empty_trimmed(sys.model) {
+            self.model_id = Some(model);
+        }
+
+        if sys.subtype.as_deref() == Some("init")
+            && let Some(native_session_id) = self.native_session_id.clone()
+        {
+            return NormalizedAction::Events(vec![AgentEvent::SessionStarted {
+                native_session_id,
+                model_id: self.model_id.clone(),
+            }]);
+        }
+
+        NormalizedAction::Events(vec![AgentEvent::Activity])
+    }
+
+    fn normalize_stream_event(&mut self, msg: StreamEventMessage) -> NormalizedAction {
+        if let Some(sid) = non_empty_trimmed(msg.session_id) {
+            self.native_session_id = Some(sid);
+        }
+        let parent_tool_use_id = non_empty_trimmed(msg.parent_tool_use_id);
+
+        let Ok(parsed) = serde_json::from_value::<AnthropicStreamEvent>(msg.event) else {
+            return NormalizedAction::Events(vec![AgentEvent::Activity]);
+        };
+
+        match parsed {
+            AnthropicStreamEvent::ContentBlockStart {
+                index,
+                content_block,
+            } => {
+                if content_block.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let Some(tool_id) = content_block
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                {
+                    self.stream_tool_blocks
+                        .insert((parent_tool_use_id, index), tool_id.to_owned());
+                }
+                NormalizedAction::Events(vec![AgentEvent::Activity])
+            }
+            AnthropicStreamEvent::ContentBlockDelta { index, delta } => match delta {
+                AnthropicDelta::TextDelta { text } if !text.is_empty() => {
+                    NormalizedAction::Events(vec![AgentEvent::Delta {
+                        kind: DeltaKind::Text,
+                        delta: text,
+                        tool_id: None,
+                        parent_tool_use_id,
+                    }])
+                }
+                AnthropicDelta::ThinkingDelta { thinking } if !thinking.is_empty() => {
+                    NormalizedAction::Events(vec![AgentEvent::Delta {
+                        kind: DeltaKind::Reasoning,
+                        delta: thinking,
+                        tool_id: None,
+                        parent_tool_use_id,
+                    }])
+                }
+                AnthropicDelta::InputJsonDelta { partial_json } if !partial_json.is_empty() => {
+                    let tool_id = self
+                        .stream_tool_blocks
+                        .get(&(parent_tool_use_id.clone(), index))
+                        .cloned();
+                    NormalizedAction::Events(vec![AgentEvent::Delta {
+                        kind: DeltaKind::Tool,
+                        delta: partial_json,
+                        tool_id,
+                        parent_tool_use_id,
+                    }])
+                }
+                _ => NormalizedAction::Events(vec![AgentEvent::Activity]),
+            },
+            AnthropicStreamEvent::ContentBlockStop { index } => {
+                self.stream_tool_blocks.remove(&(parent_tool_use_id, index));
+                NormalizedAction::Events(vec![AgentEvent::Activity])
+            }
+            AnthropicStreamEvent::MessageStop => {
+                self.stream_tool_blocks
+                    .retain(|(scope, _), _| scope != &parent_tool_use_id);
+                NormalizedAction::Events(vec![AgentEvent::Activity])
+            }
+            AnthropicStreamEvent::Other => NormalizedAction::Events(vec![AgentEvent::Activity]),
+        }
+    }
+
+    fn normalize_assistant(&mut self, env: AssistantMessageEnvelope) -> NormalizedAction {
+        if let Some(sid) = non_empty_trimmed(env.session_id) {
+            self.native_session_id = Some(sid);
+        }
+        if let Some(model) = non_empty_trimmed(env.message.model) {
+            self.model_id = Some(model);
+        }
+        let parent_tool_use_id = non_empty_trimmed(env.parent_tool_use_id);
+        let mut events = Vec::new();
+        let mut text_parts = Vec::new();
+        let mut thinking_parts = Vec::new();
+
+        for raw_block in env.message.content {
+            let Ok(block) = serde_json::from_value::<AssistantContentBlock>(raw_block) else {
+                continue;
+            };
+            match block {
+                AssistantContentBlock::Thinking { thinking } => {
+                    if !thinking.is_empty() {
+                        thinking_parts.push(thinking);
+                    }
+                }
+                AssistantContentBlock::Text { text } => {
+                    if !text.is_empty() {
+                        text_parts.push(text);
+                    }
+                }
+                AssistantContentBlock::ToolUse { id, name, input } => {
+                    let tool_id = id.trim().to_owned();
+                    let tool_name = name.trim().to_owned();
+                    if tool_id.is_empty() || tool_name.is_empty() {
+                        continue;
+                    }
+                    if !self.seen_tool_ids.insert(tool_id.clone()) {
+                        continue;
+                    }
+                    self.tool_names.insert(tool_id.clone(), tool_name.clone());
+
+                    if is_subagent_tool(&tool_name) {
+                        self.subagent_tool_ids.insert(tool_id.clone());
+                        let subagent_name = extract_subagent_name(&input);
+                        let subagent_prompt = input
+                            .get("prompt")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        events.push(AgentEvent::SubagentStarted {
+                            tool_id,
+                            name: subagent_name,
+                            prompt: subagent_prompt,
+                        });
+                    } else {
+                        let summary = summarize_tool_input(&tool_name, &input);
+                        let maybe_plan_steps = if tool_name == "TodoWrite" {
+                            extract_todo_plan_steps(&input)
+                        } else {
+                            None
+                        };
+                        events.push(AgentEvent::ToolStarted {
+                            tool_id,
+                            tool_name,
+                            summary,
+                            input: (!input.is_null()).then_some(input),
+                            parent_tool_use_id: parent_tool_use_id.clone(),
+                        });
+                        if let Some(steps) = maybe_plan_steps {
+                            events.push(AgentEvent::PlanUpdated { steps });
+                        }
+                    }
+                }
+                AssistantContentBlock::Unknown => {}
+            }
+        }
+
+        if !thinking_parts.is_empty() {
+            let combined_thinking = thinking_parts.join("\n");
+            let is_duplicate = self
+                .last_reasoning_by_scope
+                .get(&parent_tool_use_id)
+                .is_some_and(|prev| prev == &combined_thinking);
+            if !is_duplicate {
+                self.last_reasoning_by_scope
+                    .insert(parent_tool_use_id.clone(), combined_thinking.clone());
+                events.push(AgentEvent::Reasoning {
+                    text: combined_thinking,
+                    parent_tool_use_id: parent_tool_use_id.clone(),
+                });
+            }
+        }
+
+        if !text_parts.is_empty() {
+            let combined_text = text_parts.join("");
+            let is_duplicate = self
+                .last_text_by_scope
+                .get(&parent_tool_use_id)
+                .is_some_and(|prev| prev == &combined_text);
+            if !is_duplicate {
+                self.last_text_by_scope
+                    .insert(parent_tool_use_id.clone(), combined_text.clone());
+                events.push(AgentEvent::MessageAssistant {
+                    text: combined_text,
+                    parent_tool_use_id,
+                });
+            }
+        }
+
+        if let Some(error_val) = env.error.filter(|v| !v.is_null())
+            && let Some(err_str) = extract_error_value_string(&error_val)
+        {
+            self.last_assistant_error = Some(err_str.clone());
+            events.push(AgentEvent::Notice {
+                key: Some("claude.assistant_error".to_owned()),
+                message: err_str,
+                level: Some(NoticeLevel::Warning),
+            });
+        }
+
+        if events.is_empty() {
+            events.push(AgentEvent::Activity);
+        }
+        NormalizedAction::Events(events)
+    }
+
+    fn normalize_user(&mut self, env: UserMessageEnvelope) -> NormalizedAction {
+        if let Some(sid) = non_empty_trimmed(env.session_id) {
+            self.native_session_id = Some(sid);
+        }
+        let parent_tool_use_id = non_empty_trimmed(env.parent_tool_use_id);
+        let mut events = Vec::new();
+
+        if let Some(blocks) = env.message.content.as_array() {
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let Some(tool_id) = block
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(ToOwned::to_owned)
+                else {
+                    continue;
+                };
+                let is_error = block
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let output = block.get("content").and_then(flatten_tool_result_content);
+
+                if self.subagent_tool_ids.contains(&tool_id) {
+                    events.push(AgentEvent::SubagentCompleted {
+                        tool_id,
+                        is_error,
+                        summary: output,
+                    });
+                } else {
+                    let tool_name = self
+                        .tool_names
+                        .get(&tool_id)
+                        .cloned()
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    events.push(AgentEvent::ToolCompleted {
+                        tool_id,
+                        tool_name,
+                        is_error,
+                        output,
+                        parent_tool_use_id: parent_tool_use_id.clone(),
+                    });
+                }
+            }
+        }
+
+        if events.is_empty() {
+            events.push(AgentEvent::Activity);
+        }
+        NormalizedAction::Events(events)
+    }
+
+    fn normalize_result(&mut self, mut res: ResultMessage) -> NormalizedAction {
+        if let Some(sid) = non_empty_trimmed(res.session_id.take()) {
+            self.native_session_id = Some(sid);
+        }
+        let subtype = res.subtype.as_deref().unwrap_or("success");
+        let is_error_subtype = subtype.starts_with("error");
+
+        if res.is_error || is_error_subtype {
+            let message = collect_result_error_message(&res, self.last_assistant_error.as_deref());
+            let error = classify_claude_error(
+                &message,
+                self.native_session_id.clone(),
+                self.last_assistant_error.as_deref(),
+            );
+            return NormalizedAction::Failed {
+                events: Vec::new(),
+                error,
+            };
+        }
+
+        let mut events = Vec::new();
+        if let Some(result_text) = res.result.filter(|text| !text.is_empty()) {
+            let already_emitted = self
+                .last_text_by_scope
+                .get(&None)
+                .is_some_and(|prev| prev == &result_text);
+            if !already_emitted {
+                self.last_text_by_scope.insert(None, result_text.clone());
+                events.push(AgentEvent::MessageAssistant {
+                    text: result_text,
+                    parent_tool_use_id: None,
+                });
+            }
+        }
+
+        let outcome = TurnOutcome {
+            native_session_id: self.native_session_id.clone(),
+            final_text: None,
+            stop_reason: non_empty_trimmed(res.stop_reason).or_else(|| Some(subtype.to_owned())),
+            dispose_after_turn: true,
+        };
+
+        NormalizedAction::Completed { events, outcome }
+    }
+}
+
+/// Returns `true` when `message` indicates that a resumed Claude native session no longer exists
+/// on disk or is invalid, triggering Pigcode's single-retry 16k-token handoff (RFC 02 §5.1–§5.2).
+#[must_use]
+pub fn matches_session_not_found_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+
+    const DIRECT_PATTERNS: &[&str] = &[
+        "no conversation found",
+        "no session found",
+        "session not found",
+        "conversation not found",
+        "could not find session",
+        "could not find conversation",
+        "unable to find session",
+        "unable to find conversation",
+        "unknown session",
+        "invalid session id",
+        "invalid session_id",
+        "session_not_found",
+    ];
+    if DIRECT_PATTERNS.iter().any(|pat| lower.contains(pat)) {
+        return true;
+    }
+
+    let mentions_session = lower.contains("session") || lower.contains("conversation");
+    let mentions_missing = lower.contains("not found")
+        || lower.contains("does not exist")
+        || lower.contains("no longer exists")
+        || lower.contains("expired")
+        || lower.contains("missing");
+    mentions_session && mentions_missing
+}
+
+/// Checks whether an [`AgentError`] represents a missing Claude native session.
+#[must_use]
+pub fn is_claude_session_not_found_error(error: &AgentError) -> bool {
+    match error {
+        AgentError::SessionNotFound { .. } => true,
+        AgentError::Protocol { message, .. }
+        | AgentError::Process { message }
+        | AgentError::Internal { message } => matches_session_not_found_message(message),
+        _ => false,
+    }
+}
+
+/// Classifies a Claude CLI error message into the most specific [`AgentError`] variant.
+#[must_use]
+pub fn classify_claude_error(
+    message: &str,
+    native_session_id: Option<String>,
+    assistant_error_hint: Option<&str>,
+) -> AgentError {
+    if matches_session_not_found_message(message) {
+        return AgentError::SessionNotFound {
+            native_session_id,
+            message: message.to_owned(),
+        };
+    }
+
+    let lower = message.to_ascii_lowercase();
+    let hint_lower = assistant_error_hint
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    if lower.contains("interrupted") || lower.contains("aborted by user") {
+        return AgentError::Interrupted {
+            reason: message.to_owned(),
+        };
+    }
+
+    if hint_lower.contains("authentication")
+        || lower.contains("authentication_failed")
+        || lower.contains("not logged in")
+        || lower.contains("invalid api key")
+        || lower.contains("please run `claude login`")
+        || lower.contains("please run /login")
+    {
+        return AgentError::AuthRequired {
+            message: message.to_owned(),
+        };
+    }
+
+    AgentError::Protocol {
+        code: None,
+        message: message.to_owned(),
+    }
+}
+
+/// Builds a concise single-line summary for common Claude Code tools (`Bash`, `Read`, `Edit`,
+/// `Write`, `Grep`, `Glob`, etc.).
+#[must_use]
+pub fn summarize_tool_input(tool_name: &str, input: &Value) -> Option<String> {
+    if let Some(desc) = input
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(desc.to_owned());
+    }
+
+    match tool_name {
+        "Bash" => input
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => input
+            .get("file_path")
+            .or_else(|| input.get("notebook_path"))
+            .or_else(|| input.get("path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        "Grep" | "Glob" => input
+            .get("pattern")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        "WebFetch" => input
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        "WebSearch" => input
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        _ => None,
+    }
+}
+
+/// Extracts [`PlanStep`] entries when Claude invokes the `TodoWrite` tool.
+#[must_use]
+pub fn extract_todo_plan_steps(input: &Value) -> Option<Vec<PlanStep>> {
+    let todos = input.get("todos")?.as_array()?;
+    let mut steps = Vec::with_capacity(todos.len());
+    for item in todos {
+        let title = item
+            .get("content")
+            .or_else(|| item.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let status = match item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+        {
+            "in_progress" | "in-progress" => PlanStepStatus::InProgress,
+            "completed" | "done" => PlanStepStatus::Completed,
+            "skipped" | "cancelled" | "canceled" => PlanStepStatus::Skipped,
+            _ => PlanStepStatus::Pending,
+        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        steps.push(PlanStep {
+            id,
+            title: title.to_owned(),
+            status,
+        });
+    }
+    (!steps.is_empty()).then_some(steps)
+}
+
+fn is_subagent_tool(tool_name: &str) -> bool {
+    SUBAGENT_TOOL_NAMES.contains(&tool_name)
+}
+
+fn extract_subagent_name(input: &Value) -> Option<String> {
+    input
+        .get("description")
+        .or_else(|| input.get("subagent_type"))
+        .or_else(|| input.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn flatten_tool_result_content(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    parts.push(s.to_owned());
+                } else if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    parts.push(text.to_owned());
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        other => serde_json::to_string(other).ok(),
+    }
+}
+
+fn collect_result_error_message(res: &ResultMessage, assistant_error: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(text) = res
+        .result
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(text.to_owned());
+    }
+    for err in &res.errors {
+        if let Some(text) = extract_error_value_string(err)
+            && !parts.contains(&text)
+        {
+            parts.push(text);
+        }
+    }
+    if parts.is_empty()
+        && let Some(hint) = assistant_error.map(str::trim).filter(|s| !s.is_empty())
+    {
+        parts.push(hint.to_owned());
+    }
+    if parts.is_empty() {
+        let subtype = res.subtype.as_deref().unwrap_or("error_during_execution");
+        format!("Claude Code CLI returned error result ({subtype})")
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn extract_error_value_string(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Object(map) => map
+            .get("message")
+            .or_else(|| map.get("error"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| serde_json::to_string(val).ok()),
+        Value::Null => None,
+        other => serde_json::to_string(other).ok(),
+    }
+}
+
+fn non_empty_trimmed(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// Serializes an outbound wire JSON value as a single NDJSON line ending with `\n`.
+pub fn serialize_ndjson_line<T: Serialize>(value: &T) -> Result<String, AgentError> {
+    let mut line = serde_json::to_string(value).map_err(|err| AgentError::Protocol {
+        code: None,
+        message: format!("failed to serialize Claude stream-json message: {err}"),
+    })?;
+    line.push('\n');
+    Ok(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_streaming_dedups_last_text_and_groups_subagent_events() {
+        let mut norm = StreamNormalizer::new(None);
+
+        let init = parse_wire_message(
+            r#"{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-sonnet-4-5"}"#,
+        )
+        .expect("parse init");
+        match norm.normalize_message(init) {
+            NormalizedAction::Events(ev) => {
+                assert_eq!(
+                    ev,
+                    vec![AgentEvent::SessionStarted {
+                        native_session_id: "sess-1".to_owned(),
+                        model_id: Some("claude-sonnet-4-5".to_owned()),
+                    }]
+                );
+            }
+            other => panic!("unexpected init action: {other:?}"),
+        }
+
+        // Subagent Task start
+        let sub_start = parse_wire_message(
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_sub_1","name":"Task","input":{"description":"Inspect crate","prompt":"Check lib.rs"}}]}}"#,
+        )
+        .expect("parse subagent start");
+        match norm.normalize_message(sub_start) {
+            NormalizedAction::Events(ev) => {
+                assert_eq!(
+                    ev,
+                    vec![AgentEvent::SubagentStarted {
+                        tool_id: "toolu_sub_1".to_owned(),
+                        name: Some("Inspect crate".to_owned()),
+                        prompt: Some("Check lib.rs".to_owned()),
+                    }]
+                );
+            }
+            other => panic!("unexpected subagent action: {other:?}"),
+        }
+
+        // Nested delta preserves `parent_tool_use_id`
+        let sub_delta = parse_wire_message(
+            r#"{"type":"stream_event","parent_tool_use_id":"toolu_sub_1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sub chunk"}}}"#,
+        )
+        .expect("parse sub delta");
+        match norm.normalize_message(sub_delta) {
+            NormalizedAction::Events(ev) => {
+                assert_eq!(
+                    ev,
+                    vec![AgentEvent::Delta {
+                        kind: DeltaKind::Text,
+                        delta: "sub chunk".to_owned(),
+                        tool_id: None,
+                        parent_tool_use_id: Some("toolu_sub_1".to_owned()),
+                    }]
+                );
+            }
+            other => panic!("unexpected sub delta action: {other:?}"),
+        }
+
+        // Assistant text followed by duplicate snapshot + result with same text -> emitted ONCE!
+        let a1 = parse_wire_message(
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Final answer"}]}}"#,
+        )
+        .expect("parse a1");
+        let a2 = parse_wire_message(
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Final answer"}]}}"#,
+        )
+        .expect("parse a2");
+        let res = parse_wire_message(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Final answer","session_id":"sess-1"}"#,
+        )
+        .expect("parse result");
+
+        match norm.normalize_message(a1) {
+            NormalizedAction::Events(ev) => {
+                assert_eq!(
+                    ev,
+                    vec![AgentEvent::MessageAssistant {
+                        text: "Final answer".to_owned(),
+                        parent_tool_use_id: None,
+                    }]
+                );
+            }
+            other => panic!("unexpected a1: {other:?}"),
+        }
+        match norm.normalize_message(a2) {
+            NormalizedAction::Events(ev) => assert_eq!(ev, vec![AgentEvent::Activity]),
+            other => panic!("unexpected a2: {other:?}"),
+        }
+        match norm.normalize_message(res) {
+            NormalizedAction::Completed { events, outcome } => {
+                assert!(events.is_empty(), "result must not duplicate lastText");
+                assert_eq!(outcome.native_session_id.as_deref(), Some("sess-1"));
+                assert_eq!(outcome.final_text, None);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_event_and_control_subtypes_degrade_safely() {
+        let unknown_evt = parse_wire_message(r#"{"type":"rate_limit_event","retry_after_ms":500}"#)
+            .expect("unknown event parses");
+        assert!(matches!(unknown_evt, ClaudeWireMessage::Unknown));
+
+        let unknown_ctrl = parse_wire_message(
+            r#"{"type":"control_request","request_id":"r-99","request":{"subtype":"future_hook","payload":123}}"#,
+        )
+        .expect("unknown control request parses");
+        assert!(matches!(
+            unknown_ctrl,
+            ClaudeWireMessage::ControlRequest(InboundControlRequest {
+                request: InboundControlRequestPayload::Unknown,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn detects_claude_session_not_found_diagnostics() {
+        assert!(matches_session_not_found_message(
+            "Error: No conversation found with session ID: 1234-5678"
+        ));
+        assert!(matches_session_not_found_message(
+            "Session not found: sess_abc"
+        ));
+        assert!(!matches_session_not_found_message(
+            "Rate limit exceeded, retry later"
+        ));
+    }
+}
