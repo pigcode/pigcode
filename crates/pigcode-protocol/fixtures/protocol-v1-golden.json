@@ -1,0 +1,1550 @@
+{
+  "version": 1,
+  "constants": {
+    "protocolVersion": 1,
+    "minProtocolVersion": 1,
+    "maxProtocolVersion": 1,
+    "jsonrpcVersion": "2.0",
+    "maxNoiseCiphertextBytes": 65535,
+    "noiseAeadTagBytes": 16,
+    "maxNoisePlaintextBytes": 65519,
+    "fragmentHeaderBytes": 9,
+    "maxFragmentChunkBytes": 65510,
+    "mobileMaxMessageBytes": 263168,
+    "desktopMaxMessageBytes": 16777216,
+    "noiseProtocolName": "Noise_IK_25519_ChaChaPoly_SHA256",
+    "noiseDefaultPrologue": "pigcode-v1",
+    "pairingCheckDomain": "pigcode-pairing-check-v1"
+  },
+  "errorCodes": [
+    "INVALID_PARAMS",
+    "METHOD_NOT_FOUND",
+    "FORBIDDEN",
+    "NOT_FOUND",
+    "CONFLICT",
+    "PAYLOAD_TOO_LARGE",
+    "INTERNAL_ERROR",
+    "DEVICE_REVOKED",
+    "COMMAND_ID_CONFLICT",
+    "THREAD_BUSY",
+    "RUN_QUEUE_FULL",
+    "AGENT_UNAVAILABLE",
+    "GIT_INVALID_BRANCH_NAME",
+    "WORKTREE_FAILED"
+  ],
+  "adminErrorCodes": [
+    "INVALID_JSON",
+    "INVALID_REQUEST",
+    "METHOD_NOT_FOUND",
+    "INVALID_PARAMS",
+    "REQUEST_TOO_LARGE",
+    "INTERNAL_ERROR"
+  ],
+  "methods": {
+    "shared": [
+      "host.status",
+      "relay.acknowledge",
+      "project.list",
+      "thread.list",
+      "thread.draftOptions",
+      "thread.create",
+      "thread.update",
+      "thread.subscribe",
+      "thread.unsubscribe",
+      "thread.events",
+      "run.start",
+      "run.interrupt",
+      "command.receipt",
+      "request.details",
+      "run.respondApproval",
+      "run.answerQuestion"
+    ],
+    "notifications": [
+      "project.changed",
+      "thread.changed",
+      "thread.event",
+      "thread.delta",
+      "request.pending",
+      "request.resolved"
+    ],
+    "desktopOnly": [
+      "project.add",
+      "project.remove",
+      "worktree.list",
+      "worktree.create",
+      "worktree.remove",
+      "checkpoint.list",
+      "checkpoint.create",
+      "checkpoint.diff",
+      "checkpoint.restore",
+      "relay.view",
+      "relay.testAndSave",
+      "relay.clear",
+      "pairing.view",
+      "pairing.start",
+      "pairing.confirm",
+      "pairing.cancel",
+      "devices.list",
+      "devices.revoke",
+      "host.setName",
+      "agent.list",
+      "agent.configure"
+    ],
+    "admin": [
+      "host.status",
+      "host.setName",
+      "host.stop",
+      "relay.view",
+      "relay.testAndSave",
+      "relay.clear",
+      "pairing.view",
+      "pairing.start",
+      "pairing.cancel",
+      "pairing.confirm",
+      "devices.list",
+      "devices.revoke"
+    ],
+    "reservedExtensionNamespaces": [
+      "terminal",
+      "push.apns",
+      "workbench",
+      "attachments",
+      "queue"
+    ]
+  },
+  "rpcMessages": [
+    {
+      "name": "request-with-params",
+      "value": {
+        "jsonrpc": "2.0",
+        "id": "req-001",
+        "method": "project.list",
+        "params": {
+          "limit": 20
+        }
+      }
+    },
+    {
+      "name": "request-without-params",
+      "value": {
+        "jsonrpc": "2.0",
+        "id": "req-002",
+        "method": "host.status"
+      }
+    },
+    {
+      "name": "success-object",
+      "value": {
+        "jsonrpc": "2.0",
+        "id": "req-001",
+        "result": {
+          "projects": []
+        }
+      }
+    },
+    {
+      "name": "success-null-result",
+      "value": {
+        "jsonrpc": "2.0",
+        "id": "req-003",
+        "result": null
+      }
+    },
+    {
+      "name": "failure-forbidden",
+      "value": {
+        "jsonrpc": "2.0",
+        "id": "req-004",
+        "error": {
+          "code": "FORBIDDEN",
+          "message": "mobile role cannot invoke project.add",
+          "retryable": false
+        }
+      }
+    },
+    {
+      "name": "failure-retryable-with-details",
+      "value": {
+        "jsonrpc": "2.0",
+        "id": "req-005",
+        "error": {
+          "code": "THREAD_BUSY",
+          "message": "thread already has an active run",
+          "retryable": true,
+          "details": {
+            "activeRunId": "run_001"
+          }
+        }
+      }
+    },
+    {
+      "name": "notification-thread-delta",
+      "value": {
+        "jsonrpc": "2.0",
+        "method": "thread.delta",
+        "params": {
+          "threadId": "th_001",
+          "runId": "run_001",
+          "revision": 4,
+          "kind": "text",
+          "delta": "Compiling workspace..."
+        }
+      }
+    }
+  ],
+  "domain": {
+    "projects": [
+      {
+        "name": "desktop-project",
+        "value": {
+          "id": "proj_001",
+          "name": "pigcode",
+          "rootPath": "/Users/dev/pigcode",
+          "createdAt": "2026-11-30T10:00:00Z"
+        }
+      },
+      {
+        "name": "mobile-redacted-project",
+        "value": {
+          "id": "proj_001",
+          "name": "pigcode",
+          "createdAt": "2026-11-30T10:00:00Z"
+        }
+      },
+      {
+        "name": "archived-project",
+        "value": {
+          "id": "proj_002",
+          "name": "legacy-archive",
+          "createdAt": "2026-10-01T08:00:00Z",
+          "archivedAt": "2026-11-15T12:00:00Z"
+        }
+      }
+    ],
+    "threads": [
+      {
+        "name": "thread-waiting-approval",
+        "value": {
+          "id": "th_001",
+          "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "projectId": "proj_001",
+          "title": "Implement M1 schema exporter",
+          "status": "waiting-approval",
+          "pinned": true,
+          "archived": false,
+          "unread": true,
+          "readSeq": 12,
+          "latestSeq": 18,
+          "defaultAgentId": "claude",
+          "defaultInstanceId": "claude-default",
+          "lastAgentId": "claude",
+          "lastModelId": "claude-sonnet-4-5",
+          "permissionMode": "full-access",
+          "planMode": true,
+          "lastRunId": "run_001",
+          "worktreeId": "wt_001",
+          "pendingKind": "approval",
+          "updatedAt": "2026-11-30T10:05:00Z"
+        }
+      },
+      {
+        "name": "thread-idle-minimal",
+        "value": {
+          "id": "th_002",
+          "hostId": "local",
+          "projectId": "proj_001",
+          "title": "New thread",
+          "status": "idle",
+          "pinned": false,
+          "archived": false,
+          "unread": false,
+          "readSeq": 0,
+          "latestSeq": 0,
+          "defaultAgentId": "claude",
+          "permissionMode": "approval-required",
+          "planMode": false,
+          "updatedAt": "2026-11-30T10:06:00Z"
+        }
+      },
+      {
+        "name": "thread-queued-auto-accept",
+        "value": {
+          "id": "th_003",
+          "hostId": "local",
+          "projectId": "proj_001",
+          "title": "Queued refactor",
+          "status": "queued",
+          "pinned": false,
+          "archived": false,
+          "unread": false,
+          "readSeq": 1,
+          "latestSeq": 2,
+          "defaultAgentId": "claude",
+          "permissionMode": "auto-accept-edits",
+          "planMode": false,
+          "updatedAt": "2026-11-30T10:07:00Z"
+        }
+      },
+      {
+        "name": "thread-running-auto",
+        "value": {
+          "id": "th_004",
+          "hostId": "local",
+          "projectId": "proj_001",
+          "title": "Running checks",
+          "status": "running",
+          "pinned": false,
+          "archived": false,
+          "unread": true,
+          "readSeq": 3,
+          "latestSeq": 9,
+          "defaultAgentId": "claude",
+          "permissionMode": "auto",
+          "planMode": false,
+          "updatedAt": "2026-11-30T10:08:00Z"
+        }
+      },
+      {
+        "name": "thread-completed",
+        "value": {
+          "id": "th_005",
+          "hostId": "local",
+          "projectId": "proj_001",
+          "title": "Completed review",
+          "status": "completed",
+          "pinned": false,
+          "archived": true,
+          "unread": false,
+          "readSeq": 20,
+          "latestSeq": 20,
+          "defaultAgentId": "claude",
+          "permissionMode": "full-access",
+          "planMode": false,
+          "updatedAt": "2026-11-30T10:09:00Z"
+        }
+      },
+      {
+        "name": "thread-failed",
+        "value": {
+          "id": "th_006",
+          "hostId": "local",
+          "projectId": "proj_001",
+          "title": "Failed build",
+          "status": "failed",
+          "pinned": false,
+          "archived": false,
+          "unread": true,
+          "readSeq": 4,
+          "latestSeq": 5,
+          "defaultAgentId": "claude",
+          "permissionMode": "full-access",
+          "planMode": false,
+          "updatedAt": "2026-11-30T10:10:00Z"
+        }
+      },
+      {
+        "name": "thread-interrupted",
+        "value": {
+          "id": "th_007",
+          "hostId": "local",
+          "projectId": "proj_001",
+          "title": "Interrupted run",
+          "status": "interrupted",
+          "pinned": false,
+          "archived": false,
+          "unread": false,
+          "readSeq": 8,
+          "latestSeq": 8,
+          "defaultAgentId": "claude",
+          "permissionMode": "full-access",
+          "planMode": false,
+          "pendingKind": "question",
+          "updatedAt": "2026-11-30T10:11:00Z"
+        }
+      }
+    ],
+    "runs": [
+      {
+        "name": "run-queued",
+        "value": {
+          "id": "run_001",
+          "threadId": "th_001",
+          "status": "queued",
+          "startedAt": "2026-11-30T10:00:00Z"
+        }
+      },
+      {
+        "name": "run-running",
+        "value": {
+          "id": "run_002",
+          "threadId": "th_001",
+          "status": "running",
+          "startedAt": "2026-11-30T10:01:00Z"
+        }
+      },
+      {
+        "name": "run-waiting-approval",
+        "value": {
+          "id": "run_003",
+          "threadId": "th_001",
+          "status": "waiting-approval",
+          "startedAt": "2026-11-30T10:02:00Z"
+        }
+      },
+      {
+        "name": "run-waiting-input",
+        "value": {
+          "id": "run_004",
+          "threadId": "th_001",
+          "status": "waiting-input",
+          "startedAt": "2026-11-30T10:03:00Z"
+        }
+      },
+      {
+        "name": "run-completed",
+        "value": {
+          "id": "run_005",
+          "threadId": "th_001",
+          "status": "completed",
+          "startedAt": "2026-11-30T10:04:00Z",
+          "completedAt": "2026-11-30T10:05:00Z",
+          "checkpointId": "cp_002"
+        }
+      },
+      {
+        "name": "run-failed",
+        "value": {
+          "id": "run_006",
+          "threadId": "th_001",
+          "status": "failed",
+          "startedAt": "2026-11-30T10:06:00Z",
+          "completedAt": "2026-11-30T10:06:30Z",
+          "errorCode": "AGENT_UNAVAILABLE",
+          "errorMessage": "claude CLI not found on PATH"
+        }
+      },
+      {
+        "name": "run-interrupted",
+        "value": {
+          "id": "run_007",
+          "threadId": "th_001",
+          "status": "interrupted",
+          "startedAt": "2026-11-30T10:07:00Z",
+          "completedAt": "2026-11-30T10:07:05Z"
+        }
+      }
+    ],
+    "threadEvents": [
+      {
+        "name": "run-queued",
+        "value": {
+          "seq": 1,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:01Z",
+          "payload": {
+            "kind": "run-queued",
+            "agentId": "claude",
+            "instanceId": "claude-default",
+            "modelId": "claude-sonnet-4-5"
+          }
+        }
+      },
+      {
+        "name": "run-started",
+        "value": {
+          "seq": 2,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:02Z",
+          "payload": {
+            "kind": "run-started",
+            "agentId": "claude"
+          }
+        }
+      },
+      {
+        "name": "message-user",
+        "value": {
+          "seq": 3,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:03Z",
+          "payload": {
+            "kind": "message-user",
+            "text": "Export protocol v1 schema and Dart models"
+          }
+        }
+      },
+      {
+        "name": "reasoning",
+        "value": {
+          "seq": 4,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:04Z",
+          "payload": {
+            "kind": "reasoning",
+            "text": "Inspecting schemars Draft 2020-12 definitions.",
+            "parentToolUseId": "sub_001"
+          }
+        }
+      },
+      {
+        "name": "tool-started",
+        "value": {
+          "seq": 5,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:05Z",
+          "payload": {
+            "kind": "tool-started",
+            "toolId": "tool_001",
+            "toolName": "bash",
+            "summary": "Run cargo test",
+            "input": {
+              "command": "cargo test -p pigcode-protocol"
+            },
+            "parentToolUseId": "sub_001"
+          }
+        }
+      },
+      {
+        "name": "tool-completed",
+        "value": {
+          "seq": 6,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:06Z",
+          "payload": {
+            "kind": "tool-completed",
+            "toolId": "tool_001",
+            "toolName": "bash",
+            "isError": false,
+            "output": "test result: ok."
+          }
+        }
+      },
+      {
+        "name": "subagent-started",
+        "value": {
+          "seq": 7,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:07Z",
+          "payload": {
+            "kind": "subagent-started",
+            "toolId": "sub_001",
+            "name": "verifier",
+            "prompt": "Check Dart analyze and test results"
+          }
+        }
+      },
+      {
+        "name": "subagent-completed",
+        "value": {
+          "seq": 8,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:08Z",
+          "payload": {
+            "kind": "subagent-completed",
+            "toolId": "sub_001",
+            "isError": false,
+            "summary": "All checks green"
+          }
+        }
+      },
+      {
+        "name": "plan-updated",
+        "value": {
+          "seq": 9,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:09Z",
+          "payload": {
+            "kind": "plan-updated",
+            "steps": [
+              {
+                "id": "step-1",
+                "title": "Export JSON Schema",
+                "status": "completed"
+              },
+              {
+                "id": "step-2",
+                "title": "Verify Dart tests",
+                "status": "in-progress"
+              },
+              {
+                "title": "Optional cleanup",
+                "status": "skipped"
+              },
+              {
+                "title": "Sign off",
+                "status": "pending"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "name": "approval-requested",
+        "value": {
+          "seq": 10,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:10Z",
+          "payload": {
+            "kind": "approval-requested",
+            "requestId": "req_apr_001",
+            "approval": {
+              "toolName": "bash",
+              "summary": "Run flutter pub get",
+              "command": "flutter pub get",
+              "input": {
+                "cwd": "apps/mobile"
+              },
+              "riskLevel": "medium",
+              "allowsSessionGrant": true
+            }
+          }
+        }
+      },
+      {
+        "name": "approval-resolved",
+        "value": {
+          "seq": 11,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:11Z",
+          "payload": {
+            "kind": "approval-resolved",
+            "requestId": "req_apr_001",
+            "decision": "allow-for-session"
+          }
+        }
+      },
+      {
+        "name": "question-requested",
+        "value": {
+          "seq": 12,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:12Z",
+          "payload": {
+            "kind": "question-requested",
+            "requestId": "req_q_001",
+            "questions": [
+              {
+                "id": "q1",
+                "header": "Transport",
+                "question": "Which channel should be preferred?",
+                "multiSelect": false,
+                "options": [
+                  {
+                    "label": "LAN first",
+                    "description": "220ms LAN race with relay fallback"
+                  },
+                  {
+                    "label": "Relay only"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      {
+        "name": "question-answered",
+        "value": {
+          "seq": 13,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:13Z",
+          "payload": {
+            "kind": "question-answered",
+            "requestId": "req_q_001",
+            "answers": [
+              {
+                "questionId": "q1",
+                "selected": ["LAN first"],
+                "customText": "Prefer low latency"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "name": "checkpoint-created",
+        "value": {
+          "seq": 14,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:14Z",
+          "payload": {
+            "kind": "checkpoint-created",
+            "checkpointId": "cp_001",
+            "phase": "final",
+            "label": "After schema export"
+          }
+        }
+      },
+      {
+        "name": "message-assistant",
+        "value": {
+          "seq": 15,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:15Z",
+          "payload": {
+            "kind": "message-assistant",
+            "text": "Exported Draft 2020-12 schema and pure Dart 3 models."
+          }
+        }
+      },
+      {
+        "name": "run-completed",
+        "value": {
+          "seq": 16,
+          "threadId": "th_001",
+          "runId": "run_001",
+          "createdAt": "2026-11-30T10:00:16Z",
+          "payload": {
+            "kind": "run-completed",
+            "checkpointId": "cp_001"
+          }
+        }
+      },
+      {
+        "name": "run-failed",
+        "value": {
+          "seq": 17,
+          "threadId": "th_001",
+          "runId": "run_002",
+          "createdAt": "2026-11-30T10:00:17Z",
+          "payload": {
+            "kind": "run-failed",
+            "errorCode": "WORKTREE_FAILED",
+            "message": "worktree creation aborted"
+          }
+        }
+      },
+      {
+        "name": "run-interrupted",
+        "value": {
+          "seq": 18,
+          "threadId": "th_001",
+          "runId": "run_003",
+          "createdAt": "2026-11-30T10:00:18Z",
+          "payload": {
+            "kind": "run-interrupted",
+            "reason": "user-cancelled"
+          }
+        }
+      },
+      {
+        "name": "notice",
+        "value": {
+          "seq": 19,
+          "threadId": "th_001",
+          "createdAt": "2026-11-30T10:00:19Z",
+          "payload": {
+            "kind": "notice",
+            "key": "host.recovered",
+            "message": "Host restarted cleanly after WAL recovery.",
+            "level": "warning"
+          }
+        }
+      }
+    ],
+    "pendingRequests": [
+      {
+        "name": "pending-approval",
+        "value": {
+          "id": "req_apr_001",
+          "threadId": "th_001",
+          "runId": "run_001",
+          "kind": "approval",
+          "createdAt": "2026-11-30T10:00:10Z",
+          "approval": {
+            "toolName": "bash",
+            "summary": "Run flutter test",
+            "command": "flutter test",
+            "allowsSessionGrant": false
+          }
+        }
+      },
+      {
+        "name": "pending-question",
+        "value": {
+          "id": "req_q_001",
+          "threadId": "th_001",
+          "runId": "run_001",
+          "kind": "question",
+          "createdAt": "2026-11-30T10:00:12Z",
+          "questions": [
+            {
+              "id": "q1",
+              "question": "Continue deployment?",
+              "multiSelect": false,
+              "options": [
+                {
+                  "label": "Yes"
+                },
+                {
+                  "label": "No"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "hostEvents": [
+      {
+        "name": "project-changed",
+        "value": {
+          "type": "project-changed",
+          "project": {
+            "id": "proj_001",
+            "name": "pigcode",
+            "createdAt": "2026-11-30T10:00:00Z"
+          },
+          "removed": false
+        }
+      },
+      {
+        "name": "thread-changed",
+        "value": {
+          "type": "thread-changed",
+          "thread": {
+            "id": "th_002",
+            "hostId": "local",
+            "projectId": "proj_001",
+            "title": "Updated",
+            "status": "running",
+            "pinned": false,
+            "archived": false,
+            "unread": true,
+            "readSeq": 1,
+            "latestSeq": 3,
+            "defaultAgentId": "claude",
+            "permissionMode": "full-access",
+            "planMode": false,
+            "updatedAt": "2026-11-30T10:06:00Z"
+          }
+        }
+      },
+      {
+        "name": "thread-event",
+        "value": {
+          "type": "thread-event",
+          "event": {
+            "seq": 3,
+            "threadId": "th_002",
+            "runId": "run_001",
+            "createdAt": "2026-11-30T10:06:01Z",
+            "payload": {
+              "kind": "message-user",
+              "text": "ping"
+            }
+          }
+        }
+      },
+      {
+        "name": "thread-delta",
+        "value": {
+          "type": "thread-delta",
+          "threadId": "th_002",
+          "runId": "run_001",
+          "revision": 7,
+          "kind": "tool",
+          "delta": "compiling...",
+          "toolId": "tool_001"
+        }
+      },
+      {
+        "name": "request-pending",
+        "value": {
+          "type": "request-pending",
+          "request": {
+            "id": "req_apr_001",
+            "threadId": "th_002",
+            "runId": "run_001",
+            "kind": "approval",
+            "createdAt": "2026-11-30T10:06:02Z",
+            "approval": {
+              "toolName": "edit",
+              "allowsSessionGrant": true
+            }
+          }
+        }
+      },
+      {
+        "name": "request-resolved",
+        "value": {
+          "type": "request-resolved",
+          "requestId": "req_apr_001",
+          "threadId": "th_002",
+          "runId": "run_001",
+          "state": "applied"
+        }
+      }
+    ],
+    "deviceSummary": {
+      "deviceId": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      "name": "iPhone 16 Pro",
+      "role": "mobile",
+      "platform": "ios",
+      "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "pairedAt": "2026-11-30T09:00:00Z",
+      "lastSeenAt": "2026-11-30T10:00:00Z",
+      "relayRevision": "rev-001",
+      "online": true,
+      "extensions": {
+        "apns": null
+      }
+    },
+    "hostSummary": {
+      "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "name": "MacBook Pro",
+      "isLocal": false,
+      "protocolVersion": 1
+    },
+    "agentInstanceOption": {
+      "id": "claude-default",
+      "agentId": "claude",
+      "displayName": "Claude Code",
+      "available": true,
+      "models": [
+        {
+          "id": "claude-sonnet-4-5",
+          "displayName": "Claude Sonnet 4.5",
+          "contextWindow": 200000
+        }
+      ],
+      "defaultModelId": "claude-sonnet-4-5",
+      "supportedPermissionModes": [
+        "approval-required",
+        "auto-accept-edits",
+        "auto",
+        "full-access"
+      ],
+      "supportsPlanMode": true
+    },
+    "worktreeSummary": {
+      "id": "wt_001",
+      "projectId": "proj_001",
+      "threadId": "th_001",
+      "path": "/Users/dev/pigcode-wt-1",
+      "branch": "feat/m1-schema",
+      "cwd": "/Users/dev/pigcode-wt-1/pigcode",
+      "status": "active",
+      "external": false,
+      "createdAt": "2026-11-30T09:30:00Z"
+    },
+    "checkpointSummary": {
+      "id": "cp_001",
+      "threadId": "th_001",
+      "runId": "run_001",
+      "phase": "baseline",
+      "gitRef": "refs/pigcode/checkpoints/th_001/cp_001",
+      "commitSha": "0123456789abcdef0123456789abcdef01234567",
+      "label": "Pre-run snapshot",
+      "createdAt": "2026-11-30T10:00:00Z"
+    },
+    "commandReceipt": {
+      "commandId": "11111111-2222-4333-8444-555555555555",
+      "createdAt": "2026-11-30T10:00:00Z",
+      "result": {
+        "runId": "run_001"
+      }
+    }
+  },
+  "methodPayloads": [
+    {
+      "type": "HostStatusResult",
+      "value": {
+        "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "hostName": "MacBook Pro",
+        "deviceId": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "runtime": "headless",
+        "protocolVersion": 1,
+        "activeRuns": 2,
+        "pendingRequests": 1
+      }
+    },
+    {
+      "type": "RelayAcknowledgeParams",
+      "value": {
+        "relayRevision": "rev-002"
+      }
+    },
+    {
+      "type": "RelayAcknowledgeResult",
+      "value": {
+        "acknowledged": true,
+        "relayRevision": "rev-002"
+      }
+    },
+    {
+      "type": "ProjectListParams",
+      "value": {
+        "cursor": "proj_001",
+        "limit": 25
+      }
+    },
+    {
+      "type": "ProjectListResult",
+      "value": {
+        "projects": [
+          {
+            "id": "proj_001",
+            "name": "pigcode",
+            "createdAt": "2026-11-30T10:00:00Z"
+          }
+        ],
+        "nextCursor": "proj_026"
+      }
+    },
+    {
+      "type": "ThreadListParams",
+      "value": {
+        "projectId": "proj_001",
+        "includeArchived": false,
+        "limit": 50
+      }
+    },
+    {
+      "type": "ThreadDraftOptionsResult",
+      "value": {
+        "instances": [
+          {
+            "id": "claude-default",
+            "agentId": "claude",
+            "displayName": "Claude Code",
+            "available": true,
+            "models": [],
+            "supportedPermissionModes": ["full-access"],
+            "supportsPlanMode": true
+          }
+        ],
+        "defaultInstanceId": "claude-default"
+      }
+    },
+    {
+      "type": "ThreadCreateParams",
+      "value": {
+        "commandId": "11111111-2222-4333-8444-555555555555",
+        "projectId": "proj_001",
+        "instanceId": "claude-default",
+        "modelId": "claude-sonnet-4-5",
+        "permissionMode": "full-access",
+        "planMode": true,
+        "text": "Create initial tests"
+      }
+    },
+    {
+      "type": "ThreadUpdateParams",
+      "value": {
+        "threadId": "th_001",
+        "pinned": true,
+        "readSeq": 18
+      }
+    },
+    {
+      "type": "ThreadSubscribeParams",
+      "value": {
+        "threadId": "th_001",
+        "afterSeq": 10,
+        "limit": 100
+      }
+    },
+    {
+      "type": "ThreadSubscribeResult",
+      "value": {
+        "events": [],
+        "latestSeq": 18,
+        "hasMore": false,
+        "activeRun": {
+          "id": "run_001",
+          "threadId": "th_001",
+          "status": "running",
+          "startedAt": "2026-11-30T10:00:00Z"
+        }
+      }
+    },
+    {
+      "type": "ThreadEventsParams",
+      "value": {
+        "threadId": "th_001",
+        "beforeSeq": 10,
+        "limit": 50
+      }
+    },
+    {
+      "type": "RunStartParams",
+      "value": {
+        "commandId": "22222222-3333-4444-8555-666666666666",
+        "threadId": "th_001",
+        "text": "Continue with clippy fixes",
+        "permissionMode": "auto"
+      }
+    },
+    {
+      "type": "RunStartResult",
+      "value": {
+        "receipt": {
+          "commandId": "22222222-3333-4444-8555-666666666666",
+          "createdAt": "2026-11-30T10:02:00Z",
+          "result": {
+            "runId": "run_002"
+          }
+        },
+        "runId": "run_002",
+        "status": "queued"
+      }
+    },
+    {
+      "type": "RunInterruptParams",
+      "value": {
+        "threadId": "th_001",
+        "runId": "run_002"
+      }
+    },
+    {
+      "type": "RunInterruptResult",
+      "value": {
+        "interrupted": true,
+        "runId": "run_002"
+      }
+    },
+    {
+      "type": "RunRespondApprovalParams",
+      "value": {
+        "requestId": "req_apr_001",
+        "decision": "allow-once",
+        "reason": "Reviewed command"
+      }
+    },
+    {
+      "type": "RunRespondApprovalResult",
+      "value": {
+        "state": "applied"
+      }
+    },
+    {
+      "type": "RunAnswerQuestionParams",
+      "value": {
+        "requestId": "req_q_001",
+        "answers": [
+          {
+            "questionId": "q1",
+            "selected": ["Yes"]
+          }
+        ]
+      }
+    },
+    {
+      "type": "RunAnswerQuestionResult",
+      "value": {
+        "state": "already-handled"
+      }
+    },
+    {
+      "type": "ThreadDeltaParams",
+      "value": {
+        "threadId": "th_001",
+        "runId": "run_001",
+        "revision": 9,
+        "kind": "reasoning",
+        "delta": "Checking constraints"
+      }
+    },
+    {
+      "type": "RequestResolvedParams",
+      "value": {
+        "requestId": "req_apr_001",
+        "threadId": "th_001",
+        "runId": "run_001",
+        "state": "expired"
+      }
+    },
+    {
+      "type": "CheckpointDiffParams",
+      "value": {
+        "threadId": "th_001",
+        "fromCheckpointId": "cp_001",
+        "limitBytes": 65536
+      }
+    },
+    {
+      "type": "CheckpointDiffResult",
+      "value": {
+        "patch": "--- a/README.md\n+++ b/README.md\n",
+        "changedPaths": ["README.md"],
+        "hasMore": false
+      }
+    },
+    {
+      "type": "PairingStartParams",
+      "value": {
+        "role": "mobile",
+        "ttlSeconds": 180
+      }
+    },
+    {
+      "type": "PairingViewResult",
+      "value": {
+        "active": true,
+        "sessionId": "pair_001",
+        "role": "mobile",
+        "stage": "approval",
+        "verificationCode": "042719",
+        "deviceName": "iPhone 16 Pro",
+        "expiresAt": 1796023000000
+      }
+    },
+    {
+      "type": "AgentConfigureParams",
+      "value": {
+        "agentId": "claude",
+        "displayName": "Claude Work",
+        "config": {
+          "binaryPath": "/usr/local/bin/claude"
+        }
+      }
+    }
+  ],
+  "pairing": {
+    "mobilePairPayload": {
+      "type": "pigcode.mobilePair",
+      "version": 1,
+      "relayUrl": "wss://relay.example.com/ws/v1/connect",
+      "relayToken": "demo-relay-token",
+      "hostKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+      "hostName": "MacBook Pro",
+      "secret": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI",
+      "expiresAt": 1796023000000
+    },
+    "desktopPairPayloads": [
+      {
+        "name": "relay-and-lan",
+        "value": {
+          "type": "pigcode.desktopPair",
+          "version": 1,
+          "relayUrl": "wss://relay.example.com/ws/v1/connect",
+          "relayToken": "demo-relay-token",
+          "lanAddresses": ["ws://192.168.1.20:39871/ws"],
+          "hostKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+          "hostName": "Linux Build Host",
+          "secret": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI",
+          "expiresAt": 1796023000000
+        }
+      },
+      {
+        "name": "lan-only",
+        "value": {
+          "type": "pigcode.desktopPair",
+          "version": 1,
+          "lanAddresses": ["ws://192.168.1.20:39871/ws"],
+          "hostKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+          "hostName": "LAN Only Host",
+          "secret": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI",
+          "expiresAt": 1796023000000
+        }
+      }
+    ],
+    "noiseMsg0Payloads": [
+      {
+        "name": "device-pair",
+        "value": {
+          "type": "device.pair",
+          "deviceName": "iPhone 16 Pro",
+          "role": "mobile",
+          "platform": "ios",
+          "secret": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"
+        }
+      },
+      {
+        "name": "device-update-relay",
+        "value": {
+          "type": "device.updateRelay",
+          "deviceName": "Pixel 9",
+          "role": "mobile",
+          "platform": "android",
+          "secret": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"
+        }
+      },
+      {
+        "name": "device-connect-minimal",
+        "value": {
+          "type": "device.connect"
+        }
+      },
+      {
+        "name": "device-connect-revocation-notice",
+        "value": {
+          "type": "device.connect",
+          "revocationNotice": true
+        }
+      }
+    ],
+    "noiseMsg1Payloads": [
+      {
+        "name": "device-revoked",
+        "value": {
+          "type": "device.revoked"
+        }
+      }
+    ],
+    "handshakeControlFrames": [
+      {
+        "name": "device-confirm",
+        "value": {
+          "type": "device.confirm"
+        }
+      },
+      {
+        "name": "device-check",
+        "value": {
+          "type": "device.check"
+        }
+      },
+      {
+        "name": "device-approved",
+        "value": {
+          "type": "device.approved",
+          "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "hostName": "MacBook Pro",
+          "relayRevision": "rev-001"
+        }
+      },
+      {
+        "name": "device-rejected",
+        "value": {
+          "type": "device.rejected",
+          "reason": "verification code mismatch"
+        }
+      },
+      {
+        "name": "device-revoked",
+        "value": {
+          "type": "device.revoked"
+        }
+      },
+      {
+        "name": "session-hello",
+        "value": {
+          "type": "session.hello",
+          "minVersion": 1,
+          "maxVersion": 1,
+          "role": "mobile",
+          "capabilities": ["status"]
+        }
+      },
+      {
+        "name": "session-welcome",
+        "value": {
+          "type": "session.welcome",
+          "version": 1,
+          "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "hostName": "MacBook Pro",
+          "deviceId": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+          "runtime": "headless",
+          "role": "mobile",
+          "capabilities": ["status"],
+          "lanAddresses": ["ws://192.168.1.20:39871/ws"],
+          "extensions": {}
+        }
+      },
+      {
+        "name": "session-incompatible",
+        "value": {
+          "type": "session.incompatible",
+          "minVersion": 1,
+          "maxVersion": 1
+        }
+      }
+    ]
+  },
+  "admin": {
+    "hostLockRecord": {
+      "pid": 4242,
+      "instanceId": "inst-001",
+      "runtime": "headless",
+      "socketPath": "/tmp/pigcode/host.sock",
+      "startedAt": "2026-11-30T10:00:00Z",
+      "version": "0.1.0"
+    },
+    "adminRequest": {
+      "id": "adm-001",
+      "method": "host.status",
+      "params": {}
+    },
+    "adminResponseOk": {
+      "id": "adm-001",
+      "ok": true,
+      "result": {
+        "running": true
+      }
+    },
+    "adminResponseErr": {
+      "id": "adm-002",
+      "ok": false,
+      "error": {
+        "code": "REQUEST_TOO_LARGE",
+        "message": "line exceeds 262144 bytes"
+      }
+    },
+    "hostStopParams": {
+      "reason": "restarting"
+    },
+    "hostStopResult": {
+      "stopping": true
+    }
+  },
+  "forwardCompatibleCases": [
+    {
+      "name": "rpc-request-with-extra-fields",
+      "type": "RpcMessage",
+      "raw": {
+        "jsonrpc": "2.0",
+        "id": "req-future-1",
+        "method": "project.list",
+        "params": {
+          "limit": 10
+        },
+        "traceId": "tr_future_001",
+        "futureFlag": true
+      }
+    },
+    {
+      "name": "rpc-failure-with-unknown-error-code",
+      "type": "RpcFailure",
+      "raw": {
+        "jsonrpc": "2.0",
+        "id": "req-future-2",
+        "extraEnvelopeField": 99,
+        "error": {
+          "code": "FUTURE_RATE_LIMITED",
+          "message": "slow down",
+          "retryable": true,
+          "extraErrorField": "ignored"
+        }
+      }
+    },
+    {
+      "name": "project-summary-with-extra-field",
+      "type": "ProjectSummary",
+      "raw": {
+        "id": "proj_future",
+        "name": "future-repo",
+        "createdAt": "2026-11-30T10:00:00Z",
+        "gitRemoteUrl": "https://example.com/ignored"
+      }
+    },
+    {
+      "name": "thread-summary-with-extra-field",
+      "type": "ThreadSummary",
+      "raw": {
+        "id": "th_future",
+        "hostId": "local",
+        "projectId": "proj_future",
+        "title": "Forward compat thread",
+        "status": "running",
+        "pinned": false,
+        "archived": false,
+        "unread": true,
+        "readSeq": 2,
+        "latestSeq": 5,
+        "defaultAgentId": "claude",
+        "permissionMode": "full-access",
+        "planMode": false,
+        "updatedAt": "2026-11-30T10:00:00Z",
+        "futureLabels": ["alpha", "beta"]
+      }
+    },
+    {
+      "name": "thread-event-with-unknown-payload-kind",
+      "type": "ThreadEvent",
+      "raw": {
+        "seq": 99,
+        "threadId": "th_future",
+        "createdAt": "2026-11-30T10:00:00Z",
+        "unknownEnvelopeMeta": "ignored",
+        "payload": {
+          "kind": "future-telemetry-sample",
+          "tokensUsed": 1234
+        }
+      }
+    },
+    {
+      "name": "session-welcome-with-omitted-defaults-and-extra-field",
+      "type": "HandshakeControlFrame",
+      "raw": {
+        "type": "session.welcome",
+        "version": 1,
+        "hostId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "hostName": "Future Host",
+        "deviceId": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "runtime": "desktop",
+        "role": "mobile",
+        "futureBanner": "welcome v2"
+      }
+    }
+  ],
+  "dartUnknownEnumAndUnionCases": {
+    "unknownEnumStrings": {
+      "ErrorCode": "FUTURE_ERROR_CODE",
+      "AdminErrorCode": "FUTURE_ADMIN_CODE",
+      "DeviceRole": "tablet",
+      "DevicePlatform": "visionos",
+      "ThreadStatus": "paused-for-review",
+      "RunStatus": "paused-for-review",
+      "PermissionMode": "sandboxed-v2",
+      "PendingRequestKind": "file-picker",
+      "ApprovalDecision": "allow-for-project",
+      "RequestActionState": "superseded",
+      "CheckpointPhase": "auto-backup",
+      "NoticeLevel": "critical",
+      "DeltaKind": "artifact",
+      "PlanStepStatus": "blocked",
+      "WorktreeStatus": "archived",
+      "HandshakeStage": "rekey",
+      "TransportChannel": "quic",
+      "RelayProbeStatus": "maintenance",
+      "RelayResultStatus": "rate-limited",
+      "RelayHostLifecycleState": "hibernating",
+      "RelayHostStatusState": "hibernating",
+      "RelayApnsEnvironment": "staging",
+      "RelayPushStatus": "throttled"
+    },
+    "unknownTaggedUnions": {
+      "ThreadEventPayload": {
+        "kind": "future-custom-event",
+        "foo": "bar"
+      },
+      "HostEvent": {
+        "type": "future-host-event",
+        "metric": 42
+      },
+      "RelayControlFrame": {
+        "type": "relay.futureControl",
+        "payload": true
+      },
+      "HandshakeControlFrame": {
+        "type": "session.futureNotice",
+        "note": "hello"
+      },
+      "NoiseMsg0Payload": {
+        "type": "device.futureAttach",
+        "version": 2
+      },
+      "NoiseMsg1Payload": {
+        "type": "device.futureWarning",
+        "reason": "quota"
+      }
+    }
+  }
+}

@@ -1,0 +1,4665 @@
+{
+  "$defs": {
+    "AdminError": {
+      "description": "Structured error payload inside [`AdminResponse`].",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/AdminErrorCode"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "AdminErrorCode": {
+      "description": "Dedicated error codes returned by the local `host.sock` NDJSON control channel.",
+      "enum": [
+        "INVALID_JSON",
+        "INVALID_REQUEST",
+        "METHOD_NOT_FOUND",
+        "INVALID_PARAMS",
+        "REQUEST_TOO_LARGE",
+        "INTERNAL_ERROR"
+      ],
+      "type": "string"
+    },
+    "AdminRequest": {
+      "description": "Local NDJSON control request sent over `host.sock` / Named Pipe.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "params": true
+      },
+      "required": [
+        "id",
+        "method"
+      ],
+      "type": "object"
+    },
+    "AdminResponse": {
+      "description": "Local NDJSON control response returned over `host.sock` / Named Pipe.",
+      "properties": {
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdminError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "result": true
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "AgentConfigureParams": {
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "config": true,
+        "displayName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agentId",
+        "config"
+      ],
+      "type": "object"
+    },
+    "AgentConfigureResult": {
+      "properties": {
+        "instance": {
+          "$ref": "#/$defs/AgentInstanceOption"
+        }
+      },
+      "required": [
+        "instance"
+      ],
+      "type": "object"
+    },
+    "AgentInstanceOption": {
+      "description": "Configured agent instance offered in thread draft options and agent management.",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "defaultModelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "models": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/AgentModelOption"
+          },
+          "type": "array"
+        },
+        "supportedPermissionModes": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PermissionMode"
+          },
+          "type": "array"
+        },
+        "supportsPlanMode": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "agentId",
+        "available",
+        "displayName",
+        "id"
+      ],
+      "type": "object"
+    },
+    "AgentListResult": {
+      "properties": {
+        "instances": {
+          "items": {
+            "$ref": "#/$defs/AgentInstanceOption"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "instances"
+      ],
+      "type": "object"
+    },
+    "AgentModelOption": {
+      "description": "Model option offered by a configured agent instance.",
+      "properties": {
+        "contextWindow": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "displayName",
+        "id"
+      ],
+      "type": "object"
+    },
+    "ApprovalDecision": {
+      "description": "User decision for a pending tool approval request.",
+      "enum": [
+        "allow-once",
+        "allow-for-session",
+        "deny"
+      ],
+      "type": "string"
+    },
+    "ApprovalPayload": {
+      "description": "Tool approval details presented to the user.",
+      "properties": {
+        "allowsSessionGrant": {
+          "default": false,
+          "type": "boolean"
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input": true,
+        "riskLevel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "toolName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "toolName"
+      ],
+      "type": "object"
+    },
+    "CheckpointCreateParams": {
+      "properties": {
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "CheckpointCreateResult": {
+      "properties": {
+        "checkpoint": {
+          "$ref": "#/$defs/CheckpointSummary"
+        }
+      },
+      "required": [
+        "checkpoint"
+      ],
+      "type": "object"
+    },
+    "CheckpointDiffParams": {
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fromCheckpointId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckpointId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limitBytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "toCheckpointId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckpointId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "CheckpointDiffResult": {
+      "properties": {
+        "changedPaths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "patch": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "changedPaths",
+        "hasMore",
+        "patch"
+      ],
+      "type": "object"
+    },
+    "CheckpointId": {
+      "description": "Strongly-typed Checkpoint identifier.",
+      "type": "string"
+    },
+    "CheckpointListParams": {
+      "properties": {
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "CheckpointListResult": {
+      "properties": {
+        "checkpoints": {
+          "items": {
+            "$ref": "#/$defs/CheckpointSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "checkpoints"
+      ],
+      "type": "object"
+    },
+    "CheckpointPhase": {
+      "description": "Checkpoint lifecycle phase recorded for a thread run or manual snapshot.",
+      "enum": [
+        "baseline",
+        "final",
+        "manual"
+      ],
+      "type": "string"
+    },
+    "CheckpointRestoreParams": {
+      "properties": {
+        "checkpointId": {
+          "$ref": "#/$defs/CheckpointId"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "checkpointId",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "CheckpointRestoreResult": {
+      "properties": {
+        "checkpointId": {
+          "$ref": "#/$defs/CheckpointId"
+        },
+        "restored": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "checkpointId",
+        "restored"
+      ],
+      "type": "object"
+    },
+    "CheckpointSummary": {
+      "description": "Checkpoint metadata summary.",
+      "properties": {
+        "commitSha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "gitRef": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/CheckpointId"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "$ref": "#/$defs/CheckpointPhase"
+        },
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "createdAt",
+        "gitRef",
+        "id",
+        "phase",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "CommandId": {
+      "description": "Strongly-typed idempotent Command identifier (UUID).",
+      "type": "string"
+    },
+    "CommandReceipt": {
+      "description": "Idempotent command execution receipt persisted in `command_receipts`.",
+      "properties": {
+        "commandId": {
+          "$ref": "#/$defs/CommandId"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "result": true
+      },
+      "required": [
+        "commandId",
+        "createdAt",
+        "result"
+      ],
+      "type": "object"
+    },
+    "CommandReceiptParams": {
+      "properties": {
+        "commandId": {
+          "$ref": "#/$defs/CommandId"
+        }
+      },
+      "required": [
+        "commandId"
+      ],
+      "type": "object"
+    },
+    "CommandReceiptResult": {
+      "properties": {
+        "receipt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommandReceipt"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "DeltaKind": {
+      "description": "Stream delta category carried by `thread.delta` notifications.",
+      "enum": [
+        "text",
+        "reasoning",
+        "tool"
+      ],
+      "type": "string"
+    },
+    "DesktopPairPayload": {
+      "description": "Desktop pairing payload (supports Relay, LAN-only, or both; encoded as `pigcode://pair?...` or JSON).",
+      "properties": {
+        "expiresAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "hostKey": {
+          "type": "string"
+        },
+        "hostName": {
+          "type": "string"
+        },
+        "lanAddresses": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "relayToken": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relayUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "expiresAt",
+        "hostKey",
+        "hostName",
+        "secret",
+        "type",
+        "version"
+      ],
+      "type": "object"
+    },
+    "DeviceId": {
+      "description": "Strongly-typed Device identifier (`sha256_hex(raw_32B_pubkey)`).",
+      "type": "string"
+    },
+    "DevicePlatform": {
+      "description": "Operating system platform declared by a pairing device.",
+      "enum": [
+        "macos",
+        "linux",
+        "windows",
+        "ios",
+        "android"
+      ],
+      "type": "string"
+    },
+    "DeviceRole": {
+      "description": "Paired device access role enforcing strict authority separation.",
+      "enum": [
+        "desktop",
+        "mobile"
+      ],
+      "type": "string"
+    },
+    "DeviceSummary": {
+      "description": "Paired device record returned by `devices.list`.",
+      "properties": {
+        "deviceId": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "extensions": {
+          "description": "Forward-compatible extension slot (e.g. future `apns` push registration metadata)."
+        },
+        "lastSeenAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "pairedAt": {
+          "type": "string"
+        },
+        "platform": {
+          "$ref": "#/$defs/DevicePlatform"
+        },
+        "publicKey": {
+          "type": "string"
+        },
+        "relayRevision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "$ref": "#/$defs/DeviceRole"
+        }
+      },
+      "required": [
+        "deviceId",
+        "name",
+        "online",
+        "pairedAt",
+        "platform",
+        "publicKey",
+        "role"
+      ],
+      "type": "object"
+    },
+    "DevicesListResult": {
+      "properties": {
+        "devices": {
+          "items": {
+            "$ref": "#/$defs/DeviceSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "devices"
+      ],
+      "type": "object"
+    },
+    "DevicesRevokeParams": {
+      "properties": {
+        "deviceId": {
+          "$ref": "#/$defs/DeviceId"
+        }
+      },
+      "required": [
+        "deviceId"
+      ],
+      "type": "object"
+    },
+    "DevicesRevokeResult": {
+      "properties": {
+        "revoked": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "revoked"
+      ],
+      "type": "object"
+    },
+    "ErrorCode": {
+      "description": "Unified stable error codes shared across Desktop and Mobile clients.",
+      "oneOf": [
+        {
+          "enum": [
+            "INVALID_PARAMS",
+            "METHOD_NOT_FOUND",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "CONFLICT",
+            "PAYLOAD_TOO_LARGE",
+            "INTERNAL_ERROR",
+            "DEVICE_REVOKED",
+            "COMMAND_ID_CONFLICT",
+            "THREAD_BUSY",
+            "RUN_QUEUE_FULL",
+            "AGENT_UNAVAILABLE",
+            "GIT_INVALID_BRANCH_NAME",
+            "WORKTREE_FAILED"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "UNKNOWN",
+          "description": "Forward-compatible fallback for unrecognized error codes sent by newer peers.",
+          "type": "string"
+        }
+      ]
+    },
+    "HandshakeControlFrame": {
+      "description": "Encrypted pre-ready control frames exchanged during `proof -> approval -> hello`.",
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "const": "device.confirm",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "device.check",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "hostId": {
+              "$ref": "#/$defs/HostId"
+            },
+            "hostName": {
+              "type": "string"
+            },
+            "relayRevision": {
+              "type": "string"
+            },
+            "type": {
+              "const": "device.approved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hostId",
+            "hostName",
+            "relayRevision",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "device.rejected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "device.revoked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capabilities": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "maxVersion": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "minVersion": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "role": {
+              "$ref": "#/$defs/DeviceRole"
+            },
+            "type": {
+              "const": "session.hello",
+              "type": "string"
+            }
+          },
+          "required": [
+            "maxVersion",
+            "minVersion",
+            "role",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capabilities": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/DeviceId"
+            },
+            "extensions": {
+              "default": {}
+            },
+            "hostId": {
+              "$ref": "#/$defs/HostId"
+            },
+            "hostName": {
+              "type": "string"
+            },
+            "lanAddresses": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "role": {
+              "$ref": "#/$defs/DeviceRole"
+            },
+            "runtime": {
+              "type": "string"
+            },
+            "type": {
+              "const": "session.welcome",
+              "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "deviceId",
+            "hostId",
+            "hostName",
+            "role",
+            "runtime",
+            "type",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "maxVersion": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "minVersion": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "session.incompatible",
+              "type": "string"
+            }
+          },
+          "required": [
+            "maxVersion",
+            "minVersion",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HandshakeStage": {
+      "description": "Five-stage encrypted connection lifecycle prior to entering JSON-RPC 2.0 `ready` state.",
+      "enum": [
+        "handshake",
+        "proof",
+        "approval",
+        "hello",
+        "ready"
+      ],
+      "type": "string"
+    },
+    "HostEvent": {
+      "description": "Real-time host notification stream reduced by `pigcode-client`.",
+      "oneOf": [
+        {
+          "properties": {
+            "project": {
+              "$ref": "#/$defs/ProjectSummary"
+            },
+            "removed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "project-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "project",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "thread": {
+              "$ref": "#/$defs/ThreadSummary"
+            },
+            "type": {
+              "const": "thread-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "thread",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "event": {
+              "$ref": "#/$defs/ThreadEvent"
+            },
+            "type": {
+              "const": "thread-event",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "delta": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/DeltaKind"
+            },
+            "revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "runId": {
+              "$ref": "#/$defs/RunId"
+            },
+            "threadId": {
+              "$ref": "#/$defs/ThreadId"
+            },
+            "toolId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "thread-delta",
+              "type": "string"
+            }
+          },
+          "required": [
+            "delta",
+            "kind",
+            "revision",
+            "runId",
+            "threadId",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/PendingRequestView"
+            },
+            "type": {
+              "const": "request-pending",
+              "type": "string"
+            }
+          },
+          "required": [
+            "request",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "requestId": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "runId": {
+              "$ref": "#/$defs/RunId"
+            },
+            "state": {
+              "$ref": "#/$defs/RequestActionState"
+            },
+            "threadId": {
+              "$ref": "#/$defs/ThreadId"
+            },
+            "type": {
+              "const": "request-resolved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "requestId",
+            "runId",
+            "state",
+            "threadId",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HostId": {
+      "description": "Strongly-typed Host identifier (`sha256_hex(raw_32B_pubkey)` for paired hosts, or `\"local\"`).",
+      "type": "string"
+    },
+    "HostLockRecord": {
+      "description": "Cross-runtime single-instance lock file persisted at `<profileDir>/host.lock`.",
+      "properties": {
+        "instanceId": {
+          "type": "string"
+        },
+        "pid": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runtime": {
+          "type": "string"
+        },
+        "socketPath": {
+          "type": "string"
+        },
+        "startedAt": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "instanceId",
+        "pid",
+        "runtime",
+        "socketPath",
+        "startedAt",
+        "version"
+      ],
+      "type": "object"
+    },
+    "HostSetNameParams": {
+      "properties": {
+        "hostName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "hostName"
+      ],
+      "type": "object"
+    },
+    "HostSetNameResult": {
+      "properties": {
+        "hostName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "hostName"
+      ],
+      "type": "object"
+    },
+    "HostStatusResult": {
+      "properties": {
+        "activeRuns": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deviceId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "hostName": {
+          "type": "string"
+        },
+        "pendingRequests": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "protocolVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runtime": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "activeRuns",
+        "hostId",
+        "hostName",
+        "pendingRequests",
+        "protocolVersion",
+        "runtime"
+      ],
+      "type": "object"
+    },
+    "HostStopParams": {
+      "description": "Optional parameters for `host.stop` over `host.sock`.",
+      "properties": {
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RelayHostLifecycleState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HostStopResult": {
+      "description": "Result returned by `host.stop` over `host.sock`.",
+      "properties": {
+        "stopping": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "stopping"
+      ],
+      "type": "object"
+    },
+    "HostSummary": {
+      "description": "Lightweight host descriptor used by multi-host clients and local CLI status.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/HostId"
+        },
+        "isLocal": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "protocolVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "isLocal",
+        "name",
+        "protocolVersion"
+      ],
+      "type": "object"
+    },
+    "MobilePairPayload": {
+      "description": "Mobile QR pairing payload (requires relay URL + token; LAN-only mobile pairing is forbidden).",
+      "properties": {
+        "expiresAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "hostKey": {
+          "type": "string"
+        },
+        "hostName": {
+          "type": "string"
+        },
+        "relayToken": {
+          "type": "string"
+        },
+        "relayUrl": {
+          "type": "string"
+        },
+        "secret": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "expiresAt",
+        "hostKey",
+        "hostName",
+        "relayToken",
+        "relayUrl",
+        "secret",
+        "type",
+        "version"
+      ],
+      "type": "object"
+    },
+    "NoiseMsg0Payload": {
+      "description": "Encrypted payload carried inside Noise IK handshake msg 0.",
+      "oneOf": [
+        {
+          "properties": {
+            "deviceName": {
+              "type": "string"
+            },
+            "platform": {
+              "$ref": "#/$defs/DevicePlatform"
+            },
+            "role": {
+              "$ref": "#/$defs/DeviceRole"
+            },
+            "secret": {
+              "type": "string"
+            },
+            "type": {
+              "const": "device.pair",
+              "type": "string"
+            }
+          },
+          "required": [
+            "deviceName",
+            "platform",
+            "role",
+            "secret",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "deviceName": {
+              "type": "string"
+            },
+            "platform": {
+              "$ref": "#/$defs/DevicePlatform"
+            },
+            "role": {
+              "$ref": "#/$defs/DeviceRole"
+            },
+            "secret": {
+              "type": "string"
+            },
+            "type": {
+              "const": "device.updateRelay",
+              "type": "string"
+            }
+          },
+          "required": [
+            "deviceName",
+            "platform",
+            "role",
+            "secret",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "revocationNotice": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "device.connect",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "NoiseMsg1Payload": {
+      "description": "Optional encrypted payload carried inside Noise IK handshake msg 1 (empty on normal accept).",
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "const": "device.revoked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "NoticeLevel": {
+      "description": "Severity level for system notices appended to a thread timeline.",
+      "enum": [
+        "info",
+        "warning",
+        "error"
+      ],
+      "type": "string"
+    },
+    "PairingCancelParams": {
+      "properties": {
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PairingCancelResult": {
+      "properties": {
+        "cancelled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cancelled"
+      ],
+      "type": "object"
+    },
+    "PairingConfirmParams": {
+      "properties": {
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verificationCode": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "verificationCode"
+      ],
+      "type": "object"
+    },
+    "PairingConfirmResult": {
+      "properties": {
+        "approved": {
+          "type": "boolean"
+        },
+        "device": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "approved"
+      ],
+      "type": "object"
+    },
+    "PairingStartParams": {
+      "properties": {
+        "role": {
+          "$ref": "#/$defs/DeviceRole"
+        },
+        "ttlSeconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "role"
+      ],
+      "type": "object"
+    },
+    "PairingStartResult": {
+      "properties": {
+        "expiresAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "pairingUri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payloadJson": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/DeviceRole"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "expiresAt",
+        "payloadJson",
+        "role",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "PairingViewResult": {
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "deviceName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expiresAt": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceRole"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HandshakeStage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verificationCode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "active"
+      ],
+      "type": "object"
+    },
+    "PendingRequestKind": {
+      "description": "Kind of interactive user request currently blocking an agent run.",
+      "enum": [
+        "approval",
+        "question"
+      ],
+      "type": "string"
+    },
+    "PendingRequestView": {
+      "description": "View of a pending approval or question request.",
+      "properties": {
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalPayload"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "kind": {
+          "$ref": "#/$defs/PendingRequestKind"
+        },
+        "questions": {
+          "items": {
+            "$ref": "#/$defs/QuestionItem"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "runId": {
+          "$ref": "#/$defs/RunId"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "createdAt",
+        "id",
+        "kind",
+        "runId",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "PermissionMode": {
+      "description": "Execution permission tier applied to an agent run (defaults to `full-access` for new threads).",
+      "enum": [
+        "approval-required",
+        "auto-accept-edits",
+        "auto",
+        "full-access"
+      ],
+      "type": "string"
+    },
+    "PlanStep": {
+      "description": "Single step in an agent plan update.",
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/PlanStepStatus"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "title"
+      ],
+      "type": "object"
+    },
+    "PlanStepStatus": {
+      "description": "Status of an individual step in an agent's plan.",
+      "enum": [
+        "pending",
+        "in-progress",
+        "completed",
+        "skipped"
+      ],
+      "type": "string"
+    },
+    "ProjectAddParams": {
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rootPath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rootPath"
+      ],
+      "type": "object"
+    },
+    "ProjectAddResult": {
+      "properties": {
+        "project": {
+          "$ref": "#/$defs/ProjectSummary"
+        }
+      },
+      "required": [
+        "project"
+      ],
+      "type": "object"
+    },
+    "ProjectChangedParams": {
+      "properties": {
+        "project": {
+          "$ref": "#/$defs/ProjectSummary"
+        },
+        "removed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "project"
+      ],
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "Strongly-typed Project identifier.",
+      "type": "string"
+    },
+    "ProjectListParams": {
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ProjectListResult": {
+      "properties": {
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projects": {
+          "items": {
+            "$ref": "#/$defs/ProjectSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "projects"
+      ],
+      "type": "object"
+    },
+    "ProjectRemoveParams": {
+      "properties": {
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        }
+      },
+      "required": [
+        "projectId"
+      ],
+      "type": "object"
+    },
+    "ProjectRemoveResult": {
+      "properties": {
+        "removed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "removed"
+      ],
+      "type": "object"
+    },
+    "ProjectSummary": {
+      "description": "Project summary shared across Desktop and Mobile (with `rootPath` redacted for Mobile).",
+      "properties": {
+        "archivedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "rootPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "createdAt",
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "QuestionAnswer": {
+      "description": "User answer submitted for a single [`QuestionItem`].",
+      "properties": {
+        "customText": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "questionId": {
+          "type": "string"
+        },
+        "selected": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "questionId"
+      ],
+      "type": "object"
+    },
+    "QuestionItem": {
+      "description": "Structured question item presented by an agent (e.g. `AskUserQuestion`).",
+      "properties": {
+        "header": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "multiSelect": {
+          "default": false,
+          "type": "boolean"
+        },
+        "options": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/QuestionOption"
+          },
+          "type": "array"
+        },
+        "question": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "question"
+      ],
+      "type": "object"
+    },
+    "QuestionOption": {
+      "description": "Selectable choice within an interactive agent question.",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
+    "RelayAcknowledgeParams": {
+      "properties": {
+        "relayRevision": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "relayRevision"
+      ],
+      "type": "object"
+    },
+    "RelayAcknowledgeResult": {
+      "properties": {
+        "acknowledged": {
+          "type": "boolean"
+        },
+        "relayRevision": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "acknowledged",
+        "relayRevision"
+      ],
+      "type": "object"
+    },
+    "RelayApnsEnvironment": {
+      "description": "Reserved APNs delivery environment identifier.",
+      "enum": [
+        "sandbox",
+        "production"
+      ],
+      "type": "string"
+    },
+    "RelayApnsExtension": {
+      "description": "Reserved APNs extension metadata negotiated inside `relay.result.extensions`.",
+      "properties": {
+        "challenge": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "environments": {
+          "items": {
+            "$ref": "#/$defs/RelayApnsEnvironment"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "RelayClearResult": {
+      "properties": {
+        "cleared": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cleared"
+      ],
+      "type": "object"
+    },
+    "RelayControlFrame": {
+      "description": "JSON text control frames exchanged over `GET /ws/v1/connect`.",
+      "oneOf": [
+        {
+          "properties": {
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "const": "relay.probe",
+              "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "token",
+            "type",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "status": {
+              "$ref": "#/$defs/RelayProbeStatus"
+            },
+            "type": {
+              "const": "relay.probeResult",
+              "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "status",
+            "type",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "hostId": {
+              "$ref": "#/$defs/HostId"
+            },
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "const": "relay.host",
+              "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "hostId",
+            "token",
+            "type",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "hostId": {
+              "$ref": "#/$defs/HostId"
+            },
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "const": "relay.peer",
+              "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "hostId",
+            "token",
+            "type",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "hostId": {
+              "$ref": "#/$defs/HostId"
+            },
+            "token": {
+              "type": "string"
+            },
+            "type": {
+              "const": "relay.watch",
+              "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "hostId",
+            "token",
+            "type",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "extensions": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RelayExtensions"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "heartbeatSeconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/$defs/RelayResultStatus"
+            },
+            "type": {
+              "const": "relay.result",
+              "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "status",
+            "type",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "session": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "relay.open",
+              "type": "string"
+            }
+          },
+          "required": [
+            "session",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "session": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "relay.close",
+              "type": "string"
+            }
+          },
+          "required": [
+            "session",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "relay.ping",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "relay.pong",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "state": {
+              "$ref": "#/$defs/RelayHostLifecycleState"
+            },
+            "type": {
+              "const": "relay.hostState",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "hostId": {
+              "$ref": "#/$defs/HostId"
+            },
+            "lastOnlineAt": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/RelayHostStatusState"
+            },
+            "type": {
+              "const": "relay.status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hostId",
+            "state",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reserved APNs push request slot (M1 relay responds with `relay.pushResult { status: \"disabled\" }`).",
+          "properties": {
+            "notification": true,
+            "proof": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "publicKey": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "requestId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target": true,
+            "type": {
+              "const": "relay.push",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reserved APNs push response slot.",
+          "properties": {
+            "message": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "requestId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/$defs/RelayPushStatus"
+            },
+            "type": {
+              "const": "relay.pushResult",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reserved APNs invalid-token feedback slot.",
+          "properties": {
+            "deviceToken": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "relay.pushInvalid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RelayExtensions": {
+      "description": "Extensible capability container returned on `relay.result` for Host registration.",
+      "properties": {
+        "apns": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RelayApnsExtension"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RelayHealthResponse": {
+      "description": "Response body returned by `GET /healthz`.",
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "version"
+      ],
+      "type": "object"
+    },
+    "RelayHostLifecycleState": {
+      "description": "Explicit graceful lifecycle transition reported by a Host via `relay.hostState`.",
+      "enum": [
+        "sleeping",
+        "exited",
+        "restarting"
+      ],
+      "type": "string"
+    },
+    "RelayHostStatusState": {
+      "description": "Full host availability state pushed to `relay.watch` subscribers via `relay.status`.",
+      "enum": [
+        "online",
+        "offline",
+        "sleeping",
+        "exited",
+        "restarting"
+      ],
+      "type": "string"
+    },
+    "RelayProbeStatus": {
+      "description": "Probe result status returned by `relay.probeResult`.",
+      "enum": [
+        "ok",
+        "token-rejected",
+        "incompatible"
+      ],
+      "type": "string"
+    },
+    "RelayPushStatus": {
+      "description": "Status returned by reserved `relay.pushResult` frames (M1 always reports `disabled`).",
+      "enum": [
+        "disabled",
+        "accepted",
+        "rejected"
+      ],
+      "type": "string"
+    },
+    "RelayResultStatus": {
+      "description": "Admission / registration result status returned by `relay.result`.",
+      "enum": [
+        "ok",
+        "offline",
+        "busy",
+        "token-rejected",
+        "incompatible",
+        "invalid-request"
+      ],
+      "type": "string"
+    },
+    "RelayTestAndSaveParams": {
+      "properties": {
+        "relayToken": {
+          "type": "string"
+        },
+        "relayUrl": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "relayToken",
+        "relayUrl"
+      ],
+      "type": "object"
+    },
+    "RelayTestAndSaveResult": {
+      "properties": {
+        "relayRevision": {
+          "type": "string"
+        },
+        "relayUrl": {
+          "type": "string"
+        },
+        "saved": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "relayRevision",
+        "relayUrl",
+        "saved"
+      ],
+      "type": "object"
+    },
+    "RelayViewResult": {
+      "properties": {
+        "configured": {
+          "type": "boolean"
+        },
+        "connected": {
+          "type": "boolean"
+        },
+        "relayRevision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relayUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "configured",
+        "connected"
+      ],
+      "type": "object"
+    },
+    "RequestActionState": {
+      "description": "Outcome returned when resolving an approval or question request.",
+      "enum": [
+        "applied",
+        "already-handled",
+        "expired"
+      ],
+      "type": "string"
+    },
+    "RequestDetailsParams": {
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "requestId"
+      ],
+      "type": "object"
+    },
+    "RequestDetailsResult": {
+      "properties": {
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PendingRequestView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RequestId": {
+      "description": "Strongly-typed pending approval or question Request identifier.",
+      "type": "string"
+    },
+    "RequestPendingParams": {
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/PendingRequestView"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "type": "object"
+    },
+    "RequestResolvedParams": {
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "runId": {
+          "$ref": "#/$defs/RunId"
+        },
+        "state": {
+          "$ref": "#/$defs/RequestActionState"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "requestId",
+        "runId",
+        "state",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "RpcError": {
+      "description": "Structured JSON-RPC 2.0 error object using Pigcode's unified [`ErrorCode`].",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "details": true,
+        "message": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "RpcFailure": {
+      "description": "Standard JSON-RPC 2.0 failure response envelope.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/RpcError"
+        },
+        "id": {
+          "type": "string"
+        },
+        "jsonrpc": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "error",
+        "id",
+        "jsonrpc"
+      ],
+      "type": "object"
+    },
+    "RpcMessage": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RpcSuccess"
+        },
+        {
+          "$ref": "#/$defs/RpcFailure"
+        },
+        {
+          "$ref": "#/$defs/RpcRequest"
+        },
+        {
+          "$ref": "#/$defs/RpcNotification"
+        }
+      ],
+      "description": "Untagged union covering every valid ready-state JSON-RPC 2.0 message."
+    },
+    "RpcNotification": {
+      "description": "Standard JSON-RPC 2.0 server-to-client notification envelope.",
+      "properties": {
+        "jsonrpc": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "params": true
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    "RpcRequest": {
+      "description": "Standard JSON-RPC 2.0 request envelope.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "jsonrpc": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "params": true
+      },
+      "required": [
+        "id",
+        "jsonrpc",
+        "method"
+      ],
+      "type": "object"
+    },
+    "RpcSuccess": {
+      "description": "Standard JSON-RPC 2.0 success response envelope.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "jsonrpc": {
+          "type": "string"
+        },
+        "result": true
+      },
+      "required": [
+        "id",
+        "jsonrpc",
+        "result"
+      ],
+      "type": "object"
+    },
+    "RunAnswerQuestionParams": {
+      "properties": {
+        "answers": {
+          "items": {
+            "$ref": "#/$defs/QuestionAnswer"
+          },
+          "type": "array"
+        },
+        "requestId": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "answers",
+        "requestId"
+      ],
+      "type": "object"
+    },
+    "RunAnswerQuestionResult": {
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/RequestActionState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "RunId": {
+      "description": "Strongly-typed Run identifier.",
+      "type": "string"
+    },
+    "RunInterruptParams": {
+      "properties": {
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "RunInterruptResult": {
+      "properties": {
+        "interrupted": {
+          "type": "boolean"
+        },
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "interrupted"
+      ],
+      "type": "object"
+    },
+    "RunRespondApprovalParams": {
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/ApprovalDecision"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requestId": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "decision",
+        "requestId"
+      ],
+      "type": "object"
+    },
+    "RunRespondApprovalResult": {
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/RequestActionState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "RunStartParams": {
+      "properties": {
+        "commandId": {
+          "$ref": "#/$defs/CommandId"
+        },
+        "instanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "modelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissionMode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "planMode": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "commandId",
+        "text",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "RunStartResult": {
+      "properties": {
+        "receipt": {
+          "$ref": "#/$defs/CommandReceipt"
+        },
+        "runId": {
+          "$ref": "#/$defs/RunId"
+        },
+        "status": {
+          "$ref": "#/$defs/RunStatus"
+        }
+      },
+      "required": [
+        "receipt",
+        "runId",
+        "status"
+      ],
+      "type": "object"
+    },
+    "RunStatus": {
+      "description": "Detailed lifecycle status of a single agent run.",
+      "enum": [
+        "queued",
+        "running",
+        "waiting-approval",
+        "waiting-input",
+        "completed",
+        "failed",
+        "interrupted"
+      ],
+      "type": "string"
+    },
+    "RunSummary": {
+      "description": "Active or completed agent run metadata.",
+      "properties": {
+        "checkpointId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckpointId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "completedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "errorCode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ErrorCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "errorMessage": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/RunId"
+        },
+        "startedAt": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/RunStatus"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "id",
+        "startedAt",
+        "status",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadChangedParams": {
+      "properties": {
+        "thread": {
+          "$ref": "#/$defs/ThreadSummary"
+        }
+      },
+      "required": [
+        "thread"
+      ],
+      "type": "object"
+    },
+    "ThreadCreateParams": {
+      "properties": {
+        "commandId": {
+          "$ref": "#/$defs/CommandId"
+        },
+        "instanceId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissionMode": {
+          "$ref": "#/$defs/PermissionMode"
+        },
+        "planMode": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "commandId",
+        "instanceId",
+        "permissionMode",
+        "projectId",
+        "text"
+      ],
+      "type": "object"
+    },
+    "ThreadCreateResult": {
+      "properties": {
+        "receipt": {
+          "$ref": "#/$defs/CommandReceipt"
+        },
+        "runId": {
+          "$ref": "#/$defs/RunId"
+        },
+        "thread": {
+          "$ref": "#/$defs/ThreadSummary"
+        }
+      },
+      "required": [
+        "receipt",
+        "runId",
+        "thread"
+      ],
+      "type": "object"
+    },
+    "ThreadDeltaParams": {
+      "properties": {
+        "delta": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/DeltaKind"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runId": {
+          "$ref": "#/$defs/RunId"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "toolId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "delta",
+        "kind",
+        "revision",
+        "runId",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadDraftOptionsResult": {
+      "properties": {
+        "defaultInstanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instances": {
+          "items": {
+            "$ref": "#/$defs/AgentInstanceOption"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "instances"
+      ],
+      "type": "object"
+    },
+    "ThreadEvent": {
+      "description": "Append-only thread timeline event paginated strictly by monotonic `seq`.",
+      "properties": {
+        "createdAt": {
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/ThreadEventPayload"
+        },
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "createdAt",
+        "payload",
+        "seq",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadEventParams": {
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/ThreadEvent"
+        }
+      },
+      "required": [
+        "event"
+      ],
+      "type": "object"
+    },
+    "ThreadEventPayload": {
+      "description": "Tagged union of all canonical thread timeline event payloads.",
+      "oneOf": [
+        {
+          "properties": {
+            "agentId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "instanceId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "run-queued",
+              "type": "string"
+            },
+            "modelId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "agentId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "instanceId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "run-started",
+              "type": "string"
+            },
+            "modelId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "checkpointId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CheckpointId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "run-completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "errorCode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ErrorCode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "run-failed",
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "run-interrupted",
+              "type": "string"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "message-user",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "message-assistant",
+              "type": "string"
+            },
+            "parentToolUseId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "reasoning",
+              "type": "string"
+            },
+            "parentToolUseId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "input": true,
+            "kind": {
+              "const": "tool-started",
+              "type": "string"
+            },
+            "parentToolUseId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "toolId": {
+              "type": "string"
+            },
+            "toolName": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "toolId",
+            "toolName"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "isError": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "tool-completed",
+              "type": "string"
+            },
+            "output": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "parentToolUseId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "toolId": {
+              "type": "string"
+            },
+            "toolName": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "isError",
+            "kind",
+            "toolId",
+            "toolName"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "subagent-started",
+              "type": "string"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "prompt": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "toolId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "toolId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "isError": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "subagent-completed",
+              "type": "string"
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "toolId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "isError",
+            "kind",
+            "toolId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "plan-updated",
+              "type": "string"
+            },
+            "steps": {
+              "items": {
+                "$ref": "#/$defs/PlanStep"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "steps"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "approval": {
+              "$ref": "#/$defs/ApprovalPayload"
+            },
+            "kind": {
+              "const": "approval-requested",
+              "type": "string"
+            },
+            "requestId": {
+              "$ref": "#/$defs/RequestId"
+            }
+          },
+          "required": [
+            "approval",
+            "kind",
+            "requestId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "decision": {
+              "$ref": "#/$defs/ApprovalDecision"
+            },
+            "kind": {
+              "const": "approval-resolved",
+              "type": "string"
+            },
+            "requestId": {
+              "$ref": "#/$defs/RequestId"
+            }
+          },
+          "required": [
+            "decision",
+            "kind",
+            "requestId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "question-requested",
+              "type": "string"
+            },
+            "questions": {
+              "items": {
+                "$ref": "#/$defs/QuestionItem"
+              },
+              "type": "array"
+            },
+            "requestId": {
+              "$ref": "#/$defs/RequestId"
+            }
+          },
+          "required": [
+            "kind",
+            "questions",
+            "requestId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "answers": {
+              "items": {
+                "$ref": "#/$defs/QuestionAnswer"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "question-answered",
+              "type": "string"
+            },
+            "requestId": {
+              "$ref": "#/$defs/RequestId"
+            }
+          },
+          "required": [
+            "answers",
+            "kind",
+            "requestId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "checkpointId": {
+              "$ref": "#/$defs/CheckpointId"
+            },
+            "kind": {
+              "const": "checkpoint-created",
+              "type": "string"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "phase": {
+              "$ref": "#/$defs/CheckpointPhase"
+            }
+          },
+          "required": [
+            "checkpointId",
+            "kind",
+            "phase"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "notice",
+              "type": "string"
+            },
+            "level": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NoticeLevel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Forward-compatible fallback for unrecognized event kinds sent by newer hosts.",
+          "properties": {
+            "kind": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ThreadEventsParams": {
+      "properties": {
+        "afterSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "beforeSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadEventsResult": {
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/$defs/ThreadEvent"
+          },
+          "type": "array"
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "latestSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "events",
+        "hasMore",
+        "latestSeq"
+      ],
+      "type": "object"
+    },
+    "ThreadId": {
+      "description": "Strongly-typed Thread identifier.",
+      "type": "string"
+    },
+    "ThreadListParams": {
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "includeArchived": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ThreadListResult": {
+      "properties": {
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threads": {
+          "items": {
+            "$ref": "#/$defs/ThreadSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "threads"
+      ],
+      "type": "object"
+    },
+    "ThreadStatus": {
+      "description": "High-level lifecycle status of a thread.",
+      "enum": [
+        "idle",
+        "queued",
+        "running",
+        "waiting-approval",
+        "completed",
+        "failed",
+        "interrupted"
+      ],
+      "type": "string"
+    },
+    "ThreadSubscribeParams": {
+      "properties": {
+        "afterSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadSubscribeResult": {
+      "properties": {
+        "activeRun": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "events": {
+          "items": {
+            "$ref": "#/$defs/ThreadEvent"
+          },
+          "type": "array"
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "latestSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "events",
+        "hasMore",
+        "latestSeq"
+      ],
+      "type": "object"
+    },
+    "ThreadSummary": {
+      "description": "Unified thread summary shared across Desktop and Mobile.",
+      "properties": {
+        "archived": {
+          "type": "boolean"
+        },
+        "defaultAgentId": {
+          "type": "string"
+        },
+        "defaultInstanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hostId": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "lastAgentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastModelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastRunId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "latestSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pendingKind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PendingRequestKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "permissionMode": {
+          "$ref": "#/$defs/PermissionMode"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "planMode": {
+          "type": "boolean"
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "readSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/ThreadStatus"
+        },
+        "title": {
+          "type": "string"
+        },
+        "unread": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string"
+        },
+        "worktreeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorktreeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "archived",
+        "defaultAgentId",
+        "hostId",
+        "id",
+        "latestSeq",
+        "permissionMode",
+        "pinned",
+        "planMode",
+        "projectId",
+        "readSeq",
+        "status",
+        "title",
+        "unread",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "ThreadUnsubscribeParams": {
+      "properties": {
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadUnsubscribeResult": {
+      "properties": {
+        "unsubscribed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "unsubscribed"
+      ],
+      "type": "object"
+    },
+    "ThreadUpdateParams": {
+      "properties": {
+        "archived": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "pinned": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "readSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadUpdateResult": {
+      "properties": {
+        "thread": {
+          "$ref": "#/$defs/ThreadSummary"
+        }
+      },
+      "required": [
+        "thread"
+      ],
+      "type": "object"
+    },
+    "TransportChannel": {
+      "description": "Underlying transport channel over which a peer connects to a Host.",
+      "enum": [
+        "relay",
+        "lan"
+      ],
+      "type": "string"
+    },
+    "WorktreeCreateParams": {
+      "properties": {
+        "baseRef": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "branch": {
+          "type": "string"
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "threadId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "branch",
+        "projectId"
+      ],
+      "type": "object"
+    },
+    "WorktreeCreateResult": {
+      "properties": {
+        "worktree": {
+          "$ref": "#/$defs/WorktreeSummary"
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "WorktreeId": {
+      "description": "Strongly-typed session workspace Worktree identifier.",
+      "type": "string"
+    },
+    "WorktreeListParams": {
+      "properties": {
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        }
+      },
+      "required": [
+        "projectId"
+      ],
+      "type": "object"
+    },
+    "WorktreeListResult": {
+      "properties": {
+        "worktrees": {
+          "items": {
+            "$ref": "#/$defs/WorktreeSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "worktrees"
+      ],
+      "type": "object"
+    },
+    "WorktreeRemoveParams": {
+      "properties": {
+        "force": {
+          "default": false,
+          "type": "boolean"
+        },
+        "worktreeId": {
+          "$ref": "#/$defs/WorktreeId"
+        }
+      },
+      "required": [
+        "worktreeId"
+      ],
+      "type": "object"
+    },
+    "WorktreeRemoveResult": {
+      "properties": {
+        "removed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "removed"
+      ],
+      "type": "object"
+    },
+    "WorktreeStatus": {
+      "description": "Status of a session workspace Git worktree.",
+      "enum": [
+        "active",
+        "deleted"
+      ],
+      "type": "string"
+    },
+    "WorktreeSummary": {
+      "description": "Session workspace Git worktree summary.",
+      "properties": {
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "external": {
+          "type": "boolean"
+        },
+        "id": {
+          "$ref": "#/$defs/WorktreeId"
+        },
+        "path": {
+          "type": "string"
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "removedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/WorktreeStatus"
+        },
+        "threadId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "createdAt",
+        "external",
+        "id",
+        "path",
+        "projectId",
+        "status"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://pigcode.dev/schemas/protocol-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Canonical Pigcode v1 protocol JSON Schema (Draft 2020-12, forward-compatible).",
+  "properties": {
+    "adminError": {
+      "$ref": "#/$defs/AdminError"
+    },
+    "adminErrorCode": {
+      "$ref": "#/$defs/AdminErrorCode"
+    },
+    "adminRequest": {
+      "$ref": "#/$defs/AdminRequest"
+    },
+    "adminResponse": {
+      "$ref": "#/$defs/AdminResponse"
+    },
+    "agentConfigureParams": {
+      "$ref": "#/$defs/AgentConfigureParams"
+    },
+    "agentConfigureResult": {
+      "$ref": "#/$defs/AgentConfigureResult"
+    },
+    "agentInstanceOption": {
+      "$ref": "#/$defs/AgentInstanceOption"
+    },
+    "agentListResult": {
+      "$ref": "#/$defs/AgentListResult"
+    },
+    "agentModelOption": {
+      "$ref": "#/$defs/AgentModelOption"
+    },
+    "approvalDecision": {
+      "$ref": "#/$defs/ApprovalDecision"
+    },
+    "approvalPayload": {
+      "$ref": "#/$defs/ApprovalPayload"
+    },
+    "checkpointCreateParams": {
+      "$ref": "#/$defs/CheckpointCreateParams"
+    },
+    "checkpointCreateResult": {
+      "$ref": "#/$defs/CheckpointCreateResult"
+    },
+    "checkpointDiffParams": {
+      "$ref": "#/$defs/CheckpointDiffParams"
+    },
+    "checkpointDiffResult": {
+      "$ref": "#/$defs/CheckpointDiffResult"
+    },
+    "checkpointId": {
+      "$ref": "#/$defs/CheckpointId"
+    },
+    "checkpointListParams": {
+      "$ref": "#/$defs/CheckpointListParams"
+    },
+    "checkpointListResult": {
+      "$ref": "#/$defs/CheckpointListResult"
+    },
+    "checkpointPhase": {
+      "$ref": "#/$defs/CheckpointPhase"
+    },
+    "checkpointRestoreParams": {
+      "$ref": "#/$defs/CheckpointRestoreParams"
+    },
+    "checkpointRestoreResult": {
+      "$ref": "#/$defs/CheckpointRestoreResult"
+    },
+    "checkpointSummary": {
+      "$ref": "#/$defs/CheckpointSummary"
+    },
+    "commandId": {
+      "$ref": "#/$defs/CommandId"
+    },
+    "commandReceipt": {
+      "$ref": "#/$defs/CommandReceipt"
+    },
+    "commandReceiptParams": {
+      "$ref": "#/$defs/CommandReceiptParams"
+    },
+    "commandReceiptResult": {
+      "$ref": "#/$defs/CommandReceiptResult"
+    },
+    "deltaKind": {
+      "$ref": "#/$defs/DeltaKind"
+    },
+    "desktopPairPayload": {
+      "$ref": "#/$defs/DesktopPairPayload"
+    },
+    "deviceId": {
+      "$ref": "#/$defs/DeviceId"
+    },
+    "devicePlatform": {
+      "$ref": "#/$defs/DevicePlatform"
+    },
+    "deviceRole": {
+      "$ref": "#/$defs/DeviceRole"
+    },
+    "deviceSummary": {
+      "$ref": "#/$defs/DeviceSummary"
+    },
+    "devicesListResult": {
+      "$ref": "#/$defs/DevicesListResult"
+    },
+    "devicesRevokeParams": {
+      "$ref": "#/$defs/DevicesRevokeParams"
+    },
+    "devicesRevokeResult": {
+      "$ref": "#/$defs/DevicesRevokeResult"
+    },
+    "errorCode": {
+      "$ref": "#/$defs/ErrorCode"
+    },
+    "handshakeControlFrame": {
+      "$ref": "#/$defs/HandshakeControlFrame"
+    },
+    "handshakeStage": {
+      "$ref": "#/$defs/HandshakeStage"
+    },
+    "hostEvent": {
+      "$ref": "#/$defs/HostEvent"
+    },
+    "hostId": {
+      "$ref": "#/$defs/HostId"
+    },
+    "hostLockRecord": {
+      "$ref": "#/$defs/HostLockRecord"
+    },
+    "hostSetNameParams": {
+      "$ref": "#/$defs/HostSetNameParams"
+    },
+    "hostSetNameResult": {
+      "$ref": "#/$defs/HostSetNameResult"
+    },
+    "hostStatusResult": {
+      "$ref": "#/$defs/HostStatusResult"
+    },
+    "hostStopParams": {
+      "$ref": "#/$defs/HostStopParams"
+    },
+    "hostStopResult": {
+      "$ref": "#/$defs/HostStopResult"
+    },
+    "hostSummary": {
+      "$ref": "#/$defs/HostSummary"
+    },
+    "mobilePairPayload": {
+      "$ref": "#/$defs/MobilePairPayload"
+    },
+    "noiseMsg0Payload": {
+      "$ref": "#/$defs/NoiseMsg0Payload"
+    },
+    "noiseMsg1Payload": {
+      "$ref": "#/$defs/NoiseMsg1Payload"
+    },
+    "noticeLevel": {
+      "$ref": "#/$defs/NoticeLevel"
+    },
+    "pairingCancelParams": {
+      "$ref": "#/$defs/PairingCancelParams"
+    },
+    "pairingCancelResult": {
+      "$ref": "#/$defs/PairingCancelResult"
+    },
+    "pairingConfirmParams": {
+      "$ref": "#/$defs/PairingConfirmParams"
+    },
+    "pairingConfirmResult": {
+      "$ref": "#/$defs/PairingConfirmResult"
+    },
+    "pairingStartParams": {
+      "$ref": "#/$defs/PairingStartParams"
+    },
+    "pairingStartResult": {
+      "$ref": "#/$defs/PairingStartResult"
+    },
+    "pairingViewResult": {
+      "$ref": "#/$defs/PairingViewResult"
+    },
+    "pendingRequestKind": {
+      "$ref": "#/$defs/PendingRequestKind"
+    },
+    "pendingRequestView": {
+      "$ref": "#/$defs/PendingRequestView"
+    },
+    "permissionMode": {
+      "$ref": "#/$defs/PermissionMode"
+    },
+    "planStep": {
+      "$ref": "#/$defs/PlanStep"
+    },
+    "planStepStatus": {
+      "$ref": "#/$defs/PlanStepStatus"
+    },
+    "projectAddParams": {
+      "$ref": "#/$defs/ProjectAddParams"
+    },
+    "projectAddResult": {
+      "$ref": "#/$defs/ProjectAddResult"
+    },
+    "projectChangedParams": {
+      "$ref": "#/$defs/ProjectChangedParams"
+    },
+    "projectId": {
+      "$ref": "#/$defs/ProjectId"
+    },
+    "projectListParams": {
+      "$ref": "#/$defs/ProjectListParams"
+    },
+    "projectListResult": {
+      "$ref": "#/$defs/ProjectListResult"
+    },
+    "projectRemoveParams": {
+      "$ref": "#/$defs/ProjectRemoveParams"
+    },
+    "projectRemoveResult": {
+      "$ref": "#/$defs/ProjectRemoveResult"
+    },
+    "projectSummary": {
+      "$ref": "#/$defs/ProjectSummary"
+    },
+    "questionAnswer": {
+      "$ref": "#/$defs/QuestionAnswer"
+    },
+    "questionItem": {
+      "$ref": "#/$defs/QuestionItem"
+    },
+    "questionOption": {
+      "$ref": "#/$defs/QuestionOption"
+    },
+    "relayAcknowledgeParams": {
+      "$ref": "#/$defs/RelayAcknowledgeParams"
+    },
+    "relayAcknowledgeResult": {
+      "$ref": "#/$defs/RelayAcknowledgeResult"
+    },
+    "relayApnsEnvironment": {
+      "$ref": "#/$defs/RelayApnsEnvironment"
+    },
+    "relayApnsExtension": {
+      "$ref": "#/$defs/RelayApnsExtension"
+    },
+    "relayClearResult": {
+      "$ref": "#/$defs/RelayClearResult"
+    },
+    "relayControlFrame": {
+      "$ref": "#/$defs/RelayControlFrame"
+    },
+    "relayExtensions": {
+      "$ref": "#/$defs/RelayExtensions"
+    },
+    "relayHealthResponse": {
+      "$ref": "#/$defs/RelayHealthResponse"
+    },
+    "relayHostLifecycleState": {
+      "$ref": "#/$defs/RelayHostLifecycleState"
+    },
+    "relayHostStatusState": {
+      "$ref": "#/$defs/RelayHostStatusState"
+    },
+    "relayProbeStatus": {
+      "$ref": "#/$defs/RelayProbeStatus"
+    },
+    "relayPushStatus": {
+      "$ref": "#/$defs/RelayPushStatus"
+    },
+    "relayResultStatus": {
+      "$ref": "#/$defs/RelayResultStatus"
+    },
+    "relayTestAndSaveParams": {
+      "$ref": "#/$defs/RelayTestAndSaveParams"
+    },
+    "relayTestAndSaveResult": {
+      "$ref": "#/$defs/RelayTestAndSaveResult"
+    },
+    "relayViewResult": {
+      "$ref": "#/$defs/RelayViewResult"
+    },
+    "requestActionState": {
+      "$ref": "#/$defs/RequestActionState"
+    },
+    "requestDetailsParams": {
+      "$ref": "#/$defs/RequestDetailsParams"
+    },
+    "requestDetailsResult": {
+      "$ref": "#/$defs/RequestDetailsResult"
+    },
+    "requestId": {
+      "$ref": "#/$defs/RequestId"
+    },
+    "requestPendingParams": {
+      "$ref": "#/$defs/RequestPendingParams"
+    },
+    "requestResolvedParams": {
+      "$ref": "#/$defs/RequestResolvedParams"
+    },
+    "rpcError": {
+      "$ref": "#/$defs/RpcError"
+    },
+    "rpcFailure": {
+      "$ref": "#/$defs/RpcFailure"
+    },
+    "rpcMessage": {
+      "$ref": "#/$defs/RpcMessage"
+    },
+    "rpcNotification": {
+      "$ref": "#/$defs/RpcNotification"
+    },
+    "rpcRequest": {
+      "$ref": "#/$defs/RpcRequest"
+    },
+    "rpcSuccess": {
+      "$ref": "#/$defs/RpcSuccess"
+    },
+    "runAnswerQuestionParams": {
+      "$ref": "#/$defs/RunAnswerQuestionParams"
+    },
+    "runAnswerQuestionResult": {
+      "$ref": "#/$defs/RunAnswerQuestionResult"
+    },
+    "runId": {
+      "$ref": "#/$defs/RunId"
+    },
+    "runInterruptParams": {
+      "$ref": "#/$defs/RunInterruptParams"
+    },
+    "runInterruptResult": {
+      "$ref": "#/$defs/RunInterruptResult"
+    },
+    "runRespondApprovalParams": {
+      "$ref": "#/$defs/RunRespondApprovalParams"
+    },
+    "runRespondApprovalResult": {
+      "$ref": "#/$defs/RunRespondApprovalResult"
+    },
+    "runStartParams": {
+      "$ref": "#/$defs/RunStartParams"
+    },
+    "runStartResult": {
+      "$ref": "#/$defs/RunStartResult"
+    },
+    "runStatus": {
+      "$ref": "#/$defs/RunStatus"
+    },
+    "runSummary": {
+      "$ref": "#/$defs/RunSummary"
+    },
+    "threadChangedParams": {
+      "$ref": "#/$defs/ThreadChangedParams"
+    },
+    "threadCreateParams": {
+      "$ref": "#/$defs/ThreadCreateParams"
+    },
+    "threadCreateResult": {
+      "$ref": "#/$defs/ThreadCreateResult"
+    },
+    "threadDeltaParams": {
+      "$ref": "#/$defs/ThreadDeltaParams"
+    },
+    "threadDraftOptionsResult": {
+      "$ref": "#/$defs/ThreadDraftOptionsResult"
+    },
+    "threadEvent": {
+      "$ref": "#/$defs/ThreadEvent"
+    },
+    "threadEventParams": {
+      "$ref": "#/$defs/ThreadEventParams"
+    },
+    "threadEventPayload": {
+      "$ref": "#/$defs/ThreadEventPayload"
+    },
+    "threadEventsParams": {
+      "$ref": "#/$defs/ThreadEventsParams"
+    },
+    "threadEventsResult": {
+      "$ref": "#/$defs/ThreadEventsResult"
+    },
+    "threadId": {
+      "$ref": "#/$defs/ThreadId"
+    },
+    "threadListParams": {
+      "$ref": "#/$defs/ThreadListParams"
+    },
+    "threadListResult": {
+      "$ref": "#/$defs/ThreadListResult"
+    },
+    "threadStatus": {
+      "$ref": "#/$defs/ThreadStatus"
+    },
+    "threadSubscribeParams": {
+      "$ref": "#/$defs/ThreadSubscribeParams"
+    },
+    "threadSubscribeResult": {
+      "$ref": "#/$defs/ThreadSubscribeResult"
+    },
+    "threadSummary": {
+      "$ref": "#/$defs/ThreadSummary"
+    },
+    "threadUnsubscribeParams": {
+      "$ref": "#/$defs/ThreadUnsubscribeParams"
+    },
+    "threadUnsubscribeResult": {
+      "$ref": "#/$defs/ThreadUnsubscribeResult"
+    },
+    "threadUpdateParams": {
+      "$ref": "#/$defs/ThreadUpdateParams"
+    },
+    "threadUpdateResult": {
+      "$ref": "#/$defs/ThreadUpdateResult"
+    },
+    "transportChannel": {
+      "$ref": "#/$defs/TransportChannel"
+    },
+    "worktreeCreateParams": {
+      "$ref": "#/$defs/WorktreeCreateParams"
+    },
+    "worktreeCreateResult": {
+      "$ref": "#/$defs/WorktreeCreateResult"
+    },
+    "worktreeId": {
+      "$ref": "#/$defs/WorktreeId"
+    },
+    "worktreeListParams": {
+      "$ref": "#/$defs/WorktreeListParams"
+    },
+    "worktreeListResult": {
+      "$ref": "#/$defs/WorktreeListResult"
+    },
+    "worktreeRemoveParams": {
+      "$ref": "#/$defs/WorktreeRemoveParams"
+    },
+    "worktreeRemoveResult": {
+      "$ref": "#/$defs/WorktreeRemoveResult"
+    },
+    "worktreeStatus": {
+      "$ref": "#/$defs/WorktreeStatus"
+    },
+    "worktreeSummary": {
+      "$ref": "#/$defs/WorktreeSummary"
+    }
+  },
+  "required": [
+    "adminError",
+    "adminErrorCode",
+    "adminRequest",
+    "adminResponse",
+    "agentConfigureParams",
+    "agentConfigureResult",
+    "agentInstanceOption",
+    "agentListResult",
+    "agentModelOption",
+    "approvalDecision",
+    "approvalPayload",
+    "checkpointCreateParams",
+    "checkpointCreateResult",
+    "checkpointDiffParams",
+    "checkpointDiffResult",
+    "checkpointId",
+    "checkpointListParams",
+    "checkpointListResult",
+    "checkpointPhase",
+    "checkpointRestoreParams",
+    "checkpointRestoreResult",
+    "checkpointSummary",
+    "commandId",
+    "commandReceipt",
+    "commandReceiptParams",
+    "commandReceiptResult",
+    "deltaKind",
+    "desktopPairPayload",
+    "deviceId",
+    "devicePlatform",
+    "deviceRole",
+    "deviceSummary",
+    "devicesListResult",
+    "devicesRevokeParams",
+    "devicesRevokeResult",
+    "errorCode",
+    "handshakeControlFrame",
+    "handshakeStage",
+    "hostEvent",
+    "hostId",
+    "hostLockRecord",
+    "hostSetNameParams",
+    "hostSetNameResult",
+    "hostStatusResult",
+    "hostStopParams",
+    "hostStopResult",
+    "hostSummary",
+    "mobilePairPayload",
+    "noiseMsg0Payload",
+    "noiseMsg1Payload",
+    "noticeLevel",
+    "pairingCancelParams",
+    "pairingCancelResult",
+    "pairingConfirmParams",
+    "pairingConfirmResult",
+    "pairingStartParams",
+    "pairingStartResult",
+    "pairingViewResult",
+    "pendingRequestKind",
+    "pendingRequestView",
+    "permissionMode",
+    "planStep",
+    "planStepStatus",
+    "projectAddParams",
+    "projectAddResult",
+    "projectChangedParams",
+    "projectId",
+    "projectListParams",
+    "projectListResult",
+    "projectRemoveParams",
+    "projectRemoveResult",
+    "projectSummary",
+    "questionAnswer",
+    "questionItem",
+    "questionOption",
+    "relayAcknowledgeParams",
+    "relayAcknowledgeResult",
+    "relayApnsEnvironment",
+    "relayApnsExtension",
+    "relayClearResult",
+    "relayControlFrame",
+    "relayExtensions",
+    "relayHealthResponse",
+    "relayHostLifecycleState",
+    "relayHostStatusState",
+    "relayProbeStatus",
+    "relayPushStatus",
+    "relayResultStatus",
+    "relayTestAndSaveParams",
+    "relayTestAndSaveResult",
+    "relayViewResult",
+    "requestActionState",
+    "requestDetailsParams",
+    "requestDetailsResult",
+    "requestId",
+    "requestPendingParams",
+    "requestResolvedParams",
+    "rpcError",
+    "rpcFailure",
+    "rpcMessage",
+    "rpcNotification",
+    "rpcRequest",
+    "rpcSuccess",
+    "runAnswerQuestionParams",
+    "runAnswerQuestionResult",
+    "runId",
+    "runInterruptParams",
+    "runInterruptResult",
+    "runRespondApprovalParams",
+    "runRespondApprovalResult",
+    "runStartParams",
+    "runStartResult",
+    "runStatus",
+    "runSummary",
+    "threadChangedParams",
+    "threadCreateParams",
+    "threadCreateResult",
+    "threadDeltaParams",
+    "threadDraftOptionsResult",
+    "threadEvent",
+    "threadEventParams",
+    "threadEventPayload",
+    "threadEventsParams",
+    "threadEventsResult",
+    "threadId",
+    "threadListParams",
+    "threadListResult",
+    "threadStatus",
+    "threadSubscribeParams",
+    "threadSubscribeResult",
+    "threadSummary",
+    "threadUnsubscribeParams",
+    "threadUnsubscribeResult",
+    "threadUpdateParams",
+    "threadUpdateResult",
+    "transportChannel",
+    "worktreeCreateParams",
+    "worktreeCreateResult",
+    "worktreeId",
+    "worktreeListParams",
+    "worktreeListResult",
+    "worktreeRemoveParams",
+    "worktreeRemoveResult",
+    "worktreeStatus",
+    "worktreeSummary"
+  ],
+  "title": "PigcodeProtocolV1",
+  "type": "object",
+  "x-protocolVersion": 1
+}

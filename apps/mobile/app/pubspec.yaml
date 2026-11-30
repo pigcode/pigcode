@@ -1,0 +1,28 @@
+name: pigcode_mobile
+description: Pigcode Mobile companion app for Flutter.
+version: 0.1.0
+publish_to: none
+resolution: workspace
+
+environment:
+  sdk: ^3.12.0
+  flutter: '>=3.44.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_riverpod: ^2.6.1
+  flutter_secure_storage: ^9.2.4
+  gpt_markdown: ^1.1.2
+  mobile_scanner: ^7.0.1
+  pigcode_protocol_dart: ^0.1.0
+  pigcode_transport: ^0.1.0
+  uuid: ^4.5.1
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

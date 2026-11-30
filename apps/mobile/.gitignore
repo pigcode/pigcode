@@ -1,0 +1,25 @@
+# Dart / Flutter workspace artifacts
+.dart_tool/
+.packages
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+coverage/
+
+# IDE & OS metadata
+.DS_Store
+.idea/
+*.iml
+*.ipr
+*.iws
+*.log
+
+# Platform build outputs
+app/ios/Flutter/ephemeral/
+app/ios/Pods/
+app/ios/.symlinks/
+app/android/.gradle/
+app/android/local.properties
+app/android/app/debug/
+app/android/app/profile/
+app/android/app/release/

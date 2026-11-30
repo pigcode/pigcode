@@ -1,0 +1,11 @@
+name: pigcode_mobile_workspace
+description: Pigcode Mobile Dart 3.12 and Flutter 3.44 workspace root.
+publish_to: none
+
+environment:
+  sdk: ^3.12.0
+
+workspace:
+  - packages/pigcode_protocol_dart
+  - packages/pigcode_transport
+  - app
