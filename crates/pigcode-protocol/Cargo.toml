@@ -6,10 +6,27 @@ license.workspace = true
 repository.workspace = true
 description = "Canonical RPC, event stream, and Noise frame contract for Pigcode."
 
+[[bin]]
+name = "export_schema"
+path = "src/bin/export_schema.rs"
+
 [dependencies]
+base64 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+snow = { workspace = true }
+subtle = { workspace = true }
 thiserror = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

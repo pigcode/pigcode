@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use pigcode_client::ClientStore;
 use pigcode_host::{HostConfig, HostRuntime};
-use pigcode_protocol::{HostEvent, ThreadId, ThreadStatus, ThreadSummary};
+use pigcode_protocol::{
+    HostEvent, PermissionMode, ProjectId, ThreadId, ThreadStatus, ThreadSummary,
+};
 use rune::{App, AppSpec, Color, Cx, El, Ime, SystemMaterial, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Divider, Kit, Switch};
 
@@ -28,13 +30,28 @@ impl Default for DesktopState {
         let host_summary = host.summary();
         let mut store = ClientStore::new();
         store.register_host(host_summary.clone());
-        store.apply_event(HostEvent::ThreadUpserted {
+        store.apply_event(HostEvent::ThreadChanged {
             thread: ThreadSummary {
                 id: ThreadId("th_gate_poc".into()),
                 host_id: host_summary.id,
+                project_id: ProjectId("proj_local".into()),
                 title: "M0 门禁：IME + PTY 终端".into(),
                 status: ThreadStatus::Running,
+                pinned: false,
+                archived: false,
                 unread: false,
+                read_seq: 0,
+                latest_seq: 0,
+                default_agent_id: "claude".into(),
+                default_instance_id: None,
+                last_agent_id: None,
+                last_model_id: None,
+                permission_mode: PermissionMode::FullAccess,
+                plan_mode: false,
+                last_run_id: None,
+                worktree_id: None,
+                pending_kind: None,
+                updated_at: "2026-11-30T00:00:00Z".into(),
             },
         });
         Self {

@@ -1,25 +1,21 @@
 //! Headless Pigcode host kernel.
 
+pub mod admin_socket;
+pub mod agents;
+pub mod config;
+pub mod crypto;
+pub mod git;
+pub mod lock;
+pub mod rpc;
+pub mod settings;
+pub mod storage;
+pub mod transport;
+
+pub use config::HostConfig;
+
 use std::path::PathBuf;
 
-use pigcode_protocol::{HostId, HostSummary, PROTOCOL_VERSION};
-
-#[derive(Debug, Clone)]
-pub struct HostConfig {
-    pub host_id: HostId,
-    pub display_name: String,
-    pub profile_dir: PathBuf,
-}
-
-impl HostConfig {
-    pub fn local_default() -> Self {
-        Self {
-            host_id: HostId("local".into()),
-            display_name: "Local Host".into(),
-            profile_dir: PathBuf::from(".pigcode"),
-        }
-    }
-}
+use pigcode_protocol::{HostSummary, PROTOCOL_VERSION};
 
 #[derive(Debug, Clone)]
 pub struct HostRuntime {
@@ -48,6 +44,7 @@ impl HostRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pigcode_protocol::HostId;
 
     #[test]
     fn default_host_reports_current_protocol_version() {

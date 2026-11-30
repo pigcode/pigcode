@@ -1,0 +1,740 @@
+//! Canonical JSON-RPC 2.0 method names, role authorization, and request/response/notification payloads.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::domain::{
+    AgentInstanceOption, ApprovalDecision, CheckpointId, CheckpointSummary, CommandId,
+    CommandReceipt, DeltaKind, DeviceId, DeviceRole, DeviceSummary, HostId, PendingRequestView,
+    PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestActionState, RequestId,
+    RunId, RunStatus, RunSummary, ThreadEvent, ThreadId, ThreadSummary, WorktreeId,
+    WorktreeSummary,
+};
+use crate::pairing::HandshakeStage;
+use crate::rpc::ErrorCode;
+
+/// Method names shared by both Desktop and Mobile clients.
+pub mod shared {
+    pub const HOST_STATUS: &str = "host.status";
+    pub const RELAY_ACKNOWLEDGE: &str = "relay.acknowledge";
+    pub const PROJECT_LIST: &str = "project.list";
+    pub const THREAD_LIST: &str = "thread.list";
+    pub const THREAD_DRAFT_OPTIONS: &str = "thread.draftOptions";
+    pub const THREAD_CREATE: &str = "thread.create";
+    pub const THREAD_UPDATE: &str = "thread.update";
+    pub const THREAD_SUBSCRIBE: &str = "thread.subscribe";
+    pub const THREAD_UNSUBSCRIBE: &str = "thread.unsubscribe";
+    pub const THREAD_EVENTS: &str = "thread.events";
+    pub const RUN_START: &str = "run.start";
+    pub const RUN_INTERRUPT: &str = "run.interrupt";
+    pub const COMMAND_RECEIPT: &str = "command.receipt";
+    pub const REQUEST_DETAILS: &str = "request.details";
+    pub const RUN_RESPOND_APPROVAL: &str = "run.respondApproval";
+    pub const RUN_ANSWER_QUESTION: &str = "run.answerQuestion";
+}
+
+/// Real-time server-to-client JSON-RPC notification method names.
+pub mod notifications {
+    pub const PROJECT_CHANGED: &str = "project.changed";
+    pub const THREAD_CHANGED: &str = "thread.changed";
+    pub const THREAD_EVENT: &str = "thread.event";
+    pub const THREAD_DELTA: &str = "thread.delta";
+    pub const REQUEST_PENDING: &str = "request.pending";
+    pub const REQUEST_RESOLVED: &str = "request.resolved";
+}
+
+/// Desktop-only full-control method names (strictly rejected with `FORBIDDEN` for Mobile).
+pub mod desktop_only {
+    pub const PROJECT_ADD: &str = "project.add";
+    pub const PROJECT_REMOVE: &str = "project.remove";
+    pub const WORKTREE_LIST: &str = "worktree.list";
+    pub const WORKTREE_CREATE: &str = "worktree.create";
+    pub const WORKTREE_REMOVE: &str = "worktree.remove";
+    pub const CHECKPOINT_LIST: &str = "checkpoint.list";
+    pub const CHECKPOINT_CREATE: &str = "checkpoint.create";
+    pub const CHECKPOINT_DIFF: &str = "checkpoint.diff";
+    pub const CHECKPOINT_RESTORE: &str = "checkpoint.restore";
+    pub const RELAY_VIEW: &str = "relay.view";
+    pub const RELAY_TEST_AND_SAVE: &str = "relay.testAndSave";
+    pub const RELAY_CLEAR: &str = "relay.clear";
+    pub const PAIRING_VIEW: &str = "pairing.view";
+    pub const PAIRING_START: &str = "pairing.start";
+    pub const PAIRING_CONFIRM: &str = "pairing.confirm";
+    pub const PAIRING_CANCEL: &str = "pairing.cancel";
+    pub const DEVICES_LIST: &str = "devices.list";
+    pub const DEVICES_REVOKE: &str = "devices.revoke";
+    pub const HOST_SET_NAME: &str = "host.setName";
+    pub const AGENT_LIST: &str = "agent.list";
+    pub const AGENT_CONFIGURE: &str = "agent.configure";
+}
+
+/// Explicit Mobile RPC allowlist. Any Desktop-only method is rejected with [`ErrorCode::Forbidden`].
+pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
+    shared::HOST_STATUS,
+    shared::RELAY_ACKNOWLEDGE,
+    shared::PROJECT_LIST,
+    shared::THREAD_LIST,
+    shared::THREAD_DRAFT_OPTIONS,
+    shared::THREAD_CREATE,
+    shared::THREAD_UPDATE,
+    shared::THREAD_SUBSCRIBE,
+    shared::THREAD_UNSUBSCRIBE,
+    shared::THREAD_EVENTS,
+    shared::RUN_START,
+    shared::RUN_INTERRUPT,
+    shared::COMMAND_RECEIPT,
+    shared::REQUEST_DETAILS,
+    shared::RUN_RESPOND_APPROVAL,
+    shared::RUN_ANSWER_QUESTION,
+];
+
+/// Full list of Desktop-only methods forbidden to Mobile clients.
+pub const DESKTOP_ONLY_METHODS: &[&str] = &[
+    desktop_only::PROJECT_ADD,
+    desktop_only::PROJECT_REMOVE,
+    desktop_only::WORKTREE_LIST,
+    desktop_only::WORKTREE_CREATE,
+    desktop_only::WORKTREE_REMOVE,
+    desktop_only::CHECKPOINT_LIST,
+    desktop_only::CHECKPOINT_CREATE,
+    desktop_only::CHECKPOINT_DIFF,
+    desktop_only::CHECKPOINT_RESTORE,
+    desktop_only::RELAY_VIEW,
+    desktop_only::RELAY_TEST_AND_SAVE,
+    desktop_only::RELAY_CLEAR,
+    desktop_only::PAIRING_VIEW,
+    desktop_only::PAIRING_START,
+    desktop_only::PAIRING_CONFIRM,
+    desktop_only::PAIRING_CANCEL,
+    desktop_only::DEVICES_LIST,
+    desktop_only::DEVICES_REVOKE,
+    desktop_only::HOST_SET_NAME,
+    desktop_only::AGENT_LIST,
+    desktop_only::AGENT_CONFIGURE,
+];
+
+/// Extension namespaces reserved in `session.welcome.capabilities` / `extensions` for M2+.
+pub const RESERVED_EXTENSION_NAMESPACES: &[&str] =
+    &["terminal", "push.apns", "workbench", "attachments", "queue"];
+
+/// Checks whether a given [`DeviceRole`] is authorized to invoke `method`.
+pub fn authorize_method(role: DeviceRole, method: &str) -> Result<(), ErrorCode> {
+    if MOBILE_ALLOWED_METHODS.contains(&method) {
+        return Ok(());
+    }
+    if DESKTOP_ONLY_METHODS.contains(&method) {
+        return match role {
+            DeviceRole::Desktop => Ok(()),
+            DeviceRole::Mobile => Err(ErrorCode::Forbidden),
+        };
+    }
+    Err(ErrorCode::MethodNotFound)
+}
+
+/// Convenience boolean wrapper around [`authorize_method`].
+#[must_use]
+pub fn is_method_allowed(role: DeviceRole, method: &str) -> bool {
+    authorize_method(role, method).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Shared RPC Payloads (Desktop + Mobile)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStatusResult {
+    pub host_id: HostId,
+    pub host_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<DeviceId>,
+    pub runtime: String,
+    pub protocol_version: u32,
+    pub active_runs: u32,
+    pub pending_requests: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayAcknowledgeParams {
+    pub relay_revision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayAcknowledgeResult {
+    pub acknowledged: bool,
+    pub relay_revision: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectListResult {
+    pub projects: Vec<ProjectSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_archived: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadListResult {
+    pub threads: Vec<ThreadSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadDraftOptionsResult {
+    pub instances: Vec<AgentInstanceOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_instance_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadCreateParams {
+    pub command_id: CommandId,
+    pub project_id: ProjectId,
+    pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    pub permission_mode: PermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_mode: Option<bool>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadCreateResult {
+    pub receipt: CommandReceipt,
+    pub thread: ThreadSummary,
+    pub run_id: RunId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUpdateParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUpdateResult {
+    pub thread: ThreadSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSubscribeParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSubscribeResult {
+    pub events: Vec<ThreadEvent>,
+    pub latest_seq: u64,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run: Option<RunSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUnsubscribeParams {
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUnsubscribeResult {
+    pub unsubscribed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadEventsParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadEventsResult {
+    pub events: Vec<ThreadEvent>,
+    pub latest_seq: u64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStartParams {
+    pub command_id: CommandId,
+    pub thread_id: ThreadId,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_mode: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStartResult {
+    pub receipt: CommandReceipt,
+    pub run_id: RunId,
+    pub status: RunStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunInterruptParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunInterruptResult {
+    pub interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandReceiptParams {
+    pub command_id: CommandId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandReceiptResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<CommandReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestDetailsParams {
+    pub request_id: RequestId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestDetailsResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<PendingRequestView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRespondApprovalParams {
+    pub request_id: RequestId,
+    pub decision: ApprovalDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRespondApprovalResult {
+    pub state: RequestActionState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunAnswerQuestionParams {
+    pub request_id: RequestId,
+    pub answers: Vec<QuestionAnswer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunAnswerQuestionResult {
+    pub state: RequestActionState,
+}
+
+// ---------------------------------------------------------------------------
+// Real-Time Notification Payloads
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectChangedParams {
+    pub project: ProjectSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadChangedParams {
+    pub thread: ThreadSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadEventParams {
+    pub event: ThreadEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadDeltaParams {
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    pub revision: u64,
+    pub kind: DeltaKind,
+    pub delta: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestPendingParams {
+    pub request: PendingRequestView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestResolvedParams {
+    pub request_id: RequestId,
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    pub state: RequestActionState,
+}
+
+// ---------------------------------------------------------------------------
+// Desktop-Only Full-Control Payloads
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAddParams {
+    pub root_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAddResult {
+    pub project: ProjectSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRemoveParams {
+    pub project_id: ProjectId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRemoveResult {
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeListParams {
+    pub project_id: ProjectId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeListResult {
+    pub worktrees: Vec<WorktreeSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeCreateParams {
+    pub project_id: ProjectId,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeCreateResult {
+    pub worktree: WorktreeSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeRemoveParams {
+    pub worktree_id: WorktreeId,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeRemoveResult {
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointListParams {
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointListResult {
+    pub checkpoints: Vec<CheckpointSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointCreateParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointCreateResult {
+    pub checkpoint: CheckpointSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointDiffParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_checkpoint_id: Option<CheckpointId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_checkpoint_id: Option<CheckpointId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointDiffResult {
+    pub patch: String,
+    pub changed_paths: Vec<String>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointRestoreParams {
+    pub thread_id: ThreadId,
+    pub checkpoint_id: CheckpointId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointRestoreResult {
+    pub restored: bool,
+    pub checkpoint_id: CheckpointId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayViewResult {
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_revision: Option<String>,
+    pub connected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayTestAndSaveParams {
+    pub relay_url: String,
+    pub relay_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayTestAndSaveResult {
+    pub saved: bool,
+    pub relay_url: String,
+    pub relay_revision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayClearResult {
+    pub cleared: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingStartParams {
+    pub role: DeviceRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingStartResult {
+    pub session_id: String,
+    pub role: DeviceRole,
+    pub expires_at: i64,
+    pub payload_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingConfirmParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub verification_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingConfirmResult {
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingCancelParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingCancelResult {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingViewResult {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<DeviceRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<HandshakeStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicesListResult {
+    pub devices: Vec<DeviceSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicesRevokeParams {
+    pub device_id: DeviceId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicesRevokeResult {
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSetNameParams {
+    pub host_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSetNameResult {
+    pub host_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentListResult {
+    pub instances: Vec<AgentInstanceOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfigureParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub config: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfigureResult {
+    pub instance: AgentInstanceOption,
+}

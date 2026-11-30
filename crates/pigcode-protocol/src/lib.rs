@@ -1,100 +1,600 @@
-//! Canonical protocol types shared by `pigcode-host`, `pigcode-client`, desktop, and mobile.
+//! Canonical v1 protocol types, JSON-RPC 2.0 envelopes, `snow` Noise IK transport,
+//! 64 KiB framing, Relay v1 wire contract, five-stage pairing, and `host.sock` admin contracts.
 
-use serde::{Deserialize, Serialize};
+pub mod admin;
+pub mod domain;
+pub mod framing;
+pub mod methods;
+pub mod noise;
+pub mod pairing;
+pub mod relay;
+pub mod rpc;
+pub mod schema;
 
-/// Protocol major version negotiated during host handshake.
+/// Protocol major version negotiated during `session.hello` / `session.welcome`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Maximum plaintext payload per Noise transport frame (64 KiB framing boundary).
-pub const MAX_NOISE_FRAME_BYTES: usize = 64 * 1024;
+/// Minimum supported protocol version.
+pub const MIN_PROTOCOL_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct HostId(pub String);
+/// Maximum supported protocol version.
+pub const MAX_PROTOCOL_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ThreadId(pub String);
+/// Hard Noise ciphertext ceiling per transport frame (RFC Noise rev 34: 65,535 bytes).
+pub const MAX_NOISE_CIPHERTEXT_BYTES: usize = 65_535;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct RunId(pub String);
+/// Poly1305 AEAD authentication tag overhead per Noise transport frame.
+pub const NOISE_AEAD_TAG_BYTES: usize = 16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceRole {
-    Desktop,
-    Mobile,
-}
+/// Maximum plaintext bytes carried in a single Noise transport frame (`65,535 - 16`).
+pub const MAX_NOISE_PLAINTEXT_BYTES: usize = MAX_NOISE_CIPHERTEXT_BYTES - NOISE_AEAD_TAG_BYTES;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThreadStatus {
-    Idle,
-    Queued,
-    Running,
-    NeedsAttention,
-    Completed,
-    Failed,
-    Stopped,
-}
+/// Fixed header overhead for fragmented Noise plaintext frames (`[0x00] || total_len || offset`).
+pub const FRAGMENT_HEADER_BYTES: usize = 9;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostSummary {
-    pub id: HostId,
-    pub name: String,
-    pub is_local: bool,
-    pub protocol_version: u32,
-}
+/// Maximum payload chunk bytes carried inside one fragmented Noise frame (`65,519 - 9`).
+pub const MAX_FRAGMENT_CHUNK_BYTES: usize = MAX_NOISE_PLAINTEXT_BYTES - FRAGMENT_HEADER_BYTES;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThreadSummary {
-    pub id: ThreadId,
-    pub host_id: HostId,
-    pub title: String,
-    pub status: ThreadStatus,
-    pub unread: bool,
-}
+/// Maximum reassembled logical message size permitted for Mobile devices (257 KiB).
+pub const MOBILE_MAX_MESSAGE_BYTES: usize = 263_168;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum HostEvent {
-    ThreadUpserted {
-        thread: ThreadSummary,
-    },
-    RunOutputDelta {
-        thread_id: ThreadId,
-        run_id: RunId,
-        delta: String,
-    },
-    RunStatusChanged {
-        thread_id: ThreadId,
-        run_id: RunId,
-        status: ThreadStatus,
-    },
-}
+/// Maximum reassembled logical message size permitted for Desktop devices (16 MiB).
+pub const DESKTOP_MAX_MESSAGE_BYTES: usize = 16_777_216;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RpcEnvelope<T> {
-    pub id: String,
-    pub payload: T,
-}
+pub use admin::{AdminError, AdminErrorCode, AdminRequest, AdminResponse, HostLockRecord};
+pub use domain::{
+    AgentInstanceOption, AgentModelOption, ApprovalDecision, ApprovalPayload, CheckpointId,
+    CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt, DeltaKind, DeviceId,
+    DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, NoticeLevel,
+    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
+    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
+    RunId, RunStatus, RunSummary, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
+    ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
+};
+pub use framing::{FrameReassembler, FramingError, encode_frames, encode_frames_for_role};
+pub use methods::{authorize_method, is_method_allowed};
+pub use noise::{
+    NOISE_DEFAULT_PROLOGUE, NOISE_PROTOCOL_NAME, NoiseError, NoiseHandshake, NoiseTransport,
+    PAIRING_CHECK_DOMAIN, StaticKeypair, StaticPrivateKey, StaticPublicKey,
+    constant_time_eq_sha256, derive_verification_code, is_valid_hex_id, sha256_hex,
+};
+pub use pairing::{
+    DesktopPairPayload, HandshakeControlFrame, HandshakeStage, MobilePairPayload, NoiseMsg0Payload,
+    NoiseMsg1Payload, PairingError, PairingSecurityContext, TransportChannel,
+    generate_pairing_secret, negotiate_protocol_version, validate_existing_device_role,
+    validate_pairing_request,
+};
+pub use relay::{
+    RELAY_DEFAULT_PORT, RELAY_HEALTH_PATH, RELAY_PROTOCOL_VERSION, RELAY_WS_PATH,
+    RelayControlFrame, RelayExtensions, RelayFrameError, RelayHealthResponse,
+    RelayHostLifecycleState, RelayHostStatusState, RelayProbeStatus, RelayPushStatus,
+    RelayResultStatus, RelayUrlError, decode_host_binary_frame, encode_host_binary_frame,
+    normalize_relay_url, parse_control_frame, validate_peer_binary_frame,
+};
+pub use rpc::{
+    ErrorCode, JSONRPC_VERSION, RpcError, RpcFailure, RpcMessage, RpcNotification, RpcRequest,
+    RpcSuccess, RpcValidationError,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn host_event_roundtrips_as_tagged_json() {
-        let event = HostEvent::ThreadUpserted {
-            thread: ThreadSummary {
-                id: ThreadId("th_1".into()),
-                host_id: HostId("local".into()),
-                title: "初始化 Rust 工作区".into(),
-                status: ThreadStatus::Running,
-                unread: true,
+    fn protocol_frame_constants_are_consistent() {
+        assert_eq!(MAX_NOISE_CIPHERTEXT_BYTES, 65_535);
+        assert_eq!(MAX_NOISE_PLAINTEXT_BYTES, 65_519);
+        assert_eq!(MAX_FRAGMENT_CHUNK_BYTES, 65_510);
+        assert_eq!(MOBILE_MAX_MESSAGE_BYTES, 263_168);
+        assert_eq!(DESKTOP_MAX_MESSAGE_BYTES, 16_777_216);
+    }
+
+    #[test]
+    fn jsonrpc_envelopes_roundtrip_and_ignore_unknown_fields() {
+        let req = RpcRequest::new(
+            "req-1",
+            methods::shared::PROJECT_LIST,
+            Some(json!({"limit": 20})),
+        );
+        req.validate().expect("valid request");
+        let req_json = serde_json::to_string(&req).expect("serialize request");
+        let decoded_msg: RpcMessage = serde_json::from_str(&req_json).expect("decode message");
+        assert_eq!(decoded_msg, RpcMessage::Request(req));
+
+        let ok = RpcSuccess::new("req-1", json!({"projects": []}));
+        ok.validate().expect("valid success");
+        let ok_json = serde_json::to_string(&ok).expect("serialize success");
+        assert_eq!(
+            serde_json::from_str::<RpcMessage>(&ok_json).expect("decode success"),
+            RpcMessage::Success(ok)
+        );
+
+        let fail = RpcFailure::new(
+            "req-2",
+            RpcError::new(ErrorCode::Forbidden, "mobile cannot call project.add"),
+        );
+        fail.validate().expect("valid failure");
+        let fail_json = serde_json::to_string(&fail).expect("serialize failure");
+        assert!(fail_json.contains("\"code\":\"FORBIDDEN\""));
+        assert!(fail_json.contains("\"retryable\":false"));
+        assert_eq!(
+            serde_json::from_str::<RpcMessage>(&fail_json).expect("decode failure"),
+            RpcMessage::Failure(fail)
+        );
+
+        let notif = RpcNotification::from_typed(
+            methods::notifications::THREAD_DELTA,
+            &methods::ThreadDeltaParams {
+                thread_id: ThreadId("th_1".into()),
+                run_id: RunId("run_1".into()),
+                revision: 3,
+                kind: DeltaKind::Text,
+                delta: "hello".into(),
+                tool_id: None,
+            },
+        )
+        .expect("serialize notification");
+        notif.validate().expect("valid notification");
+        let notif_json = serde_json::to_string(&notif).expect("stringify notif");
+        assert!(notif_json.contains("\"threadId\":\"th_1\""));
+        assert_eq!(
+            serde_json::from_str::<RpcMessage>(&notif_json).expect("decode notif"),
+            RpcMessage::Notification(notif)
+        );
+
+        // Forward-compatible parsing: unknown extra fields and unknown enum codes/events succeed.
+        let future_fail: RpcFailure = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":"req-9","extraField":123,"error":{"code":"FUTURE_CODE","message":"future","retryable":true,"extra":true}}"#,
+        )
+        .expect("forward-compatible failure");
+        assert_eq!(future_fail.error.code, ErrorCode::Unknown);
+
+        let future_event: ThreadEvent = serde_json::from_str(
+            r#"{"seq":42,"threadId":"th_1","createdAt":"2026-11-30T00:00:00Z","unknownTop":true,"payload":{"kind":"brand-new-event","foo":"bar"}}"#,
+        )
+        .expect("forward-compatible event");
+        assert_eq!(future_event.payload, ThreadEventPayload::Unknown);
+    }
+
+    #[test]
+    fn domain_enums_and_project_redaction_match_rfc() {
+        assert_eq!(
+            serde_json::to_string(&ThreadStatus::WaitingApproval).expect("status"),
+            "\"waiting-approval\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ThreadStatus::Interrupted).expect("status"),
+            "\"interrupted\""
+        );
+        assert_eq!(
+            RunStatus::WaitingInput.to_thread_status(),
+            ThreadStatus::WaitingApproval
+        );
+        assert_eq!(PermissionMode::default(), PermissionMode::FullAccess);
+
+        let project = ProjectSummary {
+            id: ProjectId("proj_1".into()),
+            name: "pigcode".into(),
+            root_path: Some("/Users/dev/pigcode".into()),
+            created_at: "2026-11-30T00:00:00Z".into(),
+            archived_at: None,
+        };
+        let mobile_view = project.for_role(DeviceRole::Mobile);
+        assert_eq!(mobile_view.root_path, None);
+        let mobile_json = serde_json::to_string(&mobile_view).expect("mobile project json");
+        assert!(!mobile_json.contains("rootPath"));
+        assert!(!mobile_json.contains("/Users/dev"));
+
+        let desktop_view = project.for_role(DeviceRole::Desktop);
+        assert_eq!(
+            desktop_view.root_path.as_deref(),
+            Some("/Users/dev/pigcode")
+        );
+    }
+
+    #[test]
+    fn role_method_authorization_isolates_desktop_from_mobile() {
+        for method in methods::MOBILE_ALLOWED_METHODS {
+            assert_eq!(authorize_method(DeviceRole::Mobile, method), Ok(()));
+            assert_eq!(authorize_method(DeviceRole::Desktop, method), Ok(()));
+        }
+        for method in methods::DESKTOP_ONLY_METHODS {
+            assert_eq!(authorize_method(DeviceRole::Desktop, method), Ok(()));
+            assert_eq!(
+                authorize_method(DeviceRole::Mobile, method),
+                Err(ErrorCode::Forbidden)
+            );
+        }
+        assert_eq!(
+            authorize_method(DeviceRole::Desktop, "unknown.method"),
+            Err(ErrorCode::MethodNotFound)
+        );
+        assert_eq!(
+            authorize_method(DeviceRole::Mobile, "unknown.method"),
+            Err(ErrorCode::MethodNotFound)
+        );
+    }
+
+    #[test]
+    fn host_event_and_thread_event_payloads_use_kebab_case_and_camel_case() {
+        let ev = ThreadEvent {
+            seq: 7,
+            thread_id: ThreadId("th_7".into()),
+            run_id: Some(RunId("run_1".into())),
+            created_at: "2026-11-30T00:00:00Z".into(),
+            payload: ThreadEventPayload::ToolStarted {
+                tool_id: "tool_1".into(),
+                tool_name: "bash".into(),
+                summary: Some("cargo test".into()),
+                input: Some(json!({"cmd": "cargo test"})),
+                parent_tool_use_id: Some("sub_1".into()),
             },
         };
-        let encoded = serde_json::to_string(&event).expect("serialize event");
-        assert!(encoded.contains("\"type\":\"thread_upserted\""));
-        let decoded: HostEvent = serde_json::from_str(&encoded).expect("deserialize event");
-        assert_eq!(decoded, event);
+        let encoded = serde_json::to_string(&ev).expect("serialize thread event");
+        assert!(encoded.contains("\"kind\":\"tool-started\""));
+        assert!(encoded.contains("\"toolId\":\"tool_1\""));
+        assert!(encoded.contains("\"toolName\":\"bash\""));
+        assert!(encoded.contains("\"parentToolUseId\":\"sub_1\""));
+        let decoded: ThreadEvent = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, ev);
+
+        let admin_lock = HostLockRecord {
+            pid: 1234,
+            instance_id: "inst-1".into(),
+            runtime: "headless".into(),
+            socket_path: "/tmp/pigcode/host.sock".into(),
+            started_at: "2026-11-30T00:00:00Z".into(),
+            version: "0.1.0".into(),
+        };
+        let lock_json = serde_json::to_string(&admin_lock).expect("lock json");
+        assert!(lock_json.contains("\"instanceId\":\"inst-1\""));
+        assert!(lock_json.contains("\"socketPath\":\"/tmp/pigcode/host.sock\""));
+        assert_eq!(
+            serde_json::from_str::<HostLockRecord>(&lock_json).expect("lock decode"),
+            admin_lock
+        );
+    }
+
+    #[test]
+    fn all_thread_event_payload_variants_and_error_codes_roundtrip() {
+        let payloads: Vec<(&str, ThreadEventPayload)> = vec![
+            (
+                "run-queued",
+                ThreadEventPayload::RunQueued {
+                    agent_id: Some("claude".into()),
+                    instance_id: Some("inst-1".into()),
+                    model_id: Some("sonnet".into()),
+                },
+            ),
+            (
+                "run-started",
+                ThreadEventPayload::RunStarted {
+                    agent_id: Some("claude".into()),
+                    instance_id: None,
+                    model_id: None,
+                },
+            ),
+            (
+                "run-completed",
+                ThreadEventPayload::RunCompleted {
+                    checkpoint_id: Some(CheckpointId("cp-1".into())),
+                },
+            ),
+            (
+                "run-failed",
+                ThreadEventPayload::RunFailed {
+                    error_code: Some(ErrorCode::AgentUnavailable),
+                    message: "agent exited".into(),
+                },
+            ),
+            (
+                "run-interrupted",
+                ThreadEventPayload::RunInterrupted {
+                    reason: Some("host-restart".into()),
+                },
+            ),
+            (
+                "message-user",
+                ThreadEventPayload::MessageUser {
+                    text: "hello".into(),
+                },
+            ),
+            (
+                "message-assistant",
+                ThreadEventPayload::MessageAssistant {
+                    text: "world".into(),
+                    parent_tool_use_id: None,
+                },
+            ),
+            (
+                "reasoning",
+                ThreadEventPayload::Reasoning {
+                    text: "thinking".into(),
+                    parent_tool_use_id: Some("sub-1".into()),
+                },
+            ),
+            (
+                "tool-started",
+                ThreadEventPayload::ToolStarted {
+                    tool_id: "t1".into(),
+                    tool_name: "read".into(),
+                    summary: None,
+                    input: None,
+                    parent_tool_use_id: None,
+                },
+            ),
+            (
+                "tool-completed",
+                ThreadEventPayload::ToolCompleted {
+                    tool_id: "t1".into(),
+                    tool_name: "read".into(),
+                    is_error: false,
+                    output: Some("ok".into()),
+                    parent_tool_use_id: None,
+                },
+            ),
+            (
+                "subagent-started",
+                ThreadEventPayload::SubagentStarted {
+                    tool_id: "s1".into(),
+                    name: Some("scout".into()),
+                    prompt: Some("inspect".into()),
+                },
+            ),
+            (
+                "subagent-completed",
+                ThreadEventPayload::SubagentCompleted {
+                    tool_id: "s1".into(),
+                    is_error: false,
+                    summary: Some("done".into()),
+                },
+            ),
+            (
+                "plan-updated",
+                ThreadEventPayload::PlanUpdated {
+                    steps: vec![PlanStep {
+                        id: Some("1".into()),
+                        title: "Verify".into(),
+                        status: PlanStepStatus::InProgress,
+                    }],
+                },
+            ),
+            (
+                "approval-requested",
+                ThreadEventPayload::ApprovalRequested {
+                    request_id: RequestId("req_1".into()),
+                    approval: ApprovalPayload {
+                        tool_name: "bash".into(),
+                        summary: Some("run tests".into()),
+                        command: Some("cargo test".into()),
+                        input: None,
+                        risk_level: Some("medium".into()),
+                        allows_session_grant: true,
+                    },
+                },
+            ),
+            (
+                "approval-resolved",
+                ThreadEventPayload::ApprovalResolved {
+                    request_id: RequestId("req_1".into()),
+                    decision: ApprovalDecision::AllowForSession,
+                },
+            ),
+            (
+                "question-requested",
+                ThreadEventPayload::QuestionRequested {
+                    request_id: RequestId("req_2".into()),
+                    questions: vec![QuestionItem {
+                        id: "q1".into(),
+                        header: Some("Mode".into()),
+                        question: "Pick one".into(),
+                        multi_select: false,
+                        options: vec![QuestionOption {
+                            label: "A".into(),
+                            description: Some("Option A".into()),
+                        }],
+                    }],
+                },
+            ),
+            (
+                "question-answered",
+                ThreadEventPayload::QuestionAnswered {
+                    request_id: RequestId("req_2".into()),
+                    answers: vec![QuestionAnswer {
+                        question_id: "q1".into(),
+                        selected: vec!["A".into()],
+                        custom_text: None,
+                    }],
+                },
+            ),
+            (
+                "checkpoint-created",
+                ThreadEventPayload::CheckpointCreated {
+                    checkpoint_id: CheckpointId("cp-2".into()),
+                    phase: CheckpointPhase::Baseline,
+                    label: Some("before run".into()),
+                },
+            ),
+            (
+                "notice",
+                ThreadEventPayload::Notice {
+                    key: Some("host.restarted".into()),
+                    message: "Host restarted".into(),
+                    level: Some(NoticeLevel::Warning),
+                },
+            ),
+        ];
+
+        for (expected_kind, payload) in payloads {
+            let val = serde_json::to_value(&payload).expect("serialize payload");
+            assert_eq!(val["kind"], expected_kind);
+            let decoded: ThreadEventPayload =
+                serde_json::from_value(val).expect("deserialize payload");
+            assert_eq!(decoded, payload);
+        }
+
+        let codes = [
+            (ErrorCode::InvalidParams, "\"INVALID_PARAMS\""),
+            (ErrorCode::MethodNotFound, "\"METHOD_NOT_FOUND\""),
+            (ErrorCode::Forbidden, "\"FORBIDDEN\""),
+            (ErrorCode::NotFound, "\"NOT_FOUND\""),
+            (ErrorCode::Conflict, "\"CONFLICT\""),
+            (ErrorCode::PayloadTooLarge, "\"PAYLOAD_TOO_LARGE\""),
+            (ErrorCode::InternalError, "\"INTERNAL_ERROR\""),
+            (ErrorCode::DeviceRevoked, "\"DEVICE_REVOKED\""),
+            (ErrorCode::CommandIdConflict, "\"COMMAND_ID_CONFLICT\""),
+            (ErrorCode::ThreadBusy, "\"THREAD_BUSY\""),
+            (ErrorCode::RunQueueFull, "\"RUN_QUEUE_FULL\""),
+            (ErrorCode::AgentUnavailable, "\"AGENT_UNAVAILABLE\""),
+            (
+                ErrorCode::GitInvalidBranchName,
+                "\"GIT_INVALID_BRANCH_NAME\"",
+            ),
+            (ErrorCode::WorktreeFailed, "\"WORKTREE_FAILED\""),
+        ];
+        for (code, wire) in codes {
+            assert_eq!(serde_json::to_string(&code).expect("code"), wire);
+            assert_eq!(
+                serde_json::from_str::<ErrorCode>(wire).expect("decode"),
+                code
+            );
+        }
+
+        let admin_codes = [
+            (AdminErrorCode::InvalidJson, "\"INVALID_JSON\""),
+            (AdminErrorCode::InvalidRequest, "\"INVALID_REQUEST\""),
+            (AdminErrorCode::MethodNotFound, "\"METHOD_NOT_FOUND\""),
+            (AdminErrorCode::InvalidParams, "\"INVALID_PARAMS\""),
+            (AdminErrorCode::RequestTooLarge, "\"REQUEST_TOO_LARGE\""),
+            (AdminErrorCode::InternalError, "\"INTERNAL_ERROR\""),
+        ];
+        for (code, wire) in admin_codes {
+            assert_eq!(serde_json::to_string(&code).expect("admin code"), wire);
+            assert_eq!(
+                serde_json::from_str::<AdminErrorCode>(wire).expect("decode"),
+                code
+            );
+        }
+    }
+
+    #[test]
+    fn jsonrpc_validation_rejects_malformed_envelopes() {
+        let bad_ver = RpcRequest {
+            jsonrpc: "1.0".into(),
+            id: "1".into(),
+            method: "host.status".into(),
+            params: None,
+        };
+        assert!(matches!(
+            bad_ver.validate(),
+            Err(RpcValidationError::UnsupportedJsonRpcVersion(_))
+        ));
+
+        let empty_id = RpcRequest::new("   ", "host.status", None);
+        assert_eq!(empty_id.validate(), Err(RpcValidationError::EmptyId));
+
+        let non_obj_params = RpcRequest::new("1", "host.status", Some(json!([1, 2, 3])));
+        assert_eq!(
+            non_obj_params.validate(),
+            Err(RpcValidationError::ParamsNotObject)
+        );
+
+        let empty_err_msg = RpcFailure::new("1", RpcError::new(ErrorCode::InternalError, " "));
+        assert_eq!(
+            empty_err_msg.validate(),
+            Err(RpcValidationError::EmptyErrorMessage)
+        );
+    }
+
+    #[test]
+    fn full_layered_pipeline_fragments_encrypts_multiplexes_and_reassembles() {
+        let host = StaticKeypair::generate().expect("host kp");
+        let peer = StaticKeypair::generate().expect("peer kp");
+
+        let mut init = NoiseHandshake::new_initiator(&peer.private, &host.public).expect("init");
+        let mut resp = NoiseHandshake::new_responder(&host.private).expect("resp");
+        let m0 = init
+            .write_message(br#"{"type":"device.connect"}"#)
+            .expect("m0");
+        let _ = resp.read_message(&m0).expect("read m0");
+        let m1 = resp.write_message(&[]).expect("m1");
+        let _ = init.read_message(&m1).expect("read m1");
+
+        let mut peer_noise = init.into_transport().expect("peer transport");
+        let mut host_noise = resp.into_transport().expect("host transport");
+        assert_eq!(
+            peer_noise.verification_code(),
+            host_noise.verification_code()
+        );
+
+        // Construct a JSON-RPC payload exceeding 65_519 bytes so 9B fragmentation is exercised.
+        let large_text = "x".repeat(140_000);
+        let original =
+            RpcMessage::Success(RpcSuccess::new("req-large", json!({ "blob": large_text })));
+        let frames =
+            framing::encode_json_for_role(&original, DeviceRole::Mobile).expect("fragment json");
+        assert_eq!(frames.len(), 3);
+
+        let session_id: u32 = 7;
+        let mut reassembler = FrameReassembler::for_role(DeviceRole::Mobile);
+        let mut reconstructed: Option<Vec<u8>> = None;
+
+        for frame in &frames {
+            assert!(frame.len() <= MAX_NOISE_PLAINTEXT_BYTES);
+            let ct = host_noise.encrypt(frame).expect("encrypt fragment");
+            assert!(ct.len() <= MAX_NOISE_CIPHERTEXT_BYTES);
+            let host_wire = encode_host_binary_frame(session_id, &ct).expect("wrap session");
+            assert!(host_wire.len() <= relay::RELAY_MAX_HOST_BINARY_FRAME_BYTES);
+
+            let (decoded_session, peer_wire) =
+                decode_host_binary_frame(&host_wire).expect("unwrap session");
+            assert_eq!(decoded_session, session_id);
+            validate_peer_binary_frame(peer_wire).expect("valid peer wire");
+
+            let pt = peer_noise.decrypt(peer_wire).expect("decrypt fragment");
+            reconstructed = reassembler.push_frame(&pt).expect("reassemble");
+        }
+
+        let bytes = reconstructed.expect("complete reassembled message");
+        let decoded: RpcMessage = serde_json::from_slice(&bytes).expect("parse jsonrpc");
+        assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn schemars_generates_forward_compatible_schemas_for_all_protocol_modules() {
+        let schemas = [
+            serde_json::to_string(&schemars::schema_for!(RpcMessage)).expect("RpcMessage"),
+            serde_json::to_string(&schemars::schema_for!(ThreadSummary)).expect("ThreadSummary"),
+            serde_json::to_string(&schemars::schema_for!(ThreadEvent)).expect("ThreadEvent"),
+            serde_json::to_string(&schemars::schema_for!(PendingRequestView))
+                .expect("PendingRequestView"),
+            serde_json::to_string(&schemars::schema_for!(HostEvent)).expect("HostEvent"),
+            serde_json::to_string(&schemars::schema_for!(methods::ThreadCreateParams))
+                .expect("ThreadCreateParams"),
+            serde_json::to_string(&schemars::schema_for!(methods::ThreadSubscribeResult))
+                .expect("ThreadSubscribeResult"),
+            serde_json::to_string(&schemars::schema_for!(RelayControlFrame))
+                .expect("RelayControlFrame"),
+            serde_json::to_string(&schemars::schema_for!(MobilePairPayload))
+                .expect("MobilePairPayload"),
+            serde_json::to_string(&schemars::schema_for!(DesktopPairPayload))
+                .expect("DesktopPairPayload"),
+            serde_json::to_string(&schemars::schema_for!(NoiseMsg0Payload))
+                .expect("NoiseMsg0Payload"),
+            serde_json::to_string(&schemars::schema_for!(HandshakeControlFrame))
+                .expect("HandshakeControlFrame"),
+            serde_json::to_string(&schemars::schema_for!(HostLockRecord)).expect("HostLockRecord"),
+            serde_json::to_string(&schemars::schema_for!(AdminRequest)).expect("AdminRequest"),
+            serde_json::to_string(&schemars::schema_for!(AdminResponse)).expect("AdminResponse"),
+        ];
+
+        for schema in schemas {
+            assert!(schema.contains("\"$schema\""));
+            assert!(
+                !schema.contains("\"additionalProperties\":false"),
+                "protocol schemas must stay forward-compatible without additionalProperties:false"
+            );
+        }
     }
 }

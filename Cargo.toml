@@ -27,14 +27,49 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "8705dbea5c4a9adfd6577
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "8705dbea5c4a9adfd65772ea768e14fc0dda45ef", default-features = false, features = ["syntax", "markdown"] }
 
 # Core runtime & protocol crates
+aes-gcm = "0.10"
 alacritty_terminal = "0.26"
-clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+hex = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server"] }
+if-addrs = "0.15"
 portable-pty = "0.9"
+qrcode = { version = "0.15", default-features = false }
+rand = "0.8"
+rusqlite = { version = "0.43", features = ["bundled"] }
+rustix = { version = "1", features = ["process"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+schemars = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+snow = { version = "0.10", default-features = false, features = [
+    "default-resolver",
+    "use-curve25519",
+    "use-chacha20poly1305",
+    "use-sha2",
+    "use-getrandom",
+    "std",
+] }
+socket2 = "0.6"
+subtle = "2"
+sysinfo = "0.40"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-width = "0.2"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1.9", features = ["derive"] }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "8705dbea5c4a9adfd65772ea768e14fc0dda45ef" }

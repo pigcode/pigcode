@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "suite": "Noise_IK_25519_ChaChaPoly_SHA256",
+  "pairingCheckDomain": "pigcode-pairing-check-v1",
+  "vectors": [
+    {
+      "name": "cacophony-ik-25519-chachapoly-sha256",
+      "protocol_name": "Noise_IK_25519_ChaChaPoly_SHA256",
+      "init_prologue": "4a6f686e2047616c74",
+      "resp_prologue": "4a6f686e2047616c74",
+      "init_static": "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+      "init_ephemeral": "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+      "init_remote_static": "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+      "resp_static": "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+      "resp_ephemeral": "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+      "handshake_hash": "0b0f68fb0c27e03ce9b97565995ed4838cc0581b762ef72b062f6a546419fad7",
+      "verification_code": "747109",
+      "messages": [
+        {
+          "payload": "4c756477696720766f6e204d69736573",
+          "ciphertext": "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944718da798efbcd91528520204f904b9bd6c7413dccdc214d951e15253e39987f18146e8cd0873654207148333479d4d16c289f0294b29960a72f48e0b7bba2e89083169825e59642148d492020664ccf7"
+        },
+        {
+          "payload": "4d757272617920526f746862617264",
+          "ciphertext": "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088435361e70b2ed446e6c9ec387d1d6b3b840f194e373979d241b203c4acafccf5"
+        },
+        {
+          "payload": "462e20412e20486179656b",
+          "ciphertext": "050e9f3c8fac16b68dbce8f8c4bfbf6617c897f9ada4aa29aa19c8"
+        },
+        {
+          "payload": "4361726c204d656e676572",
+          "ciphertext": "344233a6cabb7141d80f3da2fedc311d9646bbb0f505afe403a667"
+        },
+        {
+          "payload": "4a65616e2d426170746973746520536179",
+          "ciphertext": "62cdeeb172ad7ade7aa7d9e069da5790f12331bfa00177787a1d0810c67dc3b2b4"
+        },
+        {
+          "payload": "457567656e2042f6686d20766f6e2042617765726b",
+          "ciphertext": "029bead1b40992327044d409d9a1f3ad8f36c3c452775d557e18bbeb2e8dfcead32d514024"
+        }
+      ]
+    },
+    {
+      "name": "noise-ik-empty-prologue",
+      "protocol_name": "Noise_IK_25519_ChaChaPoly_SHA256",
+      "init_prologue": "",
+      "resp_prologue": "",
+      "init_static": "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+      "init_ephemeral": "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+      "init_remote_static": "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+      "resp_static": "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+      "resp_ephemeral": "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+      "handshake_hash": "1d8be936a86a6d4a19e4e524b77e2d7a0730404f99a3ec72b403938ce294209c",
+      "verification_code": "264383",
+      "messages": [
+        {
+          "payload": "68656c6c6f2d6d73672d30",
+          "ciphertext": "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944718da798efbcd91528520204f904b9bd6c7413dccdc214d951e15253e39987f1b2115bd383c41c3c8aabf178a07f112ae699f8324d63db0f7ab79e59280b7920aaeb504794c4359d012920"
+        },
+        {
+          "payload": "68656c6c6f2d6d73672d31",
+          "ciphertext": "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088437671f91520800bc7c1b56136d1d8697dfe043f469ad7fa064901ae"
+        },
+        {
+          "payload": "7472616e73706f72742d696e69742d746f2d72657370",
+          "ciphertext": "3752de13d2fc31a580f4eae20c2b4dd9270267998ee6b9a9b0e44c81da59b2a01f82af1c8981"
+        },
+        {
+          "payload": "7472616e73706f72742d726573702d746f2d696e6974",
+          "ciphertext": "035120a499867b5dcb473d9528c66f59502c5c8693fee727f3fb06e57f8e92d3505a0f1cf537"
+        }
+      ]
+    },
+    {
+      "name": "pigcode-v1-ik",
+      "protocol_name": "Noise_IK_25519_ChaChaPoly_SHA256",
+      "init_prologue": "706967636f64652d7631",
+      "resp_prologue": "706967636f64652d7631",
+      "init_static": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "init_ephemeral": "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+      "init_remote_static": "392d174a38b3b1beafaf1fe824870841c5fa531bc6eafdb6402c124664488c1c",
+      "resp_static": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+      "resp_ephemeral": "707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f",
+      "handshake_hash": "290ef21ac2942447f23d929a3252e3ff61619e8a497a2d32ecce77c4bd2b7697",
+      "verification_code": "990164",
+      "messages": [
+        {
+          "payload": "7b2274797065223a226465766963652e70616972222c226465766963654e616d65223a226950686f6e652031362050726f222c22726f6c65223a226d6f62696c65222c22706c6174666f726d223a22696f73222c22736563726574223a2241414141414141414141414141414141414141414141414141414141414141414141414141414141414141227d",
+          "ciphertext": "34e42d4af5ef94a07a3a84201b889d4cd1a743cb27b11b6a10438a8feb8e58476e23fa619a9898607591b362886731c1bace1c9a3d42d0e1cd2dad0bf50f3150a2f573b45c60d17fef909614f1ecdd5e09f4b1f05e76c29835fbe2b385a7839210db54dc1bd0aaef155a82a6d43c88eda8188ff780a9bf27c05f79b1d07f630498850dbdac743cfa49723ba16900d03517190d756efad684fbc8c54ddd5500b230d405c1d07bf2d17d34dd0e96a996dd09f049192b1384ddabc84ca92168f175cfd3ebb1a9166a51203511a7fada1df353b9d299a89bcf2e16dcc03e57621d80e352edb2d33a50fcc8a5c4"
+        },
+        {
+          "payload": "",
+          "ciphertext": "23b7bb8c91ae008711fb12846780bcdf1e065f821bdfec49f57e7c7dcd4c482395257aac04e37995eb2b54cbfd2cb0cf"
+        },
+        {
+          "payload": "7b2274797065223a226465766963652e636f6e6669726d227d",
+          "ciphertext": "82def2f4e37138d9abc9d6e228bf4dc0b31cacd998b4c090827641001221eda91787c79860ef7772e4"
+        },
+        {
+          "payload": "7b2274797065223a226465766963652e636865636b227d",
+          "ciphertext": "cff2dccd6cbd78a7f61de8c73b4009baa4e49ec8a9a2d0581cb975d60345971a291cabdf3db1bd"
+        }
+      ]
+    }
+  ]
+}
