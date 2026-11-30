@@ -1,0 +1,907 @@
+import 'dart:async';
+import 'dart:math';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:pigcode_transport/pigcode_transport.dart';
+
+import '../core/formatters.dart';
+import 'providers.dart';
+
+/// Incremental live stream buffer assembled from `thread.delta` notifications
+/// for the currently executing run.
+final class StreamingRunBuffer {
+  const StreamingRunBuffer({
+    required this.runId,
+    this.text = '',
+    this.reasoning = '',
+    this.toolOutputs = const <String, String>{},
+    this.lastRevisions = const <String, int>{},
+  });
+
+  final RunId runId;
+  final String text;
+  final String reasoning;
+  final Map<String, String> toolOutputs;
+  final Map<String, int> lastRevisions;
+
+  bool get hasVisibleContent =>
+      text.isNotEmpty ||
+      reasoning.isNotEmpty ||
+      toolOutputs.values.any((chunk) => chunk.isNotEmpty);
+
+  StreamingRunBuffer copyWith({
+    String? text,
+    String? reasoning,
+    Map<String, String>? toolOutputs,
+    Map<String, int>? lastRevisions,
+  }) {
+    return StreamingRunBuffer(
+      runId: runId,
+      text: text ?? this.text,
+      reasoning: reasoning ?? this.reasoning,
+      toolOutputs: toolOutputs ?? this.toolOutputs,
+      lastRevisions: lastRevisions ?? this.lastRevisions,
+    );
+  }
+}
+
+/// Immutable timeline & live streaming state for the currently opened Thread.
+final class ThreadViewState {
+  const ThreadViewState({
+    this.threadId,
+    this.summary,
+    this.events = const <ThreadEvent>[],
+    this.latestSeq = 0,
+    this.hasMoreOlder = false,
+    this.isLoadingInitial = false,
+    this.isLoadingOlder = false,
+    this.isSending = false,
+    this.isInterrupting = false,
+    this.activeRun,
+    this.streaming,
+    this.errorMessage,
+  });
+
+  final ThreadId? threadId;
+  final ThreadSummary? summary;
+  final List<ThreadEvent> events;
+  final int latestSeq;
+  final bool hasMoreOlder;
+  final bool isLoadingInitial;
+  final bool isLoadingOlder;
+  final bool isSending;
+  final bool isInterrupting;
+  final RunSummary? activeRun;
+  final StreamingRunBuffer? streaming;
+  final String? errorMessage;
+
+  /// Oldest loaded `seq` cursor used for backward `beforeSeq` pagination.
+  int? get oldestSeq => events.isEmpty ? null : events.first.seq;
+
+  /// Whether a run is currently executing or awaiting approval/input.
+  bool get isRunActive {
+    final run = activeRun;
+    if (run != null) {
+      return run.status == RunStatus.queued ||
+          run.status == RunStatus.running ||
+          run.status == RunStatus.waitingApproval ||
+          run.status == RunStatus.waitingInput;
+    }
+    final status = summary?.status;
+    return status == ThreadStatus.queued ||
+        status == ThreadStatus.running ||
+        status == ThreadStatus.waitingApproval;
+  }
+
+  ThreadViewState copyWith({
+    ThreadId? threadId,
+    bool clearThreadId = false,
+    ThreadSummary? summary,
+    bool clearSummary = false,
+    List<ThreadEvent>? events,
+    int? latestSeq,
+    bool? hasMoreOlder,
+    bool? isLoadingInitial,
+    bool? isLoadingOlder,
+    bool? isSending,
+    bool? isInterrupting,
+    RunSummary? activeRun,
+    bool clearActiveRun = false,
+    StreamingRunBuffer? streaming,
+    bool clearStreaming = false,
+    String? errorMessage,
+    bool clearErrorMessage = false,
+  }) {
+    return ThreadViewState(
+      threadId: clearThreadId ? null : (threadId ?? this.threadId),
+      summary: clearSummary ? null : (summary ?? this.summary),
+      events: events ?? this.events,
+      latestSeq: latestSeq ?? this.latestSeq,
+      hasMoreOlder: hasMoreOlder ?? this.hasMoreOlder,
+      isLoadingInitial: isLoadingInitial ?? this.isLoadingInitial,
+      isLoadingOlder: isLoadingOlder ?? this.isLoadingOlder,
+      isSending: isSending ?? this.isSending,
+      isInterrupting: isInterrupting ?? this.isInterrupting,
+      activeRun: clearActiveRun ? null : (activeRun ?? this.activeRun),
+      streaming: clearStreaming ? null : (streaming ?? this.streaming),
+      errorMessage: clearErrorMessage
+          ? null
+          : (errorMessage ?? this.errorMessage),
+    );
+  }
+}
+
+/// Riverpod notifier managing pure-`seq` pagination, real-time `thread.event`
+/// and `thread.delta` stream concatenation, `run.start`, `run.interrupt`,
+/// and `readSeq` synchronization for the active Thread.
+final class ThreadNotifier extends Notifier<ThreadViewState> {
+  static const int defaultPageSize = 50;
+
+  StreamSubscription<HostNotification>? _eventsSub;
+  PigcodeRpcClient? _boundRpc;
+  int _boundSessionId = 0;
+  int _openGeneration = 0;
+  int _lastSyncedReadSeq = 0;
+  bool _disposed = false;
+
+  @override
+  ThreadViewState build() {
+    _disposed = false;
+
+    ref.listen<HostConnectionState>(connectionProvider, (previous, next) {
+      if (_disposed) {
+        return;
+      }
+      if (previous?.activeHostId != next.activeHostId) {
+        _openGeneration += 1;
+        unawaited(_detachEvents());
+        _lastSyncedReadSeq = 0;
+        state = const ThreadViewState();
+        return;
+      }
+      if (next.isReady && next.rpcSessionId != _boundSessionId) {
+        _attach(next);
+        final openThreadId = state.threadId;
+        if (openThreadId != null) {
+          unawaited(_resubscribeAfterReconnect(openThreadId));
+        }
+      } else if (!next.isReady && _boundSessionId != 0) {
+        unawaited(_detachEvents());
+      }
+    });
+
+    ref.onDispose(() {
+      _disposed = true;
+      final openId = state.threadId;
+      final rpc = _boundRpc;
+      if (openId != null && rpc != null && !rpc.isClosed) {
+        unawaited(
+          rpc
+              .threadUnsubscribe(ThreadUnsubscribeParams(threadId: openId))
+              .catchError(
+                (Object _) =>
+                    const ThreadUnsubscribeResult(unsubscribed: false),
+              ),
+        );
+      }
+      unawaited(_detachEvents());
+    });
+
+    final currentConnection = ref.read(connectionProvider);
+    if (currentConnection.isReady) {
+      Future<void>.microtask(() {
+        if (!_disposed) {
+          _attach(ref.read(connectionProvider));
+        }
+      });
+    }
+
+    return const ThreadViewState();
+  }
+
+  void _attach(HostConnectionState connection) {
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    if (rpc == null || !connection.isReady) {
+      return;
+    }
+    final sessionId = connection.rpcSessionId;
+    _boundRpc = rpc;
+    _boundSessionId = sessionId;
+    unawaited(_eventsSub?.cancel());
+    _eventsSub = rpc.events.listen((notification) {
+      if (_disposed || _boundSessionId != sessionId) {
+        return;
+      }
+      _handleNotification(notification);
+    });
+  }
+
+  Future<void> _detachEvents() async {
+    _boundSessionId = 0;
+    _boundRpc = null;
+    final sub = _eventsSub;
+    _eventsSub = null;
+    if (sub != null) {
+      await sub.cancel();
+    }
+  }
+
+  /// Opens [threadId], subscribes to live updates, loads the initial `seq` page,
+  /// hydrates pending requests, and marks `readSeq`.
+  Future<void> openThread(
+    ThreadId threadId, {
+    ThreadSummary? initialSummary,
+    int limit = defaultPageSize,
+  }) async {
+    final previousId = state.threadId;
+    if (previousId != null && previousId != threadId) {
+      _unsubscribeBestEffort(previousId);
+    }
+
+    final generation = ++_openGeneration;
+    _lastSyncedReadSeq = initialSummary?.readSeq ?? 0;
+
+    final resolvedSummary =
+        initialSummary ?? ref.read(sidebarProvider).findThread(threadId);
+    state = ThreadViewState(
+      threadId: threadId,
+      summary: resolvedSummary,
+      isLoadingInitial: true,
+    );
+
+    final connection = ref.read(connectionProvider);
+    if (connection.isReady && _boundSessionId != connection.rpcSessionId) {
+      _attach(connection);
+    }
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    final requestHostId = connection.activeHostId;
+    if (rpc == null) {
+      if (!_disposed && generation == _openGeneration) {
+        state = state.copyWith(
+          isLoadingInitial: false,
+          errorMessage: '主机尚未连接，无法加载会话记录。',
+        );
+      }
+      return;
+    }
+
+    try {
+      final result = await rpc.threadSubscribe(
+        ThreadSubscribeParams(threadId: threadId, limit: limit),
+      );
+      if (_disposed ||
+          generation != _openGeneration ||
+          state.threadId != threadId) {
+        return;
+      }
+
+      final merged = _mergeSortedEvents(state.events, result.events);
+      final latestSeq = max(
+        result.latestSeq,
+        merged.isEmpty ? 0 : merged.last.seq,
+      );
+      final activeRun =
+          result.activeRun != null &&
+              !_hasTerminalEventForRun(merged, result.activeRun!.id)
+          ? result.activeRun
+          : null;
+
+      state = state.copyWith(
+        threadId: threadId,
+        events: merged,
+        latestSeq: latestSeq,
+        hasMoreOlder: result.hasMore,
+        isLoadingInitial: false,
+        activeRun: activeRun,
+        clearActiveRun: activeRun == null,
+        clearStreaming: activeRun == null,
+        clearErrorMessage: true,
+      );
+
+      ref
+          .read(approvalProvider.notifier)
+          .hydrateFromThreadEvents(threadId, merged);
+
+      if (latestSeq > _lastSyncedReadSeq) {
+        unawaited(_syncReadSeq(threadId, latestSeq));
+      }
+    } catch (err) {
+      await _handleRpcFailure(err, requestHostId: requestHostId);
+      if (!_disposed &&
+          generation == _openGeneration &&
+          state.threadId == threadId) {
+        state = state.copyWith(
+          isLoadingInitial: false,
+          errorMessage: describeError(err),
+        );
+      }
+    }
+  }
+
+  /// Backward pure-`seq` pagination (`beforeSeq`) loading older history events.
+  Future<void> loadOlderEvents({int limit = defaultPageSize}) async {
+    final threadId = state.threadId;
+    final oldestSeq = state.oldestSeq;
+    if (threadId == null ||
+        oldestSeq == null ||
+        oldestSeq <= 1 ||
+        !state.hasMoreOlder ||
+        state.isLoadingOlder ||
+        state.isLoadingInitial) {
+      return;
+    }
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    final requestHostId = ref.read(connectionProvider).activeHostId;
+    if (rpc == null) {
+      return;
+    }
+
+    final generation = _openGeneration;
+    state = state.copyWith(isLoadingOlder: true, clearErrorMessage: true);
+    try {
+      final result = await rpc.threadEvents(
+        ThreadEventsParams(
+          threadId: threadId,
+          beforeSeq: oldestSeq,
+          limit: limit,
+        ),
+      );
+      if (_disposed ||
+          generation != _openGeneration ||
+          state.threadId != threadId) {
+        return;
+      }
+
+      final merged = _mergeSortedEvents(result.events, state.events);
+      state = state.copyWith(
+        events: merged,
+        latestSeq: max(state.latestSeq, result.latestSeq),
+        hasMoreOlder: result.hasMore,
+        isLoadingOlder: false,
+      );
+    } catch (err) {
+      await _handleRpcFailure(err, requestHostId: requestHostId);
+      if (!_disposed &&
+          generation == _openGeneration &&
+          state.threadId == threadId) {
+        state = state.copyWith(
+          isLoadingOlder: false,
+          errorMessage: describeError(err),
+        );
+      }
+    }
+  }
+
+  /// Forward pure-`seq` pagination (`afterSeq`) catching up newer events.
+  Future<void> syncNewerEvents({int limit = defaultPageSize}) async {
+    final threadId = state.threadId;
+    if (threadId == null) {
+      return;
+    }
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    final requestHostId = ref.read(connectionProvider).activeHostId;
+    if (rpc == null) {
+      return;
+    }
+    final generation = _openGeneration;
+    try {
+      final result = await rpc.threadEvents(
+        ThreadEventsParams(
+          threadId: threadId,
+          afterSeq: state.latestSeq,
+          limit: limit,
+        ),
+      );
+      if (_disposed ||
+          generation != _openGeneration ||
+          state.threadId != threadId) {
+        return;
+      }
+
+      final merged = _mergeSortedEvents(state.events, result.events);
+      final nextLatest = max(
+        max(state.latestSeq, result.latestSeq),
+        merged.isEmpty ? 0 : merged.last.seq,
+      );
+      state = state.copyWith(events: merged, latestSeq: nextLatest);
+
+      ref
+          .read(approvalProvider.notifier)
+          .hydrateFromThreadEvents(threadId, result.events);
+
+      if (nextLatest > _lastSyncedReadSeq) {
+        unawaited(_syncReadSeq(threadId, nextLatest));
+      }
+    } catch (err) {
+      await _handleRpcFailure(err, requestHostId: requestHostId);
+      if (!_disposed &&
+          generation == _openGeneration &&
+          state.threadId == threadId) {
+        state = state.copyWith(errorMessage: describeError(err));
+      }
+    }
+  }
+
+  /// Starts a new Agent run via `run.start` with an idempotent UUID `commandId`.
+  Future<RunStartResult?> sendMessage(
+    String text, {
+    String? instanceId,
+    String? modelId,
+    PermissionMode? permissionMode,
+    bool? planMode,
+  }) async {
+    final threadId = state.threadId;
+    final trimmed = text.trim();
+    if (threadId == null || trimmed.isEmpty || state.isSending) {
+      return null;
+    }
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    final requestHostId = ref.read(connectionProvider).activeHostId;
+    if (rpc == null) {
+      state = state.copyWith(errorMessage: '当前未连接到主机，无法发送消息。');
+      return null;
+    }
+
+    final generation = _openGeneration;
+    state = state.copyWith(isSending: true, clearErrorMessage: true);
+    try {
+      final commandId = ref.read(uuidGeneratorProvider)();
+      final result = await rpc.runStart(
+        RunStartParams(
+          commandId: commandId,
+          threadId: threadId,
+          text: trimmed,
+          instanceId: instanceId,
+          modelId: modelId,
+          permissionMode: permissionMode,
+          planMode: planMode,
+        ),
+      );
+      if (_disposed ||
+          generation != _openGeneration ||
+          state.threadId != threadId) {
+        return result;
+      }
+
+      if (_hasTerminalEventForRun(state.events, result.runId)) {
+        state = state.copyWith(isSending: false);
+        return result;
+      }
+
+      final nowIso = ref.read(clockProvider)().toUtc().toIso8601String();
+      final existingActiveRun = state.activeRun;
+      final nextActiveRun =
+          (existingActiveRun != null && existingActiveRun.id == result.runId)
+          ? existingActiveRun
+          : RunSummary(
+              id: result.runId,
+              threadId: threadId,
+              status: result.status,
+              startedAt: nowIso,
+            );
+      final existingStreaming = state.streaming;
+      final nextStreaming =
+          (existingStreaming != null && existingStreaming.runId == result.runId)
+          ? existingStreaming
+          : StreamingRunBuffer(runId: result.runId);
+
+      state = state.copyWith(
+        isSending: false,
+        activeRun: nextActiveRun,
+        streaming: nextStreaming,
+      );
+      return result;
+    } catch (err) {
+      await _handleRpcFailure(err, requestHostId: requestHostId);
+      if (!_disposed &&
+          generation == _openGeneration &&
+          state.threadId == threadId) {
+        state = state.copyWith(
+          isSending: false,
+          errorMessage: describeError(err),
+        );
+      }
+      return null;
+    }
+  }
+
+  /// Interrupts the currently active run via `run.interrupt`.
+  Future<RunInterruptResult?> interruptRun() async {
+    final threadId = state.threadId;
+    if (threadId == null || state.isInterrupting) {
+      return null;
+    }
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    final requestHostId = ref.read(connectionProvider).activeHostId;
+    if (rpc == null) {
+      return null;
+    }
+
+    final generation = _openGeneration;
+    state = state.copyWith(isInterrupting: true, clearErrorMessage: true);
+    try {
+      final result = await rpc.runInterrupt(
+        RunInterruptParams(threadId: threadId, runId: state.activeRun?.id),
+      );
+      if (!_disposed &&
+          generation == _openGeneration &&
+          state.threadId == threadId) {
+        state = state.copyWith(
+          isInterrupting: false,
+          clearActiveRun: !result.interrupted,
+          clearStreaming: !result.interrupted,
+        );
+      }
+      return result;
+    } catch (err) {
+      await _handleRpcFailure(err, requestHostId: requestHostId);
+      if (!_disposed &&
+          generation == _openGeneration &&
+          state.threadId == threadId) {
+        state = state.copyWith(
+          isInterrupting: false,
+          errorMessage: describeError(err),
+        );
+      }
+      return null;
+    }
+  }
+
+  /// Unsubscribes and clears the currently opened thread state.
+  Future<void> closeThread() async {
+    final openId = state.threadId;
+    _openGeneration += 1;
+    _lastSyncedReadSeq = 0;
+    if (openId != null) {
+      _unsubscribeBestEffort(openId);
+    }
+    if (!_disposed) {
+      state = const ThreadViewState();
+    }
+  }
+
+  /// Closes the thread only if [threadId] is still the active opened thread.
+  Future<void> closeThreadIfMatches(ThreadId threadId) async {
+    if (_disposed || state.threadId != threadId) {
+      return;
+    }
+    await closeThread();
+  }
+
+  Future<void> _resubscribeAfterReconnect(ThreadId threadId) async {
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    if (rpc == null) {
+      return;
+    }
+    final generation = _openGeneration;
+    try {
+      final result = await rpc.threadSubscribe(
+        ThreadSubscribeParams(
+          threadId: threadId,
+          afterSeq: state.latestSeq > 0 ? state.latestSeq : null,
+          limit: defaultPageSize,
+        ),
+      );
+      if (_disposed ||
+          generation != _openGeneration ||
+          state.threadId != threadId) {
+        return;
+      }
+      final merged = _mergeSortedEvents(state.events, result.events);
+      final latestSeq = max(
+        max(state.latestSeq, result.latestSeq),
+        merged.isEmpty ? 0 : merged.last.seq,
+      );
+      final activeRun =
+          result.activeRun != null &&
+              !_hasTerminalEventForRun(merged, result.activeRun!.id)
+          ? result.activeRun
+          : null;
+      state = state.copyWith(
+        events: merged,
+        latestSeq: latestSeq,
+        activeRun: activeRun,
+        clearActiveRun: activeRun == null,
+        clearStreaming: activeRun == null,
+      );
+      ref
+          .read(approvalProvider.notifier)
+          .hydrateFromThreadEvents(threadId, result.events);
+      if (latestSeq > _lastSyncedReadSeq) {
+        unawaited(_syncReadSeq(threadId, latestSeq));
+      }
+    } catch (_) {
+      // Best-effort catch-up on reconnect.
+    }
+  }
+
+  void _handleNotification(HostNotification notification) {
+    if (_disposed) {
+      return;
+    }
+    final currentThreadId = state.threadId;
+    if (currentThreadId == null) {
+      return;
+    }
+
+    switch (notification) {
+      case ThreadChangedNotification(:final params):
+        if (params.thread.id == currentThreadId) {
+          state = state.copyWith(summary: params.thread);
+        }
+      case ThreadEventNotification(:final params):
+        final event = params.event;
+        if (event.threadId != currentThreadId) {
+          return;
+        }
+        _applyThreadEvent(event);
+      case ThreadDeltaNotification(:final params):
+        if (params.threadId != currentThreadId) {
+          return;
+        }
+        _applyThreadDelta(params);
+      case ProjectChangedNotification() ||
+          RequestPendingNotification() ||
+          RequestResolvedNotification() ||
+          UnknownHostNotification():
+        break;
+    }
+  }
+
+  void _applyThreadEvent(ThreadEvent event) {
+    final merged = _mergeSortedEvents(state.events, <ThreadEvent>[event]);
+    final nextLatest = max(state.latestSeq, event.seq);
+
+    RunSummary? nextActiveRun = state.activeRun;
+    var clearActiveRun = false;
+    StreamingRunBuffer? nextStreaming = state.streaming;
+    var clearStreaming = false;
+
+    final payload = event.payload;
+    switch (payload) {
+      case ThreadEventPayloadRunQueued():
+        if (event.runId != null) {
+          nextActiveRun = RunSummary(
+            id: event.runId!,
+            threadId: event.threadId,
+            status: RunStatus.queued,
+            startedAt: event.createdAt,
+          );
+          nextStreaming = StreamingRunBuffer(runId: event.runId!);
+        }
+      case ThreadEventPayloadRunStarted():
+        if (event.runId != null) {
+          nextActiveRun = RunSummary(
+            id: event.runId!,
+            threadId: event.threadId,
+            status: RunStatus.running,
+            startedAt: event.createdAt,
+          );
+          if (nextStreaming == null || nextStreaming.runId != event.runId) {
+            nextStreaming = StreamingRunBuffer(runId: event.runId!);
+          }
+        }
+      case ThreadEventPayloadMessageAssistant():
+        if (nextStreaming != null &&
+            (event.runId == null || nextStreaming.runId == event.runId)) {
+          nextStreaming = nextStreaming.copyWith(text: '');
+          if (!nextStreaming.hasVisibleContent) {
+            nextStreaming = nextStreaming.copyWith(text: '');
+          }
+        }
+      case ThreadEventPayloadReasoning():
+        if (nextStreaming != null &&
+            (event.runId == null || nextStreaming.runId == event.runId)) {
+          nextStreaming = nextStreaming.copyWith(reasoning: '');
+        }
+      case ThreadEventPayloadToolCompleted(:final toolId):
+        if (nextStreaming != null &&
+            nextStreaming.toolOutputs.containsKey(toolId)) {
+          final updatedTools = Map<String, String>.of(nextStreaming.toolOutputs)
+            ..remove(toolId);
+          nextStreaming = nextStreaming.copyWith(
+            toolOutputs: Map<String, String>.unmodifiable(updatedTools),
+          );
+        }
+      case ThreadEventPayloadApprovalRequested():
+        if (nextActiveRun != null) {
+          nextActiveRun = RunSummary(
+            id: nextActiveRun.id,
+            threadId: nextActiveRun.threadId,
+            status: RunStatus.waitingApproval,
+            startedAt: nextActiveRun.startedAt,
+            checkpointId: nextActiveRun.checkpointId,
+          );
+        }
+      case ThreadEventPayloadQuestionRequested():
+        if (nextActiveRun != null) {
+          nextActiveRun = RunSummary(
+            id: nextActiveRun.id,
+            threadId: nextActiveRun.threadId,
+            status: RunStatus.waitingInput,
+            startedAt: nextActiveRun.startedAt,
+            checkpointId: nextActiveRun.checkpointId,
+          );
+        }
+      case ThreadEventPayloadApprovalResolved() ||
+          ThreadEventPayloadQuestionAnswered():
+        if (nextActiveRun != null &&
+            (nextActiveRun.status == RunStatus.waitingApproval ||
+                nextActiveRun.status == RunStatus.waitingInput)) {
+          nextActiveRun = RunSummary(
+            id: nextActiveRun.id,
+            threadId: nextActiveRun.threadId,
+            status: RunStatus.running,
+            startedAt: nextActiveRun.startedAt,
+            checkpointId: nextActiveRun.checkpointId,
+          );
+        }
+      case ThreadEventPayloadRunCompleted() ||
+          ThreadEventPayloadRunFailed() ||
+          ThreadEventPayloadRunInterrupted():
+        clearActiveRun = true;
+        clearStreaming = true;
+      case ThreadEventPayloadMessageUser() ||
+          ThreadEventPayloadToolStarted() ||
+          ThreadEventPayloadSubagentStarted() ||
+          ThreadEventPayloadSubagentCompleted() ||
+          ThreadEventPayloadPlanUpdated() ||
+          ThreadEventPayloadCheckpointCreated() ||
+          ThreadEventPayloadNotice() ||
+          ThreadEventPayloadUnknown():
+        break;
+    }
+
+    state = state.copyWith(
+      events: merged,
+      latestSeq: nextLatest,
+      activeRun: clearActiveRun ? null : nextActiveRun,
+      clearActiveRun: clearActiveRun,
+      streaming: clearStreaming ? null : nextStreaming,
+      clearStreaming: clearStreaming,
+    );
+
+    if (nextLatest > _lastSyncedReadSeq) {
+      unawaited(_syncReadSeq(event.threadId, nextLatest));
+    }
+  }
+
+  void _applyThreadDelta(ThreadDeltaParams params) {
+    final current = state.streaming;
+    final StreamingRunBuffer base =
+        (current != null && current.runId == params.runId)
+        ? current
+        : StreamingRunBuffer(runId: params.runId);
+
+    final streamKey = switch (params.kind) {
+      DeltaKind.text => 'text',
+      DeltaKind.reasoning => 'reasoning',
+      DeltaKind.tool => 'tool:${params.toolId ?? '_tool'}',
+      DeltaKind.unknown => 'unknown',
+    };
+    final previousRevision = base.lastRevisions[streamKey] ?? 0;
+    if (params.revision > 0 && params.revision <= previousRevision) {
+      return;
+    }
+
+    final nextRevisions = Map<String, int>.of(base.lastRevisions)
+      ..[streamKey] = params.revision;
+
+    final StreamingRunBuffer updated;
+    switch (params.kind) {
+      case DeltaKind.text:
+        updated = base.copyWith(
+          text: '${base.text}${params.delta}',
+          lastRevisions: Map<String, int>.unmodifiable(nextRevisions),
+        );
+      case DeltaKind.reasoning:
+        updated = base.copyWith(
+          reasoning: '${base.reasoning}${params.delta}',
+          lastRevisions: Map<String, int>.unmodifiable(nextRevisions),
+        );
+      case DeltaKind.tool:
+        final key = params.toolId ?? '_tool';
+        final nextTools = Map<String, String>.of(base.toolOutputs);
+        nextTools[key] = '${nextTools[key] ?? ''}${params.delta}';
+        updated = base.copyWith(
+          toolOutputs: Map<String, String>.unmodifiable(nextTools),
+          lastRevisions: Map<String, int>.unmodifiable(nextRevisions),
+        );
+      case DeltaKind.unknown:
+        updated = base.copyWith(
+          lastRevisions: Map<String, int>.unmodifiable(nextRevisions),
+        );
+    }
+
+    final activeRun =
+        state.activeRun ??
+        RunSummary(
+          id: params.runId,
+          threadId: params.threadId,
+          status: RunStatus.running,
+          startedAt: ref.read(clockProvider)().toUtc().toIso8601String(),
+        );
+
+    state = state.copyWith(activeRun: activeRun, streaming: updated);
+  }
+
+  Future<void> _syncReadSeq(ThreadId threadId, int seq) async {
+    if (seq <= _lastSyncedReadSeq) {
+      return;
+    }
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    final requestHostId = ref.read(connectionProvider).activeHostId;
+    if (rpc == null) {
+      return;
+    }
+    _lastSyncedReadSeq = seq;
+    try {
+      final result = await rpc.threadUpdate(
+        ThreadUpdateParams(threadId: threadId, readSeq: seq),
+      );
+      if (!_disposed &&
+          ref.read(connectionProvider).activeHostId == requestHostId) {
+        ref.read(sidebarProvider.notifier).upsertThreadLocal(result.thread);
+        if (state.threadId == threadId) {
+          state = state.copyWith(summary: result.thread);
+        }
+      }
+    } catch (_) {
+      // Best-effort read cursor sync.
+    }
+  }
+
+  void _unsubscribeBestEffort(ThreadId threadId) {
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    if (rpc == null || rpc.isClosed) {
+      return;
+    }
+    unawaited(
+      rpc
+          .threadUnsubscribe(ThreadUnsubscribeParams(threadId: threadId))
+          .catchError(
+            (Object _) => const ThreadUnsubscribeResult(unsubscribed: false),
+          ),
+    );
+  }
+
+  Future<void> _handleRpcFailure(Object err, {HostId? requestHostId}) async {
+    if (err is RpcRemoteException && err.code == ErrorCode.deviceRevoked) {
+      final hostId = requestHostId ?? ref.read(connectionProvider).activeHostId;
+      if (hostId != null) {
+        await ref.read(connectionProvider.notifier).handleDeviceRevoked(hostId);
+      }
+    }
+  }
+}
+
+bool _hasTerminalEventForRun(List<ThreadEvent> events, RunId runId) {
+  for (final event in events) {
+    if (event.runId != runId) {
+      continue;
+    }
+    if (event.payload is ThreadEventPayloadRunCompleted ||
+        event.payload is ThreadEventPayloadRunFailed ||
+        event.payload is ThreadEventPayloadRunInterrupted) {
+      return true;
+    }
+  }
+  return false;
+}
+
+List<ThreadEvent> _mergeSortedEvents(List<ThreadEvent> a, List<ThreadEvent> b) {
+  final bySeq = <int, ThreadEvent>{};
+  for (final event in a) {
+    bySeq[event.seq] = event;
+  }
+  for (final event in b) {
+    bySeq[event.seq] = event;
+  }
+  final merged = bySeq.values.toList(growable: false)
+    ..sort((x, y) => x.seq.compareTo(y.seq));
+  return List<ThreadEvent>.unmodifiable(merged);
+}
+
+/// Global Riverpod provider for the active opened Thread view and live stream.
+final NotifierProvider<ThreadNotifier, ThreadViewState> threadProvider =
+    NotifierProvider<ThreadNotifier, ThreadViewState>(ThreadNotifier.new);

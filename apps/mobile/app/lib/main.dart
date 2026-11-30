@@ -1,25 +1,33 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:pigcode_transport/pigcode_transport.dart';
+
+import 'app/app_shell.dart';
+import 'app/theme.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
   runApp(const ProviderScope(child: PigcodeMobileApp()));
 }
 
-/// Minimal placeholder shell for Pigcode Mobile (UI features land in M1-14).
+/// Root Flutter application widget for Pigcode Mobile (M1 minimum closed loop).
 class PigcodeMobileApp extends StatelessWidget {
-  const PigcodeMobileApp({super.key});
+  const PigcodeMobileApp({
+    super.key,
+    this.autoBootstrap = true,
+    this.initialTab = 0,
+  });
+
+  final bool autoBootstrap;
+  final int initialTab;
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Pigcode Mobile',
-      home: Scaffold(
-        appBar: AppBar(title: const Text('Pigcode Mobile')),
-        body: const Center(
-          child: Text('Pigcode Mobile (protocol v$transportProtocolVersion)'),
-        ),
-      ),
+      title: 'Pigcode',
+      debugShowCheckedModeBanner: false,
+      theme: PigcodeTheme.light(),
+      darkTheme: PigcodeTheme.dark(),
+      home: AppShell(autoBootstrap: autoBootstrap, initialTab: initialTab),
     );
   }
 }

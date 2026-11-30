@@ -1,0 +1,365 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:pigcode_mobile/features/thread/thread_page.dart';
+import 'package:pigcode_mobile/state/providers.dart';
+import 'package:pigcode_transport/pigcode_transport.dart';
+
+import '../helpers/fake_rpc_transport.dart';
+import '../helpers/test_fixtures.dart';
+
+void main() {
+  group('Inline Approval & Question widget flows', () {
+    testWidgets(
+      'submits all 3 inline approval decisions (allow-once, allow-for-session, deny)',
+      (tester) async {
+        final store = InMemorySecureStore();
+        final hostKey = await testHostKeyPair(seedByte: 97);
+        final hostId = await hostKey.fingerprintHex();
+        final transport = FakeRpcTransport();
+        final recordedDecisions = <RunRespondApprovalParams>[];
+
+        transport.onRequest = (req, t) {
+          switch (req.method) {
+            case RpcMethods.hostStatus:
+              t.respondSuccess(
+                req.id,
+                HostStatusResult(
+                  hostId: hostId,
+                  hostName: '测试主机',
+                  protocolVersion: 1,
+                  runtime: 'pigcode-host',
+                  activeRuns: 1,
+                  pendingRequests: 3,
+                ).toJson(),
+              );
+            case RpcMethods.projectList:
+              t.respondSuccess(
+                req.id,
+                const ProjectListResult(projects: <ProjectSummary>[]).toJson(),
+              );
+            case RpcMethods.threadList:
+              t.respondSuccess(
+                req.id,
+                const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
+              );
+            case RpcMethods.threadSubscribe:
+              t.respondSuccess(
+                req.id,
+                const ThreadSubscribeResult(
+                  events: <ThreadEvent>[],
+                  hasMore: false,
+                  latestSeq: 0,
+                ).toJson(),
+              );
+            case RpcMethods.runRespondApproval:
+              final params = RunRespondApprovalParams.fromJson(
+                req.params! as Map<String, Object?>,
+              );
+              recordedDecisions.add(params);
+              t.respondSuccess(
+                req.id,
+                const RunRespondApprovalResult(
+                  state: RequestActionState.applied,
+                ).toJson(),
+              );
+            case RpcMethods.threadUnsubscribe:
+              t.respondSuccess(
+                req.id,
+                const ThreadUnsubscribeResult(unsubscribed: true).toJson(),
+              );
+          }
+        };
+
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) => FakeHostConnectionDriver(transport: transport),
+        );
+        final container = ProviderContainer(
+          overrides: <Override>[
+            secureStoreProvider.overrideWithValue(store),
+            connectionDriverFactoryProvider.overrideWithValue(factory),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostId,
+              hostName: '测试主机',
+              hostPublicKey: hostKey.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'tok-approval-ui',
+            );
+        await container.read(connectionProvider.notifier).connectToHost(hostId);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const MaterialApp(home: ThreadPage(threadId: 'th-appr')),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1) allow-once
+        transport.deliverNotification(
+          RpcNotifications.requestPending,
+          const RequestPendingParams(
+            request: PendingRequestView(
+              id: 'req-1',
+              threadId: 'th-appr',
+              runId: 'run-1',
+              kind: PendingRequestKind.approval,
+              createdAt: '2026-11-30T11:00:00Z',
+              approval: ApprovalPayload(
+                toolName: 'Bash',
+                command: 'git status',
+                summary: '检查工作区变更状态',
+                riskLevel: 'low',
+                allowsSessionGrant: true,
+              ),
+            ),
+          ).toJson(),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Bash'), findsOneWidget);
+        expect(find.text('git status'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey<String>('approval-allow-once-req-1')),
+        );
+        await tester.pumpAndSettle();
+
+        // 2) allow-for-session
+        transport.deliverNotification(
+          RpcNotifications.requestPending,
+          const RequestPendingParams(
+            request: PendingRequestView(
+              id: 'req-2',
+              threadId: 'th-appr',
+              runId: 'run-1',
+              kind: PendingRequestKind.approval,
+              createdAt: '2026-11-30T11:01:00Z',
+              approval: ApprovalPayload(
+                toolName: 'Edit',
+                summary: '编辑配置文件',
+                allowsSessionGrant: true,
+              ),
+            ),
+          ).toJson(),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('approval-allow-session-req-2')),
+        );
+        await tester.pumpAndSettle();
+
+        // 3) deny
+        transport.deliverNotification(
+          RpcNotifications.requestPending,
+          const RequestPendingParams(
+            request: PendingRequestView(
+              id: 'req-3',
+              threadId: 'th-appr',
+              runId: 'run-1',
+              kind: PendingRequestKind.approval,
+              createdAt: '2026-11-30T11:02:00Z',
+              approval: ApprovalPayload(
+                toolName: 'Bash',
+                command: 'rm -rf build',
+                riskLevel: 'high',
+              ),
+            ),
+          ).toJson(),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('approval-deny-req-3')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(recordedDecisions, hasLength(3));
+        expect(recordedDecisions[0].decision, ApprovalDecision.allowOnce);
+        expect(recordedDecisions[1].decision, ApprovalDecision.allowForSession);
+        expect(recordedDecisions[2].decision, ApprovalDecision.deny);
+        expect(find.text('工具审批请求'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'renders inline question card (single-select, multi-select, custom text) and submits run.answerQuestion',
+      (tester) async {
+        final store = InMemorySecureStore();
+        final hostKey = await testHostKeyPair(seedByte: 101);
+        final hostId = await hostKey.fingerprintHex();
+        final transport = FakeRpcTransport();
+        RunAnswerQuestionParams? submittedAnswer;
+
+        transport.onRequest = (req, t) {
+          switch (req.method) {
+            case RpcMethods.hostStatus:
+              t.respondSuccess(
+                req.id,
+                HostStatusResult(
+                  hostId: hostId,
+                  hostName: '测试主机',
+                  protocolVersion: 1,
+                  runtime: 'pigcode-host',
+                  activeRuns: 1,
+                  pendingRequests: 1,
+                ).toJson(),
+              );
+            case RpcMethods.projectList:
+              t.respondSuccess(
+                req.id,
+                const ProjectListResult(projects: <ProjectSummary>[]).toJson(),
+              );
+            case RpcMethods.threadList:
+              t.respondSuccess(
+                req.id,
+                const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
+              );
+            case RpcMethods.threadSubscribe:
+              t.respondSuccess(
+                req.id,
+                const ThreadSubscribeResult(
+                  events: <ThreadEvent>[],
+                  hasMore: false,
+                  latestSeq: 0,
+                ).toJson(),
+              );
+            case RpcMethods.runAnswerQuestion:
+              submittedAnswer = RunAnswerQuestionParams.fromJson(
+                req.params! as Map<String, Object?>,
+              );
+              t.respondSuccess(
+                req.id,
+                const RunAnswerQuestionResult(
+                  state: RequestActionState.applied,
+                ).toJson(),
+              );
+            case RpcMethods.threadUnsubscribe:
+              t.respondSuccess(
+                req.id,
+                const ThreadUnsubscribeResult(unsubscribed: true).toJson(),
+              );
+          }
+        };
+
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) => FakeHostConnectionDriver(transport: transport),
+        );
+        final container = ProviderContainer(
+          overrides: <Override>[
+            secureStoreProvider.overrideWithValue(store),
+            connectionDriverFactoryProvider.overrideWithValue(factory),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostId,
+              hostName: '测试主机',
+              hostPublicKey: hostKey.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'tok-question-ui',
+            );
+        await container.read(connectionProvider.notifier).connectToHost(hostId);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const MaterialApp(home: ThreadPage(threadId: 'th-q')),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        transport.deliverNotification(
+          RpcNotifications.requestPending,
+          const RequestPendingParams(
+            request: PendingRequestView(
+              id: 'req-q-ui',
+              threadId: 'th-q',
+              runId: 'run-q',
+              kind: PendingRequestKind.question,
+              createdAt: '2026-11-30T11:05:00Z',
+              questions: <QuestionItem>[
+                QuestionItem(
+                  id: 'q-single',
+                  header: '部署策略',
+                  question: '选择首选通道',
+                  multiSelect: false,
+                  options: <QuestionOption>[
+                    QuestionOption(label: 'LAN 优先', description: '同局域网低延迟直连'),
+                    QuestionOption(label: '仅中继'),
+                  ],
+                ),
+                QuestionItem(
+                  id: 'q-multi',
+                  header: '验证项',
+                  question: '需要覆盖哪些检查？',
+                  multiSelect: true,
+                  options: <QuestionOption>[
+                    QuestionOption(label: '单元测试'),
+                    QuestionOption(label: 'Widget 测试'),
+                  ],
+                ),
+              ],
+            ),
+          ).toJson(),
+        );
+        await tester.pumpAndSettle();
+
+        // Select single-choice option.
+        await tester.tap(find.text('LAN 优先'));
+        await tester.pumpAndSettle();
+
+        // Scroll down inside the timeline so the second question & submit button are visible above the composer.
+        await tester.drag(
+          find.byKey(const ValueKey<String>('thread-timeline-list')),
+          const Offset(0, -300),
+        );
+        await tester.pumpAndSettle();
+
+        // Select multiple options and fill custom text.
+        await tester.tap(find.text('单元测试'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Widget 测试'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('question-input-q-multi')),
+          '补齐边界用例',
+        );
+        await tester.pumpAndSettle();
+
+        await tester.drag(
+          find.byKey(const ValueKey<String>('thread-timeline-list')),
+          const Offset(0, -250),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('question-submit-req-q-ui')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(submittedAnswer, isNotNull);
+        expect(submittedAnswer!.requestId, equals('req-q-ui'));
+        expect(submittedAnswer!.answers, hasLength(2));
+        expect(submittedAnswer!.answers[0].questionId, equals('q-single'));
+        expect(
+          submittedAnswer!.answers[0].selected,
+          equals(<String>['LAN 优先']),
+        );
+        expect(submittedAnswer!.answers[1].questionId, equals('q-multi'));
+        expect(
+          submittedAnswer!.answers[1].selected,
+          containsAll(<String>['单元测试', 'Widget 测试']),
+        );
+        expect(submittedAnswer!.answers[1].customText, equals('补齐边界用例'));
+        expect(find.text('Agent 提问'), findsNothing);
+      },
+    );
+  });
+}

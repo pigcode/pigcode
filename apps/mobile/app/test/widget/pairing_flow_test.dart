@@ -1,0 +1,294 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:pigcode_mobile/features/pairing/host_detail_page.dart';
+import 'package:pigcode_mobile/features/pairing/host_list_page.dart';
+import 'package:pigcode_mobile/main.dart';
+import 'package:pigcode_mobile/state/providers.dart';
+import 'package:pigcode_transport/pigcode_transport.dart';
+
+import '../helpers/fake_rpc_transport.dart';
+import '../helpers/test_fixtures.dart';
+
+void main() {
+  group('Pairing & Host List widget flows', () {
+    testWidgets(
+      'paste pairing JSON -> shows 6-digit verification code -> enters paired host list',
+      (tester) async {
+        final store = InMemorySecureStore();
+        final hostKey = await testHostKeyPair(seedByte: 71);
+        final hostId = await hostKey.fingerprintHex();
+        final pairingGate = Completer<void>();
+        final transport = FakeRpcTransport();
+        transport.onRequest = (req, t) {
+          switch (req.method) {
+            case RpcMethods.relayAcknowledge:
+              t.respondSuccess(
+                req.id,
+                const RelayAcknowledgeResult(
+                  acknowledged: true,
+                  relayRevision: 'rev-ui-1',
+                ).toJson(),
+              );
+            case RpcMethods.hostStatus:
+              t.respondSuccess(
+                req.id,
+                HostStatusResult(
+                  hostId: hostId,
+                  hostName: '工作室 Mac',
+                  protocolVersion: 1,
+                  runtime: 'pigcode-host 0.1.0',
+                  activeRuns: 0,
+                  pendingRequests: 0,
+                ).toJson(),
+              );
+            case RpcMethods.projectList:
+              t.respondSuccess(
+                req.id,
+                const ProjectListResult(projects: <ProjectSummary>[]).toJson(),
+              );
+            case RpcMethods.threadList:
+              t.respondSuccess(
+                req.id,
+                const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
+              );
+          }
+        };
+
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) => FakeHostConnectionDriver(
+            transport: transport,
+            verificationCode: '042719',
+            relayRevision: 'rev-ui-1',
+            pairingGate: pairingGate,
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              secureStoreProvider.overrideWithValue(store),
+              connectionDriverFactoryProvider.overrideWithValue(factory),
+              clockProvider.overrideWithValue(() => fixedTestNow),
+              qrScannerBuilderProvider.overrideWithValue(
+                (context, onDetected) => const Center(child: Text('模拟扫码取景框')),
+              ),
+            ],
+            child: const MaterialApp(home: HostListPage()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Starts in empty hosts view; tap CTA to open PairingPage.
+        expect(find.text('尚未配对任何主机'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey<String>('empty-hosts-pair-button')),
+        );
+        await tester.pumpAndSettle();
+
+        // Switch to paste JSON tab.
+        await tester.tap(find.text('粘贴配对 JSON'));
+        await tester.pumpAndSettle();
+
+        final payloadJson = buildTestMobilePairJson(
+          hostKeyPair: hostKey,
+          hostName: '工作室 Mac',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('pairing-json-input')),
+          payloadJson,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('pairing-submit-json-button')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Prominent 6-digit verification code is displayed while waiting on host.
+        expect(find.text('请在主机确认 6 位核对码'), findsOneWidget);
+        expect(find.text('042 719'), findsOneWidget);
+
+        // Host confirms pairing.
+        pairingGate.complete();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pumpAndSettle();
+
+        // Returned to paired hosts list with the newly paired host visible.
+        expect(find.text('工作室 Mac'), findsOneWidget);
+        expect(find.text('已配对主机（1）'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'QR scanner callback triggers 6-digit verification code flow directly',
+      (tester) async {
+        final store = InMemorySecureStore();
+        final hostKey = await testHostKeyPair(seedByte: 73);
+        final hostId = await hostKey.fingerprintHex();
+        final pairingGate = Completer<void>();
+        void Function(String)? capturedOnDetected;
+        final transport = FakeRpcTransport();
+        transport.onRequest = (req, t) {
+          switch (req.method) {
+            case RpcMethods.relayAcknowledge:
+              t.respondSuccess(
+                req.id,
+                const RelayAcknowledgeResult(
+                  acknowledged: true,
+                  relayRevision: 'rev-001',
+                ).toJson(),
+              );
+            case RpcMethods.hostStatus:
+              t.respondSuccess(
+                req.id,
+                HostStatusResult(
+                  hostId: hostId,
+                  hostName: '扫码主机',
+                  protocolVersion: 1,
+                  runtime: 'pigcode-host 0.1.0',
+                  activeRuns: 0,
+                  pendingRequests: 0,
+                ).toJson(),
+              );
+            case RpcMethods.projectList:
+              t.respondSuccess(
+                req.id,
+                const ProjectListResult(projects: <ProjectSummary>[]).toJson(),
+              );
+            case RpcMethods.threadList:
+              t.respondSuccess(
+                req.id,
+                const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
+              );
+          }
+        };
+
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) => FakeHostConnectionDriver(
+            transport: transport,
+            verificationCode: '885201',
+            pairingGate: pairingGate,
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              secureStoreProvider.overrideWithValue(store),
+              connectionDriverFactoryProvider.overrideWithValue(factory),
+              clockProvider.overrideWithValue(() => fixedTestNow),
+              qrScannerBuilderProvider.overrideWithValue((context, onDetected) {
+                capturedOnDetected = onDetected;
+                return const Center(child: Text('模拟相机扫码预览'));
+              }),
+            ],
+            child: const MaterialApp(home: HostListPage()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('host-list-pair-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('模拟相机扫码预览'), findsOneWidget);
+
+        capturedOnDetected!(
+          buildTestMobilePairJson(hostKeyPair: hostKey, hostName: '扫码主机'),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(find.text('885 201'), findsOneWidget);
+
+        pairingGate.complete();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('扫码主机'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'displays revoked host alert banner, cleans up revoked host, and shows D4 reserved slots in detail',
+      (tester) async {
+        final store = InMemorySecureStore();
+        final hostKey = await testHostKeyPair(seedByte: 79);
+        final hostId = await hostKey.fingerprintHex();
+
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) => FakeHostConnectionDriver(
+            transport: FakeRpcTransport(),
+            connectError: const SecureLinkException(
+              SecureLinkErrorCode.revoked,
+              'Device revoked by host.',
+            ),
+          ),
+        );
+
+        final container = ProviderContainer(
+          overrides: <Override>[
+            secureStoreProvider.overrideWithValue(store),
+            connectionDriverFactoryProvider.overrideWithValue(factory),
+            clockProvider.overrideWithValue(() => fixedTestNow),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostId,
+              hostName: '已撤销测试主机',
+              hostPublicKey: hostKey.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'revoked-token',
+            );
+
+        // Verify D4 reserved extension placeholders on HostDetailPage.
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(home: HostDetailPage(hostId: hostId)),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('远程终端'), findsOneWidget);
+        expect(find.text('离线推送提醒（APNs）'), findsOneWidget);
+        expect(find.text('预留'), findsNWidgets(2));
+
+        // Now trigger connect -> receives device.revoked -> renders alert banner on AppShell.
+        await container.read(connectionProvider.notifier).connectToHost(hostId);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const PigcodeMobileApp(autoBootstrap: false, initialTab: 1),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey<String>('revoked-host-alert')),
+          findsOneWidget,
+        );
+        expect(find.text('设备权限已被撤销'), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('revoked-cleanup-button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey<String>('revoked-host-alert')),
+          findsNothing,
+        );
+        expect(find.text('尚未配对任何主机'), findsOneWidget);
+      },
+    );
+  });
+}
