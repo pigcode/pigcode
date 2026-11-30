@@ -1,0 +1,781 @@
+//! ACP `session/request_permission` handling, `interaction_` single-select question mapping,
+//! session-scoped permission grants, strict `planMode`/`switch_mode` guards, and shared MCP
+//! bridge server injection (RFC 02 §5.3).
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use pigcode_protocol::{
+    ApprovalDecision, ApprovalPayload, PermissionMode, QuestionItem, QuestionOption,
+};
+use serde_json::{Value, json};
+use tracing::{debug, warn};
+
+use crate::agents::acp::catalog::AcpStdioMcpServerConfig;
+use crate::agents::adapter::{
+    AgentInteractionHandler, ApprovalRequest, ExecutionPolicySnapshot, QuestionRequest,
+};
+use crate::agents::approval::is_auto_approved_tool;
+use crate::agents::mcp_bridge::{MCP_SERVER_NAME, McpBridgeEndpoint};
+
+/// Prefix identifying an interactive user question encoded inside ACP `session/request_permission`.
+pub const ACP_INTERACTION_PREFIX: &str = "interaction_";
+
+/// One selectable option in an ACP `session/request_permission` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpPermissionOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String,
+    pub description: Option<String>,
+}
+
+/// Normalized tool-call metadata extracted from ACP `session/request_permission` `params.toolCall`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcpPermissionToolCall {
+    pub tool_call_id: String,
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub tool_name: String,
+    pub command: Option<String>,
+    pub raw_input: Option<Value>,
+}
+
+/// Parsed ACP `session/request_permission` request parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcpPermissionRequest {
+    pub session_id: Option<String>,
+    pub tool_call: AcpPermissionToolCall,
+    pub options: Vec<AcpPermissionOption>,
+}
+
+/// Session-scoped memory of `allow-for-session` grants approved by the user during a live ACP
+/// session. Mode switches and `planMode` requests are strictly excluded.
+#[derive(Debug, Default)]
+pub struct AcpSessionGrants {
+    granted_keys: HashSet<String>,
+}
+
+impl AcpSessionGrants {
+    /// Creates an empty grant store for a new ACP session.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Computes a canonical session grant key for `tool_call`.
+    #[must_use]
+    pub fn grant_key(tool_call: &AcpPermissionToolCall) -> String {
+        let kind = tool_call
+            .kind
+            .as_deref()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| "other".to_owned());
+        let name = tool_call.tool_name.trim().to_ascii_lowercase();
+        format!("{kind}:{name}")
+    }
+
+    /// Returns `true` if `tool_call` already has a session grant.
+    #[must_use]
+    pub fn is_granted(&self, tool_call: &AcpPermissionToolCall) -> bool {
+        self.granted_keys.contains(&Self::grant_key(tool_call))
+    }
+
+    /// Records a session grant for `tool_call`.
+    pub fn record_grant(&mut self, tool_call: &AcpPermissionToolCall) {
+        self.granted_keys.insert(Self::grant_key(tool_call));
+    }
+
+    /// Returns the number of currently recorded session grants.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.granted_keys.len()
+    }
+
+    /// Returns `true` if no session grants have been recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.granted_keys.is_empty()
+    }
+}
+
+/// Parses raw ACP `session/request_permission` `params` JSON.
+#[must_use]
+pub fn parse_permission_request(params: &Value) -> AcpPermissionRequest {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let tool_call_val = params.get("toolCall").unwrap_or(&Value::Null);
+    let tool_call_id = tool_call_val
+        .get("toolCallId")
+        .or_else(|| tool_call_val.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tool_call")
+        .to_owned();
+    let title = tool_call_val
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let kind = tool_call_val
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let raw_input = tool_call_val
+        .get("rawInput")
+        .cloned()
+        .filter(|v| !v.is_null());
+    let tool_name = extract_permission_tool_name(tool_call_val, title.as_deref(), kind.as_deref());
+    let command = raw_input.as_ref().and_then(extract_command_from_input);
+
+    let mut options = Vec::new();
+    if let Some(raw_options) = params.get("options").and_then(Value::as_array) {
+        for opt in raw_options {
+            let Some(option_id) = opt
+                .get("optionId")
+                .or_else(|| opt.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = opt
+                .get("name")
+                .or_else(|| opt.get("label"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(option_id)
+                .to_owned();
+            let opt_kind = opt
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("allow_once")
+                .to_owned();
+            let description = opt
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            options.push(AcpPermissionOption {
+                option_id: option_id.to_owned(),
+                name,
+                kind: opt_kind,
+                description,
+            });
+        }
+    }
+
+    AcpPermissionRequest {
+        session_id,
+        tool_call: AcpPermissionToolCall {
+            tool_call_id,
+            title,
+            kind,
+            tool_name,
+            command,
+            raw_input,
+        },
+        options,
+    }
+}
+
+/// Returns `true` if this ACP permission request carries the `interaction_` prefix and must be
+/// presented to the user as a single-select question card via [`ApprovalBridge`].
+#[must_use]
+pub fn is_interaction_question(req: &AcpPermissionRequest) -> bool {
+    starts_with_interaction_prefix(&req.tool_call.tool_call_id)
+        || req
+            .tool_call
+            .kind
+            .as_deref()
+            .is_some_and(starts_with_interaction_prefix)
+        || req
+            .tool_call
+            .title
+            .as_deref()
+            .is_some_and(starts_with_interaction_prefix)
+        || starts_with_interaction_prefix(&req.tool_call.tool_name)
+        || req
+            .options
+            .iter()
+            .any(|opt| starts_with_interaction_prefix(&opt.option_id))
+}
+
+/// Returns `true` if `tool_call` represents a permission/plan mode switch (`switch_mode` /
+/// `ExitPlanMode`), which MUST NEVER be auto-approved (RFC 02 §5.3).
+#[must_use]
+pub fn is_mode_switch_tool_call(tool_call: &AcpPermissionToolCall) -> bool {
+    if let Some(ref kind) = tool_call.kind
+        && matches_mode_switch_token(kind)
+    {
+        return true;
+    }
+    if matches_mode_switch_token(&tool_call.tool_name) {
+        return true;
+    }
+    if let Some(ref title) = tool_call.title
+        && matches_mode_switch_token(title)
+    {
+        return true;
+    }
+    if let Some(ref input) = tool_call.raw_input
+        && let Some(raw_name) = input.get("toolName").and_then(Value::as_str)
+        && matches_mode_switch_token(raw_name)
+    {
+        return true;
+    }
+    false
+}
+
+/// Handles an inbound ACP `session/request_permission` request and produces the JSON-RPC `result`
+/// object (`{ "outcome": { "outcome": "selected", "optionId": ... } | { "outcome": "cancelled" } }`).
+pub async fn handle_permission_request(
+    agent_request_id: String,
+    params: &Value,
+    policy: &ExecutionPolicySnapshot,
+    grants: &Arc<Mutex<AcpSessionGrants>>,
+    interactions: &Arc<dyn AgentInteractionHandler>,
+) -> Value {
+    let parsed = parse_permission_request(params);
+
+    // 1. `interaction_` prefix -> ALWAYS route to single-select question card, never auto-approve.
+    if is_interaction_question(&parsed) {
+        return handle_interaction_question(agent_request_id, &parsed, interactions).await;
+    }
+
+    let is_mode_switch = is_mode_switch_tool_call(&parsed.tool_call);
+
+    // 2. Strict RFC 02 §5.3 invariant: `planMode` and `switch_mode` are NEVER auto-approved,
+    //    even under `full-access`, `auto-accept-edits`, or prior session grants.
+    let forbid_auto_approve = policy.plan_mode || is_mode_switch;
+
+    if !forbid_auto_approve {
+        if let Some(option_id) =
+            try_auto_approve_option(&parsed.tool_call, &parsed.options, policy, grants)
+        {
+            debug!(
+                tool_name = %parsed.tool_call.tool_name,
+                option_id = %option_id,
+                permission_mode = ?policy.permission_mode,
+                "auto-approved ACP permission request"
+            );
+            return selected_outcome(option_id);
+        }
+    } else {
+        debug!(
+            tool_name = %parsed.tool_call.tool_name,
+            plan_mode = policy.plan_mode,
+            is_mode_switch,
+            "requiring explicit user approval for planMode / switch_mode ACP permission request"
+        );
+    }
+
+    // 3. Interactive approval via Host `ApprovalBridge`.
+    let approval_req = ApprovalRequest {
+        agent_request_id: Some(agent_request_id),
+        payload: ApprovalPayload {
+            tool_name: parsed.tool_call.tool_name.clone(),
+            summary: parsed.tool_call.title.clone(),
+            command: parsed.tool_call.command.clone(),
+            input: parsed.tool_call.raw_input.clone(),
+            risk_level: Some(classify_risk_level(&parsed.tool_call, is_mode_switch).to_owned()),
+            allows_session_grant: !forbid_auto_approve && has_allow_option(&parsed.options),
+        },
+        permission_suggestions: None,
+        // Passing `true` whenever `plan_mode` or `is_mode_switch` also prevents any downstream
+        // auto-approval in `ApprovalBridge`.
+        is_mode_switch: forbid_auto_approve,
+    };
+
+    let resolution = match interactions.request_approval(approval_req).await {
+        Ok(res) => res,
+        Err(err) => {
+            warn!(
+                tool_name = %parsed.tool_call.tool_name,
+                error = %err,
+                "ACP approval callback failed; returning cancelled outcome"
+            );
+            return cancelled_outcome();
+        }
+    };
+
+    match resolution.decision {
+        ApprovalDecision::AllowOnce => select_allow_once_option(&parsed.options)
+            .map(selected_outcome)
+            .unwrap_or_else(cancelled_outcome),
+        ApprovalDecision::AllowForSession => {
+            if !forbid_auto_approve {
+                let mut guard = grants
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.record_grant(&parsed.tool_call);
+            }
+            select_allow_always_option(&parsed.options)
+                .map(selected_outcome)
+                .unwrap_or_else(cancelled_outcome)
+        }
+        ApprovalDecision::Deny => select_reject_option(&parsed.options)
+            .map(selected_outcome)
+            .unwrap_or_else(cancelled_outcome),
+    }
+}
+
+/// Builds the ACP `mcpServers` array for `session/new`, `session/resume`, and `session/load`.
+///
+/// Prefers the shared local Streamable HTTP MCP bridge (`McpBridgeEndpoint::acp_mcp_server_json`)
+/// when the ACP Agent advertises `mcpCapabilities.http: true`, and falls back to the configured
+/// stdio MCP server (`AcpStdioMcpServerConfig`) otherwise.
+#[must_use]
+pub fn build_acp_mcp_servers(
+    mcp_endpoint: Option<&McpBridgeEndpoint>,
+    supports_http_mcp: bool,
+    supports_sse_mcp: bool,
+    stdio_fallback: Option<&AcpStdioMcpServerConfig>,
+    extra_servers: &[Value],
+) -> Vec<Value> {
+    let mut servers = Vec::new();
+
+    if let Some(endpoint) = mcp_endpoint {
+        if supports_http_mcp {
+            servers.push(endpoint.acp_mcp_server_json(MCP_SERVER_NAME));
+        } else if let Some(stdio) = stdio_fallback {
+            debug!(
+                server_name = MCP_SERVER_NAME,
+                "ACP agent does not advertise HTTP MCP support; falling back to stdio MCP server"
+            );
+            servers.push(stdio.to_acp_json(MCP_SERVER_NAME));
+        } else {
+            debug!(
+                "ACP agent does not advertise HTTP MCP support and no stdio MCP fallback is configured; omitting HTTP MCP bridge"
+            );
+        }
+    } else if let Some(stdio) = stdio_fallback {
+        servers.push(stdio.to_acp_json(MCP_SERVER_NAME));
+    }
+
+    for extra in extra_servers {
+        let server_type = extra
+            .get("type")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        match server_type.as_deref() {
+            Some("http") if !supports_http_mcp => {
+                debug!("omitting extra HTTP MCP server unsupported by ACP agent");
+            }
+            Some("sse") if !supports_sse_mcp => {
+                debug!("omitting extra SSE MCP server unsupported by ACP agent");
+            }
+            _ => servers.push(extra.clone()),
+        }
+    }
+
+    servers
+}
+
+/// Constructs a canonical ACP `cancelled` permission outcome.
+#[must_use]
+pub fn cancelled_outcome() -> Value {
+    json!({
+        "outcome": {
+            "outcome": "cancelled"
+        }
+    })
+}
+
+/// Constructs a canonical ACP `selected` permission outcome for `option_id`.
+#[must_use]
+pub fn selected_outcome(option_id: &str) -> Value {
+    json!({
+        "outcome": {
+            "outcome": "selected",
+            "optionId": option_id
+        }
+    })
+}
+
+async fn handle_interaction_question(
+    agent_request_id: String,
+    parsed: &AcpPermissionRequest,
+    interactions: &Arc<dyn AgentInteractionHandler>,
+) -> Value {
+    let has_prefixed_options = parsed
+        .options
+        .iter()
+        .any(|opt| starts_with_interaction_prefix(&opt.option_id));
+
+    let candidate_options: Vec<&AcpPermissionOption> = if has_prefixed_options {
+        parsed
+            .options
+            .iter()
+            .filter(|opt| starts_with_interaction_prefix(&opt.option_id))
+            .collect()
+    } else {
+        let non_reject: Vec<&AcpPermissionOption> = parsed
+            .options
+            .iter()
+            .filter(|opt| !is_reject_kind(&opt.kind))
+            .collect();
+        if non_reject.is_empty() {
+            parsed.options.iter().collect()
+        } else {
+            non_reject
+        }
+    };
+
+    let question_text = parsed
+        .tool_call
+        .raw_input
+        .as_ref()
+        .and_then(|input| {
+            input
+                .get("question")
+                .or_else(|| input.get("prompt"))
+                .or_else(|| input.get("message"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            parsed
+                .tool_call
+                .title
+                .as_deref()
+                .map(strip_interaction_prefix)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "Select an option".to_owned());
+
+    let header = parsed
+        .tool_call
+        .raw_input
+        .as_ref()
+        .and_then(|input| input.get("header").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let question_id = parsed.tool_call.tool_call_id.clone();
+    let question_item = QuestionItem {
+        id: question_id.clone(),
+        header,
+        question: question_text,
+        // RFC 02 §5.3: `interaction_` maps to a single-select question card.
+        multi_select: false,
+        options: candidate_options
+            .iter()
+            .map(|opt| QuestionOption {
+                label: opt.name.clone(),
+                description: opt.description.clone(),
+            })
+            .collect(),
+    };
+
+    let request = QuestionRequest {
+        agent_request_id: Some(agent_request_id),
+        questions: vec![question_item],
+    };
+
+    let resolution = match interactions.request_question(request).await {
+        Ok(res) => res,
+        Err(err) => {
+            warn!(
+                question_id = %question_id,
+                error = %err,
+                "ACP interaction question callback failed; returning cancelled outcome"
+            );
+            return cancelled_outcome();
+        }
+    };
+
+    if !resolution.answered {
+        return cancelled_outcome();
+    }
+
+    let answer = resolution
+        .answers
+        .iter()
+        .find(|ans| ans.question_id == question_id)
+        .or_else(|| resolution.answers.first());
+
+    let Some(answer) = answer else {
+        return cancelled_outcome();
+    };
+
+    let mut choice_tokens: Vec<&str> = answer
+        .selected
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(custom) = answer
+        .custom_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        choice_tokens.push(custom);
+    }
+
+    for token in choice_tokens {
+        if let Some(matched) = find_matching_option(&candidate_options, token)
+            .or_else(|| find_matching_option_slice(&parsed.options, token))
+        {
+            return selected_outcome(&matched.option_id);
+        }
+    }
+
+    cancelled_outcome()
+}
+
+fn find_matching_option<'a>(
+    options: &[&'a AcpPermissionOption],
+    token: &str,
+) -> Option<&'a AcpPermissionOption> {
+    options
+        .iter()
+        .copied()
+        .find(|opt| opt.option_id == token)
+        .or_else(|| options.iter().copied().find(|opt| opt.name == token))
+        .or_else(|| {
+            options.iter().copied().find(|opt| {
+                opt.option_id.eq_ignore_ascii_case(token) || opt.name.eq_ignore_ascii_case(token)
+            })
+        })
+}
+
+fn find_matching_option_slice<'a>(
+    options: &'a [AcpPermissionOption],
+    token: &str,
+) -> Option<&'a AcpPermissionOption> {
+    options
+        .iter()
+        .find(|opt| opt.option_id == token)
+        .or_else(|| options.iter().find(|opt| opt.name == token))
+        .or_else(|| {
+            options.iter().find(|opt| {
+                opt.option_id.eq_ignore_ascii_case(token) || opt.name.eq_ignore_ascii_case(token)
+            })
+        })
+}
+
+fn try_auto_approve_option<'a>(
+    tool_call: &AcpPermissionToolCall,
+    options: &'a [AcpPermissionOption],
+    policy: &ExecutionPolicySnapshot,
+    grants: &Arc<Mutex<AcpSessionGrants>>,
+) -> Option<&'a str> {
+    // Built-in safe read-only tools (`thread_read` / `*__thread_read`).
+    if is_auto_approved_tool(&tool_call.tool_name) {
+        return select_allow_once_option(options);
+    }
+
+    // Session-scoped `allow-for-session` grant previously approved by the user.
+    let has_session_grant = {
+        let guard = grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.is_granted(tool_call)
+    };
+    if has_session_grant {
+        return select_allow_always_option(options);
+    }
+
+    match policy.permission_mode {
+        PermissionMode::FullAccess => select_allow_always_option(options),
+        PermissionMode::AutoAcceptEdits => {
+            if is_auto_accept_edit_kind(tool_call.kind.as_deref()) {
+                select_allow_once_option(options)
+            } else {
+                None
+            }
+        }
+        PermissionMode::Auto => {
+            if is_auto_mode_safe_kind(tool_call.kind.as_deref()) {
+                select_allow_once_option(options)
+            } else {
+                None
+            }
+        }
+        PermissionMode::ApprovalRequired => None,
+    }
+}
+
+fn is_auto_accept_edit_kind(kind: Option<&str>) -> bool {
+    let Some(k) = kind else {
+        return false;
+    };
+    matches!(
+        k.trim().to_ascii_lowercase().as_str(),
+        "edit" | "read" | "search" | "think" | "move"
+    )
+}
+
+fn is_auto_mode_safe_kind(kind: Option<&str>) -> bool {
+    let Some(k) = kind else {
+        return false;
+    };
+    matches!(
+        k.trim().to_ascii_lowercase().as_str(),
+        "edit" | "read" | "search" | "think" | "move" | "fetch"
+    )
+}
+
+fn has_allow_option(options: &[AcpPermissionOption]) -> bool {
+    select_allow_once_option(options).is_some()
+}
+
+fn select_allow_once_option(options: &[AcpPermissionOption]) -> Option<&str> {
+    options
+        .iter()
+        .find(|opt| opt.kind.eq_ignore_ascii_case("allow_once"))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|opt| opt.kind.eq_ignore_ascii_case("allow_always"))
+        })
+        .map(|opt| opt.option_id.as_str())
+}
+
+fn select_allow_always_option(options: &[AcpPermissionOption]) -> Option<&str> {
+    options
+        .iter()
+        .find(|opt| opt.kind.eq_ignore_ascii_case("allow_always"))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|opt| opt.kind.eq_ignore_ascii_case("allow_once"))
+        })
+        .map(|opt| opt.option_id.as_str())
+}
+
+fn select_reject_option(options: &[AcpPermissionOption]) -> Option<&str> {
+    options
+        .iter()
+        .find(|opt| opt.kind.eq_ignore_ascii_case("reject_once"))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|opt| opt.kind.eq_ignore_ascii_case("reject_always"))
+        })
+        .map(|opt| opt.option_id.as_str())
+}
+
+fn is_reject_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "reject_once" | "reject_always"
+    )
+}
+
+fn starts_with_interaction_prefix(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed
+        .as_bytes()
+        .get(..ACP_INTERACTION_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ACP_INTERACTION_PREFIX.as_bytes()))
+}
+
+fn strip_interaction_prefix(value: &str) -> &str {
+    let trimmed = value.trim();
+    if starts_with_interaction_prefix(trimmed) {
+        trimmed
+            .get(ACP_INTERACTION_PREFIX.len()..)
+            .map(str::trim)
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    }
+}
+
+fn matches_mode_switch_token(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower == "switch_mode"
+        || lower == "switch-mode"
+        || lower == "mode_switch"
+        || lower == "exit_plan_mode"
+        || lower == "exit-plan-mode"
+        || lower == "exitplanmode"
+        || lower.contains("switch_mode")
+        || lower.contains("exit_plan_mode")
+        || lower.contains("exitplanmode")
+}
+
+fn extract_permission_tool_name(
+    tool_call_val: &Value,
+    title: Option<&str>,
+    kind: Option<&str>,
+) -> String {
+    if let Some(explicit) = tool_call_val
+        .get("toolName")
+        .or_else(|| tool_call_val.get("_meta").and_then(|m| m.get("toolName")))
+        .or_else(|| {
+            tool_call_val
+                .get("_meta")
+                .and_then(|m| m.get("claudeCode"))
+                .and_then(|c| c.get("toolName"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_owned();
+    }
+
+    if let Some(t) = title
+        && is_auto_approved_tool(t)
+    {
+        return t.to_owned();
+    }
+
+    if let Some(k) = kind
+        && !k.eq_ignore_ascii_case("other")
+    {
+        return k.to_owned();
+    }
+
+    title.unwrap_or("tool").to_owned()
+}
+
+fn extract_command_from_input(input: &Value) -> Option<String> {
+    input
+        .get("command")
+        .or_else(|| input.get("cmd"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn classify_risk_level(tool_call: &AcpPermissionToolCall, is_mode_switch: bool) -> &'static str {
+    if is_mode_switch {
+        return "high";
+    }
+    match tool_call
+        .kind
+        .as_deref()
+        .unwrap_or("other")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "read" | "search" | "think" => "low",
+        "edit" | "move" | "fetch" => "medium",
+        "execute" | "delete" => "high",
+        _ => "medium",
+    }
+}

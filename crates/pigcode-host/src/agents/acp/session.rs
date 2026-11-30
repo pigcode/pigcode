@@ -1,0 +1,1615 @@
+//! ACP session lifecycle management: `initialize`, `authenticate` (`-32000`),
+//! `session/{new,resume,load,fork}`, `liveOnly` reuse, `-32002` session loss detection,
+//! `session/set_config_option` with fallback to `session/set_mode`/`session/set_model`,
+//! `session/prompt`, `session/cancel` (5s fallback process-tree kill), and `session/close` (3s
+//! timeout) (RFC 02 §5.3).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use pigcode_protocol::{AgentModelOption, PermissionMode};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::agents::acp::catalog::{DEFAULT_VERSION_PROBE_TIMEOUT, ResolvedAcpLaunch};
+use crate::agents::acp::connection::{
+    ACP_AUTH_REQUIRED, AcpConnection, AcpSpawnConfig, ConnectionError, DEFAULT_MAX_MESSAGE_BYTES,
+    DEFAULT_SETUP_TIMEOUT, InboundEvent, InboundEventHandler, InboundNotification, InboundRequest,
+    JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,
+};
+use crate::agents::acp::permissions::{
+    AcpSessionGrants, build_acp_mcp_servers, cancelled_outcome, handle_permission_request,
+};
+use crate::agents::acp::turn::{
+    AcpConfigOption, AcpModeDescriptor, TurnNormalizer, extract_metadata_update,
+    extract_models_from_config_options, extract_models_from_session_result, parse_available_modes,
+    parse_config_options,
+};
+use crate::agents::adapter::{
+    AgentError, AgentEvent, AgentInteractionHandler, AgentSlashCommand, ExecutionPolicySnapshot,
+    RunEventSink, SendTurnRequest, TurnOutcome,
+};
+use crate::agents::mcp_bridge::McpBridgeEndpoint;
+use crate::agents::process_tree::DEFAULT_TERMINATE_GRACE;
+
+/// ACP protocol version negotiated during `initialize` (RFC 02 §5.3).
+pub const ACP_PROTOCOL_VERSION: u32 = 1;
+
+/// Default grace window after sending `session/cancel` before escalating to process-tree kill (`5s`).
+pub const DEFAULT_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default timeout for `session/close` during session disposal (`3s`).
+pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Timeout and size-cap configuration for [`crate::agents::acp::AcpAdapter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpTimeouts {
+    /// Total budget for `initialize`, `authenticate`, `session/{new,resume,load,fork}`, and
+    /// initial policy setup (`90s` default).
+    pub setup: Duration,
+    /// Grace window after `session/cancel` before process-tree termination (`5s` default).
+    pub cancel: Duration,
+    /// Timeout for `session/close` before shutting down the subprocess (`3s` default).
+    pub close: Duration,
+    /// Escalation grace between `SIGTERM` and `SIGKILL` during process-tree termination (`3s` default).
+    pub terminate_grace: Duration,
+    /// Timeout for best-effort `--version` probe during `detect()` (`3s` default).
+    pub version_probe: Duration,
+    /// Hard single-message NDJSON byte cap (`16 MiB` default).
+    pub max_message_bytes: usize,
+}
+
+impl Default for AcpTimeouts {
+    fn default() -> Self {
+        Self {
+            setup: DEFAULT_SETUP_TIMEOUT,
+            cancel: DEFAULT_CANCEL_TIMEOUT,
+            close: DEFAULT_CLOSE_TIMEOUT,
+            terminate_grace: DEFAULT_TERMINATE_GRACE,
+            version_probe: DEFAULT_VERSION_PROBE_TIMEOUT,
+            max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        }
+    }
+}
+
+/// Authentication method advertised by an ACP Agent in `initialize`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpAuthMethod {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// Capabilities reported by an ACP Agent in `initialize`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpAgentCapabilities {
+    pub load_session: bool,
+    pub resume_session: bool,
+    pub fork_session: bool,
+    pub close_session: bool,
+    pub mcp_http: bool,
+    pub mcp_sse: bool,
+    pub prompt_image: bool,
+}
+
+/// Parsed `initialize` handshake response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpInitializeInfo {
+    pub protocol_version: u32,
+    pub capabilities: AcpAgentCapabilities,
+    pub auth_methods: Vec<AcpAuthMethod>,
+    pub agent_name: Option<String>,
+    pub agent_version: Option<String>,
+}
+
+/// Shared metadata cache updated whenever an ACP session discovers models or slash commands.
+#[derive(Debug, Clone, Default)]
+pub struct AcpMetadataCache {
+    entries: Arc<Mutex<HashMap<String, CachedAgentMetadata>>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedAgentMetadata {
+    models: Vec<AgentModelOption>,
+    commands: Vec<AgentSlashCommand>,
+}
+
+impl AcpMetadataCache {
+    /// Creates an empty metadata cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Updates cached models for `continuation_key`.
+    pub fn update_models(&self, continuation_key: &str, models: Vec<AgentModelOption>) {
+        if models.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entry(continuation_key.to_owned()).or_default().models = models;
+    }
+
+    /// Updates cached slash commands for `continuation_key`.
+    pub fn update_commands(&self, continuation_key: &str, commands: Vec<AgentSlashCommand>) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(continuation_key.to_owned())
+            .or_default()
+            .commands = commands;
+    }
+
+    /// Returns cached models for `continuation_key`, if any.
+    #[must_use]
+    pub fn models(&self, continuation_key: &str) -> Vec<AgentModelOption> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(continuation_key)
+            .map(|e| e.models.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns cached slash commands for `continuation_key`, if any.
+    #[must_use]
+    pub fn commands(&self, continuation_key: &str) -> Vec<AgentSlashCommand> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(continuation_key)
+            .map(|e| e.commands.clone())
+            .unwrap_or_default()
+    }
+}
+
+struct ActiveTurnRoute {
+    inbound_tx: mpsc::UnboundedSender<InboundEvent>,
+    ext_cancel_tx: watch::Sender<bool>,
+    cancel_sent: Arc<AtomicBool>,
+}
+
+struct SessionMutableState {
+    config_options: Vec<AcpConfigOption>,
+    available_modes: Vec<AcpModeDescriptor>,
+    current_mode_id: Option<String>,
+    applied_policy: Option<ExecutionPolicySnapshot>,
+    config_option_unsupported: bool,
+    close_unsupported: bool,
+    active_turn: Option<ActiveTurnRoute>,
+    /// Deferred connection reference used to reject out-of-turn Agent->Host requests safely.
+    connection: Option<AcpConnection>,
+}
+
+struct SessionRouter {
+    continuation_key: String,
+    metadata_cache: AcpMetadataCache,
+    state: Mutex<SessionMutableState>,
+}
+
+impl SessionRouter {
+    fn new(continuation_key: String, metadata_cache: AcpMetadataCache) -> Self {
+        Self {
+            continuation_key,
+            metadata_cache,
+            state: Mutex::new(SessionMutableState {
+                config_options: Vec::new(),
+                available_modes: Vec::new(),
+                current_mode_id: None,
+                applied_policy: None,
+                config_option_unsupported: false,
+                close_unsupported: false,
+                active_turn: None,
+                connection: None,
+            }),
+        }
+    }
+
+    fn attach_connection(&self, connection: AcpConnection) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.connection = Some(connection);
+    }
+
+    fn apply_metadata_from_update(
+        &self,
+        commands: Option<Vec<AgentSlashCommand>>,
+        models: Option<Vec<AgentModelOption>>,
+        config_options: Option<Vec<AcpConfigOption>>,
+        current_mode_id: Option<String>,
+    ) {
+        if let Some(cmds) = commands {
+            self.metadata_cache
+                .update_commands(&self.continuation_key, cmds);
+        }
+        if let Some(mdls) = models {
+            self.metadata_cache
+                .update_models(&self.continuation_key, mdls);
+        }
+        if config_options.is_some() || current_mode_id.is_some() {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(opts) = config_options {
+                guard.config_options = opts;
+                guard.applied_policy = None;
+            }
+            if let Some(mode_id) = current_mode_id {
+                guard.current_mode_id = Some(mode_id);
+                // Agent transitioned modes mid-turn (e.g. exiting `plan` -> `default`):
+                // invalidate `applied_policy` so subsequent turns re-apply the locked policy.
+                guard.applied_policy = None;
+            }
+        }
+    }
+
+    fn handle_inbound(&self, event: InboundEvent) {
+        match event {
+            InboundEvent::Notification(notif) => {
+                // Always extract out-of-band metadata (`available_commands_update`,
+                // `config_option_update`, `current_mode_update`) even before `send()` begins.
+                if notif.method == "session/update" {
+                    let meta = extract_metadata_update(&notif.params);
+                    self.apply_metadata_from_update(
+                        meta.commands,
+                        meta.models,
+                        meta.config_options,
+                        meta.current_mode_id,
+                    );
+                }
+
+                let active_tx = {
+                    let guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.active_turn.as_ref().map(|t| t.inbound_tx.clone())
+                };
+                if let Some(tx) = active_tx
+                    && tx.send(InboundEvent::Notification(notif)).is_err()
+                {
+                    debug!("active ACP turn notification receiver dropped");
+                }
+            }
+            InboundEvent::Request(req) => {
+                let (active_tx, fallback_conn) = {
+                    let guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    (
+                        guard.active_turn.as_ref().map(|t| t.inbound_tx.clone()),
+                        guard.connection.clone(),
+                    )
+                };
+                if let Some(tx) = active_tx
+                    && tx.send(InboundEvent::Request(req.clone())).is_ok()
+                {
+                    return;
+                }
+
+                // No active turn: respond promptly so the ACP Agent never blocks forever.
+                if let Some(conn) = fallback_conn {
+                    tokio::spawn(async move {
+                        let send_res = if req.method == "session/request_permission" {
+                            conn.respond_result(req.id, cancelled_outcome()).await
+                        } else {
+                            conn.respond_error(
+                                req.id,
+                                JSONRPC_METHOD_NOT_FOUND,
+                                format!("ACP client method not supported: {}", req.method),
+                                None,
+                            )
+                            .await
+                        };
+                        if let Err(err) = send_res {
+                            debug!(
+                                method = %req.method,
+                                error = %err,
+                                "failed sending out-of-turn ACP response"
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Parameters for establishing a live [`AcpSession`].
+pub struct EstablishSessionParams<'a> {
+    pub agent_id: &'a str,
+    pub continuation_key: String,
+    pub cwd: PathBuf,
+    pub resume_native_session_id: Option<String>,
+    pub fork_session: bool,
+    pub policy: ExecutionPolicySnapshot,
+    pub launch: ResolvedAcpLaunch,
+    pub profile_dir: Option<PathBuf>,
+    pub mcp_endpoint: Option<McpBridgeEndpoint>,
+    pub timeouts: AcpTimeouts,
+    pub metadata_cache: AcpMetadataCache,
+}
+
+/// Live resident ACP session wrapping a single stdio JSON-RPC 2.0 subprocess.
+pub struct AcpSession {
+    pub session_id: String,
+    pub native_session_id: String,
+    pub continuation_key: String,
+    pub cwd: PathBuf,
+    pub live_only: bool,
+    pub init_info: AcpInitializeInfo,
+    preferred_auth_method_id: Option<String>,
+    timeouts: AcpTimeouts,
+    connection: AcpConnection,
+    router: Arc<SessionRouter>,
+    grants: Arc<Mutex<AcpSessionGrants>>,
+    turn_lock: AsyncMutex<()>,
+}
+
+impl AcpSession {
+    /// Spawns a fresh ACP subprocess, negotiates `initialize` (with `authenticate` on `-32000`),
+    /// opens/resumes/loads/forks the native session, and applies initial policy configuration —
+    /// all bounded by the configured setup timeout (`90s` default).
+    pub async fn establish(params: EstablishSessionParams<'_>) -> Result<Self, AgentError> {
+        let session_id = format!("acp_sess_{}", Uuid::new_v4().simple());
+        let deadline = Instant::now() + params.timeouts.setup;
+
+        let router = Arc::new(SessionRouter::new(
+            params.continuation_key.clone(),
+            params.metadata_cache.clone(),
+        ));
+        let handler_router = Arc::clone(&router);
+        let inbound_handler: InboundEventHandler = Arc::new(move |evt| {
+            handler_router.handle_inbound(evt);
+        });
+
+        let spawn_cfg = AcpSpawnConfig {
+            agent_id: params.agent_id.to_owned(),
+            session_id: session_id.clone(),
+            program: params.launch.program.clone(),
+            args: params.launch.args.clone(),
+            cwd: params.cwd.clone(),
+            env: params.launch.env.clone(),
+            effective_path: params.launch.effective_path.clone(),
+            profile_dir: params.profile_dir.clone(),
+            max_message_bytes: params.timeouts.max_message_bytes,
+            terminate_grace: params.timeouts.terminate_grace,
+        };
+
+        let connection = AcpConnection::spawn(spawn_cfg, inbound_handler)?;
+        router.attach_connection(connection.clone());
+
+        let setup_res =
+            Self::run_setup_handshake(session_id, params, connection.clone(), router, deadline)
+                .await;
+
+        match setup_res {
+            Ok(session) => Ok(session),
+            Err(err) => {
+                // Guarantee zero orphan processes when setup fails or times out.
+                connection.force_terminate().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn run_setup_handshake(
+        session_id: String,
+        params: EstablishSessionParams<'_>,
+        connection: AcpConnection,
+        router: Arc<SessionRouter>,
+        deadline: Instant,
+    ) -> Result<Self, AgentError> {
+        // 1. `initialize`
+        let init_params = json!({
+            "protocolVersion": ACP_PROTOCOL_VERSION,
+            "clientCapabilities": {
+                "fs": {
+                    "readTextFile": false,
+                    "writeTextFile": false
+                },
+                "terminal": false
+            },
+            "clientInfo": {
+                "name": "pigcode-host",
+                "title": "Pigcode Host",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        });
+        let init_raw = match connection
+            .request(
+                "initialize",
+                init_params.clone(),
+                Some(remaining_timeout(deadline, "initialize")?),
+            )
+            .await
+        {
+            Ok(val) => val,
+            Err(ConnectionError::Rpc(rpc_err))
+                if rpc_err.code == ACP_AUTH_REQUIRED && params.launch.auth_method_id.is_some() =>
+            {
+                let auth_id = params.launch.auth_method_id.as_deref().unwrap_or_default();
+                perform_authenticate(&connection, auth_id, deadline).await?;
+                connection
+                    .request(
+                        "initialize",
+                        init_params,
+                        Some(remaining_timeout(deadline, "initialize")?),
+                    )
+                    .await
+                    .map_err(|err| err.into_agent_error(None))?
+            }
+            Err(err) => return Err(err.into_agent_error(None)),
+        };
+
+        let init_info = parse_initialize_result(&init_raw);
+        let live_only = params.launch.live_only_override.unwrap_or(
+            !init_info.capabilities.resume_session && !init_info.capabilities.load_session,
+        );
+
+        // 2. Build MCP bridge configuration (`http` preferred when supported, else `stdio` fallback).
+        let mcp_servers = build_acp_mcp_servers(
+            params.mcp_endpoint.as_ref(),
+            init_info.capabilities.mcp_http,
+            init_info.capabilities.mcp_sse,
+            params.launch.mcp_stdio_fallback.as_ref(),
+            &params.launch.extra_mcp_servers,
+        );
+
+        let cwd_str = params.cwd.to_string_lossy().into_owned();
+        let preferred_auth_method_id = params.launch.auth_method_id.clone();
+
+        // 3. `session/new`, `session/resume`, `session/load`, or `session/fork`
+        let (native_session_id, session_result) = if let Some(resume_id) =
+            params.resume_native_session_id
+        {
+            if params.fork_session {
+                if !init_info.capabilities.fork_session {
+                    return Err(AgentError::SessionNotFound {
+                        native_session_id: Some(resume_id),
+                        message: "ACP agent does not advertise session/fork capability; refusing to mutate parent session".to_owned(),
+                    });
+                }
+                let fork_attempt = request_with_auth_retry(
+                    &connection,
+                    "session/fork",
+                    json!({
+                        "sessionId": resume_id,
+                        "cwd": cwd_str,
+                        "mcpServers": mcp_servers,
+                    }),
+                    &init_info.auth_methods,
+                    preferred_auth_method_id.as_deref(),
+                    Some(resume_id.clone()),
+                    deadline,
+                )
+                .await;
+                let res = match fork_attempt {
+                    Ok(res) => res,
+                    Err(AgentError::Protocol {
+                        code: Some(JSONRPC_METHOD_NOT_FOUND),
+                        ..
+                    }) => {
+                        return Err(AgentError::SessionNotFound {
+                            native_session_id: Some(resume_id),
+                            message: "ACP agent returned -32601 for session/fork; refusing to mutate parent session".to_owned(),
+                        });
+                    }
+                    Err(err) => return Err(err),
+                };
+                let forked_id = res
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AgentError::Protocol {
+                        code: None,
+                        message: "ACP session/fork response missing non-empty `sessionId`"
+                            .to_owned(),
+                    })?
+                    .to_owned();
+                if forked_id == resume_id {
+                    return Err(AgentError::Protocol {
+                        code: None,
+                        message: format!(
+                            "ACP session/fork returned parent sessionId `{resume_id}` instead of a distinct forked sessionId"
+                        ),
+                    });
+                }
+                (forked_id, res)
+            } else if init_info.capabilities.resume_session {
+                let resume_attempt = request_with_auth_retry(
+                    &connection,
+                    "session/resume",
+                    json!({
+                        "sessionId": resume_id,
+                        "cwd": cwd_str,
+                        "mcpServers": mcp_servers,
+                    }),
+                    &init_info.auth_methods,
+                    preferred_auth_method_id.as_deref(),
+                    Some(resume_id.clone()),
+                    deadline,
+                )
+                .await;
+
+                match resume_attempt {
+                    Ok(res) => {
+                        let resolved_id = res
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or(resume_id);
+                        (resolved_id, res)
+                    }
+                    Err(AgentError::Protocol {
+                        code: Some(JSONRPC_METHOD_NOT_FOUND),
+                        ..
+                    }) if init_info.capabilities.load_session => {
+                        let res = request_with_auth_retry(
+                            &connection,
+                            "session/load",
+                            json!({
+                                "sessionId": resume_id,
+                                "cwd": cwd_str,
+                                "mcpServers": mcp_servers,
+                            }),
+                            &init_info.auth_methods,
+                            preferred_auth_method_id.as_deref(),
+                            Some(resume_id.clone()),
+                            deadline,
+                        )
+                        .await?;
+                        (resume_id, res)
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else if init_info.capabilities.load_session {
+                let res = request_with_auth_retry(
+                    &connection,
+                    "session/load",
+                    json!({
+                        "sessionId": resume_id,
+                        "cwd": cwd_str,
+                        "mcpServers": mcp_servers,
+                    }),
+                    &init_info.auth_methods,
+                    preferred_auth_method_id.as_deref(),
+                    Some(resume_id.clone()),
+                    deadline,
+                )
+                .await?;
+                let resolved_id = res
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(resume_id);
+                (resolved_id, res)
+            } else {
+                // Live-only Agent whose previous in-memory session is no longer resident:
+                // return SessionNotFound so RunScheduler triggers 16k-token fresh-session handoff.
+                return Err(AgentError::SessionNotFound {
+                    native_session_id: Some(resume_id),
+                    message: "ACP liveOnly session is no longer resident in memory and agent does not support session/resume or session/load".to_owned(),
+                });
+            }
+        } else {
+            let res = request_with_auth_retry(
+                &connection,
+                "session/new",
+                json!({
+                    "cwd": cwd_str,
+                    "mcpServers": mcp_servers,
+                }),
+                &init_info.auth_methods,
+                preferred_auth_method_id.as_deref(),
+                None,
+                deadline,
+            )
+            .await?;
+            let created_id = res
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AgentError::Protocol {
+                    code: None,
+                    message: "ACP session/new response missing non-empty `sessionId`".to_owned(),
+                })?
+                .to_owned();
+            (created_id, res)
+        };
+
+        // 4. Populate session config options, modes, and model catalog from session response.
+        let config_options = session_result
+            .get("configOptions")
+            .map(parse_config_options)
+            .unwrap_or_default();
+        let available_modes = parse_available_modes(&session_result);
+        let current_mode_id = session_result
+            .get("modes")
+            .and_then(|m| m.get("currentModeId"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let discovered_models =
+            extract_models_from_session_result(&session_result, &config_options);
+
+        {
+            let mut guard = router
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !config_options.is_empty() {
+                guard.config_options = config_options;
+            }
+            if !available_modes.is_empty() {
+                guard.available_modes = available_modes;
+            }
+            if current_mode_id.is_some() {
+                guard.current_mode_id = current_mode_id;
+            }
+        }
+        if !discovered_models.is_empty() {
+            params
+                .metadata_cache
+                .update_models(&params.continuation_key, discovered_models);
+        }
+
+        let session = Self {
+            session_id,
+            native_session_id,
+            continuation_key: params.continuation_key,
+            cwd: params.cwd,
+            live_only,
+            init_info,
+            preferred_auth_method_id,
+            timeouts: params.timeouts,
+            connection,
+            router,
+            grants: Arc::new(Mutex::new(AcpSessionGrants::new())),
+            turn_lock: AsyncMutex::new(()),
+        };
+
+        // 5. Apply initial locked policy (`session/set_config_option` -> fallback `set_mode`/`set_model`).
+        session.apply_policy(&params.policy, Some(deadline)).await?;
+
+        Ok(session)
+    }
+
+    /// Returns `true` if the underlying stdio connection is still live.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.connection.is_alive()
+    }
+
+    /// Returns the OS PID of the backing ACP subprocess, if captured.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.connection.pid()
+    }
+
+    /// Forcefully terminates and unregisters the backing ACP subprocess tree.
+    pub async fn force_terminate(&self) {
+        self.connection.force_terminate().await;
+    }
+
+    /// Applies `policy` (`plan_mode`, `permission_mode`, `model_id`) via `session/set_config_option`,
+    /// gracefully degrading to `session/set_mode` / `session/set_model` when unsupported (`-32601`).
+    pub async fn apply_policy(
+        &self,
+        policy: &ExecutionPolicySnapshot,
+        deadline: Option<Instant>,
+    ) -> Result<(), AgentError> {
+        let (need_mode_update, need_model_update, config_options, available_modes) = {
+            let guard = self
+                .router
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mode_changed = match guard.applied_policy.as_ref() {
+                None => true,
+                Some(prev) => {
+                    prev.permission_mode != policy.permission_mode
+                        || prev.plan_mode != policy.plan_mode
+                }
+            };
+            let model_changed = policy.model_id.is_some()
+                && guard
+                    .applied_policy
+                    .as_ref()
+                    .and_then(|p| p.model_id.as_deref())
+                    != policy.model_id.as_deref();
+            (
+                mode_changed,
+                model_changed,
+                guard.config_options.clone(),
+                guard.available_modes.clone(),
+            )
+        };
+
+        if need_mode_update {
+            let (mode_config_id, target_mode_id) =
+                resolve_target_mode_id(policy, &config_options, &available_modes);
+            self.apply_config_or_legacy(
+                &mode_config_id,
+                &target_mode_id,
+                "session/set_mode",
+                "modeId",
+                deadline,
+            )
+            .await?;
+        }
+
+        if need_model_update && let Some(ref model_id) = policy.model_id {
+            let model_config_id = find_config_option_id(&config_options, "model")
+                .unwrap_or_else(|| "model".to_owned());
+            self.apply_config_or_legacy(
+                &model_config_id,
+                model_id,
+                "session/set_model",
+                "modelId",
+                deadline,
+            )
+            .await?;
+        }
+
+        let mut guard = self
+            .router
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.applied_policy = Some(policy.clone());
+        Ok(())
+    }
+
+    async fn apply_config_or_legacy(
+        &self,
+        config_id: &str,
+        value: &str,
+        legacy_method: &str,
+        legacy_field: &str,
+        deadline: Option<Instant>,
+    ) -> Result<(), AgentError> {
+        let mut use_legacy = {
+            let guard = self
+                .router
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.config_option_unsupported
+        };
+
+        if !use_legacy {
+            let timeout = match deadline {
+                Some(dl) => Some(remaining_timeout(dl, "session/set_config_option")?),
+                None => Some(self.timeouts.setup),
+            };
+            match self
+                .connection
+                .request(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": self.native_session_id,
+                        "configId": config_id,
+                        "value": value,
+                    }),
+                    timeout,
+                )
+                .await
+            {
+                Ok(res) => {
+                    if let Some(raw_opts) = res.get("configOptions") {
+                        let parsed = parse_config_options(raw_opts);
+                        let models = extract_models_from_config_options(&parsed);
+                        self.router.apply_metadata_from_update(
+                            None,
+                            if models.is_empty() {
+                                None
+                            } else {
+                                Some(models)
+                            },
+                            Some(parsed),
+                            None,
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(ConnectionError::Rpc(rpc_err)) if rpc_err.code == JSONRPC_METHOD_NOT_FOUND => {
+                    debug!(
+                        session_id = %self.session_id,
+                        config_id,
+                        legacy_method,
+                        "ACP agent returned -32601 for session/set_config_option; degrading to legacy method"
+                    );
+                    let mut guard = self
+                        .router
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.config_option_unsupported = true;
+                    use_legacy = true;
+                }
+                Err(ConnectionError::Rpc(rpc_err)) if rpc_err.code == JSONRPC_INVALID_PARAMS => {
+                    debug!(
+                        session_id = %self.session_id,
+                        config_id,
+                        legacy_method,
+                        message = %rpc_err.message,
+                        "ACP session/set_config_option rejected configId; trying legacy fallback"
+                    );
+                    use_legacy = true;
+                }
+                Err(err) => {
+                    return Err(err.into_agent_error(Some(self.native_session_id.clone())));
+                }
+            }
+        }
+
+        if use_legacy {
+            let timeout = match deadline {
+                Some(dl) => Some(remaining_timeout(dl, legacy_method)?),
+                None => Some(self.timeouts.setup),
+            };
+            let mut payload = serde_json::Map::new();
+            payload.insert(
+                "sessionId".to_owned(),
+                Value::String(self.native_session_id.clone()),
+            );
+            payload.insert(legacy_field.to_owned(), Value::String(value.to_owned()));
+            match self
+                .connection
+                .request(legacy_method, Value::Object(payload), timeout)
+                .await
+            {
+                Ok(_) => {}
+                Err(ConnectionError::Rpc(rpc_err))
+                    if rpc_err.code == JSONRPC_METHOD_NOT_FOUND
+                        || rpc_err.code == JSONRPC_INVALID_PARAMS =>
+                {
+                    debug!(
+                        session_id = %self.session_id,
+                        legacy_method,
+                        code = rpc_err.code,
+                        message = %rpc_err.message,
+                        "ACP agent does not support legacy config method; continuing best-effort"
+                    );
+                }
+                Err(err) => {
+                    return Err(err.into_agent_error(Some(self.native_session_id.clone())));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Executes one `session/prompt` turn, streaming normalized events to `sink`, servicing
+    /// concurrent `session/request_permission` callbacks, and enforcing the `5s` cancel-to-kill
+    /// escalation guard on interruption.
+    pub async fn send_turn(
+        &self,
+        request: SendTurnRequest,
+        sink: Arc<dyn RunEventSink>,
+    ) -> Result<TurnOutcome, AgentError> {
+        let _turn_guard = self.turn_lock.lock().await;
+
+        if request.cancel.is_cancelled() {
+            return Err(AgentError::Interrupted {
+                reason: "run interrupted".to_owned(),
+            });
+        }
+        if !self.is_alive() {
+            return Err(AgentError::SessionNotFound {
+                native_session_id: Some(self.native_session_id.clone()),
+                message: "ACP session subprocess is no longer alive".to_owned(),
+            });
+        }
+
+        // Apply any policy updates (e.g. model / permission / plan_mode changes on reused sessions).
+        self.apply_policy(&request.policy, None).await?;
+
+        sink.emit(AgentEvent::SessionStarted {
+            native_session_id: self.native_session_id.clone(),
+            model_id: request.policy.model_id.clone(),
+        })
+        .await?;
+
+        let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<InboundEvent>();
+        let (ext_cancel_tx, mut ext_cancel_rx) = watch::channel(false);
+        let cancel_sent = Arc::new(AtomicBool::new(false));
+
+        let _route_guard = ActiveTurnGuard::attach(
+            Arc::clone(&self.router),
+            ActiveTurnRoute {
+                inbound_tx,
+                ext_cancel_tx: ext_cancel_tx.clone(),
+                cancel_sent: Arc::clone(&cancel_sent),
+            },
+        );
+
+        let mut normalizer = TurnNormalizer::new();
+        let mut perm_tasks: Vec<JoinHandle<()>> = Vec::new();
+        let mut cancel_started = false;
+        let mut cancel_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
+
+        let mut prompt_fut = Box::pin(self.call_prompt_with_auth_retry(&request.prompt));
+
+        loop {
+            tokio::select! {
+                biased;
+
+                prompt_res = &mut prompt_fut => {
+                    // Drain any `session/update` notifications that were enqueued synchronously
+                    // by the stdout reader before the `session/prompt` response resolved.
+                    while let Ok(evt) = inbound_rx.try_recv() {
+                        if let InboundEvent::Notification(notif) = evt {
+                            dispatch_turn_notification(&notif, &mut normalizer, &sink, &self.router).await;
+                        }
+                    }
+                    abort_tasks(&mut perm_tasks);
+
+                    let (final_events, final_text) = normalizer.finish();
+                    for evt in final_events {
+                        if let Err(err) = sink.emit(evt).await {
+                            debug!(error = %err, "ACP final event sink returned error");
+                        }
+                    }
+
+                    match prompt_res {
+                        Ok(result_val) => {
+                            let stop_reason = result_val
+                                .get("stopReason")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                            if cancel_started
+                                || request.cancel.is_cancelled()
+                                || stop_reason.as_deref() == Some("cancelled")
+                            {
+                                return Err(AgentError::Interrupted {
+                                    reason: "run interrupted".to_owned(),
+                                });
+                            }
+                            return Ok(TurnOutcome {
+                                native_session_id: Some(self.native_session_id.clone()),
+                                final_text,
+                                stop_reason,
+                                dispose_after_turn: false,
+                            });
+                        }
+                        Err(err) => {
+                            if cancel_started || request.cancel.is_cancelled() {
+                                return Err(AgentError::Interrupted {
+                                    reason: "run interrupted".to_owned(),
+                                });
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+
+                maybe_evt = inbound_rx.recv() => {
+                    if let Some(evt) = maybe_evt {
+                        match evt {
+                            InboundEvent::Notification(notif) => {
+                                dispatch_turn_notification(&notif, &mut normalizer, &sink, &self.router).await;
+                            }
+                            InboundEvent::Request(req) => {
+                                perm_tasks.retain(|h| !h.is_finished());
+                                let task = spawn_turn_request_task(
+                                    self.connection.clone(),
+                                    req,
+                                    request.policy.clone(),
+                                    Arc::clone(&self.grants),
+                                    Arc::clone(&request.interactions),
+                                    ext_cancel_tx.subscribe(),
+                                );
+                                perm_tasks.push(task);
+                            }
+                        }
+                    }
+                }
+
+                () = request.cancel.cancelled(), if !cancel_started => {
+                    cancel_started = true;
+                    let _ = ext_cancel_tx.send_replace(true);
+                    self.send_cancel_once(&cancel_sent).await;
+                    cancel_deadline = Some(Box::pin(tokio::time::sleep(self.timeouts.cancel)));
+                }
+
+                () = wait_ext_cancel(&mut ext_cancel_rx), if !cancel_started => {
+                    cancel_started = true;
+                    self.send_cancel_once(&cancel_sent).await;
+                    cancel_deadline = Some(Box::pin(tokio::time::sleep(self.timeouts.cancel)));
+                }
+
+                () = async {
+                    if let Some(ref mut sleep) = cancel_deadline {
+                        sleep.as_mut().await;
+                    }
+                }, if cancel_deadline.is_some() => {
+                    warn!(
+                        session_id = %self.session_id,
+                        native_session_id = %self.native_session_id,
+                        timeout_ms = self.timeouts.cancel.as_millis(),
+                        "ACP session/cancel grace window elapsed; escalating to process-tree kill"
+                    );
+                    abort_tasks(&mut perm_tasks);
+                    self.connection.force_terminate().await;
+                    return Err(AgentError::Interrupted {
+                        reason: format!(
+                            "ACP session/cancel timed out after {}ms; terminated process tree",
+                            self.timeouts.cancel.as_millis()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Triggers graceful `session/cancel` for an active turn on this session.
+    pub async fn interrupt_active_turn(&self) {
+        let active_cancel = {
+            let guard = self
+                .router
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .active_turn
+                .as_ref()
+                .map(|route| (route.ext_cancel_tx.clone(), Arc::clone(&route.cancel_sent)))
+        };
+
+        if let Some((ext_cancel_tx, cancel_sent)) = active_cancel {
+            let _ = ext_cancel_tx.send_replace(true);
+            self.send_cancel_once(&cancel_sent).await;
+        } else if self.is_alive()
+            && let Err(err) = self
+                .connection
+                .notify(
+                    "session/cancel",
+                    json!({ "sessionId": self.native_session_id }),
+                )
+                .await
+        {
+            debug!(
+                session_id = %self.session_id,
+                error = %err,
+                "best-effort idle ACP session/cancel notification failed"
+            );
+        }
+    }
+
+    /// Sends `session/close` (bounded by `3s` default timeout) and cleanly terminates the
+    /// underlying ACP subprocess tree.
+    pub async fn close(&self) {
+        let should_call_close = {
+            let guard = self
+                .router
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            !guard.close_unsupported
+        };
+
+        if self.is_alive() && should_call_close {
+            match self
+                .connection
+                .request(
+                    "session/close",
+                    json!({ "sessionId": self.native_session_id }),
+                    Some(self.timeouts.close),
+                )
+                .await
+            {
+                Ok(_) => {
+                    debug!(
+                        session_id = %self.session_id,
+                        native_session_id = %self.native_session_id,
+                        "ACP session/close completed cleanly"
+                    );
+                }
+                Err(ConnectionError::Rpc(rpc_err)) if rpc_err.code == JSONRPC_METHOD_NOT_FOUND => {
+                    let mut guard = self
+                        .router
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.close_unsupported = true;
+                }
+                Err(err) => {
+                    debug!(
+                        session_id = %self.session_id,
+                        native_session_id = %self.native_session_id,
+                        error = %err,
+                        "ACP session/close did not complete cleanly; proceeding to process shutdown"
+                    );
+                }
+            }
+        }
+
+        self.connection.close_gracefully().await;
+    }
+
+    async fn call_prompt_with_auth_retry(&self, prompt: &str) -> Result<Value, AgentError> {
+        let params = json!({
+            "sessionId": self.native_session_id,
+            "prompt": [
+                {
+                    "type": "text",
+                    "text": prompt,
+                }
+            ]
+        });
+
+        match self
+            .connection
+            .request("session/prompt", params.clone(), None)
+            .await
+        {
+            Ok(val) => Ok(val),
+            Err(ConnectionError::Rpc(rpc_err)) if rpc_err.code == ACP_AUTH_REQUIRED => {
+                let auth_method_id = select_auth_method_id(
+                    &self.init_info.auth_methods,
+                    self.preferred_auth_method_id.as_deref(),
+                )
+                .ok_or_else(|| AgentError::AuthRequired {
+                    message: format!(
+                        "ACP session/prompt required authentication (-32000) without available authMethods: {}",
+                        rpc_err.message
+                    ),
+                })?;
+                let deadline = Instant::now() + self.timeouts.setup;
+                perform_authenticate(&self.connection, auth_method_id, deadline).await?;
+                self.connection
+                    .request("session/prompt", params, None)
+                    .await
+                    .map_err(|err| err.into_agent_error(Some(self.native_session_id.clone())))
+            }
+            Err(err) => Err(err.into_agent_error(Some(self.native_session_id.clone()))),
+        }
+    }
+
+    async fn send_cancel_once(&self, cancel_sent: &AtomicBool) {
+        if cancel_sent.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Err(err) = self
+            .connection
+            .notify(
+                "session/cancel",
+                json!({ "sessionId": self.native_session_id }),
+            )
+            .await
+        {
+            debug!(
+                session_id = %self.session_id,
+                error = %err,
+                "failed sending ACP session/cancel notification"
+            );
+        }
+    }
+}
+
+struct ActiveTurnGuard {
+    router: Arc<SessionRouter>,
+}
+
+impl ActiveTurnGuard {
+    fn attach(router: Arc<SessionRouter>, route: ActiveTurnRoute) -> Self {
+        {
+            let mut guard = router
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active_turn = Some(route);
+        }
+        Self { router }
+    }
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .router
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.active_turn = None;
+    }
+}
+
+async fn dispatch_turn_notification(
+    notif: &InboundNotification,
+    normalizer: &mut TurnNormalizer,
+    sink: &Arc<dyn RunEventSink>,
+    router: &Arc<SessionRouter>,
+) {
+    if notif.method != "session/update" {
+        debug!(
+            method = %notif.method,
+            "ignoring non-session/update ACP notification during turn"
+        );
+        if let Err(err) = sink.emit(AgentEvent::Activity).await {
+            debug!(error = %err, "ACP activity event sink returned error");
+        }
+        return;
+    }
+
+    let normalized = normalizer.handle_session_update(&notif.params);
+    router.apply_metadata_from_update(
+        normalized.commands,
+        normalized.models,
+        normalized.config_options,
+        normalized.current_mode_id,
+    );
+    for evt in normalized.events {
+        if let Err(err) = sink.emit(evt).await {
+            debug!(error = %err, "ACP turn event sink returned error");
+        }
+    }
+}
+
+fn spawn_turn_request_task(
+    connection: AcpConnection,
+    req: InboundRequest,
+    policy: ExecutionPolicySnapshot,
+    grants: Arc<Mutex<AcpSessionGrants>>,
+    interactions: Arc<dyn AgentInteractionHandler>,
+    mut ext_cancel_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        if req.method != "session/request_permission" {
+            if let Err(err) = connection
+                .respond_error(
+                    req.id,
+                    JSONRPC_METHOD_NOT_FOUND,
+                    format!("ACP client method not supported: {}", req.method),
+                    None,
+                )
+                .await
+            {
+                debug!(
+                    method = %req.method,
+                    error = %err,
+                    "failed sending ACP method-not-found error response"
+                );
+            }
+            return;
+        }
+
+        let agent_request_id = req.id.to_string();
+        let outcome = tokio::select! {
+            biased;
+            () = wait_ext_cancel(&mut ext_cancel_rx) => cancelled_outcome(),
+            res = handle_permission_request(
+                agent_request_id,
+                &req.params,
+                &policy,
+                &grants,
+                &interactions,
+            ) => res,
+        };
+
+        if let Err(err) = connection.respond_result(req.id, outcome).await {
+            debug!(
+                error = %err,
+                "failed sending ACP session/request_permission response"
+            );
+        }
+    })
+}
+
+async fn wait_ext_cancel(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+fn abort_tasks(tasks: &mut Vec<JoinHandle<()>>) {
+    for handle in tasks.drain(..) {
+        handle.abort();
+    }
+}
+
+async fn request_with_auth_retry(
+    connection: &AcpConnection,
+    method: &str,
+    params: Value,
+    auth_methods: &[AcpAuthMethod],
+    preferred_auth_method_id: Option<&str>,
+    native_session_id: Option<String>,
+    deadline: Instant,
+) -> Result<Value, AgentError> {
+    match connection
+        .request(
+            method,
+            params.clone(),
+            Some(remaining_timeout(deadline, method)?),
+        )
+        .await
+    {
+        Ok(val) => Ok(val),
+        Err(ConnectionError::Rpc(rpc_err)) if rpc_err.code == ACP_AUTH_REQUIRED => {
+            let auth_method_id = select_auth_method_id(auth_methods, preferred_auth_method_id)
+                .ok_or_else(|| AgentError::AuthRequired {
+                    message: format!(
+                        "ACP `{method}` required authentication (-32000) but no authMethods were advertised: {}",
+                        rpc_err.message
+                    ),
+                })?;
+            perform_authenticate(connection, auth_method_id, deadline).await?;
+            connection
+                .request(method, params, Some(remaining_timeout(deadline, method)?))
+                .await
+                .map_err(|err| err.into_agent_error(native_session_id))
+        }
+        Err(err) => Err(err.into_agent_error(native_session_id)),
+    }
+}
+
+async fn perform_authenticate(
+    connection: &AcpConnection,
+    method_id: &str,
+    deadline: Instant,
+) -> Result<(), AgentError> {
+    connection
+        .request(
+            "authenticate",
+            json!({ "methodId": method_id }),
+            Some(remaining_timeout(deadline, "authenticate")?),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|err| match err {
+            ConnectionError::Timeout { method, timeout } => AgentError::Timeout {
+                message: format!(
+                    "ACP request `{method}` timed out after {}ms",
+                    timeout.as_millis()
+                ),
+            },
+            other => AgentError::AuthRequired {
+                message: format!("ACP authenticate(methodId={method_id}) failed: {other}"),
+            },
+        })
+}
+
+fn select_auth_method_id<'a>(
+    auth_methods: &'a [AcpAuthMethod],
+    preferred: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(pref);
+    }
+    auth_methods.first().map(|m| m.id.as_str())
+}
+
+fn remaining_timeout(deadline: Instant, method: &str) -> Result<Duration, AgentError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(AgentError::Timeout {
+            message: format!("ACP setup timeout exceeded before `{method}`"),
+        });
+    }
+    Ok(deadline.saturating_duration_since(now))
+}
+
+fn parse_initialize_result(result: &Value) -> AcpInitializeInfo {
+    let protocol_version = result
+        .get("protocolVersion")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(ACP_PROTOCOL_VERSION);
+
+    let caps_val = result.get("agentCapabilities").unwrap_or(&Value::Null);
+    let session_caps = caps_val.get("sessionCapabilities").unwrap_or(&Value::Null);
+    let mcp_caps = caps_val.get("mcpCapabilities").unwrap_or(&Value::Null);
+    let prompt_caps = caps_val.get("promptCapabilities").unwrap_or(&Value::Null);
+
+    let capabilities = AcpAgentCapabilities {
+        load_session: caps_val
+            .get("loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        resume_session: has_capability_flag(session_caps.get("resume"))
+            || caps_val
+                .get("resumeSession")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        fork_session: has_capability_flag(session_caps.get("fork"))
+            || caps_val
+                .get("forkSession")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        close_session: has_capability_flag(session_caps.get("close"))
+            || caps_val
+                .get("closeSession")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        mcp_http: mcp_caps
+            .get("http")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        mcp_sse: mcp_caps
+            .get("sse")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        prompt_image: prompt_caps
+            .get("image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+
+    let mut auth_methods = Vec::new();
+    if let Some(items) = result.get("authMethods").and_then(Value::as_array) {
+        for item in items {
+            let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_owned();
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            auth_methods.push(AcpAuthMethod {
+                id: id.to_owned(),
+                name,
+                description,
+            });
+        }
+    }
+
+    let agent_info = result.get("agentInfo").unwrap_or(&Value::Null);
+    let agent_name = agent_info
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let agent_version = agent_info
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    AcpInitializeInfo {
+        protocol_version,
+        capabilities,
+        auth_methods,
+        agent_name,
+        agent_version,
+    }
+}
+
+fn has_capability_flag(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Object(_)) => true,
+        _ => false,
+    }
+}
+
+fn find_config_option_id(options: &[AcpConfigOption], category: &str) -> Option<String> {
+    options
+        .iter()
+        .find(|opt| {
+            opt.category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(category))
+                || opt.id.eq_ignore_ascii_case(category)
+        })
+        .map(|opt| opt.id.clone())
+}
+
+fn resolve_target_mode_id(
+    policy: &ExecutionPolicySnapshot,
+    config_options: &[AcpConfigOption],
+    available_modes: &[AcpModeDescriptor],
+) -> (String, String) {
+    let mode_opt = config_options.iter().find(|opt| {
+        opt.category
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("mode"))
+            || opt.id.eq_ignore_ascii_case("mode")
+    });
+    let config_id = mode_opt
+        .map(|o| o.id.clone())
+        .unwrap_or_else(|| "mode".to_owned());
+
+    let preferred_candidates: &[&str] = if policy.plan_mode {
+        &["plan", "architect", "plan_mode", "plan-mode"]
+    } else {
+        match policy.permission_mode {
+            PermissionMode::ApprovalRequired => &["default", "manual", "ask", "code"],
+            PermissionMode::AutoAcceptEdits => {
+                &["acceptEdits", "accept_edits", "auto-accept-edits", "edit"]
+            }
+            PermissionMode::Auto => &["auto", "code", "default"],
+            PermissionMode::FullAccess => &[
+                "bypassPermissions",
+                "bypass_permissions",
+                "full-access",
+                "yolo",
+                "auto",
+            ],
+        }
+    };
+
+    if let Some(opt) = mode_opt {
+        for cand in preferred_candidates {
+            if let Some(found) = opt
+                .options
+                .iter()
+                .find(|choice| choice.value.eq_ignore_ascii_case(cand))
+            {
+                return (config_id, found.value.clone());
+            }
+        }
+    }
+
+    if !available_modes.is_empty() {
+        for cand in preferred_candidates {
+            if let Some(found) = available_modes
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(cand))
+            {
+                return (config_id, found.id.clone());
+            }
+        }
+    }
+
+    let canonical = if policy.plan_mode {
+        "plan"
+    } else {
+        match policy.permission_mode {
+            PermissionMode::ApprovalRequired => "default",
+            PermissionMode::AutoAcceptEdits => "acceptEdits",
+            PermissionMode::Auto => "auto",
+            PermissionMode::FullAccess => "bypassPermissions",
+        }
+    };
+    (config_id, canonical.to_owned())
+}
