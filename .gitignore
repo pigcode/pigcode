@@ -1,0 +1,10 @@
+.DS_Store
+*.swp
+*.swo
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+/apps/mobile/.dart_tool/
+/apps/mobile/build/
+/poc-artifacts/

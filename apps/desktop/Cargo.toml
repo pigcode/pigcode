@@ -1,0 +1,18 @@
+[package]
+name = "pigcode-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native GPU desktop client for Pigcode built on anomalyco/rune."
+
+[dependencies]
+pigcode-client = { workspace = true }
+pigcode-host = { workspace = true }
+pigcode-protocol = { workspace = true }
+pigcode-terminal = { workspace = true }
+rune = { workspace = true }
+rune-kit = { workspace = true }
+
+[lints]
+workspace = true

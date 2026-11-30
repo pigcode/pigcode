@@ -1,0 +1,16 @@
+[package]
+name = "pigcode-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Terminal grid state machine and PTY session driver backed by alacritty_terminal and portable-pty."
+
+[dependencies]
+alacritty_terminal = { workspace = true }
+portable-pty = { workspace = true }
+thiserror = { workspace = true }
+unicode-width = { workspace = true }
+
+[lints]
+workspace = true
