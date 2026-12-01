@@ -13,7 +13,7 @@ use rune::KeyEvent;
 
 use crate::host_bridge::{
     BridgeCommand, BridgeEvent, DesktopUiPrefs, HostBridge, build_agent_configure_payload,
-    detect_git_branch, format_relative_timestamp,
+    format_relative_timestamp,
 };
 use crate::state::{
     ActivePairingState, AgentConfigItem, AgentModelItem, CheckpointItem, CheckpointPhase,
@@ -32,17 +32,18 @@ impl DesktopState {
         self.projects.clear();
         self.threads.clear();
         self.expanded_projects.clear();
-        self.workbench.checkpoints.clear();
-        self.workbench.confirming_checkpoint_id = None;
+        self.workbench.clear_for_live_boot();
         self.composer.messages.clear();
         self.composer.submit_count = 0;
         self.selected_project_id = None;
         self.selected_project_name = "未选择项目".into();
         self.selected_host_name = "本机".into();
         self.selected_worktree_id = None;
+        self.selected_branch.clear();
         self.selected_instance_id = None;
         self.selected_model_id = None;
         self.selected_agent_label = "Agent".into();
+        self.process_expanded = false;
         self.home_view = HomeView::NewThread;
         self.settings.agents.clear();
         self.settings.devices.clear();
@@ -55,6 +56,9 @@ impl DesktopState {
     pub fn poll_runtime(&mut self) -> bool {
         let mut changed = self.poll_terminals();
         if self.poll_host_bridge() {
+            changed = true;
+        }
+        if self.expire_toast_if_needed() {
             changed = true;
         }
         // Poll pairing.view periodically while a live pairing invitation is visible in Settings.
@@ -170,6 +174,7 @@ impl DesktopState {
             }
             BridgeEvent::HostEvent { host_id, event } => {
                 let mut should_refresh_thread_artifacts = None;
+                let mut should_mark_read = None;
                 let mut newly_added_project = None;
                 match &event {
                     HostEvent::ProjectChanged { project, removed } if !removed => {
@@ -181,21 +186,43 @@ impl DesktopState {
                             &self.home_view,
                             HomeView::Thread(tid) if tid == &tev.thread_id.0
                         );
-                        if is_active_thread
-                            && matches!(
+                        if is_active_thread {
+                            if matches!(
                                 tev.payload,
                                 ThreadEventPayload::RunCompleted { .. }
                                     | ThreadEventPayload::CheckpointCreated { .. }
-                            )
-                        {
-                            should_refresh_thread_artifacts =
-                                Some((host_id.clone(), tev.thread_id.clone()));
+                            ) {
+                                should_refresh_thread_artifacts =
+                                    Some((host_id.clone(), tev.thread_id.clone()));
+                            }
+                            if tev.seq > 0
+                                && matches!(
+                                    tev.payload,
+                                    ThreadEventPayload::RunCompleted { .. }
+                                        | ThreadEventPayload::RunFailed { .. }
+                                        | ThreadEventPayload::RunInterrupted { .. }
+                                        | ThreadEventPayload::MessageAssistant { .. }
+                                )
+                            {
+                                should_mark_read =
+                                    Some((host_id.clone(), tev.thread_id.clone(), tev.seq));
+                            }
                         }
                     }
                     _ => {}
                 }
 
                 self.store.apply_event_for_host(&host_id, event);
+                if let Some((hid, tid, seq)) = should_mark_read {
+                    self.store.mark_thread_read(&tid, seq);
+                    self.send_bridge(BridgeCommand::ThreadUpdate {
+                        host_id: hid,
+                        thread_id: tid,
+                        pinned: None,
+                        archived: None,
+                        read_seq: Some(seq),
+                    });
+                }
                 self.sync_from_store();
 
                 if self.selected_project_id.is_none()
@@ -389,6 +416,16 @@ impl DesktopState {
                 self.sync_from_store();
                 self.show_toast("已移除远程主机");
             }
+            BridgeEvent::WorkspaceGitLoaded {
+                root,
+                branch,
+                patch_text,
+            } => {
+                if self.workbench.files.root == root {
+                    self.selected_branch = branch.unwrap_or_else(|| "main".into());
+                    self.workbench.apply_patch_text(&patch_text, true);
+                }
+            }
             BridgeEvent::Toast(msg) => self.show_toast(msg),
             BridgeEvent::Error(err) => self.show_toast(err),
         }
@@ -515,13 +552,32 @@ impl DesktopState {
         // 4. Sync Settings (agents, devices, relay view) for `settings.active_host_id`.
         let settings_hid = HostId(self.settings.active_host_id.clone());
         if let Some(slot) = self.store.host_slot(&settings_hid).cloned() {
+            let prev_selected_id = self
+                .settings
+                .agents
+                .get(self.settings.selected_agent_idx)
+                .map(|a| a.id.clone());
             self.settings.agents = slot
                 .agents
                 .iter()
                 .map(agent_option_to_config_item)
                 .collect();
-            if self.settings.selected_agent_idx >= self.settings.agents.len() {
-                self.settings.selected_agent_idx = 0;
+            let chosen_idx = prev_selected_id
+                .as_deref()
+                .and_then(|id| self.settings.agents.iter().position(|a| a.id == id))
+                .or_else(|| {
+                    slot.default_instance_id
+                        .as_deref()
+                        .and_then(|id| self.settings.agents.iter().position(|a| a.id == id))
+                })
+                .or_else(|| self.settings.agents.iter().position(|a| a.installed))
+                .unwrap_or(0);
+            self.settings.selected_agent_idx =
+                chosen_idx.min(self.settings.agents.len().saturating_sub(1));
+            if let Some(sel) = self.settings.agents.get(self.settings.selected_agent_idx)
+                && self.settings.agent_binary_edit.text.is_empty()
+            {
+                self.settings.agent_binary_edit.replace_text(&sel.binary_path);
             }
             self.settings.devices = slot.devices;
             self.settings.relay_view = slot.relay_view.clone();
@@ -726,10 +782,21 @@ impl DesktopState {
         if !root.is_dir() {
             return;
         }
-        self.workbench.switch_workspace_root(root.to_path_buf());
-        self.selected_branch = detect_git_branch(root).unwrap_or_else(|| "main".into());
+        let changed = self
+            .workbench
+            .switch_workspace_root_deferred_diff(root.to_path_buf());
         let files = self.workbench.files.file_index_paths().to_vec();
         self.composer.workspace_files = files;
+        if changed || self.selected_branch.is_empty() {
+            self.selected_branch = "main".into();
+            if self.live_mode {
+                self.send_bridge(BridgeCommand::RefreshWorkspaceGit {
+                    root: root.to_path_buf(),
+                });
+            } else {
+                self.workbench.refresh_diff();
+            }
+        }
     }
 
     /// Returns the active thread's `ThreadTimeline` from `ClientStore` when in live mode.

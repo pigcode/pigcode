@@ -251,7 +251,10 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
                     .radius(8.0)
                     .fill(t.tooltip_bg)
                     .box_shadow(t.overlay_shadow_key)
-                    .on_press(|s: &mut DesktopState| s.toast_message = None)
+                    .on_press(|s: &mut DesktopState| {
+                        s.toast_message = None;
+                        s.toast_expires_at = None;
+                    })
                     .child(text(msg.clone()).font(t.ty_caption).color(t.tooltip_fg)),
             );
         layer.push(toast);
@@ -382,7 +385,7 @@ fn build_vertical_splitter_anchor(id: SplitterId, visible: bool) -> El {
     anchor
 }
 
-fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let primary = if cfg!(target_os = "macos") {
         ev.mods.cmd
     } else {
@@ -418,14 +421,15 @@ fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) 
         return false;
     }
 
-    if !primary {
-        return false;
-    }
+    let cmd_char = match &ev.key {
+        Key::Command(ch) => Some(ch.to_ascii_lowercase()),
+        Key::Text(s) if primary => s.chars().next().map(|c| c.to_ascii_lowercase()),
+        _ => None,
+    };
 
-    if let Key::Text(ref ch) = ev.key {
-        let lower = ch.to_lowercase();
-        match (lower.as_str(), ev.mods.shift) {
-            ("k", false) => {
+    if let Some(ch) = cmd_char {
+        match (ch, ev.mods.shift) {
+            ('k', false) => {
                 if state.palette.open {
                     state.close_command_palette();
                 } else {
@@ -433,23 +437,23 @@ fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) 
                 }
                 return true;
             }
-            ("n", false) => {
+            ('n', false) => {
                 state.open_new_thread(tx);
                 return true;
             }
-            ("b", true) => {
+            ('b', true) => {
                 state.sidebar_open = !state.sidebar_open;
                 return true;
             }
-            ("r", true) => {
+            ('r', true) => {
                 state.toggle_workbench();
                 return true;
             }
-            ("j", false) => {
+            ('j', false) => {
                 state.toggle_terminal_drawer();
                 return true;
             }
-            (",", false) => {
+            (',', false) => {
                 if state.nav == PrimaryNav::Settings {
                     state.nav = PrimaryNav::Home;
                 } else {

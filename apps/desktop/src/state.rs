@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use pigcode_client::ClientStore;
 use pigcode_host::{HostConfig, HostRuntime};
@@ -358,6 +359,50 @@ impl WorkbenchState {
         }
     }
 
+    /// Lightweight clean workbench state for live Host startup (no eager disk/git I/O, no mock diffs).
+    #[must_use]
+    pub fn empty_live() -> Self {
+        let mut diff_state = DiffState::new(parse_diff(""));
+        diff_state.set_mode(DiffMode::Unified);
+        Self {
+            open: false,
+            maximized: false,
+            width: WORKBENCH_DEFAULT_W,
+            rendered_width: WORKBENCH_DEFAULT_W,
+            tabs: vec![
+                WorkbenchTab {
+                    id: "tab:files".into(),
+                    kind: WorkbenchTabKind::Files,
+                    title: "文件".into(),
+                    badge: None,
+                    closable: true,
+                    preview: false,
+                },
+                WorkbenchTab {
+                    id: "tab:diff".into(),
+                    kind: WorkbenchTabKind::Diff,
+                    title: "改动".into(),
+                    badge: None,
+                    closable: true,
+                    preview: false,
+                },
+            ],
+            active_tab_id: Some("tab:files".into()),
+            recently_closed: Vec::new(),
+            add_menu_open: false,
+            files: WorkspaceFilesState::empty(),
+            terminals: HashMap::new(),
+            diff_state,
+            diff_file_count: 0,
+            diff_added: 0,
+            diff_removed: 0,
+            diff_is_live_git: true,
+            checkpoints: Vec::new(),
+            confirming_checkpoint_id: None,
+            next_terminal_seq: 1,
+        }
+    }
+
     pub fn active_tab(&self) -> Option<&WorkbenchTab> {
         let id = self.active_tab_id.as_deref()?;
         self.tabs.iter().find(|t| t.id == id)
@@ -504,9 +549,11 @@ impl WorkbenchState {
         self.apply_patch_text(&patch_text, is_live_git);
     }
 
-    pub fn switch_workspace_root(&mut self, root: PathBuf) {
+    /// Switches the workbench root directory and clears stale file-preview tabs + diff without
+    /// spawning synchronous `git` processes on the UI thread. Returns `true` if root changed.
+    pub fn switch_workspace_root_deferred_diff(&mut self, root: PathBuf) -> bool {
         if self.files.root == root {
-            return;
+            return false;
         }
         let explorer_open = self.files.explorer_open;
         let markdown_preview = self.files.markdown_preview;
@@ -522,7 +569,22 @@ impl WorkbenchState {
         {
             self.active_tab_id = self.tabs.first().map(|t| t.id.clone());
         }
-        self.refresh_diff();
+        self.apply_patch_text("", true);
+        true
+    }
+
+    /// Clears showcase mock diffs, preview tabs, and checkpoints when attaching a live Host.
+    pub fn clear_for_live_boot(&mut self) {
+        self.checkpoints.clear();
+        self.confirming_checkpoint_id = None;
+        self.tabs
+            .retain(|t| !matches!(t.kind, WorkbenchTabKind::FilePreview(_)));
+        if let Some(active) = self.active_tab_id.as_deref()
+            && !self.tabs.iter().any(|t| t.id == active)
+        {
+            self.active_tab_id = self.tabs.first().map(|t| t.id.clone());
+        }
+        self.apply_patch_text("", true);
     }
 }
 
@@ -869,6 +931,7 @@ pub struct DesktopState {
     pub palette: CommandPaletteState,
     pub app_menu: AppMenuState,
     pub toast_message: Option<String>,
+    pub toast_expires_at: Option<Instant>,
 }
 
 impl Default for DesktopState {
@@ -1171,11 +1234,105 @@ impl Default for DesktopState {
             palette: CommandPaletteState::default(),
             app_menu: AppMenuState::default(),
             toast_message: None,
+            toast_expires_at: None,
         }
     }
 }
 
 impl DesktopState {
+    /// Fast, zero-disk-I/O initial state for live production launches (avoids scanning the
+    /// sample workspace or running `git diff` synchronously before the first frame paints).
+    #[must_use]
+    pub fn new_live() -> Self {
+        let mut settings = SettingsState::sample();
+        settings.agents.clear();
+        settings.devices.clear();
+        settings.active_host_id = "local".into();
+
+        let mut initial_term = TerminalViewState::default();
+        initial_term.cwd_name = "本机".into();
+
+        Self {
+            store: ClientStore::new(),
+            live_mode: true,
+            host_bridge: None,
+            local_host_id: None,
+            local_lan_addr: None,
+            local_profile_dir: None,
+            local_host_error: None,
+            host_colors: HashMap::new(),
+            composer: ComposerState::default(),
+            bottom_terminals: vec![BottomTerminalTab {
+                seq: 1,
+                terminal: initial_term,
+            }],
+            active_bottom_terminal_seq: Some(1),
+            next_bottom_terminal_seq: 2,
+            theme_mode: ThemeMode::Light,
+            accent: AccentPreset::Graphite,
+            frosted_chrome: true,
+            window_focused: true,
+            nav: PrimaryNav::Home,
+            home_view: HomeView::NewThread,
+            rail_width: RAIL_COLLAPSED_W,
+            rail_drag_origin_w: None,
+            rail_hovered: None,
+            sidebar_open: true,
+            sidebar_width: SIDEBAR_DEFAULT_W,
+            sidebar_drag_origin_w: None,
+            workbench_drag_origin_w: None,
+            terminal_drag_origin_frac: None,
+            active_splitter: None,
+            hovered_splitter: None,
+            content_width: 1306.0,
+            main_col_height: 814.0,
+            projects: Vec::new(),
+            expanded_projects: HashSet::new(),
+            sidebar_menu_open: false,
+            sidebar_grouping: SidebarGrouping::Project,
+            sidebar_thread_order: SidebarThreadOrder::Updated,
+            sidebar_status_scope: SidebarStatusScope::All,
+            sidebar_show_time: true,
+            sidebar_show_archived: false,
+            sidebar_context_menu: None,
+            hosts: Vec::new(),
+            threads: Vec::new(),
+            selected_project_id: None,
+            selected_host_id: "local".into(),
+            selected_project_name: "未选择项目".into(),
+            selected_host_name: "本机".into(),
+            selected_worktree_id: None,
+            selected_branch: String::new(),
+            selected_instance_id: None,
+            selected_model_id: None,
+            selected_permission_mode: PermissionMode::FullAccess,
+            selected_plan_mode: false,
+            selected_agent_label: "Agent".into(),
+            project_picker_open: false,
+            workdir_picker_open: false,
+            agent_picker_open: false,
+            process_expanded: false,
+            expanded_tool_ids: HashSet::new(),
+            approval_decision: ApprovalDecision::Pending,
+            question_draft_selected: HashMap::new(),
+            question_draft_custom: HashMap::new(),
+            active_thread_tab: "main".into(),
+            thread_details_open: false,
+            pending_restore_thread_id: None,
+            restored_initial_thread: false,
+            pairing_poll_counter: 0,
+            workbench: WorkbenchState::empty_live(),
+            terminal_drawer_open: false,
+            terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
+            pty_status: "正在启动本机 PTY…".into(),
+            wake_cb: None,
+            settings,
+            palette: CommandPaletteState::default(),
+            app_menu: AppMenuState::default(),
+            toast_message: None,
+            toast_expires_at: None,
+        }
+    }
     #[must_use]
     pub fn rail_is_expanded(&self) -> bool {
         self.rail_width >= RAIL_SNAP_THRESHOLD
@@ -1614,6 +1771,18 @@ impl DesktopState {
 
     pub fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast_message = Some(msg.into());
+        self.toast_expires_at = Some(Instant::now() + Duration::from_secs(3));
+    }
+
+    pub fn expire_toast_if_needed(&mut self) -> bool {
+        if let Some(deadline) = self.toast_expires_at
+            && Instant::now() >= deadline
+        {
+            self.toast_message = None;
+            self.toast_expires_at = None;
+            return true;
+        }
+        false
     }
 }
 

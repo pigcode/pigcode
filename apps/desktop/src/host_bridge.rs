@@ -224,6 +224,9 @@ pub enum BridgeCommand {
     },
     SaveUiPrefs(DesktopUiPrefs),
     SaveOfflineSnapshot(OfflineSnapshot),
+    RefreshWorkspaceGit {
+        root: PathBuf,
+    },
     Shutdown,
 }
 
@@ -316,6 +319,11 @@ pub enum BridgeEvent {
     },
     RemotePairingFailed(String),
     RemoteHostRemoved(HostId),
+    WorkspaceGitLoaded {
+        root: PathBuf,
+        branch: Option<String>,
+        patch_text: String,
+    },
     Toast(String),
     Error(String),
 }
@@ -475,9 +483,20 @@ async fn run_bridge_actor(
     let mut host = match HostRuntime::start_with_options(options).await {
         Ok(host) => host,
         Err(err) => {
-            emitter.send(BridgeEvent::LocalHostError(format!(
-                "本机 Host 内核启动失败（请检查是否有其他 Pigcode 进程占用同一目录）：{err}"
-            )));
+            let err_text = err.to_string();
+            let friendly = if err_text.contains("schema version")
+                || err_text.contains("failed to deserialize")
+            {
+                format!(
+                    "本机数据目录（{}）包含不兼容的旧版（Electron）或新版数据（{err_text}）。为避免破坏原数据，Host 已拒绝写入。可先备份旧目录，或通过环境变量 PIGCODE_PROFILE_DIR 指定新数据目录启动。",
+                    profile_dir.display()
+                )
+            } else {
+                format!(
+                    "本机 Host 内核启动失败（请检查是否有其他 Pigcode 进程占用同一目录）：{err_text}"
+                )
+            };
+            emitter.send(BridgeEvent::LocalHostError(friendly));
             while let Some(cmd) = cmd_rx.recv().await {
                 if matches!(cmd, BridgeCommand::Shutdown) {
                     break;
@@ -1493,6 +1512,19 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         BridgeCommand::SaveOfflineSnapshot(snap) => {
             write_offline_snapshot(&ctx.profile_dir, &snap);
         }
+        BridgeCommand::RefreshWorkspaceGit { root } => {
+            let emitter = ctx.emitter.clone();
+            drop(tokio::task::spawn_blocking(move || {
+                let branch = detect_git_branch(&root);
+                let patch_text =
+                    crate::workspace_fs::load_workspace_git_diff(&root).unwrap_or_default();
+                emitter.send(BridgeEvent::WorkspaceGitLoaded {
+                    root,
+                    branch,
+                    patch_text,
+                });
+            }));
+        }
         BridgeCommand::Shutdown => {}
     }
 }
@@ -1826,6 +1858,8 @@ fn pick_native_folder() -> Option<PathBuf> {
     {
         let out = std::process::Command::new("osascript")
             .args([
+                "-e",
+                "tell current application to activate",
                 "-e",
                 r#"POSIX path of (choose folder with prompt "选择要添加到 Pigcode 的项目文件夹")"#,
             ])

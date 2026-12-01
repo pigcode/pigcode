@@ -216,6 +216,16 @@ impl ClientStore {
         self.threads.get(&id.0)
     }
 
+    /// Marks a thread as read up to `seq` locally so the active open thread never flashes unread.
+    pub fn mark_thread_read(&mut self, id: &ThreadId, seq: u64) {
+        if let Some(th) = self.threads.get_mut(&id.0) {
+            if seq > th.read_seq {
+                th.read_seq = seq;
+            }
+            th.unread = false;
+        }
+    }
+
     #[must_use]
     pub fn host(&self, id: &HostId) -> Option<&HostSummary> {
         self.hosts.get(&id.0)

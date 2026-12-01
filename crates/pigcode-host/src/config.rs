@@ -598,6 +598,7 @@ pub fn default_extra_path_dirs(home_dir: Option<&Path>) -> Vec<PathBuf> {
         dirs.push(home.join(".local").join("bin"));
         dirs.push(home.join(".bun").join("bin"));
         dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join(".opencode").join("bin"));
     }
     #[cfg(target_os = "macos")]
     {

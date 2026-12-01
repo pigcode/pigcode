@@ -6,6 +6,7 @@
 //!   collapsible tool trace with vertical guide, compact single-line changes card, anchored
 //!   approval card above the single-line capsule composer, and bottom collapsible PTY terminal drawer.
 
+use chrono::Timelike;
 use pigcode_client::{TimelineItem, ToolTraceItem};
 use pigcode_protocol::{
     ApprovalDecision as ProtoApprovalDecision, CheckpointPhase as ProtoCheckpointPhase,
@@ -118,7 +119,17 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .center()
         .child(icon(&icons::CUBE_LOGO, 28.0).color(t.text_muted));
 
-    let greeting = text("晚上好，接下来做什么？")
+    let greeting_text = if state.live_mode {
+        match chrono::Local::now().hour() {
+            5..12 => "早上好，接下来做什么？",
+            12..14 => "中午好，接下来做什么？",
+            14..18 => "下午好，接下来做什么？",
+            _ => "晚上好，接下来做什么？",
+        }
+    } else {
+        "晚上好，接下来做什么？"
+    };
+    let greeting = text(greeting_text)
         .font(t.ty_greeting)
         .color(t.text_primary);
 
@@ -376,7 +387,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .child(el().grow(1.0))
         .child(build_main_layout_controls(state, t));
 
-    let stage = col()
+    let mut stage = col()
         .key("new-thread-stage")
         .w_full()
         .grow(1.0)
@@ -386,7 +397,35 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .px(24.0)
         .justify_center()
         .items_center()
-        .gap(16.0)
+        .gap(16.0);
+
+    if let Some(err) = &state.local_host_error {
+        stage = stage.child(
+            col()
+                .key("new-thread-host-error-banner")
+                .w_full()
+                .max_w(640.0)
+                .px(14.0)
+                .py(10.0)
+                .gap(4.0)
+                .radius(10.0)
+                .fill(t.field_bg)
+                .border(0.5, t.danger.alpha(0.55))
+                .child(
+                    text("本机 Host 未就绪")
+                        .font(t.ty_ui_medium)
+                        .color(t.danger),
+                )
+                .child(
+                    text(err.clone())
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    }
+
+    stage = stage
         .child(logo)
         .child(greeting)
         .child(el().h(6.0))
@@ -922,18 +961,31 @@ fn build_live_transcript(state: &DesktopState, t: &PigcodeTheme) -> El {
                 streaming,
             } => {
                 let heading = if *streaming { "思考中…" } else { "思考过程" };
+                let expanded = state.process_expanded || *streaming;
+                let chevron = if expanded {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                };
                 let mut box_el = col()
                     .key(format!("live-reasoning-{idx}"))
                     .w_full()
                     .gap(4.0)
                     .child(
                         row()
+                            .key(format!("live-reasoning-toggle-{idx}"))
+                            .role("button")
                             .gap(6.0)
+                            .py(2.0)
                             .center_y()
+                            .on_press(|s: &mut DesktopState| {
+                                s.process_expanded = !s.process_expanded;
+                            })
+                            .child(icon(chevron, 11.0).color(t.text_muted))
                             .child(icon(&icons::CLOCK, 13.0).color(t.text_muted))
                             .child(text(heading).font(t.ty_caption).color(t.text_muted)),
                     );
-                if state.process_expanded || *streaming {
+                if expanded {
                     box_el = box_el.child(
                         row()
                             .w_full()

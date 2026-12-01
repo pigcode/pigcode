@@ -156,10 +156,16 @@ fn scene_command_palette(s: &mut DesktopState) {
 }
 
 fn main() {
+    let is_snap_mode = std::env::args().any(|arg| arg == "--snap");
+
     let mut spec = AppSpec::<DesktopState>::new(
         "Pigcode",
         (1360.0, 860.0),
-        DesktopState::default,
+        if is_snap_mode {
+            DesktopState::default
+        } else {
+            DesktopState::new_live
+        },
         view,
     );
     spec.min_size = Some((960.0, 620.0));
@@ -181,8 +187,7 @@ fn main() {
         ("command-palette", scene_command_palette),
     ];
     spec.poll = Some(|s: &mut DesktopState, _now, _tx| s.poll_runtime());
-
-    let is_snap_mode = std::env::args().any(|arg| arg == "--snap");
+    spec.on_key = Some(ui::handle_global_shortcut);
 
     let mut app = App::new(spec)
         .titlebar(Titlebar::new(40.0).traffic_lights(14.0, 14.0))
@@ -217,8 +222,9 @@ fn main() {
                 s.attach_host_bridge(bridge);
             }
             let cwd = s.workbench.files.root.clone();
+            let pty_cwd = (!cwd.as_os_str().is_empty() && cwd.is_dir()).then_some(cwd.as_path());
             if let Some(term) = s.active_bottom_terminal_mut() {
-                match term.attach_live_pty(Some(&cwd), wake_cb) {
+                match term.attach_live_pty(pty_cwd, wake_cb) {
                     Ok(()) => s.pty_status = "本机 PTY 已就绪".into(),
                     Err(err) => s.pty_status = format!("PTY 启动失败: {err}"),
                 }
@@ -1576,5 +1582,84 @@ mod tests {
         remote_rt.block_on(async {
             remote_host.shutdown().await;
         });
+    }
+
+    #[test]
+    fn m2_global_command_shortcuts_work_without_focus() {
+        let mut s = DesktopState::new_live();
+        let mut tx = rune::Tx::default();
+
+        // Cmd+K toggles Command Palette
+        assert!(ui::handle_global_shortcut(
+            &mut s,
+            &KeyEvent {
+                key: Key::Command('k'),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+            &mut tx,
+        ));
+        assert!(s.palette.open, "Cmd+K must open Command Palette");
+
+        // Esc closes Command Palette
+        assert!(ui::handle_global_shortcut(
+            &mut s,
+            &key(Key::Escape),
+            &mut tx,
+        ));
+        assert!(!s.palette.open, "Escape must close Command Palette");
+
+        // Cmd+J toggles bottom terminal drawer
+        let before_term = s.terminal_drawer_open;
+        assert!(ui::handle_global_shortcut(
+            &mut s,
+            &KeyEvent {
+                key: Key::Command('j'),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+            &mut tx,
+        ));
+        assert_ne!(
+            s.terminal_drawer_open, before_term,
+            "Cmd+J must toggle bottom terminal"
+        );
+
+        // Shift+Cmd+R toggles right workbench
+        let before_wb = s.workbench.open;
+        assert!(ui::handle_global_shortcut(
+            &mut s,
+            &KeyEvent {
+                key: Key::Command('r'),
+                mods: Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+            &mut tx,
+        ));
+        assert_ne!(
+            s.workbench.open, before_wb,
+            "Shift+Cmd+R must toggle right workbench"
+        );
+
+        // Cmd+, toggles Settings
+        assert!(ui::handle_global_shortcut(
+            &mut s,
+            &KeyEvent {
+                key: Key::Command(','),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+            &mut tx,
+        ));
+        assert_eq!(s.nav, PrimaryNav::Settings);
     }
 }

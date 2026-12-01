@@ -293,7 +293,12 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         }
 
         let mut models_box = col()
+            .key(format!("settings-agent-models-{}", agent.id))
             .w_full()
+            .max_h(280.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
             .radius(10.0)
             .border(0.5, t.hairline)
             .fill(t.content_bg);
@@ -734,7 +739,7 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .border(0.5, t.hairline)
         .child(text("连接远程主机").font(t.ty_ui_medium).color(t.text_primary))
         .child(
-            text("在远程机器运行 `pigcode host pair --role desktop`，将生成的 pigcode://pair 链接或 JSON 粘贴到此处")
+            text("在远程机器运行 `pigcode pair --role desktop`，将生成的 pigcode://pair 链接或 JSON 粘贴到此处")
                 .font(t.ty_caption)
                 .color(t.text_secondary)
                 .wrap(),

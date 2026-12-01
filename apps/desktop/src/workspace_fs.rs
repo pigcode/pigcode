@@ -69,6 +69,23 @@ impl Default for WorkspaceFilesState {
 }
 
 impl WorkspaceFilesState {
+    /// Lightweight empty state with zero filesystem I/O (used before the first live frame).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            root: PathBuf::new(),
+            root_name: "未选择项目".into(),
+            dir_cache: HashMap::new(),
+            expanded_dirs: HashSet::new(),
+            search_edit: TextEdit::new(""),
+            all_files_index: Vec::new(),
+            explorer_open: true,
+            selected_path: None,
+            markdown_preview: true,
+            file_cache: HashMap::new(),
+        }
+    }
+
     pub fn from_root(root: PathBuf) -> Self {
         let root_name = root
             .file_name()
