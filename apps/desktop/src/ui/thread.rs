@@ -803,7 +803,8 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             })
             .fill(Color::TRANSPARENT),
         );
-        let surface = popover::raised(&t.kit, details_body, 12.0);
+        let surface = popover::raised(&t.kit, details_body, 12.0)
+            .on_press(|_: &mut DesktopState| {});
         layer.push(popover::anchored(
             &t.kit,
             surface,
@@ -2616,7 +2617,8 @@ fn mount_workdir_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     layer.push(scrim("workdir-popover-scrim", |s: &mut DesktopState| {
         s.workdir_picker_open = false;
     }));
-    let surface = popover::raised(&t.kit, body, 10.0);
+    let surface = popover::raised(&t.kit, body, 10.0)
+        .on_press(|_: &mut DesktopState| {});
     layer.push(popover::anchored(
         &t.kit,
         surface,
@@ -2778,7 +2780,8 @@ fn mount_branch_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
     layer.push(scrim("branch-popover-scrim", |s: &mut DesktopState| {
         s.branch_picker_open = false;
     }));
-    let surface = popover::raised(&t.kit, body, 10.0);
+    let surface = popover::raised(&t.kit, body, 10.0)
+        .on_press(|_: &mut DesktopState| {});
     layer.push(popover::anchored(
         &t.kit,
         surface,

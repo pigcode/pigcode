@@ -6,7 +6,7 @@
 //!   (neutral translucent gray selection, de-boxed remote host dot) + 32px keyboard hint footer.
 
 use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, hairline, icon, row, text};
-use rune_kit::{TextInput, scrim};
+use rune_kit::TextInput;
 
 use crate::state::{DesktopState, PaletteFilter, SettingsSection, WorkbenchTab, WorkbenchTabKind};
 use crate::ui::icons;
@@ -258,14 +258,17 @@ pub fn mount_command_palette(state: &DesktopState, t: &PigcodeTheme, layer: &mut
         .selected
         .min(entries.len().saturating_sub(1));
 
-    let backdrop = scrim::<DesktopState>("command-palette-scrim", |s| {
-        s.close_command_palette();
-    })
-    .fill(if t.dark {
-        Color::BLACK.alpha(0.45)
-    } else {
-        Color::BLACK.alpha(0.18)
-    });
+    let backdrop = el()
+        .key("command-palette-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(if t.dark {
+            Color::BLACK.alpha(0.45)
+        } else {
+            Color::BLACK.alpha(0.18)
+        })
+        .a11y_hidden();
 
     let search_input = TextInput::new(&state.palette.query)
         .plain()
@@ -450,6 +453,7 @@ pub fn mount_command_palette(state: &DesktopState, t: &PigcodeTheme, layer: &mut
 
     let card = col()
         .key("command-palette-card")
+        .role("dialog")
         .w(600.0)
         .max_w(600.0)
         .shrink()
@@ -459,6 +463,7 @@ pub fn mount_command_palette(state: &DesktopState, t: &PigcodeTheme, layer: &mut
         .box_shadow(t.overlay_shadow_ambient)
         .box_shadow(t.overlay_shadow_key)
         .clip_rounded(14.0)
+        .modal(true, |s: &mut DesktopState| s.close_command_palette())
         .child(search_row)
         .child(hairline(t.hairline).w_full())
         .child(filter_strip)

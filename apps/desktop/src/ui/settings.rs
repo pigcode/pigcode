@@ -327,7 +327,8 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
         layer.push(scrim("settings-add-agent-scrim", |s: &mut DesktopState| {
             s.settings.add_agent_menu_open = false;
         }));
-        let surface = popover::raised(&t.kit, menu_col, 10.0);
+        let surface = popover::raised(&t.kit, menu_col, 10.0)
+            .on_press(|_: &mut DesktopState| {});
         layer.push(popover::anchored(
             &t.kit,
             surface,
@@ -1903,7 +1904,8 @@ fn mount_appearance_popover(
     layer.push(scrim(scrim_key, |s: &mut DesktopState| {
         s.settings.appearance_open_menu = None;
     }));
-    let surface = popover::raised(&t.kit, menu_col, 10.0);
+    let surface = popover::raised(&t.kit, menu_col, 10.0)
+        .on_press(|_: &mut DesktopState| {});
     layer.push(popover::anchored(
         &t.kit,
         surface,
@@ -2124,7 +2126,8 @@ fn build_remote_hosts_section(
         layer.push(scrim("settings-default-host-scrim", |s: &mut DesktopState| {
             s.settings.default_host_menu_open = false;
         }));
-        let surface = popover::raised(&t.kit, menu_col, 10.0);
+        let surface = popover::raised(&t.kit, menu_col, 10.0)
+            .on_press(|_: &mut DesktopState| {});
         layer.push(popover::anchored(
             &t.kit,
             surface,
@@ -2293,22 +2296,31 @@ fn build_remote_hosts_section(
         .child(hosts_group)
 }
 
-/// Shared modal backdrop + elevated dialog shell (zero jitter, crisp ambient shadow).
+/// Shared modal backdrop + elevated dialog shell using Rune's native `El::modal(click_outside, dismiss)`
+/// so clicks anywhere inside the modal panel (including blank padding/labels) never fall through to
+/// the scrim, background controls stay inert, Escape dismisses cleanly, and dirty forms ignore
+/// accidental outside clicks.
 fn mount_settings_modal(
-    scrim_key: &'static str,
     dialog_key: &'static str,
     width: f32,
-    on_backdrop_press: impl Fn(&mut DesktopState) + 'static,
+    allow_outside_click: bool,
+    on_dismiss: impl Fn(&mut DesktopState) + 'static,
     body: El,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
 ) {
     let backdrop = el()
-        .key(scrim_key)
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .hit()
-        .fill(crate::ui::theme::hex_rgba(0x00, 0x00, 0x00, if t.dark { 0.56 } else { 0.30 }))
-        .on_press(on_backdrop_press);
+        .key(format!("{dialog_key}-scrim"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(crate::ui::theme::hex_rgba(
+            0x00,
+            0x00,
+            0x00,
+            if t.dark { 0.56 } else { 0.30 },
+        ))
+        .a11y_hidden();
 
     let dialog_box = el()
         .key(dialog_key)
@@ -2321,7 +2333,7 @@ fn mount_settings_modal(
         .border(0.5, t.hairline)
         .box_shadow(t.overlay_shadow_ambient)
         .clip_rounded(14.0)
-        .hit()
+        .modal(allow_outside_click, on_dismiss)
         .child(
             col()
                 .w_full()
@@ -2330,9 +2342,11 @@ fn mount_settings_modal(
                 .child(body),
         );
 
-    let centered = el()
+    let centered = col()
         .key(format!("{dialog_key}-center"))
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
         .center()
         .padding(24.0)
         .child(dialog_box);
@@ -2793,10 +2807,10 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .child(footer);
 
     mount_settings_modal(
-        "add-host-modal-scrim",
         "add-host-modal-dialog",
         496.0,
-        |s| s.close_remote_host_dialog(false),
+        !state.is_add_host_form_dirty(),
+        |s| s.close_remote_host_dialog(true),
         content,
         t,
         layer,
@@ -3216,9 +3230,9 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         );
 
     mount_settings_modal(
-        "share-host-modal-scrim",
         "share-host-modal-dialog",
         540.0,
+        true,
         |s| s.close_remote_host_dialog(true),
         body,
         t,
@@ -3280,9 +3294,9 @@ fn mount_remove_host_confirm_modal(
         );
 
     mount_settings_modal(
-        "remove-host-modal-scrim",
         "remove-host-modal-dialog",
         412.0,
+        true,
         |s| s.close_remote_host_dialog(true),
         body,
         t,

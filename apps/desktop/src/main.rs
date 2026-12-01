@@ -1862,6 +1862,34 @@ mod tests {
         );
         assert!(rt.find("add-host-modal-dialog").is_some());
 
+        // Clicking blank non-input, non-button area inside the modal MUST NOT close it!
+        let (dx, dy) = rt.find("add-host-modal-dialog").expect("modal center");
+        rt.pointer_down(dx - 160.0, dy - 120.0);
+        rt.pointer_up(dx - 160.0, dy - 120.0);
+        rt.frame(0.12);
+        assert_eq!(
+            rt.state.settings.remote_host_dialog,
+            Some(crate::state::RemoteHostDialog::AddServer),
+            "clicking blank padding inside modal must never dismiss the modal"
+        );
+
+        // Clicking outside on the dimmed backdrop closes a CLEAN modal.
+        rt.pointer_down(16.0, 16.0);
+        rt.pointer_up(16.0, 16.0);
+        rt.frame(0.15);
+        assert!(
+            rt.state.settings.remote_host_dialog.is_none(),
+            "clicking dimmed backdrop outside a clean modal should close it"
+        );
+
+        // Reopen modal for dirty-form + loopback verification.
+        tap(&mut rt, "settings-add-host-btn");
+        rt.frame(0.18);
+        assert_eq!(
+            rt.state.settings.remote_host_dialog,
+            Some(crate::state::RemoteHostDialog::AddServer)
+        );
+
         // 2. Live link parsing preview + loopback guard + dirty-form backdrop guard.
         let future_exp = chrono::Utc::now().timestamp_millis() + 180_000;
         let loopback_payload = pigcode_protocol::pairing::DesktopPairPayload {
@@ -1882,7 +1910,15 @@ mod tests {
         assert!(rt.find("add-host-loopback-warning").is_some());
         assert!(rt.find("add-host-loopback-toggle-row").is_some());
 
-        // Dirty form ignores backdrop close (`force = false`).
+        // Dirty form ignores BOTH real outside pointer clicks and `close_remote_host_dialog(false)`.
+        rt.pointer_down(16.0, 16.0);
+        rt.pointer_up(16.0, 16.0);
+        rt.frame(0.25);
+        assert_eq!(
+            rt.state.settings.remote_host_dialog,
+            Some(crate::state::RemoteHostDialog::AddServer),
+            "dirty Add Host form must ignore real pointer clicks outside the dialog"
+        );
         rt.update(|s, _| s.close_remote_host_dialog(false));
         rt.frame(0.3);
         assert_eq!(
@@ -1897,7 +1933,7 @@ mod tests {
         assert!(rt.state.settings.remote_host_dialog.is_none());
         assert!(rt.state.settings.remote_pair_input.text.is_empty());
 
-        // 3. Clicking `共享` / `管理` opens the Share This Computer modal.
+        // 3. Clicking `共享` / `管理` opens the Share This Computer modal; blank inside click keeps it open.
         tap(&mut rt, "settings-share-host-btn");
         rt.frame(0.5);
         assert_eq!(
@@ -1905,6 +1941,15 @@ mod tests {
             Some(crate::state::RemoteHostDialog::ShareComputer)
         );
         assert!(rt.find("share-host-modal-dialog").is_some());
+        let (sx, sy) = rt.find("share-host-modal-dialog").expect("share modal center");
+        rt.pointer_down(sx - 180.0, sy - 140.0);
+        rt.pointer_up(sx - 180.0, sy - 140.0);
+        rt.frame(0.55);
+        assert_eq!(
+            rt.state.settings.remote_host_dialog,
+            Some(crate::state::RemoteHostDialog::ShareComputer),
+            "clicking blank area inside Share Computer modal must keep it open"
+        );
         tap(&mut rt, "share-host-done-btn");
         rt.frame(0.6);
         assert!(rt.state.settings.remote_host_dialog.is_none());
