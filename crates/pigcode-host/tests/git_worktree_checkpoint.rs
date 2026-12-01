@@ -11,12 +11,14 @@ use std::time::Duration;
 
 use pigcode_host::git::{
     CaptureCheckpointRequest, CheckpointEngine, CreateWorktreeRequest, DiffPageRequest,
-    FinalizeRunCheckpointRequest, GitCli, GitError, GitExecOptions, IncludeSkipReason,
-    RemoveWorktreeRequest, RestoreCheckpointRequest, canonicalize_or_normalize, checkpoint_ref,
-    create_worktree, diff_checkpoints, diff_working_tree, discover_external_worktrees,
-    external_worktree_id, list_worktrees, normalize_git_path, paginate_utf8_patch, remove_worktree,
-    resolve_repo_layout, validate_branch_name, validate_include_candidate, validate_ref_segment,
+    FinalizeRunCheckpointRequest, GitCli, GitError, RemoveWorktreeRequest,
+    RestoreCheckpointRequest, canonicalize_or_normalize, checkpoint_ref, create_worktree,
+    diff_checkpoints, diff_working_tree, discover_external_worktrees, external_worktree_id,
+    normalize_git_path, paginate_utf8_patch, remove_worktree, resolve_repo_layout,
+    validate_branch_name, validate_include_candidate, validate_ref_segment,
 };
+#[cfg(unix)]
+use pigcode_host::git::{GitExecOptions, IncludeSkipReason, list_worktrees};
 use pigcode_protocol::{CheckpointPhase, ErrorCode, ProjectId, RunId, ThreadId};
 use tempfile::TempDir;
 

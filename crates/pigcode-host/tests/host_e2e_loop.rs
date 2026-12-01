@@ -958,7 +958,12 @@ if __name__ == "__main__":
 
 fn python_executable() -> PathBuf {
     for candidate in ["python3", "python"] {
-        if let Some(found) = resolve_executable(Path::new(candidate), None) {
+        if let Some(found) = resolve_executable(Path::new(candidate), None)
+            && std::process::Command::new(&found)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        {
             return found;
         }
     }

@@ -14,9 +14,7 @@ use std::time::Instant;
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use sysinfo::ProcessStatus;
-use sysinfo::{Pid as SysPid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Pid as SysPid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 use thiserror::Error;
 #[cfg(any(unix, windows))]
 use tracing::debug;
@@ -202,6 +200,7 @@ pub fn query_process_start_time(pid: u32) -> Option<u64> {
     );
     system
         .process(target)
+        .filter(|proc_info| is_process_alive_status(proc_info.status()))
         .map(|proc_info| proc_info.start_time())
 }
 
@@ -600,7 +599,33 @@ pub async fn terminate_process_tree(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_pgid(stat_content: &str) -> Option<u32> {
+    // Format: `<pid> (<comm>) <state> <ppid> <pgrp> ...`
+    // `<comm>` may contain spaces or `)`, while all trailing fields are numeric/single-char,
+    // so anchoring on the last `)` unambiguously locates `<state>`.
+    let after_comm = stat_content.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_ascii_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    let pgrp: i32 = fields.next()?.parse().ok()?;
+    if pgrp <= 0 {
+        return None;
+    }
+    u32::try_from(pgrp).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn query_unix_pgid(pid: u32) -> Option<u32> {
+    // Read `pgrp` from `/proc/<pid>/stat` instead of calling `rustix::process::getpgid(Some(pid))`.
+    // Linux kernel threads (e.g. `kthreadd` PID 2, `kworker/*`) legitimately have `pgid == 0`,
+    // which panics on `debug_assert!(pgid > 0)` inside `rustix`'s `linux_raw` backend and would
+    // construct an invalid zero `NonZeroI32` in release builds.
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_linux_proc_stat_pgid(&stat)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn query_unix_pgid(pid: u32) -> Option<u32> {
     let raw = i32::try_from(pid).ok()?;
     if raw <= 0 {
@@ -616,7 +641,6 @@ fn current_host_pgid() -> Option<rustix::process::Pid> {
     rustix::process::getpgid(None).ok()
 }
 
-#[cfg(unix)]
 fn is_process_alive_status(status: ProcessStatus) -> bool {
     !matches!(status, ProcessStatus::Zombie | ProcessStatus::Dead)
 }
@@ -714,9 +738,9 @@ fn collect_unix_targets(
             {
                 continue;
             }
-            if query_unix_pgid(candidate_pid) == Some(expected_pgid)
-                && proc_info.start_time()
-                    >= recorded_start_time_secs.saturating_sub(START_TIME_TOLERANCE_SECS)
+            if proc_info.start_time()
+                >= recorded_start_time_secs.saturating_sub(START_TIME_TOLERANCE_SECS)
+                && query_unix_pgid(candidate_pid) == Some(expected_pgid)
             {
                 pids.insert(candidate_pid);
                 pgids.insert(rustix_expected_pgid);
@@ -923,6 +947,16 @@ async fn terminate_windows_process_tree(
         })?;
     debug!(pid, status = ?force_output.status, "issued Windows forced taskkill /T /F");
 
+    let kill_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < kill_deadline {
+        let still_same_process = query_process_start_time(pid)
+            .is_some_and(|start| start_time_matches(recorded_start_time_secs, start));
+        if !still_same_process {
+            break;
+        }
+        tokio::time::sleep(TERMINATE_POLL_INTERVAL).await;
+    }
+
     Ok(TerminateOutcome::KilledForcibly)
 }
 
@@ -1028,5 +1062,24 @@ mod tests {
         assert_eq!(wrapped.args[2], OsString::from("/C"));
         assert_eq!(wrapped.args[3], custom_bat.into_os_string());
         assert_eq!(wrapped.args[4], OsString::from("arg1"));
+    }
+
+    #[test]
+    fn parse_linux_proc_stat_pgid_handles_kernel_threads_and_parentheses() {
+        assert_eq!(
+            parse_linux_proc_stat_pgid("1234 (python3) S 1000 1234 1000 0 -1"),
+            Some(1234)
+        );
+        assert_eq!(
+            parse_linux_proc_stat_pgid("42 (worker (foo) bar) R 1 42 42 0 -1"),
+            Some(42)
+        );
+        // Kernel threads (such as kthreadd PID 2) report pgrp = 0 and must return None.
+        assert_eq!(
+            parse_linux_proc_stat_pgid("2 (kthreadd) S 0 0 0 0 -1"),
+            None
+        );
+        assert_eq!(parse_linux_proc_stat_pgid("99 (bad) S 1 -1 0"), None);
+        assert_eq!(parse_linux_proc_stat_pgid("malformed"), None);
     }
 }
