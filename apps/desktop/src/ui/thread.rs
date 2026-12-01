@@ -88,7 +88,6 @@ pub fn build_home_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .h_full()
         .fill(t.content_bg)
         .clip_rounded(0.0)
-        .motion(PANEL_SPRING)
         .on_layout(|s: &mut DesktopState, rect| {
             if rect[3] > 120.0 {
                 s.main_col_height = rect[3];
@@ -96,6 +95,9 @@ pub fn build_home_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         })
         .child(panes_col)
         .child(splitter_track);
+    if !t.reduce_motion {
+        container = container.motion(PANEL_SPRING);
+    }
 
     if state.active_splitter == Some(SplitterId::Terminal) {
         container = container.child(
@@ -396,11 +398,10 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .child(card_footer);
 
     // Outer gray frame (r=18): 2px soft gray tray margin around the inner card, ZERO outer border.
-    // Uses `w_full().max_w(680.0).min_w(0.0)` so it adapts seamlessly to any center-pane width.
-    let outer_frame = col()
+    // Uses `w_full().max_w(680.0).min_w(0.0)` unless "页面全宽显示" is enabled.
+    let mut outer_frame = col()
         .key("new-thread-composer-frame")
         .w_full()
-        .max_w(680.0)
         .min_w(0.0)
         .radius(18.0)
         .fill(t.field_bg)
@@ -409,11 +410,13 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .pt(0.0)
         .child(trigger_strip)
         .child(inner_card);
+    if !state.appearance.full_width_page {
+        outer_frame = outer_frame.max_w(680.0);
+    }
 
-    let quick_pills = row()
+    let mut quick_pills = row()
         .key("new-thread-quick-pills")
         .w_full()
-        .max_w(680.0)
         .min_w(0.0)
         .gap(8.0)
         .justify_center()
@@ -447,6 +450,9 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             "检查当前工作区改动是否符合规范与测试要求",
             t,
         ));
+    if !state.appearance.full_width_page {
+        quick_pills = quick_pills.max_w(680.0);
+    }
 
     let top_bar = row()
         .key("new-thread-header")

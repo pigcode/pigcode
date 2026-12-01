@@ -26,7 +26,7 @@ use rune_kit::diff::{DiffMode, DiffState, parse as parse_diff};
 use crate::composer::ComposerState;
 use crate::host_bridge::HostBridge;
 use crate::terminal_view::TerminalViewState;
-use crate::ui::theme::{AccentPreset, HostDotColor, ThemeMode};
+use crate::ui::theme::{AccentPreset, AppearanceConfig, HostDotColor, ThemeMode};
 use crate::workspace_fs::{WorkspaceFilesState, diff_stats, load_workspace_git_diff};
 
 pub const RAIL_COLLAPSED_W: f32 = 48.0;
@@ -697,6 +697,35 @@ pub enum RemotePairingBanner {
     Failed(String),
 }
 
+/// Which dropdown menu inside Settings -> 外观 is currently open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppearanceMenuKind {
+    ThemePreset,
+    AccentPreset,
+    UiFont,
+    UiWeight,
+    ContentFont,
+    ContentWeight,
+    CodeFont,
+    CodeWeight,
+}
+
+/// Editable `#RRGGBB` color input fields in Settings -> 外观.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppearanceHexField {
+    Accent,
+    Background,
+    Foreground,
+}
+
+/// Editable numeric `px` font-size input fields in Settings -> 外观 -> 高级.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppearanceFontSizeField {
+    Ui,
+    Content,
+    Code,
+}
+
 pub struct SettingsState {
     pub section: SettingsSection,
     pub search_edit: TextEdit,
@@ -720,8 +749,15 @@ pub struct SettingsState {
     pub default_permission_mode: PermissionMode,
     pub relay_enabled: bool,
     pub pairing_role_mobile: bool,
-    pub appearance_theme_menu_open: bool,
-    pub appearance_accent_menu_open: bool,
+    pub appearance_advanced_open: bool,
+    pub appearance_editing_dark: bool,
+    pub appearance_open_menu: Option<AppearanceMenuKind>,
+    pub appearance_accent_hex_edit: TextEdit,
+    pub appearance_bg_hex_edit: TextEdit,
+    pub appearance_fg_hex_edit: TextEdit,
+    pub appearance_ui_size_edit: TextEdit,
+    pub appearance_content_size_edit: TextEdit,
+    pub appearance_code_size_edit: TextEdit,
 }
 
 impl SettingsState {
@@ -846,8 +882,15 @@ impl SettingsState {
             default_permission_mode: PermissionMode::FullAccess,
             relay_enabled: true,
             pairing_role_mobile: true,
-            appearance_theme_menu_open: false,
-            appearance_accent_menu_open: false,
+            appearance_advanced_open: false,
+            appearance_editing_dark: false,
+            appearance_open_menu: None,
+            appearance_accent_hex_edit: TextEdit::new("#262626"),
+            appearance_bg_hex_edit: TextEdit::new("#FFFFFF"),
+            appearance_fg_hex_edit: TextEdit::new("#202020"),
+            appearance_ui_size_edit: TextEdit::new("13"),
+            appearance_content_size_edit: TextEdit::new("15"),
+            appearance_code_size_edit: TextEdit::new("12"),
         }
     }
 }
@@ -871,6 +914,7 @@ pub struct DesktopState {
     pub theme_mode: ThemeMode,
     pub accent: AccentPreset,
     pub frosted_chrome: bool,
+    pub appearance: AppearanceConfig,
     pub window_focused: bool,
     // Primary & secondary navigation
     pub nav: PrimaryNav,
@@ -1186,6 +1230,7 @@ impl Default for DesktopState {
             theme_mode: ThemeMode::Light,
             accent: AccentPreset::Graphite,
             frosted_chrome: true,
+            appearance: AppearanceConfig::default(),
             window_focused: true,
             nav: PrimaryNav::Home,
             home_view: HomeView::Thread("th_showcase".into()),
@@ -1289,6 +1334,7 @@ impl DesktopState {
             theme_mode: ThemeMode::Light,
             accent: AccentPreset::Graphite,
             frosted_chrome: true,
+            appearance: AppearanceConfig::default(),
             window_focused: true,
             nav: PrimaryNav::Home,
             home_view: HomeView::NewThread,
@@ -1787,12 +1833,17 @@ impl DesktopState {
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, tx: &mut Tx) {
         self.theme_mode = mode;
-        let light = mode != ThemeMode::Dark;
+        let dark = mode == ThemeMode::Dark;
+        let light = !dark;
         for tab in &mut self.bottom_terminals {
             tab.terminal.set_light_theme(light);
         }
         for term in self.workbench.terminals.values_mut() {
             term.set_light_theme(light);
+        }
+        if !self.appearance.separate_light_dark {
+            self.settings.appearance_editing_dark = dark;
+            self.sync_appearance_inputs(dark);
         }
         tx.set_color_scheme(mode.color_scheme());
         self.persist_ui_prefs();

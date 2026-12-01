@@ -16,11 +16,15 @@ use crate::host_bridge::{
     format_relative_timestamp,
 };
 use crate::state::{
-    ActivePairingState, AgentConfigItem, AgentModelItem, CheckpointItem, CheckpointPhase,
-    DesktopState, HomeView, HostUiMeta, PrimaryNav, ProjectUiItem, RemotePairingBanner,
-    SettingsSection, ThreadDisplay,
+    ActivePairingState, AgentConfigItem, AgentModelItem, AppearanceFontSizeField,
+    AppearanceHexField, CheckpointItem, CheckpointPhase, DesktopState, HomeView, HostUiMeta,
+    PrimaryNav, ProjectUiItem, RemotePairingBanner, SettingsSection, ThreadDisplay,
 };
-use crate::ui::theme::{AccentPreset, HostDotColor, ThemeMode};
+use crate::ui::theme::{
+    AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
+    FontWeightChoice, HostDotColor, MotionPref, ThemeMode, ThemeSlotConfig, UiFontChoice,
+    find_theme_preset, normalize_hex,
+};
 
 impl DesktopState {
     /// Attaches a live `HostBridge`, clearing sample showcase placeholders and entering real Host mode.
@@ -1614,8 +1618,8 @@ impl DesktopState {
         });
     }
 
-    /// Saves desktop UI preferences (`theme_mode`, `accent`, `frosted_chrome`, `last_thread_id`,
-    /// `host_colors`) into `<profileDir>/settings.json["desktop.uiPrefs"]`.
+    /// Saves desktop UI preferences (`theme_mode`, `accent`, `frosted_chrome`, `appearance`,
+    /// `last_thread_id`, `host_colors`) into `<profileDir>/settings.json["desktop.uiPrefs"]`.
     pub fn persist_ui_prefs(&self) {
         if !self.live_mode {
             return;
@@ -1629,7 +1633,7 @@ impl DesktopState {
             .iter()
             .map(|(k, v)| (k.clone(), format!("{v:?}")))
             .collect();
-        self.send_bridge(BridgeCommand::SaveUiPrefs(DesktopUiPrefs {
+        self.send_bridge(BridgeCommand::SaveUiPrefs(Box::new(DesktopUiPrefs {
             theme_mode: Some(format!("{:?}", self.theme_mode)),
             accent: Some(format!("{:?}", self.accent)),
             frosted_chrome: Some(self.frosted_chrome),
@@ -1637,7 +1641,8 @@ impl DesktopState {
             last_thread_id,
             default_permission_mode: Some(self.settings.default_permission_mode),
             host_colors,
-        }));
+            appearance: Some(self.appearance.clone()),
+        })));
     }
 
     fn apply_ui_prefs(&mut self, prefs: DesktopUiPrefs) {
@@ -1668,6 +1673,9 @@ impl DesktopState {
         if let Some(frosted) = prefs.frosted_chrome {
             self.frosted_chrome = frosted;
         }
+        if let Some(appearance) = prefs.appearance {
+            self.appearance = appearance;
+        }
         if let Some(restore) = prefs.restore_last_thread {
             self.settings.restore_last_thread = restore;
         }
@@ -1686,6 +1694,281 @@ impl DesktopState {
             };
             self.host_colors.insert(k, dot);
         }
+        let dark_slot = self.theme_mode == ThemeMode::Dark;
+        self.settings.appearance_editing_dark = dark_slot;
+        self.sync_appearance_inputs(dark_slot);
+    }
+
+    // ---- ChatGPT-style Appearance Studio mutations, import/export & reset ----
+
+    /// Synchronizes all hex color and pixel-size `TextEdit` inputs from the specified slot.
+    pub fn sync_appearance_inputs(&mut self, dark_slot: bool) {
+        let slot = self.appearance.slot(dark_slot);
+        let accent_hex = slot.effective_accent_hex(dark_slot, self.accent);
+        let bg_hex = slot.effective_bg_hex(dark_slot);
+        let fg_hex = slot.effective_fg_hex(dark_slot);
+        self.settings.appearance_accent_hex_edit.replace_text(&accent_hex);
+        self.settings.appearance_bg_hex_edit.replace_text(&bg_hex);
+        self.settings.appearance_fg_hex_edit.replace_text(&fg_hex);
+        self.settings
+            .appearance_ui_size_edit
+            .replace_text(self.appearance.ui_font_size.to_string());
+        self.settings
+            .appearance_content_size_edit
+            .replace_text(self.appearance.content_font_size.to_string());
+        self.settings
+            .appearance_code_size_edit
+            .replace_text(self.appearance.code_font_size.to_string());
+    }
+
+    /// Applies a built-in theme preset (`Pigcode`, `ChatGPT`, `Claude`, etc.) to the active slot
+    /// (or both Light & Dark slots when `separate_light_dark` is off).
+    pub fn select_theme_preset(&mut self, preset_id: &str, dark_slot: bool) {
+        let def = find_theme_preset(preset_id);
+        let apply_slot = |slot: &mut ThemeSlotConfig| {
+            slot.preset_id = def.id.to_owned();
+            slot.accent_hex = None;
+            slot.bg_hex = None;
+            slot.fg_hex = None;
+        };
+        if self.appearance.separate_light_dark {
+            apply_slot(self.appearance.slot_mut(dark_slot));
+        } else {
+            apply_slot(&mut self.appearance.light);
+            apply_slot(&mut self.appearance.dark);
+        }
+        if def.id == "pigcode" {
+            self.accent = AccentPreset::Graphite;
+        }
+        self.settings.appearance_open_menu = None;
+        self.sync_appearance_inputs(dark_slot);
+        self.persist_ui_prefs();
+    }
+
+    /// Selects one of the curated accent presets (`默认`/`蓝色`/`绿色`...).
+    pub fn select_accent_preset(&mut self, preset: AccentPreset, dark_slot: bool) {
+        self.accent = preset;
+        if self.appearance.separate_light_dark {
+            let slot = self.appearance.slot_mut(dark_slot);
+            if slot.preset_id == "pigcode" {
+                slot.accent_hex = None;
+            } else {
+                slot.accent_hex = Some(preset.hex(dark_slot).to_owned());
+            }
+        } else {
+            if self.appearance.light.preset_id == "pigcode" {
+                self.appearance.light.accent_hex = None;
+            } else {
+                self.appearance.light.accent_hex = Some(preset.hex(false).to_owned());
+            }
+            if self.appearance.dark.preset_id == "pigcode" {
+                self.appearance.dark.accent_hex = None;
+            } else {
+                self.appearance.dark.accent_hex = Some(preset.hex(true).to_owned());
+            }
+        }
+        self.settings.appearance_open_menu = None;
+        self.sync_appearance_inputs(dark_slot);
+        self.persist_ui_prefs();
+    }
+
+    /// Parses and applies an edited `#RRGGBB` capsule value in real time when valid.
+    pub fn apply_appearance_hex_input(&mut self, field: AppearanceHexField, dark_slot: bool) {
+        let raw = match field {
+            AppearanceHexField::Accent => self.settings.appearance_accent_hex_edit.text.clone(),
+            AppearanceHexField::Background => self.settings.appearance_bg_hex_edit.text.clone(),
+            AppearanceHexField::Foreground => self.settings.appearance_fg_hex_edit.text.clone(),
+        };
+        let Some(hex) = normalize_hex(&raw) else {
+            return;
+        };
+        match field {
+            AppearanceHexField::Accent => {
+                if self.appearance.separate_light_dark {
+                    self.appearance.slot_mut(dark_slot).accent_hex = Some(hex);
+                } else {
+                    self.appearance.light.accent_hex = Some(hex.clone());
+                    self.appearance.dark.accent_hex = Some(hex);
+                }
+            }
+            AppearanceHexField::Background => {
+                self.appearance.slot_mut(dark_slot).bg_hex = Some(hex);
+            }
+            AppearanceHexField::Foreground => {
+                self.appearance.slot_mut(dark_slot).fg_hex = Some(hex);
+            }
+        }
+        self.persist_ui_prefs();
+    }
+
+    /// Applies an edited UI / Content / Code font-size integer, clamping to safe ranges.
+    pub fn apply_appearance_font_size(&mut self, field: AppearanceFontSizeField) {
+        let raw = match field {
+            AppearanceFontSizeField::Ui => self.settings.appearance_ui_size_edit.text.trim(),
+            AppearanceFontSizeField::Content => {
+                self.settings.appearance_content_size_edit.text.trim()
+            }
+            AppearanceFontSizeField::Code => self.settings.appearance_code_size_edit.text.trim(),
+        };
+        let Ok(parsed) = raw.parse::<u8>() else {
+            return;
+        };
+        match field {
+            AppearanceFontSizeField::Ui => {
+                if (11..=18).contains(&parsed) {
+                    self.appearance.ui_font_size = parsed;
+                    self.persist_ui_prefs();
+                }
+            }
+            AppearanceFontSizeField::Content => {
+                if (11..=20).contains(&parsed) {
+                    self.appearance.content_font_size = parsed;
+                    self.persist_ui_prefs();
+                }
+            }
+            AppearanceFontSizeField::Code => {
+                if (10..=18).contains(&parsed) {
+                    self.appearance.code_font_size = parsed;
+                    self.persist_ui_prefs();
+                }
+            }
+        }
+    }
+
+    /// Updates UI font family on the edited slot (or both slots when `separate_light_dark` is off).
+    pub fn set_appearance_ui_font(&mut self, font: UiFontChoice, dark_slot: bool) {
+        if self.appearance.separate_light_dark {
+            self.appearance.slot_mut(dark_slot).ui_font = font;
+        } else {
+            self.appearance.light.ui_font = font;
+            self.appearance.dark.ui_font = font;
+        }
+        self.settings.appearance_open_menu = None;
+        self.persist_ui_prefs();
+    }
+
+    pub fn set_appearance_ui_weight(&mut self, weight: FontWeightChoice) {
+        self.appearance.ui_font_weight = weight;
+        self.settings.appearance_open_menu = None;
+        self.persist_ui_prefs();
+    }
+
+    pub fn set_appearance_content_font(&mut self, font: ContentFontChoice) {
+        self.appearance.content_font = font;
+        self.settings.appearance_open_menu = None;
+        self.persist_ui_prefs();
+    }
+
+    pub fn set_appearance_content_weight(&mut self, weight: FontWeightChoice) {
+        self.appearance.content_font_weight = weight;
+        self.settings.appearance_open_menu = None;
+        self.persist_ui_prefs();
+    }
+
+    pub fn set_appearance_code_font(&mut self, font: CodeFontChoice) {
+        self.appearance.code_font = font;
+        self.settings.appearance_open_menu = None;
+        self.persist_ui_prefs();
+    }
+
+    pub fn set_appearance_code_weight(&mut self, weight: FontWeightChoice) {
+        self.appearance.code_font_weight = weight;
+        self.settings.appearance_open_menu = None;
+        self.persist_ui_prefs();
+    }
+
+    pub fn set_appearance_reduce_motion(&mut self, pref: MotionPref) {
+        self.appearance.reduce_motion = pref;
+        self.persist_ui_prefs();
+    }
+
+    pub fn set_appearance_diff_marker_style(&mut self, style: DiffMarkerStyle) {
+        self.appearance.diff_marker_style = style;
+        self.persist_ui_prefs();
+    }
+
+    pub fn set_appearance_separate_light_dark(&mut self, enabled: bool, current_dark: bool) {
+        self.appearance.separate_light_dark = enabled;
+        self.settings.appearance_editing_dark = current_dark;
+        self.sync_appearance_inputs(current_dark);
+        self.persist_ui_prefs();
+    }
+
+    pub fn set_appearance_editing_dark(&mut self, dark_slot: bool) {
+        self.settings.appearance_editing_dark = dark_slot;
+        self.settings.appearance_open_menu = None;
+        self.sync_appearance_inputs(dark_slot);
+    }
+
+    pub fn set_appearance_contrast(&mut self, contrast: u8, commit: bool) {
+        self.appearance.contrast = contrast.min(100);
+        if commit {
+            self.persist_ui_prefs();
+        }
+    }
+
+    /// Serializes the active appearance theme configuration as compact shareable JSON.
+    #[must_use]
+    pub fn export_appearance_theme_json(&self) -> String {
+        serde_json::to_string_pretty(&self.appearance).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Imports an exported `AppearanceConfig` JSON string (or single `ThemeSlotConfig` JSON).
+    pub fn import_appearance_theme_json(&mut self, raw: &str, dark_slot: bool) -> Result<(), String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("剪贴板为空，请先复制主题 JSON".into());
+        }
+        if let Ok(cfg) = serde_json::from_str::<AppearanceConfig>(trimmed) {
+            self.appearance = cfg;
+            self.sync_appearance_inputs(dark_slot);
+            self.persist_ui_prefs();
+            return Ok(());
+        }
+        if let Ok(slot) = serde_json::from_str::<ThemeSlotConfig>(trimmed) {
+            if self.appearance.separate_light_dark {
+                *self.appearance.slot_mut(dark_slot) = slot;
+            } else {
+                self.appearance.light = slot.clone();
+                self.appearance.dark = slot;
+            }
+            self.sync_appearance_inputs(dark_slot);
+            self.persist_ui_prefs();
+            return Ok(());
+        }
+        Err("剪贴板内容不是有效的 Pigcode 主题 JSON".into())
+    }
+
+    /// Reads the system clipboard and imports a shared theme JSON.
+    pub fn import_appearance_theme_from_clipboard(&mut self, dark_slot: bool) {
+        let Some(raw) = read_system_clipboard_text() else {
+            self.show_toast("无法读取系统剪贴板");
+            return;
+        };
+        match self.import_appearance_theme_json(&raw, dark_slot) {
+            Ok(()) => self.show_toast("已从剪贴板导入主题配置"),
+            Err(err) => self.show_toast(err),
+        }
+    }
+
+    /// Resets all appearance preferences back to Pigcode's clean default values.
+    pub fn reset_appearance_defaults(&mut self, tx: &mut rune::Tx) {
+        self.theme_mode = ThemeMode::Light;
+        self.accent = AccentPreset::Graphite;
+        self.frosted_chrome = true;
+        self.appearance = AppearanceConfig::default();
+        self.settings.appearance_editing_dark = false;
+        self.settings.appearance_open_menu = None;
+        for tab in &mut self.bottom_terminals {
+            tab.terminal.set_light_theme(true);
+        }
+        for term in self.workbench.terminals.values_mut() {
+            term.set_light_theme(true);
+        }
+        tx.set_color_scheme(ThemeMode::Light.color_scheme());
+        self.sync_appearance_inputs(false);
+        self.persist_ui_prefs();
+        self.show_toast("已重置外观为默认设置");
     }
 
     pub fn set_host_dot_color(&mut self, host_id: &str, dot: HostDotColor) {
@@ -1784,6 +2067,43 @@ fn format_agent_chip_label(inst: &AgentInstanceOption, model_id: Option<&str>) -
 
 fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
+}
+
+fn read_system_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("pbpaste").output().ok()?;
+        if out.status.success() {
+            return String::from_utf8(out.stdout).ok();
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Clipboard"])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            return String::from_utf8(out.stdout).ok();
+        }
+        None
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for (bin, args) in [
+            ("wl-paste", &["-n"][..]),
+            ("xclip", &["-selection", "clipboard", "-o"][..]),
+        ] {
+            if let Ok(out) = std::process::Command::new(bin).args(args).output()
+                && out.status.success()
+                && let Ok(text) = String::from_utf8(out.stdout)
+            {
+                return Some(text);
+            }
+        }
+        None
+    }
 }
 
 /// Human-readable Chinese label for [`PermissionMode`].

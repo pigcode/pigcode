@@ -27,7 +27,7 @@ use crate::ui::thread::PANEL_SPRING;
 
 pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     let dark = state.theme_mode.resolve_dark(cx.system_dark());
-    let t = PigcodeTheme::build(dark, state.accent);
+    let t = PigcodeTheme::build_with_appearance(dark, state.accent, &state.appearance);
     let mut layer: Vec<El> = Vec::new();
 
     let topbar = shell::build_topbar(state, &t, cx, &mut layer);
@@ -152,7 +152,6 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .fill(t.content_bg)
         .border(0.5, t.hairline)
         .clip_rounded(12.0)
-        .motion(PANEL_SPRING)
         .on_layout(|s: &mut DesktopState, rect| {
             if rect[2] > 320.0 {
                 s.content_width = rect[2];
@@ -160,6 +159,9 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         })
         .child(panes_row)
         .child(splitter_track);
+    if !t.reduce_motion {
+        content_container = content_container.motion(PANEL_SPRING);
+    }
 
     if matches!(
         state.active_splitter,
@@ -423,16 +425,14 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             || state.workdir_picker_open
             || state.branch_picker_open
             || state.agent_picker_open
-            || state.settings.appearance_theme_menu_open
-            || state.settings.appearance_accent_menu_open
+            || state.settings.appearance_open_menu.is_some()
         {
             state.project_picker_open = false;
             state.host_picker_open = false;
             state.workdir_picker_open = false;
             state.branch_picker_open = false;
             state.agent_picker_open = false;
-            state.settings.appearance_theme_menu_open = false;
-            state.settings.appearance_accent_menu_open = false;
+            state.settings.appearance_open_menu = None;
             return true;
         }
         return false;

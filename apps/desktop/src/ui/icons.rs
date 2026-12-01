@@ -159,6 +159,12 @@ pub static COPY: Icon = Icon {
     body: r#"<rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.65"/><path d="M15 9V6C15 4.9 14.1 4 13 4H6C4.9 4 4 4.9 4 6V13C4 14.1 4.9 15 6 15H9" fill="none" stroke="currentColor" stroke-width="1.65"/>"#,
 };
 
+pub static DOWNLOAD: Icon = Icon {
+    name: "pigcode-download",
+    view: 24.0,
+    body: r#"<path d="M12 4.5V15.5M7.5 11L12 15.5L16.5 11M4.5 19.5H19.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static REFRESH: Icon = Icon {
     name: "pigcode-refresh",
     view: 24.0,

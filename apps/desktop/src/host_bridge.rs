@@ -67,6 +67,8 @@ pub struct DesktopUiPrefs {
     pub default_permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub host_colors: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<crate::ui::theme::AppearanceConfig>,
 }
 
 /// Complete initial/refreshed snapshot hydrated from a single Host (local or remote).
@@ -229,7 +231,7 @@ pub enum BridgeCommand {
     RemoveRemoteHost {
         host_id: HostId,
     },
-    SaveUiPrefs(DesktopUiPrefs),
+    SaveUiPrefs(Box<DesktopUiPrefs>),
     SaveOfflineSnapshot(OfflineSnapshot),
     RefreshWorkspaceGit {
         root: PathBuf,
@@ -1567,7 +1569,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         BridgeCommand::SaveUiPrefs(prefs) => {
             if let Err(err) = ctx
                 .settings_store
-                .update(|doc| doc.set_typed(KEY_DESKTOP_UI_PREFS, &prefs))
+                .update(|doc| doc.set_typed(KEY_DESKTOP_UI_PREFS, prefs.as_ref()))
             {
                 debug!(error = %err, "failed to persist desktop UI prefs");
             }

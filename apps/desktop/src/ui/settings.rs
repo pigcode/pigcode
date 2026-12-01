@@ -5,12 +5,19 @@
 use pigcode_protocol::{DevicePlatform, DeviceRole, PermissionMode};
 use qrcode::QrCode;
 use rune::{Color, El, Icon, ScrollSpec, Tx, col, el, hairline, icon, row, text};
-use rune_kit::{Placement, SegmentedControl, Switch, TextInput, popover, scrim};
+use rune_kit::{Placement, SegmentedControl, Slider, Switch, TextInput, popover, scrim};
 
 use crate::host_bridge::format_relative_timestamp;
-use crate::state::{DesktopState, RemotePairingBanner, SettingsSection};
+use crate::state::{
+    AppearanceFontSizeField, AppearanceHexField, AppearanceMenuKind, DesktopState,
+    RemotePairingBanner, SettingsSection,
+};
 use crate::ui::icons;
-use crate::ui::theme::{AccentPreset, HostDotColor, PigcodeTheme, ThemeMode};
+use crate::ui::theme::{
+    AccentPreset, CodeFontChoice, ContentFontChoice, DiffMarkerStyle, FontWeightChoice,
+    HostDotColor, MotionPref, PigcodeTheme, THEME_PRESETS, ThemeMode, UiFontChoice,
+    find_theme_preset, hex_rgb, parse_hex_rgb,
+};
 
 const ACP_PRESETS: &[(&str, &str)] = &[
     ("codex-acp", "Codex (ACP)"),
@@ -31,6 +38,15 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         SettingsSection::Daemon => build_daemon_section(state, t),
     };
 
+    let mut content_col = col()
+        .key("settings-content-column")
+        .w_full()
+        .gap(18.0)
+        .child(page);
+    if !state.appearance.full_width_page {
+        content_col = content_col.max_w(720.0);
+    }
+
     col()
         .key("settings-main-scroll")
         .grow(1.0)
@@ -42,14 +58,7 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .py(24.0)
         .items_center()
         .scroll(ScrollSpec { stick_bottom: false })
-        .child(
-            col()
-                .key("settings-content-column")
-                .w_full()
-                .max_w(720.0)
-                .gap(18.0)
-                .child(page),
-        )
+        .child(content_col)
 }
 
 fn section_header(
@@ -519,140 +528,210 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(card)
 }
 
-/// ChatGPT-inspired Appearance settings: flat hairline-separated rows with quiet right-aligned
-/// dropdown triggers (`外观` -> 系统/浅色/深色; `强调色` -> 色点 + 颜色名下拉菜单) and switches.
+/// ChatGPT-inspired Appearance Studio:
+/// - Visual Style (`视觉风格`): 3 mini window cards (System/Light/Dark), 8 curated presets with
+///   import/copy JSON actions, Accent preset + live `#RRGGBB` capsules for Accent/Background/Foreground,
+///   and UI font selector.
+/// - Expandable `高级` section + `重置为默认设置`: typography sizes & weights, motion preference,
+///   separate Light/Dark mode customization, translucent chrome, contrast slider (`0..=100`),
+///   smart punctuation, full-width page, diff marker style, and pointer cursor toggle.
 fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    let theme_open = state.settings.appearance_theme_menu_open;
-    let accent_open = state.settings.appearance_accent_menu_open;
+    let cursor = t.interactive_cursor();
+    let editing_dark = if state.appearance.separate_light_dark {
+        state.settings.appearance_editing_dark
+    } else {
+        t.dark
+    };
+    let slot = state.appearance.slot(editing_dark);
+    let active_preset = find_theme_preset(&slot.preset_id);
+    let accent_hex = slot.effective_accent_hex(editing_dark, state.accent);
+    let bg_hex = slot.effective_bg_hex(editing_dark);
+    let fg_hex = slot.effective_fg_hex(editing_dark);
 
-    // 1. 外观（主题模式）dropdown trigger + anchored popover menu
-    let mut theme_trigger = row()
-        .key("appearance-theme-trigger")
-        .role("button")
-        .label("选择外观主题")
-        .h(34.0)
-        .px(10.0)
-        .gap(6.0)
-        .center_y()
-        .radius(8.0)
-        .fill(if theme_open {
-            t.selected
-        } else {
-            Color::TRANSPARENT
-        })
-        .on_press(|s: &mut DesktopState| {
-            s.settings.appearance_theme_menu_open = !s.settings.appearance_theme_menu_open;
-            s.settings.appearance_accent_menu_open = false;
-        })
-        .child(
-            text(state.theme_mode.label())
-                .font(t.ty_ui)
-                .color(t.text_primary),
-        )
-        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_muted));
-    if !theme_open {
-        theme_trigger = theme_trigger.hover(t.hover).press(t.selected);
-    }
+    let swatch_color = |hex: &str, fallback: Color| -> Color {
+        parse_hex_rgb(hex)
+            .map(|(r, g, b)| hex_rgb(r, g, b))
+            .unwrap_or(fallback)
+    };
+    let accent_swatch = swatch_color(&accent_hex, t.primary_bg);
+    let bg_swatch = swatch_color(&bg_hex, t.content_bg);
+    let fg_swatch = swatch_color(&fg_hex, t.text_primary);
 
-    if theme_open {
-        let mut menu_col = col()
-            .key("appearance-theme-popover")
-            .w(152.0)
-            .padding(6.0)
-            .gap(2.0);
-        for &mode in ThemeMode::ALL {
-            let selected = state.theme_mode == mode;
-            let mut opt = row()
-                .key(format!("appearance-theme-opt-{mode:?}"))
-                .role("button")
-                .w_full()
-                .h(32.0)
-                .px(10.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .fill(if selected {
-                    t.selected
+    // Helper: quiet flat hairline row matching ChatGPT Settings -> 外观
+    let flat_row = |title: &'static str, desc: &'static str, control: El| {
+        row()
+            .w_full()
+            .min_h(56.0)
+            .py(11.0)
+            .gap(16.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text(title).font(t.ty_ui_medium).color(t.text_primary))
+                    .child(text(desc).font(t.ty_caption).color(t.text_muted)),
+            )
+            .child(control)
+    };
+
+    // Helper: rounded capsule dropdown trigger (`[label ⌄]`)
+    let capsule_trigger = |key: &'static str,
+                           aria: &'static str,
+                           menu_kind: AppearanceMenuKind,
+                           leading: Option<El>,
+                           label_text: String,
+                           min_w: f32,
+                           subtle: bool| {
+        let open = state.settings.appearance_open_menu == Some(menu_kind);
+        let mut btn = row()
+            .key(key)
+            .role("button")
+            .label(aria)
+            .cursor(cursor)
+            .h(32.0)
+            .min_w(min_w)
+            .px(11.0)
+            .gap(7.0)
+            .center_y()
+            .radius(16.0)
+            .fill(if open {
+                t.selected
+            } else if subtle {
+                Color::TRANSPARENT
+            } else {
+                t.content_bg
+            })
+            .on_press(move |s: &mut DesktopState| {
+                if s.settings.appearance_open_menu == Some(menu_kind) {
+                    s.settings.appearance_open_menu = None;
                 } else {
-                    Color::TRANSPARENT
-                })
-                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                    s.settings.appearance_theme_menu_open = false;
-                    s.set_theme_mode(mode, tx);
-                })
-                .child(
-                    text(mode.label())
-                        .font(if selected { t.ty_ui_medium } else { t.ty_ui })
-                        .color(t.text_primary)
-                        .grow(1.0),
-                )
-                .children(selected.then(|| icon(&icons::CHECK, 13.0).color(t.text_primary)));
-            if !selected {
-                opt = opt.hover(t.hover);
-            }
-            menu_col = menu_col.child(opt);
+                    s.settings.appearance_open_menu = Some(menu_kind);
+                }
+            });
+        if !subtle {
+            btn = btn.border(0.5, t.control_border);
         }
-        layer.push(scrim("appearance-theme-scrim", |s: &mut DesktopState| {
-            s.settings.appearance_theme_menu_open = false;
-        }));
-        let surface = popover::raised(&t.kit, menu_col, 10.0);
-        layer.push(popover::anchored(
-            &t.kit,
-            surface,
-            "appearance-theme-trigger",
-            Placement::BottomEnd,
-            6.0,
-        ));
-    }
+        if let Some(lead) = leading {
+            btn = btn.child(lead);
+        }
+        btn = btn
+            .child(
+                text(label_text)
+                    .font(t.ty_caption)
+                    .color(if subtle { t.text_secondary } else { t.text_primary })
+                    .grow(1.0),
+            )
+            .child(icon(&icons::CHEVRON_DOWN, 11.5).color(t.text_muted));
+        if !open {
+            btn = btn.hover(t.hover).press(t.selected);
+        }
+        btn
+    };
 
-    // 2. 强调色（Accent color）colored-dot dropdown trigger + anchored popover menu
-    let current_accent_color = state.accent.primary_bg(t.dark);
-    let mut accent_trigger = row()
-        .key("appearance-accent-trigger")
-        .role("button")
-        .label("选择强调色")
-        .h(34.0)
-        .px(10.0)
-        .gap(7.0)
+    // ---- Row 1: 颜色模式 (3 mini window preview cards: System split / Light / Dark) ----
+    let mode_cards = row()
+        .key("appearance-color-mode-cards")
+        .gap(10.0)
         .center_y()
-        .radius(8.0)
-        .fill(if accent_open {
-            t.selected
-        } else {
-            Color::TRANSPARENT
-        })
-        .on_press(|s: &mut DesktopState| {
-            s.settings.appearance_accent_menu_open = !s.settings.appearance_accent_menu_open;
-            s.settings.appearance_theme_menu_open = false;
-        })
-        .child(
-            el().size(10.0, 10.0)
-                .radius(5.0)
-                .fill(current_accent_color)
-                .border(0.5, t.hairline),
-        )
-        .child(
-            text(state.accent.label())
-                .font(t.ty_ui)
-                .color(t.text_primary),
-        )
-        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_muted));
-    if !accent_open {
-        accent_trigger = accent_trigger.hover(t.hover).press(t.selected);
-    }
+        .child(build_color_mode_card(
+            ThemeMode::System,
+            state.theme_mode == ThemeMode::System,
+            t,
+        ))
+        .child(build_color_mode_card(
+            ThemeMode::Light,
+            state.theme_mode == ThemeMode::Light,
+            t,
+        ))
+        .child(build_color_mode_card(
+            ThemeMode::Dark,
+            state.theme_mode == ThemeMode::Dark,
+            t,
+        ));
 
-    if accent_open {
+    // ---- Row 2: 主题 (Import ↓ + Copy JSON ⧉ + Aa <Preset> ⌄ capsule) ----
+    let import_btn = el()
+        .key("appearance-theme-import")
+        .role("button")
+        .label("从剪贴板导入主题 JSON")
+        .cursor(cursor)
+        .size(28.0, 28.0)
+        .radius(7.0)
+        .center()
+        .hover(t.hover)
+        .press(t.selected)
+        .on_press(move |s: &mut DesktopState| {
+            s.import_appearance_theme_from_clipboard(editing_dark);
+        })
+        .child(icon(&icons::DOWNLOAD, 14.0).color(t.text_muted));
+
+    let export_btn = el()
+        .key("appearance-theme-export")
+        .role("button")
+        .label("复制主题配置 JSON")
+        .cursor(cursor)
+        .size(28.0, 28.0)
+        .radius(7.0)
+        .center()
+        .hover(t.hover)
+        .press(t.selected)
+        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            let json = s.export_appearance_theme_json();
+            tx.copy(&json);
+            s.show_toast("已复制主题配置 JSON");
+        })
+        .child(icon(&icons::COPY, 14.0).color(t.text_muted));
+
+    let preset_badge = el()
+        .h(20.0)
+        .px(5.0)
+        .radius(5.0)
+        .center()
+        .fill(accent_swatch.alpha(0.14))
+        .child(text("Aa").font(t.ty_small).color(accent_swatch));
+
+    let preset_trigger = capsule_trigger(
+        "appearance-preset-trigger",
+        "选择主题预设",
+        AppearanceMenuKind::ThemePreset,
+        Some(preset_badge),
+        active_preset.name.to_owned(),
+        140.0,
+        false,
+    );
+
+    if state.settings.appearance_open_menu == Some(AppearanceMenuKind::ThemePreset) {
         let mut menu_col = col()
-            .key("appearance-accent-popover")
-            .w(168.0)
+            .key("appearance-preset-popover")
+            .w(196.0)
             .padding(6.0)
             .gap(2.0);
-        for &preset in AccentPreset::ALL {
-            let selected = state.accent == preset;
-            let dot_color = preset.primary_bg(t.dark);
+        for preset in THEME_PRESETS {
+            let selected = slot.preset_id.eq_ignore_ascii_case(preset.id);
+            let p_bg = swatch_color(
+                if editing_dark {
+                    preset.dark_bg
+                } else {
+                    preset.light_bg
+                },
+                t.content_bg,
+            );
+            let p_accent = swatch_color(
+                if editing_dark {
+                    preset.dark_accent
+                } else {
+                    preset.light_accent
+                },
+                t.primary_bg,
+            );
+            let pid = preset.id;
             let mut opt = row()
-                .key(format!("appearance-accent-opt-{preset:?}"))
+                .key(format!("appearance-preset-opt-{pid}"))
                 .role("button")
+                .cursor(cursor)
                 .w_full()
                 .h(32.0)
                 .px(10.0)
@@ -665,9 +744,90 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                     Color::TRANSPARENT
                 })
                 .on_press(move |s: &mut DesktopState| {
-                    s.accent = preset;
-                    s.settings.appearance_accent_menu_open = false;
-                    s.persist_ui_prefs();
+                    s.select_theme_preset(pid, editing_dark);
+                })
+                .child(
+                    row()
+                        .size(20.0, 14.0)
+                        .radius(4.0)
+                        .clip_rounded(4.0)
+                        .border(0.5, t.control_border)
+                        .child(el().w(10.0).h_full().fill(p_bg))
+                        .child(el().w(10.0).h_full().fill(p_accent)),
+                )
+                .child(
+                    text(preset.name)
+                        .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                        .color(t.text_primary)
+                        .grow(1.0),
+                )
+                .children(selected.then(|| icon(&icons::CHECK, 13.0).color(t.text_primary)));
+            if !selected {
+                opt = opt.hover(t.hover);
+            }
+            menu_col = menu_col.child(opt);
+        }
+        mount_appearance_popover(
+            "appearance-preset-scrim",
+            "appearance-preset-trigger",
+            menu_col,
+            t,
+            layer,
+        );
+    }
+
+    let theme_controls = row()
+        .gap(6.0)
+        .center_y()
+        .child(import_btn)
+        .child(export_btn)
+        .child(preset_trigger);
+
+    // ---- Row 3: 强调色 (Preset/自定义 dropdown + [● #RRGGBB] editable hex capsule) ----
+    let matched_accent_preset = AccentPreset::ALL
+        .iter()
+        .copied()
+        .find(|p| p.hex(editing_dark).eq_ignore_ascii_case(&accent_hex));
+    let accent_dropdown_label = matched_accent_preset
+        .map_or("自定义", AccentPreset::label)
+        .to_owned();
+
+    let accent_trigger = capsule_trigger(
+        "appearance-accent-trigger",
+        "选择强调色预设",
+        AppearanceMenuKind::AccentPreset,
+        None,
+        accent_dropdown_label,
+        82.0,
+        false,
+    );
+
+    if state.settings.appearance_open_menu == Some(AppearanceMenuKind::AccentPreset) {
+        let mut menu_col = col()
+            .key("appearance-accent-popover")
+            .w(168.0)
+            .padding(6.0)
+            .gap(2.0);
+        for &preset in AccentPreset::ALL {
+            let selected = matched_accent_preset == Some(preset);
+            let dot_color = preset.primary_bg(editing_dark);
+            let mut opt = row()
+                .key(format!("appearance-accent-opt-{preset:?}"))
+                .role("button")
+                .cursor(cursor)
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .gap(9.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if selected {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    s.select_accent_preset(preset, editing_dark);
                 })
                 .child(
                     el().size(10.0, 10.0)
@@ -687,122 +847,920 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             }
             menu_col = menu_col.child(opt);
         }
-        layer.push(scrim("appearance-accent-scrim", |s: &mut DesktopState| {
-            s.settings.appearance_accent_menu_open = false;
-        }));
-        let surface = popover::raised(&t.kit, menu_col, 10.0);
-        layer.push(popover::anchored(
-            &t.kit,
-            surface,
+        mount_appearance_popover(
+            "appearance-accent-scrim",
             "appearance-accent-trigger",
-            Placement::BottomEnd,
-            6.0,
+            menu_col,
+            t,
+            layer,
+        );
+    }
+
+    let accent_hex_capsule = build_hex_color_capsule(
+        "appearance-accent-hex",
+        "强调色 Hex 值",
+        accent_swatch,
+        &state.settings.appearance_accent_hex_edit,
+        AppearanceHexField::Accent,
+        editing_dark,
+        t,
+    );
+
+    let accent_controls = row()
+        .gap(8.0)
+        .center_y()
+        .child(accent_trigger)
+        .child(accent_hex_capsule);
+
+    // ---- Row 4 & 5: 背景 & 前景 editable hex capsules ----
+    let bg_hex_capsule = build_hex_color_capsule(
+        "appearance-bg-hex",
+        "背景色 Hex 值",
+        bg_swatch,
+        &state.settings.appearance_bg_hex_edit,
+        AppearanceHexField::Background,
+        editing_dark,
+        t,
+    );
+
+    let fg_hex_capsule = build_hex_color_capsule(
+        "appearance-fg-hex",
+        "前景色 Hex 值",
+        fg_swatch,
+        &state.settings.appearance_fg_hex_edit,
+        AppearanceHexField::Foreground,
+        editing_dark,
+        t,
+    );
+
+    // ---- Row 6: 字体 (UI Font selector) ----
+    let ui_font_trigger = capsule_trigger(
+        "appearance-ui-font-trigger",
+        "选择界面字体",
+        AppearanceMenuKind::UiFont,
+        None,
+        slot.ui_font.label().to_owned(),
+        92.0,
+        false,
+    );
+
+    if state.settings.appearance_open_menu == Some(AppearanceMenuKind::UiFont) {
+        let mut menu_col = col()
+            .key("appearance-ui-font-popover")
+            .w(156.0)
+            .padding(6.0)
+            .gap(2.0);
+        for &choice in UiFontChoice::ALL {
+            let selected = slot.ui_font == choice;
+            menu_col = menu_col.child(build_simple_menu_opt(
+                format!("appearance-ui-font-opt-{choice:?}"),
+                choice.label(),
+                selected,
+                t,
+                move |s| s.set_appearance_ui_font(choice, editing_dark),
+            ));
+        }
+        mount_appearance_popover(
+            "appearance-ui-font-scrim",
+            "appearance-ui-font-trigger",
+            menu_col,
+            t,
+            layer,
+        );
+    }
+
+    // ---- 视觉风格 header (with optional [浅色 | 深色] slot selector when separate_light_dark is ON) ----
+    let mut style_header = row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(
+            text("视觉风格")
+                .font(t.ty_ui_medium)
+                .color(t.text_primary)
+                .grow(1.0),
+        );
+    if state.appearance.separate_light_dark {
+        style_header = style_header.child(build_inline_choice_pill(
+            "appearance-slot-picker",
+            &[("浅色", false), ("深色", true)],
+            editing_dark,
+            t,
+            |s, is_dark| s.set_appearance_editing_dark(is_dark),
         ));
     }
 
-    let flat_row = |title: &'static str, desc: Option<&'static str>, control: El| {
-        let mut left = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
-            text(title)
-                .font(t.ty_ui)
-                .color(t.text_primary),
-        );
-        if let Some(d) = desc {
-            left = left.child(text(d).font(t.ty_caption).color(t.text_muted));
-        }
-        row()
-            .w_full()
-            .min_h(54.0)
-            .py(10.0)
-            .gap(16.0)
-            .center_y()
-            .child(left)
-            .child(control)
-    };
-
-    let rows_list = col()
-        .key("settings-appearance-card")
+    let primary_rows = col()
+        .key("settings-appearance-visual-style")
         .w_full()
+        .child(style_header)
+        .child(el().h(8.0))
+        .child(hairline(t.hairline).w_full())
         .child(flat_row(
-            "外观",
-            Some("选择浅色、深色或跟随系统自动切换"),
-            theme_trigger,
+            "颜色模式",
+            "使用浅色或深色模式，或跟随系统设置",
+            mode_cards,
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(flat_row(
+            "主题",
+            "先选择一个预设，再调整其颜色和字体",
+            theme_controls,
         ))
         .child(hairline(t.hairline).w_full())
         .child(flat_row(
             "强调色",
-            Some("应用于主操作按钮与控件高亮，列表选中保持中性灰"),
-            accent_trigger,
+            "设置高亮显示和选中控件的颜色",
+            accent_controls,
         ))
         .child(hairline(t.hairline).w_full())
-        .child(flat_row(
-            "窗口外环磨砂",
-            Some("macOS 使用系统磨砂材质，Windows 11 使用 Mica"),
-            Switch::new(state.frosted_chrome)
-                .flat()
-                .label("窗口外环磨砂")
-                .hide_label()
-                .on_toggle(|s: &mut DesktopState| {
-                    s.frosted_chrome = !s.frosted_chrome;
-                    s.persist_ui_prefs();
-                })
-                .build(&t.kit),
-        ));
+        .child(flat_row("背景", "设置应用内容的背景颜色", bg_hex_capsule))
+        .child(hairline(t.hairline).w_full())
+        .child(flat_row("前景", "选择主要文本颜色", fg_hex_capsule))
+        .child(hairline(t.hairline).w_full())
+        .child(flat_row("字体", "设置菜单和控件的字体", ui_font_trigger));
 
-    // Compact live swatch preview bar so theme & accent changes give immediate visual feedback.
-    let preview_bar = row()
-        .key("settings-appearance-preview")
+    // ---- Bottom toggle row: `高级 >` / `高级 ⌄`  +  `重置为默认设置` ----
+    let adv_open = state.settings.appearance_advanced_open;
+    let adv_toggle_row = row()
+        .key("appearance-advanced-bar")
         .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(12.0)
+        .pt(14.0)
+        .pb(10.0)
         .center_y()
-        .radius(12.0)
-        .fill(t.field_bg)
         .child(
-            col()
-                .grow(1.0)
-                .gap(2.0)
+            row()
+                .key("appearance-advanced-toggle")
+                .role("button")
+                .label(if adv_open {
+                    "收起高级外观设置"
+                } else {
+                    "展开高级外观设置"
+                })
+                .cursor(cursor)
+                .h(28.0)
+                .px(6.0)
+                .gap(4.0)
+                .center_y()
+                .radius(6.0)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| {
+                    s.settings.appearance_advanced_open = !s.settings.appearance_advanced_open;
+                    s.settings.appearance_open_menu = None;
+                })
+                .child(text("高级").font(t.ty_caption).color(t.text_secondary))
                 .child(
-                    text("预览效果")
-                        .font(t.ty_caption)
-                        .color(t.text_muted),
-                )
-                .child(
-                    text(format!(
-                        "{}模式 · {}强调色",
-                        state.theme_mode.label(),
-                        state.accent.label()
-                    ))
-                    .font(t.ty_ui)
-                    .color(t.text_primary),
+                    icon(
+                        if adv_open {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        12.0,
+                    )
+                    .color(t.text_muted),
                 ),
         )
+        .child(el().grow(1.0))
         .child(
-            el().h(28.0)
-                .px(12.0)
-                .radius(14.0)
+            el().key("appearance-reset-btn")
+                .role("button")
+                .label("重置为默认设置")
+                .cursor(cursor)
+                .h(28.0)
+                .px(8.0)
+                .radius(6.0)
                 .center()
-                .fill(t.primary_bg)
-                .child(text("允许一次").font(t.ty_caption).color(t.primary_fg)),
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.reset_appearance_defaults(tx);
+                })
+                .child(
+                    text("重置为默认设置")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                ),
         );
 
-    col()
+    let mut page = col()
+        .key("settings-appearance-card")
         .w_full()
         .gap(16.0)
+        .child(section_header(
+            "外观",
+            "选择应用中显示的颜色和字体",
+            None,
+            t,
+        ))
+        .child(primary_rows)
         .child(
             col()
                 .w_full()
-                .gap(12.0)
-                .child(
-                    text("外观")
-                        .font(t.ty_page_title)
-                        .color(t.text_primary),
-                )
+                .child(adv_toggle_row)
                 .child(hairline(t.hairline).w_full()),
+        );
+
+    // ---- Expanded `高级` Section (14 rows matching ChatGPT Screenshots 2–4) ----
+    if adv_open {
+        let ui_weight_trigger = capsule_trigger(
+            "appearance-ui-weight-trigger",
+            "选择界面字体样式",
+            AppearanceMenuKind::UiWeight,
+            None,
+            state.appearance.ui_font_weight.label().to_owned(),
+            64.0,
+            true,
+        );
+        if state.settings.appearance_open_menu == Some(AppearanceMenuKind::UiWeight) {
+            let mut menu_col = col()
+                .key("appearance-ui-weight-popover")
+                .w(124.0)
+                .padding(6.0)
+                .gap(2.0);
+            for &w in FontWeightChoice::ALL {
+                menu_col = menu_col.child(build_simple_menu_opt(
+                    format!("appearance-ui-weight-opt-{w:?}"),
+                    w.label(),
+                    state.appearance.ui_font_weight == w,
+                    t,
+                    move |s| s.set_appearance_ui_weight(w),
+                ));
+            }
+            mount_appearance_popover(
+                "appearance-ui-weight-scrim",
+                "appearance-ui-weight-trigger",
+                menu_col,
+                t,
+                layer,
+            );
+        }
+
+        let content_font_trigger = capsule_trigger(
+            "appearance-content-font-trigger",
+            "选择内容字体",
+            AppearanceMenuKind::ContentFont,
+            None,
+            state.appearance.content_font.label().to_owned(),
+            124.0,
+            false,
+        );
+        if state.settings.appearance_open_menu == Some(AppearanceMenuKind::ContentFont) {
+            let mut menu_col = col()
+                .key("appearance-content-font-popover")
+                .w(168.0)
+                .padding(6.0)
+                .gap(2.0);
+            for &f in ContentFontChoice::ALL {
+                menu_col = menu_col.child(build_simple_menu_opt(
+                    format!("appearance-content-font-opt-{f:?}"),
+                    f.label(),
+                    state.appearance.content_font == f,
+                    t,
+                    move |s| s.set_appearance_content_font(f),
+                ));
+            }
+            mount_appearance_popover(
+                "appearance-content-font-scrim",
+                "appearance-content-font-trigger",
+                menu_col,
+                t,
+                layer,
+            );
+        }
+
+        let content_weight_trigger = capsule_trigger(
+            "appearance-content-weight-trigger",
+            "选择内容字体粗细",
+            AppearanceMenuKind::ContentWeight,
+            None,
+            state.appearance.content_font_weight.label().to_owned(),
+            64.0,
+            true,
+        );
+        if state.settings.appearance_open_menu == Some(AppearanceMenuKind::ContentWeight) {
+            let mut menu_col = col()
+                .key("appearance-content-weight-popover")
+                .w(124.0)
+                .padding(6.0)
+                .gap(2.0);
+            for &w in FontWeightChoice::ALL {
+                menu_col = menu_col.child(build_simple_menu_opt(
+                    format!("appearance-content-weight-opt-{w:?}"),
+                    w.label(),
+                    state.appearance.content_font_weight == w,
+                    t,
+                    move |s| s.set_appearance_content_weight(w),
+                ));
+            }
+            mount_appearance_popover(
+                "appearance-content-weight-scrim",
+                "appearance-content-weight-trigger",
+                menu_col,
+                t,
+                layer,
+            );
+        }
+
+        let code_font_trigger = capsule_trigger(
+            "appearance-code-font-trigger",
+            "选择代码字体",
+            AppearanceMenuKind::CodeFont,
+            None,
+            state.appearance.code_font.label().to_owned(),
+            92.0,
+            false,
+        );
+        if state.settings.appearance_open_menu == Some(AppearanceMenuKind::CodeFont) {
+            let mut menu_col = col()
+                .key("appearance-code-font-popover")
+                .w(172.0)
+                .padding(6.0)
+                .gap(2.0);
+            for &f in CodeFontChoice::ALL {
+                menu_col = menu_col.child(build_simple_menu_opt(
+                    format!("appearance-code-font-opt-{f:?}"),
+                    f.label(),
+                    state.appearance.code_font == f,
+                    t,
+                    move |s| s.set_appearance_code_font(f),
+                ));
+            }
+            mount_appearance_popover(
+                "appearance-code-font-scrim",
+                "appearance-code-font-trigger",
+                menu_col,
+                t,
+                layer,
+            );
+        }
+
+        let code_weight_trigger = capsule_trigger(
+            "appearance-code-weight-trigger",
+            "选择代码字体粗细",
+            AppearanceMenuKind::CodeWeight,
+            None,
+            state.appearance.code_font_weight.label().to_owned(),
+            64.0,
+            true,
+        );
+        if state.settings.appearance_open_menu == Some(AppearanceMenuKind::CodeWeight) {
+            let mut menu_col = col()
+                .key("appearance-code-weight-popover")
+                .w(124.0)
+                .padding(6.0)
+                .gap(2.0);
+            for &w in FontWeightChoice::ALL {
+                menu_col = menu_col.child(build_simple_menu_opt(
+                    format!("appearance-code-weight-opt-{w:?}"),
+                    w.label(),
+                    state.appearance.code_font_weight == w,
+                    t,
+                    move |s| s.set_appearance_code_weight(w),
+                ));
+            }
+            mount_appearance_popover(
+                "appearance-code-weight-scrim",
+                "appearance-code-weight-trigger",
+                menu_col,
+                t,
+                layer,
+            );
+        }
+
+        let separate_now = state.appearance.separate_light_dark;
+        let current_dark = t.dark;
+
+        let contrast_control = row()
+            .gap(12.0)
+            .center_y()
+            .child(
+                Slider::new(
+                    "appearance-contrast-slider",
+                    f32::from(state.appearance.contrast),
+                )
+                .range(0.0..=100.0)
+                .step(1.0)
+                .label("对比度")
+                .hide_label()
+                .value_text(format!("{}", state.appearance.contrast))
+                .width(172.0)
+                .on_change(|s: &mut DesktopState, val: f32, done: bool| {
+                    let clamped = val.round().clamp(0.0, 100.0) as u8;
+                    s.set_appearance_contrast(clamped, done);
+                })
+                .build(&t.kit),
+            )
+            .child(
+                el().w(28.0).justify_end().child(
+                    text(format!("{}", state.appearance.contrast))
+                        .font(t.ty_caption)
+                        .color(t.text_primary),
+                ),
+            );
+
+        let advanced_col = col()
+            .key("settings-appearance-advanced")
+            .w_full()
+            .child(flat_row(
+                "界面字号",
+                "调整 Pigcode 的基础字号",
+                build_px_size_input(
+                    "appearance-ui-size",
+                    "界面字号",
+                    &state.settings.appearance_ui_size_edit,
+                    AppearanceFontSizeField::Ui,
+                    t,
+                ),
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(flat_row(
+                "内容字体大小",
+                "调整页面使用的基础字号",
+                build_px_size_input(
+                    "appearance-content-size",
+                    "内容字体大小",
+                    &state.settings.appearance_content_size_edit,
+                    AppearanceFontSizeField::Content,
+                    t,
+                ),
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(flat_row(
+                "代码字体大小",
+                "调整聊天和差异视图中代码使用的基础字号",
+                build_px_size_input(
+                    "appearance-code-size",
+                    "代码字体大小",
+                    &state.settings.appearance_code_size_edit,
+                    AppearanceFontSizeField::Code,
+                    t,
+                ),
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(flat_row(
+                "减少动态效果",
+                "减少动画效果或匹配系统设置",
+                build_inline_choice_pill(
+                    "appearance-motion-pref",
+                    &[
+                        ("系统", MotionPref::System),
+                        ("开启", MotionPref::On),
+                        ("关闭", MotionPref::Off),
+                    ],
+                    state.appearance.reduce_motion,
+                    t,
+                    |s, pref| s.set_appearance_reduce_motion(pref),
+                ),
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(flat_row(
+                "分别设置浅色和深色模式",
+                "分别选择各自的主题、颜色和字体",
+                Switch::new(separate_now)
+                    .flat()
+                    .label("分别设置浅色和深色模式")
+                    .hide_label()
+                    .on_toggle(move |s: &mut DesktopState| {
+                        s.set_appearance_separate_light_dark(!separate_now, current_dark);
+                    })
+                    .build(&t.kit),
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(flat_row(
+                "界面字体样式",
+                "调整界面文字的粗细和样式",
+                ui_weight_trigger,
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(flat_row(
+                "内容字体",
+                "设置聊天消息和页面的字体",
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(content_font_trigger)
+                    .child(content_weight_trigger),
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(flat_row(
+                "代码字体",
+                "设置代码字体",
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(code_font_trigger)
+                    .child(code_weight_trigger),
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(flat_row(
+                "半透明侧边栏",
+                "让背景透过侧边栏显示",
+                Switch::new(state.frosted_chrome)
+                    .flat()
+                    .label("半透明侧边栏")
+                    .hide_label()
+                    .on_toggle(|s: &mut DesktopState| {
+                        s.frosted_chrome = !s.frosted_chrome;
+                        s.persist_ui_prefs();
+                    })
+                    .build(&t.kit),
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(flat_row(
+                "对比度",
+                "调整文字和控件与背景的对比度",
+                contrast_control,
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(flat_row(
+                "智能标点",
+                "在输入时自动设置引号、破折号、省略号、箭头和数学符号的格式",
+                Switch::new(state.appearance.smart_punctuation)
+                    .flat()
+                    .label("智能标点")
+                    .hide_label()
+                    .on_toggle(|s: &mut DesktopState| {
+                        s.appearance.smart_punctuation = !s.appearance.smart_punctuation;
+                        s.persist_ui_prefs();
+                    })
+                    .build(&t.kit),
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(flat_row(
+                "页面全宽显示",
+                "以全宽显示页面，仅影响你的视图",
+                Switch::new(state.appearance.full_width_page)
+                    .flat()
+                    .label("页面全宽显示")
+                    .hide_label()
+                    .on_toggle(|s: &mut DesktopState| {
+                        s.appearance.full_width_page = !s.appearance.full_width_page;
+                        s.persist_ui_prefs();
+                    })
+                    .build(&t.kit),
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(flat_row(
+                "差异标记",
+                "使用颜色或 +/- 标记显示更改",
+                build_inline_choice_pill(
+                    "appearance-diff-markers",
+                    &[
+                        ("颜色", DiffMarkerStyle::Color),
+                        ("+/-", DiffMarkerStyle::PlusMinus),
+                    ],
+                    state.appearance.diff_marker_style,
+                    t,
+                    |s, style| s.set_appearance_diff_marker_style(style),
+                ),
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(flat_row(
+                "使用指针光标",
+                "悬停交互元素时切换为指针光标",
+                Switch::new(state.appearance.pointer_cursor)
+                    .flat()
+                    .label("使用指针光标")
+                    .hide_label()
+                    .on_toggle(|s: &mut DesktopState| {
+                        s.appearance.pointer_cursor = !s.appearance.pointer_cursor;
+                        s.persist_ui_prefs();
+                    })
+                    .build(&t.kit),
+            ));
+
+        page = page.child(advanced_col);
+    }
+
+    page
+}
+
+/// Miniature window thumbnail card for `颜色模式` (Split System / Light / Dark), matching ChatGPT.
+fn build_color_mode_card(mode: ThemeMode, active: bool, t: &PigcodeTheme) -> El {
+    let light_bg = hex_rgb(0xFF, 0xFF, 0xFF);
+    let light_side = hex_rgb(0xF4, 0xF4, 0xF6);
+    let light_line = hex_rgb(0xE2, 0xE2, 0xE7);
+    let dark_bg = hex_rgb(0x18, 0x18, 0x1B);
+    let dark_side = hex_rgb(0x24, 0x24, 0x28);
+    let dark_line = hex_rgb(0x3B, 0x3B, 0x42);
+    let accent = t.primary_bg;
+
+    let mini_pane = |bg: Color, side: Color, line: Color| {
+        row()
+            .w_full()
+            .h_full()
+            .fill(bg)
+            .child(
+                col()
+                    .w(18.0)
+                    .h_full()
+                    .fill(side)
+                    .px(3.5)
+                    .py(5.0)
+                    .gap(3.0)
+                    .child(el().w(6.0).h(2.5).radius(1.0).fill(line))
+                    .child(el().w(10.0).h(2.5).radius(1.0).fill(line))
+                    .child(el().w(8.0).h(2.5).radius(1.0).fill(line)),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .h_full()
+                    .px(6.0)
+                    .py(7.0)
+                    .gap(4.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_end()
+                            .child(el().w(20.0).h(4.0).radius(2.0).fill(accent)),
+                    )
+                    .child(el().w(30.0).h(3.0).radius(1.5).fill(line))
+                    .child(el().w(24.0).h(3.0).radius(1.5).fill(line))
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_end()
+                            .child(el().w(14.0).h(4.0).radius(2.0).fill(accent.alpha(0.7))),
+                    ),
+            )
+    };
+
+    let preview = match mode {
+        ThemeMode::Light => mini_pane(light_bg, light_side, light_line),
+        ThemeMode::Dark => mini_pane(dark_bg, dark_side, dark_line),
+        ThemeMode::System => row()
+            .w_full()
+            .h_full()
+            .child(
+                row()
+                    .w(34.0)
+                    .h_full()
+                    .fill(light_bg)
+                    .child(
+                        col()
+                            .w(12.0)
+                            .h_full()
+                            .fill(light_side)
+                            .px(2.5)
+                            .py(5.0)
+                            .gap(3.0)
+                            .child(el().w(5.0).h(2.5).radius(1.0).fill(light_line))
+                            .child(el().w(7.0).h(2.5).radius(1.0).fill(light_line)),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .h_full()
+                            .px(4.0)
+                            .py(8.0)
+                            .gap(4.0)
+                            .child(el().w(14.0).h(3.0).radius(1.5).fill(light_line))
+                            .child(el().w(11.0).h(3.0).radius(1.5).fill(light_line)),
+                    ),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .h_full()
+                    .fill(dark_bg)
+                    .px(5.0)
+                    .py(7.0)
+                    .gap(4.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_end()
+                            .child(el().w(15.0).h(4.0).radius(2.0).fill(accent)),
+                    )
+                    .child(el().w(22.0).h(3.0).radius(1.5).fill(dark_line))
+                    .child(el().w(16.0).h(3.0).radius(1.5).fill(dark_line)),
+            ),
+    };
+
+    let inner_window = el()
+        .w_full()
+        .h_full()
+        .radius(6.5)
+        .clip_rounded(6.5)
+        .border(0.5, t.hairline)
+        .child(preview);
+
+    let border_w = if active { 2.0 } else { 1.0 };
+    let border_color = if active {
+        t.primary_bg
+    } else {
+        t.control_border
+    };
+
+    let mut card = el()
+        .key(format!("appearance-mode-card-{mode:?}"))
+        .role("button")
+        .label(format!("{}颜色模式", mode.label()))
+        .cursor(t.interactive_cursor())
+        .size(72.0, 50.0)
+        .padding(if active { 2.0 } else { 1.0 })
+        .radius(9.0)
+        .fill(t.content_bg)
+        .border(border_w, border_color)
+        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+            s.set_theme_mode(mode, tx);
+        })
+        .child(inner_window);
+    if !active {
+        card = card.hover(t.hover);
+    }
+    card
+}
+
+/// Editable `[● #RRGGBB]` color capsule used by `强调色`, `背景`, and `前景`.
+fn build_hex_color_capsule(
+    key: &'static str,
+    label: &'static str,
+    dot_color: Color,
+    edit: &rune::TextEdit,
+    field: AppearanceHexField,
+    editing_dark: bool,
+    t: &PigcodeTheme,
+) -> El {
+    let input = TextInput::new(edit)
+        .plain()
+        .label(label)
+        .placeholder("#FFFFFF")
+        .text_style(t.ty_caption)
+        .height(26.0)
+        .width(None)
+        .on_edit(move |s: &mut DesktopState| match field {
+            AppearanceHexField::Accent => &mut s.settings.appearance_accent_hex_edit,
+            AppearanceHexField::Background => &mut s.settings.appearance_bg_hex_edit,
+            AppearanceHexField::Foreground => &mut s.settings.appearance_fg_hex_edit,
+        })
+        .on_change(move |s: &mut DesktopState, _tx: &mut Tx| {
+            s.apply_appearance_hex_input(field, editing_dark);
+        })
+        .build(&t.kit);
+
+    row()
+        .key(key)
+        .h(32.0)
+        .w(112.0)
+        .pl(10.0)
+        .pr(6.0)
+        .gap(7.0)
+        .center_y()
+        .radius(16.0)
+        .fill(t.content_bg)
+        .border(0.5, t.control_border)
+        .child(
+            el().size(12.0, 12.0)
+                .radius(6.0)
+                .fill(dot_color)
+                .border(0.5, t.control_border),
         )
-        .child(rows_list)
-        .child(el().h(4.0))
-        .child(preview_bar)
+        .child(el().grow(1.0).shrink().min_w(0.0).child(input))
+}
+
+/// Compact numeric `[14] px` box used by `界面字号`, `内容字体大小`, and `代码字体大小`.
+fn build_px_size_input(
+    key: &'static str,
+    label: &'static str,
+    edit: &rune::TextEdit,
+    field: AppearanceFontSizeField,
+    t: &PigcodeTheme,
+) -> El {
+    let input = TextInput::new(edit)
+        .plain()
+        .label(label)
+        .text_style(t.ty_ui)
+        .height(26.0)
+        .width(None)
+        .on_edit(move |s: &mut DesktopState| match field {
+            AppearanceFontSizeField::Ui => &mut s.settings.appearance_ui_size_edit,
+            AppearanceFontSizeField::Content => &mut s.settings.appearance_content_size_edit,
+            AppearanceFontSizeField::Code => &mut s.settings.appearance_code_size_edit,
+        })
+        .on_change(move |s: &mut DesktopState, _tx: &mut Tx| {
+            s.apply_appearance_font_size(field);
+        })
+        .build(&t.kit);
+
+    row()
+        .key(key)
+        .gap(7.0)
+        .center_y()
+        .child(
+            el().w(58.0)
+                .h(30.0)
+                .px(8.0)
+                .radius(8.0)
+                .center_y()
+                .fill(t.content_bg)
+                .border(0.5, t.control_border)
+                .child(input),
+        )
+        .child(text("px").font(t.ty_caption).color(t.text_muted))
+}
+
+/// Quiet ChatGPT-style inline text choice bar (e.g. `[系统] 开启 关闭` or `[颜色] +/-`).
+fn build_inline_choice_pill<T: Copy + PartialEq + 'static>(
+    key: &'static str,
+    options: &[(&'static str, T)],
+    current: T,
+    t: &PigcodeTheme,
+    on_select: fn(&mut DesktopState, T),
+) -> El {
+    let cursor = t.interactive_cursor();
+    let mut bar = row().key(key).gap(4.0).center_y();
+    for (idx, &(label_str, val)) in options.iter().enumerate() {
+        let active = current == val;
+        let mut item = el()
+            .key(format!("{key}-{idx}"))
+            .role("button")
+            .label(label_str)
+            .cursor(cursor)
+            .h(28.0)
+            .px(10.0)
+            .radius(8.0)
+            .center()
+            .fill(if active {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut DesktopState| on_select(s, val))
+            .child(
+                text(label_str)
+                    .font(if active { t.ty_ui_medium } else { t.ty_caption })
+                    .color(if active {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    }),
+            );
+        if !active {
+            item = item.hover(t.hover).press(t.selected);
+        }
+        bar = bar.child(item);
+    }
+    bar
+}
+
+fn build_simple_menu_opt(
+    key: String,
+    label_str: &'static str,
+    selected: bool,
+    t: &PigcodeTheme,
+    on_press: impl Fn(&mut DesktopState) + 'static,
+) -> El {
+    let mut opt = row()
+        .key(key)
+        .role("button")
+        .cursor(t.interactive_cursor())
+        .w_full()
+        .h(30.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if selected {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(on_press)
+        .child(
+            text(label_str)
+                .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                .color(t.text_primary)
+                .grow(1.0),
+        )
+        .children(selected.then(|| icon(&icons::CHECK, 13.0).color(t.text_primary)));
+    if !selected {
+        opt = opt.hover(t.hover);
+    }
+    opt
+}
+
+fn mount_appearance_popover(
+    scrim_key: &'static str,
+    anchor_key: &'static str,
+    menu_col: El,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
+    layer.push(scrim(scrim_key, |s: &mut DesktopState| {
+        s.settings.appearance_open_menu = None;
+    }));
+    let surface = popover::raised(&t.kit, menu_col, 10.0);
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        anchor_key,
+        Placement::BottomEnd,
+        6.0,
+    ));
 }
 
 fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {

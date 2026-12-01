@@ -1717,27 +1717,110 @@ mod tests {
         assert!(rt.find("trig-workdir").is_none());
         assert!(rt.find("trig-branch").is_none());
 
-        // 2. ChatGPT-style Appearance settings dropdowns (Theme + Accent color).
+        // 2. ChatGPT-style Appearance Studio: 3 color-mode cards, 8 presets, hex capsules,
+        // JSON import/export, expandable Advanced controls, and Reset to Defaults.
         rt.update(|s, _| s.open_settings(SettingsSection::Appearance));
         rt.frame(0.7);
-        tap(&mut rt, "appearance-theme-trigger");
+        assert!(rt.find("appearance-mode-card-System").is_some());
+        assert!(rt.find("appearance-mode-card-Light").is_some());
+        assert!(rt.find("appearance-mode-card-Dark").is_some());
+
+        // Clicking Dark mini card switches to Dark mode and syncs hex input to dark slot.
+        tap(&mut rt, "appearance-mode-card-Dark");
         rt.frame(0.8);
-        assert!(rt.state.settings.appearance_theme_menu_open);
-        assert!(rt.find("appearance-theme-popover").is_some());
-
-        tap(&mut rt, "appearance-theme-opt-Dark");
-        rt.frame(0.9);
         assert_eq!(rt.state.theme_mode, ThemeMode::Dark);
-        assert!(!rt.state.settings.appearance_theme_menu_open);
+        assert_eq!(rt.state.settings.appearance_bg_hex_edit.text, "#1D1D1D");
 
-        tap(&mut rt, "appearance-accent-trigger");
+        // Switch back to Light and pick the ChatGPT preset from the Theme dropdown.
+        tap(&mut rt, "appearance-mode-card-Light");
+        rt.frame(0.9);
+        assert_eq!(rt.state.theme_mode, ThemeMode::Light);
+
+        tap(&mut rt, "appearance-preset-trigger");
         rt.frame(1.0);
-        assert!(rt.state.settings.appearance_accent_menu_open);
+        assert_eq!(
+            rt.state.settings.appearance_open_menu,
+            Some(crate::state::AppearanceMenuKind::ThemePreset)
+        );
+        assert!(rt.find("appearance-preset-popover").is_some());
+
+        tap(&mut rt, "appearance-preset-opt-chatgpt");
+        rt.frame(1.1);
+        assert_eq!(rt.state.appearance.light.preset_id, "chatgpt");
+        assert_eq!(rt.state.settings.appearance_accent_hex_edit.text, "#0169CC");
+        assert!(rt.state.settings.appearance_open_menu.is_none());
+
+        // Accent dropdown selects Rose preset.
+        tap(&mut rt, "appearance-accent-trigger");
+        rt.frame(1.2);
+        assert_eq!(
+            rt.state.settings.appearance_open_menu,
+            Some(crate::state::AppearanceMenuKind::AccentPreset)
+        );
         assert!(rt.find("appearance-accent-popover").is_some());
 
         tap(&mut rt, "appearance-accent-opt-Rose");
-        rt.frame(1.1);
+        rt.frame(1.3);
         assert_eq!(rt.state.accent, crate::ui::theme::AccentPreset::Rose);
-        assert!(!rt.state.settings.appearance_accent_menu_open);
+        assert_eq!(rt.state.settings.appearance_accent_hex_edit.text, "#DB2777");
+        assert!(rt.state.settings.appearance_open_menu.is_none());
+
+        // Custom Hex override + JSON export/import round-trip.
+        rt.update(|s, _| {
+            s.settings.appearance_bg_hex_edit.replace_text("#FAF9F5");
+            s.apply_appearance_hex_input(crate::state::AppearanceHexField::Background, false);
+        });
+        assert_eq!(
+            rt.state.appearance.light.bg_hex.as_deref(),
+            Some("#FAF9F5")
+        );
+        let exported = rt.state.export_appearance_theme_json();
+        rt.update(|s, _| {
+            s.select_theme_preset("nord", false);
+            assert_eq!(s.appearance.light.preset_id, "nord");
+            s.import_appearance_theme_json(&exported, false)
+                .expect("exported theme JSON must import cleanly");
+        });
+        assert_eq!(
+            rt.state.appearance.light.bg_hex.as_deref(),
+            Some("#FAF9F5")
+        );
+
+        // Expand Advanced (`高级 >`) and verify advanced controls mount & mutate state.
+        assert!(!rt.state.settings.appearance_advanced_open);
+        assert!(rt.find("settings-appearance-advanced").is_none());
+        tap(&mut rt, "appearance-advanced-toggle");
+        rt.frame(1.4);
+        assert!(rt.state.settings.appearance_advanced_open);
+        assert!(rt.find("settings-appearance-advanced").is_some());
+        assert!(rt.find("appearance-contrast-slider").is_some());
+
+        // Toggle reduce motion (`开启`), diff markers (`+/-`), contrast (`75`), and font size.
+        tap(&mut rt, "appearance-motion-pref-1");
+        rt.frame(1.5);
+        assert_eq!(
+            rt.state.appearance.reduce_motion,
+            crate::ui::theme::MotionPref::On
+        );
+        rt.update(|s, _| {
+            s.set_appearance_contrast(75, true);
+            s.set_appearance_diff_marker_style(crate::ui::theme::DiffMarkerStyle::PlusMinus);
+            s.settings.appearance_ui_size_edit.replace_text("15");
+            s.apply_appearance_font_size(crate::state::AppearanceFontSizeField::Ui);
+        });
+        assert_eq!(rt.state.appearance.contrast, 75);
+        assert_eq!(rt.state.appearance.ui_font_size, 15);
+        assert_eq!(
+            rt.state.appearance.diff_marker_style,
+            crate::ui::theme::DiffMarkerStyle::PlusMinus
+        );
+
+        // Reset to defaults restores everything cleanly.
+        tap(&mut rt, "appearance-reset-btn");
+        rt.frame(1.6);
+        assert_eq!(rt.state.theme_mode, ThemeMode::Light);
+        assert_eq!(rt.state.accent, crate::ui::theme::AccentPreset::Graphite);
+        assert_eq!(rt.state.appearance, crate::ui::theme::AppearanceConfig::default());
+        assert_eq!(rt.state.settings.appearance_bg_hex_edit.text, "#FFFFFF");
     }
 }

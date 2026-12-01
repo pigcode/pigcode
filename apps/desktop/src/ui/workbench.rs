@@ -1282,12 +1282,19 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .color(t.text_muted),
             )
     } else {
+        let mut diff_kit = t.kit.clone();
+        if state.appearance.diff_marker_style == crate::ui::theme::DiffMarkerStyle::PlusMinus {
+            // Muted neutral row tint in `+/-` mode so changes rely primarily on structural markers.
+            diff_kit.c.success.icon = t.text_secondary;
+            diff_kit.c.danger.icon = t.text_muted;
+        }
         let diff_view = DiffView::<DesktopState>::new(
             |s| &s.workbench.diff_state,
             |s| &mut s.workbench.diff_state,
         )
         .key("wb-diff-view")
-        .build(state, &t.kit);
+        .code_font(t.ty_mono)
+        .build(state, &diff_kit);
         el().w_full().grow(1.0).shrink().min_h(0.0).child(diff_view)
     };
 
