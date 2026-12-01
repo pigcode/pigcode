@@ -114,14 +114,20 @@ pub struct TerminalSnapshot {
 impl TerminalSnapshot {
     /// Extract plain text from a grid selection (inclusive of start and end cell coordinates).
     pub fn extract_selection(&self, start: (usize, usize), end: (usize, usize)) -> String {
+        if self.lines.is_empty() {
+            return String::new();
+        }
         let ((r0, c0), (r1, c1)) = if start <= end {
             (start, end)
         } else {
             (end, start)
         };
+        let last_row = r1.min(self.lines.len() - 1);
+        if r0 > last_row {
+            return String::new();
+        }
         let mut out = Vec::new();
-        for row in r0..=r1.min(self.lines.len().saturating_sub(1)) {
-            let line = &self.lines[row];
+        for (row, line) in self.lines.iter().enumerate().take(last_row + 1).skip(r0) {
             let left = if row == r0 { c0 } else { 0 };
             let right = if row == r1 {
                 c1.min(line.cells.len().saturating_sub(1))
