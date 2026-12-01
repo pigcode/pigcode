@@ -1984,6 +1984,7 @@ final class ThreadCreateParams {
     this.planMode,
     required this.projectId,
     required this.text,
+    this.worktreeId,
   });
 
   factory ThreadCreateParams.fromJson(Map<String, Object?> json) {
@@ -1995,6 +1996,7 @@ final class ThreadCreateParams {
       planMode: readOptionalJsonBool(json, 'planMode'),
       projectId: readJsonString(json, 'projectId'),
       text: readJsonString(json, 'text'),
+      worktreeId: readOptionalJsonString(json, 'worktreeId'),
     );
   }
 
@@ -2005,6 +2007,7 @@ final class ThreadCreateParams {
   final bool? planMode;
   final ProjectId projectId;
   final String text;
+  final WorktreeId? worktreeId;
 
   Map<String, Object?> toJson() => <String, Object?>{
         'commandId': commandId,
@@ -2014,6 +2017,7 @@ final class ThreadCreateParams {
         if (planMode != null) 'planMode': planMode,
         'projectId': projectId,
         'text': text,
+        if (worktreeId != null) 'worktreeId': worktreeId,
       };
 
   @override
@@ -2026,7 +2030,8 @@ final class ThreadCreateParams {
           permissionMode == other.permissionMode &&
           planMode == other.planMode &&
           projectId == other.projectId &&
-          text == other.text);
+          text == other.text &&
+          worktreeId == other.worktreeId);
 
   @override
   int get hashCode => Object.hash(
@@ -2037,10 +2042,11 @@ final class ThreadCreateParams {
         planMode.hashCode,
         projectId.hashCode,
         text.hashCode,
+        worktreeId.hashCode,
       );
 
   @override
-  String toString() => 'ThreadCreateParams(commandId: $commandId, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, projectId: $projectId, text: $text)';
+  String toString() => 'ThreadCreateParams(commandId: $commandId, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, projectId: $projectId, text: $text, worktreeId: $worktreeId)';
 }
 
 final class ThreadCreateResult {

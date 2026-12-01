@@ -36,7 +36,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev pkg-config
       - name: Check Rust formatting
-        run: cargo fmt -p pigcode-protocol -p pigcode-host -p pigcode-client -- --check
+        run: cargo fmt --all -- --check
       - name: Run Clippy across workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run Rust workspace test suite

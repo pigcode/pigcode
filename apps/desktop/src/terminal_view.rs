@@ -13,7 +13,9 @@ use pigcode_terminal::{
     encode_special_key,
 };
 use rune::tok::TextStyle;
-use rune::{Color, Drag, El, GridRow, Ime, Key, KeyEvent, Phase, Span, Tx, WheelEvent, col, el, grid, text};
+use rune::{
+    Color, Drag, El, GridRow, Ime, Key, KeyEvent, Phase, Span, Tx, WheelEvent, col, el, grid, text,
+};
 use rune_kit::Kit;
 
 const FONT_SIZE: f32 = 13.0;
@@ -189,7 +191,12 @@ impl TerminalViewState {
                 let mut payload = String::with_capacity(420_000);
                 for i in 1..=50_000 {
                     use std::fmt::Write as _;
-                    if write!(&mut payload, "{i:05} | pigcode-terminal throughput line\r\n").is_err() {
+                    if write!(
+                        &mut payload,
+                        "{i:05} | pigcode-terminal throughput line\r\n"
+                    )
+                    .is_err()
+                    {
                         break;
                     }
                 }
@@ -547,7 +554,14 @@ fn hash_row(
         cell.ch.hash(&mut h);
         (cell.fg.r, cell.fg.g, cell.fg.b).hash(&mut h);
         (cell.bg.r, cell.bg.g, cell.bg.b).hash(&mut h);
-        (cell.bold, cell.italic, cell.underline, cell.wide, cell.wide_spacer).hash(&mut h);
+        (
+            cell.bold,
+            cell.italic,
+            cell.underline,
+            cell.wide,
+            cell.wide_spacer,
+        )
+            .hash(&mut h);
     }
     h.finish()
 }

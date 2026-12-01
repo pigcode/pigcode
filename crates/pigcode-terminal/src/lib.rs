@@ -313,9 +313,9 @@ impl TerminalPalette {
                 NamedColor::BrightMagenta | NamedColor::DimMagenta => self.ansi[13],
                 NamedColor::BrightCyan | NamedColor::DimCyan => self.ansi[14],
                 NamedColor::BrightWhite | NamedColor::DimWhite => self.ansi[15],
-                NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::DimForeground => {
-                    self.fg
-                }
+                NamedColor::Foreground
+                | NamedColor::BrightForeground
+                | NamedColor::DimForeground => self.fg,
                 NamedColor::Background => self.bg,
                 NamedColor::Cursor => self.fg,
             },
@@ -591,10 +591,7 @@ impl PtySession {
         Self::spawn_command_inner(cmd, size, shell_name, cwd.map(Path::to_path_buf), on_output)
     }
 
-    pub fn spawn_command(
-        cmd: CommandBuilder,
-        size: TerminalSize,
-    ) -> Result<Self, TerminalError> {
+    pub fn spawn_command(cmd: CommandBuilder, size: TerminalSize) -> Result<Self, TerminalError> {
         Self::spawn_command_with_wake(cmd, size, None)
     }
 
@@ -775,7 +772,10 @@ mod tests {
         assert_eq!(snap.lines[0].cells[2].ch, '好');
         assert!(snap.lines[0].cells[2].wide);
         assert!(snap.lines[0].cells[3].wide_spacer);
-        assert_eq!(snap.lines[0].cells[0].fg, TerminalPalette::default().ansi[2]);
+        assert_eq!(
+            snap.lines[0].cells[0].fg,
+            TerminalPalette::default().ansi[2]
+        );
         assert_eq!(snap.extract_selection((0, 0), (1, 10)), "你好 Rust\n第二行");
     }
 
@@ -829,7 +829,8 @@ mod tests {
         let captured = SharedBuf::default();
         let writer: Arc<Mutex<Box<dyn Write + Send>>> =
             Arc::new(Mutex::new(Box::new(captured.clone())));
-        let mut emu = TerminalEmulator::with_pty_writer(TerminalSize { cols: 80, rows: 24 }, writer);
+        let mut emu =
+            TerminalEmulator::with_pty_writer(TerminalSize { cols: 80, rows: 24 }, writer);
         // Primary Device Attributes (DA1) query sent by fish/zsh/vim on startup.
         emu.feed(b"\x1b[c");
         let reply = String::from_utf8(captured.0.lock().expect("buf").clone()).expect("utf8");
@@ -884,7 +885,10 @@ mod tests {
         }
 
         assert!(found, "live PTY output did not contain expected CJK text");
-        assert!(wakes.load(Ordering::Relaxed) >= 1, "wake callback did not fire");
+        assert!(
+            wakes.load(Ordering::Relaxed) >= 1,
+            "wake callback did not fire"
+        );
         let snap = pty.snapshot();
         assert_eq!((snap.cols, snap.rows), (60, 12));
     }

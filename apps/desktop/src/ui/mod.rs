@@ -47,7 +47,8 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .opacity(if state.sidebar_open { 1.0 } else { 0.0 })
         .child(sidebar::build_sidebar(state, &t, &mut layer));
 
-    let sidebar_divider = build_vertical_divider(SplitterId::Sidebar, state.sidebar_open, state, &t);
+    let sidebar_divider =
+        build_vertical_divider(SplitterId::Sidebar, state.sidebar_open, state, &t);
 
     let main_pane = match state.nav {
         PrimaryNav::Home => thread::build_home_main(state, &t, &mut layer),
@@ -342,40 +343,42 @@ fn build_vertical_splitter_anchor(id: SplitterId, visible: bool) -> El {
                     s.hovered_splitter = None;
                 }
             })
-            .on_drag(move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
-                Phase::Down => {
-                    s.active_splitter = Some(id);
-                    match id {
-                        SplitterId::Sidebar => s.sidebar_drag_origin_w = Some(s.sidebar_width),
-                        SplitterId::Workbench => {
-                            s.workbench_drag_origin_w = Some(s.workbench.width);
+            .on_drag(
+                move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
+                    Phase::Down => {
+                        s.active_splitter = Some(id);
+                        match id {
+                            SplitterId::Sidebar => s.sidebar_drag_origin_w = Some(s.sidebar_width),
+                            SplitterId::Workbench => {
+                                s.workbench_drag_origin_w = Some(s.workbench.width);
+                            }
+                            SplitterId::Terminal => {}
                         }
-                        SplitterId::Terminal => {}
                     }
-                }
-                Phase::Move => {
-                    match id {
-                        SplitterId::Sidebar => {
-                            let origin = s.sidebar_drag_origin_w.unwrap_or(s.sidebar_width);
-                            s.set_sidebar_width(origin + d.dx);
+                    Phase::Move => {
+                        match id {
+                            SplitterId::Sidebar => {
+                                let origin = s.sidebar_drag_origin_w.unwrap_or(s.sidebar_width);
+                                s.set_sidebar_width(origin + d.dx);
+                            }
+                            SplitterId::Workbench => {
+                                let origin = s.workbench_drag_origin_w.unwrap_or(s.workbench.width);
+                                s.set_workbench_width(origin - d.dx);
+                            }
+                            SplitterId::Terminal => {}
                         }
-                        SplitterId::Workbench => {
-                            let origin = s.workbench_drag_origin_w.unwrap_or(s.workbench.width);
-                            s.set_workbench_width(origin - d.dx);
+                        tx.instant();
+                    }
+                    Phase::Up => {
+                        s.active_splitter = None;
+                        match id {
+                            SplitterId::Sidebar => s.sidebar_drag_origin_w = None,
+                            SplitterId::Workbench => s.workbench_drag_origin_w = None,
+                            SplitterId::Terminal => {}
                         }
-                        SplitterId::Terminal => {}
                     }
-                    tx.instant();
-                }
-                Phase::Up => {
-                    s.active_splitter = None;
-                    match id {
-                        SplitterId::Sidebar => s.sidebar_drag_origin_w = None,
-                        SplitterId::Workbench => s.workbench_drag_origin_w = None,
-                        SplitterId::Terminal => {}
-                    }
-                }
-            })
+                },
+            )
             .on_double_press(move |s: &mut DesktopState| match id {
                 SplitterId::Sidebar => s.set_sidebar_width(SIDEBAR_DEFAULT_W),
                 SplitterId::Workbench => s.set_workbench_width(WORKBENCH_DEFAULT_W),

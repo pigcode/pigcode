@@ -73,7 +73,9 @@ fn scene_single_tab_new_thread(s: &mut DesktopState) {
     s.sidebar_open = true;
     s.workbench.open = true;
     s.terminal_drawer_open = false;
-    s.composer.edit.replace_text("为核心状态机补充单元与回归测试");
+    s.composer
+        .edit
+        .replace_text("为核心状态机补充单元与回归测试");
     s.composer.edit.set_caret(s.composer.edit.text.len());
     s.composer.edit.focused = true;
     // Leave ONLY the single Files tab open to verify compact non-stretched tab + adjacent `+`.
@@ -324,7 +326,12 @@ mod tests {
         rt.key(key(Key::Enter));
         rt.frame(0.0);
         assert_eq!(rt.state.composer.submit_count, 1);
-        let last = rt.state.composer.messages.last().expect("submitted message");
+        let last = rt
+            .state
+            .composer
+            .messages
+            .last()
+            .expect("submitted message");
         assert_eq!(last.pills.len(), 1);
         assert!(rt.state.composer.edit.text.is_empty());
     }
@@ -346,13 +353,21 @@ mod tests {
                 >= 1,
             "on_layout should fit terminal to pane size"
         );
-        let initial_size = rt.state.active_bottom_terminal().expect("bottom terminal").size;
+        let initial_size = rt
+            .state
+            .active_bottom_terminal()
+            .expect("bottom terminal")
+            .size;
 
         // Shrink window and confirm terminal cols/rows shrink cleanly without grid_el blocking flex shrink.
         rt.set_viewport((960.0, 600.0), 2.0);
         rt.frame(2.0 / 60.0);
         rt.frame(3.0 / 60.0);
-        let shrunk_size = rt.state.active_bottom_terminal().expect("bottom terminal").size;
+        let shrunk_size = rt
+            .state
+            .active_bottom_terminal()
+            .expect("bottom terminal")
+            .size;
         assert!(
             shrunk_size.cols < initial_size.cols && shrunk_size.rows < initial_size.rows,
             "expected terminal to shrink from {:?}, got {:?}",
@@ -361,7 +376,11 @@ mod tests {
         );
 
         // Trigger 50k throughput burst and verify grid renders cleanly with row-level reuse on next frame.
-        rt.update(|s, _| s.active_bottom_terminal_mut().expect("term").run_50k_stress());
+        rt.update(|s, _| {
+            s.active_bottom_terminal_mut()
+                .expect("term")
+                .run_50k_stress()
+        });
         rt.frame(4.0 / 60.0);
         assert!(
             rt.state
@@ -371,7 +390,11 @@ mod tests {
                 .history_lines
                 > 1000
         );
-        let misses_after_burst = rt.state.active_bottom_terminal().expect("term").cache_misses;
+        let misses_after_burst = rt
+            .state
+            .active_bottom_terminal()
+            .expect("term")
+            .cache_misses;
         assert!(misses_after_burst > 0);
 
         // Rebuilding with no new bytes hits 100% of cached Rc<GridRow> rows.
@@ -454,7 +477,9 @@ mod tests {
         rt.frame(0.0);
 
         // Simulate clicking "新会话" in sidebar while BOTH sidebar & workbench & terminal are open.
-        let (nx, ny) = rt.find("sidebar-new-thread").expect("sidebar-new-thread button");
+        let (nx, ny) = rt
+            .find("sidebar-new-thread")
+            .expect("sidebar-new-thread button");
         rt.pointer_down(nx, ny);
         rt.pointer_up(nx, ny);
         rt.frame(0.0);
@@ -464,7 +489,9 @@ mod tests {
         let (frame_rect, _) = rt
             .presented("new-thread-composer-frame")
             .expect("new-thread-composer-frame");
-        let (send_rect, _) = rt.presented("composer-send-btn").expect("composer-send-btn");
+        let (send_rect, _) = rt
+            .presented("composer-send-btn")
+            .expect("composer-send-btn");
 
         assert!(
             frame_rect[0] >= main_rect[0] - 0.5,
@@ -579,8 +606,12 @@ mod tests {
         let mut saw_mid_frame = false;
         for step in 0..40 {
             rt.frame(1.0 / 60.0);
-            let (body_r, _) = rt.presented("active-thread-body").expect("active-thread-body");
-            let (dock_r, _) = rt.presented("thread-composer-dock").expect("thread-composer-dock");
+            let (body_r, _) = rt
+                .presented("active-thread-body")
+                .expect("active-thread-body");
+            let (dock_r, _) = rt
+                .presented("thread-composer-dock")
+                .expect("thread-composer-dock");
             let (term_r, _) = rt.presented("terminal-drawer").expect("terminal-drawer");
             if term_r[3] > 10.0 && term_r[3] < 160.0 {
                 saw_mid_frame = true;
@@ -598,7 +629,10 @@ mod tests {
                 term_r[1]
             );
         }
-        assert!(saw_mid_frame, "expected smooth intermediate collapse animation frames");
+        assert!(
+            saw_mid_frame,
+            "expected smooth intermediate collapse animation frames"
+        );
 
         // Click the real topbar terminal toggle button again to expand.
         rt.pointer_move(bx, by);
@@ -610,8 +644,12 @@ mod tests {
         let mut saw_expand_mid = false;
         for step in 0..40 {
             rt.frame(1.0 / 60.0);
-            let (body_r, _) = rt.presented("active-thread-body").expect("active-thread-body");
-            let (dock_r, _) = rt.presented("thread-composer-dock").expect("thread-composer-dock");
+            let (body_r, _) = rt
+                .presented("active-thread-body")
+                .expect("active-thread-body");
+            let (dock_r, _) = rt
+                .presented("thread-composer-dock")
+                .expect("thread-composer-dock");
             let (term_r, _) = rt.presented("terminal-drawer").expect("terminal-drawer");
             if term_r[3] > 10.0 && term_r[3] < 160.0 {
                 saw_expand_mid = true;
@@ -629,7 +667,10 @@ mod tests {
                 term_r[1]
             );
         }
-        assert!(saw_expand_mid, "expected smooth intermediate expand animation frames");
+        assert!(
+            saw_expand_mid,
+            "expected smooth intermediate expand animation frames"
+        );
     }
 
     #[test]
@@ -706,7 +747,9 @@ mod tests {
 
         // Clicking a project row collapses and re-expands its thread list.
         assert!(rt.find("thread-row-th_showcase").is_some());
-        let (px, py) = rt.find("proj-row-proj_pigcode").expect("proj-row-proj_pigcode");
+        let (px, py) = rt
+            .find("proj-row-proj_pigcode")
+            .expect("proj-row-proj_pigcode");
         rt.pointer_down(px, py);
         rt.pointer_up(px, py);
         rt.frame(0.0);
@@ -771,7 +814,9 @@ mod tests {
         assert!(rt.state.workbench.maximized);
         assert!(rt.find("home-main-column").is_none());
         assert!(rt.find("workbench-splitter-handle").is_none());
-        let (max_wb, _) = rt.presented("right-workbench").expect("maximized workbench");
+        let (max_wb, _) = rt
+            .presented("right-workbench")
+            .expect("maximized workbench");
         assert!(
             max_wb[2] > before_wb[2] + 300.0,
             "expected maximized workbench width ({}) > docked width ({}) + 300",
@@ -916,7 +961,9 @@ mod tests {
         let (add_r, _) = rt
             .presented("workbench-add-tab-btn")
             .expect("workbench-add-tab-btn");
-        let (bar_r, _) = rt.presented("workbench-top-bar").expect("workbench-top-bar");
+        let (bar_r, _) = rt
+            .presented("workbench-top-bar")
+            .expect("workbench-top-bar");
 
         assert!(
             tab_r[2] <= 172.0,
@@ -1129,9 +1176,7 @@ mod tests {
         > {
             Box::pin(async move {
                 use pigcode_host::agents::{AgentEvent, ApprovalRequest};
-                use pigcode_protocol::{
-                    ApprovalPayload, DeltaKind, PlanStep, PlanStepStatus,
-                };
+                use pigcode_protocol::{ApprovalPayload, DeltaKind, PlanStep, PlanStepStatus};
                 use serde_json::json;
 
                 sink.emit(AgentEvent::PlanUpdated {
@@ -1404,12 +1449,12 @@ mod tests {
     fn m2_remote_host_lan_noise_ik_pairing_and_mixed_sidebar() {
         use pigcode_host::transport::LanServerConfig;
         use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
+        use pigcode_protocol::DeviceRole;
         use pigcode_protocol::methods::{
             PairingConfirmParams, PairingStartParams, PairingStartResult, ProjectAddParams,
             desktop_only,
         };
         use pigcode_protocol::rpc::{RpcMessage, RpcRequest};
-        use pigcode_protocol::DeviceRole;
 
         let remote_profile = tempfile::tempdir().expect("remote profile");
         let remote_repo = init_temp_git_repo();
@@ -1539,8 +1584,7 @@ mod tests {
         );
         let verification_code = match &rt.state.settings.remote_pairing_banner {
             Some(crate::state::RemotePairingBanner::AwaitingApproval {
-                verification_code,
-                ..
+                verification_code, ..
             }) => verification_code.clone(),
             other => panic!("unexpected banner state: {other:?}"),
         };
@@ -1780,10 +1824,7 @@ mod tests {
             s.settings.appearance_bg_hex_edit.replace_text("#FAF9F5");
             s.apply_appearance_hex_input(crate::state::AppearanceHexField::Background, false);
         });
-        assert_eq!(
-            rt.state.appearance.light.bg_hex.as_deref(),
-            Some("#FAF9F5")
-        );
+        assert_eq!(rt.state.appearance.light.bg_hex.as_deref(), Some("#FAF9F5"));
         let exported = rt.state.export_appearance_theme_json();
         rt.update(|s, _| {
             s.select_theme_preset("nord", false);
@@ -1791,10 +1832,7 @@ mod tests {
             s.import_appearance_theme_json(&exported, false)
                 .expect("exported theme JSON must import cleanly");
         });
-        assert_eq!(
-            rt.state.appearance.light.bg_hex.as_deref(),
-            Some("#FAF9F5")
-        );
+        assert_eq!(rt.state.appearance.light.bg_hex.as_deref(), Some("#FAF9F5"));
 
         // Expand Advanced (`高级 >`) and verify advanced controls mount & mutate state.
         assert!(!rt.state.settings.appearance_advanced_open);
@@ -1830,7 +1868,10 @@ mod tests {
         rt.frame(1.6);
         assert_eq!(rt.state.theme_mode, ThemeMode::Light);
         assert_eq!(rt.state.accent, crate::ui::theme::AccentPreset::Graphite);
-        assert_eq!(rt.state.appearance, crate::ui::theme::AppearanceConfig::default());
+        assert_eq!(
+            rt.state.appearance,
+            crate::ui::theme::AppearanceConfig::default()
+        );
         assert_eq!(rt.state.settings.appearance_bg_hex_edit.text, "#FFFFFF");
     }
 
@@ -1941,7 +1982,9 @@ mod tests {
             Some(crate::state::RemoteHostDialog::ShareComputer)
         );
         assert!(rt.find("share-host-modal-dialog").is_some());
-        let (sx, sy) = rt.find("share-host-modal-dialog").expect("share modal center");
+        let (sx, sy) = rt
+            .find("share-host-modal-dialog")
+            .expect("share modal center");
         rt.pointer_down(sx - 180.0, sy - 140.0);
         rt.pointer_up(sx - 180.0, sy - 140.0);
         rt.frame(0.55);
@@ -1968,5 +2011,148 @@ mod tests {
         rt.frame(0.8);
         assert!(rt.state.settings.remote_host_dialog.is_none());
         assert_eq!(rt.state.hosts.len(), before_count - 1);
+    }
+
+    #[test]
+    fn m2_new_thread_selected_worktree_persists_into_thread_create() {
+        use pigcode_host::{HostConfig, HostStartOptions};
+        use pigcode_protocol::PermissionMode;
+
+        let profile_dir = tempfile::tempdir().expect("profile dir");
+        let repo_dir = init_temp_git_repo();
+
+        let mut cfg = HostConfig::local_default();
+        cfg.profile_dir = profile_dir.path().to_path_buf();
+        cfg.runtime = "desktop".into();
+        cfg.display_name = "Local Worktree E2E".into();
+        cfg.lan_port = None;
+
+        let mut opts = HostStartOptions::new(cfg);
+        opts.lan_config_override = Some(None);
+        opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
+
+        let bridge = HostBridge::start_with_options(opts, Arc::new(|| {}));
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.update(|s, _| s.attach_host_bridge(bridge));
+        rt.frame(0.0);
+
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.local_host_id.is_some()
+                    && s.composer_agent_options()
+                        .iter()
+                        .any(|a| a.id == "mock-e2e" && a.available)
+            }),
+            "local host should hydrate"
+        );
+
+        let repo_path_str = repo_dir.path().to_string_lossy().into_owned();
+        rt.update(|s, _| s.add_project_path(repo_path_str, Some("wt-repo".into())));
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.projects.iter().any(|p| p.name == "wt-repo")
+            }),
+            "project should appear"
+        );
+
+        // Create and auto-select a draft worktree in New Thread.
+        rt.update(|s, _| s.create_draft_worktree("feat/e2e-wt-bind"));
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.selected_worktree_id.is_some()
+            }),
+            "newly created worktree should become selected draft worktree"
+        );
+        let expected_wt_id = rt
+            .state
+            .selected_worktree_id
+            .clone()
+            .expect("selected worktree id");
+
+        // Submit New Thread -> resulting thread must bind `worktree_id` end-to-end.
+        rt.update(|s, _| {
+            s.select_composer_agent("mock-e2e", Some("mock-v1".into()));
+            s.selected_permission_mode = PermissionMode::FullAccess;
+            s.composer.edit.replace_text("在独立 worktree 中执行任务");
+            s.submit_composer();
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                matches!(s.home_view, HomeView::Thread(_))
+            }),
+            "thread should open after creation"
+        );
+        let HomeView::Thread(tid) = rt.state.home_view.clone() else {
+            unreachable!();
+        };
+        let created = rt
+            .state
+            .store
+            .thread(&pigcode_protocol::ThreadId(tid))
+            .expect("thread in store");
+        assert_eq!(
+            created.worktree_id.as_ref().map(|w| w.0.as_str()),
+            Some(expected_wt_id.as_str()),
+            "thread.create must persist the selected worktree_id"
+        );
+
+        if let Some(mut b) = rt.state.host_bridge.take() {
+            b.shutdown();
+        }
+    }
+
+    #[test]
+    fn m2_offline_host_thread_renders_readonly_banner_and_mention_button_opens_popup() {
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected element `{key}` to be rendered"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        // 1. Clicking `+` in New Thread composer inserts `@` and opens the mention candidate list.
+        rt.update(|s, _| {
+            s.home_view = HomeView::NewThread;
+            s.composer.edit.clear();
+        });
+        rt.frame(0.1);
+        tap(&mut rt, "new-composer-attach");
+        rt.frame(0.2);
+        assert_eq!(rt.state.composer.edit.text, "@");
+        assert!(rt.state.composer.active_trigger().is_some());
+        assert!(!rt.state.composer.filtered_candidates().is_empty());
+
+        // 2. Switching to a thread on an offline remote host displays the flat readonly banner
+        //    and disables composer submission until reconnect.
+        let offline_thread_id = rt
+            .state
+            .threads
+            .iter()
+            .find(|th| rt.state.host_meta(&th.host_id).is_some_and(|h| !h.is_local))
+            .map(|th| (th.id.clone(), th.host_id.clone()))
+            .expect("showcase remote thread");
+        rt.update(|s, _| {
+            if let Some(h) = s.hosts.iter_mut().find(|h| h.id == offline_thread_id.1) {
+                h.online = false;
+            }
+            s.home_view = HomeView::Thread(offline_thread_id.0.clone());
+        });
+        rt.frame(0.3);
+        assert!(rt.find("thread-offline-banner").is_some());
+        assert!(rt.find("thread-offline-retry-btn").is_some());
+        assert!(rt.find("composer_offline_readonly").is_some());
+        assert!(rt.find("composer_input").is_none());
+
+        // Clicking retry in showcase mode brings the host back online and restores composer input.
+        tap(&mut rt, "thread-offline-retry-btn");
+        rt.frame(0.4);
+        assert!(rt.find("thread-offline-banner").is_none());
+        assert!(rt.find("composer_input").is_some());
     }
 }

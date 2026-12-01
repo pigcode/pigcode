@@ -1,7 +1,7 @@
 //! Mobile thread lifecycle, subscription, and pure `seq` timeline pagination RPC handlers
 //! (`thread.create`, `thread.update`, `thread.subscribe`, `thread.unsubscribe`, `thread.events`).
 
-use pigcode_protocol::domain::{HostEvent, RunId, ThreadId};
+use pigcode_protocol::domain::{HostEvent, RunId, ThreadId, WorktreeStatus};
 use pigcode_protocol::methods::{
     ThreadCreateParams, ThreadCreateResult, ThreadEventsParams, ThreadEventsResult,
     ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
@@ -51,6 +51,13 @@ pub(crate) async fn handle_thread_create(
         return rpc_err(id, ErrorCode::InvalidParams, "text must not be empty");
     }
     if parsed
+        .worktree_id
+        .as_ref()
+        .is_some_and(|w| w.0.trim().is_empty())
+    {
+        return rpc_err(id, ErrorCode::InvalidParams, "worktreeId must not be empty");
+    }
+    if parsed
         .model_id
         .as_deref()
         .is_some_and(|s| s.trim().is_empty())
@@ -63,6 +70,7 @@ pub(crate) async fn handle_thread_create(
         shared::THREAD_CREATE,
         &json!({
             "projectId": parsed.project_id.0,
+            "worktreeId": parsed.worktree_id.as_ref().map(|w| w.0.as_str()),
             "instanceId": parsed.instance_id,
             "modelId": parsed.model_id,
             "permissionMode": parsed.permission_mode,
@@ -98,6 +106,40 @@ pub(crate) async fn handle_thread_create(
         Err(err) => return map_storage_error(id, err),
     };
 
+    let resolved_worktree_id = if let Some(worktree_id) = parsed.worktree_id.clone() {
+        let wt = match inner.storage.get_worktree(worktree_id.clone()).await {
+            Ok(Some(wt)) => wt,
+            Ok(None) => {
+                return rpc_err(
+                    id,
+                    ErrorCode::NotFound,
+                    format!("worktree not found: {}", worktree_id.0),
+                );
+            }
+            Err(err) => return map_storage_error(id, err),
+        };
+        if wt.project_id != project.id {
+            return rpc_err(
+                id,
+                ErrorCode::InvalidParams,
+                format!(
+                    "worktree `{}` does not belong to project `{}`",
+                    worktree_id.0, project.id.0
+                ),
+            );
+        }
+        if wt.status != WorktreeStatus::Active {
+            return rpc_err(
+                id,
+                ErrorCode::Conflict,
+                format!("worktree `{}` is deleted", worktree_id.0),
+            );
+        }
+        Some(wt.id)
+    } else {
+        None
+    };
+
     let resolved = match resolve_instance(dispatcher, &parsed.instance_id) {
         Ok(inst) => inst,
         Err(rpc_error) => return RpcMessage::Failure(RpcFailure::new(id, rpc_error)),
@@ -110,7 +152,7 @@ pub(crate) async fn handle_thread_create(
             id: None,
             project_id: project.id,
             parent_thread_id: None,
-            worktree_id: None,
+            worktree_id: resolved_worktree_id,
             title,
             default_agent_id: resolved.agent_id.clone(),
             default_instance_id: Some(resolved.instance_id.clone()),

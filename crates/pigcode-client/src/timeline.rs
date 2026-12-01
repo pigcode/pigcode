@@ -535,11 +535,8 @@ impl ThreadTimeline {
         if incoming.is_empty() {
             return;
         }
-        let mut by_seq: BTreeMap<u64, ThreadEvent> = self
-            .events
-            .drain(..)
-            .map(|e| (e.seq, e))
-            .collect();
+        let mut by_seq: BTreeMap<u64, ThreadEvent> =
+            self.events.drain(..).map(|e| (e.seq, e)).collect();
         for ev in incoming {
             by_seq.insert(ev.seq, ev);
         }

@@ -1242,6 +1242,7 @@ async fn full_host_runtime_e2e_pairing_role_isolation_acp_checkpoints_recovery_a
             Some(&ThreadCreateParams {
                 command_id: CommandId("cmd-e2e-create-1".to_owned()),
                 project_id: project_id.clone(),
+                worktree_id: None,
                 instance_id: "mock-acp".to_owned(),
                 model_id: None,
                 permission_mode: PermissionMode::ApprovalRequired,

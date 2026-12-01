@@ -63,7 +63,9 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .px(32.0)
         .py(24.0)
         .items_center()
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(content_col)
 }
 
@@ -90,11 +92,7 @@ fn section_header(
 }
 
 /// Shared flat section group header: quiet `ty_ui_medium` title (+ optional right control) + `8px` + hairline.
-fn settings_group_header(
-    title: impl Into<String>,
-    trailing: Option<El>,
-    t: &PigcodeTheme,
-) -> El {
+fn settings_group_header(title: impl Into<String>, trailing: Option<El>, t: &PigcodeTheme) -> El {
     col()
         .w_full()
         .child(
@@ -262,7 +260,12 @@ fn settings_field_input(
 }
 
 /// Quiet inline status pill (`● <text>`).
-fn status_dot_label(dot_color: Option<Color>, label: impl Into<String>, text_color: Color, t: &PigcodeTheme) -> El {
+fn status_dot_label(
+    dot_color: Option<Color>,
+    label: impl Into<String>,
+    text_color: Color,
+    t: &PigcodeTheme,
+) -> El {
     let mut r = row().gap(6.0).center_y();
     if let Some(dc) = dot_color {
         r = r.child(el().size(6.0, 6.0).radius(3.0).fill(dc));
@@ -327,8 +330,7 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
         layer.push(scrim("settings-add-agent-scrim", |s: &mut DesktopState| {
             s.settings.add_agent_menu_open = false;
         }));
-        let surface = popover::raised(&t.kit, menu_col, 10.0)
-            .on_press(|_: &mut DesktopState| {});
+        let surface = popover::raised(&t.kit, menu_col, 10.0).on_press(|_: &mut DesktopState| {});
         layer.push(popover::anchored(
             &t.kit,
             surface,
@@ -383,7 +385,11 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
             } else {
                 t.text_muted.alpha(0.55)
             };
-            let status_label = if agent.installed { "已检测到" } else { "未安装" };
+            let status_label = if agent.installed {
+                "已检测到"
+            } else {
+                "未安装"
+            };
 
             let mut row_el = row()
                 .key(format!("settings-agent-row-{}", agent.id))
@@ -482,19 +488,24 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
             } else {
                 t.text_muted.alpha(0.55)
             }),
-            if agent.installed { "已检测到" } else { "未安装" },
+            if agent.installed {
+                "已检测到"
+            } else {
+                "未安装"
+            },
             t.text_secondary,
             t,
         );
 
-        let mut models_group = col()
-            .key("settings-agent-detail")
-            .w_full()
-            .child(settings_group_header(
-                format!("{} · 可用模型", agent.name),
-                Some(status_badge),
-                t,
-            ));
+        let mut models_group =
+            col()
+                .key("settings-agent-detail")
+                .w_full()
+                .child(settings_group_header(
+                    format!("{} · 可用模型", agent.name),
+                    Some(status_badge),
+                    t,
+                ));
 
         if let Some(hint) = &agent.install_hint {
             models_group = models_group.child(
@@ -551,7 +562,11 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
                     })
                     .child(
                         text(m.display_name.clone())
-                            .font(if m.is_default { t.ty_ui_medium } else { t.ty_ui })
+                            .font(if m.is_default {
+                                t.ty_ui_medium
+                            } else {
+                                t.ty_ui
+                            })
                             .color(t.text_primary)
                             .grow(1.0),
                     )
@@ -772,7 +787,11 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             .child(
                 text(label_text)
                     .font(t.ty_caption)
-                    .color(if subtle { t.text_secondary } else { t.text_primary })
+                    .color(if subtle {
+                        t.text_secondary
+                    } else {
+                        t.text_primary
+                    })
                     .grow(1.0),
             )
             .child(icon(&icons::CHEVRON_DOWN, 11.5).color(t.text_muted));
@@ -1081,16 +1100,12 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
     }
 
     // ---- 视觉风格 header (with optional [浅色 | 深色] slot selector when separate_light_dark is ON) ----
-    let mut style_header = row()
-        .w_full()
-        .center_y()
-        .gap(12.0)
-        .child(
-            text("视觉风格")
-                .font(t.ty_ui_medium)
-                .color(t.text_primary)
-                .grow(1.0),
-        );
+    let mut style_header = row().w_full().center_y().gap(12.0).child(
+        text("视觉风格")
+            .font(t.ty_ui_medium)
+            .color(t.text_primary)
+            .grow(1.0),
+    );
     if state.appearance.separate_light_dark {
         style_header = style_header.child(build_inline_choice_pill(
             "appearance-slot-picker",
@@ -1844,11 +1859,7 @@ fn build_inline_choice_pill<T: Copy + PartialEq + 'static>(
             .child(
                 text(label_str)
                     .font(if active { t.ty_ui_medium } else { t.ty_caption })
-                    .color(if active {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    }),
+                    .color(if active { t.text_primary } else { t.text_muted }),
             );
         if !active {
             item = item.hover(t.hover).press(t.selected);
@@ -1904,8 +1915,7 @@ fn mount_appearance_popover(
     layer.push(scrim(scrim_key, |s: &mut DesktopState| {
         s.settings.appearance_open_menu = None;
     }));
-    let surface = popover::raised(&t.kit, menu_col, 10.0)
-        .on_press(|_: &mut DesktopState| {});
+    let surface = popover::raised(&t.kit, menu_col, 10.0).on_press(|_: &mut DesktopState| {});
     layer.push(popover::anchored(
         &t.kit,
         surface,
@@ -1923,11 +1933,7 @@ fn mount_appearance_popover(
 /// - Modals mounted on `layer`: `添加远程主机` (live link parser + loopback guard + dirty-form guard),
 ///   `共享此电脑` (role toggle + QR + access link + 6-digit approval + paired device revoke), and
 ///   `移除远程主机` confirmation.
-fn build_remote_hosts_section(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
+fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let cursor = t.interactive_cursor();
 
     // Header primary action (`+ 添加主机`, matching Orca `RuntimeServersHeaderActions`).
@@ -1959,10 +1965,7 @@ fn build_remote_hosts_section(
         2
     };
     let share_summary = if let Some(code) = incoming_code {
-        format!(
-            "有新设备等待核对验证码：{}",
-            format_six_digit_code(code)
-        )
+        format!("有新设备等待核对验证码：{}", format_six_digit_code(code))
     } else if active_pairing.is_some() {
         "配对会话已开启 · 等待另一台设备通过访问链接或二维码连接".into()
     } else if paired_count > 0 {
@@ -2090,11 +2093,7 @@ fn build_remote_hosts_section(
                 } else {
                     Color::TRANSPARENT
                 })
-                .child(
-                    el().size(7.0, 7.0)
-                        .radius(3.5)
-                        .fill(host.dot.color(t.dark)),
-                )
+                .child(el().size(7.0, 7.0).radius(3.5).fill(host.dot.color(t.dark)))
                 .child(
                     text(host.name.clone())
                         .font(if selected { t.ty_ui_medium } else { t.ty_ui })
@@ -2106,12 +2105,11 @@ fn build_remote_hosts_section(
                         .grow(1.0)
                         .truncate(),
                 )
-                .children((!host.online).then(|| {
-                    text("离线").font(t.ty_small).color(t.text_muted)
-                }))
-                .children((selected && host.online).then(|| {
-                    icon(&icons::CHECK, 13.0).color(t.text_primary)
-                }));
+                .children((!host.online).then(|| text("离线").font(t.ty_small).color(t.text_muted)))
+                .children(
+                    (selected && host.online)
+                        .then(|| icon(&icons::CHECK, 13.0).color(t.text_primary)),
+                );
             if host.online {
                 opt = opt.on_press(move |s: &mut DesktopState| {
                     s.settings.default_host_menu_open = false;
@@ -2123,11 +2121,13 @@ fn build_remote_hosts_section(
             }
             menu_col = menu_col.child(opt);
         }
-        layer.push(scrim("settings-default-host-scrim", |s: &mut DesktopState| {
-            s.settings.default_host_menu_open = false;
-        }));
-        let surface = popover::raised(&t.kit, menu_col, 10.0)
-            .on_press(|_: &mut DesktopState| {});
+        layer.push(scrim(
+            "settings-default-host-scrim",
+            |s: &mut DesktopState| {
+                s.settings.default_host_menu_open = false;
+            },
+        ));
+        let surface = popover::raised(&t.kit, menu_col, 10.0).on_press(|_: &mut DesktopState| {});
         layer.push(popover::anchored(
             &t.kit,
             surface,
@@ -2159,7 +2159,11 @@ fn build_remote_hosts_section(
     let mut hosts_group = col()
         .key("settings-hosts-list")
         .w_full()
-        .child(settings_group_header("已添加的远程主机", remote_count_badge, t));
+        .child(settings_group_header(
+            "已添加的远程主机",
+            remote_count_badge,
+            t,
+        ));
 
     if remote_hosts.is_empty() {
         hosts_group = hosts_group.child(
@@ -2186,16 +2190,14 @@ fn build_remote_hosts_section(
                         .font(t.ty_caption)
                         .color(t.text_muted),
                 )
-                .child(
-                    el().pt(4.0).child(pill_secondary_btn(
-                        "remote-hosts-empty-add-btn",
-                        "粘贴访问链接",
-                        Some(&icons::PLUS),
-                        false,
-                        t,
-                        |s| s.open_add_remote_host_dialog(None),
-                    )),
-                ),
+                .child(el().pt(4.0).child(pill_secondary_btn(
+                    "remote-hosts-empty-add-btn",
+                    "粘贴访问链接",
+                    Some(&icons::PLUS),
+                    false,
+                    t,
+                    |s| s.open_add_remote_host_dialog(None),
+                ))),
         );
     } else {
         for (idx, host) in remote_hosts.iter().enumerate() {
@@ -2216,7 +2218,11 @@ fn build_remote_hosts_section(
                 ));
             } else {
                 actions = actions
-                    .child(text("离线 · 只读缓存").font(t.ty_caption).color(t.text_muted))
+                    .child(
+                        text("离线 · 只读缓存")
+                            .font(t.ty_caption)
+                            .color(t.text_muted),
+                    )
                     .child(pill_secondary_btn(
                         format!("host-reconnect-{}", host.id),
                         "重连",
@@ -2241,11 +2247,7 @@ fn build_remote_hosts_section(
                 .py(11.0)
                 .gap(12.0)
                 .center_y()
-                .child(
-                    el().size(7.0, 7.0)
-                        .radius(3.5)
-                        .fill(host.dot.color(t.dark)),
-                )
+                .child(el().size(7.0, 7.0).radius(3.5).fill(host.dot.color(t.dark)))
                 .child(
                     col()
                         .grow(1.0)
@@ -2338,7 +2340,9 @@ fn mount_settings_modal(
             col()
                 .w_full()
                 .max_h(680.0)
-                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
                 .child(body),
         );
 
@@ -2367,12 +2371,14 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
     );
 
     let parsed_ok = parsed.as_ref().and_then(|r| r.as_ref().ok());
-    let loopback_blocked = parsed_ok
-        .is_some_and(|p| p.loopback_only && !state.settings.remote_pair_allow_loopback);
-    let tunnel_override = parsed_ok
-        .is_some_and(|p| p.loopback_only && state.settings.remote_pair_allow_loopback);
+    let loopback_blocked =
+        parsed_ok.is_some_and(|p| p.loopback_only && !state.settings.remote_pair_allow_loopback);
+    let tunnel_override =
+        parsed_ok.is_some_and(|p| p.loopback_only && state.settings.remote_pair_allow_loopback);
     let can_submit = !busy
-        && parsed_ok.is_some_and(|p| !p.expired && (!p.loopback_only || state.settings.remote_pair_allow_loopback));
+        && parsed_ok.is_some_and(|p| {
+            !p.expired && (!p.loopback_only || state.settings.remote_pair_allow_loopback)
+        });
 
     let header = row()
         .w_full()
@@ -2382,7 +2388,11 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
             col()
                 .grow(1.0)
                 .gap(4.0)
-                .child(text("添加远程主机").font(t.ty_heading).color(t.text_primary))
+                .child(
+                    text("添加远程主机")
+                        .font(t.ty_heading)
+                        .color(t.text_primary),
+                )
                 .child(
                     text("粘贴另一台电脑「共享此电脑」或 pigcode pair 生成的访问链接")
                         .font(t.ty_caption)
@@ -2609,12 +2619,8 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
             }
         }
         Some(Err(err)) => {
-            link_field = link_field.child(
-                text(err.clone())
-                    .font(t.ty_caption)
-                    .color(t.danger)
-                    .wrap(),
-            );
+            link_field =
+                link_field.child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap());
         }
         None => {}
     }
@@ -2691,9 +2697,11 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
                 .fill(t.field_bg)
                 .border(0.5, t.control_border)
                 .child(
-                    text(format!("已连接「{host_name}」，请在对端主机确认 6 位验证码"))
-                        .font(t.ty_caption)
-                        .color(t.warning),
+                    text(format!(
+                        "已连接「{host_name}」，请在对端主机确认 6 位验证码"
+                    ))
+                    .font(t.ty_caption)
+                    .color(t.warning),
                 )
                 .child(
                     text(format_six_digit_code(verification_code))
@@ -2761,18 +2769,12 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
         .px(14.0)
         .radius(16.0)
         .center()
-        .fill(if can_submit {
-            t.primary_bg
+        .fill(if can_submit { t.primary_bg } else { t.field_bg })
+        .child(text(submit_label).font(t.ty_caption).color(if can_submit {
+            t.primary_fg
         } else {
-            t.field_bg
-        })
-        .child(
-            text(submit_label).font(t.ty_caption).color(if can_submit {
-                t.primary_fg
-            } else {
-                t.text_muted
-            }),
-        );
+            t.text_muted
+        }));
     if can_submit {
         submit_btn = submit_btn
             .cursor(cursor)
@@ -2975,9 +2977,14 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             .child(
                 row()
                     .gap(8.0)
-                    .child(pill_primary_btn("pairing-confirm-btn", "确认配对", t, |s| {
-                        s.confirm_pairing();
-                    }))
+                    .child(pill_primary_btn(
+                        "pairing-confirm-btn",
+                        "确认配对",
+                        t,
+                        |s| {
+                            s.confirm_pairing();
+                        },
+                    ))
                     .child(pill_secondary_btn(
                         "pairing-cancel-btn",
                         "拒绝",
@@ -3078,10 +3085,11 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
     right_col = right_col.child(action_row);
 
     // Compact paired devices list inside Share modal (Orca `Active links / RuntimeAccessGrantList`).
-    let mut grants_col = col()
-        .w_full()
-        .gap(4.0)
-        .child(settings_group_header("已授权设备", None, t));
+    let mut grants_col =
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(settings_group_header("已授权设备", None, t));
     if state.live_mode {
         if state.settings.devices.is_empty() {
             grants_col = grants_col.child(
@@ -3140,15 +3148,10 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 t,
                 |s| &mut s.settings.host_name_edit,
             ))
-            .child(pill_primary_btn(
-                "share-save-host-name",
-                "保存",
-                t,
-                |s| {
-                    s.save_host_name();
-                    s.settings.share_editing_name = false;
-                },
-            ))
+            .child(pill_primary_btn("share-save-host-name", "保存", t, |s| {
+                s.save_host_name();
+                s.settings.share_editing_name = false;
+            }))
     } else {
         row()
             .grow(1.0)
@@ -3315,7 +3318,10 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             format!("已连接中继：{}", rv.relay_url.as_deref().unwrap_or(""))
         }
         Some(rv) if rv.configured => {
-            format!("已配置中继（重连中）：{}", rv.relay_url.as_deref().unwrap_or(""))
+            format!(
+                "已配置中继（重连中）：{}",
+                rv.relay_url.as_deref().unwrap_or("")
+            )
         }
         _ => "未配置中继；前往「守护进程、中继与识别色」填写中继地址后可外网访问".into(),
     };
@@ -3492,9 +3498,7 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme) -> El {
     let current_perm = match state.settings.default_permission_mode {
         PermissionMode::FullAccess => PermissionMode::FullAccess,
         PermissionMode::AutoAcceptEdits => PermissionMode::AutoAcceptEdits,
-        PermissionMode::ApprovalRequired | PermissionMode::Auto => {
-            PermissionMode::ApprovalRequired
-        }
+        PermissionMode::ApprovalRequired | PermissionMode::Auto => PermissionMode::ApprovalRequired,
     };
     let perm_pill = build_inline_choice_pill(
         "general-permission-mode",
@@ -3545,7 +3549,11 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .radius(13.0)
                 .center()
                 .fill(t.field_bg)
-                .child(text("动态多标签").font(t.ty_caption).color(t.text_secondary)),
+                .child(
+                    text("动态多标签")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                ),
             t,
         ));
 
@@ -3661,7 +3669,11 @@ fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                 } else {
                     "离线 · 仅本地缓存"
                 },
-                if active_online { t.success } else { t.text_muted },
+                if active_online {
+                    t.success
+                } else {
+                    t.text_muted
+                },
                 t,
             ),
             t,
@@ -3801,9 +3813,7 @@ fn paired_device_row(
                         .gap(6.0)
                         .center_y()
                         .child(text(name).font(t.ty_ui_medium).color(t.text_primary))
-                        .children(online.then(|| {
-                            el().size(6.0, 6.0).radius(3.0).fill(t.success)
-                        })),
+                        .children(online.then(|| el().size(6.0, 6.0).radius(3.0).fill(t.success))),
                 )
                 .child(text(meta).font(t.ty_caption).color(t.text_muted)),
         )

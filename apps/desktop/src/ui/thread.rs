@@ -58,9 +58,7 @@ pub fn build_home_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .min_h(0.0)
         .a11y_hidden();
     drawer_spacer = if open {
-        drawer_spacer
-            .h_frac(state.terminal_drawer_frac)
-            .min_h(96.0)
+        drawer_spacer.h_frac(state.terminal_drawer_frac).min_h(96.0)
     } else {
         drawer_spacer.h(0.0)
     };
@@ -260,14 +258,12 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     }
     let host_picker = host_menu
         .separator()
-        .item(
-            MenuItem::new("添加远程主机…")
-                .icon(&icons::PLUS)
-                .on_select(|s: &mut DesktopState| {
-                    s.host_picker_open = false;
-                    s.open_add_remote_host_dialog(None);
-                }),
-        )
+        .item(MenuItem::new("添加远程主机…").icon(&icons::PLUS).on_select(
+            |s: &mut DesktopState| {
+                s.host_picker_open = false;
+                s.open_add_remote_host_dialog(None);
+            },
+        ))
         .item(
             MenuItem::new("管理远程主机与本机共享")
                 .icon(&icons::HOST_NODE)
@@ -381,7 +377,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     let editor = TextArea::new(&state.composer.edit)
         .plain()
         .label("新会话输入框")
-        .placeholder("想做什么？@ 文件，$ Skill，/ 命令")
+        .placeholder("想做什么？输入 @ 引用文件，/ 触发快捷命令")
         .auto_grow(2, 6)
         .width(None)
         .on_edit(|s: &mut DesktopState| &mut s.composer.edit)
@@ -628,18 +624,33 @@ fn build_main_layout_controls(state: &DesktopState, t: &PigcodeTheme) -> El {
 
 fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let active_thread = state.active_thread();
-    let title = active_thread.map(|th| th.title.as_str()).unwrap_or("showcase");
+    let title = active_thread
+        .map(|th| th.title.as_str())
+        .unwrap_or("showcase");
     let project_item = active_thread.and_then(|th| state.project_by_id(&th.project_id));
     let project_name = project_item
         .map(|p| p.name.as_str())
         .unwrap_or(state.selected_project_name.as_str());
-    let project_root = project_item
-        .and_then(|p| p.root_path.as_deref())
+    let worktree_root = active_thread.and_then(|th| {
+        let store_th = state
+            .store
+            .thread(&pigcode_protocol::ThreadId(th.id.clone()))?;
+        let wt_id = store_th.worktree_id.as_ref()?;
+        state
+            .store
+            .worktrees_for_project(&store_th.project_id)
+            .iter()
+            .find(|w| &w.id == wt_id)
+            .map(|w| w.cwd.as_deref().unwrap_or(w.path.as_str()))
+    });
+    let project_root = worktree_root
+        .or_else(|| project_item.and_then(|p| p.root_path.as_deref()))
         .unwrap_or("~/workspace/rust/pigcode");
     let host_name = active_thread
         .and_then(|th| state.host_meta(&th.host_id))
         .map(|h| h.name.as_str())
         .unwrap_or(state.selected_host_name.as_str());
+    let offline_host = state.active_thread_offline_host();
 
     // Legacy Electron `.panel-top` (`chat-view.tsx` + `thread-tabs.tsx` + `thread-details.tsx`):
     // Left: compact thread tab pill (`main` + optional subagent tabs); Right: `ThreadDetailsToggle`
@@ -803,8 +814,8 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             })
             .fill(Color::TRANSPARENT),
         );
-        let surface = popover::raised(&t.kit, details_body, 12.0)
-            .on_press(|_: &mut DesktopState| {});
+        let surface =
+            popover::raised(&t.kit, details_body, 12.0).on_press(|_: &mut DesktopState| {});
         layer.push(popover::anchored(
             &t.kit,
             surface,
@@ -826,70 +837,173 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .child(details_toggle)
         .child(build_main_layout_controls(state, t));
 
+    let offline_banner = offline_host.as_ref().map(|host| {
+        let hid = host.id.clone();
+        col()
+            .key("thread-offline-banner")
+            .w_full()
+            .fill(t.field_bg)
+            .child(
+                row()
+                    .w_full()
+                    .min_h(32.0)
+                    .px(16.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        el().size(6.0, 6.0)
+                            .radius(3.0)
+                            .fill(Color::TRANSPARENT)
+                            .border(1.0, t.text_muted),
+                    )
+                    .child(
+                        text(format!(
+                            "主机「{}」当前离线 · 仅可读缓存，重连后可继续发送",
+                            host.name
+                        ))
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                    )
+                    .child(
+                        el().key("thread-offline-retry-btn")
+                            .role("button")
+                            .h(22.0)
+                            .px(10.0)
+                            .radius(11.0)
+                            .center()
+                            .cursor(Cursor::Pointer)
+                            .fill(t.content_bg)
+                            .border(0.5, t.control_border)
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .on_press(move |s: &mut DesktopState| {
+                                s.reconnect_remote_host(&hid);
+                            })
+                            .child(text("立即重试").font(t.ty_small).color(t.text_primary)),
+                    ),
+            )
+            .child(hairline(t.hairline).w_full())
+    });
+
     let transcript = if state.live_mode {
         build_live_transcript(state, t)
     } else {
         build_sample_transcript(state, t)
     };
 
-    // Anchored approval or question card above the composer (always fully visible, zero shadow).
-    let pending_card = if state.live_mode {
-        state
-            .active_timeline()
-            .and_then(|tl| tl.first_pending_request())
-            .map(|req| build_live_pending_request_card(req, state, t))
+    let bottom_dock = if let Some(host) = &offline_host {
+        let hid = host.id.clone();
+        let readonly_capsule = row()
+            .key("composer_offline_readonly")
+            .w_full()
+            .min_h(40.0)
+            .px(14.0)
+            .py(6.0)
+            .gap(10.0)
+            .center_y()
+            .radius(20.0)
+            .fill(t.field_bg)
+            .border(0.5, t.hairline)
+            .child(
+                text("主机离线，重连后可继续发送")
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
+                    .grow(1.0)
+                    .truncate(),
+            )
+            .child(
+                el().key("composer-offline-retry-btn")
+                    .role("button")
+                    .h(24.0)
+                    .px(10.0)
+                    .radius(12.0)
+                    .center()
+                    .cursor(Cursor::Pointer)
+                    .fill(t.content_bg)
+                    .border(0.5, t.control_border)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.reconnect_remote_host(&hid);
+                    })
+                    .child(text("立即重试").font(t.ty_small).color(t.text_primary)),
+            );
+
+        col()
+            .key("thread-composer-dock")
+            .w_full()
+            .px(24.0)
+            .pb(12.0)
+            .gap(10.0)
+            .child(readonly_capsule)
     } else {
-        Some(build_approval_card(state, t))
+        // Anchored approval or question card above the composer (always fully visible, zero shadow).
+        let pending_card = if state.live_mode {
+            state
+                .active_timeline()
+                .and_then(|tl| tl.first_pending_request())
+                .map(|req| build_live_pending_request_card(req, state, t))
+        } else {
+            Some(build_approval_card(state, t))
+        };
+
+        // Single-line capsule composer pinned right above the bottom terminal drawer.
+        mount_composer_popup(state, t, layer);
+        let inline_editor = TextArea::new(&state.composer.edit)
+            .plain()
+            .label("会话输入框")
+            .placeholder("接着说…")
+            .auto_grow(1, 5)
+            .width(None)
+            .on_edit(|s: &mut DesktopState| &mut s.composer.edit)
+            .on_key(|s: &mut DesktopState, ev, _tx| s.handle_composer_key(ev))
+            .on_change(|s: &mut DesktopState, _tx| s.composer.sync_after_change())
+            .build(&t.kit)
+            .key("composer_input");
+
+        let capsule = row()
+            .key("composer_box")
+            .w_full()
+            .min_h(40.0)
+            .px(10.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(20.0)
+            .fill(t.content_bg)
+            .border(0.5, t.control_border)
+            .child(
+                el().key("composer-attach-btn")
+                    .role("button")
+                    .label("引用工作区文件")
+                    .size(24.0, 24.0)
+                    .radius(12.0)
+                    .center()
+                    .cursor(Cursor::Pointer)
+                    .fill(t.field_bg)
+                    .hover(t.selected)
+                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.trigger_composer_mention(tx);
+                    })
+                    .child(icon(&icons::PLUS, 13.0).color(t.text_secondary)),
+            )
+            .child(el().grow(1.0).shrink().min_w(0.0).child(inline_editor))
+            .child(build_agent_and_send_cluster(state, t, layer));
+
+        col()
+            .key("thread-composer-dock")
+            .w_full()
+            .px(24.0)
+            .pb(12.0)
+            .gap(10.0)
+            .children(pending_card)
+            .child(capsule)
     };
-
-    // Single-line capsule composer pinned right above the bottom terminal drawer.
-    mount_composer_popup(state, t, layer);
-    let inline_editor = TextArea::new(&state.composer.edit)
-        .plain()
-        .label("会话输入框")
-        .placeholder("接着说…")
-        .auto_grow(1, 5)
-        .width(None)
-        .on_edit(|s: &mut DesktopState| &mut s.composer.edit)
-        .on_key(|s: &mut DesktopState, ev, _tx| s.handle_composer_key(ev))
-        .on_change(|s: &mut DesktopState, _tx| s.composer.sync_after_change())
-        .build(&t.kit)
-        .key("composer_input");
-
-    let capsule = row()
-        .key("composer_box")
-        .w_full()
-        .min_h(40.0)
-        .px(10.0)
-        .py(6.0)
-        .gap(8.0)
-        .center_y()
-        .radius(20.0)
-        .fill(t.content_bg)
-        .border(0.5, t.control_border)
-        .child(
-            el().key("composer-attach-btn")
-                .role("button")
-                .label("添加附件")
-                .size(24.0, 24.0)
-                .radius(12.0)
-                .center()
-                .fill(t.field_bg)
-                .hover(t.selected)
-                .on_press(|s: &mut DesktopState| s.show_toast("输入 @ 可插入文件引用"))
-                .child(icon(&icons::PLUS, 13.0).color(t.text_secondary)),
-        )
-        .child(el().grow(1.0).shrink().min_w(0.0).child(inline_editor))
-        .child(build_agent_and_send_cluster(state, t, layer));
-
-    let bottom_dock = col()
-        .key("thread-composer-dock")
-        .w_full()
-        .px(24.0)
-        .pb(12.0)
-        .gap(10.0)
-        .children(pending_card)
-        .child(capsule);
 
     col()
         .key("active-thread-body")
@@ -900,6 +1014,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .min_h(0.0)
         .clip_rounded(0.0)
         .child(header)
+        .children(offline_banner)
         .child(transcript)
         .child(bottom_dock)
 }
@@ -926,25 +1041,22 @@ fn build_details_plan_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             let lead = match step.status {
                 PlanStepStatus::Completed => icon(&icons::CHECK, 12.0).color(t.success),
                 PlanStepStatus::InProgress => el().size(6.0, 6.0).radius(3.0).fill(t.warning),
-                PlanStepStatus::Pending | PlanStepStatus::Skipped => {
-                    el().size(6.0, 6.0).radius(3.0).fill(t.text_muted.alpha(0.5))
-                }
+                PlanStepStatus::Pending | PlanStepStatus::Skipped => el()
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(t.text_muted.alpha(0.5)),
             };
             section = section.child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(lead)
-                    .child(
-                        text(step.title.clone())
-                            .font(t.ty_caption)
-                            .color(if step.status == PlanStepStatus::InProgress {
-                                t.text_primary
-                            } else {
-                                t.text_secondary
-                            })
-                            .wrap(),
-                    ),
+                row().gap(6.0).center_y().child(lead).child(
+                    text(step.title.clone())
+                        .font(t.ty_caption)
+                        .color(if step.status == PlanStepStatus::InProgress {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        })
+                        .wrap(),
+                ),
             );
         }
         return section;
@@ -1009,7 +1121,11 @@ fn build_live_transcript(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .border(0.5, t.control_border)
                     .hover(t.hover)
                     .on_press(|s: &mut DesktopState| s.load_older_thread_events())
-                    .child(text("加载更早消息").font(t.ty_caption).color(t.text_secondary)),
+                    .child(
+                        text("加载更早消息")
+                            .font(t.ty_caption)
+                            .color(t.text_secondary),
+                    ),
             ),
         );
     }
@@ -1052,7 +1168,11 @@ fn build_live_transcript(state: &DesktopState, t: &PigcodeTheme) -> El {
                 text: thought,
                 streaming,
             } => {
-                let heading = if *streaming { "思考中…" } else { "思考过程" };
+                let heading = if *streaming {
+                    "思考中…"
+                } else {
+                    "思考过程"
+                };
                 let expanded = state.process_expanded || *streaming;
                 let chevron = if expanded {
                     &icons::CHEVRON_DOWN
@@ -1211,7 +1331,12 @@ fn build_live_transcript(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .radius(8.0)
                         .fill(t.field_bg)
                         .border(0.5, t.hairline)
-                        .child(text(message.clone()).font(t.ty_caption).color(col_accent).wrap()),
+                        .child(
+                            text(message.clone())
+                                .font(t.ty_caption)
+                                .color(col_accent)
+                                .wrap(),
+                        ),
                 );
             }
             TimelineItem::RunFailed { message } => {
@@ -1296,8 +1421,16 @@ fn build_live_transcript(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .color(t.text_primary)
                         .grow(1.0),
                 )
-                .child(text(format!("+{diff_added}")).font(t.ty_caption).color(t.success))
-                .child(text(format!("-{diff_removed}")).font(t.ty_caption).color(t.danger)),
+                .child(
+                    text(format!("+{diff_added}"))
+                        .font(t.ty_caption)
+                        .color(t.success),
+                )
+                .child(
+                    text(format!("-{diff_removed}"))
+                        .font(t.ty_caption)
+                        .color(t.danger),
+                ),
         );
     }
 
@@ -1632,15 +1765,22 @@ fn build_live_question_card(
                     .py(5.0)
                     .radius(8.0)
                     .fill(if is_sel { t.primary_bg } else { t.content_bg })
-                    .border(0.5, if is_sel { t.primary_bg } else { t.control_border })
+                    .border(
+                        0.5,
+                        if is_sel {
+                            t.primary_bg
+                        } else {
+                            t.control_border
+                        },
+                    )
                     .on_press(move |s: &mut DesktopState| {
                         s.toggle_question_option(&qid, &lbl, multi);
                     })
-                    .child(
-                        text(opt.label.clone())
-                            .font(t.ty_caption)
-                            .color(if is_sel { t.primary_fg } else { t.text_primary }),
-                    );
+                    .child(text(opt.label.clone()).font(t.ty_caption).color(if is_sel {
+                        t.primary_fg
+                    } else {
+                        t.text_primary
+                    }));
                 if !is_sel {
                     pill = pill.hover(t.hover);
                 }
@@ -1882,9 +2022,7 @@ fn build_approval_card(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .color(t.text_primary)
                         .grow(1.0),
                 )
-                .children(status_note.map(|(msg, col)| {
-                    text(msg).font(t.ty_caption).color(col)
-                })),
+                .children(status_note.map(|(msg, col)| text(msg).font(t.ty_caption).color(col))),
         )
         .child(
             row()
@@ -2021,24 +2159,26 @@ fn build_terminal_splitter_anchor(open: bool) -> El {
                     s.hovered_splitter = None;
                 }
             })
-            .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
-                Phase::Down => {
-                    s.active_splitter = Some(SplitterId::Terminal);
-                    s.terminal_drag_origin_frac = Some(s.terminal_drawer_frac);
-                }
-                Phase::Move => {
-                    let origin = s
-                        .terminal_drag_origin_frac
-                        .unwrap_or(s.terminal_drawer_frac);
-                    let total_h = s.main_col_height.max(360.0);
-                    s.set_terminal_frac(origin - d.dy / total_h);
-                    tx.instant();
-                }
-                Phase::Up => {
-                    s.active_splitter = None;
-                    s.terminal_drag_origin_frac = None;
-                }
-            })
+            .on_drag(
+                |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
+                    Phase::Down => {
+                        s.active_splitter = Some(SplitterId::Terminal);
+                        s.terminal_drag_origin_frac = Some(s.terminal_drawer_frac);
+                    }
+                    Phase::Move => {
+                        let origin = s
+                            .terminal_drag_origin_frac
+                            .unwrap_or(s.terminal_drawer_frac);
+                        let total_h = s.main_col_height.max(360.0);
+                        s.set_terminal_frac(origin - d.dy / total_h);
+                        tx.instant();
+                    }
+                    Phase::Up => {
+                        s.active_splitter = None;
+                        s.terminal_drag_origin_frac = None;
+                    }
+                },
+            )
             .on_double_press(|s: &mut DesktopState| {
                 s.set_terminal_frac(TERMINAL_DRAWER_DEFAULT_FRAC);
             });
@@ -2232,24 +2372,23 @@ fn build_composer_controls(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .child(
             el().key("new-composer-attach")
                 .role("button")
-                .label("添加附件")
+                .label("引用工作区文件")
                 .size(24.0, 24.0)
                 .radius(12.0)
                 .center()
+                .cursor(Cursor::Pointer)
                 .fill(t.field_bg)
                 .hover(t.selected)
-                .on_press(|s: &mut DesktopState| s.show_toast("输入 @ 引用文件，/ 触发快捷命令"))
+                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.trigger_composer_mention(tx);
+                })
                 .child(icon(&icons::PLUS, 13.0).color(t.text_secondary)),
         )
         .child(el().grow(1.0))
         .child(build_agent_and_send_cluster(state, t, layer))
 }
 
-fn build_agent_and_send_cluster(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
+fn build_agent_and_send_cluster(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let shield_color = match state.selected_permission_mode {
         PermissionMode::FullAccess => t.warning,
         PermissionMode::ApprovalRequired => t.success,
@@ -2343,12 +2482,15 @@ fn build_agent_and_send_cluster(
                             ""
                         };
                         menu = menu.item(
-                            MenuItem::new(format!("{} · {}", inst.display_name, model.display_name))
-                                .icon(&icons::BOT)
-                                .badge(badge)
-                                .on_select(move |s: &mut DesktopState| {
-                                    s.select_composer_agent(&iid, Some(mid.clone()));
-                                }),
+                            MenuItem::new(format!(
+                                "{} · {}",
+                                inst.display_name, model.display_name
+                            ))
+                            .icon(&icons::BOT)
+                            .badge(badge)
+                            .on_select(move |s: &mut DesktopState| {
+                                s.select_composer_agent(&iid, Some(mid.clone()));
+                            }),
                         );
                     }
                 }
@@ -2426,7 +2568,10 @@ fn mount_composer_popup(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
 
     let popup_items: Vec<PopupItem> = candidates
         .iter()
-        .map(|item| PopupItem::new(item.id.clone(), item.label.clone()).description(item.description.clone()))
+        .map(|item| {
+            PopupItem::new(item.id.clone(), item.label.clone())
+                .description(item.description.clone())
+        })
         .collect();
 
     PopupList::<DesktopState>::new("composer_popup", "composer_box")
@@ -2486,7 +2631,11 @@ fn mount_workdir_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .child(icon(&icons::FOLDER, 13.0).color(t.text_secondary))
         .child(
             text("项目文件夹")
-                .font(if root_selected { t.ty_ui_medium } else { t.ty_ui })
+                .font(if root_selected {
+                    t.ty_ui_medium
+                } else {
+                    t.ty_ui
+                })
                 .color(t.text_primary)
                 .grow(1.0),
         )
@@ -2497,7 +2646,9 @@ fn mount_workdir_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     body = body.child(root_row);
 
     if let Some(pid) = state.selected_project_id.as_deref() {
-        let wts = state.store.worktrees_for_project(&ProjectId(pid.to_owned()));
+        let wts = state
+            .store
+            .worktrees_for_project(&ProjectId(pid.to_owned()));
         if !wts.is_empty() {
             body = body.child(hairline(t.hairline).w_full()).child(
                 el().px(8.0)
@@ -2565,9 +2716,11 @@ fn mount_workdir_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         body = body
             .child(hairline(t.hairline).w_full())
             .child(
-                el().px(8.0)
-                    .pt(4.0)
-                    .child(text("新建隔离 Worktree").font(t.ty_small).color(t.text_muted)),
+                el().px(8.0).pt(4.0).child(
+                    text("新建隔离 Worktree")
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
             )
             .child(
                 row()
@@ -2617,8 +2770,7 @@ fn mount_workdir_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     layer.push(scrim("workdir-popover-scrim", |s: &mut DesktopState| {
         s.workdir_picker_open = false;
     }));
-    let surface = popover::raised(&t.kit, body, 10.0)
-        .on_press(|_: &mut DesktopState| {});
+    let surface = popover::raised(&t.kit, body, 10.0).on_press(|_: &mut DesktopState| {});
     layer.push(popover::anchored(
         &t.kit,
         surface,
@@ -2705,9 +2857,9 @@ fn mount_branch_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
                     }
                 })
                 .child(
-                    el().size(12.0, 12.0).center().children(
-                        current.then(|| icon(&icons::CHECK, 11.0).color(t.text_primary)),
-                    ),
+                    el().size(12.0, 12.0)
+                        .center()
+                        .children(current.then(|| icon(&icons::CHECK, 11.0).color(t.text_primary))),
                 )
                 .child(
                     text(branch.clone())
@@ -2716,9 +2868,7 @@ fn mount_branch_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
                         .truncate()
                         .grow(1.0),
                 )
-                .children(current.then(|| {
-                    text("当前").font(t.ty_small).color(t.text_muted)
-                }));
+                .children(current.then(|| text("当前").font(t.ty_small).color(t.text_muted)));
             if !current {
                 b_row = b_row.hover(t.hover);
             }
@@ -2780,8 +2930,7 @@ fn mount_branch_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
     layer.push(scrim("branch-popover-scrim", |s: &mut DesktopState| {
         s.branch_picker_open = false;
     }));
-    let surface = popover::raised(&t.kit, body, 10.0)
-        .on_press(|_: &mut DesktopState| {});
+    let surface = popover::raised(&t.kit, body, 10.0).on_press(|_: &mut DesktopState| {});
     layer.push(popover::anchored(
         &t.kit,
         surface,

@@ -219,6 +219,8 @@ pub struct ThreadDraftOptionsResult {
 pub struct ThreadCreateParams {
     pub command_id: CommandId,
     pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<WorktreeId>,
     pub instance_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,

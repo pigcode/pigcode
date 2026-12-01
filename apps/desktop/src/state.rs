@@ -1446,8 +1446,8 @@ impl DesktopState {
         } else {
             0.0
         };
-        let avail_max = (self.content_width - right_used - MAIN_MIN_W)
-            .clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+        let avail_max =
+            (self.content_width - right_used - MAIN_MIN_W).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
         self.sidebar_width = width.clamp(SIDEBAR_MIN_W, avail_max);
     }
 
@@ -1458,8 +1458,8 @@ impl DesktopState {
         } else {
             0.0
         };
-        let avail_max = (self.content_width - left_used - MAIN_MIN_W)
-            .clamp(WORKBENCH_MIN_W, WORKBENCH_MAX_W);
+        let avail_max =
+            (self.content_width - left_used - MAIN_MIN_W).clamp(WORKBENCH_MIN_W, WORKBENCH_MAX_W);
         self.workbench.width = width.clamp(WORKBENCH_MIN_W, avail_max);
     }
 
@@ -1691,8 +1691,10 @@ impl DesktopState {
         if let Some(cb) = self.wake_cb.clone() {
             drop(term.attach_live_pty(Some(&cwd), cb));
         }
-        self.bottom_terminals
-            .push(BottomTerminalTab { seq, terminal: term });
+        self.bottom_terminals.push(BottomTerminalTab {
+            seq,
+            terminal: term,
+        });
         self.active_bottom_terminal_seq = Some(seq);
         self.terminal_drawer_open = true;
         seq
@@ -1718,7 +1720,10 @@ impl DesktopState {
             let next = self
                 .bottom_terminals
                 .get(pos)
-                .or_else(|| pos.checked_sub(1).and_then(|i| self.bottom_terminals.get(i)))
+                .or_else(|| {
+                    pos.checked_sub(1)
+                        .and_then(|i| self.bottom_terminals.get(i))
+                })
                 .or_else(|| self.bottom_terminals.first());
             self.active_bottom_terminal_seq = next.map(|t| t.seq);
         }

@@ -1,7 +1,12 @@
 //! Desktop thread listing, draft options, idempotent creation, updates, subscriptions,
 //! and pure `seq`-paginated event timeline RPC handlers.
 
-use pigcode_protocol::domain::{CommandReceipt, HostEvent, RunId, ThreadId, ThreadSummary};
+use std::path::{Path, PathBuf};
+
+use pigcode_protocol::domain::{
+    CommandReceipt, HostEvent, ProjectSummary, RunId, ThreadId, ThreadSummary, WorktreeId,
+    WorktreeStatus,
+};
 use pigcode_protocol::methods::{
     self, ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsResult, ThreadEventsParams,
     ThreadEventsResult, ThreadListParams, ThreadListResult, ThreadSubscribeParams,
@@ -13,15 +18,19 @@ use serde_json::{Value, json};
 use tracing::debug;
 
 use crate::agents::StartRunRequest;
+use crate::git::{GitError, discover_external_worktrees, normalize_git_path};
 use crate::rpc::desktop::management::{collect_agent_instances, resolve_agent_instance};
 use crate::rpc::desktop::{
     CallContext, DesktopRpcInner, RpcResult, decode_optional_params, decode_required_params,
-    encode_result, map_scheduler_error, map_storage_error,
+    encode_result, map_git_error, map_scheduler_error, map_storage_error,
 };
 use crate::storage::{
-    NewThread, ReceiptLookup, ThreadEventsQuery, ThreadListQuery, ThreadPatch,
+    NewThread, NewWorktree, ReceiptLookup, ThreadEventsQuery, ThreadListQuery, ThreadPatch,
     compute_request_fingerprint,
 };
+
+/// Prefix assigned by RFC 02 §4.2 to read-only discovered external worktrees.
+const EXTERNAL_WORKTREE_ID_PREFIX: &str = "wt_external_";
 
 /// Maximum UTF-8 character count for an auto-derived thread title.
 const MAX_DERIVED_TITLE_CHARS: usize = 80;
@@ -91,6 +100,16 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
             "instanceId must not be empty",
         ));
     }
+    if parsed
+        .worktree_id
+        .as_ref()
+        .is_some_and(|w| w.0.trim().is_empty())
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "worktreeId must not be empty",
+        ));
+    }
     if parsed.text.trim().is_empty() {
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
@@ -142,6 +161,17 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
         ));
     }
 
+    let resolved_worktree = match parsed.worktree_id.clone() {
+        Some(worktree_id) => {
+            Some(resolve_thread_create_worktree(inner, &project, worktree_id).await?)
+        }
+        None => None,
+    };
+    let resolved_worktree_id = resolved_worktree.as_ref().map(|(id, _)| id.clone());
+    let should_bind_origin = resolved_worktree
+        .as_ref()
+        .is_some_and(|(_, bind_origin)| *bind_origin);
+
     let resolved_agent = resolve_agent_instance(inner, &parsed.instance_id)?;
     let title = derive_thread_title(&parsed.text);
     let plan_mode = parsed.plan_mode.unwrap_or(false);
@@ -153,7 +183,7 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
             id: None,
             project_id: project.id,
             parent_thread_id: None,
-            worktree_id: None,
+            worktree_id: resolved_worktree_id.clone(),
             title,
             default_agent_id: resolved_agent.agent_id.clone(),
             default_instance_id: Some(resolved_agent.instance_id.clone()),
@@ -191,6 +221,22 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
             return Err(map_scheduler_error(err));
         }
     };
+
+    if should_bind_origin
+        && let Some(wt_id) = resolved_worktree_id
+        && let Err(err) = inner
+            .deps
+            .storage
+            .set_worktree_origin_thread(wt_id.clone(), Some(created_thread.id.clone()))
+            .await
+    {
+        debug!(
+            worktree_id = %wt_id.0,
+            thread_id = %created_thread.id.0,
+            error = %err,
+            "best-effort update of worktree origin thread failed"
+        );
+    }
 
     let host_id = inner.host_id();
     let thread_summary = inner
@@ -473,4 +519,121 @@ fn derive_thread_title(text: &str) -> String {
     } else {
         truncated
     }
+}
+
+/// Validates and resolves an optional `worktreeId` passed to `thread.create`.
+///
+/// Returns `(worktree_id, should_bind_origin_thread)`. When the caller picks a read-only external
+/// Git worktree discovered via `worktree.list` (`wt_external_*`), this registers it in SQLite
+/// before creating the thread so foreign-key integrity and scheduler workspace resolution hold.
+async fn resolve_thread_create_worktree(
+    inner: &DesktopRpcInner,
+    project: &ProjectSummary,
+    worktree_id: WorktreeId,
+) -> Result<(WorktreeId, bool), RpcError> {
+    if let Some(wt) = inner
+        .deps
+        .storage
+        .get_worktree(worktree_id.clone())
+        .await
+        .map_err(map_storage_error)?
+    {
+        if wt.project_id != project.id {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                format!(
+                    "worktree `{}` does not belong to project `{}`",
+                    worktree_id.0, project.id.0
+                ),
+            ));
+        }
+        if wt.status != WorktreeStatus::Active {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                format!("worktree `{}` is deleted", worktree_id.0),
+            ));
+        }
+        return Ok((wt.id, !wt.external && wt.thread_id.is_none()));
+    }
+
+    if worktree_id.0.starts_with(EXTERNAL_WORKTREE_ID_PREFIX)
+        && let Some(root_path) = project.root_path.as_deref()
+    {
+        let existing = inner
+            .deps
+            .storage
+            .list_worktrees(project.id.clone(), false)
+            .await
+            .map_err(map_storage_error)?;
+        let known_paths: Vec<PathBuf> = existing.iter().map(|w| PathBuf::from(&w.path)).collect();
+        let discovered = match discover_external_worktrees(
+            &inner.deps.git_cli,
+            &project.id,
+            Path::new(root_path),
+            &known_paths,
+        )
+        .await
+        {
+            Ok(list) => list,
+            Err(GitError::NotAGitRepository { .. } | GitError::InvalidPath { .. }) => Vec::new(),
+            Err(err) => return Err(map_git_error(err)),
+        };
+
+        if let Some(ext) = discovered.into_iter().find(|d| d.id == worktree_id) {
+            let norm_path = normalize_git_path(&ext.path);
+            let norm_cwd = normalize_git_path(&ext.cwd);
+            let stored = match inner
+                .deps
+                .storage
+                .create_worktree(NewWorktree {
+                    id: Some(ext.id.clone()),
+                    project_id: project.id.clone(),
+                    thread_id: None,
+                    path: norm_path.clone(),
+                    branch: ext.branch,
+                    cwd: Some(norm_cwd),
+                    external: true,
+                    created_at: None,
+                })
+                .await
+            {
+                Ok(wt) => wt,
+                Err(_) => {
+                    // Handle concurrent registration of the same external worktree cleanly.
+                    match inner
+                        .deps
+                        .storage
+                        .get_worktree(ext.id.clone())
+                        .await
+                        .map_err(map_storage_error)?
+                    {
+                        Some(wt)
+                            if wt.project_id == project.id
+                                && wt.status == WorktreeStatus::Active =>
+                        {
+                            wt
+                        }
+                        _ => inner
+                            .deps
+                            .storage
+                            .get_active_worktree_by_path(project.id.clone(), norm_path)
+                            .await
+                            .map_err(map_storage_error)?
+                            .ok_or_else(|| {
+                                RpcError::new(
+                                    ErrorCode::NotFound,
+                                    format!("worktree not found: {}", worktree_id.0),
+                                )
+                            })?,
+                    }
+                }
+            };
+            return Ok((stored.id, false));
+        }
+    }
+
+    Err(RpcError::new(
+        ErrorCode::NotFound,
+        format!("worktree not found: {}", worktree_id.0),
+    ))
 }

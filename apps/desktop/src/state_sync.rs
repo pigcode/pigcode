@@ -8,7 +8,8 @@ use pigcode_protocol::pairing::DesktopPairPayload;
 use pigcode_protocol::{
     AgentInstanceOption, ApprovalDecision as ProtoApprovalDecision, CheckpointId,
     CheckpointPhase as ProtoCheckpointPhase, DeviceRole, HostEvent, HostId, PermissionMode,
-    ProjectId, QuestionAnswer, RunId, ThreadEventPayload, ThreadId, ThreadStatus, WorktreeStatus,
+    ProjectId, QuestionAnswer, RunId, ThreadEventPayload, ThreadId, ThreadStatus, WorktreeId,
+    WorktreeStatus,
 };
 use rune::KeyEvent;
 
@@ -139,11 +140,8 @@ impl DesktopState {
                 }
                 self.store.set_host_projects(&host_id, payload.projects);
                 self.store.set_host_threads(&host_id, payload.threads);
-                self.store.set_host_agents(
-                    &host_id,
-                    payload.agents,
-                    payload.default_instance_id,
-                );
+                self.store
+                    .set_host_agents(&host_id, payload.agents, payload.default_instance_id);
                 if let Some(slot) = self.store.host_slot_mut(&host_id) {
                     slot.relay_view = payload.relay_view;
                     slot.pairing_view = payload.pairing_view;
@@ -418,10 +416,7 @@ impl DesktopState {
                 }
                 self.sync_from_store();
                 if result.approved {
-                    let dev_name = result
-                        .device
-                        .as_ref()
-                        .map_or("新设备", |d| d.name.as_str());
+                    let dev_name = result.device.as_ref().map_or("新设备", |d| d.name.as_str());
                     self.show_toast(format!("已确认并配对设备「{dev_name}」"));
                 }
             }
@@ -441,7 +436,8 @@ impl DesktopState {
                 });
             }
             BridgeEvent::RemotePairingFailed(err) => {
-                self.settings.remote_pairing_banner = Some(RemotePairingBanner::Failed(err.clone()));
+                self.settings.remote_pairing_banner =
+                    Some(RemotePairingBanner::Failed(err.clone()));
                 self.show_toast(format!("远程主机配对失败: {err}"));
             }
             BridgeEvent::RemoteHostRemoved(host_id) => {
@@ -558,7 +554,11 @@ impl DesktopState {
 
         // 3. Threads sorted by updated_at descending -> assign monotonic `updated_rank`.
         let mut raw_threads: Vec<_> = self.store.threads().cloned().collect();
-        raw_threads.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.id.0.cmp(&b.id.0)));
+        raw_threads.sort_by(|a, b| {
+            a.updated_at
+                .cmp(&b.updated_at)
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
         self.threads = raw_threads
             .into_iter()
             .enumerate()
@@ -614,7 +614,9 @@ impl DesktopState {
             if let Some(sel) = self.settings.agents.get(self.settings.selected_agent_idx)
                 && self.settings.agent_binary_edit.text.is_empty()
             {
-                self.settings.agent_binary_edit.replace_text(&sel.binary_path);
+                self.settings
+                    .agent_binary_edit
+                    .replace_text(&sel.binary_path);
             }
             self.settings.devices = slot.devices;
             self.settings.relay_view = slot.relay_view.clone();
@@ -1039,9 +1041,44 @@ impl DesktopState {
         self.agent_picker_open = false;
     }
 
+    /// Returns the owning host metadata when viewing a thread whose Host is currently offline.
+    #[must_use]
+    pub fn active_thread_offline_host(&self) -> Option<HostUiMeta> {
+        let active = self.active_thread()?;
+        let host = self.host_meta(&active.host_id)?;
+        (!host.online).then(|| host.clone())
+    }
+
+    /// Inserts `@` at the caret to trigger the live workspace file mention popup from the `+` button.
+    pub fn trigger_composer_mention(&mut self, tx: &mut rune::Tx) {
+        if self.active_thread_offline_host().is_some() {
+            return;
+        }
+        let caret = self.composer.edit.focus.min(self.composer.edit.text.len());
+        let needs_space = caret > 0
+            && self.composer.edit.text.is_char_boundary(caret)
+            && self.composer.edit.text[..caret]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| {
+                    !ch.is_whitespace() && !matches!(ch, '，' | '。' | '：' | '（' | '(')
+                });
+        if needs_space {
+            self.composer.edit.insert(" @");
+        } else {
+            self.composer.edit.insert("@");
+        }
+        self.composer.popup_dismissed_at = None;
+        self.composer.sync_after_change();
+        tx.focus("composer_input", false);
+    }
+
     /// Handles a key event inside the Composer `TextArea`, automatically routing Enter submission
     /// to real `thread.create` / `run.start` RPCs in live mode while preserving M0 Gate 1 behavior.
     pub fn handle_composer_key(&mut self, ev: &KeyEvent) -> bool {
+        if self.active_thread_offline_host().is_some() {
+            return true;
+        }
         let before = self.composer.submit_count;
         let handled = self.composer.handle_key(ev);
         if self.composer.submit_count > before {
@@ -1057,6 +1094,10 @@ impl DesktopState {
     }
 
     pub(crate) fn submit_composer_live(&mut self) {
+        if let Some(host) = self.active_thread_offline_host() {
+            self.show_toast(format!("主机「{}」当前离线，重连后可继续发送", host.name));
+            return;
+        }
         if self.composer.is_composing() {
             self.composer.blocked_during_preedit += 1;
             return;
@@ -1081,6 +1122,12 @@ impl DesktopState {
                     .project_by_id(&project_id)
                     .map(|p| p.host_id.clone())
                     .unwrap_or_else(|| self.selected_host_id.clone());
+                if let Some(host) = self.host_meta(&host_id)
+                    && !host.online
+                {
+                    self.show_toast(format!("主机「{}」当前离线，重连后可继续发送", host.name));
+                    return;
+                }
                 let instance_id = self
                     .selected_instance_id
                     .clone()
@@ -1088,6 +1135,7 @@ impl DesktopState {
                 self.send_bridge(BridgeCommand::ThreadCreate {
                     host_id: HostId(host_id),
                     project_id: ProjectId(project_id),
+                    worktree_id: self.selected_worktree_id.clone().map(WorktreeId),
                     instance_id,
                     model_id: self.selected_model_id.clone(),
                     permission_mode: self.selected_permission_mode,
@@ -1100,6 +1148,12 @@ impl DesktopState {
                     self.show_toast("当前会话尚未就绪");
                     return;
                 };
+                if let Some(host) = self.host_meta(&th.host_id.0)
+                    && !host.online
+                {
+                    self.show_toast(format!("主机「{}」当前离线，重连后可继续发送", host.name));
+                    return;
+                }
                 self.send_bridge(BridgeCommand::RunStart {
                     host_id: th.host_id,
                     thread_id: th.id,
@@ -1615,10 +1669,8 @@ impl DesktopState {
 
     pub fn open_remove_remote_host_dialog(&mut self, host_id: String, host_name: String) {
         self.settings.default_host_menu_open = false;
-        self.settings.remote_host_dialog = Some(RemoteHostDialog::ConfirmRemove {
-            host_id,
-            host_name,
-        });
+        self.settings.remote_host_dialog =
+            Some(RemoteHostDialog::ConfirmRemove { host_id, host_name });
     }
 
     #[must_use]
@@ -1628,8 +1680,7 @@ impl DesktopState {
             || matches!(
                 self.settings.remote_pairing_banner,
                 Some(
-                    RemotePairingBanner::Connecting
-                        | RemotePairingBanner::AwaitingApproval { .. }
+                    RemotePairingBanner::Connecting | RemotePairingBanner::AwaitingApproval { .. }
                 )
             )
     }
@@ -1834,7 +1885,9 @@ impl DesktopState {
         let accent_hex = slot.effective_accent_hex(dark_slot, self.accent);
         let bg_hex = slot.effective_bg_hex(dark_slot);
         let fg_hex = slot.effective_fg_hex(dark_slot);
-        self.settings.appearance_accent_hex_edit.replace_text(&accent_hex);
+        self.settings
+            .appearance_accent_hex_edit
+            .replace_text(&accent_hex);
         self.settings.appearance_bg_hex_edit.replace_text(&bg_hex);
         self.settings.appearance_fg_hex_edit.replace_text(&fg_hex);
         self.settings
@@ -2041,7 +2094,11 @@ impl DesktopState {
     }
 
     /// Imports an exported `AppearanceConfig` JSON string (or single `ThemeSlotConfig` JSON).
-    pub fn import_appearance_theme_json(&mut self, raw: &str, dark_slot: bool) -> Result<(), String> {
+    pub fn import_appearance_theme_json(
+        &mut self,
+        raw: &str,
+        dark_slot: bool,
+    ) -> Result<(), String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("剪贴板为空，请先复制主题 JSON".into());
@@ -2307,7 +2364,10 @@ fn display_endpoint(raw: &str) -> String {
         .or_else(|| raw.trim().strip_prefix("https://"))
         .or_else(|| raw.trim().strip_prefix("http://"))
         .unwrap_or(raw.trim());
-    stripped.trim_end_matches("/ws").trim_end_matches('/').to_owned()
+    stripped
+        .trim_end_matches("/ws")
+        .trim_end_matches('/')
+        .to_owned()
 }
 
 fn is_loopback_endpoint(raw: &str) -> bool {
@@ -2317,10 +2377,7 @@ fn is_loopback_endpoint(raw: &str) -> bool {
     } else {
         ep.split(':').next().unwrap_or("")
     };
-    host == "localhost"
-        || host == "::1"
-        || host == "0.0.0.0"
-        || host.starts_with("127.")
+    host == "localhost" || host == "::1" || host == "0.0.0.0" || host.starts_with("127.")
 }
 
 /// Human-readable Chinese label for [`PermissionMode`].

@@ -1763,6 +1763,7 @@ async fn desktop_rpc_projects_worktrees_and_checkpoints_full_lifecycle() {
             serde_json::to_value(ThreadCreateParams {
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: added.project.id.clone(),
+                worktree_id: None,
                 instance_id: "mock".to_owned(),
                 model_id: Some("mock-sonnet".to_owned()),
                 permission_mode: PermissionMode::FullAccess,
@@ -1994,6 +1995,7 @@ async fn desktop_rpc_projects_worktrees_and_checkpoints_full_lifecycle() {
             serde_json::to_value(ThreadCreateParams {
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: hist_proj.project.id.clone(),
+                worktree_id: None,
                 instance_id: "mock".to_owned(),
                 model_id: None,
                 permission_mode: PermissionMode::FullAccess,
@@ -2283,6 +2285,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
     let create_params = ThreadCreateParams {
         command_id: cmd_create.clone(),
         project_id: proj.project.id.clone(),
+        worktree_id: None,
         instance_id: "mock-work".to_owned(),
         model_id: None,
         permission_mode: PermissionMode::ApprovalRequired,
@@ -3097,6 +3100,7 @@ async fn desktop_rpc_ready_session_over_lan_noise_pushes_unredacted_notification
             serde_json::to_value(ThreadCreateParams {
                 command_id: CommandId(Uuid::new_v4().to_string()),
                 project_id: ProjectId(proj_id),
+                worktree_id: None,
                 instance_id: "mock".to_owned(),
                 model_id: None,
                 permission_mode: PermissionMode::FullAccess,
@@ -3191,4 +3195,250 @@ async fn desktop_rpc_ready_session_over_lan_noise_pushes_unredacted_notification
     transport.shutdown(None).await;
     scheduler.shutdown().await;
     storage.shutdown().await.expect("shutdown db");
+}
+
+#[tokio::test]
+async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
+    let repo_dir = init_temp_git_repo();
+    let other_repo_dir = init_temp_git_repo();
+    let fixture = build_test_host_fixture().await;
+    let dispatcher = &fixture.dispatcher;
+
+    let proj_a: ProjectAddResult = call_ok(
+        dispatcher,
+        desktop_only::PROJECT_ADD,
+        Some(
+            serde_json::to_value(ProjectAddParams {
+                root_path: repo_dir.path().to_string_lossy().into_owned(),
+                name: Some("Repo A".to_owned()),
+            })
+            .expect("params"),
+        ),
+    )
+    .await;
+    let proj_b: ProjectAddResult = call_ok(
+        dispatcher,
+        desktop_only::PROJECT_ADD,
+        Some(
+            serde_json::to_value(ProjectAddParams {
+                root_path: other_repo_dir.path().to_string_lossy().into_owned(),
+                name: Some("Repo B".to_owned()),
+            })
+            .expect("params"),
+        ),
+    )
+    .await;
+
+    // 1. Managed worktree created before thread exists -> thread.create binds worktree_id & origin thread.
+    let managed: WorktreeCreateResult = call_ok(
+        dispatcher,
+        desktop_only::WORKTREE_CREATE,
+        Some(
+            serde_json::to_value(WorktreeCreateParams {
+                project_id: proj_a.project.id.clone(),
+                branch: "feat/precreated-wt".to_owned(),
+                base_ref: Some("HEAD".to_owned()),
+                thread_id: None,
+            })
+            .expect("params"),
+        ),
+    )
+    .await;
+    assert!(managed.worktree.thread_id.is_none());
+
+    let th_managed: ThreadCreateResult = call_ok(
+        dispatcher,
+        shared::THREAD_CREATE,
+        Some(
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId(Uuid::new_v4().to_string()),
+                project_id: proj_a.project.id.clone(),
+                worktree_id: Some(managed.worktree.id.clone()),
+                instance_id: "mock".to_owned(),
+                model_id: None,
+                permission_mode: PermissionMode::FullAccess,
+                plan_mode: Some(false),
+                text: "Run inside managed worktree".to_owned(),
+            })
+            .expect("params"),
+        ),
+    )
+    .await;
+    assert_eq!(
+        th_managed.thread.worktree_id,
+        Some(managed.worktree.id.clone())
+    );
+    let _ = fixture.scheduler.wait_for_run(&th_managed.run_id).await;
+
+    let stored_wt = fixture
+        .storage
+        .get_worktree(managed.worktree.id.clone())
+        .await
+        .expect("get worktree")
+        .expect("worktree row");
+    assert_eq!(stored_wt.thread_id, Some(th_managed.thread.id.clone()));
+
+    // 2. External worktree discovered via worktree.list -> thread.create registers & binds it cleanly.
+    let ext_parent = TempDir::new().expect("ext parent");
+    let ext_path = ext_parent.path().join("ext-checkout");
+    run_git(
+        repo_dir.path(),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "ext/thread-create",
+            ext_path.to_str().expect("ext path"),
+            "HEAD",
+        ],
+    );
+    let wt_list: WorktreeListResult = call_ok(
+        dispatcher,
+        desktop_only::WORKTREE_LIST,
+        Some(
+            serde_json::to_value(WorktreeListParams {
+                project_id: proj_a.project.id.clone(),
+            })
+            .expect("params"),
+        ),
+    )
+    .await;
+    let ext_wt = wt_list
+        .worktrees
+        .iter()
+        .find(|w| w.external)
+        .expect("external worktree discovered");
+
+    let th_ext: ThreadCreateResult = call_ok(
+        dispatcher,
+        shared::THREAD_CREATE,
+        Some(
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId(Uuid::new_v4().to_string()),
+                project_id: proj_a.project.id.clone(),
+                worktree_id: Some(ext_wt.id.clone()),
+                instance_id: "mock".to_owned(),
+                model_id: None,
+                permission_mode: PermissionMode::FullAccess,
+                plan_mode: Some(false),
+                text: "Run inside external worktree".to_owned(),
+            })
+            .expect("params"),
+        ),
+    )
+    .await;
+    assert_eq!(th_ext.thread.worktree_id, Some(ext_wt.id.clone()));
+    let _ = fixture.scheduler.wait_for_run(&th_ext.run_id).await;
+
+    // 3. Reject empty, unknown, cross-project, and deleted worktree IDs.
+    let empty_err = call_err(
+        dispatcher,
+        shared::THREAD_CREATE,
+        Some(
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId(Uuid::new_v4().to_string()),
+                project_id: proj_a.project.id.clone(),
+                worktree_id: Some(WorktreeId("   ".to_owned())),
+                instance_id: "mock".to_owned(),
+                model_id: None,
+                permission_mode: PermissionMode::FullAccess,
+                plan_mode: Some(false),
+                text: "bad empty worktree".to_owned(),
+            })
+            .expect("params"),
+        ),
+    )
+    .await;
+    assert_eq!(empty_err, ErrorCode::InvalidParams);
+
+    let missing_err = call_err(
+        dispatcher,
+        shared::THREAD_CREATE,
+        Some(
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId(Uuid::new_v4().to_string()),
+                project_id: proj_a.project.id.clone(),
+                worktree_id: Some(WorktreeId("wt_does_not_exist".to_owned())),
+                instance_id: "mock".to_owned(),
+                model_id: None,
+                permission_mode: PermissionMode::FullAccess,
+                plan_mode: Some(false),
+                text: "bad missing worktree".to_owned(),
+            })
+            .expect("params"),
+        ),
+    )
+    .await;
+    assert_eq!(missing_err, ErrorCode::NotFound);
+
+    let wrong_proj_err = call_err(
+        dispatcher,
+        shared::THREAD_CREATE,
+        Some(
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId(Uuid::new_v4().to_string()),
+                project_id: proj_b.project.id.clone(),
+                worktree_id: Some(managed.worktree.id.clone()),
+                instance_id: "mock".to_owned(),
+                model_id: None,
+                permission_mode: PermissionMode::FullAccess,
+                plan_mode: Some(false),
+                text: "bad cross-project worktree".to_owned(),
+            })
+            .expect("params"),
+        ),
+    )
+    .await;
+    assert_eq!(wrong_proj_err, ErrorCode::InvalidParams);
+
+    let disposable: WorktreeCreateResult = call_ok(
+        dispatcher,
+        desktop_only::WORKTREE_CREATE,
+        Some(
+            serde_json::to_value(WorktreeCreateParams {
+                project_id: proj_a.project.id.clone(),
+                branch: "feat/to-delete".to_owned(),
+                base_ref: Some("HEAD".to_owned()),
+                thread_id: None,
+            })
+            .expect("params"),
+        ),
+    )
+    .await;
+    let _: WorktreeRemoveResult = call_ok(
+        dispatcher,
+        desktop_only::WORKTREE_REMOVE,
+        Some(
+            serde_json::to_value(WorktreeRemoveParams {
+                worktree_id: disposable.worktree.id.clone(),
+                force: true,
+            })
+            .expect("params"),
+        ),
+    )
+    .await;
+    let deleted_err = call_err(
+        dispatcher,
+        shared::THREAD_CREATE,
+        Some(
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId(Uuid::new_v4().to_string()),
+                project_id: proj_a.project.id.clone(),
+                worktree_id: Some(disposable.worktree.id.clone()),
+                instance_id: "mock".to_owned(),
+                model_id: None,
+                permission_mode: PermissionMode::FullAccess,
+                plan_mode: Some(false),
+                text: "bad deleted worktree".to_owned(),
+            })
+            .expect("params"),
+        ),
+    )
+    .await;
+    assert_eq!(deleted_err, ErrorCode::Conflict);
+
+    fixture.dispatcher.shutdown();
+    fixture.transport.shutdown(None).await;
+    fixture.scheduler.shutdown().await;
+    fixture.storage.shutdown().await.expect("shutdown db");
 }

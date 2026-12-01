@@ -573,7 +573,11 @@ impl AppearanceConfig {
     }
 
     pub fn slot_mut(&mut self, dark: bool) -> &mut ThemeSlotConfig {
-        if dark { &mut self.dark } else { &mut self.light }
+        if dark {
+            &mut self.dark
+        } else {
+            &mut self.light
+        }
     }
 }
 
@@ -717,9 +721,8 @@ impl PigcodeTheme {
         let primary_bg = hex_rgb(accent_rgb.0, accent_rgb.1, accent_rgb.2);
         let primary_fg = readable_fg_for(accent_rgb.0, accent_rgb.1, accent_rgb.2);
 
-        let is_default_surfaces = slot.preset_id == "pigcode"
-            && slot.bg_hex.is_none()
-            && slot.fg_hex.is_none();
+        let is_default_surfaces =
+            slot.preset_id == "pigcode" && slot.bg_hex.is_none() && slot.fg_hex.is_none();
         let cf = contrast_factor(appearance.contrast);
 
         let mut kit = Kit::from_palette_focus(

@@ -190,7 +190,11 @@ impl ComposerState {
         }
 
         // Do not trigger inside an existing pill.
-        if self.edit.pills().any(|(r, _)| r.start <= trigger_pos && trigger_pos < r.end) {
+        if self
+            .edit
+            .pills()
+            .any(|(r, _)| r.start <= trigger_pos && trigger_pos < r.end)
+        {
             return None;
         }
 
@@ -418,4 +422,3 @@ impl ComposerState {
         }
     }
 }
-

@@ -273,8 +273,12 @@ impl RemoteRpcSession {
         let verification_code = transport.verification_code().to_owned();
 
         // Stage 2: proof (`device.confirm`)
-        send_encrypted_control(&mut ws, &mut transport, &HandshakeControlFrame::DeviceConfirm)
-            .await?;
+        send_encrypted_control(
+            &mut ws,
+            &mut transport,
+            &HandshakeControlFrame::DeviceConfirm,
+        )
+        .await?;
 
         let mut ctrl_reassembler = FrameReassembler::new(MAX_HANDSHAKE_CONTROL_BYTES);
         let check_frame =
@@ -501,9 +505,11 @@ async fn dial_best_route(
                     .await
                     .map_err(|e| RemoteClientError::WebSocket(e.to_string()))?;
 
-                let reply_raw =
-                    recv_text_with_timeout(&mut ws, Duration::from_secs(HANDSHAKE_STEP_TIMEOUT_SECS))
-                        .await?;
+                let reply_raw = recv_text_with_timeout(
+                    &mut ws,
+                    Duration::from_secs(HANDSHAKE_STEP_TIMEOUT_SECS),
+                )
+                .await?;
                 let reply: RelayControlFrame = serde_json::from_str(&reply_raw)?;
                 match reply {
                     RelayControlFrame::Result {
@@ -555,7 +561,8 @@ fn check_msg1_revocation(msg1_plain: &[u8]) -> Result<(), RemoteClientError> {
     if msg1_plain.is_empty() {
         return Ok(());
     }
-    if let Ok(NoiseMsg1Payload::DeviceRevoked) = serde_json::from_slice::<NoiseMsg1Payload>(msg1_plain)
+    if let Ok(NoiseMsg1Payload::DeviceRevoked) =
+        serde_json::from_slice::<NoiseMsg1Payload>(msg1_plain)
     {
         return Err(RemoteClientError::DeviceRevoked);
     }

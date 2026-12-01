@@ -4,7 +4,9 @@
 //! - Drag-resizable left icon rail (`48px` collapsed icon-only with hover Tooltip <-> `176px` expanded).
 //! - Primary rail currently carries ONLY **首页** (top) and **设置** (pinned to bottom).
 
-use rune::{Color, Cursor, Cx, Drag, El, Icon, Phase, Tx, col, el, icon, row, text};
+use rune::{
+    Color, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Mods, Phase, Tx, col, el, icon, row, text,
+};
 use rune_kit::{Menu, MenuEntry, MenuItem, Placement, Tooltip, TooltipAppearance, WindowTitlebar};
 
 use crate::state::{
@@ -110,11 +112,7 @@ pub fn build_topbar(
 }
 
 /// Windows / Linux cascading application menu (`Menu` + `MenuItem::submenu`).
-pub fn build_windows_app_menu(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
+pub fn build_windows_app_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let mut hamburger = el()
         .key("win-app-menu-btn")
         .role("button")
@@ -146,49 +144,65 @@ pub fn build_windows_app_menu(
         hamburger = hamburger.hover(t.hover).press(t.selected);
     }
 
+    let send_edit_cmd = |tx: &mut Tx, ch: char, shift: bool| {
+        tx.send_key(KeyEvent {
+            key: Key::Command(ch),
+            mods: Mods {
+                cmd: true,
+                ctrl: cfg!(not(target_os = "macos")),
+                shift,
+                ..Mods::default()
+            },
+        });
+    };
+
     let file_sub = vec![
+        MenuEntry::item(MenuItem::new("新建会话").shortcut("Ctrl+N").on_select_tx(
+            |s: &mut DesktopState, tx| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                s.open_new_thread(tx);
+            },
+        )),
         MenuEntry::item(
-            MenuItem::new("新建会话")
-                .shortcut("Ctrl+N")
-                .on_select_tx(|s: &mut DesktopState, tx| {
-                    s.app_menu.open = false;
-                    s.open_new_thread(tx);
-                }),
-        ),
-        MenuEntry::item(MenuItem::new("添加项目…").on_select(|s: &mut DesktopState| {
-            s.app_menu.open = false;
-            s.show_toast("将在 M2 接入原生文件夹选择器");
-        })),
-        MenuEntry::Separator,
-        MenuEntry::item(
-            MenuItem::new("设置")
-                .shortcut("Ctrl+,")
-                .on_select(|s: &mut DesktopState| {
-                    s.app_menu.open = false;
-                    s.open_settings(SettingsSection::Agents);
-                }),
+            MenuItem::new("添加项目…").on_select(|s: &mut DesktopState| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                s.pick_and_add_project();
+            }),
         ),
         MenuEntry::Separator,
-        MenuEntry::item(MenuItem::new("退出").shortcut("Alt+F4").on_select(|s: &mut DesktopState| {
-            s.app_menu.open = false;
-            s.show_toast("请通过窗口关闭按钮退出");
-        })),
+        MenuEntry::item(MenuItem::new("设置").shortcut("Ctrl+,").on_select(
+            |s: &mut DesktopState| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                s.open_settings(SettingsSection::General);
+            },
+        )),
+        MenuEntry::Separator,
+        MenuEntry::item(MenuItem::new("退出").shortcut("Alt+F4").on_select_tx(
+            |s: &mut DesktopState, tx: &mut Tx| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                tx.quit();
+            },
+        )),
     ];
 
     let view_sub = vec![
-        MenuEntry::item(
-            MenuItem::new("命令面板")
-                .shortcut("Ctrl+K")
-                .on_select_tx(|s: &mut DesktopState, tx| {
-                    s.app_menu.open = false;
-                    s.open_command_palette(tx);
-                }),
-        ),
+        MenuEntry::item(MenuItem::new("命令面板").shortcut("Ctrl+K").on_select_tx(
+            |s: &mut DesktopState, tx| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                s.open_command_palette(tx);
+            },
+        )),
         MenuEntry::item(
             MenuItem::new("切换侧栏")
                 .shortcut("Ctrl+Shift+B")
                 .on_select(|s: &mut DesktopState| {
                     s.app_menu.open = false;
+                    s.app_menu.submenu = None;
                     s.sidebar_open = !s.sidebar_open;
                 }),
         ),
@@ -197,43 +211,115 @@ pub fn build_windows_app_menu(
                 .shortcut("Ctrl+Shift+R")
                 .on_select(|s: &mut DesktopState| {
                     s.app_menu.open = false;
+                    s.app_menu.submenu = None;
                     s.toggle_workbench();
                 }),
         ),
-        MenuEntry::item(
-            MenuItem::new("切换底部终端")
-                .shortcut("Ctrl+J")
-                .on_select(|s: &mut DesktopState| {
-                    s.app_menu.open = false;
-                    s.toggle_terminal_drawer();
-                }),
-        ),
+        MenuEntry::item(MenuItem::new("切换底部终端").shortcut("Ctrl+J").on_select(
+            |s: &mut DesktopState| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                s.toggle_terminal_drawer();
+            },
+        )),
     ];
 
     let edit_sub = vec![
-        MenuEntry::item(MenuItem::new("撤销").shortcut("Ctrl+Z")),
-        MenuEntry::item(MenuItem::new("重做").shortcut("Ctrl+Y")),
+        MenuEntry::item(MenuItem::new("撤销").shortcut("Ctrl+Z").on_select_tx(
+            move |s: &mut DesktopState, tx: &mut Tx| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                send_edit_cmd(tx, 'z', false);
+            },
+        )),
+        MenuEntry::item(MenuItem::new("重做").shortcut("Ctrl+Y").on_select_tx(
+            move |s: &mut DesktopState, tx: &mut Tx| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                send_edit_cmd(tx, 'z', true);
+            },
+        )),
         MenuEntry::Separator,
-        MenuEntry::item(MenuItem::new("复制").shortcut("Ctrl+C")),
-        MenuEntry::item(MenuItem::new("粘贴").shortcut("Ctrl+V")),
+        MenuEntry::item(MenuItem::new("剪切").shortcut("Ctrl+X").on_select_tx(
+            move |s: &mut DesktopState, tx: &mut Tx| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                send_edit_cmd(tx, 'x', false);
+            },
+        )),
+        MenuEntry::item(MenuItem::new("复制").shortcut("Ctrl+C").on_select_tx(
+            move |s: &mut DesktopState, tx: &mut Tx| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                send_edit_cmd(tx, 'c', false);
+            },
+        )),
+        MenuEntry::item(MenuItem::new("粘贴").shortcut("Ctrl+V").on_select_tx(
+            move |s: &mut DesktopState, tx: &mut Tx| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                send_edit_cmd(tx, 'v', false);
+            },
+        )),
+        MenuEntry::item(MenuItem::new("全选").shortcut("Ctrl+A").on_select_tx(
+            move |s: &mut DesktopState, tx: &mut Tx| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                send_edit_cmd(tx, 'a', false);
+            },
+        )),
     ];
 
     let window_sub = vec![
-        MenuEntry::item(MenuItem::new("最小化").on_select(|s: &mut DesktopState| {
-            s.app_menu.open = false;
-            s.show_toast("请使用右上角窗口标题栏按钮最小化");
-        })),
-        MenuEntry::item(MenuItem::new("重置侧栏宽度").on_select(|s: &mut DesktopState| {
-            s.app_menu.open = false;
-            s.rail_width = RAIL_COLLAPSED_W;
-        })),
+        MenuEntry::item(MenuItem::new("最小化").on_select_tx(
+            |s: &mut DesktopState, tx: &mut Tx| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                tx.minimize();
+            },
+        )),
+        MenuEntry::item(MenuItem::new("切换最大化").on_select_tx(
+            |s: &mut DesktopState, tx: &mut Tx| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                tx.toggle_maximized();
+            },
+        )),
+        MenuEntry::item(MenuItem::new("切换全屏").on_select_tx(
+            |s: &mut DesktopState, tx: &mut Tx| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                tx.toggle_full_screen();
+            },
+        )),
+        MenuEntry::Separator,
+        MenuEntry::item(
+            MenuItem::new("重置侧栏宽度").on_select(|s: &mut DesktopState| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                s.rail_width = RAIL_COLLAPSED_W;
+            }),
+        ),
     ];
 
     let help_sub = vec![
-        MenuEntry::item(MenuItem::new("关于 Pigcode").on_select(|s: &mut DesktopState| {
-            s.app_menu.open = false;
-            s.show_toast("Pigcode Desktop · Rust + Rune");
-        })),
+        MenuEntry::item(
+            MenuItem::new("命令面板与快捷键")
+                .shortcut("Ctrl+K")
+                .on_select_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.app_menu.open = false;
+                    s.app_menu.submenu = None;
+                    s.open_command_palette(tx);
+                }),
+        ),
+        MenuEntry::Separator,
+        MenuEntry::item(
+            MenuItem::new("关于 Pigcode").on_select(|s: &mut DesktopState| {
+                s.app_menu.open = false;
+                s.app_menu.submenu = None;
+                s.show_toast("Pigcode Desktop · Rust + Rune");
+            }),
+        ),
     ];
 
     Menu::new("win-app-menu")
@@ -269,7 +355,10 @@ pub fn build_windows_app_menu(
         )
         .item(
             MenuItem::new("窗口")
-                .submenu(window_sub, state.app_menu.submenu == Some(AppSubmenu::Window))
+                .submenu(
+                    window_sub,
+                    state.app_menu.submenu == Some(AppSubmenu::Window),
+                )
                 .submenu_min_width(180.0)
                 .on_submenu(|s: &mut DesktopState, open| {
                     s.app_menu.submenu = if open { Some(AppSubmenu::Window) } else { None };
@@ -330,20 +419,22 @@ pub fn build_icon_rail(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .hit()
         .fill(Color::TRANSPARENT)
         .cursor(Cursor::ResizeEw)
-        .on_drag(|s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
-            Phase::Down => {
-                s.rail_drag_origin_w = Some(s.rail_width);
-                s.rail_hovered = None;
-            }
-            Phase::Move => {
-                let origin = s.rail_drag_origin_w.unwrap_or(s.rail_width);
-                s.rail_width = (origin + d.dx).clamp(RAIL_COLLAPSED_W, RAIL_EXPANDED_W + 16.0);
-                tx.instant();
-            }
-            Phase::Up => {
-                s.snap_rail_after_drag();
-            }
-        })
+        .on_drag(
+            |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
+                Phase::Down => {
+                    s.rail_drag_origin_w = Some(s.rail_width);
+                    s.rail_hovered = None;
+                }
+                Phase::Move => {
+                    let origin = s.rail_drag_origin_w.unwrap_or(s.rail_width);
+                    s.rail_width = (origin + d.dx).clamp(RAIL_COLLAPSED_W, RAIL_EXPANDED_W + 16.0);
+                    tx.instant();
+                }
+                Phase::Up => {
+                    s.snap_rail_after_drag();
+                }
+            },
+        )
         .on_double_press(|s: &mut DesktopState| {
             s.rail_width = if s.rail_is_expanded() {
                 RAIL_COLLAPSED_W
@@ -419,20 +510,15 @@ fn rail_nav_item(
     });
 
     if expanded {
-        btn = btn
-            .w_full()
-            .px(8.0)
-            .gap(10.0)
-            .child(glyph_el)
-            .child(
-                text(title)
-                    .font(if active { t.ty_ui_medium } else { t.ty_ui })
-                    .color(if active {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    }),
-            );
+        btn = btn.w_full().px(8.0).gap(10.0).child(glyph_el).child(
+            text(title)
+                .font(if active { t.ty_ui_medium } else { t.ty_ui })
+                .color(if active {
+                    t.text_primary
+                } else {
+                    t.text_secondary
+                }),
+        );
         btn
     } else {
         btn = btn.w(32.0).justify_center().child(glyph_el);

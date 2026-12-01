@@ -2904,6 +2904,16 @@
         },
         "text": {
           "type": "string"
+        },
+        "worktreeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorktreeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [

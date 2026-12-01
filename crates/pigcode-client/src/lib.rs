@@ -527,11 +527,7 @@ impl ClientStore {
             self.project_hosts.entry(pid).or_insert(hid);
         }
         for th in snap.threads {
-            if self
-                .host_slots
-                .get(&th.host_id.0)
-                .is_some_and(|s| s.online)
-            {
+            if self.host_slots.get(&th.host_id.0).is_some_and(|s| s.online) {
                 continue;
             }
             self.threads.entry(th.id.0.clone()).or_insert(th);
@@ -766,7 +762,10 @@ mod tests {
         let tl = store.timeline(&thread_id).expect("timeline");
         assert!(tl.first_pending_request().is_none());
         assert!(tl.streaming_text.is_empty());
-        assert_eq!(store.thread(&thread_id).unwrap().status, ThreadStatus::Running);
+        assert_eq!(
+            store.thread(&thread_id).unwrap().status,
+            ThreadStatus::Running
+        );
     }
 
     #[test]
@@ -806,7 +805,9 @@ mod tests {
 
         let mut restored = ClientStore::new();
         restored.load_offline_snapshot(snap);
-        let slot = restored.host_slot(&remote_id).expect("restored remote slot");
+        let slot = restored
+            .host_slot(&remote_id)
+            .expect("restored remote slot");
         assert!(!slot.online);
         assert_eq!(slot.channel, HostChannel::OfflineCache);
         assert_eq!(

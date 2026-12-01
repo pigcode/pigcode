@@ -102,7 +102,11 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
             (
                 "新建会话",
                 "回到空白引导页并开始新任务",
-                if cfg!(target_os = "macos") { "⌘N" } else { "Ctrl N" },
+                if cfg!(target_os = "macos") {
+                    "⌘N"
+                } else {
+                    "Ctrl N"
+                },
                 &icons::PENCIL,
                 PaletteAction::NewThread,
             ),
@@ -123,21 +127,33 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
             (
                 "打开改动（Diff）标签页",
                 "在右侧工作台查看当前工作区的统一 / 分栏差异",
-                if cfg!(target_os = "macos") { "⇧⌘R" } else { "Ctrl Shift R" },
+                if cfg!(target_os = "macos") {
+                    "⇧⌘R"
+                } else {
+                    "Ctrl Shift R"
+                },
                 &icons::DIFF_PM,
                 PaletteAction::OpenDiff,
             ),
             (
                 "切换底部终端抽屉",
                 "显示或收起嵌入式 GPU PTY 终端",
-                if cfg!(target_os = "macos") { "⌘J" } else { "Ctrl J" },
+                if cfg!(target_os = "macos") {
+                    "⌘J"
+                } else {
+                    "Ctrl J"
+                },
                 &icons::TERMINAL,
                 PaletteAction::ToggleTerminal,
             ),
             (
                 "打开 Agent 设置",
                 "管理本机与远程主机上的代码 Agent 与模型",
-                if cfg!(target_os = "macos") { "⌘," } else { "Ctrl ," },
+                if cfg!(target_os = "macos") {
+                    "⌘,"
+                } else {
+                    "Ctrl ,"
+                },
                 &icons::SETTINGS,
                 PaletteAction::OpenSettings,
             ),
@@ -150,9 +166,7 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
             ),
         ];
         for (title, sub, sc, glyph, action) in commands {
-            if q.is_empty()
-                || title.to_lowercase().contains(&q)
-                || sub.to_lowercase().contains(&q)
+            if q.is_empty() || title.to_lowercase().contains(&q) || sub.to_lowercase().contains(&q)
             {
                 out.push(PaletteEntry {
                     category: PaletteFilter::Commands,
@@ -253,10 +267,7 @@ pub fn mount_command_palette(state: &DesktopState, t: &PigcodeTheme, layer: &mut
     }
 
     let entries = filtered_entries(state);
-    let selected_idx = state
-        .palette
-        .selected
-        .min(entries.len().saturating_sub(1));
+    let selected_idx = state.palette.selected.min(entries.len().saturating_sub(1));
 
     let backdrop = el()
         .key("command-palette-scrim")
@@ -352,14 +363,17 @@ pub fn mount_command_palette(state: &DesktopState, t: &PigcodeTheme, layer: &mut
         .padding(8.0)
         .gap(2.0)
         .clip_soft(0.0)
-        .scroll(ScrollSpec { stick_bottom: false });
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
 
     if entries.is_empty() {
         list = list.child(
-            el().w_full()
-                .py(28.0)
-                .center()
-                .child(text("没有匹配的会话、项目或命令").font(t.ty_caption).color(t.text_muted)),
+            el().w_full().py(28.0).center().child(
+                text("没有匹配的会话、项目或命令")
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
+            ),
         );
     } else {
         let mut last_cat: Option<PaletteFilter> = None;

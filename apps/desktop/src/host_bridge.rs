@@ -36,7 +36,7 @@ use pigcode_protocol::{
     AgentInstanceOption, ApprovalDecision, CheckpointId, CheckpointSummary, CommandId, DeviceId,
     DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, PROTOCOL_VERSION, PermissionMode,
     ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId, ThreadId, ThreadSummary,
-    WorktreeSummary,
+    WorktreeId, WorktreeSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -122,6 +122,7 @@ pub enum BridgeCommand {
     ThreadCreate {
         host_id: HostId,
         project_id: ProjectId,
+        worktree_id: Option<WorktreeId>,
         instance_id: String,
         model_id: Option<String>,
         permission_mode: PermissionMode,
@@ -494,7 +495,9 @@ async fn run_bridge_actor(
 
     // Load desktop UI preferences and offline remote-host cache immediately.
     if let Ok(outcome) = settings_store.load()
-        && let Ok(Some(prefs)) = outcome.document.get_typed::<DesktopUiPrefs>(KEY_DESKTOP_UI_PREFS)
+        && let Ok(Some(prefs)) = outcome
+            .document
+            .get_typed::<DesktopUiPrefs>(KEY_DESKTOP_UI_PREFS)
     {
         emitter.send(BridgeEvent::UiPrefsLoaded(prefs));
     }
@@ -593,7 +596,8 @@ async fn run_bridge_actor(
 
     // Hydrate local host immediately.
     if let Ok(hydrated) = hydrate_local_host(&ctx.local_rpc, &ctx.local_host_id).await {
-        ctx.emitter.send(BridgeEvent::HostHydrated(Box::new(hydrated)));
+        ctx.emitter
+            .send(BridgeEvent::HostHydrated(Box::new(hydrated)));
     }
 
     // Attempt background reconnect to any saved remote hosts.
@@ -706,7 +710,9 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         project: added.project,
                     });
                 }
-                Err(err) => ctx.emitter.send(BridgeEvent::Error(format!("添加项目失败: {err}"))),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("添加项目失败: {err}"))),
             }
         }
         BridgeCommand::ProjectAdd {
@@ -728,7 +734,9 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         project: added.project,
                     });
                 }
-                Err(err) => ctx.emitter.send(BridgeEvent::Error(format!("添加项目失败: {err}"))),
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("添加项目失败: {err}"))),
             }
         }
         BridgeCommand::ProjectRemove {
@@ -880,10 +888,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     )
                     .await
                     {
-                        ctx.emitter.send(BridgeEvent::CheckpointDiffLoaded {
-                            thread_id,
-                            diff,
-                        });
+                        ctx.emitter
+                            .send(BridgeEvent::CheckpointDiffLoaded { thread_id, diff });
                     }
                 }
                 Err(err) => ctx
@@ -916,6 +922,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         BridgeCommand::ThreadCreate {
             host_id,
             project_id,
+            worktree_id,
             instance_id,
             model_id,
             permission_mode,
@@ -929,6 +936,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 Some(&ThreadCreateParams {
                     command_id: CommandId(Uuid::new_v4().to_string()),
                     project_id,
+                    worktree_id,
                     instance_id,
                     model_id,
                     permission_mode,
@@ -1246,9 +1254,13 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         "已保存 Agent「{}」配置",
                         cfg.instance.display_name
                     )));
-                    if let Ok(list) =
-                        dispatch_typed::<Value, AgentListResult>(ctx, &host_id, desktop_only::AGENT_LIST, None)
-                            .await
+                    if let Ok(list) = dispatch_typed::<Value, AgentListResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::AGENT_LIST,
+                        None,
+                    )
+                    .await
                     {
                         ctx.emitter.send(BridgeEvent::AgentsUpdated {
                             host_id,
@@ -1275,7 +1287,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         host_id,
                         host_name: updated.host_name,
                     });
-                    ctx.emitter.send(BridgeEvent::Toast("主机名称已保存".into()));
+                    ctx.emitter
+                        .send(BridgeEvent::Toast("主机名称已保存".into()));
                 }
                 Err(err) => ctx
                     .emitter
@@ -1482,7 +1495,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                             devices: list.devices,
                         });
                     }
-                    ctx.emitter.send(BridgeEvent::Toast("已吊销配对设备".into()));
+                    ctx.emitter
+                        .send(BridgeEvent::Toast("已吊销配对设备".into()));
                 }
                 Err(err) => ctx
                     .emitter
@@ -1497,8 +1511,9 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             let payload = match DesktopPairPayload::from_uri_or_json(&payload_input) {
                 Ok(p) => p,
                 Err(err) => {
-                    ctx.emitter
-                        .send(BridgeEvent::RemotePairingFailed(format!("配对凭据格式无效: {err}")));
+                    ctx.emitter.send(BridgeEvent::RemotePairingFailed(format!(
+                        "配对凭据格式无效: {err}"
+                    )));
                     return;
                 }
             };
@@ -1616,8 +1631,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             create,
         } => {
             let emitter = ctx.emitter.clone();
-            drop(tokio::task::spawn_blocking(move || {
-                match switch_or_create_git_branch(&root, &branch, create) {
+            drop(tokio::task::spawn_blocking(
+                move || match switch_or_create_git_branch(&root, &branch, create) {
                     Ok(()) => {
                         let (is_git_repo, current, branches) = inspect_local_git(&root);
                         let patch_text = if is_git_repo {
@@ -1640,8 +1655,8 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         }));
                     }
                     Err(err) => emitter.send(BridgeEvent::Error(err)),
-                }
-            }));
+                },
+            ));
         }
         BridgeCommand::Shutdown => {}
     }
@@ -1664,9 +1679,7 @@ async fn dispatch_typed<P: Serialize, R: serde::de::DeserializeOwned>(
             params_val,
         );
         match ctx.local_rpc.dispatch_local(req).await {
-            RpcMessage::Success(ok) => {
-                serde_json::from_value(ok.result).map_err(|e| e.to_string())
-            }
+            RpcMessage::Success(ok) => serde_json::from_value(ok.result).map_err(|e| e.to_string()),
             RpcMessage::Failure(fail) => Err(fail.error.message),
             _ => Err("unexpected JSON-RPC reply".into()),
         }
@@ -1948,10 +1961,7 @@ fn load_saved_remote_hosts(settings_store: &SettingsStore) -> Vec<RemoteHostCred
         .unwrap_or_default()
 }
 
-fn save_remote_hosts(
-    settings_store: &SettingsStore,
-    map: &HashMap<HostId, RemoteHostCredentials>,
-) {
+fn save_remote_hosts(settings_store: &SettingsStore, map: &HashMap<HostId, RemoteHostCredentials>) {
     let mut list: Vec<RemoteHostCredentials> = map.values().cloned().collect();
     list.sort_by(|a, b| a.host_name.cmp(&b.host_name));
     drop(settings_store.update(|doc| doc.set_typed(KEY_DESKTOP_REMOTE_HOSTS, &list)));
@@ -2157,9 +2167,8 @@ fn inspect_local_git(dir: &Path) -> (bool, Option<String>, Vec<String>) {
         .arg(dir)
         .args(["rev-parse", "--is-inside-work-tree"])
         .output();
-    let is_git = check.is_ok_and(|o| {
-        o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true"
-    });
+    let is_git = check
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
     if !is_git {
         return (false, None, Vec::new());
     }

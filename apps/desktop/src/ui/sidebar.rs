@@ -90,11 +90,13 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         .on_press(|s: &mut DesktopState| {
             s.sidebar_menu_open = !s.sidebar_menu_open;
         })
-        .child(icon(&icons::SLIDERS, 13.0).color(if state.sidebar_menu_open || filter_active {
-            t.text_primary
-        } else {
-            t.text_muted
-        }));
+        .child(
+            icon(&icons::SLIDERS, 13.0).color(if state.sidebar_menu_open || filter_active {
+                t.text_primary
+            } else {
+                t.text_muted
+            }),
+        );
     if !(state.sidebar_menu_open || filter_active) {
         filter_trigger = filter_trigger.hover(t.hover).press(t.selected);
     }
@@ -213,12 +215,14 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
 
     let has_unread = state.threads.iter().any(|th| th.unread);
     if has_unread {
-        customize_menu = customize_menu.separator().item(
-            MenuItem::new("全部标为已读").on_select(|s: &mut DesktopState| {
-                s.mark_all_threads_read();
-                s.sidebar_menu_open = false;
-            }),
-        );
+        customize_menu = customize_menu
+            .separator()
+            .item(
+                MenuItem::new("全部标为已读").on_select(|s: &mut DesktopState| {
+                    s.mark_all_threads_read();
+                    s.sidebar_menu_open = false;
+                }),
+            );
     }
 
     let filter_btn = customize_menu
@@ -248,10 +252,15 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         )
         .child(filter_btn)
         .child(
-            small_icon_btn("sidebar-add-project-btn", "添加项目", &icons::FOLDER_PLUS, t)
-                .on_press(|s: &mut DesktopState| {
-                    s.pick_and_add_project();
-                }),
+            small_icon_btn(
+                "sidebar-add-project-btn",
+                "添加项目",
+                &icons::FOLDER_PLUS,
+                t,
+            )
+            .on_press(|s: &mut DesktopState| {
+                s.pick_and_add_project();
+            }),
         );
 
     let visible_threads = filtered_sorted_threads(state);
@@ -264,15 +273,11 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         .filter(|th| th.pinned)
         .collect();
     if !pinned_threads.is_empty() {
-        let mut pinned_group = col()
-            .key("sidebar-pinned-group")
-            .w_full()
-            .gap(2.0)
-            .child(
-                el().px(8.0)
-                    .py(2.0)
-                    .child(text("置顶").font(t.ty_small).color(t.text_muted)),
-            );
+        let mut pinned_group = col().key("sidebar-pinned-group").w_full().gap(2.0).child(
+            el().px(8.0)
+                .py(2.0)
+                .child(text("置顶").font(t.ty_small).color(t.text_muted)),
+        );
         for th in pinned_threads {
             pinned_group = pinned_group.child(build_thread_row(th, true, state, t));
         }
@@ -294,11 +299,7 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                     .px(10.0)
                     .py(12.0)
                     .gap(8.0)
-                    .child(
-                        text("还没有项目")
-                            .font(t.ty_caption)
-                            .color(t.text_muted),
-                    )
+                    .child(text("还没有项目").font(t.ty_caption).color(t.text_muted))
                     .child(
                         row()
                             .key("sidebar-empty-add-project")
@@ -313,11 +314,7 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                             .press(t.selected)
                             .on_press(|s: &mut DesktopState| s.pick_and_add_project())
                             .child(icon(&icons::FOLDER_PLUS, 13.0).color(t.text_secondary))
-                            .child(
-                                text("添加项目文件夹")
-                                    .font(t.ty_caption)
-                                    .color(t.text_body),
-                            ),
+                            .child(text("添加项目文件夹").font(t.ty_caption).color(t.text_body)),
                     );
                 list_groups = list_groups.child(empty_projects);
             }
@@ -354,9 +351,11 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         SidebarGrouping::Updated => {
             if unpinned.is_empty() {
                 list_groups = list_groups.child(
-                    el().px(10.0)
-                        .py(8.0)
-                        .child(text("没有匹配的会话").font(t.ty_caption).color(t.text_muted)),
+                    el().px(10.0).py(8.0).child(
+                        text("没有匹配的会话")
+                            .font(t.ty_caption)
+                            .color(t.text_muted),
+                    ),
                 );
             } else {
                 let mut flat = col().w_full().gap(2.0);
@@ -397,9 +396,11 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
             }
             if !any {
                 list_groups = list_groups.child(
-                    el().px(10.0)
-                        .py(8.0)
-                        .child(text("没有匹配的会话").font(t.ty_caption).color(t.text_muted)),
+                    el().px(10.0).py(8.0).child(
+                        text("没有匹配的会话")
+                            .font(t.ty_caption)
+                            .color(t.text_muted),
+                    ),
                 );
             }
         }
@@ -417,7 +418,9 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         .px(10.0)
         .pb(12.0)
         .gap(4.0)
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(section_header)
         .child(list_groups);
 
@@ -588,11 +591,7 @@ fn build_thread_row(
     let mut line2 = row().w_full().pl(13.0).gap(5.0).center_y();
     if is_remote && let Some(h) = host {
         line2 = line2
-            .child(
-                el().size(6.0, 6.0)
-                    .radius(3.0)
-                    .fill(h.dot.color(t.dark)),
-            )
+            .child(el().size(6.0, 6.0).radius(3.0).fill(h.dot.color(t.dark)))
             .child(text(h.name.clone()).font(t.ty_small).color(t.text_muted))
             .child(text("·").font(t.ty_small).color(t.text_muted));
     }
@@ -665,14 +664,12 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .at(point.x, point.y)
                 .open(true)
                 .min_width(172.0)
-                .item(
-                    MenuItem::new("新建会话")
-                        .icon(&icons::PENCIL)
-                        .on_select_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                            s.sidebar_context_menu = None;
-                            s.open_new_thread_for_project(&p_new, tx);
-                        }),
-                )
+                .item(MenuItem::new("新建会话").icon(&icons::PENCIL).on_select_tx(
+                    move |s: &mut DesktopState, tx: &mut Tx| {
+                        s.sidebar_context_menu = None;
+                        s.open_new_thread_for_project(&p_new, tx);
+                    },
+                ))
                 .item(
                     MenuItem::new("查看项目文件")
                         .icon(&icons::FOLDER)
@@ -695,16 +692,20 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 menu = menu.separator();
             }
             if can_up {
-                menu = menu.item(MenuItem::new("上移").on_select(move |s: &mut DesktopState| {
-                    s.sidebar_context_menu = None;
-                    s.move_project_by(&p_up, -1);
-                }));
+                menu = menu.item(
+                    MenuItem::new("上移").on_select(move |s: &mut DesktopState| {
+                        s.sidebar_context_menu = None;
+                        s.move_project_by(&p_up, -1);
+                    }),
+                );
             }
             if can_down {
-                menu = menu.item(MenuItem::new("下移").on_select(move |s: &mut DesktopState| {
-                    s.sidebar_context_menu = None;
-                    s.move_project_by(&p_down, 1);
-                }));
+                menu = menu.item(
+                    MenuItem::new("下移").on_select(move |s: &mut DesktopState| {
+                        s.sidebar_context_menu = None;
+                        s.move_project_by(&p_down, 1);
+                    }),
+                );
             }
 
             let _ = menu
@@ -727,22 +728,32 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             let t_pin = thread_id.clone();
             let t_read = thread_id.clone();
             let t_arch = thread_id.clone();
-            let pin_label = if th.pinned { "取消置顶" } else { "置顶会话" };
-            let read_label = if th.unread { "标为已读" } else { "标为未读" };
-            let arch_label = if th.archived { "取消归档" } else { "归档会话" };
+            let pin_label = if th.pinned {
+                "取消置顶"
+            } else {
+                "置顶会话"
+            };
+            let read_label = if th.unread {
+                "标为已读"
+            } else {
+                "标为未读"
+            };
+            let arch_label = if th.archived {
+                "取消归档"
+            } else {
+                "归档会话"
+            };
 
             let _ = Menu::new("sidebar-thread-context-menu")
                 .at(point.x, point.y)
                 .open(true)
                 .min_width(164.0)
-                .item(
-                    MenuItem::new(pin_label)
-                        .icon(&icons::PIN)
-                        .on_select(move |s: &mut DesktopState| {
-                            s.sidebar_context_menu = None;
-                            s.toggle_thread_pinned(&t_pin);
-                        }),
-                )
+                .item(MenuItem::new(pin_label).icon(&icons::PIN).on_select(
+                    move |s: &mut DesktopState| {
+                        s.sidebar_context_menu = None;
+                        s.toggle_thread_pinned(&t_pin);
+                    },
+                ))
                 .item(
                     MenuItem::new(read_label).on_select(move |s: &mut DesktopState| {
                         s.sidebar_context_menu = None;
@@ -750,14 +761,12 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                     }),
                 )
                 .separator()
-                .item(
-                    MenuItem::new(arch_label)
-                        .icon(&icons::ARCHIVE)
-                        .on_select(move |s: &mut DesktopState| {
-                            s.sidebar_context_menu = None;
-                            s.toggle_thread_archived(&t_arch);
-                        }),
-                )
+                .item(MenuItem::new(arch_label).icon(&icons::ARCHIVE).on_select(
+                    move |s: &mut DesktopState| {
+                        s.sidebar_context_menu = None;
+                        s.toggle_thread_archived(&t_arch);
+                    },
+                ))
                 .on_close(|s: &mut DesktopState| {
                     s.sidebar_context_menu = None;
                 })
@@ -905,11 +914,7 @@ fn flat_nav_row(
         .child(
             text(label)
                 .font(if active { t.ty_ui_medium } else { t.ty_ui })
-                .color(if active {
-                    t.text_primary
-                } else {
-                    t.text_body
-                })
+                .color(if active { t.text_primary } else { t.text_body })
                 .grow(1.0),
         );
     if let Some(sc) = shortcut {
