@@ -1662,4 +1662,82 @@ mod tests {
         ));
         assert_eq!(s.nav, PrimaryNav::Settings);
     }
+
+    #[test]
+    fn m2_new_thread_triggers_and_chatgpt_appearance_menus_work() {
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing `{key}`"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        // 1. New Thread view: Host, Workdir, and Branch triggers must all open interactive menus.
+        rt.update(|s, _| {
+            s.home_view = HomeView::NewThread;
+            s.workbench.open = false;
+            s.terminal_drawer_open = false;
+        });
+        rt.frame(0.0);
+
+        assert!(rt.find("trig-project").is_some());
+        assert!(rt.find("trig-host").is_some());
+        assert!(rt.find("trig-workdir").is_some());
+        assert!(rt.find("trig-branch").is_some());
+
+        // Clicking Host trigger opens the host menu.
+        tap(&mut rt, "trig-host");
+        rt.frame(0.1);
+        assert!(rt.state.host_picker_open, "trig-host must open host menu");
+        assert!(rt.find("new-thread-host-menu-menu").is_some());
+
+        // Clicking Workdir opens workdir popover.
+        rt.update(|s, _| s.host_picker_open = false);
+        rt.frame(0.2);
+        tap(&mut rt, "trig-workdir");
+        rt.frame(0.3);
+        assert!(rt.state.workdir_picker_open);
+        assert!(rt.find("draft-workdir-popover").is_some());
+
+        // Clicking Branch trigger opens branch search + create popover.
+        rt.update(|s, _| s.workdir_picker_open = false);
+        rt.frame(0.4);
+        tap(&mut rt, "trig-branch");
+        rt.frame(0.5);
+        assert!(rt.state.branch_picker_open);
+        assert!(rt.find("draft-branch-popover").is_some());
+
+        // When no project is selected, workdir and branch triggers must be hidden (legacy behavior).
+        rt.update(|s, _| {
+            s.branch_picker_open = false;
+            s.selected_project_id = None;
+        });
+        rt.frame(0.6);
+        assert!(rt.find("trig-workdir").is_none());
+        assert!(rt.find("trig-branch").is_none());
+
+        // 2. ChatGPT-style Appearance settings dropdowns (Theme + Accent color).
+        rt.update(|s, _| s.open_settings(SettingsSection::Appearance));
+        rt.frame(0.7);
+        tap(&mut rt, "appearance-theme-trigger");
+        rt.frame(0.8);
+        assert!(rt.state.settings.appearance_theme_menu_open);
+        assert!(rt.find("appearance-theme-popover").is_some());
+
+        tap(&mut rt, "appearance-theme-opt-Dark");
+        rt.frame(0.9);
+        assert_eq!(rt.state.theme_mode, ThemeMode::Dark);
+        assert!(!rt.state.settings.appearance_theme_menu_open);
+
+        tap(&mut rt, "appearance-accent-trigger");
+        rt.frame(1.0);
+        assert!(rt.state.settings.appearance_accent_menu_open);
+        assert!(rt.find("appearance-accent-popover").is_some());
+
+        tap(&mut rt, "appearance-accent-opt-Rose");
+        rt.frame(1.1);
+        assert_eq!(rt.state.accent, crate::ui::theme::AccentPreset::Rose);
+        assert!(!rt.state.settings.appearance_accent_menu_open);
+    }
 }

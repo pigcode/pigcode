@@ -133,16 +133,25 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .font(t.ty_greeting)
         .color(t.text_primary);
 
-    // Top quiet 28px trigger strip inside the outer gray frame (NO vertical dividers).
+    let has_project = state.selected_project_id.is_some();
+
+    // Top quiet 28px trigger strip inside the outer gray frame (matching legacy `NewThreadView` +
+    // `DraftWorkspaceControls` + `ProjectWorktreeMenu` + `HostPickerMenu`).
     let project_trigger_el = quiet_trigger(
         "trig-project",
         Some(icon(&icons::FOLDER, 13.0).color(t.text_muted)),
-        &state.selected_project_name,
+        if has_project {
+            &state.selected_project_name
+        } else {
+            "选择项目"
+        },
         t,
     )
     .on_press(|s: &mut DesktopState| {
         s.project_picker_open = !s.project_picker_open;
+        s.host_picker_open = false;
         s.workdir_picker_open = false;
+        s.branch_picker_open = false;
         s.agent_picker_open = false;
     });
 
@@ -191,109 +200,171 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .host_meta(&state.selected_host_id)
         .map_or(HostDotColor::Blue, |h| h.dot);
 
-    let workdir_label = state
-        .selected_worktree_id
-        .as_deref()
-        .and_then(|wid| {
-            let pid = state.selected_project_id.as_deref()?;
-            state
-                .store
-                .worktrees_for_project(&ProjectId(pid.to_owned()))
-                .iter()
-                .find(|w| w.id.0 == wid)
-                .and_then(|w| w.branch.clone())
-        })
-        .unwrap_or_else(|| "项目文件夹".into());
+    // Interactive Host picker (`HostPickerMenu`) matching legacy `new-thread-page.tsx`.
+    let host_trigger_el = quiet_trigger(
+        "trig-host",
+        Some(
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(active_host_dot.color(t.dark)),
+                )
+                .child(icon(&icons::LAPTOP, 13.0).color(t.text_muted)),
+        ),
+        &state.selected_host_name,
+        t,
+    )
+    .on_press(|s: &mut DesktopState| {
+        s.host_picker_open = !s.host_picker_open;
+        s.project_picker_open = false;
+        s.workdir_picker_open = false;
+        s.branch_picker_open = false;
+        s.agent_picker_open = false;
+    });
 
-    let workdir_trigger_el = quiet_trigger("trig-workdir", None, &workdir_label, t).on_press(
-        |s: &mut DesktopState| {
-            s.workdir_picker_open = !s.workdir_picker_open;
-            s.project_picker_open = false;
-            s.agent_picker_open = false;
-        },
-    );
-    let mut workdir_menu = Menu::new("new-thread-workdir-menu")
-        .trigger(workdir_trigger_el)
+    let mut host_menu = Menu::new("new-thread-host-menu")
+        .trigger(host_trigger_el)
         .placement(Placement::BottomStart)
         .gutter(6.0)
-        .min_width(196.0)
-        .open(state.workdir_picker_open)
-        .item(
-            MenuItem::new("项目文件夹")
-                .icon(&icons::FOLDER)
-                .badge(if state.selected_worktree_id.is_none() {
-                    "✓"
-                } else {
-                    ""
-                })
-                .on_select(|s: &mut DesktopState| {
-                    s.selected_worktree_id = None;
-                    s.workdir_picker_open = false;
-                }),
-        );
-    if let Some(pid) = state.selected_project_id.as_deref() {
-        let wts = state.store.worktrees_for_project(&ProjectId(pid.to_owned()));
-        if !wts.is_empty() {
-            workdir_menu = workdir_menu.separator().group_label("Git Worktrees");
-            for wt in wts {
-                let wid = wt.id.0.clone();
-                let label = wt
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| wt.path.rsplit('/').next().unwrap_or("worktree").to_owned());
-                let selected = state.selected_worktree_id.as_deref() == Some(wt.id.0.as_str());
-                workdir_menu = workdir_menu.item(
-                    MenuItem::new(label)
-                        .icon(&icons::GIT_BRANCH)
-                        .badge(if selected { "✓" } else { "" })
-                        .on_select(move |s: &mut DesktopState| {
-                            s.selected_worktree_id = Some(wid.clone());
-                            s.workdir_picker_open = false;
-                        }),
-                );
-            }
+        .min_width(220.0)
+        .open(state.host_picker_open)
+        .group_label("运行主机");
+    for host in &state.hosts {
+        let hid = host.id.clone();
+        let selected = state.selected_host_id == host.id;
+        let badge = if selected {
+            "✓"
+        } else if !host.online {
+            "离线"
+        } else if host.is_local {
+            "本机"
+        } else {
+            host.channel_label.as_str()
+        };
+        let mut item = MenuItem::new(host.name.clone())
+            .icon(&icons::LAPTOP)
+            .badge(badge);
+        if host.online {
+            item = item.on_select(move |s: &mut DesktopState| {
+                s.select_draft_host(&hid);
+            });
+        } else {
+            item = item.disabled(true);
         }
+        host_menu = host_menu.item(item);
     }
-    let workdir_picker = workdir_menu
+    let host_picker = host_menu
+        .separator()
+        .item(
+            MenuItem::new("添加或管理远程主机…")
+                .icon(&icons::HOST_NODE)
+                .on_select(|s: &mut DesktopState| {
+                    s.host_picker_open = false;
+                    s.open_settings(crate::state::SettingsSection::RemoteHosts);
+                }),
+        )
         .on_close(|s: &mut DesktopState| {
-            s.workdir_picker_open = false;
+            s.host_picker_open = false;
         })
         .build(&t.kit, layer);
 
-    let trigger_strip = row()
+    let trigger_divider = || el().w(1.0).h(12.0).fill(t.hairline).a11y_hidden();
+
+    let mut trigger_strip = row()
         .key("new-thread-triggers")
         .w_full()
         .min_w(0.0)
         .h(28.0)
         .px(10.0)
-        .gap(8.0)
+        .gap(6.0)
         .center_y()
         .scroll_x()
         .scroll_edge_fade(12.0)
-        .child(project_picker)
-        .child(quiet_trigger(
-            "trig-host",
-            Some(
-                row()
-                    .gap(5.0)
-                    .center_y()
-                    .child(
-                        el().size(6.0, 6.0)
-                            .radius(3.0)
-                            .fill(active_host_dot.color(t.dark)),
-                    )
-                    .child(icon(&icons::LAPTOP, 13.0).color(t.text_muted)),
-            ),
-            &state.selected_host_name,
+        .child(project_picker);
+
+    if !state.hosts.is_empty() {
+        trigger_strip = trigger_strip.child(trigger_divider()).child(host_picker);
+    }
+
+    // Legacy `NewThreadView` (`{ready ? workspaceControls : null}`):
+    // Workspace / Worktree picker and Git Branch picker appear only once a project is selected.
+    if has_project {
+        let workdir_label = state
+            .selected_worktree_id
+            .as_deref()
+            .and_then(|wid| {
+                let pid = state.selected_project_id.as_deref()?;
+                state
+                    .store
+                    .worktrees_for_project(&ProjectId(pid.to_owned()))
+                    .iter()
+                    .find(|w| w.id.0 == wid)
+                    .and_then(|w| w.branch.clone())
+            })
+            .unwrap_or_else(|| "项目文件夹".into());
+
+        let workdir_trigger_el = quiet_trigger(
+            "trig-workdir",
+            Some(icon(&icons::FOLDER, 12.5).color(t.text_muted)),
+            &workdir_label,
             t,
-        ))
-        .child(workdir_picker)
-        .child(quiet_trigger(
-            "trig-branch",
-            Some(icon(&icons::GIT_BRANCH, 13.0).color(t.text_muted)),
-            &state.selected_branch,
-            t,
-        ));
+        )
+        .on_press(|s: &mut DesktopState| {
+            let next = !s.workdir_picker_open;
+            s.workdir_picker_open = next;
+            s.project_picker_open = false;
+            s.host_picker_open = false;
+            s.branch_picker_open = false;
+            s.agent_picker_open = false;
+            if next
+                && let Some(pid) = s.selected_project_id.clone()
+                && s.live_mode
+            {
+                let host_id = s
+                    .project_by_id(&pid)
+                    .map(|p| pigcode_protocol::HostId(p.host_id.clone()))
+                    .unwrap_or_else(|| pigcode_protocol::HostId(s.selected_host_id.clone()));
+                s.send_bridge(crate::host_bridge::BridgeCommand::WorktreeList {
+                    host_id,
+                    project_id: ProjectId(pid),
+                });
+            }
+        });
+
+        mount_workdir_popover(state, t, layer);
+
+        trigger_strip = trigger_strip
+            .child(trigger_divider())
+            .child(workdir_trigger_el);
+
+        if state.workspace_is_git && !state.selected_branch.is_empty() {
+            let branch_trigger_el = quiet_trigger(
+                "trig-branch",
+                Some(icon(&icons::GIT_BRANCH, 13.0).color(t.text_muted)),
+                &state.selected_branch,
+                t,
+            )
+            .on_press(|s: &mut DesktopState| {
+                let next = !s.branch_picker_open;
+                s.branch_picker_open = next;
+                s.project_picker_open = false;
+                s.host_picker_open = false;
+                s.workdir_picker_open = false;
+                s.agent_picker_open = false;
+                if next {
+                    s.branch_search_edit.replace_text("");
+                    s.refresh_draft_git();
+                }
+            });
+
+            mount_branch_popover(state, t, layer);
+
+            trigger_strip = trigger_strip.child(branch_trigger_el);
+        }
+    }
 
     mount_composer_popup(state, t, layer);
 
@@ -425,9 +496,15 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         );
     }
 
+    stage = stage.child(logo).child(greeting);
+    if state.live_mode && !has_project && state.local_host_error.is_none() {
+        stage = stage.child(
+            text("请先添加或选择一个项目文件夹开始对话")
+                .font(t.ty_caption)
+                .color(t.text_muted),
+        );
+    }
     stage = stage
-        .child(logo)
-        .child(greeting)
         .child(el().h(6.0))
         .child(outer_frame)
         .child(quick_pills);
@@ -2177,7 +2254,9 @@ fn build_agent_and_send_cluster(
             if s.live_mode {
                 s.agent_picker_open = !s.agent_picker_open;
                 s.project_picker_open = false;
+                s.host_picker_open = false;
                 s.workdir_picker_open = false;
+                s.branch_picker_open = false;
             } else {
                 s.selected_agent_label = match s.selected_agent_label.as_str() {
                     "Fake Sage" => "Claude Sonnet".into(),
@@ -2354,6 +2433,345 @@ fn mount_composer_popup(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
             }
         })
         .build(&t.kit, layer);
+}
+
+fn mount_workdir_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    if !state.workdir_picker_open {
+        return;
+    }
+
+    let mut body = col()
+        .key("draft-workdir-popover")
+        .w(264.0)
+        .padding(6.0)
+        .gap(4.0);
+
+    body = body.child(
+        el().px(8.0)
+            .py(4.0)
+            .child(text("选择工作区").font(t.ty_small).color(t.text_muted)),
+    );
+
+    let root_selected = state.selected_worktree_id.is_none();
+    let mut root_row = row()
+        .key("workdir-opt-root")
+        .role("button")
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if root_selected {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| s.select_draft_worktree(None))
+        .child(icon(&icons::FOLDER, 13.0).color(t.text_secondary))
+        .child(
+            text("项目文件夹")
+                .font(if root_selected { t.ty_ui_medium } else { t.ty_ui })
+                .color(t.text_primary)
+                .grow(1.0),
+        )
+        .children(root_selected.then(|| icon(&icons::CHECK, 12.0).color(t.text_primary)));
+    if !root_selected {
+        root_row = root_row.hover(t.hover);
+    }
+    body = body.child(root_row);
+
+    if let Some(pid) = state.selected_project_id.as_deref() {
+        let wts = state.store.worktrees_for_project(&ProjectId(pid.to_owned()));
+        if !wts.is_empty() {
+            body = body.child(hairline(t.hairline).w_full()).child(
+                el().px(8.0)
+                    .py(4.0)
+                    .child(text("Git Worktrees").font(t.ty_small).color(t.text_muted)),
+            );
+            let mut list = col().w_full().max_h(168.0).scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+            for wt in wts {
+                let wid = wt.id.0.clone();
+                let label = wt
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| wt.path.rsplit('/').next().unwrap_or("worktree").to_owned());
+                let selected = state.selected_worktree_id.as_deref() == Some(wt.id.0.as_str());
+                let mut wt_row = row()
+                    .key(format!("workdir-opt-{}", wt.id.0))
+                    .role("button")
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if selected {
+                        t.selected
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .on_press(move |s: &mut DesktopState| {
+                        s.select_draft_worktree(Some(wid.clone()));
+                    })
+                    .child(icon(&icons::GIT_BRANCH, 13.0).color(t.text_secondary))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(label)
+                                    .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                                    .color(t.text_primary)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(wt.path.clone())
+                                    .font(t.ty_small)
+                                    .color(t.text_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .children(selected.then(|| icon(&icons::CHECK, 12.0).color(t.text_primary)));
+                if !selected {
+                    wt_row = wt_row.hover(t.hover);
+                }
+                list = list.child(wt_row);
+            }
+            body = body.child(list);
+        }
+    }
+
+    if state.workspace_is_git {
+        body = body
+            .child(hairline(t.hairline).w_full())
+            .child(
+                el().px(8.0)
+                    .pt(4.0)
+                    .child(text("新建隔离 Worktree").font(t.ty_small).color(t.text_muted)),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .px(4.0)
+                    .pb(4.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        el().grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .radius(6.0)
+                            .fill(t.field_bg)
+                            .border(0.5, t.control_border)
+                            .child(
+                                TextInput::new(&state.new_worktree_edit)
+                                    .plain()
+                                    .label("Worktree 分支名")
+                                    .placeholder("feat/my-task")
+                                    .width(None)
+                                    .on_edit(|s: &mut DesktopState| &mut s.new_worktree_edit)
+                                    .on_submit(|s: &mut DesktopState, _tx| {
+                                        let name = s.new_worktree_edit.text.clone();
+                                        s.create_draft_worktree(&name);
+                                    })
+                                    .build(&t.kit),
+                            ),
+                    )
+                    .child(
+                        el().key("workdir-create-btn")
+                            .role("button")
+                            .h(26.0)
+                            .px(9.0)
+                            .radius(6.0)
+                            .center()
+                            .fill(t.primary_bg)
+                            .on_press(|s: &mut DesktopState| {
+                                let name = s.new_worktree_edit.text.clone();
+                                s.create_draft_worktree(&name);
+                            })
+                            .child(text("创建").font(t.ty_small).color(t.primary_fg)),
+                    ),
+            );
+    }
+
+    layer.push(scrim("workdir-popover-scrim", |s: &mut DesktopState| {
+        s.workdir_picker_open = false;
+    }));
+    let surface = popover::raised(&t.kit, body, 10.0);
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "trig-workdir",
+        Placement::BottomStart,
+        6.0,
+    ));
+}
+
+fn mount_branch_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    if !state.branch_picker_open {
+        return;
+    }
+
+    let q = state.branch_search_edit.text.trim().to_lowercase();
+    let filtered: Vec<&String> = state
+        .workspace_branches
+        .iter()
+        .filter(|b| q.is_empty() || b.to_lowercase().contains(&q))
+        .collect();
+
+    let mut body = col()
+        .key("draft-branch-popover")
+        .w(264.0)
+        .padding(6.0)
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .fill(t.field_bg)
+                .border(0.5, t.hairline)
+                .child(icon(&icons::SEARCH, 12.0).color(t.text_muted))
+                .child(
+                    el().grow(1.0).shrink().min_w(0.0).child(
+                        TextInput::new(&state.branch_search_edit)
+                            .plain()
+                            .label("搜索 Git 分支")
+                            .placeholder("搜索分支…")
+                            .width(None)
+                            .on_edit(|s: &mut DesktopState| &mut s.branch_search_edit)
+                            .build(&t.kit),
+                    ),
+                ),
+        );
+
+    let mut list = col().w_full().max_h(196.0).gap(1.0).scroll(ScrollSpec {
+        stick_bottom: false,
+    });
+    if filtered.is_empty() {
+        list = list.child(
+            el().w_full().px(8.0).py(10.0).child(
+                text("没有匹配的本地分支")
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
+            ),
+        );
+    } else {
+        for branch in filtered {
+            let b_name = branch.clone();
+            let current = state.selected_branch == *branch;
+            let mut b_row = row()
+                .key(format!("branch-opt-{branch}"))
+                .role("button")
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(7.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if current {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    if s.selected_branch == b_name {
+                        s.branch_picker_open = false;
+                    } else {
+                        s.switch_or_create_draft_branch(&b_name, false);
+                    }
+                })
+                .child(
+                    el().size(12.0, 12.0).center().children(
+                        current.then(|| icon(&icons::CHECK, 11.0).color(t.text_primary)),
+                    ),
+                )
+                .child(
+                    text(branch.clone())
+                        .font(if current { t.ty_ui_medium } else { t.ty_ui })
+                        .color(t.text_primary)
+                        .truncate()
+                        .grow(1.0),
+                )
+                .children(current.then(|| {
+                    text("当前").font(t.ty_small).color(t.text_muted)
+                }));
+            if !current {
+                b_row = b_row.hover(t.hover);
+            }
+            list = list.child(b_row);
+        }
+    }
+    body = body.child(list);
+
+    body = body
+        .child(hairline(t.hairline).w_full())
+        .child(
+            el().px(6.0)
+                .child(text("新建分支并切换").font(t.ty_small).color(t.text_muted)),
+        )
+        .child(
+            row()
+                .w_full()
+                .px(2.0)
+                .pb(2.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    el().grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .radius(6.0)
+                        .fill(t.field_bg)
+                        .border(0.5, t.control_border)
+                        .child(
+                            TextInput::new(&state.new_branch_edit)
+                                .plain()
+                                .label("新分支名")
+                                .placeholder("feature/new-branch")
+                                .width(None)
+                                .on_edit(|s: &mut DesktopState| &mut s.new_branch_edit)
+                                .on_submit(|s: &mut DesktopState, _tx| {
+                                    let name = s.new_branch_edit.text.clone();
+                                    s.switch_or_create_draft_branch(&name, true);
+                                })
+                                .build(&t.kit),
+                        ),
+                )
+                .child(
+                    el().key("branch-create-btn")
+                        .role("button")
+                        .h(26.0)
+                        .px(9.0)
+                        .radius(6.0)
+                        .center()
+                        .fill(t.primary_bg)
+                        .on_press(|s: &mut DesktopState| {
+                            let name = s.new_branch_edit.text.clone();
+                            s.switch_or_create_draft_branch(&name, true);
+                        })
+                        .child(text("创建").font(t.ty_small).color(t.primary_fg)),
+                ),
+        );
+
+    layer.push(scrim("branch-popover-scrim", |s: &mut DesktopState| {
+        s.branch_picker_open = false;
+    }));
+    let surface = popover::raised(&t.kit, body, 10.0);
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "trig-branch",
+        Placement::BottomStart,
+        6.0,
+    ));
 }
 
 fn quiet_trigger(key: &'static str, lead: Option<El>, label: &str, t: &PigcodeTheme) -> El {

@@ -720,6 +720,8 @@ pub struct SettingsState {
     pub default_permission_mode: PermissionMode,
     pub relay_enabled: bool,
     pub pairing_role_mobile: bool,
+    pub appearance_theme_menu_open: bool,
+    pub appearance_accent_menu_open: bool,
 }
 
 impl SettingsState {
@@ -844,6 +846,8 @@ impl SettingsState {
             default_permission_mode: PermissionMode::FullAccess,
             relay_enabled: true,
             pairing_role_mobile: true,
+            appearance_theme_menu_open: false,
+            appearance_accent_menu_open: false,
         }
     }
 }
@@ -902,14 +906,21 @@ pub struct DesktopState {
     pub selected_host_name: String,
     pub selected_worktree_id: Option<String>,
     pub selected_branch: String,
+    pub workspace_is_git: bool,
+    pub workspace_branches: Vec<String>,
     pub selected_instance_id: Option<String>,
     pub selected_model_id: Option<String>,
     pub selected_permission_mode: PermissionMode,
     pub selected_plan_mode: bool,
     pub selected_agent_label: String,
     pub project_picker_open: bool,
+    pub host_picker_open: bool,
     pub workdir_picker_open: bool,
+    pub branch_picker_open: bool,
     pub agent_picker_open: bool,
+    pub branch_search_edit: TextEdit,
+    pub new_branch_edit: TextEdit,
+    pub new_worktree_edit: TextEdit,
     pub process_expanded: bool,
     pub expanded_tool_ids: HashSet<String>,
     pub approval_decision: ApprovalDecision,
@@ -1207,14 +1218,21 @@ impl Default for DesktopState {
             selected_host_name: "MacBook Pro".into(),
             selected_worktree_id: None,
             selected_branch: "main".into(),
+            workspace_is_git: true,
+            workspace_branches: vec!["main".into(), "feat/m2-desktop".into()],
             selected_instance_id: Some("claude".into()),
             selected_model_id: None,
             selected_permission_mode: PermissionMode::FullAccess,
             selected_plan_mode: false,
             selected_agent_label: "Fake Sage".into(),
             project_picker_open: false,
+            host_picker_open: false,
             workdir_picker_open: false,
+            branch_picker_open: false,
             agent_picker_open: false,
+            branch_search_edit: TextEdit::new(""),
+            new_branch_edit: TextEdit::new(""),
+            new_worktree_edit: TextEdit::new(""),
             process_expanded: true,
             expanded_tool_ids: HashSet::new(),
             approval_decision: ApprovalDecision::Pending,
@@ -1303,14 +1321,21 @@ impl DesktopState {
             selected_host_name: "本机".into(),
             selected_worktree_id: None,
             selected_branch: String::new(),
+            workspace_is_git: false,
+            workspace_branches: Vec::new(),
             selected_instance_id: None,
             selected_model_id: None,
             selected_permission_mode: PermissionMode::FullAccess,
             selected_plan_mode: false,
             selected_agent_label: "Agent".into(),
             project_picker_open: false,
+            host_picker_open: false,
             workdir_picker_open: false,
+            branch_picker_open: false,
             agent_picker_open: false,
+            branch_search_edit: TextEdit::new(""),
+            new_branch_edit: TextEdit::new(""),
+            new_worktree_edit: TextEdit::new(""),
             process_expanded: false,
             expanded_tool_ids: HashSet::new(),
             approval_decision: ApprovalDecision::Pending,
@@ -1402,7 +1427,9 @@ impl DesktopState {
         self.home_view = HomeView::NewThread;
         self.thread_details_open = false;
         self.project_picker_open = false;
+        self.host_picker_open = false;
         self.workdir_picker_open = false;
+        self.branch_picker_open = false;
         self.agent_picker_open = false;
         self.unfocus_all_terminals();
         self.composer.edit.focused = true;
@@ -1427,7 +1454,9 @@ impl DesktopState {
         self.active_thread_tab = "main".into();
         self.thread_details_open = false;
         self.project_picker_open = false;
+        self.host_picker_open = false;
         self.workdir_picker_open = false;
+        self.branch_picker_open = false;
         self.agent_picker_open = false;
         self.question_draft_selected.clear();
         self.question_draft_custom.clear();

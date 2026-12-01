@@ -266,6 +266,24 @@ impl DesktopState {
             } => {
                 self.store.set_project_worktrees(&project_id, worktrees);
             }
+            BridgeEvent::WorktreeCreated {
+                project_id,
+                worktree,
+            } => {
+                let wt_id = worktree.id.0.clone();
+                let label = worktree
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| worktree.path.clone());
+                let mut list = self.store.worktrees_for_project(&project_id).to_vec();
+                list.retain(|w| w.id != worktree.id);
+                list.push(worktree);
+                self.store.set_project_worktrees(&project_id, list);
+                if self.selected_project_id.as_deref() == Some(project_id.0.as_str()) {
+                    self.select_draft_worktree(Some(wt_id));
+                }
+                self.show_toast(format!("已创建并切换到 Worktree「{label}」"));
+            }
             BridgeEvent::ThreadSubscribed {
                 thread_id,
                 snapshot,
@@ -418,11 +436,15 @@ impl DesktopState {
             }
             BridgeEvent::WorkspaceGitLoaded {
                 root,
+                is_git_repo,
                 branch,
+                branches,
                 patch_text,
             } => {
                 if self.workbench.files.root == root {
-                    self.selected_branch = branch.unwrap_or_else(|| "main".into());
+                    self.workspace_is_git = is_git_repo;
+                    self.selected_branch = branch.unwrap_or_default();
+                    self.workspace_branches = branches;
                     self.workbench.apply_patch_text(&patch_text, true);
                 }
             }
@@ -713,6 +735,10 @@ impl DesktopState {
         let is_local = self.host_meta(&proj.host_id).is_some_and(|h| h.is_local);
         if is_local && let Some(root) = &proj.root_path {
             self.sync_local_workspace(Path::new(root));
+        } else {
+            self.workspace_is_git = false;
+            self.workspace_branches.clear();
+            self.selected_branch.clear();
         }
         self.ensure_selected_agent_valid();
         if self.live_mode {
@@ -721,6 +747,144 @@ impl DesktopState {
                 project_id: ProjectId(proj.id),
             });
         }
+    }
+
+    /// Switches the target Host in the New Thread menu bar, selecting a matching project on that
+    /// host when available (matching legacy `NewThreadPage.handleSelectHost`).
+    pub fn select_draft_host(&mut self, host_id: &str) {
+        let Some(host) = self.host_meta(host_id).cloned() else {
+            return;
+        };
+        if !host.online {
+            self.show_toast(format!("主机「{}」当前离线", host.name));
+            return;
+        }
+        self.selected_host_id = host.id.clone();
+        self.selected_host_name = host.name;
+        self.host_picker_open = false;
+
+        let current_name = self.selected_project_name.clone();
+        let matching_project = self
+            .projects
+            .iter()
+            .find(|p| p.host_id == host.id && p.name == current_name)
+            .or_else(|| self.projects.iter().find(|p| p.host_id == host.id))
+            .map(|p| p.id.clone());
+
+        if let Some(pid) = matching_project {
+            self.select_project(&pid);
+        } else {
+            self.selected_project_id = None;
+            self.selected_project_name = "未选择项目".into();
+            self.selected_worktree_id = None;
+            self.selected_branch.clear();
+            self.workspace_is_git = false;
+            self.workspace_branches.clear();
+            self.ensure_selected_agent_valid();
+        }
+    }
+
+    /// Selects either the project root directory (`None`) or a specific Git worktree (`Some(id)`).
+    pub fn select_draft_worktree(&mut self, worktree_id: Option<String>) {
+        self.selected_worktree_id = worktree_id.clone();
+        self.workdir_picker_open = false;
+        let Some(pid) = self.selected_project_id.clone() else {
+            return;
+        };
+        let Some(proj) = self.project_by_id(&pid).cloned() else {
+            return;
+        };
+        let is_local = self.host_meta(&proj.host_id).is_some_and(|h| h.is_local);
+        if !is_local {
+            return;
+        }
+        let target_path = if let Some(wid) = worktree_id {
+            self.store
+                .worktrees_for_project(&ProjectId(pid))
+                .iter()
+                .find(|w| w.id.0 == wid)
+                .map(|w| w.cwd.clone().unwrap_or_else(|| w.path.clone()))
+                .or(proj.root_path)
+        } else {
+            proj.root_path
+        };
+        if let Some(path) = target_path {
+            self.sync_local_workspace(Path::new(&path));
+        }
+    }
+
+    /// Creates a new isolated Git worktree for the currently selected draft project.
+    pub fn create_draft_worktree(&mut self, branch: &str) {
+        let trimmed = branch.trim().to_owned();
+        if trimmed.is_empty() {
+            self.show_toast("请先输入新建 Worktree 的分支名");
+            return;
+        }
+        let Some(pid) = self.selected_project_id.clone() else {
+            self.show_toast("请先选择一个项目");
+            return;
+        };
+        let host_id = self
+            .project_by_id(&pid)
+            .map(|p| HostId(p.host_id.clone()))
+            .unwrap_or_else(|| HostId(self.selected_host_id.clone()));
+        self.new_worktree_edit.replace_text("");
+        self.workdir_picker_open = false;
+        if !self.live_mode {
+            self.show_toast(format!("已创建 Worktree「{trimmed}」"));
+            return;
+        }
+        let base_ref = (!self.selected_branch.is_empty()
+            && !self.selected_branch.starts_with("游离"))
+        .then(|| self.selected_branch.clone());
+        self.send_bridge(BridgeCommand::WorktreeCreate {
+            host_id,
+            project_id: ProjectId(pid),
+            branch: trimmed,
+            base_ref,
+        });
+    }
+
+    /// Refreshes local Git branches and status for the currently active workspace root.
+    pub fn refresh_draft_git(&mut self) {
+        if !self.live_mode {
+            return;
+        }
+        let root = self.workbench.files.root.clone();
+        if !root.as_os_str().is_empty() && root.is_dir() {
+            self.send_bridge(BridgeCommand::RefreshWorkspaceGit { root });
+        }
+    }
+
+    /// Switches to an existing branch or creates a new branch (`create = true`) in the active workspace.
+    pub fn switch_or_create_draft_branch(&mut self, branch: &str, create: bool) {
+        let trimmed = branch.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.branch_picker_open = false;
+        self.branch_search_edit.replace_text("");
+        if create {
+            self.new_branch_edit.replace_text("");
+        }
+        if !self.live_mode {
+            self.selected_branch = trimmed.clone();
+            if !self.workspace_branches.contains(&trimmed) {
+                self.workspace_branches.push(trimmed.clone());
+            }
+            self.show_toast(format!("已切换到分支「{trimmed}」"));
+            return;
+        }
+        let root = self.workbench.files.root.clone();
+        if root.as_os_str().is_empty() || !root.is_dir() {
+            self.show_toast("当前项目不在本机，暂不支持切换分支");
+            return;
+        }
+        self.send_bridge(BridgeCommand::GitSwitchBranch {
+            root,
+            branch: trimmed,
+            create,
+        });
     }
 
     pub(crate) fn on_thread_opened_live(&mut self, thread_id: &str) {
@@ -1497,6 +1661,7 @@ impl DesktopState {
                 "Violet" => AccentPreset::Violet,
                 "Emerald" => AccentPreset::Emerald,
                 "Amber" => AccentPreset::Amber,
+                "Rose" => AccentPreset::Rose,
                 _ => AccentPreset::Graphite,
             };
         }

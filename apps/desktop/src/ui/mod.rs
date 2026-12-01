@@ -51,7 +51,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
 
     let main_pane = match state.nav {
         PrimaryNav::Home => thread::build_home_main(state, &t, &mut layer),
-        PrimaryNav::Settings => settings::build_settings_main(state, &t),
+        PrimaryNav::Settings => settings::build_settings_main(state, &t, &mut layer),
     };
 
     let show_workbench = state.nav == PrimaryNav::Home && state.workbench.open;
@@ -416,6 +416,23 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
         }
         if state.thread_details_open {
             state.thread_details_open = false;
+            return true;
+        }
+        if state.project_picker_open
+            || state.host_picker_open
+            || state.workdir_picker_open
+            || state.branch_picker_open
+            || state.agent_picker_open
+            || state.settings.appearance_theme_menu_open
+            || state.settings.appearance_accent_menu_open
+        {
+            state.project_picker_open = false;
+            state.host_picker_open = false;
+            state.workdir_picker_open = false;
+            state.branch_picker_open = false;
+            state.agent_picker_open = false;
+            state.settings.appearance_theme_menu_open = false;
+            state.settings.appearance_accent_menu_open = false;
             return true;
         }
         return false;

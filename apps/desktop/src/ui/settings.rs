@@ -5,7 +5,7 @@
 use pigcode_protocol::{DevicePlatform, DeviceRole, PermissionMode};
 use qrcode::QrCode;
 use rune::{Color, El, Icon, ScrollSpec, Tx, col, el, hairline, icon, row, text};
-use rune_kit::{SegmentedControl, Switch, TextInput};
+use rune_kit::{Placement, SegmentedControl, Switch, TextInput, popover, scrim};
 
 use crate::host_bridge::format_relative_timestamp;
 use crate::state::{DesktopState, RemotePairingBanner, SettingsSection};
@@ -21,10 +21,10 @@ const ACP_PRESETS: &[(&str, &str)] = &[
     ("kiro-acp", "Kiro (ACP)"),
 ];
 
-pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme) -> El {
+pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let page = match state.settings.section {
         SettingsSection::General => build_general_section(state, t),
-        SettingsSection::Appearance => build_appearance_section(state, t),
+        SettingsSection::Appearance => build_appearance_section(state, t, layer),
         SettingsSection::Mobile => build_mobile_section(state, t),
         SettingsSection::RemoteHosts => build_remote_hosts_section(state, t),
         SettingsSection::Agents => build_agents_section(state, t),
@@ -519,95 +519,290 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(card)
 }
 
-fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let theme_seg =
-        SegmentedControl::new(&["跟随系统", "浅色", "深色"], Some(state.theme_mode.index()))
-            .label("主题模式")
-            .fit()
-            .on_pick(|s: &mut DesktopState, idx, tx: &mut Tx| {
-                s.set_theme_mode(ThemeMode::from_index(idx), tx);
-            })
-            .build(&t.kit);
+/// ChatGPT-inspired Appearance settings: flat hairline-separated rows with quiet right-aligned
+/// dropdown triggers (`外观` -> 系统/浅色/深色; `强调色` -> 色点 + 颜色名下拉菜单) and switches.
+fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+    let theme_open = state.settings.appearance_theme_menu_open;
+    let accent_open = state.settings.appearance_accent_menu_open;
 
-    let mut accent_row = row().gap(8.0).center_y();
-    for preset in AccentPreset::ALL {
-        let selected = state.accent == *preset;
-        let swatch_color = preset.primary_bg(t.dark);
-        let check_color = preset.primary_fg(t.dark);
-        accent_row = accent_row.child(
-            el().key(format!("accent-swatch-{preset:?}"))
+    // 1. 外观（主题模式）dropdown trigger + anchored popover menu
+    let mut theme_trigger = row()
+        .key("appearance-theme-trigger")
+        .role("button")
+        .label("选择外观主题")
+        .h(34.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if theme_open {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| {
+            s.settings.appearance_theme_menu_open = !s.settings.appearance_theme_menu_open;
+            s.settings.appearance_accent_menu_open = false;
+        })
+        .child(
+            text(state.theme_mode.label())
+                .font(t.ty_ui)
+                .color(t.text_primary),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_muted));
+    if !theme_open {
+        theme_trigger = theme_trigger.hover(t.hover).press(t.selected);
+    }
+
+    if theme_open {
+        let mut menu_col = col()
+            .key("appearance-theme-popover")
+            .w(152.0)
+            .padding(6.0)
+            .gap(2.0);
+        for &mode in ThemeMode::ALL {
+            let selected = state.theme_mode == mode;
+            let mut opt = row()
+                .key(format!("appearance-theme-opt-{mode:?}"))
                 .role("button")
-                .label(preset.label())
-                .size(26.0, 26.0)
-                .radius(13.0)
-                .center()
-                .border(
-                    if selected { 1.5 } else { 0.5 },
-                    if selected {
-                        t.focus_border
-                    } else {
-                        t.hairline
-                    },
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if selected {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.settings.appearance_theme_menu_open = false;
+                    s.set_theme_mode(mode, tx);
+                })
+                .child(
+                    text(mode.label())
+                        .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                        .color(t.text_primary)
+                        .grow(1.0),
                 )
+                .children(selected.then(|| icon(&icons::CHECK, 13.0).color(t.text_primary)));
+            if !selected {
+                opt = opt.hover(t.hover);
+            }
+            menu_col = menu_col.child(opt);
+        }
+        layer.push(scrim("appearance-theme-scrim", |s: &mut DesktopState| {
+            s.settings.appearance_theme_menu_open = false;
+        }));
+        let surface = popover::raised(&t.kit, menu_col, 10.0);
+        layer.push(popover::anchored(
+            &t.kit,
+            surface,
+            "appearance-theme-trigger",
+            Placement::BottomEnd,
+            6.0,
+        ));
+    }
+
+    // 2. 强调色（Accent color）colored-dot dropdown trigger + anchored popover menu
+    let current_accent_color = state.accent.primary_bg(t.dark);
+    let mut accent_trigger = row()
+        .key("appearance-accent-trigger")
+        .role("button")
+        .label("选择强调色")
+        .h(34.0)
+        .px(10.0)
+        .gap(7.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if accent_open {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| {
+            s.settings.appearance_accent_menu_open = !s.settings.appearance_accent_menu_open;
+            s.settings.appearance_theme_menu_open = false;
+        })
+        .child(
+            el().size(10.0, 10.0)
+                .radius(5.0)
+                .fill(current_accent_color)
+                .border(0.5, t.hairline),
+        )
+        .child(
+            text(state.accent.label())
+                .font(t.ty_ui)
+                .color(t.text_primary),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_muted));
+    if !accent_open {
+        accent_trigger = accent_trigger.hover(t.hover).press(t.selected);
+    }
+
+    if accent_open {
+        let mut menu_col = col()
+            .key("appearance-accent-popover")
+            .w(168.0)
+            .padding(6.0)
+            .gap(2.0);
+        for &preset in AccentPreset::ALL {
+            let selected = state.accent == preset;
+            let dot_color = preset.primary_bg(t.dark);
+            let mut opt = row()
+                .key(format!("appearance-accent-opt-{preset:?}"))
+                .role("button")
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .gap(9.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if selected {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
                 .on_press(move |s: &mut DesktopState| {
-                    s.accent = *preset;
+                    s.accent = preset;
+                    s.settings.appearance_accent_menu_open = false;
                     s.persist_ui_prefs();
                 })
                 .child(
-                    el().size(18.0, 18.0)
-                        .radius(9.0)
-                        .fill(swatch_color)
-                        .center()
-                        .children(selected.then(|| icon(&icons::CHECK, 10.0).color(check_color))),
-                ),
-        );
+                    el().size(10.0, 10.0)
+                        .radius(5.0)
+                        .fill(dot_color)
+                        .border(0.5, t.hairline),
+                )
+                .child(
+                    text(preset.label())
+                        .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                        .color(t.text_primary)
+                        .grow(1.0),
+                )
+                .children(selected.then(|| icon(&icons::CHECK, 13.0).color(t.text_primary)));
+            if !selected {
+                opt = opt.hover(t.hover);
+            }
+            menu_col = menu_col.child(opt);
+        }
+        layer.push(scrim("appearance-accent-scrim", |s: &mut DesktopState| {
+            s.settings.appearance_accent_menu_open = false;
+        }));
+        let surface = popover::raised(&t.kit, menu_col, 10.0);
+        layer.push(popover::anchored(
+            &t.kit,
+            surface,
+            "appearance-accent-trigger",
+            Placement::BottomEnd,
+            6.0,
+        ));
     }
 
-    let card = col()
+    let flat_row = |title: &'static str, desc: Option<&'static str>, control: El| {
+        let mut left = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+            text(title)
+                .font(t.ty_ui)
+                .color(t.text_primary),
+        );
+        if let Some(d) = desc {
+            left = left.child(text(d).font(t.ty_caption).color(t.text_muted));
+        }
+        row()
+            .w_full()
+            .min_h(54.0)
+            .py(10.0)
+            .gap(16.0)
+            .center_y()
+            .child(left)
+            .child(control)
+    };
+
+    let rows_list = col()
         .key("settings-appearance-card")
         .w_full()
-        .radius(12.0)
-        .fill(t.content_bg)
-        .border(0.5, t.hairline)
-        .child(settings_row(
-            "主题模式",
-            "浅色与深色均使用统一内容画布与石墨控件体系",
-            theme_seg,
-            t,
+        .child(flat_row(
+            "外观",
+            Some("选择浅色、深色或跟随系统自动切换"),
+            theme_trigger,
         ))
         .child(hairline(t.hairline).w_full())
-        .child(settings_row(
-            "主强调色",
-            "默认石墨单色；侧栏与列表选中始终保持中性透明灰",
-            accent_row,
-            t,
+        .child(flat_row(
+            "强调色",
+            Some("应用于主操作按钮与控件高亮，列表选中保持中性灰"),
+            accent_trigger,
         ))
         .child(hairline(t.hairline).w_full())
-        .child(settings_row(
-            "窗口外环系统磨砂",
-            "macOS 使用 NSVisualEffectView，Windows 11 使用系统 Mica",
+        .child(flat_row(
+            "窗口外环磨砂",
+            Some("macOS 使用系统磨砂材质，Windows 11 使用 Mica"),
             Switch::new(state.frosted_chrome)
                 .flat()
-                .label("窗口外环系统磨砂")
+                .label("窗口外环磨砂")
                 .hide_label()
                 .on_toggle(|s: &mut DesktopState| {
                     s.frosted_chrome = !s.frosted_chrome;
                     s.persist_ui_prefs();
                 })
                 .build(&t.kit),
-            t,
         ));
+
+    // Compact live swatch preview bar so theme & accent changes give immediate visual feedback.
+    let preview_bar = row()
+        .key("settings-appearance-preview")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(12.0)
+        .center_y()
+        .radius(12.0)
+        .fill(t.field_bg)
+        .child(
+            col()
+                .grow(1.0)
+                .gap(2.0)
+                .child(
+                    text("预览效果")
+                        .font(t.ty_caption)
+                        .color(t.text_muted),
+                )
+                .child(
+                    text(format!(
+                        "{}模式 · {}强调色",
+                        state.theme_mode.label(),
+                        state.accent.label()
+                    ))
+                    .font(t.ty_ui)
+                    .color(t.text_primary),
+                ),
+        )
+        .child(
+            el().h(28.0)
+                .px(12.0)
+                .radius(14.0)
+                .center()
+                .fill(t.primary_bg)
+                .child(text("允许一次").font(t.ty_caption).color(t.primary_fg)),
+        );
 
     col()
         .w_full()
         .gap(16.0)
-        .child(section_header(
-            "外观",
-            "调整浅色 / 深色模式、主强调色与磨砂外环",
-            None,
-            t,
-        ))
-        .child(card)
+        .child(
+            col()
+                .w_full()
+                .gap(12.0)
+                .child(
+                    text("外观")
+                        .font(t.ty_page_title)
+                        .color(t.text_primary),
+                )
+                .child(hairline(t.hairline).w_full()),
+        )
+        .child(rows_list)
+        .child(el().h(4.0))
+        .child(preview_bar)
 }
 
 fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {

@@ -18,6 +18,17 @@ pub enum ThemeMode {
 }
 
 impl ThemeMode {
+    pub const ALL: &'static [Self] = &[Self::System, Self::Light, Self::Dark];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "系统",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+
     #[must_use]
     pub const fn resolve_dark(self, system_dark: bool) -> bool {
         match self {
@@ -35,24 +46,6 @@ impl ThemeMode {
             Self::Dark => ColorScheme::Dark,
         }
     }
-
-    #[must_use]
-    pub const fn index(self) -> usize {
-        match self {
-            Self::System => 0,
-            Self::Light => 1,
-            Self::Dark => 2,
-        }
-    }
-
-    #[must_use]
-    pub const fn from_index(idx: usize) -> Self {
-        match idx {
-            1 => Self::Light,
-            2 => Self::Dark,
-            _ => Self::System,
-        }
-    }
 }
 
 /// Optional primary accent preset (still keeps list selection strictly neutral gray).
@@ -63,6 +56,7 @@ pub enum AccentPreset {
     Cobalt,
     Emerald,
     Amber,
+    Rose,
     Violet,
 }
 
@@ -72,17 +66,19 @@ impl AccentPreset {
         Self::Cobalt,
         Self::Emerald,
         Self::Amber,
+        Self::Rose,
         Self::Violet,
     ];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Graphite => "石墨（默认）",
-            Self::Cobalt => "钴蓝",
-            Self::Emerald => "松绿",
-            Self::Amber => "琥珀",
-            Self::Violet => "绛紫",
+            Self::Graphite => "默认",
+            Self::Cobalt => "蓝色",
+            Self::Emerald => "绿色",
+            Self::Amber => "橙色",
+            Self::Rose => "粉色",
+            Self::Violet => "紫色",
         }
     }
 
@@ -95,9 +91,11 @@ impl AccentPreset {
             (Self::Cobalt, true) => hex_rgb(0x3B, 0x82, 0xF6),
             (Self::Emerald, false) => hex_rgb(0x1E, 0x8A, 0x3E),
             (Self::Emerald, true) => hex_rgb(0x34, 0xD3, 0x99),
-            (Self::Amber, false) => hex_rgb(0xB4, 0x53, 0x09),
+            (Self::Amber, false) => hex_rgb(0xD9, 0x77, 0x06),
             (Self::Amber, true) => hex_rgb(0xF5, 0x9E, 0x0B),
-            (Self::Violet, false) => hex_rgb(0x6D, 0x28, 0xD9),
+            (Self::Rose, false) => hex_rgb(0xDB, 0x27, 0x77),
+            (Self::Rose, true) => hex_rgb(0xF4, 0x72, 0xB6),
+            (Self::Violet, false) => hex_rgb(0x7C, 0x3A, 0xED),
             (Self::Violet, true) => hex_rgb(0xA7, 0x8B, 0xFA),
         }
     }
@@ -105,9 +103,10 @@ impl AccentPreset {
     #[must_use]
     pub fn primary_fg(self, dark: bool) -> Color {
         match (self, dark) {
-            (Self::Graphite, true) | (Self::Emerald, true) | (Self::Amber, true) => {
-                hex_rgb(0x18, 0x18, 0x18)
-            }
+            (Self::Graphite, true)
+            | (Self::Emerald, true)
+            | (Self::Amber, true)
+            | (Self::Rose, true) => hex_rgb(0x18, 0x18, 0x18),
             _ => Color::WHITE,
         }
     }

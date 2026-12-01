@@ -26,7 +26,8 @@ use pigcode_protocol::methods::{
     RunStartParams, RunStartResult, ThreadCreateParams, ThreadCreateResult,
     ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult, ThreadListParams,
     ThreadListResult, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams,
-    WorktreeListParams, WorktreeListResult, desktop_only, shared,
+    WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
+    desktop_only, shared,
 };
 use pigcode_protocol::noise::{StaticKeypair, StaticPrivateKey};
 use pigcode_protocol::pairing::{DesktopPairPayload, TransportChannel};
@@ -99,6 +100,12 @@ pub enum BridgeCommand {
     WorktreeList {
         host_id: HostId,
         project_id: ProjectId,
+    },
+    WorktreeCreate {
+        host_id: HostId,
+        project_id: ProjectId,
+        branch: String,
+        base_ref: Option<String>,
     },
     ThreadOpen {
         host_id: HostId,
@@ -227,6 +234,11 @@ pub enum BridgeCommand {
     RefreshWorkspaceGit {
         root: PathBuf,
     },
+    GitSwitchBranch {
+        root: PathBuf,
+        branch: String,
+        create: bool,
+    },
     Shutdown,
 }
 
@@ -257,6 +269,10 @@ pub enum BridgeEvent {
     WorktreesLoaded {
         project_id: ProjectId,
         worktrees: Vec<WorktreeSummary>,
+    },
+    WorktreeCreated {
+        project_id: ProjectId,
+        worktree: WorktreeSummary,
     },
     ThreadSubscribed {
         thread_id: ThreadId,
@@ -321,7 +337,9 @@ pub enum BridgeEvent {
     RemoteHostRemoved(HostId),
     WorkspaceGitLoaded {
         root: PathBuf,
+        is_git_repo: bool,
         branch: Option<String>,
+        branches: Vec<String>,
         patch_text: String,
     },
     Toast(String),
@@ -740,6 +758,51 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     project_id,
                     worktrees: list.worktrees,
                 });
+            }
+        }
+        BridgeCommand::WorktreeCreate {
+            host_id,
+            project_id,
+            branch,
+            base_ref,
+        } => {
+            let res: Result<WorktreeCreateResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::WORKTREE_CREATE,
+                Some(&WorktreeCreateParams {
+                    project_id: project_id.clone(),
+                    branch,
+                    base_ref,
+                    thread_id: None,
+                }),
+            )
+            .await;
+            match res {
+                Ok(created) => {
+                    ctx.emitter.send(BridgeEvent::WorktreeCreated {
+                        project_id: project_id.clone(),
+                        worktree: created.worktree,
+                    });
+                    if let Ok(list) = dispatch_typed::<_, WorktreeListResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::WORKTREE_LIST,
+                        Some(&WorktreeListParams {
+                            project_id: project_id.clone(),
+                        }),
+                    )
+                    .await
+                    {
+                        ctx.emitter.send(BridgeEvent::WorktreesLoaded {
+                            project_id,
+                            worktrees: list.worktrees,
+                        });
+                    }
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("创建 Worktree 失败: {err}"))),
             }
         }
         BridgeCommand::ThreadOpen {
@@ -1515,14 +1578,52 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         BridgeCommand::RefreshWorkspaceGit { root } => {
             let emitter = ctx.emitter.clone();
             drop(tokio::task::spawn_blocking(move || {
-                let branch = detect_git_branch(&root);
-                let patch_text =
-                    crate::workspace_fs::load_workspace_git_diff(&root).unwrap_or_default();
+                let (is_git_repo, branch, branches) = inspect_local_git(&root);
+                let patch_text = if is_git_repo {
+                    crate::workspace_fs::load_workspace_git_diff(&root).unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 emitter.send(BridgeEvent::WorkspaceGitLoaded {
                     root,
+                    is_git_repo,
                     branch,
+                    branches,
                     patch_text,
                 });
+            }));
+        }
+        BridgeCommand::GitSwitchBranch {
+            root,
+            branch,
+            create,
+        } => {
+            let emitter = ctx.emitter.clone();
+            drop(tokio::task::spawn_blocking(move || {
+                match switch_or_create_git_branch(&root, &branch, create) {
+                    Ok(()) => {
+                        let (is_git_repo, current, branches) = inspect_local_git(&root);
+                        let patch_text = if is_git_repo {
+                            crate::workspace_fs::load_workspace_git_diff(&root).unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        emitter.send(BridgeEvent::WorkspaceGitLoaded {
+                            root,
+                            is_git_repo,
+                            branch: current.clone(),
+                            branches,
+                            patch_text,
+                        });
+                        let label = current.unwrap_or(branch);
+                        emitter.send(BridgeEvent::Toast(if create {
+                            format!("已创建并切换到分支「{label}」")
+                        } else {
+                            format!("已切换到分支「{label}」")
+                        }));
+                    }
+                    Err(err) => emitter.send(BridgeEvent::Error(err)),
+                }
             }));
         }
         BridgeCommand::Shutdown => {}
@@ -2011,7 +2112,91 @@ pub fn detect_git_branch(dir: &Path) -> Option<String> {
     let branch = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if branch.is_empty() {
         None
+    } else if branch == "HEAD" {
+        // Detached HEAD: show short SHA matching legacy `游离 HEAD · <sha>`.
+        let sha_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "--short=7", "HEAD"])
+            .output()
+            .ok();
+        let short_sha = sha_out
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Some(match short_sha {
+            Some(sha) => format!("游离 HEAD · {sha}"),
+            None => "游离 HEAD".into(),
+        })
     } else {
         Some(branch)
+    }
+}
+
+/// Inspects whether `dir` is a Git repository, its active branch label, and local branches.
+fn inspect_local_git(dir: &Path) -> (bool, Option<String>, Vec<String>) {
+    let check = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output();
+    let is_git = check.is_ok_and(|o| {
+        o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true"
+    });
+    if !is_git {
+        return (false, None, Vec::new());
+    }
+    let current = detect_git_branch(dir);
+    let mut branches = Vec::new();
+    if let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["branch", "--format=%(refname:short)"])
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                branches.push(trimmed.to_owned());
+            }
+        }
+    }
+    if let Some(cur) = current.as_deref() {
+        branches.sort_by(|a, b| (b == cur).cmp(&(a == cur)).then_with(|| a.cmp(b)));
+    }
+    (true, current, branches)
+}
+
+/// Validates a user-entered Git branch name and executes `git checkout` or `git checkout -b`.
+fn switch_or_create_git_branch(dir: &Path, raw_branch: &str, create: bool) -> Result<(), String> {
+    let branch = raw_branch.trim();
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.contains("..")
+        || branch.contains(char::is_whitespace)
+        || branch.contains('\0')
+    {
+        return Err(format!("分支名不合法：{branch}"));
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(dir).arg("checkout");
+    if create {
+        cmd.arg("-b").arg(branch);
+    } else {
+        cmd.arg(branch);
+    }
+    let out = cmd
+        .output()
+        .map_err(|err| format!("无法执行 git checkout：{err}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(if stderr.is_empty() {
+            format!("切换分支「{branch}」失败")
+        } else {
+            format!("切换分支失败：{stderr}")
+        })
     }
 }

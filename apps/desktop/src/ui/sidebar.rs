@@ -30,7 +30,6 @@ pub fn build_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>
 }
 
 fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    let new_thread_active = matches!(state.home_view, HomeView::NewThread);
     let schedules_active = matches!(state.home_view, HomeView::Schedules);
     let new_thread_sc = if cfg!(target_os = "macos") {
         "⌘N"
@@ -38,7 +37,9 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         "Ctrl N"
     };
 
-    // Fixed top navigation matching legacy `WorkspaceSidebarHead` (does not scroll away).
+    // Fixed top navigation matching legacy `WorkspaceSidebarHead` (`workspace-sidebar-layout.tsx`):
+    // `新会话` is an action button and NEVER renders an active/selected pill; only `定时任务`
+    // and concrete thread rows carry selected state.
     let fixed_head = col()
         .key("sidebar-fixed-head")
         .w_full()
@@ -52,7 +53,7 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                 &icons::PENCIL,
                 "新会话",
                 Some(new_thread_sc),
-                new_thread_active,
+                false,
                 t,
             )
             .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| s.open_new_thread(tx)),
