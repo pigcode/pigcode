@@ -11,7 +11,7 @@ use pigcode_client::{
     RemoteRpcSession,
 };
 use pigcode_host::crypto::MasterKey;
-use pigcode_host::rpc::desktop::DesktopRpcDispatcher;
+use pigcode_host::rpc::RoleRpcDispatcher;
 use pigcode_host::settings::SettingsStore;
 use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
 use pigcode_protocol::methods::{
@@ -462,7 +462,7 @@ impl UiEmitter {
 
 struct BridgeContext {
     local_host_id: HostId,
-    local_rpc: DesktopRpcDispatcher,
+    local_rpc: Arc<RoleRpcDispatcher>,
     profile_dir: PathBuf,
     settings_store: SettingsStore,
     client_private_key: Option<StaticPrivateKey>,
@@ -536,7 +536,14 @@ async fn run_bridge_actor(
         .transport()
         .and_then(|t| t.lan_local_addr())
         .map(|a| format!("ws://{a}/ws"));
-    let Some(local_rpc) = host.desktop_rpc().cloned() else {
+    let Some(local_rpc) = host.role_dispatcher().cloned() else {
+        emitter.send(BridgeEvent::LocalHostError(
+            "本机 Host 未挂载 RoleRpcDispatcher".into(),
+        ));
+        host.shutdown().await;
+        return;
+    };
+    let Some(mut local_events) = local_rpc.desktop().map(|d| d.subscribe_events()) else {
         emitter.send(BridgeEvent::LocalHostError(
             "本机 Host 未挂载 DesktopRpcDispatcher".into(),
         ));
@@ -551,7 +558,6 @@ async fn run_bridge_actor(
     });
 
     // Forward live local Host events to UI.
-    let mut local_events = local_rpc.subscribe_events();
     let local_emitter = emitter.clone();
     let local_hid = local_host_id.clone();
     let event_pump = tokio::spawn(async move {
@@ -1695,7 +1701,7 @@ async fn dispatch_typed<P: Serialize, R: serde::de::DeserializeOwned>(
 }
 
 async fn local_call<P: Serialize, R: serde::de::DeserializeOwned>(
-    rpc: &DesktopRpcDispatcher,
+    rpc: &RoleRpcDispatcher,
     method: &str,
     params: Option<&P>,
 ) -> Result<R, String> {
@@ -1716,7 +1722,7 @@ async fn local_call<P: Serialize, R: serde::de::DeserializeOwned>(
 }
 
 async fn hydrate_local_host(
-    rpc: &DesktopRpcDispatcher,
+    rpc: &RoleRpcDispatcher,
     host_id: &HostId,
 ) -> Result<HostHydrationPayload, String> {
     let status: HostStatusResult = local_call::<Value, _>(rpc, shared::HOST_STATUS, None).await?;

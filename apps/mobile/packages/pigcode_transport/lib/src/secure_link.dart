@@ -1714,6 +1714,10 @@ final class SecureLink implements RpcTransport {
         if (!identical(_activeSession, newSession) || _closed) {
           return;
         }
+        if (_isLiveDeviceRevokedFrame(bytes)) {
+          _handleActiveSessionRevoked();
+          return;
+        }
         if (!_incomingMessagesController.isClosed) {
           _incomingMessagesController.add(bytes);
         }
@@ -1748,6 +1752,50 @@ final class SecureLink implements RpcTransport {
         await previous.drainOutbound();
         await previous.close(WebSocketStatus.normalClosure, 'hot switched');
       }());
+    }
+  }
+
+  bool _isLiveDeviceRevokedFrame(Uint8List bytes) {
+    // Fast-path: normal RPC responses/events can be large; `{"type":"device.revoked"}` is tiny.
+    if (bytes.length > 256) {
+      return false;
+    }
+    try {
+      final decoded = jsonDecode(utf8.decode(bytes));
+      if (decoded is! Map<String, Object?> || decoded.containsKey('jsonrpc')) {
+        return false;
+      }
+      return HandshakeControlFrame.fromJson(decoded)
+          is HandshakeControlFrameDeviceRevoked;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _handleActiveSessionRevoked() {
+    if (_closed) {
+      return;
+    }
+    final session = _activeSession;
+    _activeSession = null;
+    if (session != null) {
+      session.detachMessageSink();
+      unawaited(
+        session.close(WebSocketStatus.policyViolation, 'device revoked'),
+      );
+    }
+    _emitState(
+      const SecureLinkState(
+        status: SecureLinkStatus.revoked,
+        disconnectReason: 'Device access has been revoked by the host.',
+        error: SecureLinkException(
+          SecureLinkErrorCode.revoked,
+          'Device access has been revoked by the host.',
+        ),
+      ),
+    );
+    if (!_incomingMessagesController.isClosed) {
+      unawaited(_incomingMessagesController.close());
     }
   }
 

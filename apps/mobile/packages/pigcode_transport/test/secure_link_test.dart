@@ -618,6 +618,14 @@ final class _MockHostAndRelayServer {
     _activeHostSessions.clear();
   }
 
+  Future<void> revokeActiveHostSessions() async {
+    for (final s in _activeHostSessions.toList()) {
+      await s.sendJson(const HandshakeControlFrameDeviceRevoked().toJson());
+      await s.close();
+    }
+    _activeHostSessions.clear();
+  }
+
   Future<void> close() async {
     for (final s in _activeHostSessions.toList()) {
       await s.close();
@@ -1617,6 +1625,60 @@ void main() {
             expect((await rpc.hostStatus()).runtime, equals('lan'));
             await rpc.close();
           }
+        },
+      );
+
+      test(
+        'live device.revoked control frame on ready session transitions SecureLink to revoked immediately',
+        () async {
+          final server = await _MockHostAndRelayServer.start();
+          addTearDown(server.close);
+
+          final link = SecureLink(
+            localKeyPair: await NoiseStaticKeyPair.generate(),
+            relayClient: RelayClient(allowInsecureLoopback: true),
+          );
+          addTearDown(link.close);
+
+          await link.connect(
+            hostPublicKey: server.hostKeyPair.publicKey,
+            relayUrl: server.relayWsUrl,
+            relayToken: server.relayToken,
+            lanAddresses: <String>[server.lanWsUrl],
+          );
+
+          final rpc = PigcodeRpcClient(transport: link);
+          addTearDown(() => rpc.close(closeTransport: false));
+          final protocolErrors = <Object>[];
+          final errSub = rpc.protocolErrors.listen(protocolErrors.add);
+          addTearDown(errSub.cancel);
+
+          expect((await rpc.hostStatus()).runtime, equals('lan'));
+
+          final revoked = Completer<SecureLinkState>();
+          final stateSub = link.states.listen((state) {
+            if (state.status == SecureLinkStatus.revoked &&
+                !revoked.isCompleted) {
+              revoked.complete(state);
+            }
+          });
+          addTearDown(stateSub.cancel);
+
+          await server.revokeActiveHostSessions();
+          final revokedState = await revoked.future.timeout(
+            const Duration(seconds: 3),
+          );
+          expect(revokedState.status, equals(SecureLinkStatus.revoked));
+          expect(
+            revokedState.error,
+            isA<SecureLinkException>().having(
+              (e) => e.code,
+              'code',
+              SecureLinkErrorCode.revoked,
+            ),
+          );
+          await rpc.done.timeout(const Duration(seconds: 3));
+          expect(protocolErrors, isEmpty);
         },
       );
     },
