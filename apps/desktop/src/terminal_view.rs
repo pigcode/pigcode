@@ -229,7 +229,7 @@ impl TerminalViewState {
                     emu.feed(b"^C\r\n$ ");
                 } else if bytes == [0x1b] {
                     emu.feed(b"<ESC>");
-                } else if bytes == [b'\r'] {
+                } else if bytes == b"\r" {
                     emu.feed(b"\r\n$ ");
                 } else {
                     emu.feed(bytes);

@@ -541,6 +541,7 @@ fn create_sibling_temp_dir(repo_root: &Path) -> Result<PathBuf, GitError> {
         }
         let candidate = parent.join(format!("{prefix}-pigcode-{suffix}"));
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
         {

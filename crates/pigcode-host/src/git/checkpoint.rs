@@ -563,6 +563,7 @@ struct TempIndexGuard {
 impl TempIndexGuard {
     fn new() -> Result<Self, GitError> {
         let dir = std::env::temp_dir().join(format!("pigcode-index-{}", Uuid::new_v4().simple()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
         {

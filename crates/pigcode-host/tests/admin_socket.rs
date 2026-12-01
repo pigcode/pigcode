@@ -1264,7 +1264,7 @@ async fn admin_socket_all_6_error_codes_and_256kib_oom_cap() {
     );
 
     let r2_no_id =
-        send_raw(br#"{"method":"host.status"}"#.iter().copied().chain([b'\n']).collect()).await;
+        send_raw(br#"{"method":"host.status"}"#.iter().copied().chain(*b"\n").collect()).await;
     assert_eq!(
         r2_no_id.error.expect("err").code,
         AdminErrorCode::InvalidRequest
@@ -1274,7 +1274,7 @@ async fn admin_socket_all_6_error_codes_and_256kib_oom_cap() {
         br#"{"id":"req-bad-p","method":"host.status","params":[1,2]}"#
             .iter()
             .copied()
-            .chain([b'\n'])
+            .chain(*b"\n")
             .collect(),
     )
     .await;
@@ -1286,7 +1286,7 @@ async fn admin_socket_all_6_error_codes_and_256kib_oom_cap() {
 
     // 3. METHOD_NOT_FOUND
     let r3 = send_raw(
-        br#"{"id":"req-nf","method":"host.doesNotExist"}"#.iter().copied().chain([b'\n']).collect(),
+        br#"{"id":"req-nf","method":"host.doesNotExist"}"#.iter().copied().chain(*b"\n").collect(),
     )
     .await;
     assert_eq!(r3.id.as_deref(), Some("req-nf"));
@@ -1297,7 +1297,7 @@ async fn admin_socket_all_6_error_codes_and_256kib_oom_cap() {
         br#"{"id":"req-ip","method":"host.setName","params":{"hostName":"   "}}"#
             .iter()
             .copied()
-            .chain([b'\n'])
+            .chain(*b"\n")
             .collect(),
     )
     .await;
@@ -1308,7 +1308,7 @@ async fn admin_socket_all_6_error_codes_and_256kib_oom_cap() {
         br#"{"id":"req-stop-bad","method":"host.stop","params":{"reason":"bogus"}}"#
             .iter()
             .copied()
-            .chain([b'\n'])
+            .chain(*b"\n")
             .collect(),
     )
     .await;
