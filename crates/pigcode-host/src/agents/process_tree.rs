@@ -1,7 +1,7 @@
 //! Zero-`unsafe` Agent process tree isolation, atomic `agent-processes.json` lifecycle tracking,
 //! PID-reuse-safe termination, and startup orphan sweeping (RFC 02 §2.3, §5.1, §7.2).
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
@@ -645,7 +645,7 @@ fn is_process_alive_status(status: ProcessStatus) -> bool {
     !matches!(status, ProcessStatus::Zombie | ProcessStatus::Dead)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn refresh_all_processes() -> Result<System, ProcessTreeError> {
     let mut system = System::new().map_err(|err| ProcessTreeError::Inspect {
         message: err.to_string(),
@@ -898,34 +898,158 @@ async fn terminate_unix_process_tree(
 }
 
 #[cfg(windows)]
+fn collect_windows_targets(
+    system: &System,
+    root_pid: u32,
+    recorded_start_time_secs: u64,
+    host_pid: u32,
+) -> Result<Vec<u32>, TerminateOutcome> {
+    if recorded_start_time_secs == 0 {
+        return Err(TerminateOutcome::SkippedPidReused);
+    }
+
+    let root_sys_pid = SysPid::from_u32(root_pid);
+    let mut targets = Vec::new();
+
+    if let Some(root_proc) = system.process(root_sys_pid) {
+        let live_start = root_proc.start_time();
+        if !start_time_matches(recorded_start_time_secs, live_start) {
+            return Err(TerminateOutcome::SkippedPidReused);
+        }
+        if is_process_alive_status(root_proc.status()) {
+            targets.push(root_pid);
+        }
+    }
+
+    let min_child_start = recorded_start_time_secs.saturating_sub(START_TIME_TOLERANCE_SECS);
+    let mut children_by_parent: HashMap<u32, Vec<(u32, u64)>> = HashMap::new();
+    for (sys_pid, proc_info) in system.processes() {
+        if !is_process_alive_status(proc_info.status()) {
+            continue;
+        }
+        if let Some(parent_sys) = proc_info.parent() {
+            children_by_parent
+                .entry(parent_sys.as_u32())
+                .or_default()
+                .push((sys_pid.as_u32(), proc_info.start_time()));
+        }
+    }
+
+    // On Windows, `InheritedFromUniqueProcessId` persists even after the parent exits, so a BFS
+    // from `root_pid` discovers orphaned descendants as well. Guard against parent-PID reuse by
+    // requiring each descendant's start_time to be >= root's recorded start_time (minus tolerance).
+    let mut queue = VecDeque::new();
+    queue.push_back(root_pid);
+    let mut visited = HashSet::new();
+    visited.insert(root_pid);
+    while let Some(current) = queue.pop_front() {
+        if let Some(children) = children_by_parent.get(&current) {
+            for &(child_pid, child_start) in children {
+                if child_pid > 4
+                    && child_pid != host_pid
+                    && child_start >= min_child_start
+                    && visited.insert(child_pid)
+                {
+                    targets.push(child_pid);
+                    queue.push_back(child_pid);
+                }
+            }
+        }
+    }
+
+    Ok(targets)
+}
+
+#[cfg(windows)]
+fn any_windows_targets_alive(
+    targets: &[u32],
+    root_pid: u32,
+    recorded_start_time_secs: u64,
+) -> Result<bool, ProcessTreeError> {
+    if targets.is_empty() {
+        return Ok(false);
+    }
+    let mut system = System::new().map_err(|err| ProcessTreeError::Inspect {
+        message: err.to_string(),
+    })?;
+    let sys_pids: Vec<SysPid> = targets.iter().map(|&p| SysPid::from_u32(p)).collect();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&sys_pids),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    let min_child_start = recorded_start_time_secs.saturating_sub(START_TIME_TOLERANCE_SECS);
+    for &target_pid in targets {
+        if let Some(proc_info) = system.process(SysPid::from_u32(target_pid))
+            && is_process_alive_status(proc_info.status())
+        {
+            let live_start = proc_info.start_time();
+            let belongs_to_tree = if target_pid == root_pid {
+                start_time_matches(recorded_start_time_secs, live_start)
+            } else {
+                live_start >= min_child_start
+            };
+            if belongs_to_tree {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(windows)]
+async fn run_windows_taskkill(targets: &[u32], force: bool) -> Result<(), ProcessTreeError> {
+    for &target_pid in targets {
+        let pid_str = target_pid.to_string();
+        let mut args = vec!["/T"];
+        if force {
+            args.push("/F");
+        }
+        args.push("/PID");
+        args.push(&pid_str);
+
+        let output = tokio::process::Command::new("taskkill")
+            .args(&args)
+            .output()
+            .await
+            .map_err(|err| ProcessTreeError::Terminate {
+                pid: target_pid,
+                message: format!(
+                    "failed to execute taskkill {}: {err}",
+                    if force { "/T /F" } else { "/T" }
+                ),
+            })?;
+        debug!(
+            pid = target_pid,
+            force,
+            status = ?output.status,
+            "issued Windows taskkill"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 async fn terminate_windows_process_tree(
     pid: u32,
     recorded_start_time_secs: u64,
     grace: Duration,
 ) -> Result<TerminateOutcome, ProcessTreeError> {
-    let Some(live_start) = query_process_start_time(pid) else {
-        return Ok(TerminateOutcome::AlreadyExited);
-    };
-    if !start_time_matches(recorded_start_time_secs, live_start) {
-        return Ok(TerminateOutcome::SkippedPidReused);
-    }
+    let host_pid = std::process::id();
+    let system = refresh_all_processes()?;
+    let initial_targets =
+        match collect_windows_targets(&system, pid, recorded_start_time_secs, host_pid) {
+            Ok(targets) if targets.is_empty() => return Ok(TerminateOutcome::AlreadyExited),
+            Ok(targets) => targets,
+            Err(early_outcome) => return Ok(early_outcome),
+        };
 
     // Graceful tree termination first (`taskkill /T /PID <pid>`).
-    let graceful_status = tokio::process::Command::new("taskkill")
-        .args(["/T", "/PID", &pid.to_string()])
-        .output()
-        .await
-        .map_err(|err| ProcessTreeError::Terminate {
-            pid,
-            message: format!("failed to execute taskkill /T: {err}"),
-        })?;
-    debug!(pid, status = ?graceful_status.status, "issued Windows graceful taskkill /T");
+    run_windows_taskkill(&initial_targets, false).await?;
 
     let deadline = Instant::now() + grace;
     loop {
-        let still_same_process = query_process_start_time(pid)
-            .is_some_and(|start| start_time_matches(recorded_start_time_secs, start));
-        if !still_same_process {
+        if !any_windows_targets_alive(&initial_targets, pid, recorded_start_time_secs)? {
             return Ok(TerminateOutcome::TerminatedGracefully);
         }
         let now = Instant::now();
@@ -936,22 +1060,42 @@ async fn terminate_windows_process_tree(
         tokio::time::sleep(sleep_for).await;
     }
 
+    // Re-scan before escalating to forced kill in case new descendants spawned or root exited
+    // while grandchildren survived.
+    let system_after = refresh_all_processes()?;
+    let mut escalation_targets =
+        collect_windows_targets(&system_after, pid, recorded_start_time_secs, host_pid)
+            .unwrap_or_default();
+    let min_child_start = recorded_start_time_secs.saturating_sub(START_TIME_TOLERANCE_SECS);
+    for &prev_pid in &initial_targets {
+        if escalation_targets.contains(&prev_pid) {
+            continue;
+        }
+        if let Some(proc_info) = system_after.process(SysPid::from_u32(prev_pid))
+            && is_process_alive_status(proc_info.status())
+        {
+            let live_start = proc_info.start_time();
+            let belongs = if prev_pid == pid {
+                start_time_matches(recorded_start_time_secs, live_start)
+            } else {
+                live_start >= min_child_start
+            };
+            if belongs {
+                escalation_targets.push(prev_pid);
+            }
+        }
+    }
+
+    if escalation_targets.is_empty() {
+        return Ok(TerminateOutcome::TerminatedGracefully);
+    }
+
     // Escalate to forced tree kill (`taskkill /T /F /PID <pid>`).
-    let force_output = tokio::process::Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .output()
-        .await
-        .map_err(|err| ProcessTreeError::Terminate {
-            pid,
-            message: format!("failed to execute taskkill /T /F: {err}"),
-        })?;
-    debug!(pid, status = ?force_output.status, "issued Windows forced taskkill /T /F");
+    run_windows_taskkill(&escalation_targets, true).await?;
 
     let kill_deadline = Instant::now() + Duration::from_millis(500);
     while Instant::now() < kill_deadline {
-        let still_same_process = query_process_start_time(pid)
-            .is_some_and(|start| start_time_matches(recorded_start_time_secs, start));
-        if !still_same_process {
+        if !any_windows_targets_alive(&escalation_targets, pid, recorded_start_time_secs)? {
             break;
         }
         tokio::time::sleep(TERMINATE_POLL_INTERVAL).await;

@@ -771,6 +771,10 @@ import sys
 import threading
 import time
 
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8")
+
 write_lock = threading.Lock()
 pending_client_requests = {}
 next_client_req_id = 100

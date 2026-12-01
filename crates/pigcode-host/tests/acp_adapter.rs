@@ -64,6 +64,10 @@ import threading
 import time
 import urllib.request
 
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8")
+
 SCENARIO = os.environ.get("MOCK_SCENARIO", "basic")
 LOG_PATH = os.environ.get("MOCK_LOG_PATH", "")
 GRANDCHILD_PID_PATH = os.environ.get("MOCK_GRANDCHILD_PID_PATH", "")
