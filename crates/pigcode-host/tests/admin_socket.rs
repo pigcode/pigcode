@@ -395,6 +395,7 @@ fn init_temp_git_repo() -> TempDir {
     run_git(root, &["init", "-b", "main"]);
     run_git(root, &["config", "user.name", "Pigcode Test"]);
     run_git(root, &["config", "user.email", "test@pigcode.local"]);
+    run_git(root, &["config", "core.autocrlf", "false"]);
 
     fs::write(root.join("README.md"), "# Pigcode\ninitial line\n").expect("write README");
     fs::write(root.join(".gitignore"), ".env\n").expect("write .gitignore");
@@ -2953,7 +2954,16 @@ async fn desktop_rpc_ready_session_over_lan_noise_pushes_unredacted_notification
         .expect("pair desktop device");
 
     let lan_addr = transport.lan_local_addr().expect("lan addr");
-    let lan_url = format!("ws://{lan_addr}/ws");
+    let connect_addr = if lan_addr.ip().is_unspecified() {
+        if lan_addr.is_ipv4() {
+            SocketAddr::from(([127, 0, 0, 1], lan_addr.port()))
+        } else {
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], lan_addr.port()))
+        }
+    } else {
+        lan_addr
+    };
+    let lan_url = format!("ws://{connect_addr}/ws");
     let (mut ws, _) = connect_async(&lan_url).await.expect("connect LAN WS");
 
     let mut noise = NoiseHandshake::new_initiator(&peer_kp.private, &transport.host_public_key())

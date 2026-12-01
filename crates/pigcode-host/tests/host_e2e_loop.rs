@@ -993,6 +993,9 @@ async fn init_temp_git_repo(dir: &Path) -> (String, Vec<u8>) {
     git.run(Some(dir), ["config", "user.email", "e2e@pigcode.local"])
         .await
         .expect("git config user.email");
+    git.run(Some(dir), ["config", "core.autocrlf", "false"])
+        .await
+        .expect("git config core.autocrlf");
     fs::write(dir.join("README.md"), "# Pigcode E2E Repo\n").expect("write README.md");
     git.run(Some(dir), ["add", "README.md"])
         .await
@@ -1156,7 +1159,16 @@ async fn full_host_runtime_e2e_pairing_role_isolation_acp_checkpoints_recovery_a
         .expect("transport")
         .lan_local_addr()
         .expect("LAN addr");
-    let lan_ws_url = format!("ws://{lan_addr}/ws");
+    let connect_addr = if lan_addr.ip().is_unspecified() {
+        if lan_addr.is_ipv4() {
+            SocketAddr::from(([127, 0, 0, 1], lan_addr.port()))
+        } else {
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], lan_addr.port()))
+        }
+    } else {
+        lan_addr
+    };
+    let lan_ws_url = format!("ws://{connect_addr}/ws");
 
     let (mut desktop, _desktop_kp) = SimulatedPeerClient::pair_over_lan_desktop(
         &lan_ws_url,

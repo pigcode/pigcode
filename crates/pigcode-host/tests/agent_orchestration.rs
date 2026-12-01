@@ -333,6 +333,7 @@ fn init_git_repo(dir: &Path) {
     };
 
     run_git(&["init", "-b", "main"]);
+    run_git(&["config", "core.autocrlf", "false"]);
     fs::write(dir.join("hello.txt"), "initial content\n").expect("write initial file");
     run_git(&["add", "-A"]);
     run_git(&["commit", "-m", "initial commit"]);

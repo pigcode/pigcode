@@ -47,6 +47,7 @@ fn init_empty_repo(root: &Path) {
     run_git(root, &["init", "-q"]);
     run_git(root, &["config", "user.name", "Pigcode Test"]);
     run_git(root, &["config", "user.email", "test@pigcode.local"]);
+    run_git(root, &["config", "core.autocrlf", "false"]);
 }
 
 fn init_committed_repo(dir: &Path) -> (PathBuf, String) {

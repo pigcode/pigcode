@@ -567,7 +567,16 @@ struct PeerWs {
 
 impl PeerWs {
     async fn connect_lan(addr: SocketAddr) -> Self {
-        let url = format!("ws://{addr}/ws");
+        let connect_addr = if addr.ip().is_unspecified() {
+            if addr.is_ipv4() {
+                SocketAddr::from(([127, 0, 0, 1], addr.port()))
+            } else {
+                SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], addr.port()))
+            }
+        } else {
+            addr
+        };
+        let url = format!("ws://{connect_addr}/ws");
         let (ws, _) = connect_async(&url).await.expect("connect LAN ws");
         Self { ws }
     }
