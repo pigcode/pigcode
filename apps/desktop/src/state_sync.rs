@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use pigcode_client::{HostChannel, ThreadTimeline};
+use pigcode_protocol::pairing::DesktopPairPayload;
 use pigcode_protocol::{
     AgentInstanceOption, ApprovalDecision as ProtoApprovalDecision, CheckpointId,
     CheckpointPhase as ProtoCheckpointPhase, DeviceRole, HostEvent, HostId, PermissionMode,
@@ -18,7 +19,8 @@ use crate::host_bridge::{
 use crate::state::{
     ActivePairingState, AgentConfigItem, AgentModelItem, AppearanceFontSizeField,
     AppearanceHexField, CheckpointItem, CheckpointPhase, DesktopState, HomeView, HostUiMeta,
-    PrimaryNav, ProjectUiItem, RemotePairingBanner, SettingsSection, ThreadDisplay,
+    PrimaryNav, ProjectUiItem, RemoteHostDialog, RemotePairingBanner, SettingsSection,
+    ThreadDisplay,
 };
 use crate::ui::theme::{
     AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
@@ -165,6 +167,15 @@ impl DesktopState {
 
                 if is_remote {
                     self.settings.remote_pairing_banner = None;
+                    if matches!(
+                        self.settings.remote_host_dialog,
+                        Some(RemoteHostDialog::AddServer)
+                    ) {
+                        self.settings.remote_host_dialog = None;
+                        self.settings.remote_pair_input.replace_text("");
+                        self.settings.remote_pair_name_input.replace_text("");
+                        self.settings.remote_pair_allow_loopback = false;
+                    }
                     self.show_toast(format!("已连接远程主机「{host_name}」"));
                     let snap = self.store.export_remote_snapshot();
                     self.send_bridge(BridgeCommand::SaveOfflineSnapshot(snap));
@@ -1581,18 +1592,124 @@ impl DesktopState {
         });
     }
 
+    pub fn open_add_remote_host_dialog(&mut self, tx: Option<&mut rune::Tx>) {
+        self.open_settings(SettingsSection::RemoteHosts);
+        self.settings.default_host_menu_open = false;
+        self.settings.remote_pair_input.replace_text("");
+        self.settings.remote_pair_name_input.replace_text("");
+        self.settings.remote_pair_allow_loopback = false;
+        self.settings.remote_pairing_banner = None;
+        self.settings.remote_host_dialog = Some(RemoteHostDialog::AddServer);
+        if let Some(tx) = tx {
+            tx.focus_when_shown("add-host-link-input", false);
+        }
+    }
+
+    pub fn open_share_computer_dialog(&mut self, mobile_role: bool) {
+        self.open_settings(SettingsSection::RemoteHosts);
+        self.settings.default_host_menu_open = false;
+        self.settings.pairing_role_mobile = mobile_role;
+        self.settings.share_editing_name = false;
+        self.settings.remote_host_dialog = Some(RemoteHostDialog::ShareComputer);
+    }
+
+    pub fn open_remove_remote_host_dialog(&mut self, host_id: String, host_name: String) {
+        self.settings.default_host_menu_open = false;
+        self.settings.remote_host_dialog = Some(RemoteHostDialog::ConfirmRemove {
+            host_id,
+            host_name,
+        });
+    }
+
+    #[must_use]
+    pub fn is_add_host_form_dirty(&self) -> bool {
+        !self.settings.remote_pair_input.text.trim().is_empty()
+            || !self.settings.remote_pair_name_input.text.trim().is_empty()
+            || matches!(
+                self.settings.remote_pairing_banner,
+                Some(
+                    RemotePairingBanner::Connecting
+                        | RemotePairingBanner::AwaitingApproval { .. }
+                )
+            )
+    }
+
+    /// Closes the active Remote Host modal; obeys Orca's dirty-form guard on outside clicks (`force = false`).
+    pub fn close_remote_host_dialog(&mut self, force: bool) {
+        if !force
+            && matches!(
+                self.settings.remote_host_dialog,
+                Some(RemoteHostDialog::AddServer)
+            )
+            && self.is_add_host_form_dirty()
+        {
+            return;
+        }
+        self.settings.remote_host_dialog = None;
+        self.settings.share_editing_name = false;
+        self.settings.remote_pair_input.replace_text("");
+        self.settings.remote_pair_name_input.replace_text("");
+        self.settings.remote_pair_allow_loopback = false;
+        self.settings.remote_pairing_banner = None;
+    }
+
+    pub fn paste_remote_pair_link_from_clipboard(&mut self) {
+        let Some(raw) = read_system_clipboard_text() else {
+            self.show_toast("无法读取系统剪贴板");
+            return;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.show_toast("剪贴板为空");
+            return;
+        }
+        self.settings.remote_pair_input.replace_text(trimmed);
+        self.settings.remote_pair_allow_loopback = false;
+        self.settings.remote_pairing_banner = None;
+    }
+
     pub fn start_remote_host_pairing(&mut self) {
         let raw = self.settings.remote_pair_input.text.trim().to_owned();
         if raw.is_empty() {
             self.show_toast("请先粘贴远程主机的 pigcode://pair 链接或 JSON");
             return;
         }
+        match parse_pair_link_preview(&raw) {
+            Some(Ok(info)) => {
+                if info.expired {
+                    self.settings.remote_pairing_banner = Some(RemotePairingBanner::Failed(
+                        "此访问链接已过期，请在对端主机重新生成".into(),
+                    ));
+                    return;
+                }
+                if info.loopback_only && !self.settings.remote_pair_allow_loopback {
+                    self.settings.remote_pairing_banner = Some(RemotePairingBanner::Failed(
+                        "此链接仅指向本机回环地址，请开启下方 SSH 隧道选项或在远程主机使用局域网/中继地址重新生成".into(),
+                    ));
+                    return;
+                }
+            }
+            Some(Err(err)) => {
+                self.settings.remote_pairing_banner = Some(RemotePairingBanner::Failed(err));
+                return;
+            }
+            None => return,
+        }
+
+        let display_name = {
+            let trimmed = self.settings.remote_pair_name_input.text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let allow_loopback = self.settings.remote_pair_allow_loopback;
         self.settings.remote_pairing_banner = Some(RemotePairingBanner::Connecting);
-        self.settings.remote_pair_input.replace_text("");
         if !self.live_mode {
             return;
         }
-        self.send_bridge(BridgeCommand::PairRemoteHost { payload_input: raw });
+        self.send_bridge(BridgeCommand::PairRemoteHost {
+            payload_input: raw,
+            display_name,
+            allow_loopback,
+        });
     }
 
     pub fn reconnect_remote_host(&mut self, host_id: &str) {
@@ -1610,7 +1727,17 @@ impl DesktopState {
     }
 
     pub fn remove_remote_host(&mut self, host_id: &str) {
+        self.settings.remote_host_dialog = None;
         if !self.live_mode {
+            let removed_name = self
+                .hosts
+                .iter()
+                .find(|h| h.id == host_id && !h.is_local)
+                .map(|h| h.name.clone());
+            self.hosts.retain(|h| h.id != host_id || h.is_local);
+            if let Some(name) = removed_name {
+                self.show_toast(format!("已移除远程主机「{name}」"));
+            }
             return;
         }
         self.send_bridge(BridgeCommand::RemoveRemoteHost {
@@ -2104,6 +2231,96 @@ fn read_system_clipboard_text() -> Option<String> {
         }
         None
     }
+}
+
+/// Live preview parsed from an entered `pigcode://pair?v=1&d=...` URI or raw JSON payload
+/// (matching Orca's `parseHostAccessLink` + loopback detection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPairLink {
+    pub host_name: String,
+    pub endpoint_summary: String,
+    pub has_lan: bool,
+    pub has_relay: bool,
+    pub loopback_only: bool,
+    pub expired: bool,
+}
+
+#[must_use]
+pub fn parse_pair_link_preview(raw: &str) -> Option<Result<ParsedPairLink, String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let payload = match DesktopPairPayload::from_uri_or_json(trimmed) {
+        Ok(p) => p,
+        Err(_) => {
+            return Some(Err(
+                "无效的访问链接：请粘贴以 pigcode://pair? 开头的链接或完整配对 JSON".into(),
+            ));
+        }
+    };
+    let has_lan = !payload.lan_addresses.is_empty();
+    let relay_host = payload
+        .relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_relay = relay_host.is_some();
+    let loopback_only = !has_relay
+        && has_lan
+        && payload
+            .lan_addresses
+            .iter()
+            .all(|addr| is_loopback_endpoint(addr));
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(first_lan) = payload.lan_addresses.first() {
+        parts.push(display_endpoint(first_lan));
+    }
+    if let Some(relay) = relay_host {
+        parts.push(display_endpoint(relay));
+    }
+    let endpoint_summary = if parts.is_empty() {
+        "未指定连接地址".into()
+    } else {
+        parts.join(" · ")
+    };
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let expired = payload.expires_at > 0 && payload.expires_at <= now_ms;
+
+    Some(Ok(ParsedPairLink {
+        host_name: payload.host_name,
+        endpoint_summary,
+        has_lan,
+        has_relay,
+        loopback_only,
+        expired,
+    }))
+}
+
+fn display_endpoint(raw: &str) -> String {
+    let stripped = raw
+        .trim()
+        .strip_prefix("wss://")
+        .or_else(|| raw.trim().strip_prefix("ws://"))
+        .or_else(|| raw.trim().strip_prefix("https://"))
+        .or_else(|| raw.trim().strip_prefix("http://"))
+        .unwrap_or(raw.trim());
+    stripped.trim_end_matches("/ws").trim_end_matches('/').to_owned()
+}
+
+fn is_loopback_endpoint(raw: &str) -> bool {
+    let ep = display_endpoint(raw).to_ascii_lowercase();
+    let host = if let Some(rest) = ep.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        ep.split(':').next().unwrap_or("")
+    };
+    host == "localhost"
+        || host == "::1"
+        || host == "0.0.0.0"
+        || host.starts_with("127.")
 }
 
 /// Human-readable Chinese label for [`PermissionMode`].

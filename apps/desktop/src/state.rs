@@ -726,6 +726,17 @@ pub enum AppearanceFontSizeField {
     Code,
 }
 
+/// Active modal dialog inside Settings -> 远程主机 (Orca-inspired progressive disclosure).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteHostDialog {
+    /// Add a remote Pigcode Host by pasting an access link (`pigcode://pair?v=1&d=...` or JSON).
+    AddServer,
+    /// Share this computer with another desktop or mobile device (QR code, link, active grants).
+    ShareComputer,
+    /// Safe confirmation dialog before disconnecting & removing a paired remote host.
+    ConfirmRemove { host_id: String, host_name: String },
+}
+
 pub struct SettingsState {
     pub section: SettingsSection,
     pub search_edit: TextEdit,
@@ -740,8 +751,13 @@ pub struct SettingsState {
     pub relay_url_edit: TextEdit,
     pub relay_token_edit: TextEdit,
     pub relay_view: Option<RelayViewResult>,
+    pub remote_host_dialog: Option<RemoteHostDialog>,
     pub remote_pair_input: TextEdit,
+    pub remote_pair_name_input: TextEdit,
+    pub remote_pair_allow_loopback: bool,
     pub remote_pairing_banner: Option<RemotePairingBanner>,
+    pub default_host_menu_open: bool,
+    pub share_editing_name: bool,
     pub active_pairing: Option<ActivePairingState>,
     pub confirm_code_edit: TextEdit,
     pub devices: Vec<DeviceSummary>,
@@ -873,8 +889,13 @@ impl SettingsState {
             relay_url_edit: TextEdit::new(""),
             relay_token_edit: TextEdit::new(""),
             relay_view: None,
+            remote_host_dialog: None,
             remote_pair_input: TextEdit::new(""),
+            remote_pair_name_input: TextEdit::new(""),
+            remote_pair_allow_loopback: false,
             remote_pairing_banner: None,
+            default_host_menu_open: false,
+            share_editing_name: false,
             active_pairing: None,
             confirm_code_edit: TextEdit::new(""),
             devices: Vec::new(),
@@ -1448,13 +1469,6 @@ impl DesktopState {
 
     pub fn host_meta(&self, host_id: &str) -> Option<&HostUiMeta> {
         self.hosts.iter().find(|h| h.id == host_id)
-    }
-
-    #[must_use]
-    pub fn online_host_counts(&self) -> (usize, usize) {
-        let online = self.hosts.iter().filter(|h| h.online).count();
-        let total = self.store.hosts().count().max(self.hosts.len());
-        (online, total)
     }
 
     pub fn active_thread(&self) -> Option<&ThreadDisplay> {

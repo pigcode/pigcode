@@ -420,6 +420,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.thread_details_open = false;
             return true;
         }
+        if state.settings.remote_host_dialog.is_some() {
+            state.close_remote_host_dialog(true);
+            return true;
+        }
         if state.project_picker_open
             || state.host_picker_open
             || state.workdir_picker_open
@@ -427,6 +431,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             || state.agent_picker_open
             || state.settings.appearance_open_menu.is_some()
             || state.settings.add_agent_menu_open
+            || state.settings.default_host_menu_open
         {
             state.project_picker_open = false;
             state.host_picker_open = false;
@@ -435,6 +440,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.agent_picker_open = false;
             state.settings.appearance_open_menu = None;
             state.settings.add_agent_menu_open = false;
+            state.settings.default_host_menu_open = false;
             return true;
         }
         return false;

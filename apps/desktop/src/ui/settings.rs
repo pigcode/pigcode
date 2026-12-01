@@ -14,8 +14,9 @@ use rune_kit::{Placement, Slider, Switch, TextInput, popover, scrim};
 use crate::host_bridge::format_relative_timestamp;
 use crate::state::{
     AppearanceFontSizeField, AppearanceHexField, AppearanceMenuKind, DesktopState,
-    RemotePairingBanner, SettingsSection,
+    RemoteHostDialog, RemotePairingBanner, SettingsSection,
 };
+use crate::state_sync::parse_pair_link_preview;
 use crate::ui::icons;
 use crate::ui::theme::{
     AccentPreset, CodeFontChoice, ContentFontChoice, DiffMarkerStyle, FontWeightChoice,
@@ -37,7 +38,7 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         SettingsSection::General => build_general_section(state, t),
         SettingsSection::Appearance => build_appearance_section(state, t, layer),
         SettingsSection::Mobile => build_mobile_section(state, t),
-        SettingsSection::RemoteHosts => build_remote_hosts_section(state, t),
+        SettingsSection::RemoteHosts => build_remote_hosts_section(state, t, layer),
         SettingsSection::Agents => build_agents_section(state, t, layer),
         SettingsSection::Daemon => build_daemon_section(state, t),
     };
@@ -1912,181 +1913,967 @@ fn mount_appearance_popover(
     ));
 }
 
-fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {
+/// Orca-inspired Remote Hosts section on unified ChatGPT flat hairline layout:
+/// - Clean header with primary `+ 添加主机` action opening the Add Host modal.
+/// - Group 1 (`本机共享`): single compact row with `共享` / `管理` opening the Share Computer modal.
+/// - Group 2 (`默认运行主机`): capsule dropdown choosing the default host for new threads.
+/// - Group 3 (`远程主机`): empty-state CTA or flat hairline rows with `重连` and confirmed `移除`.
+/// - Modals mounted on `layer`: `添加远程主机` (live link parser + loopback guard + dirty-form guard),
+///   `共享此电脑` (role toggle + QR + access link + 6-digit approval + paired device revoke), and
+///   `移除远程主机` confirmation.
+fn build_remote_hosts_section(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
     let cursor = t.interactive_cursor();
 
-    // Group 1: Flat hairline-separated list of connected/cached hosts (no outer box).
+    // Header primary action (`+ 添加主机`, matching Orca `RuntimeServersHeaderActions`).
+    let add_host_btn = row()
+        .key("settings-add-host-btn")
+        .role("button")
+        .label("添加远程主机")
+        .cursor(cursor)
+        .h(32.0)
+        .px(13.0)
+        .gap(6.0)
+        .center_y()
+        .radius(16.0)
+        .fill(t.primary_bg)
+        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            s.open_add_remote_host_dialog(Some(tx));
+        })
+        .child(icon(&icons::PLUS, 13.0).color(t.primary_fg))
+        .child(text("添加主机").font(t.ty_caption).color(t.primary_fg));
+
+    // ---- Group 1: 本机共享 (Orca `RuntimeShareComputerSection`) ----
+    let active_pairing = state.settings.active_pairing.as_ref();
+    let incoming_code = active_pairing
+        .and_then(|p| p.view.as_ref())
+        .and_then(|v| v.verification_code.as_deref());
+    let paired_count = if state.live_mode {
+        state.settings.devices.len()
+    } else {
+        2
+    };
+    let share_summary = if let Some(code) = incoming_code {
+        format!(
+            "有新设备等待核对验证码：{}",
+            format_six_digit_code(code)
+        )
+    } else if active_pairing.is_some() {
+        "配对会话已开启 · 等待另一台设备通过访问链接或二维码连接".into()
+    } else if paired_count > 0 {
+        format!("已授权 {paired_count} 台设备访问此电脑，可随时生成新链接或吊销授权")
+    } else {
+        "允许另一台 Pigcode 桌面端或手机端连接到本机".into()
+    };
+    let has_active_share = active_pairing.is_some() || paired_count > 0;
+    let share_btn = pill_secondary_btn(
+        "settings-share-host-btn",
+        if has_active_share { "管理" } else { "共享" },
+        None,
+        false,
+        t,
+        |s| s.open_share_computer_dialog(false),
+    );
+
+    let share_group = col()
+        .key("settings-pairing-card")
+        .w_full()
+        .child(settings_group_header("本机共享", None, t))
+        .child(
+            row()
+                .w_full()
+                .min_h(56.0)
+                .py(11.0)
+                .gap(12.0)
+                .center_y()
+                .child(icon(&icons::LAPTOP, 16.0).color(t.text_secondary))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("共享此电脑")
+                                .font(t.ty_ui_medium)
+                                .color(t.text_primary),
+                        )
+                        .child(
+                            text(share_summary)
+                                .font(t.ty_caption)
+                                .color(if incoming_code.is_some() {
+                                    t.warning
+                                } else {
+                                    t.text_muted
+                                })
+                                .wrap(),
+                        ),
+                )
+                .child(share_btn),
+        );
+
+    // ---- Group 2: 默认运行主机 (Orca `RuntimeDefaultHostRow`) ----
+    let selected_host = state
+        .hosts
+        .iter()
+        .find(|h| h.id == state.selected_host_id)
+        .or_else(|| state.hosts.first());
+    let default_host_label = selected_host
+        .map(|h| h.name.clone())
+        .unwrap_or_else(|| "本机".into());
+    let default_host_dot = selected_host.map_or(HostDotColor::Blue, |h| h.dot);
+    let default_menu_open = state.settings.default_host_menu_open;
+
+    let mut default_host_trigger = row()
+        .key("settings-default-host-trigger")
+        .role("button")
+        .label("选择默认运行主机")
+        .cursor(cursor)
+        .h(32.0)
+        .min_w(136.0)
+        .px(11.0)
+        .gap(7.0)
+        .center_y()
+        .radius(16.0)
+        .fill(if default_menu_open {
+            t.selected
+        } else {
+            t.content_bg
+        })
+        .border(0.5, t.control_border)
+        .on_press(|s: &mut DesktopState| {
+            s.settings.default_host_menu_open = !s.settings.default_host_menu_open;
+        })
+        .child(
+            el().size(7.0, 7.0)
+                .radius(3.5)
+                .fill(default_host_dot.color(t.dark)),
+        )
+        .child(
+            text(default_host_label)
+                .font(t.ty_caption)
+                .color(t.text_primary)
+                .grow(1.0)
+                .truncate(),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, 11.5).color(t.text_muted));
+    if !default_menu_open {
+        default_host_trigger = default_host_trigger.hover(t.hover).press(t.selected);
+    }
+
+    if default_menu_open {
+        let mut menu_col = col()
+            .key("settings-default-host-popover")
+            .w(220.0)
+            .padding(6.0)
+            .gap(2.0);
+        for host in &state.hosts {
+            let selected = state.selected_host_id == host.id;
+            let hid = host.id.clone();
+            let mut opt = row()
+                .key(format!("settings-default-host-opt-{}", host.id))
+                .role("button")
+                .cursor(cursor)
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if selected {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .child(
+                    el().size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(host.dot.color(t.dark)),
+                )
+                .child(
+                    text(host.name.clone())
+                        .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                        .color(if host.online {
+                            t.text_primary
+                        } else {
+                            t.text_muted
+                        })
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .children((!host.online).then(|| {
+                    text("离线").font(t.ty_small).color(t.text_muted)
+                }))
+                .children((selected && host.online).then(|| {
+                    icon(&icons::CHECK, 13.0).color(t.text_primary)
+                }));
+            if host.online {
+                opt = opt.on_press(move |s: &mut DesktopState| {
+                    s.settings.default_host_menu_open = false;
+                    s.select_draft_host(&hid);
+                });
+                if !selected {
+                    opt = opt.hover(t.hover);
+                }
+            }
+            menu_col = menu_col.child(opt);
+        }
+        layer.push(scrim("settings-default-host-scrim", |s: &mut DesktopState| {
+            s.settings.default_host_menu_open = false;
+        }));
+        let surface = popover::raised(&t.kit, menu_col, 10.0);
+        layer.push(popover::anchored(
+            &t.kit,
+            surface,
+            "settings-default-host-trigger",
+            Placement::BottomEnd,
+            6.0,
+        ));
+    }
+
+    let default_host_group = col()
+        .w_full()
+        .child(settings_group_header("默认运行主机", None, t))
+        .child(settings_flat_row(
+            "新建会话默认主机",
+            "新建会话或项目时默认选中的执行主机，不影响已打开的会话",
+            default_host_trigger,
+            t,
+        ));
+
+    // ---- Group 3: 远程主机列表 (Orca `RuntimeServerList`) ----
+    let remote_hosts: Vec<_> = state.hosts.iter().filter(|h| !h.is_local).collect();
+    let online_remote = remote_hosts.iter().filter(|h| h.online).count();
+    let remote_count_badge = (!remote_hosts.is_empty()).then(|| {
+        text(format!("在线 {online_remote}/{}", remote_hosts.len()))
+            .font(t.ty_caption)
+            .color(t.text_muted)
+    });
+
     let mut hosts_group = col()
         .key("settings-hosts-list")
         .w_full()
-        .child(settings_group_header("已连接主机", None, t));
+        .child(settings_group_header("已添加的远程主机", remote_count_badge, t));
 
-    for (idx, host) in state.hosts.iter().enumerate() {
-        if idx > 0 {
-            hosts_group = hosts_group.child(hairline(t.hairline).w_full());
-        }
-        let hid_reconnect = host.id.clone();
-        let hid_remove = host.id.clone();
-        let status_el = if host.online {
-            let mut st = row().gap(8.0).center_y().child(status_dot_label(
-                Some(t.success),
-                "在线",
-                t.text_secondary,
+    if remote_hosts.is_empty() {
+        hosts_group = hosts_group.child(
+            col()
+                .key("settings-remote-hosts-empty")
+                .w_full()
+                .py(28.0)
+                .gap(10.0)
+                .items_center()
+                .child(
+                    el().size(36.0, 36.0)
+                        .radius(10.0)
+                        .center()
+                        .fill(t.field_bg)
+                        .child(icon(&icons::HOST_NODE, 18.0).color(t.text_muted)),
+                )
+                .child(
+                    text("尚未添加远程主机")
+                        .font(t.ty_ui_medium)
+                        .color(t.text_primary),
+                )
+                .child(
+                    text("粘贴另一台电脑「共享此电脑」或 pigcode pair 生成的访问链接即可连接")
+                        .font(t.ty_caption)
+                        .color(t.text_muted),
+                )
+                .child(
+                    el().pt(4.0).child(pill_secondary_btn(
+                        "remote-hosts-empty-add-btn",
+                        "粘贴访问链接",
+                        Some(&icons::PLUS),
+                        false,
+                        t,
+                        |s| s.open_add_remote_host_dialog(None),
+                    )),
+                ),
+        );
+    } else {
+        for (idx, host) in remote_hosts.iter().enumerate() {
+            if idx > 0 {
+                hosts_group = hosts_group.child(hairline(t.hairline).w_full());
+            }
+            let hid_reconnect = host.id.clone();
+            let hid_remove = host.id.clone();
+            let hname_remove = host.name.clone();
+
+            let mut actions = row().gap(8.0).center_y();
+            if host.online {
+                actions = actions.child(status_dot_label(
+                    Some(t.success),
+                    "在线",
+                    t.text_secondary,
+                    t,
+                ));
+            } else {
+                actions = actions
+                    .child(text("离线 · 只读缓存").font(t.ty_caption).color(t.text_muted))
+                    .child(pill_secondary_btn(
+                        format!("host-reconnect-{}", host.id),
+                        "重连",
+                        None,
+                        false,
+                        t,
+                        move |s| s.reconnect_remote_host(&hid_reconnect),
+                    ));
+            }
+            actions = actions.child(quiet_text_btn(
+                format!("host-remove-{}", host.id),
+                "移除",
+                t.danger,
                 t,
+                move |s| s.open_remove_remote_host_dialog(hid_remove.clone(), hname_remove.clone()),
             ));
-            if !host.is_local && state.live_mode {
-                st = st.child(quiet_text_btn(
-                    format!("host-remove-{}", host.id),
-                    "移除",
-                    t.danger,
-                    t,
-                    move |s| s.remove_remote_host(&hid_remove),
-                ));
-            }
-            st
-        } else {
-            let mut st = row()
-                .gap(8.0)
+
+            let host_row = row()
+                .key(format!("settings-host-{}", host.id))
+                .w_full()
+                .min_h(56.0)
+                .py(11.0)
+                .gap(12.0)
                 .center_y()
-                .child(text("离线 · 只读缓存").font(t.ty_caption).color(t.text_muted))
-                .child(pill_secondary_btn(
-                    format!("host-reconnect-{}", host.id),
-                    "重连",
-                    None,
-                    false,
-                    t,
-                    move |s| s.reconnect_remote_host(&hid_reconnect),
-                ));
-            if !host.is_local && state.live_mode {
-                st = st.child(quiet_text_btn(
-                    format!("host-remove-{}", host.id),
-                    "移除",
-                    t.danger,
-                    t,
-                    move |s| s.remove_remote_host(&hid_remove),
-                ));
-            }
-            st
-        };
+                .child(
+                    el().size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(host.dot.color(t.dark)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(host.name.clone())
+                                .font(t.ty_ui_medium)
+                                .color(t.text_primary)
+                                .truncate(),
+                        )
+                        .child(
+                            text(host.channel_label.clone())
+                                .font(t.ty_caption)
+                                .color(t.text_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(actions);
 
-        let host_row = row()
-            .key(format!("settings-host-{}", host.id))
-            .w_full()
-            .min_h(56.0)
-            .py(11.0)
-            .gap(12.0)
-            .center_y()
-            .child(
-                el().size(7.0, 7.0)
-                    .radius(3.5)
-                    .fill(host.dot.color(t.dark)),
-            )
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .child(
-                                text(host.name.clone())
-                                    .font(t.ty_ui_medium)
-                                    .color(t.text_primary),
-                            )
-                            .children(host.is_local.then(|| {
-                                el().px(7.0)
-                                    .py(1.5)
-                                    .radius(9.0)
-                                    .fill(t.field_bg)
-                                    .child(text("本机").font(t.ty_small).color(t.text_secondary))
-                            })),
-                    )
-                    .child(
-                        text(host.channel_label.clone())
-                            .font(t.ty_caption)
-                            .color(t.text_muted),
-                    ),
-            )
-            .child(status_el);
-
-        hosts_group = hosts_group.child(host_row);
+            hosts_group = hosts_group.child(host_row);
+        }
     }
 
-    // Group 2: Connect a new remote Host (flat hairline layout, capsule input + primary CTA).
-    let mut connect_remote_group = col()
-        .key("settings-connect-remote-card")
+    // ---- Mount active Orca-style modal dialog on `layer` ----
+    if let Some(dialog) = &state.settings.remote_host_dialog {
+        match dialog {
+            RemoteHostDialog::AddServer => mount_add_remote_host_modal(state, t, layer),
+            RemoteHostDialog::ShareComputer => mount_share_computer_modal(state, t, layer),
+            RemoteHostDialog::ConfirmRemove { host_id, host_name } => {
+                mount_remove_host_confirm_modal(host_id, host_name, t, layer);
+            }
+        }
+    }
+
+    col()
         .w_full()
-        .child(settings_group_header("连接远程主机", None, t))
+        .gap(22.0)
+        .child(section_header(
+            "远程主机",
+            "将另一台运行 Pigcode 的电脑或无界面服务器接入工作台，所有会话与终端持久运行在远端",
+            Some(add_host_btn),
+            t,
+        ))
+        .child(share_group)
+        .child(default_host_group)
+        .child(hosts_group)
+}
+
+/// Shared modal backdrop + elevated dialog shell (zero jitter, crisp ambient shadow).
+fn mount_settings_modal(
+    scrim_key: &'static str,
+    dialog_key: &'static str,
+    width: f32,
+    on_backdrop_press: impl Fn(&mut DesktopState) + 'static,
+    body: El,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
+    let backdrop = el()
+        .key(scrim_key)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .hit()
+        .fill(crate::ui::theme::hex_rgba(0x00, 0x00, 0x00, if t.dark { 0.56 } else { 0.30 }))
+        .on_press(on_backdrop_press);
+
+    let dialog_box = el()
+        .key(dialog_key)
+        .role("dialog")
+        .w(width)
+        .max_w(width)
+        .max_h(680.0)
+        .radius(14.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.hairline)
+        .box_shadow(t.overlay_shadow_ambient)
+        .clip_rounded(14.0)
+        .hit()
         .child(
             col()
                 .w_full()
-                .py(12.0)
-                .gap(10.0)
+                .max_h(680.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(body),
+        );
+
+    let centered = el()
+        .key(format!("{dialog_key}-center"))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .padding(24.0)
+        .child(dialog_box);
+
+    layer.push(backdrop);
+    layer.push(centered);
+}
+
+/// Orca-style `添加远程主机` modal: paste access link, live endpoint preview + loopback guard,
+/// optional friendly name, Noise IK handshake + 6-digit approval status, and dirty-form guard.
+fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    let cursor = t.interactive_cursor();
+    let raw_link = state.settings.remote_pair_input.text.as_str();
+    let parsed = parse_pair_link_preview(raw_link);
+    let busy = matches!(
+        state.settings.remote_pairing_banner,
+        Some(RemotePairingBanner::Connecting)
+    );
+
+    let parsed_ok = parsed.as_ref().and_then(|r| r.as_ref().ok());
+    let loopback_blocked = parsed_ok
+        .is_some_and(|p| p.loopback_only && !state.settings.remote_pair_allow_loopback);
+    let tunnel_override = parsed_ok
+        .is_some_and(|p| p.loopback_only && state.settings.remote_pair_allow_loopback);
+    let can_submit = !busy
+        && parsed_ok.is_some_and(|p| !p.expired && (!p.loopback_only || state.settings.remote_pair_allow_loopback));
+
+    let header = row()
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(
+            col()
+                .grow(1.0)
+                .gap(4.0)
+                .child(text("添加远程主机").font(t.ty_heading).color(t.text_primary))
                 .child(
-                    text("在远程机器运行 `pigcode pair --role desktop`，将生成的 pigcode://pair 链接或 JSON 粘贴到此处")
+                    text("粘贴另一台电脑「共享此电脑」或 pigcode pair 生成的访问链接")
                         .font(t.ty_caption)
                         .color(t.text_muted)
                         .wrap(),
-                )
+                ),
+        )
+        .child(
+            el().key("add-host-modal-close")
+                .role("button")
+                .label("关闭添加远程主机弹窗")
+                .cursor(cursor)
+                .size(26.0, 26.0)
+                .radius(6.0)
+                .center()
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| s.close_remote_host_dialog(true))
+                .child(icon(&icons::CLOSE, 12.0).color(t.text_muted)),
+        );
+
+    let link_input = TextInput::new(&state.settings.remote_pair_input)
+        .plain()
+        .label("远程主机访问链接")
+        .placeholder("pigcode://pair?v=1&d=...")
+        .text_style(t.ty_caption)
+        .height(26.0)
+        .width(None)
+        .on_edit(|s: &mut DesktopState| &mut s.settings.remote_pair_input)
+        .on_change(|s: &mut DesktopState, _tx: &mut Tx| {
+            s.settings.remote_pair_allow_loopback = false;
+            if matches!(
+                s.settings.remote_pairing_banner,
+                Some(RemotePairingBanner::Failed(_))
+            ) {
+                s.settings.remote_pairing_banner = None;
+            }
+        })
+        .build(&t.kit);
+
+    let mut link_field = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
                 .child(
-                    row()
+                    text("访问链接")
+                        .font(t.ty_ui_medium)
+                        .color(t.text_primary)
+                        .grow(1.0),
+                )
+                .child(quiet_text_btn(
+                    "add-host-paste-btn",
+                    "从剪贴板粘贴",
+                    t.text_secondary,
+                    t,
+                    |s| s.paste_remote_pair_link_from_clipboard(),
+                )),
+        )
+        .child(
+            el().key("add-host-link-input")
+                .w_full()
+                .h(34.0)
+                .px(11.0)
+                .radius(10.0)
+                .center_y()
+                .fill(t.content_bg)
+                .border(0.5, t.control_border)
+                .child(link_input),
+        );
+
+    // Live parsed link destination preview + validation + loopback guard (Orca `RuntimeHostAccessForm`).
+    match &parsed {
+        Some(Ok(info)) => {
+            let mut badges = row().gap(6.0).center_y();
+            if info.loopback_only {
+                badges = badges.child(
+                    el().px(7.0)
+                        .py(1.5)
+                        .radius(9.0)
+                        .fill(t.warning.alpha(0.16))
+                        .child(text("本机回环").font(t.ty_small).color(t.warning)),
+                );
+            } else {
+                if info.has_lan {
+                    badges = badges.child(
+                        el().px(7.0)
+                            .py(1.5)
+                            .radius(9.0)
+                            .fill(t.content_bg)
+                            .border(0.5, t.control_border)
+                            .child(text("局域网直连").font(t.ty_small).color(t.text_secondary)),
+                    );
+                }
+                if info.has_relay {
+                    badges = badges.child(
+                        el().px(7.0)
+                            .py(1.5)
+                            .radius(9.0)
+                            .fill(t.content_bg)
+                            .border(0.5, t.control_border)
+                            .child(text("盲转中继").font(t.ty_small).color(t.text_secondary)),
+                    );
+                }
+            }
+
+            link_field = link_field.child(
+                col()
+                    .key("add-host-link-preview")
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(5.0)
+                    .radius(10.0)
+                    .fill(t.field_bg)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text(format!("目标主机：{}", info.host_name))
+                                    .font(t.ty_caption)
+                                    .color(t.text_primary)
+                                    .grow(1.0)
+                                    .truncate(),
+                            )
+                            .child(badges),
+                    )
+                    .child(
+                        text(info.endpoint_summary.clone())
+                            .font(t.ty_mono)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    ),
+            );
+
+            if info.expired {
+                link_field = link_field.child(
+                    el().key("add-host-expired-alert")
                         .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(settings_field_input(
-                            None,
-                            16.0,
-                            &state.settings.remote_pair_input,
-                            "远程主机配对链接",
-                            "pigcode://pair?v=1&d=...",
-                            t,
-                            |s| &mut s.settings.remote_pair_input,
-                        ))
-                        .child(pill_primary_btn(
-                            "remote-pair-connect-btn",
-                            "配对并连接",
-                            t,
-                            |s| s.start_remote_host_pairing(),
-                        )),
+                        .px(12.0)
+                        .py(9.0)
+                        .radius(10.0)
+                        .fill(t.field_bg)
+                        .border(0.5, t.danger.alpha(0.55))
+                        .child(
+                            text("此访问链接已过期，请在对端主机重新生成一次性链接。")
+                                .font(t.ty_caption)
+                                .color(t.danger)
+                                .wrap(),
+                        ),
+                );
+            }
+
+            if info.loopback_only {
+                let allow_now = state.settings.remote_pair_allow_loopback;
+                link_field = link_field
+                    .child(
+                        col()
+                            .key("add-host-loopback-warning")
+                            .w_full()
+                            .px(12.0)
+                            .py(10.0)
+                            .gap(4.0)
+                            .radius(10.0)
+                            .fill(t.field_bg)
+                            .border(
+                                0.5,
+                                if loopback_blocked {
+                                    t.danger.alpha(0.55)
+                                } else {
+                                    t.control_border
+                                },
+                            )
+                            .child(
+                                text("此链接指向本机回环地址")
+                                    .font(t.ty_caption)
+                                    .color(if loopback_blocked { t.danger } else { t.warning }),
+                            )
+                            .child(
+                                text("127.0.0.1 / localhost 仅在本机有效；请在远程电脑使用局域网或中继地址生成链接，或开启下方 SSH 隧道选项。")
+                                    .font(t.ty_small)
+                                    .color(t.text_secondary)
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .key("add-host-loopback-toggle-row")
+                            .w_full()
+                            .py(4.0)
+                            .gap(12.0)
+                            .center_y()
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .gap(1.0)
+                                    .child(
+                                        text("我通过 SSH 隧道访问此地址")
+                                            .font(t.ty_caption)
+                                            .color(t.text_primary),
+                                    )
+                                    .child(
+                                        text("使用期间请保持本地端口转发隧道处于连接状态")
+                                            .font(t.ty_small)
+                                            .color(t.text_muted),
+                                    ),
+                            )
+                            .child(
+                                Switch::new(allow_now)
+                                    .flat()
+                                    .label("允许通过 SSH 隧道连接本机回环地址")
+                                    .hide_label()
+                                    .on_toggle(|s: &mut DesktopState| {
+                                        s.settings.remote_pair_allow_loopback =
+                                            !s.settings.remote_pair_allow_loopback;
+                                    })
+                                    .build(&t.kit),
+                            ),
+                    );
+            }
+        }
+        Some(Err(err)) => {
+            link_field = link_field.child(
+                text(err.clone())
+                    .font(t.ty_caption)
+                    .color(t.danger)
+                    .wrap(),
+            );
+        }
+        None => {}
+    }
+
+    let name_placeholder = parsed_ok
+        .map(|p| p.host_name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "例如：Linux 开发机".into());
+
+    let name_field = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(text("显示名称").font(t.ty_ui_medium).color(t.text_primary))
+                .child(text("（可选）").font(t.ty_caption).color(t.text_muted)),
+        )
+        .child(
+            el().key("add-host-name-input")
+                .w_full()
+                .h(34.0)
+                .px(11.0)
+                .radius(10.0)
+                .center_y()
+                .fill(t.content_bg)
+                .border(0.5, t.control_border)
+                .child(
+                    TextInput::new(&state.settings.remote_pair_name_input)
+                        .plain()
+                        .label("远程主机显示名称")
+                        .placeholder(name_placeholder)
+                        .text_style(t.ty_caption)
+                        .height(26.0)
+                        .width(None)
+                        .on_edit(|s: &mut DesktopState| &mut s.settings.remote_pair_name_input)
+                        .build(&t.kit),
                 ),
         );
 
+    let mut content = col()
+        .w_full()
+        .padding(20.0)
+        .gap(16.0)
+        .child(header)
+        .child(hairline(t.hairline).w_full())
+        .child(link_field)
+        .child(name_field);
+
     if let Some(banner) = &state.settings.remote_pairing_banner {
-        let banner_el = match banner {
-            RemotePairingBanner::Connecting => text("正在通过 LAN / 中继建立 Noise IK 加密握手…")
-                .font(t.ty_caption)
-                .color(t.text_secondary),
+        let status_box = match banner {
+            RemotePairingBanner::Connecting => el()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .radius(10.0)
+                .fill(t.field_bg)
+                .child(
+                    text("正在通过局域网 / 盲转中继建立 Noise IK 加密握手…")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                ),
             RemotePairingBanner::AwaitingApproval {
                 host_name,
                 verification_code,
-            } => text(format!(
-                "已连接「{host_name}」，请在远程主机确认 6 位验证码：{}",
-                format_six_digit_code(verification_code)
-            ))
-            .font(t.ty_ui_medium)
-            .color(t.text_primary),
-            RemotePairingBanner::Failed(err) => text(format!("连接失败：{err}"))
-                .font(t.ty_caption)
-                .color(t.danger)
-                .wrap(),
-        };
-        connect_remote_group = connect_remote_group.child(
-            el().w_full()
-                .px(12.0)
-                .py(9.0)
+            } => col()
+                .key("add-host-awaiting-code")
+                .w_full()
+                .px(14.0)
+                .py(12.0)
+                .gap(6.0)
                 .radius(10.0)
                 .fill(t.field_bg)
-                .child(banner_el),
-        );
+                .border(0.5, t.control_border)
+                .child(
+                    text(format!("已连接「{host_name}」，请在对端主机确认 6 位验证码"))
+                        .font(t.ty_caption)
+                        .color(t.warning),
+                )
+                .child(
+                    text(format_six_digit_code(verification_code))
+                        .font(t.ty_greeting)
+                        .color(t.text_primary),
+                )
+                .child(
+                    text("确认后将自动完成配对并同步远程项目列表")
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
+            RemotePairingBanner::Failed(err) => el()
+                .key("add-host-error-banner")
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .radius(10.0)
+                .fill(t.field_bg)
+                .border(0.5, t.danger.alpha(0.55))
+                .child(
+                    text(format!("连接失败：{err}"))
+                        .font(t.ty_caption)
+                        .color(t.danger)
+                        .wrap(),
+                ),
+        };
+        content = content.child(status_box);
     }
 
-    // Group 3: Host-side pairing invitation (inline choice pill + flat QR row).
+    let headless_tip = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text("无桌面环境的 Linux 服务器？在对端运行")
+                .font(t.ty_small)
+                .color(t.text_muted),
+        )
+        .child(
+            el().px(6.0)
+                .py(2.0)
+                .radius(5.0)
+                .fill(t.code_inset_bg)
+                .child(
+                    text("pigcode pair --role desktop")
+                        .font(t.ty_mono)
+                        .color(t.text_primary),
+                ),
+        );
+
+    let submit_label = if busy {
+        "连接中…"
+    } else if tunnel_override {
+        "通过隧道添加"
+    } else {
+        "添加主机"
+    };
+
+    let mut submit_btn = el()
+        .key("remote-pair-connect-btn")
+        .role("button")
+        .label(submit_label)
+        .h(32.0)
+        .px(14.0)
+        .radius(16.0)
+        .center()
+        .fill(if can_submit {
+            t.primary_bg
+        } else {
+            t.field_bg
+        })
+        .child(
+            text(submit_label).font(t.ty_caption).color(if can_submit {
+                t.primary_fg
+            } else {
+                t.text_muted
+            }),
+        );
+    if can_submit {
+        submit_btn = submit_btn
+            .cursor(cursor)
+            .on_press(|s: &mut DesktopState| s.start_remote_host_pairing());
+    }
+
+    let footer = row()
+        .w_full()
+        .pt(4.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            text("此设备将以对端用户身份运行会话与终端")
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .grow(1.0)
+                .wrap(),
+        )
+        .child(pill_secondary_btn(
+            "add-host-cancel-btn",
+            "取消",
+            None,
+            false,
+            t,
+            |s| s.close_remote_host_dialog(true),
+        ))
+        .child(submit_btn);
+
+    content = content
+        .child(headless_tip)
+        .child(hairline(t.hairline).w_full())
+        .child(footer);
+
+    mount_settings_modal(
+        "add-host-modal-scrim",
+        "add-host-modal-dialog",
+        496.0,
+        |s| s.close_remote_host_dialog(false),
+        content,
+        t,
+        layer,
+    );
+}
+
+/// Orca-style `共享此电脑` modal: target role picker (`另一台桌面端` | `手机端`), LAN/Relay channel
+/// summary, QR + copyable one-time access link, incoming 6-digit approval, active paired device
+/// revocation list, and inline `对外显示名称 · 修改`.
+fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    let cursor = t.interactive_cursor();
+    let active_pairing = state.settings.active_pairing.as_ref();
+    let qr_payload = active_pairing.map(|p| {
+        p.started
+            .pairing_uri
+            .as_deref()
+            .unwrap_or(p.started.payload_json.as_str())
+    });
+    let qr_card = match qr_payload {
+        Some(data) => build_real_qr_matrix(data, t),
+        None => build_monochrome_qr_preview(t),
+    };
+    let incoming_code = active_pairing
+        .and_then(|p| p.view.as_ref())
+        .and_then(|v| v.verification_code.as_deref());
+    let incoming_device = active_pairing
+        .and_then(|p| p.view.as_ref())
+        .and_then(|v| v.device_name.as_deref());
+    let copy_value = active_pairing
+        .map(|p| {
+            p.started
+                .pairing_uri
+                .clone()
+                .unwrap_or_else(|| p.started.payload_json.clone())
+        })
+        .unwrap_or_else(|| "482916".into());
+
+    let local_host_name = state
+        .hosts
+        .iter()
+        .find(|h| h.is_local)
+        .map(|h| h.name.clone())
+        .unwrap_or_else(|| "本机".into());
+
+    let header = row()
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(
+            col()
+                .grow(1.0)
+                .gap(4.0)
+                .child(text("共享此电脑").font(t.ty_heading).color(t.text_primary))
+                .child(
+                    text("拥有访问链接的设备经你核对验证码后即可访问本机，授权可随时吊销")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(
+            el().key("share-host-modal-close")
+                .role("button")
+                .label("关闭共享此电脑弹窗")
+                .cursor(cursor)
+                .size(26.0, 26.0)
+                .radius(6.0)
+                .center()
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| s.close_remote_host_dialog(true))
+                .child(icon(&icons::CLOSE, 12.0).color(t.text_muted)),
+        );
+
     let role_pill = build_inline_choice_pill(
         "pairing-role-pill",
-        &[("手机端", true), ("远程主机", false)],
+        &[("另一台桌面端", false), ("手机端", true)],
         state.settings.pairing_role_mobile,
         t,
         |s, mobile| {
@@ -2102,44 +2889,67 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         },
     );
 
-    let active_pairing = state.settings.active_pairing.as_ref();
-    let qr_payload = active_pairing.map(|p| {
-        p.started
-            .pairing_uri
-            .as_deref()
-            .unwrap_or(p.started.payload_json.as_str())
-    });
-    let qr_card = match qr_payload {
-        Some(data) => build_real_qr_matrix(data, t),
-        None => build_monochrome_qr_preview(t),
+    let lan_status = state
+        .local_lan_addr
+        .as_deref()
+        .map(|a| format!("局域网 {a}"))
+        .unwrap_or_else(|| "局域网监听就绪".into());
+    let relay_configured = state
+        .settings
+        .relay_view
+        .as_ref()
+        .is_some_and(|r| r.configured);
+    let relay_connected = state
+        .settings
+        .relay_view
+        .as_ref()
+        .is_some_and(|r| r.connected);
+    let relay_label = if relay_connected {
+        "盲转中继已连接"
+    } else if relay_configured {
+        "盲转中继已配置"
+    } else {
+        "未配置盲转中继"
     };
 
-    let incoming_code = active_pairing
-        .and_then(|p| p.view.as_ref())
-        .and_then(|v| v.verification_code.as_deref());
-    let incoming_device = active_pairing
-        .and_then(|p| p.view.as_ref())
-        .and_then(|v| v.device_name.as_deref());
+    let mut channel_bar = row()
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .gap(10.0)
+        .center_y()
+        .radius(10.0)
+        .fill(t.field_bg)
+        .child(
+            text(format!("{lan_status} · {relay_label}"))
+                .font(t.ty_small)
+                .color(t.text_secondary)
+                .grow(1.0)
+                .truncate(),
+        );
+    if !relay_configured {
+        channel_bar = channel_bar.child(quiet_text_btn(
+            "share-go-relay-btn",
+            "配置中继 →",
+            t.text_primary,
+            t,
+            |s| {
+                s.close_remote_host_dialog(true);
+                s.open_settings(SettingsSection::Daemon);
+            },
+        ));
+    }
 
-    let copy_value = active_pairing
-        .map(|p| {
-            p.started
-                .pairing_uri
-                .clone()
-                .unwrap_or_else(|| p.started.payload_json.clone())
-        })
-        .unwrap_or_else(|| "482916".into());
-
-    let mut right_pairing_col = col().grow(1.0).shrink().min_w(0.0).gap(10.0);
+    let mut right_col = col().grow(1.0).shrink().min_w(0.0).gap(10.0);
     if !state.live_mode {
-        right_pairing_col = right_pairing_col
+        right_col = right_col
             .child(text("一次性配对码").font(t.ty_caption).color(t.text_muted))
             .child(text("482 916").font(t.ty_greeting).color(t.text_primary));
     } else if let Some(code) = incoming_code {
         let dev_label = incoming_device.unwrap_or("新设备");
-        right_pairing_col = right_pairing_col
+        right_col = right_col
             .child(
-                text(format!("设备「{dev_label}」请求配对 · 请核对 6 位验证码"))
+                text(format!("设备「{dev_label}」请求连接 · 请核对 6 位验证码"))
                     .font(t.ty_caption)
                     .color(t.warning),
             )
@@ -2156,7 +2966,7 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                     }))
                     .child(pill_secondary_btn(
                         "pairing-cancel-btn",
-                        "取消",
+                        "拒绝",
                         None,
                         false,
                         t,
@@ -2164,142 +2974,320 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                     )),
             );
     } else if active_pairing.is_some() {
-        right_pairing_col = right_pairing_col
+        right_col = right_col
             .child(
-                text("配对二维码已就绪")
+                text("一次性访问链接已生成")
                     .font(t.ty_ui_medium)
                     .color(t.text_primary),
             )
             .child(
-                text("请使用 Pigcode 手机端扫码，或复制链接粘贴到另一台桌面端；对端连接后将自动弹出 6 位验证码。")
+                text("在另一台电脑打开「添加主机」粘贴此链接，或使用 Pigcode 手机端扫描左侧二维码（有效期 3 分钟）。")
                     .font(t.ty_caption)
                     .color(t.text_muted)
                     .wrap(),
             );
     } else {
-        right_pairing_col = right_pairing_col
+        right_col = right_col
             .child(
-                text("尚未开启配对会话")
+                text("尚未生成访问链接")
                     .font(t.ty_ui_medium)
                     .color(t.text_primary),
             )
             .child(
-                text("点击「开启配对」生成有效期 3 分钟的一次性配对二维码与链接。")
+                text("点击下方按钮生成有效期 3 分钟的一次性配对链接与二维码。")
                     .font(t.ty_caption)
                     .color(t.text_muted)
                     .wrap(),
             );
     }
 
-    right_pairing_col = right_pairing_col
-        .child(
-            text(if state.settings.pairing_role_mobile {
-                "权限：手机端仅允许查看会话、审批与发送消息（跨网需配置中继）"
-            } else {
-                "权限：远程主机允许完整文件、终端与守护进程管理（优先 LAN 直连，跨网走中继）"
+    let mut action_row = row().gap(8.0).center_y().child(
+        el().key("pairing-copy-code")
+            .role("button")
+            .cursor(cursor)
+            .h(32.0)
+            .px(14.0)
+            .radius(16.0)
+            .center()
+            .fill(t.primary_bg)
+            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                if s.live_mode && s.settings.active_pairing.is_none() {
+                    let role = if s.settings.pairing_role_mobile {
+                        DeviceRole::Mobile
+                    } else {
+                        DeviceRole::Desktop
+                    };
+                    s.start_pairing(role);
+                } else {
+                    tx.copy(&copy_value);
+                    s.show_toast("已复制访问链接");
+                }
             })
-            .font(t.ty_caption)
-            .color(t.text_muted)
-            .wrap(),
+            .child(
+                text(if state.live_mode && active_pairing.is_none() {
+                    "生成访问链接"
+                } else if state.live_mode {
+                    "复制访问链接"
+                } else {
+                    "复制配对码"
+                })
+                .font(t.ty_caption)
+                .color(t.primary_fg),
+            ),
+    );
+    if !state.live_mode || active_pairing.is_some() {
+        action_row = action_row.child(pill_secondary_btn(
+            "pairing-refresh-code",
+            "重新生成",
+            Some(&icons::REFRESH),
+            false,
+            t,
+            |s| {
+                let role = if s.settings.pairing_role_mobile {
+                    DeviceRole::Mobile
+                } else {
+                    DeviceRole::Desktop
+                };
+                s.start_pairing(role);
+            },
+        ));
+    }
+    if state.live_mode && active_pairing.is_some() && incoming_code.is_none() {
+        action_row = action_row.child(quiet_text_btn(
+            "pairing-stop-btn",
+            "结束邀请",
+            t.text_muted,
+            t,
+            |s| s.cancel_pairing(),
+        ));
+    }
+    right_col = right_col.child(action_row);
+
+    // Compact paired devices list inside Share modal (Orca `Active links / RuntimeAccessGrantList`).
+    let mut grants_col = col()
+        .w_full()
+        .gap(4.0)
+        .child(settings_group_header("已授权设备", None, t));
+    if state.live_mode {
+        if state.settings.devices.is_empty() {
+            grants_col = grants_col.child(
+                el().w_full().py(10.0).child(
+                    text("暂无已配对的外部设备")
+                        .font(t.ty_caption)
+                        .color(t.text_muted),
+                ),
+            );
+        } else {
+            for (idx, dev) in state.settings.devices.iter().enumerate() {
+                if idx > 0 {
+                    grants_col = grants_col.child(hairline(t.hairline).w_full());
+                }
+                let glyph = match dev.platform {
+                    DevicePlatform::Ios | DevicePlatform::Android => &icons::SMARTPHONE,
+                    _ => &icons::LAPTOP,
+                };
+                let role_txt = match dev.role {
+                    DeviceRole::Mobile => "手机端",
+                    DeviceRole::Desktop => "桌面端",
+                };
+                grants_col = grants_col.child(paired_device_row(
+                    dev.device_id.0.clone(),
+                    glyph,
+                    dev.name.clone(),
+                    format!("{role_txt} · {}", if dev.online { "在线" } else { "离线" }),
+                    dev.online,
+                    t,
+                ));
+            }
+        }
+    } else {
+        grants_col = grants_col.child(paired_device_row(
+            "dev-iphone".into(),
+            &icons::SMARTPHONE,
+            "iPhone 16 Pro".into(),
+            "手机端 · 3 分钟前活跃".into(),
+            true,
+            t,
+        ));
+    }
+
+    // Orca-style inline machine identity footer (`Shown to others as <Name> · Edit`).
+    let footer_left = if state.settings.share_editing_name {
+        row()
+            .grow(1.0)
+            .gap(6.0)
+            .center_y()
+            .child(settings_field_input(
+                Some(180.0),
+                16.0,
+                &state.settings.host_name_edit,
+                "本机对外显示名称",
+                "主机显示名称",
+                t,
+                |s| &mut s.settings.host_name_edit,
+            ))
+            .child(pill_primary_btn(
+                "share-save-host-name",
+                "保存",
+                t,
+                |s| {
+                    s.save_host_name();
+                    s.settings.share_editing_name = false;
+                },
+            ))
+    } else {
+        row()
+            .grow(1.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(format!("对外显示名称：{local_host_name}"))
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
+                    .truncate(),
+            )
+            .child(quiet_text_btn(
+                "share-edit-host-name",
+                "修改",
+                t.text_primary,
+                t,
+                |s| s.settings.share_editing_name = true,
+            ))
+    };
+
+    let body = col()
+        .w_full()
+        .padding(20.0)
+        .gap(16.0)
+        .child(header)
+        .child(hairline(t.hairline).w_full())
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(
+                            text("配对对象")
+                                .font(t.ty_ui_medium)
+                                .color(t.text_primary)
+                                .grow(1.0),
+                        )
+                        .child(role_pill),
+                )
+                .child(
+                    text(if state.settings.pairing_role_mobile {
+                        "手机端仅拥有受限权限：查看会话、发送消息与审批工具调用（需配置中继）"
+                    } else {
+                        "远程桌面拥有完整控制权限：文件浏览、终端、Worktree 与守护进程管理"
+                    })
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
+                    .wrap(),
+                ),
+        )
+        .child(channel_bar)
+        .child(
+            row()
+                .w_full()
+                .gap(18.0)
+                .center_y()
+                .child(qr_card)
+                .child(right_col),
+        )
+        .child(grants_col)
+        .child(hairline(t.hairline).w_full())
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(footer_left)
+                .child(pill_secondary_btn(
+                    "share-host-done-btn",
+                    "完成",
+                    None,
+                    false,
+                    t,
+                    |s| s.close_remote_host_dialog(true),
+                )),
+        );
+
+    mount_settings_modal(
+        "share-host-modal-scrim",
+        "share-host-modal-dialog",
+        540.0,
+        |s| s.close_remote_host_dialog(true),
+        body,
+        t,
+        layer,
+    );
+}
+
+/// Safe confirmation modal before disconnecting & removing a paired remote host
+/// (matching Orca `RuntimeEnvironmentRemoveDialog`).
+fn mount_remove_host_confirm_modal(
+    host_id: &str,
+    host_name: &str,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
+    let hid = host_id.to_owned();
+    let body = col()
+        .w_full()
+        .padding(20.0)
+        .gap(14.0)
+        .child(
+            text(format!("移除远程主机「{host_name}」？"))
+                .font(t.ty_heading)
+                .color(t.text_primary),
+        )
+        .child(
+            text("将断开当前加密连接并清除本地保存的配对凭据；远程主机上的项目、会话与文件不会被删除，之后可重新配对。")
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .wrap(),
         )
         .child(
             row()
+                .w_full()
+                .pt(6.0)
+                .justify_end()
                 .gap(8.0)
+                .child(pill_secondary_btn(
+                    "remove-host-cancel-btn",
+                    "取消",
+                    None,
+                    false,
+                    t,
+                    |s| s.close_remote_host_dialog(true),
+                ))
                 .child(
-                    el().key("pairing-copy-code")
+                    el().key("remove-host-confirm-btn")
                         .role("button")
-                        .cursor(cursor)
+                        .label("确认移除远程主机")
+                        .cursor(t.interactive_cursor())
                         .h(32.0)
                         .px(14.0)
                         .radius(16.0)
                         .center()
-                        .fill(t.primary_bg)
-                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                            if s.live_mode && s.settings.active_pairing.is_none() {
-                                let role = if s.settings.pairing_role_mobile {
-                                    DeviceRole::Mobile
-                                } else {
-                                    DeviceRole::Desktop
-                                };
-                                s.start_pairing(role);
-                            } else {
-                                tx.copy(&copy_value);
-                                s.show_toast("已复制配对凭据");
-                            }
-                        })
-                        .child(
-                            text(if state.live_mode && active_pairing.is_none() {
-                                "开启配对"
-                            } else if state.live_mode {
-                                "复制配对链接"
-                            } else {
-                                "复制配对码"
-                            })
-                            .font(t.ty_caption)
-                            .color(t.primary_fg),
-                        ),
-                )
-                .child(pill_secondary_btn(
-                    "pairing-refresh-code",
-                    "刷新",
-                    Some(&icons::REFRESH),
-                    false,
-                    t,
-                    |s| {
-                        let role = if s.settings.pairing_role_mobile {
-                            DeviceRole::Mobile
-                        } else {
-                            DeviceRole::Desktop
-                        };
-                        s.start_pairing(role);
-                    },
-                )),
+                        .fill(t.danger)
+                        .on_press(move |s: &mut DesktopState| s.remove_remote_host(&hid))
+                        .child(text("移除主机").font(t.ty_caption).color(Color::WHITE)),
+                ),
         );
 
-    let pairing_group = col()
-        .key("settings-pairing-card")
-        .w_full()
-        .child(settings_group_header(
-            "快速配对（本机）",
-            Some(role_pill),
-            t,
-        ))
-        .child(
-            row()
-                .w_full()
-                .pt(16.0)
-                .pb(4.0)
-                .gap(20.0)
-                .center_y()
-                .child(qr_card)
-                .child(right_pairing_col),
-        );
-
-    let (online_hosts, total_hosts) = state.online_host_counts();
-    let status_pill = el()
-        .px(10.0)
-        .h(26.0)
-        .radius(13.0)
-        .center()
-        .fill(t.field_bg)
-        .child(
-            text(format!("在线 {online_hosts}/{total_hosts}"))
-                .font(t.ty_caption)
-                .color(t.text_secondary),
-        );
-
-    col()
-        .w_full()
-        .gap(22.0)
-        .child(section_header(
-            "远程主机",
-            "管理本机与已配对的远程主机，离线主机在侧栏中保持只读缓存可用",
-            Some(status_pill),
-            t,
-        ))
-        .child(hosts_group)
-        .child(connect_remote_group)
-        .child(pairing_group)
+    mount_settings_modal(
+        "remove-host-modal-scrim",
+        "remove-host-modal-dialog",
+        412.0,
+        |s| s.close_remote_host_dialog(true),
+        body,
+        t,
+        layer,
+    );
 }
 
 fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
@@ -2450,8 +3438,7 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .hover(t.hover)
         .press(t.selected)
         .on_press(|s: &mut DesktopState| {
-            s.settings.section = SettingsSection::RemoteHosts;
-            s.settings.pairing_role_mobile = true;
+            s.open_share_computer_dialog(true);
         })
         .child(
             col()

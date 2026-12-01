@@ -1510,10 +1510,20 @@ mod tests {
             "local desktop host should boot"
         );
 
-        // Paste pairing URI in Settings -> Remote Hosts and connect.
+        // Open Orca-style Add Host modal, paste loopback pairing URI, verify loopback guard,
+        // enable SSH tunnel override, and connect.
         rt.update(|s, _| {
-            s.open_settings(SettingsSection::RemoteHosts);
+            s.open_add_remote_host_dialog(None);
             s.settings.remote_pair_input.replace_text(&pair_uri);
+            s.start_remote_host_pairing();
+            assert!(
+                matches!(
+                    s.settings.remote_pairing_banner,
+                    Some(crate::state::RemotePairingBanner::Failed(_))
+                ),
+                "loopback-only URI must require explicit SSH tunnel confirmation"
+            );
+            s.settings.remote_pair_allow_loopback = true;
             s.start_remote_host_pairing();
         });
 
@@ -1822,5 +1832,96 @@ mod tests {
         assert_eq!(rt.state.accent, crate::ui::theme::AccentPreset::Graphite);
         assert_eq!(rt.state.appearance, crate::ui::theme::AppearanceConfig::default());
         assert_eq!(rt.state.settings.appearance_bg_hex_edit.text, "#FFFFFF");
+    }
+
+    #[test]
+    fn m2_orca_style_add_and_share_remote_host_modals() {
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected key `{key}` to be rendered"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        rt.update(|s, _| s.open_settings(SettingsSection::RemoteHosts));
+        rt.frame(0.0);
+        assert!(rt.find("settings-add-host-btn").is_some());
+        assert!(rt.find("settings-share-host-btn").is_some());
+        assert!(rt.find("settings-default-host-trigger").is_some());
+        assert!(rt.find("add-host-modal-dialog").is_none());
+
+        // 1. Clicking `+ 添加主机` opens the Orca-style Add Server modal.
+        tap(&mut rt, "settings-add-host-btn");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.settings.remote_host_dialog,
+            Some(crate::state::RemoteHostDialog::AddServer)
+        );
+        assert!(rt.find("add-host-modal-dialog").is_some());
+
+        // 2. Live link parsing preview + loopback guard + dirty-form backdrop guard.
+        let future_exp = chrono::Utc::now().timestamp_millis() + 180_000;
+        let loopback_payload = pigcode_protocol::pairing::DesktopPairPayload {
+            kind: pigcode_protocol::pairing::DESKTOP_PAIR_TYPE.into(),
+            version: pigcode_protocol::pairing::PAIRING_PAYLOAD_VERSION,
+            relay_url: None,
+            relay_token: None,
+            lan_addresses: vec!["ws://127.0.0.1:39871/ws".into()],
+            host_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            host_name: "gpu-box".into(),
+            secret: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
+            expires_at: future_exp,
+        };
+        let loopback_uri = loopback_payload.to_uri().expect("encode loopback uri");
+        rt.update(|s, _| s.settings.remote_pair_input.replace_text(&loopback_uri));
+        rt.frame(0.2);
+        assert!(rt.find("add-host-link-preview").is_some());
+        assert!(rt.find("add-host-loopback-warning").is_some());
+        assert!(rt.find("add-host-loopback-toggle-row").is_some());
+
+        // Dirty form ignores backdrop close (`force = false`).
+        rt.update(|s, _| s.close_remote_host_dialog(false));
+        rt.frame(0.3);
+        assert_eq!(
+            rt.state.settings.remote_host_dialog,
+            Some(crate::state::RemoteHostDialog::AddServer),
+            "dirty Add Host form must ignore accidental backdrop clicks"
+        );
+
+        // Cancel button forces close and resets fields.
+        tap(&mut rt, "add-host-cancel-btn");
+        rt.frame(0.4);
+        assert!(rt.state.settings.remote_host_dialog.is_none());
+        assert!(rt.state.settings.remote_pair_input.text.is_empty());
+
+        // 3. Clicking `共享` / `管理` opens the Share This Computer modal.
+        tap(&mut rt, "settings-share-host-btn");
+        rt.frame(0.5);
+        assert_eq!(
+            rt.state.settings.remote_host_dialog,
+            Some(crate::state::RemoteHostDialog::ShareComputer)
+        );
+        assert!(rt.find("share-host-modal-dialog").is_some());
+        tap(&mut rt, "share-host-done-btn");
+        rt.frame(0.6);
+        assert!(rt.state.settings.remote_host_dialog.is_none());
+
+        // 4. Removing a remote host prompts the safe confirmation modal first.
+        let before_count = rt.state.hosts.len();
+        tap(&mut rt, "host-remove-host_linux_build");
+        rt.frame(0.7);
+        assert!(matches!(
+            rt.state.settings.remote_host_dialog,
+            Some(crate::state::RemoteHostDialog::ConfirmRemove { ref host_id, .. })
+                if host_id == "host_linux_build"
+        ));
+        assert!(rt.find("remove-host-modal-dialog").is_some());
+        tap(&mut rt, "remove-host-confirm-btn");
+        rt.frame(0.8);
+        assert!(rt.state.settings.remote_host_dialog.is_none());
+        assert_eq!(rt.state.hosts.len(), before_count - 1);
     }
 }

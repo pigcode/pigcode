@@ -261,7 +261,15 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     let host_picker = host_menu
         .separator()
         .item(
-            MenuItem::new("添加或管理远程主机…")
+            MenuItem::new("添加远程主机…")
+                .icon(&icons::PLUS)
+                .on_select(|s: &mut DesktopState| {
+                    s.host_picker_open = false;
+                    s.open_add_remote_host_dialog(None);
+                }),
+        )
+        .item(
+            MenuItem::new("管理远程主机与本机共享")
                 .icon(&icons::HOST_NODE)
                 .on_select(|s: &mut DesktopState| {
                     s.host_picker_open = false;

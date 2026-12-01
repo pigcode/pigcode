@@ -224,6 +224,8 @@ pub enum BridgeCommand {
     },
     PairRemoteHost {
         payload_input: String,
+        display_name: Option<String>,
+        allow_loopback: bool,
     },
     ReconnectRemoteHost {
         host_id: HostId,
@@ -640,7 +642,10 @@ async fn run_bridge_actor(
                             ctx.cmd_tx.clone(),
                         );
                         match hydrate_remote_host(&session).await {
-                            Ok(hydrated) => {
+                            Ok(mut hydrated) => {
+                                if !creds.host_name.trim().is_empty() {
+                                    hydrated.slot.summary.name = creds.host_name.clone();
+                                }
                                 ctx.emitter.send(BridgeEvent::HostHydrated(Box::new(hydrated)));
                             }
                             Err(err) => {
@@ -1484,7 +1489,11 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .send(BridgeEvent::Error(format!("吊销设备失败: {err}"))),
             }
         }
-        BridgeCommand::PairRemoteHost { payload_input } => {
+        BridgeCommand::PairRemoteHost {
+            payload_input,
+            display_name,
+            allow_loopback,
+        } => {
             let payload = match DesktopPairPayload::from_uri_or_json(&payload_input) {
                 Ok(p) => p,
                 Err(err) => {
@@ -1504,7 +1513,10 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 .map(|s| s.trim().trim_end_matches(".local").to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Pigcode Desktop".into());
-            let allow_loopback = ctx.allow_insecure_loopback;
+            let allow_loopback = allow_loopback || ctx.allow_insecure_loopback;
+            let custom_name = display_name
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             let emitter = ctx.emitter.clone();
             let internal_tx = ctx.cmd_tx.clone();
             drop(tokio::spawn(async move {
@@ -1529,7 +1541,10 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 )
                 .await
                 {
-                    Ok((creds, session)) => {
+                    Ok((mut creds, session)) => {
+                        if let Some(name) = custom_name {
+                            creds.host_name = name;
+                        }
                         drop(internal_tx.send(InternalMsg::RemoteConnected {
                             creds,
                             session: Box::new(session),
