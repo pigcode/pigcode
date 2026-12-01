@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 import 'package:uuid/uuid.dart';
@@ -40,9 +41,12 @@ final Provider<DateTime Function()> clockProvider =
 
 /// Whether insecure `ws://127.0.0.1` loopback Relay URLs are accepted.
 ///
-/// MUST remain `false` in production; tests may override to `true`.
+/// MUST remain `false` in production; in debug builds only, passing
+/// `--dart-define=PIGCODE_ALLOW_INSECURE_LOOPBACK=true` enables local simulator testing.
 final Provider<bool> allowInsecureLoopbackProvider = Provider<bool>(
-  (ref) => false,
+  (ref) =>
+      kDebugMode &&
+      const bool.fromEnvironment('PIGCODE_ALLOW_INSECURE_LOOPBACK'),
 );
 
 /// Mobile platform reported in Noise IK `device.pair` / `device.updateRelay`.
