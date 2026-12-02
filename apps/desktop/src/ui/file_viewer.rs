@@ -145,30 +145,32 @@ pub(crate) fn build_files_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El
                     s.hovered_splitter = None;
                 }
             })
-            .on_drag(move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
-                Phase::Down => {
-                    s.active_splitter = Some(SplitterId::FileExplorer);
-                    s.workbench.files.explorer_drag_origin_w = Some(explorer_w);
-                }
-                Phase::Move => {
-                    let origin = s
-                        .workbench
-                        .files
-                        .explorer_drag_origin_w
-                        .unwrap_or(explorer_w);
-                    let container_w = effective_workbench_width(s);
-                    s.workbench
-                        .files
-                        .set_explorer_width(origin + d.dx, container_w);
-                    tx.instant();
-                }
-                Phase::Up => {
-                    if s.active_splitter == Some(SplitterId::FileExplorer) {
-                        s.active_splitter = None;
+            .on_drag(
+                move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| match d.phase {
+                    Phase::Down => {
+                        s.active_splitter = Some(SplitterId::FileExplorer);
+                        s.workbench.files.explorer_drag_origin_w = Some(explorer_w);
                     }
-                    s.workbench.files.explorer_drag_origin_w = None;
-                }
-            })
+                    Phase::Move => {
+                        let origin = s
+                            .workbench
+                            .files
+                            .explorer_drag_origin_w
+                            .unwrap_or(explorer_w);
+                        let container_w = effective_workbench_width(s);
+                        s.workbench
+                            .files
+                            .set_explorer_width(origin + d.dx, container_w);
+                        tx.instant();
+                    }
+                    Phase::Up => {
+                        if s.active_splitter == Some(SplitterId::FileExplorer) {
+                            s.active_splitter = None;
+                        }
+                        s.workbench.files.explorer_drag_origin_w = None;
+                    }
+                },
+            )
             .on_double_press(|s: &mut DesktopState| {
                 let container_w = effective_workbench_width(s);
                 s.workbench
@@ -219,7 +221,13 @@ pub(crate) fn build_standalone_file_tab_body(
         .min_h(0.0)
         .child(toolbar)
         .child(hairline(t.hairline).w_full())
-        .child(build_viewer_with_find(Some(path), loaded, viewer_w, state, t))
+        .child(build_viewer_with_find(
+            Some(path),
+            loaded,
+            viewer_w,
+            state,
+            t,
+        ))
 }
 
 fn build_viewer_with_find(
@@ -230,7 +238,8 @@ fn build_viewer_with_find(
     t: &PigcodeTheme,
 ) -> El {
     let show_find = state.workbench.files.find_open
-        && loaded.is_some_and(|f| is_showing_code_source(f, state.workbench.files.markdown_preview));
+        && loaded
+            .is_some_and(|f| is_showing_code_source(f, state.workbench.files.markdown_preview));
 
     let viewer = build_file_viewer(selected_path, loaded, viewer_w, state, t);
     if !show_find {
@@ -307,7 +316,8 @@ fn build_file_toolbar(
     let is_editing = path.is_some_and(|p| files.is_editing(p));
     let is_dirty = path.is_some_and(|p| files.is_dirty(p));
     let is_editable = path.is_some_and(|p| files.is_editable_file(p));
-    let showing_source = !is_editing && loaded.is_some_and(|f| is_showing_code_source(f, preview_mode));
+    let showing_source =
+        !is_editing && loaded.is_some_and(|f| is_showing_code_source(f, preview_mode));
 
     let mut bar = row()
         .key("wb-files-toolbar")
@@ -428,7 +438,12 @@ fn build_file_toolbar(
                 .hover(t.hover)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(|s: &mut DesktopState| s.workbench.files.clear_line_selection())
-                .child(text(badge).font(badge_font).color(t.text_primary).single_line()),
+                .child(
+                    text(badge)
+                        .font(badge_font)
+                        .color(t.text_primary)
+                        .single_line(),
+                ),
         );
     }
 
@@ -504,8 +519,16 @@ fn build_file_toolbar(
             let mut edit_btn = row()
                 .key("wb-files-edit-btn")
                 .role("button")
-                .label(if is_editing { "退出编辑" } else { "编辑文件" })
-                .help(if is_editing { "完成编辑" } else { "编辑文件" })
+                .label(if is_editing {
+                    "退出编辑"
+                } else {
+                    "编辑文件"
+                })
+                .help(if is_editing {
+                    "完成编辑"
+                } else {
+                    "编辑文件"
+                })
                 .h(24.0)
                 .px(7.0)
                 .gap(4.0)
@@ -640,7 +663,11 @@ fn build_file_toolbar(
             let wrap_btn = toolbar_icon_btn(
                 "wb-files-wrap-btn",
                 &icons::WRAP_TEXT,
-                if wrapped { "取消自动换行" } else { "自动换行" },
+                if wrapped {
+                    "取消自动换行"
+                } else {
+                    "自动换行"
+                },
                 wrapped,
                 None,
                 t,
@@ -847,15 +874,28 @@ fn build_find_bar(rel_path: &str, state: &DesktopState, t: &PigcodeTheme) -> El 
             ),
         );
 
-    let prev_btn = toolbar_icon_btn("wb-files-find-prev", &icons::ARROW_UP, "上一处", false, None, t)
-        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-            s.workbench.files.step_find(&path_prev, -1, tx);
-        });
-    let next_btn =
-        toolbar_icon_btn("wb-files-find-next", &icons::ARROW_DOWN, "下一处", false, None, t)
-            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                s.workbench.files.step_find(&path_next, 1, tx);
-            });
+    let prev_btn = toolbar_icon_btn(
+        "wb-files-find-prev",
+        &icons::ARROW_UP,
+        "上一处",
+        false,
+        None,
+        t,
+    )
+    .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+        s.workbench.files.step_find(&path_prev, -1, tx);
+    });
+    let next_btn = toolbar_icon_btn(
+        "wb-files-find-next",
+        &icons::ARROW_DOWN,
+        "下一处",
+        false,
+        None,
+        t,
+    )
+    .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+        s.workbench.files.step_find(&path_next, 1, tx);
+    });
     let close_btn = toolbar_icon_btn(
         "wb-files-find-close",
         &icons::CLOSE,
@@ -1254,9 +1294,7 @@ fn build_file_viewer(
             .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap());
     }
 
-    if state.workbench.files.is_editing(path)
-        && state.workbench.files.drafts.contains_key(path)
-    {
+    if state.workbench.files.is_editing(path) && state.workbench.files.drafts.contains_key(path) {
         return build_inline_code_editor(path, file, state, t);
     }
 
@@ -1386,12 +1424,7 @@ fn build_markdown_viewer(
 // Interactive Image & SVG Preview (`rune_kit::image_zoom::Stage`)
 // ============================================================================
 
-fn build_image_viewer(
-    path: &str,
-    file: &LoadedFile,
-    state: &DesktopState,
-    t: &PigcodeTheme,
-) -> El {
+fn build_image_viewer(path: &str, file: &LoadedFile, state: &DesktopState, t: &PigcodeTheme) -> El {
     let files = &state.workbench.files;
     let Some(img) = files.image_handle(path) else {
         return col()
@@ -1404,11 +1437,7 @@ fn build_image_viewer(
             .center()
             .gap(6.0)
             .child(icon(&icons::FILE_IMAGE, 22.0).color(t.text_muted))
-            .child(
-                text("正在加载图片…")
-                    .font(t.ty_caption)
-                    .color(t.text_muted),
-            );
+            .child(text("正在加载图片…").font(t.ty_caption).color(t.text_muted));
     };
 
     if let Some(err) = img.error() {
@@ -1442,11 +1471,7 @@ fn build_image_viewer(
             .center()
             .gap(6.0)
             .child(icon(&icons::FILE_IMAGE, 22.0).color(t.text_muted))
-            .child(
-                text("正在解码图片…")
-                    .font(t.ty_caption)
-                    .color(t.text_muted),
-            );
+            .child(text("正在解码图片…").font(t.ty_caption).color(t.text_muted));
     }
 
     let natural = img
@@ -1519,14 +1544,11 @@ fn build_csv_viewer(path: &str, file: &LoadedFile, t: &PigcodeTheme) -> El {
         if ri > 0 {
             table = table.child(hairline(t.hairline).w_full());
         }
-        let mut line_row = row()
-            .min_h(30.0)
-            .center_y()
-            .fill(if is_header {
-                t.code_inset_bg
-            } else {
-                t.content_bg
-            });
+        let mut line_row = row().min_h(30.0).center_y().fill(if is_header {
+            t.code_inset_bg
+        } else {
+            t.content_bg
+        });
         for (ci, cell) in r.iter().enumerate() {
             if ci > 0 {
                 line_row = line_row.child(el().w(0.5).self_stretch().fill(t.hairline));
@@ -1636,9 +1658,11 @@ fn build_code_viewer(
         };
         let mut map: LineFindMatches = HashMap::new();
         for (mi, m) in all.into_iter().enumerate() {
-            map.entry(m.line_idx)
-                .or_default()
-                .push((m.byte_start, m.byte_end, mi == active_clamped));
+            map.entry(m.line_idx).or_default().push((
+                m.byte_start,
+                m.byte_end,
+                mi == active_clamped,
+            ));
         }
         Rc::new(map)
     } else {
@@ -1744,8 +1768,8 @@ fn build_code_viewer(
                     _ => (" ".to_owned(), Vec::new()),
                 };
 
-                let is_selected = selected_range
-                    .is_some_and(|(lo, hi)| line_no >= lo && line_no <= hi);
+                let is_selected =
+                    selected_range.is_some_and(|(lo, hi)| line_no >= lo && line_no <= hi);
 
                 let mut gutter = el()
                     .key(format!("wb-code-gutter-{line_no}"))

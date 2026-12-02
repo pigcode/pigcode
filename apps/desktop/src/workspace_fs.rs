@@ -478,14 +478,17 @@ impl WorkspaceFilesState {
         let rel = Path::new(rel_path);
         if rel_path.is_empty()
             || rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
         {
             return Err("拒绝写入工作区目录之外的路径".into());
         }
-        let canon_root = fs::canonicalize(&self.root)
-            .map_err(|e| format!("无法解析工作区根目录：{e}"))?;
+        let canon_root =
+            fs::canonicalize(&self.root).map_err(|e| format!("无法解析工作区根目录：{e}"))?;
         let target = self.root.join(rel);
         let parent = target
             .parent()
@@ -1017,7 +1020,10 @@ pub fn tab_expand_line(line: &str) -> String {
 
 /// Computes per-line `rune_kit::syntax::Highlight` spans in a single forward pass over `lines`.
 #[must_use]
-pub fn compute_line_highlights(lang: Option<&str>, expanded_lines: &[String]) -> Vec<Vec<Highlight>> {
+pub fn compute_line_highlights(
+    lang: Option<&str>,
+    expanded_lines: &[String],
+) -> Vec<Vec<Highlight>> {
     let mut per_line: Vec<Vec<Highlight>> = vec![Vec::new(); expanded_lines.len()];
     let Some(lang) = lang else {
         return per_line;
@@ -1107,11 +1113,7 @@ pub fn parse_markdown_frontmatter(content: &str) -> (Vec<(String, String)>, Stri
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim();
-            let val = v
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .trim();
+            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
             if !key.is_empty() && !val.is_empty() {
                 pairs.push((key.to_owned(), val.to_owned()));
             }
@@ -1121,7 +1123,9 @@ pub fn parse_markdown_frontmatter(content: &str) -> (Vec<(String, String)>, Stri
     if let Some(body_start) = closed_at
         && !pairs.is_empty()
     {
-        let body = rest[body_start..].trim_start_matches(['\r', '\n']).to_owned();
+        let body = rest[body_start..]
+            .trim_start_matches(['\r', '\n'])
+            .to_owned();
         return (pairs, body);
     }
 
@@ -1131,7 +1135,11 @@ pub fn parse_markdown_frontmatter(content: &str) -> (Vec<(String, String)>, Stri
 /// RFC-4180 CSV/TSV parser supporting quoted fields, escaped `""`, and embedded newlines.
 /// Returns `(rows_capped, total_rows)`.
 #[must_use]
-pub fn parse_delimited_table(content: &str, delimiter: char, max_rows: usize) -> (Vec<Vec<String>>, usize) {
+pub fn parse_delimited_table(
+    content: &str,
+    delimiter: char,
+    max_rows: usize,
+) -> (Vec<Vec<String>>, usize) {
     let src = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut total_rows = 0usize;
@@ -1391,7 +1399,10 @@ pub fn is_text_doc_path(path: &str) -> bool {
         || lower.ends_with(".txt")
         || lower.ends_with(".log")
         || lower.ends_with(".rst")
-        || matches!(name, "license" | "readme" | "changelog" | "authors" | "notice")
+        || matches!(
+            name,
+            "license" | "readme" | "changelog" | "authors" | "notice"
+        )
 }
 
 #[must_use]

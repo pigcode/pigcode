@@ -288,12 +288,10 @@ fn sniff_jpeg_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
 
 fn sniff_webp_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
     if bytes.len() >= 30 && &bytes[12..16] == b"VP8X" {
-        let w = 1 + (u32::from(bytes[24])
-            | (u32::from(bytes[25]) << 8)
-            | (u32::from(bytes[26]) << 16));
-        let h = 1 + (u32::from(bytes[27])
-            | (u32::from(bytes[28]) << 8)
-            | (u32::from(bytes[29]) << 16));
+        let w =
+            1 + (u32::from(bytes[24]) | (u32::from(bytes[25]) << 8) | (u32::from(bytes[26]) << 16));
+        let h =
+            1 + (u32::from(bytes[27]) | (u32::from(bytes[28]) << 8) | (u32::from(bytes[29]) << 16));
         return (Some(w), Some(h));
     }
     if bytes.len() >= 25 && &bytes[12..16] == b"VP8L" && bytes[20] == 0x2F {

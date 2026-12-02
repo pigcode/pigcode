@@ -1101,9 +1101,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
-                    builder
-                        .pending_approvals
-                        .retain(|(id, _)| id != request_id);
+                    builder.pending_approvals.retain(|(id, _)| id != request_id);
                     builder
                         .pending_approvals
                         .push((request_id.clone(), approval.tool_name.clone()));
@@ -1120,9 +1118,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
-                    builder
-                        .pending_approvals
-                        .retain(|(id, _)| id != request_id);
+                    builder.pending_approvals.retain(|(id, _)| id != request_id);
                     if !builder.explicitly_ended
                         && builder.pending_approvals.is_empty()
                         && builder.pending_questions.is_empty()
@@ -1288,7 +1284,8 @@ impl ThreadTimeline {
             .as_ref()
             .or_else(|| self.active_run.as_ref().map(|r| &r.id));
 
-        if let Some(target_idx) = resolve_active_turn_index(&builders, &run_to_turn, live_target_run_id)
+        if let Some(target_idx) =
+            resolve_active_turn_index(&builders, &run_to_turn, live_target_run_id)
         {
             let builder = &mut builders[target_idx];
             if !builder.explicitly_ended {
@@ -1567,17 +1564,27 @@ pub fn classify_tool_family(name: &str) -> ToolFamily {
         "read" | "read_file" | "readfile" | "view" | "view_file" | "cat" | "head"
         | "notebookread" | "notebook_read" | "thread_read" | "readsession" | "read_session"
         | "listsessions" | "list_sessions" => ToolFamily::FileRead,
-        "write" | "write_file" | "writefile" | "create_file" | "edit" | "edit_file"
-        | "multiedit" | "multi_edit" | "notebookedit" | "notebook_edit" | "applypatch"
-        | "apply_patch" | "patch" | "str_replace_based_edit_tool" | "str_replace_editor" => {
-            ToolFamily::FileWrite
-        }
+        "write"
+        | "write_file"
+        | "writefile"
+        | "create_file"
+        | "edit"
+        | "edit_file"
+        | "multiedit"
+        | "multi_edit"
+        | "notebookedit"
+        | "notebook_edit"
+        | "applypatch"
+        | "apply_patch"
+        | "patch"
+        | "str_replace_based_edit_tool"
+        | "str_replace_editor" => ToolFamily::FileWrite,
         "glob" | "grep" | "rg" | "ripgrep" | "ls" | "list" | "list_dir" | "find"
-        | "find_by_name" | "grep_search" | "search" | "websearch" | "web_search"
-        | "toolsearch" | "localtoolsearch" | "lsp" => ToolFamily::Search,
+        | "find_by_name" | "grep_search" | "search" | "websearch" | "web_search" | "toolsearch"
+        | "localtoolsearch" | "lsp" => ToolFamily::Search,
         "webfetch" | "web_fetch" | "fetch" => ToolFamily::WebFetch,
-        "bash" | "shell" | "exec" | "exec_command" | "local_shell" | "run_command"
-        | "terminal" | "sendtosession" | "send_to_session" | "waitsessions" | "wait_sessions" => {
+        "bash" | "shell" | "exec" | "exec_command" | "local_shell" | "run_command" | "terminal"
+        | "sendtosession" | "send_to_session" | "waitsessions" | "wait_sessions" => {
             ToolFamily::Shell
         }
         "skill" => ToolFamily::Skill,
@@ -1810,7 +1817,9 @@ fn parse_rfc3339_millis(input: &str) -> Option<i64> {
         return None;
     }
     let bytes = s.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
         || bytes[13] != b':'
         || bytes[16] != b':'
     {
@@ -1835,10 +1844,7 @@ fn parse_rfc3339_millis(input: &str) -> Option<i64> {
     let mut rest = s.get(19..)?;
     let mut millis: i64 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
         if frac_len == 0 {
             return None;
         }
@@ -2124,10 +2130,7 @@ fn diff_string_lines(old: &str, new: &str) -> (usize, usize) {
     }
     let mut old_end = old_lines.len();
     let mut new_end = new_lines.len();
-    while old_end > prefix
-        && new_end > prefix
-        && old_lines[old_end - 1] == new_lines[new_end - 1]
-    {
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
         old_end -= 1;
         new_end -= 1;
     }
@@ -2240,9 +2243,7 @@ fn parse_patch_file_changes(patch: &str, fallback_path: Option<&str>) -> Vec<Tur
         }
         if line.starts_with("--- ") {
             if current.is_none()
-                && let Some(path) = line
-                    .strip_prefix("--- ")
-                    .and_then(normalize_change_path)
+                && let Some(path) = line.strip_prefix("--- ").and_then(normalize_change_path)
             {
                 saw_file_header = true;
                 current = Some(TurnFileChange {
@@ -2260,7 +2261,10 @@ fn parse_patch_file_changes(patch: &str, fallback_path: Option<&str>) -> Vec<Tur
             } else if line.starts_with('-') {
                 cur.removed += 1;
             }
-        } else if !in_apply_patch && !saw_file_header && let Some(fp) = fallback_path {
+        } else if !in_apply_patch
+            && !saw_file_header
+            && let Some(fp) = fallback_path
+        {
             if line.starts_with('+') {
                 current = Some(TurnFileChange {
                     path: fp.to_owned(),
@@ -2456,9 +2460,7 @@ fn ensure_turn_for_event(
         }
         if let Some(idx) = builders.len().checked_sub(1) {
             let last = &mut builders[idx];
-            if last.turn.run_id.is_none()
-                && !last.explicitly_ended
-                && last.turn.has_user_message()
+            if last.turn.run_id.is_none() && !last.explicitly_ended && last.turn.has_user_message()
             {
                 last.turn.run_id = Some(rid.clone());
                 last.turn.key = format!("run:{}", rid.0);
@@ -2682,7 +2684,10 @@ mod tests {
             3,
             "expected [standalone Reasoning, intermediate Message, 1 merged SummaryGroup], got {grouped:?}"
         );
-        assert!(matches!(&grouped[0], WorkEntry::Item(TurnWorkItem::Reasoning { .. })));
+        assert!(matches!(
+            &grouped[0],
+            WorkEntry::Item(TurnWorkItem::Reasoning { .. })
+        ));
         assert!(matches!(
             &grouped[1],
             WorkEntry::Item(TurnWorkItem::Message { text, .. })
@@ -2703,7 +2708,7 @@ mod tests {
 
     #[test]
     fn twenty_one_command_session_with_interleaved_reasoning_and_checkpoints_collapses_into_one_group()
-    {
+     {
         let mut tl = ThreadTimeline::default();
         let mut seq = 0u64;
         let mut next = || {
@@ -2816,7 +2821,11 @@ mod tests {
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].elapsed_secs(), Some(42));
         let grouped = turns[0].grouped_work();
-        assert_eq!(grouped.len(), 1, "all 21 commands + reasoning must merge into 1 SummaryGroup");
+        assert_eq!(
+            grouped.len(),
+            1,
+            "all 21 commands + reasoning must merge into 1 SummaryGroup"
+        );
         match &grouped[0] {
             WorkEntry::SummaryGroup { items, .. } => {
                 let counts = summary_counts(items);
@@ -3005,7 +3014,11 @@ mod tests {
         assert_eq!(turns[0].status, TurnStatus::Waiting);
         assert!(turns[0].is_work_forced_open());
         let grouped = turns[0].grouped_work();
-        assert_eq!(grouped.len(), 2, "expected [SummaryGroup(2 reads), standalone pending Bash]");
+        assert_eq!(
+            grouped.len(),
+            2,
+            "expected [SummaryGroup(2 reads), standalone pending Bash]"
+        );
         assert!(matches!(&grouped[0], WorkEntry::SummaryGroup { items, .. } if items.len() == 2));
         assert!(matches!(
             &grouped[1],
@@ -3122,7 +3135,10 @@ mod tests {
             text: "thinking".into(),
             streaming: false,
         }];
-        assert_eq!(summary_icon_kind(&reasoning_only), SummaryIconKind::Reasoning);
+        assert_eq!(
+            summary_icon_kind(&reasoning_only),
+            SummaryIconKind::Reasoning
+        );
         assert_eq!(summary_counts(&reasoning_only).total_actions(), 0);
     }
 
@@ -3443,7 +3459,11 @@ mod tests {
         ));
 
         let turns = tl.projected_turns();
-        assert_eq!(turns.len(), 2, "pure-image turn must not split into two turns");
+        assert_eq!(
+            turns.len(),
+            2,
+            "pure-image turn must not split into two turns"
+        );
 
         assert_eq!(turns[0].run_id, Some(RunId("run_img_1".into())));
         assert_eq!(turns[0].user_seq, Some(1));

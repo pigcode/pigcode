@@ -176,8 +176,10 @@ fn configure_sample_expanded_work(s: &mut DesktopState, expand_last_group: bool)
             let skey = crate::ui::transcript::summary_block_key("th_showcase", &turn.key, &key);
             // Keep earlier SummaryGroups collapsed (showing stats header `已查阅 2 项，已修改 1 文件 ›`),
             // and expand Turn 2's trailing 8-command SummaryGroup (showing 1px hairline scrollable trace).
-            s.transcript_block_expanded
-                .insert(skey, idx == 1 && expand_last_group && gidx == last_group_idx);
+            s.transcript_block_expanded.insert(
+                skey,
+                idx == 1 && expand_last_group && gidx == last_group_idx,
+            );
         }
     }
 }
@@ -453,7 +455,9 @@ fn scene_wave7_appearance_dark(s: &mut DesktopState) {
 }
 
 fn configure_wave7_work_shell_scene(s: &mut DesktopState) {
-    use pigcode_protocol::{HostId, RunId, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus};
+    use pigcode_protocol::{
+        HostId, RunId, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
+    };
     use serde_json::json;
 
     let scope = "th_wave7_shell";
@@ -557,7 +561,9 @@ fn configure_wave7_work_shell_scene(s: &mut DesktopState) {
             tool_id: "wave7-shell-ok".into(),
             tool_name: "Bash".into(),
             is_error: false,
-            output: Some(" M apps/desktop/src/ui/transcript.rs\n M apps/desktop/src/ui/theme.rs".into()),
+            output: Some(
+                " M apps/desktop/src/ui/transcript.rs\n M apps/desktop/src/ui/theme.rs".into(),
+            ),
             parent_tool_use_id: None,
         },
     );
@@ -775,9 +781,8 @@ fn configure_wave8_streaming_scene(s: &mut DesktopState, show_command_preview: b
     let rid = RunId("run_w8_stream".into());
     let host_id_str = s.selected_host_id.clone();
     let host_id = HostId(host_id_str.clone());
-    let started_ts = (Utc::now()
-        - Duration::seconds(if show_command_preview { 12 } else { 11 }))
-    .to_rfc3339();
+    let started_ts =
+        (Utc::now() - Duration::seconds(if show_command_preview { 12 } else { 11 })).to_rfc3339();
     let now_ts = Utc::now().to_rfc3339();
     let mut seq = 0u64;
     let mut push = |ts: &str, payload: ThreadEventPayload| {
@@ -1425,22 +1430,14 @@ pub fn active_pill_fill(dark: bool) -> &'static str {
         true,
     );
     s.transcript_block_expanded.insert(
-        crate::ui::transcript::summary_block_key(
-            scope,
-            "run:run_w10_align",
-            "group-reasoning-3",
-        ),
+        crate::ui::transcript::summary_block_key(scope, "run:run_w10_align", "group-reasoning-3"),
         true,
     );
     if expand_showcase_items {
         // Expand Reasoning #2 (seq=6) + Shell ok (`w10-shell-ok`) while leaving Reasoning #1 &
         // both error tools collapsed to showcase both default-collapsed rows & expanded cards!
         s.transcript_block_expanded.insert(
-            crate::ui::transcript::reasoning_block_key(
-                scope,
-                "run:run_w10_align",
-                "reasoning-6",
-            ),
+            crate::ui::transcript::reasoning_block_key(scope, "run:run_w10_align", "reasoning-6"),
             true,
         );
         s.transcript_block_expanded.insert(
@@ -1581,16 +1578,21 @@ fn configure_wave14_files_syntax_scene(s: &mut DesktopState) {
     s.workbench.files.explorer_open = true;
     s.workbench.files.explorer_width = 232.0;
     s.workbench.files.reveal_dir("crates/pigcode-client/src");
-    s.workbench.files.select_file("crates/pigcode-client/src/timeline.rs");
+    s.workbench
+        .files
+        .select_file("crates/pigcode-client/src/timeline.rs");
     s.workbench.files.wrap_lines = Some(false);
     s.workbench.files.selected_lines = Some((12, 18));
     s.workbench.files.find_open = true;
     s.workbench.files.find_query.replace_text("pub");
     s.workbench.files.find_active_idx = 0;
     // Guarantee deterministic Git `M` status indicators in the tree regardless of repo cleanliness.
-    let has_timeline = s.workbench.diff_state.files().iter().any(|f| {
-        f.new_path.as_deref() == Some("crates/pigcode-client/src/timeline.rs")
-    });
+    let has_timeline = s
+        .workbench
+        .diff_state
+        .files()
+        .iter()
+        .any(|f| f.new_path.as_deref() == Some("crates/pigcode-client/src/timeline.rs"));
     if !has_timeline {
         let patch = "\
 diff --git a/Cargo.toml b/Cargo.toml
@@ -1711,9 +1713,9 @@ fn configure_wave15_schedules_scene(s: &mut DesktopState) {
     s.schedule_form.name.replace_text("每周依赖安全审计");
     s.schedule_form.project_id = Some("proj_pigcode".into());
     s.schedule_form.interval_mins = 1440;
-    s.schedule_form
-        .prompt
-        .replace_text("检查 Cargo.lock 依赖版本更新与安全通告，整理优先升级清单并给出兼容性风险说明。");
+    s.schedule_form.prompt.replace_text(
+        "检查 Cargo.lock 依赖版本更新与安全通告，整理优先升级清单并给出兼容性风险说明。",
+    );
     s.schedule_form.name.focused = false;
     s.schedule_form.prompt.focused = false;
 }
@@ -1896,7 +1898,8 @@ fn configure_wave16_attachments_scene(s: &mut DesktopState, open_lightbox: bool)
         "run_w16_1",
         "2026-12-02T11:00:00Z",
         ThreadEventPayload::MessageUser {
-            text: "帮我核对这张桌面工作台布局草图，确认顶部栏与右侧面板的边距是否符合 RFC 04".into(),
+            text: "帮我核对这张桌面工作台布局草图，确认顶部栏与右侧面板的边距是否符合 RFC 04"
+                .into(),
             attachments: vec![att_spec.clone()],
         },
     );
@@ -1995,7 +1998,9 @@ fn configure_wave16_attachments_scene(s: &mut DesktopState, open_lightbox: bool)
     // Stage 2 pending images in the composer preview strip with × remove buttons.
     assert!(s.attach_image_bytes("diff-baseline.png".into(), png_draft_1));
     assert!(s.attach_image_bytes("pasted-image.png".into(), png_draft_2));
-    s.composer.edit.replace_text("再帮我看看这两张新截的 Diff 对比图");
+    s.composer
+        .edit
+        .replace_text("再帮我看看这两张新截的 Diff 对比图");
     s.composer.edit.focused = false;
     s.composer.sync_after_change();
 
@@ -2127,10 +2132,7 @@ fn main() {
             "wave13-workbench-newtab-dark",
             scene_wave13_workbench_newtab_dark,
         ),
-        (
-            "wave14-files-syntax-light",
-            scene_wave14_files_syntax_light,
-        ),
+        ("wave14-files-syntax-light", scene_wave14_files_syntax_light),
         ("wave14-files-syntax-dark", scene_wave14_files_syntax_dark),
         (
             "wave14-files-markdown-light",
@@ -4202,10 +4204,10 @@ mod tests {
         });
         rt.frame(0.27);
         rt.frame(0.28);
-        let (box_rect, _) = rt.presented("composer_box").expect("active composer_box rect");
-        let (at_popup_rect, _) = rt
-            .presented("composer_popup")
-            .expect("active @ popup rect");
+        let (box_rect, _) = rt
+            .presented("composer_box")
+            .expect("active composer_box rect");
+        let (at_popup_rect, _) = rt.presented("composer_popup").expect("active @ popup rect");
         assert!(
             (at_popup_rect[0] - box_rect[0]).abs() <= 1.0
                 && (at_popup_rect[2] - box_rect[2]).abs() <= 1.0,
@@ -4226,7 +4228,10 @@ mod tests {
         let (full_cmd_rect, _) = rt
             .presented("composer_popup")
             .expect("full-width / popup rect");
-        assert!(full_box_rect[2] > 800.0, "expected full-width composer > 800px");
+        assert!(
+            full_box_rect[2] > 800.0,
+            "expected full-width composer > 800px"
+        );
         assert!(
             (full_cmd_rect[0] - full_box_rect[0]).abs() <= 1.0
                 && (full_cmd_rect[2] - full_box_rect[2]).abs() <= 1.0,
@@ -4344,7 +4349,11 @@ mod tests {
 
         tap(&mut rt, &code_wrap);
         rt.frame(0.25);
-        assert!(rt.state.wrapped_code_blocks.contains(&format!("{md_key}:0")));
+        assert!(
+            rt.state
+                .wrapped_code_blocks
+                .contains(&format!("{md_key}:0"))
+        );
 
         // 3. Cross-message text selection via selection_group(true) + Cmd/Ctrl+A + Cmd/Ctrl+C.
         let (md_r, _) = rt.presented(md_key).expect("turn-answer rect");
@@ -4401,10 +4410,8 @@ mod tests {
         //    WorkHeader reveals its collapsed SummaryGroup without expanding Turn 2.
         rt.update(|_, tx| tx.scroll_to_y("thread-transcript-scroll", 0.0));
         rt.frame(0.42);
-        let t1_work_key =
-            crate::ui::transcript::work_block_key("th_showcase", "run:run_sample_1");
-        let t2_work_key =
-            crate::ui::transcript::work_block_key("th_showcase", "run:run_sample_2");
+        let t1_work_key = crate::ui::transcript::work_block_key("th_showcase", "run:run_sample_1");
+        let t2_work_key = crate::ui::transcript::work_block_key("th_showcase", "run:run_sample_2");
         let t1_summary_key = crate::ui::transcript::summary_block_key(
             "th_showcase",
             "run:run_sample_1",
@@ -4431,7 +4438,8 @@ mod tests {
             "expanding Turn 1 WorkHeader must reveal merged SummaryGroup"
         );
         assert!(
-            !rt.state.is_transcript_block_expanded(&t1_summary_key, false),
+            !rt.state
+                .is_transcript_block_expanded(&t1_summary_key, false),
             "Layer 2 SummaryGroup must default to collapsed"
         );
 
@@ -4440,7 +4448,10 @@ mod tests {
             "summary-toggle-run:run_sample_1-group-tool-sample-tool-read-0",
         );
         rt.frame(0.5);
-        assert!(rt.state.is_transcript_block_expanded(&t1_summary_key, false));
+        assert!(
+            rt.state
+                .is_transcript_block_expanded(&t1_summary_key, false)
+        );
         assert!(
             rt.find("summary-scroll-run:run_sample_1-group-tool-sample-tool-read-0")
                 .is_some(),
@@ -4735,7 +4746,10 @@ mod tests {
         rt.frame(0.1);
         assert!(rt.find("work-list-run:run_waves").is_some());
         assert!(rt.find("turn-msg-run:run_waves-msg-6").is_some());
-        assert!(rt.find("summary-toggle-run:run_waves-group-tool-wave_cmd_1").is_some());
+        assert!(
+            rt.find("summary-toggle-run:run_waves-group-tool-wave_cmd_1")
+                .is_some()
+        );
         assert!(
             rt.find("summary-scroll-run:run_waves-group-tool-wave_cmd_1")
                 .is_none(),
@@ -4743,9 +4757,15 @@ mod tests {
         );
 
         // 3. Expanding Layer 2 SummaryGroup reveals height-capped scrollable inner trace & all 6 cmds.
-        tap(&mut rt, "summary-toggle-run:run_waves-group-tool-wave_cmd_1");
+        tap(
+            &mut rt,
+            "summary-toggle-run:run_waves-group-tool-wave_cmd_1",
+        );
         rt.frame(0.2);
-        assert!(rt.find("summary-scroll-run:run_waves-group-tool-wave_cmd_1").is_some());
+        assert!(
+            rt.find("summary-scroll-run:run_waves-group-tool-wave_cmd_1")
+                .is_some()
+        );
         assert!(rt.find("live-tool-row-wave_cmd_1").is_some());
         assert!(rt.find("live-tool-row-wave_cmd_6").is_some());
     }
@@ -5122,10 +5142,7 @@ mod tests {
             detect_agent_brand("acp", Some("kiro"), "Kiro"),
             Some(AgentBrand::Kiro)
         );
-        assert_eq!(
-            detect_agent_brand("acp", Some("fake"), "Fake Agent"),
-            None
-        );
+        assert_eq!(detect_agent_brand("acp", Some("fake"), "Fake Agent"), None);
     }
 
     #[test]
@@ -5482,10 +5499,12 @@ mod tests {
             .grouped_work()
             .into_iter()
             .find_map(|e| match e {
-                pigcode_client::WorkEntry::SummaryGroup { items, .. } => items.into_iter().find_map(|it| match it {
-                    pigcode_client::TurnWorkItem::Reasoning { key, .. } => Some(key),
-                    _ => None,
-                }),
+                pigcode_client::WorkEntry::SummaryGroup { items, .. } => {
+                    items.into_iter().find_map(|it| match it {
+                        pigcode_client::TurnWorkItem::Reasoning { key, .. } => Some(key),
+                        _ => None,
+                    })
+                }
                 _ => None,
             })
             .expect("Turn 1 SummaryGroup should contain a reasoning item");
@@ -5508,11 +5527,11 @@ mod tests {
 
     #[test]
     fn m2_wave7_bubble_fly_in_live_active_and_new_thread() {
-        use std::sync::atomic::Ordering;
         use pigcode_protocol::{
             HostId, PermissionMode, ProjectId, RunId, ThreadEvent, ThreadEventPayload, ThreadId,
             ThreadStatus, ThreadSummary,
         };
+        use std::sync::atomic::Ordering;
 
         let env = Env::new(true, 2.0);
         let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
@@ -5787,7 +5806,10 @@ mod tests {
             .presented(&launched_key)
             .expect("pending-thread bubble must be presented on frame 0")
             .0[1];
-        assert!(new_anim_0, "NewThread bubble launch must animate on frame 0");
+        assert!(
+            new_anim_0,
+            "NewThread bubble launch must animate on frame 0"
+        );
         assert!(
             new_y0 > 240.0,
             "NewThread bubble must start near centered composer (got y={new_y0}, composer_y={new_composer_y})"
@@ -5941,10 +5963,12 @@ mod tests {
             .grouped_work()
             .into_iter()
             .find_map(|e| match e {
-                pigcode_client::WorkEntry::SummaryGroup { items, .. } => items.into_iter().find_map(|it| match it {
-                    pigcode_client::TurnWorkItem::Reasoning { key, .. } => Some(key),
-                    _ => None,
-                }),
+                pigcode_client::WorkEntry::SummaryGroup { items, .. } => {
+                    items.into_iter().find_map(|it| match it {
+                        pigcode_client::TurnWorkItem::Reasoning { key, .. } => Some(key),
+                        _ => None,
+                    })
+                }
                 _ => None,
             })
             .expect("Turn 1 SummaryGroup reasoning item");
@@ -6432,7 +6456,9 @@ mod tests {
             out_f1_rect[1]
         );
         assert!(
-            (in_settled_rect[1] - rest_y).abs() < 0.5 && in_settled_op > 0.99 && out_settled_op < 0.02,
+            (in_settled_rect[1] - rest_y).abs() < 0.5
+                && in_settled_op > 0.99
+                && out_settled_op < 0.02,
             "roll transition must settle cleanly"
         );
 
@@ -6459,10 +6485,7 @@ mod tests {
             .expect("preview-out frame 1 of Command -> Reasoning roll");
         eprintln!(
             "WAVE8 ROLL (Command->Reasoning): rest_y={rest_y:.1} in_f1=(y={:.1}, op={:.2}) out_f1=(y={:.1}, op={:.2})",
-            in_b1_rect[1],
-            in_b1_op,
-            out_b1_rect[1],
-            out_b1_op,
+            in_b1_rect[1], in_b1_op, out_b1_rect[1], out_b1_op,
         );
         assert!(anim_r2, "Command -> Reasoning preview switch must animate");
         assert!(
@@ -6554,10 +6577,16 @@ mod tests {
 
         // 2. Exact 1:1 `opencode-rune` 13-token syntax palette & calm unhighlighted code ink in
         //    both Light and Dark modes (plus bold Markdown syntax headings).
-        let light_theme =
-            PigcodeTheme::build_with_appearance(false, AccentPreset::Graphite, &AppearanceConfig::default());
-        let dark_theme =
-            PigcodeTheme::build_with_appearance(true, AccentPreset::Graphite, &AppearanceConfig::default());
+        let light_theme = PigcodeTheme::build_with_appearance(
+            false,
+            AccentPreset::Graphite,
+            &AppearanceConfig::default(),
+        );
+        let dark_theme = PigcodeTheme::build_with_appearance(
+            true,
+            AccentPreset::Graphite,
+            &AppearanceConfig::default(),
+        );
         assert_eq!(light_theme.code_syntax, CodeSyntaxPalette::opencode(false));
         assert_eq!(dark_theme.code_syntax, CodeSyntaxPalette::opencode(true));
 
@@ -6566,13 +6595,22 @@ mod tests {
         assert_eq!(light_syn.color(Syntax::String), hex_rgb(0x19, 0x8B, 0x43));
         assert_eq!(light_syn.color(Syntax::Keyword), hex_rgb(0xC8, 0x3D, 0x8B));
         assert_eq!(light_syn.color(Syntax::Function), hex_rgb(0xC8, 0x3D, 0x8B));
-        assert_eq!(light_syn.color(Syntax::Attribute), hex_rgb(0xD1, 0x64, 0x27));
+        assert_eq!(
+            light_syn.color(Syntax::Attribute),
+            hex_rgb(0xD1, 0x64, 0x27)
+        );
         assert_eq!(light_syn.color(Syntax::Type), hex_rgb(0x52, 0x30, 0xC2));
         assert_eq!(light_syn.color(Syntax::Number), hex_rgb(0x00, 0x7B, 0x80));
-        assert_eq!(light_syn.color(Syntax::Punctuation), hex_rgb(0x6F, 0x6F, 0x6F));
+        assert_eq!(
+            light_syn.color(Syntax::Punctuation),
+            hex_rgb(0x6F, 0x6F, 0x6F)
+        );
         assert_eq!(light_syn.color(Syntax::Variable), hex_rgb(0x17, 0x17, 0x17));
         assert_eq!(light_syn.color(Syntax::Property), hex_rgb(0x17, 0x17, 0x17));
-        assert_eq!(light_syn.color(Syntax::Parameter), hex_rgb(0x6F, 0x6F, 0x6F));
+        assert_eq!(
+            light_syn.color(Syntax::Parameter),
+            hex_rgb(0x6F, 0x6F, 0x6F)
+        );
         assert_eq!(light_syn.color(Syntax::Link), hex_rgb(0x8C, 0x18, 0x96));
         assert_eq!(light_syn.color(Syntax::Operator), hex_rgb(0x6F, 0x6F, 0x6F));
         assert_eq!(light_syn.color(Syntax::Regex), hex_rgb(0x6F, 0x6F, 0x6F));
@@ -6588,7 +6626,10 @@ mod tests {
         assert_eq!(dark_syn.color(Syntax::Attribute), hex_rgb(0xFF, 0xC1, 0xA4));
         assert_eq!(dark_syn.color(Syntax::Type), hex_rgb(0x9E, 0x99, 0xF7));
         assert_eq!(dark_syn.color(Syntax::Number), hex_rgb(0x93, 0xE9, 0xF6));
-        assert_eq!(dark_syn.color(Syntax::Punctuation), hex_rgb(0x70, 0x70, 0x70));
+        assert_eq!(
+            dark_syn.color(Syntax::Punctuation),
+            hex_rgb(0x70, 0x70, 0x70)
+        );
         assert_eq!(dark_syn.color(Syntax::Variable), hex_rgb(0xED, 0xED, 0xED));
         assert_eq!(dark_syn.color(Syntax::Property), hex_rgb(0xED, 0xED, 0xED));
         assert_eq!(dark_syn.color(Syntax::Parameter), hex_rgb(0xA0, 0xA0, 0xA0));
@@ -7025,9 +7066,9 @@ mod tests {
             let thought_text = elems_after
                 .iter()
                 .find(|e| {
-                    e.text
-                        .as_deref()
-                        .is_some_and(|txt| txt.contains("surface_active") && txt.contains("cv_user_fill"))
+                    e.text.as_deref().is_some_and(|txt| {
+                        txt.contains("surface_active") && txt.contains("cv_user_fill")
+                    })
                 })
                 .expect("expanded thought Markdown must render reasoning prose & inline code");
             assert!(
@@ -7102,7 +7143,10 @@ mod tests {
                 .iter()
                 .find(|e| e.key.as_deref() == Some("thread-title-th_showcase"))
                 .expect("inactive thread title must render");
-            let a_ty = active_title.text_style.as_ref().expect("active title style");
+            let a_ty = active_title
+                .text_style
+                .as_ref()
+                .expect("active title style");
             let i_ty = inactive_title
                 .text_style
                 .as_ref()
@@ -7195,9 +7239,7 @@ mod tests {
 
         // Rail line spans the expanded body height, rests at 0.5 opacity, and brightens
         // instantaneously to 1.0 on hover.
-        let (line_rect, line_rest_op) = rt
-            .presented(rail_line_key)
-            .expect("nested rail line rest");
+        let (line_rect, line_rest_op) = rt.presented(rail_line_key).expect("nested rail line rest");
         assert!(
             (line_rect[2] - 1.0).abs() < 0.2 && line_rect[3] > 20.0,
             "nested rail vertical line must be 1px wide and span the expanded thought height (rect={line_rect:?})"
@@ -7223,8 +7265,10 @@ mod tests {
         rt.pointer_up(rail_cx, rail_cy);
         rt.frame(0.0);
         assert!(
-            !rt.state
-                .is_transcript_block_expanded("th_wave10_align:run:run_w10_align:reasoning:reasoning-6", false),
+            !rt.state.is_transcript_block_expanded(
+                "th_wave10_align:run:run_w10_align:reasoning:reasoning-6",
+                false
+            ),
             "clicking the second-level nested rail strip must toggle the thought collapsed"
         );
         rt.frame(0.35);
@@ -7395,7 +7439,9 @@ mod tests {
         assert!(scroll_y(&rt) < 1.0);
         rt.update(|st, tx| {
             st.appearance.reduce_motion = MotionPref::On;
-            st.composer.edit.replace_text("减弱动态效果下上滚发送回到底部");
+            st.composer
+                .edit
+                .replace_text("减弱动态效果下上滚发送回到底部");
             st.composer.sync_after_change();
             st.submit_composer_tx(tx);
         });
@@ -7435,7 +7481,9 @@ mod tests {
             "30px above bottom must be within 72px pill threshold yet not at exact bottom"
         );
         rt.update(|st, tx| {
-            st.composer.edit.replace_text("微调上滚30px后发送仍应吸附底部");
+            st.composer
+                .edit
+                .replace_text("微调上滚30px后发送仍应吸附底部");
             st.composer.sync_after_change();
             st.submit_composer_tx(tx);
         });
@@ -7641,7 +7689,8 @@ mod tests {
         rt.pointer_up(bx, by);
         rt.frame(dt);
         assert!(
-            rt.state.is_turn_bookmarked("th_showcase", "run:run_sample_1"),
+            rt.state
+                .is_turn_bookmarked("th_showcase", "run:run_sample_1"),
             "clicking bookmark button after crossing bridge must bookmark Turn 1"
         );
 
@@ -7829,7 +7878,9 @@ mod tests {
         assert!(rt.presented("turn-files-run:run_sample_2-head").is_none());
         let elems = rt.elements();
         assert!(
-            elems.iter().any(|e| e.text.as_deref() == Some("改了 1 个文件"))
+            elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("改了 1 个文件"))
                 && elems.iter().any(|e| e.text.as_deref() == Some("+3"))
                 && elems.iter().any(|e| e.text.as_deref() == Some("-1")),
             "Turn 1 FileSummary must display accurate per-turn TurnFileChange stats (`改了 1 个文件 +3 -1`)"
@@ -7846,7 +7897,9 @@ mod tests {
         rt.frame(dt);
         let elems = rt.elements();
         assert!(
-            elems.iter().any(|e| e.text.as_deref() == Some("改了 1 个文件"))
+            elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("改了 1 个文件"))
                 && elems.iter().any(|e| e.text.as_deref() == Some("+3"))
                 && elems.iter().any(|e| e.text.as_deref() == Some("-1")),
             "cached TurnCheckpointDiff must drive Turn 1 FileSummary stats"
@@ -7970,7 +8023,10 @@ mod tests {
             1,
             "launching an already-open singleton from NewTab must close the NewTab and focus existing"
         );
-        assert_eq!(rt.state.workbench.active_tab_id.as_deref(), Some("tab:files"));
+        assert_eq!(
+            rt.state.workbench.active_tab_id.as_deref(),
+            Some("tab:files")
+        );
 
         // 5. Closing that single `"文件"` tab closes the right panel immediately and records it
         //    in `recently_closed`.
@@ -8207,7 +8263,10 @@ new file mode 100644
         ] {
             state.workbench.files.ensure_loaded(path);
             let f = state.workbench.files.loaded_file(path).expect(path);
-            assert_eq!(f.language_label, expected_label, "language label for {path}");
+            assert_eq!(
+                f.language_label, expected_label,
+                "language label for {path}"
+            );
             let total_spans: usize = f.line_highlights.iter().map(Vec::len).sum();
             assert!(
                 total_spans > 0,
@@ -8235,7 +8294,11 @@ new file mode 100644
             FileKind::Image
         );
         assert!(
-            state.workbench.files.wait_image_loaded("logo.svg").is_some(),
+            state
+                .workbench
+                .files
+                .wait_image_loaded("logo.svg")
+                .is_some(),
             "SVG should rasterize cleanly via ImageCache"
         );
         assert_eq!(
@@ -8323,7 +8386,11 @@ new file mode 100644
         rt.update(|s, _| s.workbench.files.find_query.replace_text("greet"));
         rt.frame(0.0);
         let matches = rt.state.workbench.files.find_matches("src/main.rs");
-        assert_eq!(matches.len(), 4, "expected 4 case-insensitive matches for 'greet'");
+        assert_eq!(
+            matches.len(),
+            4,
+            "expected 4 case-insensitive matches for 'greet'"
+        );
         let (nx, ny) = rt.find("wb-files-find-next").unwrap();
         rt.pointer_down(nx, ny);
         rt.pointer_up(nx, ny);
@@ -8489,12 +8556,7 @@ new file mode 100644
         assert!(!rt.state.workbench.files.is_dirty("src/lib.rs"));
         assert!(rt.find("wb-tab-dirty-tab:file:src/lib.rs").is_none());
         assert_eq!(fs::read_to_string(&file_path).unwrap(), edited_v1);
-        let reloaded = rt
-            .state
-            .workbench
-            .files
-            .loaded_file("src/lib.rs")
-            .unwrap();
+        let reloaded = rt.state.workbench.files.loaded_file("src/lib.rs").unwrap();
         assert_eq!(reloaded.content, edited_v1);
         assert!(
             reloaded.line_highlights.iter().map(Vec::len).sum::<usize>() > 0,
@@ -8513,7 +8575,9 @@ new file mode 100644
         rt.frame(0.35);
         assert!(rt.find("wb-dirty-close-guard").is_some());
         // Discarding via toolbar button clears `pending_close_dirty_tab` so guard disappears (no stale banner).
-        let (tb_dx, tb_dy) = rt.find("wb-files-discard-btn").expect("toolbar discard btn");
+        let (tb_dx, tb_dy) = rt
+            .find("wb-files-discard-btn")
+            .expect("toolbar discard btn");
         rt.pointer_down(tb_dx, tb_dy);
         rt.pointer_up(tb_dx, tb_dy);
         rt.frame(0.0);
@@ -8582,7 +8646,10 @@ new file mode 100644
                 },
             );
             let res = s.workbench.files.save_draft("../escape_wave15.txt");
-            assert!(res.is_err(), "path traversal outside workspace root must fail");
+            assert!(
+                res.is_err(),
+                "path traversal outside workspace root must fail"
+            );
 
             #[cfg(unix)]
             {
@@ -8595,7 +8662,10 @@ new file mode 100644
                     },
                 );
                 assert!(
-                    s.workbench.files.save_draft("src/dangling_link.rs").is_err(),
+                    s.workbench
+                        .files
+                        .save_draft("src/dangling_link.rs")
+                        .is_err(),
                     "dangling symlink escaping workspace root must fail closed"
                 );
                 s.workbench.files.drafts.insert(
@@ -8607,7 +8677,10 @@ new file mode 100644
                     },
                 );
                 assert!(
-                    s.workbench.files.save_draft("src/external_link.rs").is_err(),
+                    s.workbench
+                        .files
+                        .save_draft("src/external_link.rs")
+                        .is_err(),
                     "live external symlink escaping workspace root must fail closed"
                 );
             }
@@ -8684,21 +8757,27 @@ new file mode 100644
 
         // 3. Checkpoints tab "查看改动" button opens Diff with that checkpoint as baseline.
         rt.update(|s, _| {
-            s.workbench.open_or_replace_new_tab(crate::state::WorkbenchTab {
-                id: "tab:checkpoints".into(),
-                kind: crate::state::WorkbenchTabKind::Checkpoints,
-                title: "检查点".into(),
-                badge: None,
-                closable: true,
-                preview: false,
-            });
+            s.workbench
+                .open_or_replace_new_tab(crate::state::WorkbenchTab {
+                    id: "tab:checkpoints".into(),
+                    kind: crate::state::WorkbenchTabKind::Checkpoints,
+                    title: "检查点".into(),
+                    badge: None,
+                    closable: true,
+                    preview: false,
+                });
         });
         rt.frame(0.0);
-        let (cx, cy) = rt.find("cp-diff-cp_base_1").expect("checkpoint diff button");
+        let (cx, cy) = rt
+            .find("cp-diff-cp_base_1")
+            .expect("checkpoint diff button");
         rt.pointer_down(cx, cy);
         rt.pointer_up(cx, cy);
         rt.frame(0.0);
-        assert_eq!(rt.state.workbench.active_tab_id.as_deref(), Some("tab:diff"));
+        assert_eq!(
+            rt.state.workbench.active_tab_id.as_deref(),
+            Some("tab:diff")
+        );
         assert_eq!(
             rt.state.workbench.diff_base_checkpoint_id.as_deref(),
             Some("cp_base_1")
@@ -8724,7 +8803,10 @@ new file mode 100644
         });
         rt.frame(0.0);
         assert!(rt.state.workbench.open);
-        assert_eq!(rt.state.workbench.active_tab_id.as_deref(), Some("tab:diff"));
+        assert_eq!(
+            rt.state.workbench.active_tab_id.as_deref(),
+            Some("tab:diff")
+        );
         assert!(
             rt.state.workbench.pending_diff_scroll_path.is_none(),
             "pending diff scroll path must drain once DiffView matches protocol.rs"
@@ -8868,7 +8950,10 @@ new file mode 100644
             s.submit_composer_tx(tx);
         });
         assert!(rt.state.workbench.open);
-        assert_eq!(rt.state.workbench.active_tab_id.as_deref(), Some("tab:diff"));
+        assert_eq!(
+            rt.state.workbench.active_tab_id.as_deref(),
+            Some("tab:diff")
+        );
 
         // `/files` switches workbench to Files tab.
         rt.update(|s, tx| {
@@ -8930,7 +9015,10 @@ new file mode 100644
             assert!(s.handle_composer_key_tx(&key(Key::Enter), tx));
         });
         assert!(rt.state.workbench.open);
-        assert_eq!(rt.state.workbench.active_tab_id.as_deref(), Some("tab:diff"));
+        assert_eq!(
+            rt.state.workbench.active_tab_id.as_deref(),
+            Some("tab:diff")
+        );
         assert!(rt.state.composer.edit.text.is_empty());
 
         // Partial `/d` + Enter selects `/diff` from popup and executes immediately without looping.
@@ -8945,7 +9033,10 @@ new file mode 100644
             assert!(s.handle_composer_key_tx(&key(Key::Enter), tx));
         });
         assert!(rt.state.workbench.open);
-        assert_eq!(rt.state.workbench.active_tab_id.as_deref(), Some("tab:diff"));
+        assert_eq!(
+            rt.state.workbench.active_tab_id.as_deref(),
+            Some("tab:diff")
+        );
         assert!(rt.state.composer.edit.text.is_empty());
         assert!(rt.state.composer.active_trigger().is_none());
 
@@ -9087,12 +9178,18 @@ new file mode 100644
             }
         });
         // Browser preview hygiene: reject CRLF/whitespace/non-http schemes before probing or opening.
-        assert!(crate::state_sync::is_safe_preview_url("http://localhost:5173/"));
+        assert!(crate::state_sync::is_safe_preview_url(
+            "http://localhost:5173/"
+        ));
         assert!(!crate::state_sync::is_safe_preview_url(
             "http://127.0.0.1:3000/\r\nX-Injected: 1"
         ));
-        assert!(!crate::state_sync::is_safe_preview_url("http://localhost:3000/bad path"));
-        assert!(!crate::state_sync::is_safe_preview_url("file:///etc/passwd"));
+        assert!(!crate::state_sync::is_safe_preview_url(
+            "http://localhost:3000/bad path"
+        ));
+        assert!(!crate::state_sync::is_safe_preview_url(
+            "file:///etc/passwd"
+        ));
         assert!(matches!(
             crate::state_sync::probe_url_blocking("http://127.0.0.1:3000/\r\nX-Test: 1"),
             LocalPreviewProbeStatus::Offline { .. }
@@ -9120,14 +9217,15 @@ new file mode 100644
             s.workbench.open = true;
             s.workbench.width = 520.0;
             s.workbench.rendered_width = 520.0;
-            s.workbench.open_or_replace_new_tab(crate::state::WorkbenchTab {
-                id: "tab:browser".into(),
-                kind: crate::state::WorkbenchTabKind::Browser,
-                title: "浏览器".into(),
-                badge: None,
-                closable: true,
-                preview: false,
-            });
+            s.workbench
+                .open_or_replace_new_tab(crate::state::WorkbenchTab {
+                    id: "tab:browser".into(),
+                    kind: crate::state::WorkbenchTabKind::Browser,
+                    title: "浏览器".into(),
+                    badge: None,
+                    closable: true,
+                    preview: false,
+                });
             s.workbench.browser_probe_snapshot = probe_res.clone();
         });
         rt.frame(0.0);
@@ -9409,10 +9507,17 @@ new file mode 100644
         rt.frame(0.2);
         assert!(rt.state.composer.pending_images.is_empty());
         assert_eq!(
-            rt.state.composer.messages.last().map(|m| m.attachments.len()),
+            rt.state
+                .composer
+                .messages
+                .last()
+                .map(|m| m.attachments.len()),
             Some(1)
         );
-        assert!(rt.find(&format!("user-bubble-img-local:{only_id}")).is_some());
+        assert!(
+            rt.find(&format!("user-bubble-img-local:{only_id}"))
+                .is_some()
+        );
 
         // 6. SendFailed rolls back an active-thread optimistic send and restores unsent composer draft + image.
         rt.update(|s, _| {
@@ -9423,15 +9528,16 @@ new file mode 100644
                 .push_image_bytes("retry.png".into(), Arc::clone(&valid_png))
                 .expect("stage retry image");
             s.composer.pending_images.clear();
-            s.pending_live_sends.push(crate::state::OptimisticUserMessage {
-                id: 777,
-                thread_id: Some("th_active".into()),
-                text: "失败自动恢复的文案".into(),
-                attachments: vec![draft],
-                baseline_seq: 1,
-                matched_seq: None,
-                created_at_ms: 0,
-            });
+            s.pending_live_sends
+                .push(crate::state::OptimisticUserMessage {
+                    id: 777,
+                    thread_id: Some("th_active".into()),
+                    text: "失败自动恢复的文案".into(),
+                    attachments: vec![draft],
+                    baseline_seq: 1,
+                    matched_seq: None,
+                    created_at_ms: 0,
+                });
             s.apply_bridge_event(crate::host_bridge::BridgeEvent::SendFailed {
                 local_id: 777,
                 error: "上传图片失败: simulated error".into(),
@@ -9570,15 +9676,16 @@ new file mode 100644
             }
             // Add an optimistic 2nd user message so Turn Navigator (`>= 2` turns) mounts
             // and we can verify Turn 0's `"1 张图片"` preview card fallback directly in the UI tree!
-            s.pending_live_sends.push(crate::state::OptimisticUserMessage {
-                id: 999,
-                thread_id: Some(thread_id.0.clone()),
-                text: "顺便帮我确认按钮圆角".into(),
-                attachments: Vec::new(),
-                baseline_seq: 1000,
-                matched_seq: None,
-                created_at_ms: chrono::Utc::now().timestamp_millis(),
-            });
+            s.pending_live_sends
+                .push(crate::state::OptimisticUserMessage {
+                    id: 999,
+                    thread_id: Some(thread_id.0.clone()),
+                    text: "顺便帮我确认按钮圆角".into(),
+                    attachments: Vec::new(),
+                    baseline_seq: 1000,
+                    matched_seq: None,
+                    created_at_ms: chrono::Utc::now().timestamp_millis(),
+                });
             s.transcript_stick_bottom = false;
             s.transcript_follow_bottom = false;
             s.force_turn_nav_preview_idx = Some(0);
@@ -9588,9 +9695,10 @@ new file mode 100644
 
         // Verify Turn Navigator fallback displays `"1 张图片"` on pure-image turn!
         assert!(
-            rt.elements()
-                .iter()
-                .any(|e| e.text.as_deref().is_some_and(|txt| txt.contains("1 张图片"))),
+            rt.elements().iter().any(|e| e
+                .text
+                .as_deref()
+                .is_some_and(|txt| txt.contains("1 张图片"))),
             "Turn Navigator preview must show `1 张图片` fallback for pure-image turn"
         );
 

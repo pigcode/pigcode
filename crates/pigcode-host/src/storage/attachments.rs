@@ -22,9 +22,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use super::threads::ensure_thread_exists_conn;
-use super::{
-    StorageError, StorageHandle, i64_to_u64, map_sqlite_err, now_utc_iso8601, u64_to_i64,
-};
+use super::{StorageError, StorageHandle, i64_to_u64, map_sqlite_err, now_utc_iso8601, u64_to_i64};
 
 /// Maximum UTF-8 byte length permitted for a sanitized attachment display filename.
 pub const MAX_ATTACHMENT_FILE_NAME_BYTES: usize = 255;
@@ -230,7 +228,18 @@ fn parse_jpeg_dimensions(bytes: &[u8]) -> Result<InspectedImage, StorageError> {
         // (excluding DHT=0xC4, JPG=0xC8, DAC=0xCC).
         if matches!(
             marker,
-            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+            0xC0 | 0xC1
+                | 0xC2
+                | 0xC3
+                | 0xC5
+                | 0xC6
+                | 0xC7
+                | 0xC9
+                | 0xCA
+                | 0xCB
+                | 0xCD
+                | 0xCE
+                | 0xCF
         ) {
             if seg_len < 7 {
                 return Err(StorageError::InvalidInput(
@@ -339,12 +348,14 @@ fn parse_webp_dimensions(bytes: &[u8]) -> Result<InspectedImage, StorageError> {
                         "malformed WebP VP8X chunk: truncated extended header".to_owned(),
                     ));
                 }
-                let width =
-                    (u32::from(chunk[4]) | (u32::from(chunk[5]) << 8) | (u32::from(chunk[6]) << 16))
-                        + 1;
-                let height =
-                    (u32::from(chunk[7]) | (u32::from(chunk[8]) << 8) | (u32::from(chunk[9]) << 16))
-                        + 1;
+                let width = (u32::from(chunk[4])
+                    | (u32::from(chunk[5]) << 8)
+                    | (u32::from(chunk[6]) << 16))
+                    + 1;
+                let height = (u32::from(chunk[7])
+                    | (u32::from(chunk[8]) << 8)
+                    | (u32::from(chunk[9]) << 16))
+                    + 1;
                 return Ok(InspectedImage {
                     mime_type: "image/webp",
                     ext: "webp",
@@ -597,7 +608,8 @@ impl StorageHandle {
                 ensure_thread_exists_conn(conn, tid)?;
             }
 
-            let written_path = write_attachment_file_atomic(&attachments_dir, &storage_name, &bytes)?;
+            let written_path =
+                write_attachment_file_atomic(&attachments_dir, &storage_name, &bytes)?;
 
             let insert_res = (|| -> Result<(), StorageError> {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -770,10 +782,11 @@ impl StorageHandle {
 
         let attachments_dir = self.attachments_dir().to_path_buf();
         self.run(move |conn| {
-            let row = get_attachment_row_conn(conn, &id)?.ok_or_else(|| StorageError::NotFound {
-                entity: "attachment",
-                id: id.0.clone(),
-            })?;
+            let row =
+                get_attachment_row_conn(conn, &id)?.ok_or_else(|| StorageError::NotFound {
+                    entity: "attachment",
+                    id: id.0.clone(),
+                })?;
 
             if row.thread_id != expected_thread_id {
                 return Err(StorageError::Forbidden(format!(

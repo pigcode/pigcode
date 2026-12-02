@@ -399,7 +399,11 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             let star_btn = el()
                 .key(star_key)
                 .role("button")
-                .label(if is_fav { "取消收藏" } else { "收藏模型" })
+                .label(if is_fav {
+                    "取消收藏"
+                } else {
+                    "收藏模型"
+                })
                 .size(22.0, 22.0)
                 .radius(6.0)
                 .center()
@@ -533,10 +537,11 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
     );
     // Inset inner clipped surface by 1px so opaque rail/pane/footer fills never paint over
     // `popover::raised`'s outer 1px rounded border.
-    let surface =
-        popover::raised(&t.kit, el().padding(1.0).child(frame), 12.0).on_press(|s: &mut DesktopState| {
+    let surface = popover::raised(&t.kit, el().padding(1.0).child(frame), 12.0).on_press(
+        |s: &mut DesktopState| {
             s.model_picker_permission_open = false;
-        });
+        },
+    );
     layer.push(popover::anchored(
         &t.kit,
         surface,
@@ -695,13 +700,7 @@ fn build_picker_footer(state: &DesktopState, t: &PigcodeTheme) -> El {
         .fill(t.field_bg)
         .child(effort_bar)
         .child(el().grow(1.0))
-        .child(
-            row()
-                .gap(4.0)
-                .center_y()
-                .child(plan_btn)
-                .child(perm_btn),
-        )
+        .child(row().gap(4.0).center_y().child(plan_btn).child(perm_btn))
 }
 
 fn mount_permission_submenu(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
@@ -715,10 +714,7 @@ fn mount_permission_submenu(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             "自动应用文件编辑，执行命令前确认",
         ),
         (PermissionMode::Auto, "按 Agent 策略自动判断安全操作"),
-        (
-            PermissionMode::FullAccess,
-            "无需确认直接执行命令与修改文件",
-        ),
+        (PermissionMode::FullAccess, "无需确认直接执行命令与修改文件"),
     ];
 
     let mut menu_col = col()
@@ -790,8 +786,7 @@ fn resolve_active_tab(state: &DesktopState, options: &[AgentInstanceOption]) -> 
     if state.model_picker_tab == FAVORITES_TAB {
         return FAVORITES_TAB.into();
     }
-    if !state.model_picker_tab.is_empty()
-        && options.iter().any(|a| a.id == state.model_picker_tab)
+    if !state.model_picker_tab.is_empty() && options.iter().any(|a| a.id == state.model_picker_tab)
     {
         return state.model_picker_tab.clone();
     }
@@ -904,7 +899,11 @@ fn permission_icon_and_color(mode: PermissionMode, t: &PigcodeTheme) -> (&'stati
 /// - `Escape`: closes the upward permission submenu first, then the picker popover.
 /// - `Cmd/Ctrl + 1..9`: selects the `n`-th visible model row (`model-picker.tsx` parity).
 /// - `Enter` (when permission submenu is closed): selects the first matching model row.
-pub(crate) fn handle_model_picker_key(state: &mut DesktopState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+pub(crate) fn handle_model_picker_key(
+    state: &mut DesktopState,
+    ev: &KeyEvent,
+    _tx: &mut Tx,
+) -> bool {
     if !state.agent_picker_open {
         return false;
     }

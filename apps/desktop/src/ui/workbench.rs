@@ -503,11 +503,7 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
             ),
         );
 
-    let mut inner = col()
-        .w_full()
-        .max_w(420.0)
-        .gap(18.0)
-        .child(search_bar);
+    let mut inner = col().w_full().max_w(420.0).gap(18.0).child(search_bar);
 
     if is_url {
         let target_url = normalize_browser_url(query);
@@ -783,17 +779,12 @@ fn new_tab_surface_card(
     t: &PigcodeTheme,
     on_press: fn(&mut DesktopState),
 ) -> El {
-    let mut title_row = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .child(
-            text(title)
-                .font(t.ty_ui_medium)
-                .color(t.text_primary)
-                .truncate(),
-        );
+    let mut title_row = row().w_full().min_w(0.0).gap(6.0).center_y().child(
+        text(title)
+            .font(t.ty_ui_medium)
+            .color(t.text_primary)
+            .truncate(),
+    );
     if let Some(b) = badge {
         title_row = title_row.child(
             el().px(5.0)
@@ -870,15 +861,11 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
                 Color::TRANSPARENT
             })
             .on_press(move |s: &mut DesktopState| s.set_workbench_diff_scope(target))
-            .child(
-                text(label)
-                    .font(t.ty_small)
-                    .color(if active {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    }),
-            );
+            .child(text(label).font(t.ty_small).color(if active {
+                t.text_primary
+            } else {
+                t.text_secondary
+            }));
         if !active {
             btn = btn.hover(t.hover).press(t.selected);
         }
@@ -982,7 +969,11 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         } else {
             "开启 Diff 自动换行"
         })
-        .help(if is_wrapped { "取消自动换行" } else { "自动换行" })
+        .help(if is_wrapped {
+            "取消自动换行"
+        } else {
+            "自动换行"
+        })
         .size(22.0, 22.0)
         .radius(5.0)
         .center()
@@ -1177,17 +1168,12 @@ fn mount_diff_baseline_popover(state: &DesktopState, t: &PigcodeTheme, layer: &m
         if !selected {
             r = r.hover(t.hover);
         }
-        let mut col_text = col()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .gap(1.0)
-            .child(
-                text(title)
-                    .font(t.ty_caption)
-                    .color(t.text_primary)
-                    .truncate(),
-            );
+        let mut col_text = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(
+            text(title)
+                .font(t.ty_caption)
+                .color(t.text_primary)
+                .truncate(),
+        );
         if let Some(sub) = subtitle {
             col_text = col_text.child(text(sub).font(t.ty_small).color(t.text_muted).truncate());
         }
@@ -1592,48 +1578,42 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .center_y()
                         .child(icon(&icons::GLOBE, 15.0).color(t.text_muted))
                         .child(
-                            text(if matches!(probe, LocalPreviewProbeStatus::Offline { .. }) {
-                                "未检测到服务监听"
-                            } else {
-                                "本地开发预览"
-                            })
+                            text(
+                                if matches!(probe, LocalPreviewProbeStatus::Offline { .. }) {
+                                    "未检测到服务监听"
+                                } else {
+                                    "本地开发预览"
+                                },
+                            )
                             .font(t.ty_ui_medium)
                             .color(t.text_primary),
                         ),
                 )
+                .child(text(subtitle).font(t.ty_caption).color(t.text_muted).wrap())
                 .child(
-                    text(subtitle)
-                        .font(t.ty_caption)
-                        .color(t.text_muted)
-                        .wrap(),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .pt(4.0)
-                        .child(
-                            row()
-                                .key("wb-browser-start-terminal")
-                                .role("button")
-                                .h(28.0)
-                                .px(11.0)
-                                .gap(6.0)
-                                .center_y()
-                                .radius(6.0)
-                                .border(0.5, t.control_border)
-                                .cursor(t.interactive_cursor())
-                                .hover(t.hover)
-                                .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                                .on_press(|s: &mut DesktopState| {
-                                    let _ = s.open_new_workbench_terminal();
-                                })
-                                .child(icon(&icons::TERMINAL, 12.5).color(t.text_secondary))
-                                .child(
-                                    text("在终端启动开发服务")
-                                        .font(t.ty_caption)
-                                        .color(t.text_primary),
-                                ),
-                        ),
+                    row().gap(8.0).pt(4.0).child(
+                        row()
+                            .key("wb-browser-start-terminal")
+                            .role("button")
+                            .h(28.0)
+                            .px(11.0)
+                            .gap(6.0)
+                            .center_y()
+                            .radius(6.0)
+                            .border(0.5, t.control_border)
+                            .cursor(t.interactive_cursor())
+                            .hover(t.hover)
+                            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                            .on_press(|s: &mut DesktopState| {
+                                let _ = s.open_new_workbench_terminal();
+                            })
+                            .child(icon(&icons::TERMINAL, 12.5).color(t.text_secondary))
+                            .child(
+                                text("在终端启动开发服务")
+                                    .font(t.ty_caption)
+                                    .color(t.text_primary),
+                            ),
+                    ),
                 )
         }
     };

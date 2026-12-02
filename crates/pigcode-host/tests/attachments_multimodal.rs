@@ -246,13 +246,10 @@ impl AgentAdapter for RecordingMockAdapter {
     ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
         let recorded = Arc::clone(&self.recorded);
         Box::pin(async move {
-            recorded
-                .lock()
-                .expect("lock recorded")
-                .push(RecordedTurn {
-                    prompt: request.prompt.clone(),
-                    attachments: request.attachments.clone(),
-                });
+            recorded.lock().expect("lock recorded").push(RecordedTurn {
+                prompt: request.prompt.clone(),
+                attachments: request.attachments.clone(),
+            });
             sink.emit(AgentEvent::MessageAssistant {
                 text: format!("ack:{} images", request.attachments.len()),
                 parent_tool_use_id: None,
@@ -357,7 +354,11 @@ fn sniffer_parses_png_jpeg_webp_gif_and_rejects_invalid_or_oversized() {
     assert_eq!((info.width, info.height), (1280, 720));
 
     // JPEG SOF0 / SOF1 / SOF2
-    for (marker, w, h) in [(0xC0u8, 640u16, 480u16), (0xC1, 800, 600), (0xC2, 1920, 1080)] {
+    for (marker, w, h) in [
+        (0xC0u8, 640u16, 480u16),
+        (0xC1, 800, 600),
+        (0xC2, 1920, 1080),
+    ] {
         let jpg = sample_jpeg(marker, w, h);
         let info = inspect_image_bytes(&jpg, Some("image/jpeg")).expect("valid JPEG");
         assert_eq!(info.mime_type, "image/jpeg");
@@ -430,8 +431,14 @@ fn sniffer_parses_png_jpeg_webp_gif_and_rejects_invalid_or_oversized() {
         sanitize_attachment_file_name(Some("my\x00shot\n\r.png"), "png"),
         "myshot.png"
     );
-    assert_eq!(sanitize_attachment_file_name(Some(".."), "webp"), "image.webp");
-    assert_eq!(sanitize_attachment_file_name(Some("dir/"), "gif"), "image.gif");
+    assert_eq!(
+        sanitize_attachment_file_name(Some(".."), "webp"),
+        "image.webp"
+    );
+    assert_eq!(
+        sanitize_attachment_file_name(Some("dir/"), "gif"),
+        "image.gif"
+    );
     assert_eq!(sanitize_attachment_file_name(None, "png"), "image.png");
     let long_name = format!("{}.png", "a".repeat(300));
     let sanitized_long = sanitize_attachment_file_name(Some(&long_name), "png");
@@ -549,10 +556,12 @@ async fn storage_auto_creates_attachments_on_legacy_v1_db_and_enforces_isolation
     assert_eq!(committed.len(), 1);
     assert_eq!(committed[0].thread_id, Some(thread_a.id.clone()));
 
-    assert!(storage
-        .get_attachment(staged.id.clone(), Some(thread_a.id.clone()))
-        .await
-        .is_ok());
+    assert!(
+        storage
+            .get_attachment(staged.id.clone(), Some(thread_a.id.clone()))
+            .await
+            .is_ok()
+    );
     assert!(matches!(
         storage.get_attachment(staged.id.clone(), None).await,
         Err(StorageError::Forbidden(_))
@@ -565,10 +574,12 @@ async fn storage_auto_creates_attachments_on_legacy_v1_db_and_enforces_isolation
     ));
 
     // Re-committing an attachment already bound to thread_a succeeds on thread_a, fails on thread_b!
-    assert!(storage
-        .commit_for_thread(vec![staged.id.clone()], thread_a.id.clone())
-        .await
-        .is_ok());
+    assert!(
+        storage
+            .commit_for_thread(vec![staged.id.clone()], thread_a.id.clone())
+            .await
+            .is_ok()
+    );
     assert!(matches!(
         storage
             .commit_for_thread(vec![staged.id.clone()], thread_b.id.clone())
@@ -581,7 +592,9 @@ async fn storage_auto_creates_attachments_on_legacy_v1_db_and_enforces_isolation
         .map(|i| AttachmentId(format!("att_{i}")))
         .collect();
     assert!(matches!(
-        storage.commit_for_thread(too_many, thread_a.id.clone()).await,
+        storage
+            .commit_for_thread(too_many, thread_a.id.clone())
+            .await,
         Err(StorageError::InvalidInput(_))
     ));
 
@@ -832,10 +845,13 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
     .await;
     assert_eq!(created.thread.title, "architecture.png");
 
-    let report = timeout(Duration::from_secs(5), scheduler.wait_for_run(&created.run_id))
-        .await
-        .expect("wait run timeout")
-        .expect("run report");
+    let report = timeout(
+        Duration::from_secs(5),
+        scheduler.wait_for_run(&created.run_id),
+    )
+    .await
+    .expect("wait run timeout")
+    .expect("run report");
     assert_eq!(report.status, RunStatus::Completed);
 
     // Verify `MessageUser` event carries lightweight metadata ONLY (never host filesystem paths!).
@@ -962,10 +978,13 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
         ),
     )
     .await;
-    let plain_report = timeout(Duration::from_secs(5), scheduler.wait_for_run(&plain_run.run_id))
-        .await
-        .expect("wait plain run")
-        .expect("plain report");
+    let plain_report = timeout(
+        Duration::from_secs(5),
+        scheduler.wait_for_run(&plain_run.run_id),
+    )
+    .await
+    .expect("wait plain run")
+    .expect("plain report");
     assert_eq!(plain_report.status, RunStatus::Completed);
     {
         let turns = plain_turns.lock().expect("lock plain turns");
@@ -997,7 +1016,10 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
         capabilities: Vec::new(),
     };
 
-    for method in [desktop_only::ATTACHMENT_UPLOAD, desktop_only::ATTACHMENT_READ] {
+    for method in [
+        desktop_only::ATTACHMENT_UPLOAD,
+        desktop_only::ATTACHMENT_READ,
+    ] {
         let resp = mobile
             .dispatch(&mobile_peer, RpcRequest::new("m1", method, Some(json!({}))))
             .await;
@@ -1032,7 +1054,9 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
         .await;
     match mobile_create_resp {
         RpcMessage::Failure(fail) => assert_eq!(fail.error.code, ErrorCode::Forbidden),
-        other => panic!("expected FORBIDDEN for mobile thread.create with attachments, got {other:?}"),
+        other => {
+            panic!("expected FORBIDDEN for mobile thread.create with attachments, got {other:?}")
+        }
     }
 
     let mobile_run_resp = mobile
@@ -1104,8 +1128,8 @@ fn claude_and_acp_multimodal_payload_builders_match_wire_contracts() {
     assert_eq!(plain["message"]["content"], "hello world");
 
     // Claude text + image -> Anthropic content block array (image first, text second)
-    let multimodal =
-        build_user_message_json("Review this layout", std::slice::from_ref(&att)).expect("claude mm");
+    let multimodal = build_user_message_json("Review this layout", std::slice::from_ref(&att))
+        .expect("claude mm");
     let blocks = multimodal["message"]["content"]
         .as_array()
         .expect("content array");
@@ -1118,7 +1142,8 @@ fn claude_and_acp_multimodal_payload_builders_match_wire_contracts() {
     assert_eq!(blocks[1]["text"], "Review this layout");
 
     // Claude pure-image (blank text) -> default concise prompt
-    let image_only = build_user_message_json("   ", std::slice::from_ref(&att)).expect("claude img");
+    let image_only =
+        build_user_message_json("   ", std::slice::from_ref(&att)).expect("claude img");
     let blocks_only = image_only["message"]["content"]
         .as_array()
         .expect("content array");
@@ -1126,9 +1151,8 @@ fn claude_and_acp_multimodal_payload_builders_match_wire_contracts() {
     assert_eq!(blocks_only[1]["text"], DEFAULT_IMAGE_ONLY_PROMPT);
 
     // ACP `promptCapabilities.image == true` -> native ACP `image` block before `text` block
-    let acp_img_blocks =
-        build_acp_prompt_blocks("Inspect chart", std::slice::from_ref(&att), true)
-            .expect("acp native image");
+    let acp_img_blocks = build_acp_prompt_blocks("Inspect chart", std::slice::from_ref(&att), true)
+        .expect("acp native image");
     assert_eq!(acp_img_blocks.len(), 2);
     assert_eq!(acp_img_blocks[0]["type"], "image");
     assert_eq!(acp_img_blocks[0]["mimeType"], "image/png");
@@ -1144,9 +1168,8 @@ fn claude_and_acp_multimodal_payload_builders_match_wire_contracts() {
     assert_eq!(acp_img_only[1]["text"], DEFAULT_IMAGE_ONLY_PROMPT);
 
     // ACP `promptCapabilities.image == false` -> fallback `[Attached image: <path> (<file_name>)]`
-    let acp_fallback =
-        build_acp_prompt_blocks("Inspect chart", std::slice::from_ref(&att), false)
-            .expect("acp fallback");
+    let acp_fallback = build_acp_prompt_blocks("Inspect chart", std::slice::from_ref(&att), false)
+        .expect("acp fallback");
     assert_eq!(acp_fallback.len(), 1);
     assert_eq!(acp_fallback[0]["type"], "text");
     let text = acp_fallback[0]["text"].as_str().expect("fallback text");
@@ -1158,7 +1181,10 @@ fn claude_and_acp_multimodal_payload_builders_match_wire_contracts() {
 
     // ACP empty attachments -> single plain text block
     let acp_plain = build_acp_prompt_blocks("plain text", &[], true).expect("acp plain");
-    assert_eq!(acp_plain, vec![json!({ "type": "text", "text": "plain text" })]);
+    assert_eq!(
+        acp_plain,
+        vec![json!({ "type": "text", "text": "plain text" })]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1197,7 +1223,12 @@ async fn scheduler_accepts_pure_image_run_and_projects_thread_item_without_local
         .expect("thread");
 
     let staged = storage
-        .save_staging(sample_webp_vp8l(64, 64), Some("icon.webp".to_owned()), None, None)
+        .save_staging(
+            sample_webp_vp8l(64, 64),
+            Some("icon.webp".to_owned()),
+            None,
+            None,
+        )
         .await
         .expect("stage webp");
     let committed = storage
@@ -1227,11 +1258,17 @@ async fn scheduler_accepts_pure_image_run_and_projects_thread_item_without_local
             path: a.path,
         })
         .collect();
-    let started = scheduler.start_run(req).await.expect("start pure-image run");
-    let report = timeout(Duration::from_secs(5), scheduler.wait_for_run(&started.run_id))
+    let started = scheduler
+        .start_run(req)
         .await
-        .expect("wait timeout")
-        .expect("report");
+        .expect("start pure-image run");
+    let report = timeout(
+        Duration::from_secs(5),
+        scheduler.wait_for_run(&started.run_id),
+    )
+    .await
+    .expect("wait timeout")
+    .expect("report");
     assert_eq!(report.status, RunStatus::Completed);
 
     let items = storage
@@ -1244,7 +1281,12 @@ async fn scheduler_accepts_pure_image_run_and_projects_thread_item_without_local
         .expect("projected user item");
     assert!(user_item.text.contains("[Image: icon.webp]"));
     assert_eq!(user_item.payload["attachments"][0]["fileName"], "icon.webp");
-    assert!(!user_item.payload.to_string().contains(&temp.path().to_string_lossy().to_string()));
+    assert!(
+        !user_item
+            .payload
+            .to_string()
+            .contains(&temp.path().to_string_lossy().to_string())
+    );
 
     scheduler.shutdown().await;
     storage.shutdown().await.expect("shutdown");

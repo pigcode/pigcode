@@ -8,9 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use pigcode_protocol::{
-    DESKTOP_MAX_IMAGE_BYTES, DeltaKind, NoticeLevel, PlanStep, PlanStepStatus,
-};
+use pigcode_protocol::{DESKTOP_MAX_IMAGE_BYTES, DeltaKind, NoticeLevel, PlanStep, PlanStepStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;

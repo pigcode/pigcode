@@ -443,7 +443,8 @@ impl DesktopState {
             }
             BridgeEvent::AttachmentsUploaded { uploaded } => {
                 for (att_id, payload) in uploaded {
-                    if let Some(existing) = self.composer_image_handles.get(&payload.local_id).cloned()
+                    if let Some(existing) =
+                        self.composer_image_handles.get(&payload.local_id).cloned()
                     {
                         self.attachment_bytes
                             .insert(att_id.0.clone(), Arc::clone(&payload.bytes));
@@ -1289,11 +1290,7 @@ impl DesktopState {
     /// Selects an Agent instance (and optional model) in the Composer without closing the picker,
     /// matching `pigcode/pigcode-electron` `ModelPicker` (so effort/Plan/permission can be tuned
     /// right in the footer before dismissing with Esc or clicking outside).
-    pub fn select_composer_agent_keep_open(
-        &mut self,
-        instance_id: &str,
-        model_id: Option<String>,
-    ) {
+    pub fn select_composer_agent_keep_open(&mut self, instance_id: &str, model_id: Option<String>) {
         self.selected_instance_id = Some(instance_id.to_owned());
         self.selected_model_id = model_id.clone();
         if let Some(inst) = self
@@ -1355,8 +1352,7 @@ impl DesktopState {
 
     /// Inserts `/` at the start of an empty composer to trigger the slash command popup from `+`.
     pub fn trigger_composer_command(&mut self, tx: &mut rune::Tx) {
-        if self.active_thread_offline_host().is_some()
-            || !self.composer.edit.text.trim().is_empty()
+        if self.active_thread_offline_host().is_some() || !self.composer.edit.text.trim().is_empty()
         {
             return;
         }
@@ -1471,9 +1467,12 @@ impl DesktopState {
                     self.open_diff_for_turn_or_session(None);
                 }
                 let prompt = if args.is_empty() {
-                    "请审阅当前工作区与会话中的代码改动，重点指出潜在缺陷、边界问题与测试缺口。".to_owned()
+                    "请审阅当前工作区与会话中的代码改动，重点指出潜在缺陷、边界问题与测试缺口。"
+                        .to_owned()
                 } else {
-                    format!("请审阅当前代码改动（重点关注：{args}），指出潜在缺陷、边界问题与测试缺口。")
+                    format!(
+                        "请审阅当前代码改动（重点关注：{args}），指出潜在缺陷、边界问题与测试缺口。"
+                    )
                 };
                 Some(Some(prompt))
             }
@@ -2227,7 +2226,8 @@ impl DesktopState {
             && !cached.patch.is_empty()
         {
             self.workbench.diff_scope = WorkbenchDiffScope::Session;
-            self.workbench.apply_patch_text(&cached.patch, self.live_mode);
+            self.workbench
+                .apply_patch_text(&cached.patch, self.live_mode);
             self.workbench.pending_diff_scroll_awaiting_load = false;
         } else if self.live_mode
             && let HomeView::Thread(tid) = &self.home_view
@@ -2271,23 +2271,22 @@ impl DesktopState {
         {
             let range = self.session_checkpoint_range(&th.id);
             self.workbench.diff_has_session_checkpoints = range.is_some();
-            let (from_checkpoint_id, to_checkpoint_id) =
-                if let Some(base_id) = self.workbench.diff_base_checkpoint_id.clone() {
-                    (
-                        Some(CheckpointId(base_id)),
-                        self.workbench
-                            .diff_to_checkpoint_id
-                            .clone()
-                            .map(CheckpointId),
-                    )
-                } else {
-                    match (self.workbench.diff_scope, range) {
-                        (WorkbenchDiffScope::Session, Some((from_cp, to_cp))) => {
-                            (Some(from_cp), to_cp)
-                        }
-                        _ => (None, None),
-                    }
-                };
+            let (from_checkpoint_id, to_checkpoint_id) = if let Some(base_id) =
+                self.workbench.diff_base_checkpoint_id.clone()
+            {
+                (
+                    Some(CheckpointId(base_id)),
+                    self.workbench
+                        .diff_to_checkpoint_id
+                        .clone()
+                        .map(CheckpointId),
+                )
+            } else {
+                match (self.workbench.diff_scope, range) {
+                    (WorkbenchDiffScope::Session, Some((from_cp, to_cp))) => (Some(from_cp), to_cp),
+                    _ => (None, None),
+                }
+            };
             self.send_bridge(BridgeCommand::CheckpointDiff {
                 host_id: th.host_id,
                 thread_id: th.id,
@@ -2512,11 +2511,7 @@ impl DesktopState {
             .unwrap_or_else(|| "default".into());
         let interval_mins = self.schedule_form.interval_mins.max(5);
         let now_secs = chrono::Utc::now().timestamp();
-        let id = format!(
-            "sched_{}_{}",
-            now_secs,
-            self.scheduled_tasks.len() + 1
-        );
+        let id = format!("sched_{}_{}", now_secs, self.scheduled_tasks.len() + 1);
         self.scheduled_tasks.insert(
             0,
             ScheduledTask {
@@ -2575,7 +2570,11 @@ impl DesktopState {
             if task.enabled {
                 task.next_run_epoch_secs = Some(now_secs + i64::from(task.interval_mins) * 60);
             }
-            (task.project_id.clone(), task.prompt.clone(), task.name.clone())
+            (
+                task.project_id.clone(),
+                task.prompt.clone(),
+                task.name.clone(),
+            )
         };
         self.persist_scheduled_tasks();
 
@@ -3943,11 +3942,7 @@ pub const fn permission_mode_label(mode: PermissionMode) -> &'static str {
 #[must_use]
 pub(crate) fn is_safe_preview_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
     let Some(rest) = trimmed
@@ -3967,10 +3962,7 @@ pub(crate) fn probe_url_blocking(raw_url: &str) -> LocalPreviewProbeStatus {
             reason: "未填写预览地址".into(),
         };
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return LocalPreviewProbeStatus::Offline {
             reason: "预览地址包含非法空白或控制字符".into(),
         };

@@ -332,9 +332,7 @@ fn mount_image_lightbox(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
         .intrinsic_size()
         .or_else(|| lb.image.size().map(|[w, h]| [w as f32, h as f32]))
         .unwrap_or(lb.natural_size);
-    let image_el = el()
-        .key("image-lightbox-picture")
-        .pixels(lb.image.pixels());
+    let image_el = el().key("image-lightbox-picture").pixels(lb.image.pixels());
 
     let preview = Preview::new(
         |s: &mut DesktopState| &mut s.image_lightbox_zoom,
@@ -354,7 +352,11 @@ fn mount_image_lightbox(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
     );
     layer.push(preview);
 
-    let dim_label = format!("{} × {}", natural[0].round() as u32, natural[1].round() as u32);
+    let dim_label = format!(
+        "{} × {}",
+        natural[0].round() as u32,
+        natural[1].round() as u32
+    );
     let title_pill = row()
         .key("image-lightbox-header")
         .pin(Some(0.0), Some(12.0), Some(0.0), None)
@@ -376,11 +378,7 @@ fn mount_image_lightbox(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
                         .truncate()
                         .max_w(360.0),
                 )
-                .child(
-                    text(dim_label)
-                        .font(t.ty_small)
-                        .color(t.text_muted),
-                ),
+                .child(text(dim_label).font(t.ty_small).color(t.text_muted)),
         );
     layer.push(title_pill);
 }
@@ -455,17 +453,10 @@ fn build_vertical_splitter_anchor(
     };
 
     let anchor_w = if visible && !maximized_edge { 1.0 } else { 0.0 };
-    let mut anchor = el()
-        .key(anchor_key)
-        .w(anchor_w)
-        .min_w(anchor_w)
-        .h_full();
+    let mut anchor = el().key(anchor_key).w(anchor_w).min_w(anchor_w).h_full();
 
     if visible {
-        let mut hit = el()
-            .key(handle_key)
-            .role("separator")
-            .label(label);
+        let mut hit = el().key(handle_key).role("separator").label(label);
         hit = if maximized_edge {
             let offset_x = if state.sidebar_open { 5.0 } else { 0.0 };
             let active = state.active_splitter == Some(id);
@@ -477,17 +468,14 @@ fn build_vertical_splitter_anchor(
             } else {
                 Color::TRANSPARENT
             };
-            hit.absolute(offset_x, 0.0)
-                .w(8.0)
-                .h_full()
-                .child(
-                    el().absolute(0.0, 0.0)
-                        .w(2.0)
-                        .h_full()
-                        .fill(edge_hint)
-                        .a11y_hidden()
-                        .transition(Transition::none()),
-                )
+            hit.absolute(offset_x, 0.0).w(8.0).h_full().child(
+                el().absolute(0.0, 0.0)
+                    .w(2.0)
+                    .h_full()
+                    .fill(edge_hint)
+                    .a11y_hidden()
+                    .transition(Transition::none()),
+            )
         } else {
             hit.pin(Some(-4.0), Some(0.0), Some(-4.0), Some(0.0))
         };

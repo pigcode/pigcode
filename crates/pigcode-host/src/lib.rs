@@ -48,9 +48,7 @@ use crate::rpc::{
     RoleRpcDispatcher, RoleRpcError, load_mobile_agent_instances,
 };
 use crate::settings::{SettingsError, SettingsStore};
-use crate::storage::{
-    DEFAULT_STAGING_ATTACHMENT_TTL, RecoveryReport, StorageError, StorageHandle,
-};
+use crate::storage::{DEFAULT_STAGING_ATTACHMENT_TTL, RecoveryReport, StorageError, StorageHandle};
 use crate::transport::{
     DeviceStore, DeviceStoreError, LanServerConfig, ReadySessionHandler, RelayConnectOptions,
     RelayTimingConfig, TransportConfig, TransportError, TransportService,

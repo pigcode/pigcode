@@ -137,7 +137,10 @@ mod tests {
 
         // Attachment RPCs are desktop-only (forbidden for Mobile).
         assert_eq!(
-            authorize_method(DeviceRole::Desktop, methods::desktop_only::ATTACHMENT_UPLOAD),
+            authorize_method(
+                DeviceRole::Desktop,
+                methods::desktop_only::ATTACHMENT_UPLOAD
+            ),
             Ok(())
         );
         assert_eq!(

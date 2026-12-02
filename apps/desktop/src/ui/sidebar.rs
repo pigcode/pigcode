@@ -217,12 +217,8 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
 
                 if open {
                     if proj.is_git {
-                        group = group.child(build_git_project_worktrees(
-                            proj,
-                            &proj_threads,
-                            state,
-                            t,
-                        ));
+                        group =
+                            group.child(build_git_project_worktrees(proj, &proj_threads, state, t));
                     } else if proj_threads.is_empty() {
                         group = group.child(
                             el().pl(26.0)
@@ -232,8 +228,7 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                     } else {
                         let mut threads_col = col().w_full().pl(10.0).gap(2.0);
                         for th in proj_threads {
-                            threads_col =
-                                threads_col.child(build_compact_thread_row(th, state, t));
+                            threads_col = threads_col.child(build_compact_thread_row(th, state, t));
                         }
                         group = group.child(threads_col);
                     }
@@ -399,9 +394,7 @@ fn build_project_row(
         &icons::CHEVRON_RIGHT
     };
 
-    let remote_host = state
-        .host_meta(&proj.host_id)
-        .filter(|h| !h.is_local);
+    let remote_host = state.host_meta(&proj.host_id).filter(|h| !h.is_local);
 
     let add_thread_btn = el()
         .key(format!("proj-add-{}", proj.id))
@@ -627,10 +620,7 @@ fn build_git_project_worktrees(
         if let Some(wid) = &th.worktree_id
             && seen_wt_ids.insert(wid.clone())
         {
-            let label = th
-                .worktree_branch
-                .clone()
-                .unwrap_or_else(|| wid.clone());
+            let label = th.worktree_branch.clone().unwrap_or_else(|| wid.clone());
             let wt_threads: Vec<&ThreadDisplay> = proj_threads
                 .iter()
                 .copied()
@@ -654,9 +644,10 @@ fn build_git_project_worktrees(
     for bucket in buckets {
         let wt_open = state.is_worktree_expanded(&proj.id, bucket.worktree_id.as_deref());
         let wt_suffix = bucket.worktree_id.as_deref().unwrap_or("main");
-        let contains_active = bucket.threads.iter().any(|th| {
-            matches!(&state.home_view, HomeView::Thread(id) if id == &th.id)
-        });
+        let contains_active = bucket
+            .threads
+            .iter()
+            .any(|th| matches!(&state.home_view, HomeView::Thread(id) if id == &th.id));
         let has_attention = bucket.threads.iter().any(|th| {
             th.unread
                 || matches!(
@@ -784,11 +775,7 @@ fn build_worktree_row(
         .center_y()
         .child(
             text(label.to_owned())
-                .font(if emphasized {
-                    t.ty_ui_medium
-                } else {
-                    t.ty_ui
-                })
+                .font(if emphasized { t.ty_ui_medium } else { t.ty_ui })
                 .color(if emphasized {
                     t.text_primary
                 } else {
@@ -844,11 +831,7 @@ fn build_worktree_row(
 /// Orca-inspired single-line compact thread row (`worktree-card-compact-agent-row.tsx`) used
 /// inside Project / Worktree groups: `[status dot] [Agent SVG] [title] [time / hover Pin+Archive]`.
 /// Strictly zero secondary hover darkening on active rows (`if !active`).
-fn build_compact_thread_row(
-    th: &ThreadDisplay,
-    state: &DesktopState,
-    t: &PigcodeTheme,
-) -> El {
+fn build_compact_thread_row(th: &ThreadDisplay, state: &DesktopState, t: &PigcodeTheme) -> El {
     let active = matches!(&state.home_view, HomeView::Thread(id) if id == &th.id);
     let is_offline = state.host_meta(&th.host_id).is_some_and(|h| !h.online);
 
@@ -875,8 +858,16 @@ fn build_compact_thread_row(
     let pin_btn = el()
         .key(format!("thread-pin-{}", th.id))
         .role("button")
-        .label(if th.pinned { "取消置顶" } else { "置顶会话" })
-        .help(if th.pinned { "取消置顶" } else { "置顶会话" })
+        .label(if th.pinned {
+            "取消置顶"
+        } else {
+            "置顶会话"
+        })
+        .help(if th.pinned {
+            "取消置顶"
+        } else {
+            "置顶会话"
+        })
         .help_above()
         .size(18.0, 18.0)
         .radius(4.0)
@@ -897,8 +888,16 @@ fn build_compact_thread_row(
     let archive_btn = el()
         .key(format!("thread-archive-{}", th.id))
         .role("button")
-        .label(if th.archived { "取消归档" } else { "归档会话" })
-        .help(if th.archived { "取消归档" } else { "归档会话" })
+        .label(if th.archived {
+            "取消归档"
+        } else {
+            "归档会话"
+        })
+        .help(if th.archived {
+            "取消归档"
+        } else {
+            "归档会话"
+        })
         .help_above()
         .size(18.0, 18.0)
         .radius(4.0)
@@ -1040,8 +1039,16 @@ fn build_thread_row(
     let pin_btn = el()
         .key(format!("thread-pin-{}", th.id))
         .role("button")
-        .label(if th.pinned { "取消置顶" } else { "置顶会话" })
-        .help(if th.pinned { "取消置顶" } else { "置顶会话" })
+        .label(if th.pinned {
+            "取消置顶"
+        } else {
+            "置顶会话"
+        })
+        .help(if th.pinned {
+            "取消置顶"
+        } else {
+            "置顶会话"
+        })
         .help_above()
         .size(20.0, 20.0)
         .radius(5.0)
@@ -1062,8 +1069,16 @@ fn build_thread_row(
     let archive_btn = el()
         .key(format!("thread-archive-{}", th.id))
         .role("button")
-        .label(if th.archived { "取消归档" } else { "归档会话" })
-        .help(if th.archived { "取消归档" } else { "归档会话" })
+        .label(if th.archived {
+            "取消归档"
+        } else {
+            "归档会话"
+        })
+        .help(if th.archived {
+            "取消归档"
+        } else {
+            "归档会话"
+        })
         .help_above()
         .size(20.0, 20.0)
         .radius(5.0)
@@ -1663,18 +1678,12 @@ fn mount_sidebar_customize_popover(
         .children(checked.then(|| icon(&icons::CHECK, 12.5).color(t.text_primary)))
     };
 
-    let mut filter_head = row()
-        .w_full()
-        .px(8.0)
-        .pt(4.0)
-        .pb(2.0)
-        .center_y()
-        .child(
-            text("筛选状态")
-                .font(t.ty_small)
-                .color(t.text_muted)
-                .grow(1.0),
-        );
+    let mut filter_head = row().w_full().px(8.0).pt(4.0).pb(2.0).center_y().child(
+        text("筛选状态")
+            .font(t.ty_small)
+            .color(t.text_muted)
+            .grow(1.0),
+    );
     if filter_active {
         filter_head = filter_head.child(
             el().key("sidebar-customize-reset")

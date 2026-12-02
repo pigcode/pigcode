@@ -1354,16 +1354,15 @@ impl TranscriptMotionState {
         if slot.last_text != text {
             let shares_prefix = !slot.last_text.is_empty()
                 && !text.is_empty()
-                && text
-                    .chars()
-                    .take(6)
-                    .eq(slot.last_text.chars().take(6));
+                && text.chars().take(6).eq(slot.last_text.chars().take(6));
             if shares_prefix || slot.last_text.is_empty() {
                 // Continuing the same streaming line: smoothly glide leftward as new tokens arrive.
                 let _ = slot.offset.set([target_x, 0.0]);
             } else if overflow > 0.0 {
                 // Switched to a fresh long line: glide from start of the line to its trailing edge.
-                let _ = slot.offset.pulse([0.0, 0.0], [target_x, 0.0], Duration::ZERO);
+                let _ = slot
+                    .offset
+                    .pulse([0.0, 0.0], [target_x, 0.0], Duration::ZERO);
             } else {
                 // Switched to a fresh short line: snap cleanly to x = 0.
                 let _ = slot.offset.snap([0.0, 0.0]);
@@ -1513,10 +1512,10 @@ impl TranscriptMotionState {
         if slot.current.item_key != next.item_key {
             let prev = std::mem::replace(&mut slot.current, next);
             slot.outgoing = Some(prev);
-            let _ = slot.in_offset.pulse([0.0, 15.0], [0.0, 0.0], Duration::ZERO);
             let _ = slot
-                .in_opacity
-                .pulse(0.0, 1.0, Duration::from_millis(25));
+                .in_offset
+                .pulse([0.0, 15.0], [0.0, 0.0], Duration::ZERO);
+            let _ = slot.in_opacity.pulse(0.0, 1.0, Duration::from_millis(25));
             let _ = slot
                 .out_offset
                 .pulse([0.0, 0.0], [0.0, -14.0], Duration::ZERO);
@@ -1840,7 +1839,11 @@ impl Default for DesktopState {
             sample_agents.clone(),
             Some("claude".into()),
         );
-        store.set_host_agents(&remote_linux_id, sample_agents.clone(), Some("codex".into()));
+        store.set_host_agents(
+            &remote_linux_id,
+            sample_agents.clone(),
+            Some("codex".into()),
+        );
         store.set_host_agents(&remote_nas_id, sample_agents, Some("claude".into()));
 
         let threads = vec![
@@ -2464,7 +2467,8 @@ impl DesktopState {
             self.workbench.width = WORKBENCH_MIN_W;
         }
         if self.sidebar_open {
-            let max_sb = (self.content_width - MAIN_MIN_W - 1.0).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+            let max_sb =
+                (self.content_width - MAIN_MIN_W - 1.0).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
             if self.sidebar_width > max_sb {
                 self.sidebar_width = max_sb;
             }
@@ -2526,12 +2530,7 @@ impl DesktopState {
 
     /// Rewinds / undoes from a user bubble ("撤销"): restores the prompt back into the composer
     /// and restores the turn's baseline checkpoint when available in live mode.
-    pub fn undo_user_message(
-        &mut self,
-        body: &str,
-        checkpoint_id: Option<&str>,
-        tx: &mut Tx,
-    ) {
+    pub fn undo_user_message(&mut self, body: &str, checkpoint_id: Option<&str>, tx: &mut Tx) {
         self.user_message_menu = None;
         self.composer.edit.replace_text(body);
         self.composer.edit.set_caret(self.composer.edit.text.len());

@@ -15,9 +15,7 @@ use rune::{
     Anim, Color, Cursor, Drag, El, FileDialogOptions, Icon, Phase, ScrollSpec, Spring, SurfaceFit,
     Transition, Tx, col, el, hairline, icon, row, text,
 };
-use rune_kit::{
-    Placement, PopupItem, PopupList, Switch, TextArea, TextInput, popover, scrim,
-};
+use rune_kit::{Placement, PopupItem, PopupList, Switch, TextArea, TextInput, popover, scrim};
 
 use crate::state::{
     ApprovalDecision, DesktopState, HomeView, SCHEDULE_PRESETS, ScheduledTask, SplitterId,
@@ -154,11 +152,13 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     // `NewThreadView` + `ProjectMenu` + `HostPickerMenu` + `ProjectWorktreeMenu` + `BranchPicker`).
     let project_trigger_el = quiet_trigger(
         "trig-project",
-        Some(icon(&icons::FOLDER, 13.0).color(if state.project_picker_open {
-            t.text_primary
-        } else {
-            t.text_muted
-        })),
+        Some(
+            icon(&icons::FOLDER, 13.0).color(if state.project_picker_open {
+                t.text_primary
+            } else {
+                t.text_muted
+            }),
+        ),
         if has_project {
             &state.selected_project_name
         } else {
@@ -192,11 +192,13 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             row()
                 .gap(5.0)
                 .center_y()
-                .child(icon(active_host_icon, 13.0).color(if state.host_picker_open {
-                    t.text_primary
-                } else {
-                    t.text_muted
-                }))
+                .child(
+                    icon(active_host_icon, 13.0).color(if state.host_picker_open {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    }),
+                )
                 .child(
                     el().size(6.0, 6.0)
                         .radius(3.0)
@@ -252,11 +254,13 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
 
         let workdir_trigger_el = quiet_trigger(
             "trig-workdir",
-            Some(icon(&icons::FOLDER, 12.5).color(if state.workdir_picker_open {
-                t.text_primary
-            } else {
-                t.text_muted
-            })),
+            Some(
+                icon(&icons::FOLDER, 12.5).color(if state.workdir_picker_open {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                }),
+            ),
             &workdir_label,
             state.workdir_picker_open,
             t,
@@ -291,11 +295,13 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         if state.workspace_is_git && !state.selected_branch.is_empty() {
             let branch_trigger_el = quiet_trigger(
                 "trig-branch",
-                Some(icon(&icons::GIT_BRANCH, 13.0).color(if state.branch_picker_open {
-                    t.text_primary
-                } else {
-                    t.text_muted
-                })),
+                Some(
+                    icon(&icons::GIT_BRANCH, 13.0).color(if state.branch_picker_open {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    }),
+                ),
                 &state.selected_branch,
                 state.branch_picker_open,
                 t,
@@ -457,11 +463,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                 .radius(10.0)
                 .fill(t.field_bg)
                 .border(0.5, t.danger.alpha(0.55))
-                .child(
-                    text("本机主机未就绪")
-                        .font(t.ty_ui_medium)
-                        .color(t.danger),
-                )
+                .child(text("本机主机未就绪").font(t.ty_ui_medium).color(t.danger))
                 .child(
                     text(err.clone())
                         .font(t.ty_caption)
@@ -557,7 +559,11 @@ fn build_schedules_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                 })
                 .child(
                     icon(
-                        if form_open { &icons::CLOSE } else { &icons::PLUS },
+                        if form_open {
+                            &icons::CLOSE
+                        } else {
+                            &icons::PLUS
+                        },
                         12.0,
                     )
                     .color(if form_open {
@@ -567,13 +573,17 @@ fn build_schedules_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                     }),
                 )
                 .child(
-                    text(if form_open { "收起表单" } else { "新建定时任务" })
-                        .font(t.ty_caption)
-                        .color(if form_open {
-                            t.text_primary
-                        } else {
-                            t.content_bg
-                        }),
+                    text(if form_open {
+                        "收起表单"
+                    } else {
+                        "新建定时任务"
+                    })
+                    .font(t.ty_caption)
+                    .color(if form_open {
+                        t.text_primary
+                    } else {
+                        t.content_bg
+                    }),
                 ),
         );
 
@@ -616,15 +626,11 @@ fn build_schedules_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .on_press(move |s: &mut DesktopState| {
                     s.schedule_form.interval_mins = mins;
                 })
-                .child(
-                    text(label)
-                        .font(t.ty_small)
-                        .color(if active {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        }),
-                );
+                .child(text(label).font(t.ty_small).color(if active {
+                    t.text_primary
+                } else {
+                    t.text_secondary
+                }));
             if !active {
                 pill = pill.hover(t.hover);
             }
@@ -662,7 +668,9 @@ fn build_schedules_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                                             .label("定时任务名称")
                                             .placeholder("例如：每日 Clippy 与测试巡检")
                                             .width(None)
-                                            .on_edit(|s: &mut DesktopState| &mut s.schedule_form.name)
+                                            .on_edit(|s: &mut DesktopState| {
+                                                &mut s.schedule_form.name
+                                            })
                                             .build(&t.kit)
                                             .key("schedule_form_name"),
                                     ),
@@ -694,9 +702,7 @@ fn build_schedules_view(state: &DesktopState, t: &PigcodeTheme) -> El {
                                             .font(t.ty_caption)
                                             .color(t.text_primary),
                                     )
-                                    .child(
-                                        icon(&icons::CHEVRON_DOWN, 11.0).color(t.text_muted),
-                                    ),
+                                    .child(icon(&icons::CHEVRON_DOWN, 11.0).color(t.text_muted)),
                             ),
                     ),
             )
@@ -871,11 +877,7 @@ fn build_schedule_task_row(task: &ScheduledTask, state: &DesktopState, t: &Pigco
                                 .py(1.5)
                                 .radius(4.0)
                                 .fill(t.field_bg)
-                                .child(
-                                    text(project_name)
-                                        .font(t.ty_small)
-                                        .color(t.text_secondary),
-                                ),
+                                .child(text(project_name).font(t.ty_small).color(t.text_secondary)),
                         )
                         .child(
                             text(task.schedule_label.clone())
@@ -1576,8 +1578,16 @@ fn build_thread_details_body(
         );
     if diff_added > 0 || diff_removed > 0 {
         diff_btn = diff_btn
-            .child(text(format!("+{diff_added}")).font(t.ty_small).color(t.success))
-            .child(text(format!("-{diff_removed}")).font(t.ty_small).color(t.danger));
+            .child(
+                text(format!("+{diff_added}"))
+                    .font(t.ty_small)
+                    .color(t.success),
+            )
+            .child(
+                text(format!("-{diff_removed}"))
+                    .font(t.ty_small)
+                    .color(t.danger),
+            );
     }
 
     let mut card = col()
@@ -1621,9 +1631,7 @@ fn build_thread_details_body(
         .child(build_details_plan_section(state, t));
 
     if let Some(running_sec) = build_details_running_section(state, t) {
-        card = card
-            .child(hairline(t.hairline).w_full())
-            .child(running_sec);
+        card = card.child(hairline(t.hairline).w_full()).child(running_sec);
     }
 
     card
@@ -1707,15 +1715,12 @@ fn build_details_running_section(state: &DesktopState, t: &PigcodeTheme) -> Opti
 
 fn build_details_plan_section(state: &DesktopState, t: &PigcodeTheme) -> El {
     let (done, total) = details_plan_progress(state);
-    let mut header = row()
-        .w_full()
-        .center_y()
-        .child(
-            text("执行步骤")
-                .font(t.ty_small)
-                .color(t.text_muted)
-                .grow(1.0),
-        );
+    let mut header = row().w_full().center_y().child(
+        text("执行步骤")
+            .font(t.ty_small)
+            .color(t.text_muted)
+            .grow(1.0),
+    );
     if total > 0 {
         header = header.child(
             text(format!("{done}/{total}"))
@@ -2123,9 +2128,8 @@ fn build_approval_card(state: &DesktopState, t: &PigcodeTheme) -> El {
                             s.mark_copied("approval-copy:sample", "已复制命令");
                         })
                         .child(
-                            icon(if copied { &icons::CHECK } else { &icons::COPY }, 12.5).color(
-                                if copied { t.cv_added } else { t.cv_subtle },
-                            ),
+                            icon(if copied { &icons::CHECK } else { &icons::COPY }, 12.5)
+                                .color(if copied { t.cv_added } else { t.cv_subtle }),
                         ),
                 ),
         );
@@ -2737,7 +2741,11 @@ fn build_composer_controls(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .w_full()
         .center_y()
         .gap(6.0)
-        .child(build_composer_attach_trigger("new-composer-attach", state, t))
+        .child(build_composer_attach_trigger(
+            "new-composer-attach",
+            state,
+            t,
+        ))
         .child(el().grow(1.0))
         .child(build_agent_and_send_cluster(state, t, layer))
 }
@@ -2943,17 +2951,12 @@ fn mount_project_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                 .filter(|h| !h.is_local)
                 .map(|h| (h.name.as_str(), h.dot));
 
-            let mut text_col = col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(proj.name.clone())
-                        .font(if selected { t.ty_ui_medium } else { t.ty_ui })
-                        .color(t.text_primary)
-                        .truncate(),
-                );
+            let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(
+                text(proj.name.clone())
+                    .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                    .color(t.text_primary)
+                    .truncate(),
+            );
             if let Some(root) = proj.root_path.as_deref().filter(|p| !p.trim().is_empty()) {
                 text_col = text_col.child(
                     text(root.to_owned())
@@ -3138,11 +3141,9 @@ fn mount_host_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
             .children(selected.then(|| icon(&icons::CHECK, 12.5).color(t.text_primary)));
 
         if host.online {
-            item = item
-                .cursor(cursor)
-                .on_press(move |s: &mut DesktopState| {
-                    s.select_draft_host(&hid);
-                });
+            item = item.cursor(cursor).on_press(move |s: &mut DesktopState| {
+                s.select_draft_host(&hid);
+            });
             if !selected {
                 item = item.hover(t.hover).press(t.selected);
             }
@@ -3616,15 +3617,11 @@ fn quiet_trigger(
             Color::TRANSPARENT
         })
         .children(lead)
-        .child(
-            text(label)
-                .font(t.ty_caption)
-                .color(if active {
-                    t.text_primary
-                } else {
-                    t.text_secondary
-                }),
-        )
+        .child(text(label).font(t.ty_caption).color(if active {
+            t.text_primary
+        } else {
+            t.text_secondary
+        }))
         .child(icon(&icons::CHEVRON_DOWN, 10.0).color(t.text_muted));
     if !active {
         trigger = trigger.hover(t.hover).press(t.selected);

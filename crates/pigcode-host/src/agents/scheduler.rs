@@ -1642,15 +1642,13 @@ impl RunScheduler {
                         emitted_assistant_message: Mutex::new(false),
                     });
 
-                    let send_prompt =
-                        if !job.adapter.handles_images() && !job.attachments.is_empty() {
-                            format_prompt_with_attachment_fallback(
-                                &effective_prompt,
-                                &job.attachments,
-                            )
-                        } else {
-                            effective_prompt.clone()
-                        };
+                    let send_prompt = if !job.adapter.handles_images()
+                        && !job.attachments.is_empty()
+                    {
+                        format_prompt_with_attachment_fallback(&effective_prompt, &job.attachments)
+                    } else {
+                        effective_prompt.clone()
+                    };
 
                     let send_req = SendTurnRequest {
                         session_id: handle.session_id.clone(),

@@ -385,8 +385,8 @@ impl StorageHandle {
         }
         let path_buf = db_path.as_ref().to_path_buf();
         let (attachments_dir, ephemeral_attachments_dir) = if is_in_memory_db_path(&path_buf) {
-            let dir =
-                std::env::temp_dir().join(format!("pigcode-attachments-{}", Uuid::new_v4().simple()));
+            let dir = std::env::temp_dir()
+                .join(format!("pigcode-attachments-{}", Uuid::new_v4().simple()));
             (dir.clone(), Some(dir))
         } else {
             let base = path_buf
