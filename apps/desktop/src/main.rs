@@ -9737,4 +9737,412 @@ new file mode 100644
             b.shutdown();
         }
     }
+
+    #[test]
+    fn m2_multi_host_e2e_signoff_cross_host_attachments_approval_checkpoint_and_reconnect() {
+        use pigcode_host::transport::LanServerConfig;
+        use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
+        use pigcode_protocol::methods::{
+            PairingConfirmParams, PairingStartParams, PairingStartResult, ProjectAddParams,
+            desktop_only,
+        };
+        use pigcode_protocol::rpc::{RpcMessage, RpcRequest};
+        use pigcode_protocol::{
+            ApprovalDecision as ProtoApprovalDecision, DeviceRole, PermissionMode, ThreadStatus,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let remote_profile = tempfile::tempdir().expect("remote profile");
+        let remote_repo = init_temp_git_repo();
+        let local_profile = tempfile::tempdir().expect("local profile");
+        let local_repo = init_temp_git_repo();
+
+        let remote_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("remote tokio rt");
+
+        // 1. Boot Remote Headless Host B with real MockDesktopAgent and registered git repo.
+        let (mut remote_host, pair_uri, remote_host_id, remote_lan_port) =
+            remote_rt.block_on(async {
+                let mut cfg = HostConfig::local_default();
+                cfg.profile_dir = remote_profile.path().to_path_buf();
+                cfg.runtime = "headless".into();
+                cfg.display_name = "Remote Linux Build".into();
+                cfg.lan_port = Some(0);
+
+                let mut opts = HostStartOptions::new(cfg);
+                opts.lan_config_override = Some(Some(LanServerConfig::loopback_ephemeral()));
+                opts.relay_connect_options.allow_insecure_loopback = true;
+                opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
+
+                let host = HostRuntime::start_with_options(opts)
+                    .await
+                    .expect("start remote host");
+                let lan_local = host
+                    .transport()
+                    .and_then(|t| t.lan_local_addr())
+                    .expect("remote LAN local addr");
+                let rpc = host.desktop_rpc().expect("remote desktop rpc").clone();
+
+                let add_reply = rpc
+                    .dispatch_local(RpcRequest::new(
+                        "remote-add-1",
+                        desktop_only::PROJECT_ADD,
+                        Some(
+                            serde_json::to_value(ProjectAddParams {
+                                root_path: remote_repo.path().to_string_lossy().into_owned(),
+                                name: Some("remote-svc".into()),
+                            })
+                            .expect("json"),
+                        ),
+                    ))
+                    .await;
+                assert!(matches!(add_reply, RpcMessage::Success(_)));
+
+                let pair_reply = rpc
+                    .dispatch_local(RpcRequest::new(
+                        "remote-pair-1",
+                        desktop_only::PAIRING_START,
+                        Some(
+                            serde_json::to_value(PairingStartParams {
+                                role: DeviceRole::Desktop,
+                                ttl_seconds: Some(120),
+                            })
+                            .expect("json"),
+                        ),
+                    ))
+                    .await;
+                let RpcMessage::Success(ok) = pair_reply else {
+                    panic!("expected pairing.start success: {pair_reply:?}");
+                };
+                let started: PairingStartResult =
+                    serde_json::from_value(ok.result).expect("decode pairing.start");
+                let mut payload =
+                    pigcode_protocol::DesktopPairPayload::from_uri_or_json(&started.payload_json)
+                        .expect("parse desktop pair payload");
+                payload.lan_addresses = vec![format!("ws://{lan_local}/ws")];
+                let uri = payload.to_uri().expect("encode pair uri");
+                let hid = host.host_id();
+                (host, uri, hid, lan_local.port())
+            });
+
+        // 2. Boot Local Desktop Host A with production `allow_insecure_loopback = false` default
+        //    so SSH-tunnel consent persistence is genuinely verified on reconnect!
+        let mut local_cfg = HostConfig::local_default();
+        local_cfg.profile_dir = local_profile.path().to_path_buf();
+        local_cfg.runtime = "desktop".into();
+        local_cfg.display_name = "Local Mac".into();
+        local_cfg.lan_port = None;
+
+        let mut local_opts = HostStartOptions::new(local_cfg);
+        local_opts.lan_config_override = Some(None);
+        local_opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
+
+        let bridge = HostBridge::start_with_options(local_opts, Arc::new(|| {}));
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::new_live(), view, (1440.0, 920.0), env);
+        rt.update(|s, _| {
+            s.workbench.open = false;
+            s.terminal_drawer_open = false;
+            s.attach_host_bridge(bridge);
+        });
+        rt.frame(0.0);
+
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.local_host_id.is_some()
+                    && s.composer_agent_options()
+                        .iter()
+                        .any(|a| a.id == "mock-e2e" && a.available)
+            }),
+            "local host and mock adapter must hydrate"
+        );
+        let local_repo_path = local_repo.path().to_string_lossy().into_owned();
+        rt.update(|s, _| s.add_project_path(local_repo_path, Some("local-app".into())));
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.projects.iter().any(|p| p.name == "local-app")
+            }),
+            "local project must hydrate"
+        );
+
+        // 3. Pair Desktop A <-> Remote Host B over LAN Noise IK (confirm 6-digit code on Host B).
+        rt.update(|s, _| {
+            s.open_add_remote_host_dialog(None);
+            s.settings.remote_pair_input.replace_text(&pair_uri);
+            s.settings.remote_pair_allow_loopback = true;
+            s.start_remote_host_pairing();
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                matches!(
+                    s.settings.remote_pairing_banner,
+                    Some(crate::state::RemotePairingBanner::AwaitingApproval { .. })
+                )
+            }),
+            "desktop must reach AwaitingApproval over LAN Noise IK"
+        );
+        let verification_code = match &rt.state.settings.remote_pairing_banner {
+            Some(crate::state::RemotePairingBanner::AwaitingApproval {
+                verification_code, ..
+            }) => verification_code.clone(),
+            other => panic!("unexpected banner state: {other:?}"),
+        };
+        remote_rt.block_on(async {
+            let rpc = remote_host.desktop_rpc().expect("rpc").clone();
+            let confirm_reply = rpc
+                .dispatch_local(RpcRequest::new(
+                    "remote-confirm-1",
+                    desktop_only::PAIRING_CONFIRM,
+                    Some(
+                        serde_json::to_value(PairingConfirmParams {
+                            session_id: None,
+                            verification_code,
+                        })
+                        .expect("json"),
+                    ),
+                ))
+                .await;
+            assert!(matches!(confirm_reply, RpcMessage::Success(_)));
+        });
+
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.hosts
+                    .iter()
+                    .any(|h| h.id == remote_host_id.0 && !h.is_local && h.online)
+                    && s.projects
+                        .iter()
+                        .any(|p| p.name == "remote-svc" && p.host_id == remote_host_id.0)
+                    && s.projects.iter().any(|p| p.name == "local-app")
+            }),
+            "mixed sidebar must show both local-app and online remote-svc"
+        );
+
+        // 4. Create a remote thread carrying a >100 KiB PNG (exercising multi-frame Noise IK 64 KiB
+        //    chunking on `attachment.upload`) + ApprovalRequired turn on Remote Host B!
+        let large_png: Arc<[u8]> = {
+            let (w, h) = (200u32, 140u32);
+            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+            let mut seed: u32 = 0x51a7_9f3d;
+            for chunk in rgba.chunks_exact_mut(4) {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                chunk[0] = (seed >> 24) as u8;
+                chunk[1] = (seed >> 16) as u8;
+                chunk[2] = (seed >> 8) as u8;
+                chunk[3] = 255;
+            }
+            let img = rune::ClipboardImage::from_rgba(w, h, &rgba).expect("encode large png");
+            Arc::from(img.png())
+        };
+        assert!(
+            large_png.len() > 80_000,
+            "PNG must exceed 64 KiB Noise chunk threshold, got {} bytes",
+            large_png.len()
+        );
+        let remote_proj_id = rt
+            .state
+            .projects
+            .iter()
+            .find(|p| p.name == "remote-svc" && p.host_id == remote_host_id.0)
+            .expect("remote-svc project")
+            .id
+            .clone();
+        rt.update(|s, tx| {
+            s.open_new_thread(tx);
+            s.select_project(&remote_proj_id);
+            s.select_composer_agent("mock-e2e", Some("mock-v1".into()));
+            s.selected_permission_mode = PermissionMode::ApprovalRequired;
+            assert!(s.attach_image_bytes("remote-multi-frame.png".into(), Arc::clone(&large_png)));
+            s.composer
+                .edit
+                .replace_text("跨主机核对这张大图并跑一下单元测试");
+            s.submit_composer_tx(tx);
+        });
+
+        // 5. Wait for remote thread creation, live streaming, and interactive approval card!
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(15), |s| {
+                matches!(s.home_view, HomeView::Thread(_))
+                    && s.active_thread()
+                        .is_some_and(|th| th.host_id == remote_host_id.0)
+                    && s.active_timeline()
+                        .and_then(|tl| tl.first_pending_request())
+                        .is_some()
+            }),
+            "remote Noise IK run must stream live and pause at interactive approval card"
+        );
+        rt.frame(0.5);
+        assert!(rt.find("thread-approval-card").is_some());
+
+        // Approve once over Noise IK -> remote agent finishes turn!
+        rt.update(|s, _| s.respond_pending_approval(ProtoApprovalDecision::AllowOnce));
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(15), |s| {
+                s.active_thread()
+                    .is_some_and(|th| th.status == ThreadStatus::Completed)
+                    && s.active_timeline()
+                        .and_then(|tl| tl.first_pending_request())
+                        .is_none()
+            }),
+            "remote approved run must complete cleanly over Noise IK"
+        );
+
+        let (remote_tid, remote_att_id) = {
+            let HomeView::Thread(tid) = &rt.state.home_view else {
+                panic!("expected active remote thread");
+            };
+            let tl = rt
+                .state
+                .store
+                .timeline(&pigcode_protocol::ThreadId(tid.clone()))
+                .expect("remote timeline");
+            let turn = tl
+                .projected_turns()
+                .into_iter()
+                .find(|t| !t.user_attachments.is_empty())
+                .expect("remote turn with attachment");
+            assert_eq!(turn.user_attachments.len(), 1);
+            assert!(
+                tl.projected_items().iter().any(|item| matches!(
+                    item,
+                    pigcode_client::TimelineItem::AssistantMessage { text, streaming: false, .. }
+                        if text.contains("验证完成")
+                )),
+                "remote assistant markdown answer must arrive"
+            );
+            (
+                pigcode_protocol::ThreadId(tid.clone()),
+                turn.user_attachments[0].id.0.clone(),
+            )
+        };
+
+        // 6. Evict local cache and verify `attachment.read` over multi-frame Noise IK re-hydrates
+        //    the exact >100 KiB PNG byte-for-byte from Remote Host B!
+        rt.update(|s, _| {
+            s.attachment_images.remove(&remote_att_id);
+            s.attachment_bytes.remove(&remote_att_id);
+            s.attachment_read_inflight.remove(&remote_att_id);
+            s.ensure_thread_attachments_loaded(&remote_tid);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(15), |s| {
+                s.attachment_bytes
+                    .get(&remote_att_id)
+                    .is_some_and(|b| b.as_ref() == large_png.as_ref())
+            }),
+            "multi-frame Noise IK attachment.read must re-hydrate exact remote PNG bytes"
+        );
+
+        // 7. Create a manual Git checkpoint on the remote thread over Noise IK.
+        rt.update(|s, _| s.create_manual_checkpoint());
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.workbench
+                    .checkpoints
+                    .iter()
+                    .any(|cp| cp.phase == crate::state::CheckpointPhase::Manual)
+            }),
+            "remote manual checkpoint must round-trip over Noise IK"
+        );
+
+        // 8. Simultaneously create a local thread on Local Host A and confirm mixed coexistence.
+        let local_proj_id = rt
+            .state
+            .projects
+            .iter()
+            .find(|p| p.name == "local-app")
+            .expect("local-app project")
+            .id
+            .clone();
+        let local_host_id = rt.state.local_host_id.clone().expect("local host id").0;
+        rt.update(|s, tx| {
+            s.open_new_thread(tx);
+            s.select_project(&local_proj_id);
+            s.select_composer_agent("mock-e2e", Some("mock-v1".into()));
+            s.selected_permission_mode = PermissionMode::FullAccess;
+            s.composer.edit.replace_text("本机主机并发会话测试");
+            s.submit_composer_tx(tx);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.threads.iter().any(|t| t.host_id == local_host_id)
+                    && s.threads.iter().any(|t| t.host_id == remote_host_id.0)
+            }),
+            "mixed sidebar must host both local and remote threads simultaneously"
+        );
+
+        // 9. Switch back to the remote thread and shut down Remote Host B -> offline readonly UI!
+        rt.update(|s, _| s.open_thread(&remote_tid.0));
+        rt.frame(0.5);
+        remote_rt.block_on(async {
+            remote_host.shutdown().await;
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.host_meta(&remote_host_id.0).is_some_and(|h| !h.online)
+                    && s.host_meta(&local_host_id).is_some_and(|h| h.online)
+            }),
+            "desktop must detect remote host disconnect while keeping local host online"
+        );
+        rt.frame(0.5);
+        assert!(
+            rt.find("thread-offline-banner").is_some(),
+            "disconnected remote thread must show offline readonly banner"
+        );
+        assert!(
+            rt.find("composer_offline_readonly").is_some(),
+            "disconnected remote thread must lock composer readonly"
+        );
+
+        // 10. Restart Remote Host B on the same profile & LAN port, click Retry Reconnect, and
+        //     verify saved credentials reconnect cleanly (including persisted SSH-tunnel loopback
+        //     consent) and unlock live composer!
+        let mut restarted_remote = remote_rt.block_on(async {
+            let mut cfg = HostConfig::local_default();
+            cfg.profile_dir = remote_profile.path().to_path_buf();
+            cfg.runtime = "headless".into();
+            cfg.display_name = "Remote Linux Build".into();
+            cfg.lan_port = Some(remote_lan_port);
+
+            let mut opts = HostStartOptions::new(cfg);
+            opts.lan_config_override = Some(Some(LanServerConfig {
+                bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: remote_lan_port,
+                fallback_to_ephemeral: false,
+                ..LanServerConfig::default()
+            }));
+            opts.relay_connect_options.allow_insecure_loopback = true;
+            opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
+
+            HostRuntime::start_with_options(opts)
+                .await
+                .expect("restart remote host on same port")
+        });
+
+        let (rx, ry) = rt
+            .find("thread-offline-retry-btn")
+            .expect("offline retry button");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(15), |s| {
+                s.host_meta(&remote_host_id.0).is_some_and(|h| h.online)
+            }),
+            "clicking retry must reconnect remote host with persisted SSH-tunnel credentials"
+        );
+        rt.frame(0.5);
+        assert!(rt.find("thread-offline-banner").is_none());
+        assert!(rt.find("composer_input").is_some());
+
+        if let Some(mut b) = rt.state.host_bridge.take() {
+            b.shutdown();
+        }
+        remote_rt.block_on(async {
+            restarted_remote.shutdown().await;
+        });
+    }
 }

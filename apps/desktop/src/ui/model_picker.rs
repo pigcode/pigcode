@@ -940,17 +940,12 @@ pub(crate) fn handle_model_picker_key(
         }
     }
 
-    if ev.key == Key::Enter
+    ev.key == Key::Enter
         && !state.model_picker_permission_open
         && !ev.mods.shift
         && !ev.mods.cmd
         && !ev.mods.ctrl
         && select_picker_row_at(state, 0)
-    {
-        return true;
-    }
-
-    false
 }
 
 fn select_picker_row_at(state: &mut DesktopState, idx: usize) -> bool {

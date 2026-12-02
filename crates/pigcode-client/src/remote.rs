@@ -63,6 +63,10 @@ pub struct RemoteHostCredentials {
     pub relay_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_revision: Option<String>,
+    /// Persists explicit operator consent to dial `127.0.0.1` / `localhost` (e.g. SSH port
+    /// forwarding) so reconnects and restarts keep working without weakening default guards.
+    #[serde(default)]
+    pub allow_insecure_loopback: bool,
 }
 
 /// Progress update emitted during an interactive 5-stage Desktop pairing handshake.
@@ -341,9 +345,17 @@ impl RemoteRpcSession {
         )
         .await?;
 
-        let mut lan_addresses = welcome.lan_addresses.clone();
-        if lan_addresses.is_empty() {
-            lan_addresses.clone_from(&payload.lan_addresses);
+        // Preserve the pairing payload's reachable LAN addresses first (e.g. an SSH tunnel
+        // `127.0.0.1` forward) and append any newly advertised `welcome.lan_addresses` without duplicates.
+        let mut lan_addresses = Vec::new();
+        for addr in payload
+            .lan_addresses
+            .iter()
+            .chain(welcome.lan_addresses.iter())
+        {
+            if !lan_addresses.iter().any(|existing| existing == addr) {
+                lan_addresses.push(addr.clone());
+            }
         }
 
         let creds = RemoteHostCredentials {
@@ -354,6 +366,7 @@ impl RemoteRpcSession {
             relay_url: payload.relay_url.clone(),
             relay_token: payload.relay_token.clone(),
             relay_revision: Some(relay_revision),
+            allow_insecure_loopback,
         };
         let session = spawn_ready_session(ws, transport, welcome);
         Ok((creds, session))
@@ -372,7 +385,7 @@ impl RemoteRpcSession {
             creds.relay_url.as_deref(),
             creds.relay_token.as_deref(),
             &creds.host_id,
-            allow_insecure_loopback,
+            allow_insecure_loopback || creds.allow_insecure_loopback,
         )
         .await?;
 
