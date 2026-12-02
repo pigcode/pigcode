@@ -1,7 +1,11 @@
 //! Gate 1 PoC: Chinese IME + rich Composer (`TextEdit` pills + `@`/`/` `PopupList` + Preedit guards).
 
+use std::fmt;
 use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
 
+use pigcode_protocol::{DESKTOP_MAX_IMAGE_BYTES, MAX_MESSAGE_ATTACHMENTS};
 use rune::{Key, KeyEvent, TextEdit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,11 +176,169 @@ pub fn parse_slash_command(raw: &str) -> Option<(String, String)> {
     Some((cmd, args))
 }
 
+/// Local pending image attachment staged in the desktop composer before upload.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ComposerImageDraft {
+    pub local_id: u64,
+    pub file_name: String,
+    pub mime_type: String,
+    pub bytes: Arc<[u8]>,
+    pub size_bytes: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+impl fmt::Debug for ComposerImageDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ComposerImageDraft")
+            .field("local_id", &self.local_id)
+            .field("file_name", &self.file_name)
+            .field("mime_type", &self.mime_type)
+            .field("size_bytes", &self.size_bytes)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
+/// Validates image size (`<= DESKTOP_MAX_IMAGE_BYTES`) and sniffs magic bytes + dimensions for
+/// `PNG`, `JPEG`, `WebP`, and `GIF`.
+pub fn validate_and_sniff_image(
+    bytes: &[u8],
+) -> Result<(&'static str, Option<u32>, Option<u32>), &'static str> {
+    if bytes.is_empty() {
+        return Err("仅支持 PNG、JPEG、WebP 或 GIF 图片");
+    }
+    if bytes.len() > DESKTOP_MAX_IMAGE_BYTES {
+        return Err("图片超过 10 MB 大小限制");
+    }
+    // PNG: 8-byte signature + IHDR chunk (width/height at bytes 16..24).
+    if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w == 0 || h == 0 {
+            return Err("仅支持 PNG、JPEG、WebP 或 GIF 图片");
+        }
+        return Ok(("image/png", Some(w), Some(h)));
+    }
+    // GIF: GIF87a / GIF89a + logical screen width/height LE u16 at 6..10.
+    if bytes.len() >= 10 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        if w == 0 || h == 0 {
+            return Err("仅支持 PNG、JPEG、WebP 或 GIF 图片");
+        }
+        return Ok(("image/gif", Some(w), Some(h)));
+    }
+    // WebP: RIFF <size> WEBP + VP8 / VP8L / VP8X chunk.
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let (w, h) = sniff_webp_dimensions(bytes);
+        return Ok(("image/webp", w, h));
+    }
+    // JPEG: SOI (FF D8) + marker prefix (FF).
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        let (w, h) = sniff_jpeg_dimensions(bytes);
+        return Ok(("image/jpeg", w, h));
+    }
+    Err("仅支持 PNG、JPEG、WebP 或 GIF 图片")
+}
+
+fn sniff_jpeg_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
+    let mut i = 2usize;
+    while i + 1 < bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xFF {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 {
+            let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+            let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+            if w > 0 && h > 0 {
+                return (Some(w), Some(h));
+            }
+        }
+        i += seg_len;
+    }
+    (None, None)
+}
+
+fn sniff_webp_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
+    if bytes.len() >= 30 && &bytes[12..16] == b"VP8X" {
+        let w = 1 + (u32::from(bytes[24])
+            | (u32::from(bytes[25]) << 8)
+            | (u32::from(bytes[26]) << 16));
+        let h = 1 + (u32::from(bytes[27])
+            | (u32::from(bytes[28]) << 8)
+            | (u32::from(bytes[29]) << 16));
+        return (Some(w), Some(h));
+    }
+    if bytes.len() >= 25 && &bytes[12..16] == b"VP8L" && bytes[20] == 0x2F {
+        let b0 = u32::from(bytes[21]);
+        let b1 = u32::from(bytes[22]);
+        let b2 = u32::from(bytes[23]);
+        let b3 = u32::from(bytes[24]);
+        let w = 1 + (b0 | ((b1 & 0x3F) << 8));
+        let h = 1 + (((b1 & 0xC0) >> 6) | (b2 << 2) | ((b3 & 0x0F) << 10));
+        return (Some(w), Some(h));
+    }
+    if bytes.len() >= 30
+        && &bytes[12..16] == b"VP8 "
+        && bytes[23] == 0x9D
+        && bytes[24] == 0x01
+        && bytes[25] == 0x2A
+    {
+        let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+        let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+        if w > 0 && h > 0 {
+            return (Some(w), Some(h));
+        }
+    }
+    (None, None)
+}
+
+/// Returns `true` when `path`'s extension is one of the supported raster image formats.
+#[must_use]
+pub fn path_looks_like_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif"
+            )
+        })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentMessage {
     pub id: u64,
     pub text: String,
     pub pills: Vec<String>,
+    pub attachments: Vec<ComposerImageDraft>,
 }
 
 pub struct ComposerState {
@@ -188,6 +350,11 @@ pub struct ComposerState {
     pub event_log: Vec<String>,
     pub submit_count: usize,
     pub blocked_during_preedit: usize,
+    /// Pending local image attachments staged in the composer preview strip.
+    pub pending_images: Vec<ComposerImageDraft>,
+    pub next_image_id: u64,
+    /// Whether the user is actively hovering dragged files over the composer drop target.
+    pub image_drop_hover: bool,
     /// Dynamic `@` mention candidates synced from the active workspace's real file index.
     pub workspace_files: Vec<String>,
     /// Dynamic `@` mention candidates for recent sibling threads in the active project.
@@ -211,11 +378,15 @@ impl Default for ComposerState {
                 id: 0,
                 text: "欢迎体验 Pigcode Rust + Rune 门禁 PoC。请在此用中文拼音输入法测试预编辑、选词、回删、@ 引用、/ 命令及 ⇧↵ 换行。".into(),
                 pills: Vec::new(),
+                attachments: Vec::new(),
             }],
             next_msg_id: 1,
             event_log: vec!["Composer 初始化完成（rich + pill + IME 保护就绪）".into()],
             submit_count: 0,
             blocked_during_preedit: 0,
+            pending_images: Vec::new(),
+            next_image_id: 1,
+            image_drop_hover: false,
             workspace_files: Vec::new(),
             project_threads: Vec::new(),
             wrapped: false,
@@ -237,31 +408,87 @@ impl ComposerState {
         self.edit.preedit().is_some()
     }
 
-    /// Returns whether the composer has non-empty user text or inline `@` pills ready to send.
+    /// Validates and appends a pending image draft into the composer preview strip.
+    pub fn push_image_bytes(
+        &mut self,
+        file_name: String,
+        bytes: Arc<[u8]>,
+    ) -> Result<ComposerImageDraft, &'static str> {
+        if self.pending_images.len() >= MAX_MESSAGE_ATTACHMENTS {
+            return Err("单条消息最多附加 6 张图片");
+        }
+        let (mime_type, width, height) = validate_and_sniff_image(&bytes)?;
+        let local_id = self.next_image_id;
+        self.next_image_id = self.next_image_id.saturating_add(1);
+        let fallback_ext = match mime_type {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "png",
+        };
+        let clean_name = file_name.trim();
+        let final_name = if clean_name.is_empty() {
+            format!("image-{local_id}.{fallback_ext}")
+        } else {
+            clean_name.to_owned()
+        };
+        let draft = ComposerImageDraft {
+            local_id,
+            file_name: final_name,
+            mime_type: mime_type.to_owned(),
+            size_bytes: bytes.len() as u64,
+            bytes,
+            width,
+            height,
+        };
+        self.pending_images.push(draft.clone());
+        self.wrapped = true;
+        Ok(draft)
+    }
+
+    pub fn remove_pending_image(&mut self, local_id: u64) -> bool {
+        let before = self.pending_images.len();
+        self.pending_images.retain(|img| img.local_id != local_id);
+        let removed = self.pending_images.len() < before;
+        if removed {
+            self.sync_wrap_state();
+        }
+        removed
+    }
+
+    /// Returns whether the composer has non-empty user text, inline `@` pills, or staged images.
     #[must_use]
     pub fn has_content(&self) -> bool {
-        !self.edit.text.trim().is_empty() || self.edit.pills().next().is_some()
+        !self.edit.text.trim().is_empty()
+            || self.edit.pills().next().is_some()
+            || !self.pending_images.is_empty()
     }
 
     /// Returns whether the composer card should render in two-row expanded layout (full-width
     /// editor above the bottom action bar) matching `pigcode-electron/packages/ui-composer/src/composer-layout.ts`.
-    /// Stays expanded once wrapped until emptied, and automatically expands when the center column
-    /// is too narrow for an uncrowded inline single-line layout.
+    /// Stays expanded once wrapped or holding images until emptied, and automatically expands when
+    /// the center column is too narrow for an uncrowded inline single-line layout.
     #[must_use]
     pub fn is_expanded(&self, tall: bool) -> bool {
         tall || self.wrapped
+            || !self.pending_images.is_empty()
             || self.edit.pills().next().is_some()
             || self.edit.text.contains('\n')
             || (self.last_box_width > 0.0 && self.last_box_width < 660.0)
     }
 
-    /// Updates sticky `wrapped` state from current editor text/pills (returns `true` if it changed).
+    /// Updates sticky `wrapped` state from current editor text/pills/images (returns `true` if changed).
     pub fn sync_wrap_state(&mut self) -> bool {
         let prev = self.wrapped;
-        let is_empty = self.edit.text.is_empty() && self.edit.pills().next().is_none();
+        let is_empty = self.edit.text.is_empty()
+            && self.edit.pills().next().is_none()
+            && self.pending_images.is_empty();
         if is_empty {
             self.wrapped = false;
-        } else if self.edit.text.contains('\n') || self.edit.pills().next().is_some() {
+        } else if !self.pending_images.is_empty()
+            || self.edit.text.contains('\n')
+            || self.edit.pills().next().is_some()
+        {
             self.wrapped = true;
         } else {
             // Estimate inline text width against the compact editor slot (~box_width - 280px controls).
@@ -282,10 +509,14 @@ impl ComposerState {
     /// Observes measured editor height from Rune `on_layout` (`height > line * 1.5` matches Electron's
     /// `dom.scrollHeight - padding > line * 1.5`).
     pub fn observe_editor_height(&mut self, height: f32, line_height: f32) {
-        let is_empty = self.edit.text.is_empty() && self.edit.pills().next().is_none();
+        let is_empty = self.edit.text.is_empty()
+            && self.edit.pills().next().is_none()
+            && self.pending_images.is_empty();
         if is_empty {
             self.wrapped = false;
-        } else if line_height > 0.0 && height > line_height * 1.5 {
+        } else if !self.pending_images.is_empty()
+            || (line_height > 0.0 && height > line_height * 1.5)
+        {
             self.wrapped = true;
         }
     }
@@ -464,7 +695,7 @@ impl ComposerState {
             return false;
         }
         let trimmed = self.edit.text.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && self.pending_images.is_empty() {
             return false;
         }
         let pills = self
@@ -473,18 +704,20 @@ impl ComposerState {
             .map(|(_, id)| id.to_owned())
             .collect::<Vec<_>>();
         let body = trimmed.to_owned();
-        if body == "/clear" {
+        if body == "/clear" && self.pending_images.is_empty() {
             self.messages.clear();
             self.edit.clear();
             self.push_log("执行 /clear");
             return true;
         }
+        let attachments = std::mem::take(&mut self.pending_images);
         let id = self.next_msg_id;
         self.next_msg_id = self.next_msg_id.saturating_add(1);
         self.messages.push(SentMessage {
             id,
             text: body.clone(),
             pills: pills.clone(),
+            attachments: attachments.clone(),
         });
         self.submit_count += 1;
         self.edit.clear();
@@ -492,10 +725,11 @@ impl ComposerState {
         self.popup_active = 0;
         self.popup_dismissed_at = None;
         self.push_log(format!(
-            "已发送第 {} 条消息（{} 字符，{} 个引用）",
+            "已发送第 {} 条消息（{} 字符，{} 个引用，{} 张图片）",
             self.submit_count,
             body.chars().count(),
-            pills.len()
+            pills.len(),
+            attachments.len()
         ));
         true
     }

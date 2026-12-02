@@ -31,8 +31,8 @@ use pigcode_protocol::{
     CheckpointId, CheckpointPhase, NoticeLevel, RunId, ThreadEvent, ThreadEventPayload, ThreadId,
 };
 use rune::{
-    Anim, Color, Easing, El, Icon, LoopSpec, ScrollPos, ScrollSpec, Spring, TextStyle, Tx, col,
-    el, hairline, icon, row, text,
+    Anim, Color, Easing, El, Icon, Image, LoopSpec, ScrollPos, ScrollSpec, Spring, SurfaceFit,
+    TextStyle, Tx, col, el, hairline, icon, row, text,
 };
 use rune_kit::{Markdown, Placement, popover, scrim};
 use rune_kit::syntax::Highlighter;
@@ -160,6 +160,50 @@ pub fn tool_block_key(scope: &str, tool_id: &str) -> String {
 #[must_use]
 pub fn subagent_block_key(scope: &str, tool_id: &str) -> String {
     format!("subagent:{scope}:{tool_id}")
+}
+
+/// Lightweight image descriptor rendered inside a user message bubble.
+struct BubbleImageItem {
+    key: String,
+    title: String,
+    image: Option<Image>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+fn turn_nav_prompt_label(body: &str, attachment_count: usize) -> String {
+    let trimmed = body.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_owned()
+    } else if attachment_count > 0 {
+        format!("{attachment_count} 张图片")
+    } else {
+        String::new()
+    }
+}
+
+fn bubble_images_for_drafts(
+    drafts: &[crate::composer::ComposerImageDraft],
+    state: &DesktopState,
+) -> Vec<BubbleImageItem> {
+    drafts
+        .iter()
+        .map(|draft| {
+            let local_key = format!("local:{}", draft.local_id);
+            let image = state
+                .attachment_images
+                .get(&local_key)
+                .or_else(|| state.composer_image_handles.get(&draft.local_id))
+                .cloned();
+            BubbleImageItem {
+                key: local_key,
+                title: draft.file_name.clone(),
+                image,
+                width: draft.width,
+                height: draft.height,
+            }
+        })
+        .collect()
 }
 
 /// Lightweight user-turn descriptor powering the left-edge Side Turn Navigator (`turn-navigator`).
@@ -745,11 +789,12 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
         for (idx, opt) in pending_msgs.iter().enumerate() {
             let user_key = format!("u-local-{}", opt.id);
             let nav_idx = nav_items.len();
+            let bubble_imgs = bubble_images_for_drafts(&opt.attachments, state);
             nav_items.push(TurnNavItem {
                 scope: "pending".into(),
                 turn_key: user_key.clone(),
                 user_key: user_key.clone(),
-                user_prompt: opt.text.clone(),
+                user_prompt: turn_nav_prompt_label(&opt.text, opt.attachments.len()),
                 assistant_preview: "正在回复…".into(),
             });
             column = column.child(render_user_turn(
@@ -757,6 +802,7 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
                 Some(nav_idx),
                 &opt.text,
                 &[],
+                &bubble_imgs,
                 if idx == 0 { 12.0 } else { 32.0 },
                 format_menu_timestamp_ms(opt.created_at_ms),
                 None,
@@ -797,11 +843,12 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
             for (idx, opt) in pending_unmatched.iter().enumerate() {
                 let user_key = format!("u-local-{}", opt.id);
                 let nav_idx = nav_items.len();
+                let bubble_imgs = bubble_images_for_drafts(&opt.attachments, state);
                 nav_items.push(TurnNavItem {
                     scope: thread_scope.to_owned(),
                     turn_key: user_key.clone(),
                     user_key: user_key.clone(),
-                    user_prompt: opt.text.clone(),
+                    user_prompt: turn_nav_prompt_label(&opt.text, opt.attachments.len()),
                     assistant_preview: if state.is_active_thread_running() {
                         "正在回复…".into()
                     } else {
@@ -813,6 +860,7 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
                     Some(nav_idx),
                     &opt.text,
                     &[],
+                    &bubble_imgs,
                     if idx == 0 { 12.0 } else { 32.0 },
                     format_menu_timestamp_ms(opt.created_at_ms),
                     None,
@@ -913,11 +961,12 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
         };
         let user_key = format!("u-local-{}", opt.id);
         let nav_idx = nav_items.len();
+        let bubble_imgs = bubble_images_for_drafts(&opt.attachments, state);
         nav_items.push(TurnNavItem {
             scope: thread_scope.to_owned(),
             turn_key: user_key.clone(),
             user_key: user_key.clone(),
-            user_prompt: opt.text.clone(),
+            user_prompt: turn_nav_prompt_label(&opt.text, opt.attachments.len()),
             assistant_preview: if state.is_active_thread_running() {
                 "正在回复…".into()
             } else {
@@ -929,6 +978,7 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
             Some(nav_idx),
             &opt.text,
             &[],
+            &bubble_imgs,
             pt,
             format_menu_timestamp_ms(opt.created_at_ms),
             None,
@@ -992,11 +1042,12 @@ fn build_sample_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnN
     for msg in state.composer.messages.iter().skip(1) {
         let user_key = format!("u-local-{}", msg.id);
         let nav_idx = nav_items.len();
+        let bubble_imgs = bubble_images_for_drafts(&msg.attachments, state);
         nav_items.push(TurnNavItem {
             scope: scope.to_owned(),
             turn_key: user_key.clone(),
             user_key: user_key.clone(),
-            user_prompt: msg.text.clone(),
+            user_prompt: turn_nav_prompt_label(&msg.text, msg.attachments.len()),
             assistant_preview: "暂无回复".into(),
         });
         column = column.child(render_user_turn(
@@ -1004,6 +1055,7 @@ fn build_sample_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnN
             Some(nav_idx),
             &msg.text,
             &msg.pills,
+            &bubble_imgs,
             32.0,
             "今天, 10:05".into(),
             None,
@@ -1051,6 +1103,7 @@ pub fn sample_showcase_timeline() -> ThreadTimeline {
         "2026-12-01T10:00:00Z",
         ThreadEventPayload::MessageUser {
             text: "检查 README 是否需要更新，并核对协议超时与重试配置".into(),
+            attachments: Vec::new(),
         },
     );
     push(
@@ -1340,6 +1393,7 @@ pub fn build_client() -> Result<Client, ProtocolError> {
         "2026-12-01T10:02:00Z",
         ThreadEventPayload::MessageUser {
             text: "执行全量工作区测试与静态检查，确认没有回归".into(),
+            attachments: Vec::new(),
         },
     );
     push(
@@ -1605,25 +1659,49 @@ fn append_projected_turn(
     state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
-    let has_user = turn.user_text.is_some();
+    let has_user = turn.has_user_message();
 
     // 1. User prompt bubble mounted DIRECTLY under `thread-transcript-column` (NEVER wrapped inside
     //    `turn-{key}`), adopting `u-local-{id}` when matched to an optimistic send so its full
     //    Rune `NodeId` and `bubble.local` remain 100% invariant across `PendingThread` ->
     //    `ThreadCreated` -> `MessageUser` -> `RunStarted` mid-flight poll echoes.
-    if let Some(body) = turn.user_text.as_deref() {
-        let matched_local_id = turn.user_seq.and_then(|seq| {
+    if has_user {
+        let body = turn.user_text.as_deref().unwrap_or("");
+        let matched_opt = turn.user_seq.and_then(|seq| {
             state
                 .pending_live_sends
                 .iter()
                 .find(|o| o.thread_id.as_deref() == Some(scope) && o.matched_seq == Some(seq))
-                .map(|o| o.id)
         });
+        let matched_local_id = matched_opt.map(|o| o.id);
         let user_key = match (matched_local_id, turn.user_seq) {
             (Some(local_id), _) => format!("u-local-{local_id}"),
             (None, Some(seq)) => format!("turn-user-{seq}"),
             (None, None) => format!("turn-user-{}", turn.key),
         };
+        let bubble_imgs: Vec<BubbleImageItem> = turn
+            .user_attachments
+            .iter()
+            .enumerate()
+            .map(|(idx, att)| {
+                let image = state
+                    .attachment_images
+                    .get(&att.id.0)
+                    .cloned()
+                    .or_else(|| {
+                        matched_opt
+                            .and_then(|o| o.attachments.get(idx))
+                            .and_then(|d| state.composer_image_handles.get(&d.local_id).cloned())
+                    });
+                BubbleImageItem {
+                    key: att.id.0.clone(),
+                    title: att.file_name.clone(),
+                    image,
+                    width: att.width,
+                    height: att.height,
+                }
+            })
+            .collect();
         let assistant_preview = turn
             .answer
             .as_ref()
@@ -1641,7 +1719,7 @@ fn append_projected_turn(
             scope: scope.to_owned(),
             turn_key: turn.key.clone(),
             user_key: user_key.clone(),
-            user_prompt: body.to_owned(),
+            user_prompt: turn_nav_prompt_label(body, turn.user_attachments.len()),
             assistant_preview,
         });
         let pt = if is_first_turn { 12.0 } else { 32.0 };
@@ -1656,6 +1734,7 @@ fn append_projected_turn(
             Some(nav_idx),
             body,
             &[],
+            &bubble_imgs,
             pt,
             timestamp_label,
             baseline_cp,
@@ -3198,6 +3277,7 @@ fn render_user_turn(
     nav_idx: Option<usize>,
     body: &str,
     pills: &[String],
+    images: &[BubbleImageItem],
     pt: f32,
     timestamp_label: String,
     checkpoint_id: Option<String>,
@@ -3292,6 +3372,7 @@ fn render_user_turn(
     let mut bubble = col()
         .key("bubble")
         .max_w(BUBBLE_MAX)
+        .min_w(48.0)
         .shrink()
         .px(12.0)
         .py(8.0)
@@ -3307,8 +3388,71 @@ fn render_user_turn(
                 timestamp_label: ts_for_rclick.clone(),
                 checkpoint_id: cp_for_rclick.clone(),
             });
-        })
-        .child(
+        });
+
+    if !images.is_empty() {
+        let single = images.len() == 1;
+        let mut grid = row().gap(6.0).flex_wrap();
+        for item in images {
+            let (tile_w, tile_h) = if single {
+                let nat = item
+                    .image
+                    .as_ref()
+                    .and_then(|img| {
+                        img.intrinsic_size()
+                            .or_else(|| img.size().map(|[w, h]| [w as f32, h as f32]))
+                    })
+                    .or_else(|| Some([item.width? as f32, item.height? as f32]));
+                if let Some([nw, nh]) = nat
+                    && nw > 0.0
+                    && nh > 0.0
+                {
+                    let scale = (180.0 / nw).min(132.0 / nh).min(1.0);
+                    ((nw * scale).clamp(72.0, 180.0), (nh * scale).clamp(56.0, 132.0))
+                } else {
+                    (160.0, 112.0)
+                }
+            } else {
+                (84.0, 84.0)
+            };
+
+            let mut tile = el()
+                .key(format!("user-bubble-img-{}", item.key))
+                .size(tile_w, tile_h)
+                .radius(8.0)
+                .fill(t.field_bg)
+                .border(0.5, t.hairline)
+                .clip_rounded(8.0);
+
+            if let Some(img) = item.image.as_ref().filter(|i| i.is_ready()).cloned() {
+                let title = item.title.clone();
+                let open_img = img.clone();
+                tile = tile
+                    .role("button")
+                    .label(format!("查看大图 {}", item.title))
+                    .help(item.title.clone())
+                    .help_above()
+                    .cursor(t.interactive_cursor())
+                    .on_press(move |s: &mut DesktopState| {
+                        s.open_image_lightbox(title.clone(), open_img.clone());
+                    })
+                    .child(
+                        el().w_full()
+                            .h_full()
+                            .pixels_fit(img.pixels(), SurfaceFit::Fill),
+                    );
+            } else {
+                tile = tile.center().child(
+                    icon(&icons::FILE_IMAGE, if single { 20.0 } else { 16.0 }).color(t.text_muted),
+                );
+            }
+            grid = grid.child(tile);
+        }
+        bubble = bubble.child(grid);
+    }
+
+    if !body.trim().is_empty() {
+        bubble = bubble.child(
             text(body.to_owned())
                 .font(user_message_text_style(t))
                 .color(t.text_primary)
@@ -3317,6 +3461,7 @@ fn render_user_turn(
                 .selection_color(t.selection_bg)
                 .copy_breaks(2, 2),
         );
+    }
 
     if !pills.is_empty() {
         let mut pill_row = row().gap(6.0).flex_wrap();

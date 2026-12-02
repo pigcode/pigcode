@@ -481,6 +481,7 @@ fn configure_wave7_work_shell_scene(s: &mut DesktopState) {
         "2026-12-01T10:15:00Z",
         ThreadEventPayload::MessageUser {
             text: "检查项目离线构建并核对失败命令的单卡输出与退出码".into(),
+            attachments: Vec::new(),
         },
     );
     push(
@@ -666,6 +667,7 @@ fn configure_wave7_user_menu_tooltip_scene(s: &mut DesktopState) {
         "2026-12-01T10:02:00Z",
         ThreadEventPayload::MessageUser {
             text: prompt.into(),
+            attachments: Vec::new(),
         },
     );
     push(
@@ -798,6 +800,7 @@ fn configure_wave8_streaming_scene(s: &mut DesktopState, show_command_preview: b
         &started_ts,
         ThreadEventPayload::MessageUser {
             text: "帮我分析一下当前项目".into(),
+            attachments: Vec::new(),
         },
     );
     push(
@@ -962,6 +965,7 @@ fn configure_wave8_clean_bubble_scene(s: &mut DesktopState) {
         "2026-12-01T10:00:00Z",
         ThreadEventPayload::MessageUser {
             text: "帮我分析一下当前项目".into(),
+            attachments: Vec::new(),
         },
     );
     push(
@@ -1089,6 +1093,7 @@ fn configure_wave9_markdown_scene(s: &mut DesktopState) {
         "2026-12-02T09:00:00Z",
         ThreadEventPayload::MessageUser {
             text: "总结桌面端 Markdown 排版、语法高亮与字体打包方案".into(),
+            attachments: Vec::new(),
         },
     );
     push(
@@ -1236,6 +1241,7 @@ fn configure_wave10_alignment_scene(s: &mut DesktopState, expand_showcase_items:
         "2026-12-02T10:00:00Z",
         ThreadEventPayload::MessageUser {
             text: "对齐全端表面色、活动标签填充、折叠思考与 Markdown 样式".into(),
+            attachments: Vec::new(),
         },
     );
     push(
@@ -1501,11 +1507,13 @@ fn configure_wave13_nav_docked_scene(s: &mut DesktopState) {
         id: 2,
         text: "顺便检查下工作台最后标签页关闭后的面板状态".into(),
         pills: Vec::new(),
+        attachments: Vec::new(),
     });
     s.composer.messages.push(crate::composer::SentMessage {
         id: 3,
         text: "把新标签页启动器的网格间距再收紧一点".into(),
         pills: Vec::new(),
+        attachments: Vec::new(),
     });
     s.bookmarked_turns
         .insert(("th_showcase".into(), "run:run_sample_1".into()));
@@ -1720,6 +1728,306 @@ fn scene_wave15_schedules_dark(s: &mut DesktopState) {
     configure_wave15_schedules_scene(s);
 }
 
+/// Synthesizes a crisp, deterministic monochrome/accent UI mockup PNG via `ClipboardImage::from_rgba`
+/// so Wave 16 snapshots and tests render real, high-contrast decoded images without external fixtures.
+fn make_demo_ui_png(width: u32, height: u32, variant: u8) -> Arc<[u8]> {
+    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    let (bg, panel, border, accent, bar) = match variant {
+        0 => (
+            [246, 246, 247, 255],
+            [255, 255, 255, 255],
+            [218, 220, 224, 255],
+            [28, 29, 32, 255],
+            [92, 134, 214, 255],
+        ),
+        1 => (
+            [24, 25, 28, 255],
+            [36, 38, 43, 255],
+            [62, 65, 72, 255],
+            [236, 238, 242, 255],
+            [74, 178, 128, 255],
+        ),
+        2 => (
+            [30, 31, 34, 255],
+            [42, 44, 49, 255],
+            [72, 74, 80, 255],
+            [220, 172, 92, 255],
+            [118, 152, 230, 255],
+        ),
+        _ => (
+            [242, 243, 246, 255],
+            [252, 252, 253, 255],
+            [208, 211, 216, 255],
+            [56, 59, 66, 255],
+            [184, 92, 92, 255],
+        ),
+    };
+    let set_px = |buf: &mut [u8], x: u32, y: u32, c: [u8; 4]| {
+        if x < width && y < height {
+            let i = ((y * width + x) as usize) * 4;
+            buf[i..i + 4].copy_from_slice(&c);
+        }
+    };
+    for y in 0..height {
+        for x in 0..width {
+            set_px(&mut rgba, x, y, bg);
+        }
+    }
+    let pad = (width.min(height) / 14).max(6);
+    let top_h = (height / 8).max(16);
+    let side_w = (width / 4).max(28);
+    // Top window chrome bar
+    for y in pad..(pad + top_h).min(height - pad) {
+        for x in pad..(width - pad) {
+            set_px(&mut rgba, x, y, panel);
+        }
+    }
+    // Left sidebar card + main content panel
+    let body_top = (pad + top_h + 6).min(height - pad);
+    for y in body_top..(height - pad) {
+        for x in pad..(width - pad) {
+            let is_border = x == pad
+                || x + 1 == width - pad
+                || y == body_top
+                || y + 1 == height - pad
+                || x == pad + side_w;
+            set_px(&mut rgba, x, y, if is_border { border } else { panel });
+        }
+    }
+    // Sidebar placeholder rows & main content bars
+    let mut ry = body_top + 14;
+    for row_i in 0..5u32 {
+        let bar_h = 8u32.min(height.saturating_sub(ry + pad));
+        if bar_h < 3 {
+            break;
+        }
+        let col = if row_i == 1 { bar } else { border };
+        for y in ry..(ry + bar_h) {
+            for x in (pad + 10)..(pad + side_w - 10).min(width - pad) {
+                set_px(&mut rgba, x, y, col);
+            }
+        }
+        let content_x0 = pad + side_w + 16;
+        let span = ((width.saturating_sub(content_x0 + pad + 12)) * (5 - (row_i % 3))) / 5;
+        let main_col = if row_i == 0 {
+            accent
+        } else if row_i == 2 {
+            bar
+        } else {
+            border
+        };
+        for y in ry..(ry + bar_h + 2).min(height - pad - 4) {
+            for x in content_x0..(content_x0 + span).min(width - pad - 4) {
+                set_px(&mut rgba, x, y, main_col);
+            }
+        }
+        ry += 24;
+    }
+    let img = rune::ClipboardImage::from_rgba(width, height, &rgba)
+        .expect("demo UI mockup PNG must encode cleanly");
+    Arc::from(img.png())
+}
+
+fn configure_wave16_attachments_scene(s: &mut DesktopState, open_lightbox: bool) {
+    use pigcode_protocol::{
+        AttachmentId, HostEvent, HostId, ImageAttachmentRef, RunId, ThreadEvent,
+        ThreadEventPayload, ThreadId, ThreadStatus,
+    };
+
+    let scope = "th_wave16_attach";
+    let tid = ThreadId(scope.into());
+    let host_id_str = s.selected_host_id.clone();
+    let host_id = HostId(host_id_str.clone());
+
+    let png_spec = make_demo_ui_png(480, 320, 0);
+    let png_dark = make_demo_ui_png(280, 220, 1);
+    let png_term = make_demo_ui_png(280, 220, 2);
+    let png_draft_1 = make_demo_ui_png(240, 180, 3);
+    let png_draft_2 = make_demo_ui_png(240, 180, 1);
+
+    let att_spec = ImageAttachmentRef {
+        id: AttachmentId("att_w16_spec".into()),
+        mime_type: "image/png".into(),
+        file_name: "ui-layout-spec.png".into(),
+        size_bytes: png_spec.len() as u64,
+        width: Some(480),
+        height: Some(320),
+    };
+    let att_dark = ImageAttachmentRef {
+        id: AttachmentId("att_w16_dark".into()),
+        mime_type: "image/png".into(),
+        file_name: "dark-palette.png".into(),
+        size_bytes: png_dark.len() as u64,
+        width: Some(280),
+        height: Some(220),
+    };
+    let att_term = ImageAttachmentRef {
+        id: AttachmentId("att_w16_term".into()),
+        mime_type: "image/png".into(),
+        file_name: "terminal-grid.png".into(),
+        size_bytes: png_term.len() as u64,
+        width: Some(280),
+        height: Some(220),
+    };
+
+    let img_spec = s.cache_canonical_attachment_bytes(&att_spec.id.0, Arc::clone(&png_spec));
+    let img_dark = s.cache_canonical_attachment_bytes(&att_dark.id.0, Arc::clone(&png_dark));
+    let img_term = s.cache_canonical_attachment_bytes(&att_term.id.0, Arc::clone(&png_term));
+
+    let mut seq = 0u64;
+    let mut push = |run_id: &str, ts: &str, payload: ThreadEventPayload| {
+        seq += 1;
+        s.store.apply_event_for_host(
+            &host_id,
+            HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq,
+                    thread_id: tid.clone(),
+                    run_id: Some(RunId(run_id.into())),
+                    created_at: ts.into(),
+                    payload,
+                },
+            },
+        );
+    };
+
+    // Turn 1: User prompt + single crisp attached screenshot.
+    push(
+        "run_w16_1",
+        "2026-12-02T11:00:00Z",
+        ThreadEventPayload::MessageUser {
+            text: "帮我核对这张桌面工作台布局草图，确认顶部栏与右侧面板的边距是否符合 RFC 04".into(),
+            attachments: vec![att_spec.clone()],
+        },
+    );
+    push(
+        "run_w16_1",
+        "2026-12-02T11:00:00Z",
+        ThreadEventPayload::RunStarted {
+            agent_id: Some("claude".into()),
+            instance_id: Some("claude".into()),
+            model_id: Some("claude-sonnet-4-5".into()),
+        },
+    );
+    push(
+        "run_w16_1",
+        "2026-12-02T11:00:06Z",
+        ThreadEventPayload::MessageAssistant {
+            text: "已核对 `ui-layout-spec.png`：\n\n- 顶部磨砂标题栏高度 `40px` 与外环 `6px` 边距符合 RFC 04；\n- 内容区统一圆角 `12px` + `0.5px` 发丝线无投影，层级清晰。".into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "run_w16_1",
+        "2026-12-02T11:00:06Z",
+        ThreadEventPayload::RunCompleted {
+            checkpoint_id: None,
+        },
+    );
+
+    // Turn 2: Pure-image message (empty text + 2 thumbnails -> 84x84 wrapped tiles + `2 张图片` Turn Navigator fallback).
+    push(
+        "run_w16_2",
+        "2026-12-02T11:02:00Z",
+        ThreadEventPayload::MessageUser {
+            text: String::new(),
+            attachments: vec![att_dark, att_term],
+        },
+    );
+    push(
+        "run_w16_2",
+        "2026-12-02T11:02:00Z",
+        ThreadEventPayload::RunStarted {
+            agent_id: Some("claude".into()),
+            instance_id: Some("claude".into()),
+            model_id: Some("claude-sonnet-4-5".into()),
+        },
+    );
+    push(
+        "run_w16_2",
+        "2026-12-02T11:02:04Z",
+        ThreadEventPayload::MessageAssistant {
+            text: "收到两张暗色主题对比截图，终端网格字符间距与发丝线对比度均已对齐。".into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "run_w16_2",
+        "2026-12-02T11:02:04Z",
+        ThreadEventPayload::RunCompleted {
+            checkpoint_id: None,
+        },
+    );
+
+    s.live_mode = true;
+    s.threads.insert(
+        0,
+        crate::state::ThreadDisplay {
+            id: scope.into(),
+            project_id: "proj_pigcode".into(),
+            host_id: host_id_str,
+            title: "核对桌面端布局草图与图片附件".into(),
+            subtitle: "已核对 ui-layout-spec.png 与暗色对比截图".into(),
+            time_label: "刚刚".into(),
+            agent_id: "claude".into(),
+            instance_id: Some("claude".into()),
+            agent_name: "Claude Code".into(),
+            worktree_id: None,
+            worktree_branch: Some("main".into()),
+            status: ThreadStatus::Idle,
+            pinned: false,
+            archived: false,
+            unread: false,
+            updated_rank: 0,
+        },
+    );
+    s.home_view = HomeView::Thread(scope.into());
+    s.sidebar_open = true;
+    s.workbench.open = false;
+    s.workbench.maximized = false;
+    s.terminal_drawer_open = false;
+    s.thread_details_open = false;
+    s.thread_details_popover_open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.transcript_stick_bottom = false;
+    s.transcript_follow_bottom = false;
+
+    // Stage 2 pending images in the composer preview strip with × remove buttons.
+    assert!(s.attach_image_bytes("diff-baseline.png".into(), png_draft_1));
+    assert!(s.attach_image_bytes("pasted-image.png".into(), png_draft_2));
+    s.composer.edit.replace_text("再帮我看看这两张新截的 Diff 对比图");
+    s.composer.edit.focused = false;
+    s.composer.sync_after_change();
+
+    // Synchronously wait for every decoded handle so headless `--snap` paints crisp pixels on frame 1.
+    let _ = img_spec.wait().ok();
+    let _ = img_dark.wait().ok();
+    let _ = img_term.wait().ok();
+    for img in s.composer_image_handles.values() {
+        let _ = img.wait().ok();
+    }
+
+    if open_lightbox {
+        s.window_size = [1440.0, 920.0];
+        s.open_image_lightbox(att_spec.file_name, img_spec);
+    }
+}
+
+fn scene_wave16_attachments_composer_bubble_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave16_attachments_scene(s, false);
+}
+
+fn scene_wave16_attachments_composer_bubble_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave16_attachments_scene(s, false);
+}
+
+fn scene_wave16_attachments_lightbox_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave16_attachments_scene(s, true);
+}
+
 fn main() {
     let is_snap_mode = std::env::args().any(|arg| arg == "--snap");
     rune::text::set_face_weights(ui::theme::BUNDLED_FACE_WEIGHTS);
@@ -1841,9 +2149,22 @@ fn main() {
         ),
         ("wave15-schedules-light", scene_wave15_schedules_light),
         ("wave15-schedules-dark", scene_wave15_schedules_dark),
+        (
+            "wave16-attachments-composer-bubble-light",
+            scene_wave16_attachments_composer_bubble_light,
+        ),
+        (
+            "wave16-attachments-composer-bubble-dark",
+            scene_wave16_attachments_composer_bubble_dark,
+        ),
+        (
+            "wave16-attachments-lightbox-dark",
+            scene_wave16_attachments_lightbox_dark,
+        ),
     ];
-    spec.poll = Some(|s: &mut DesktopState, _now, tx| {
+    spec.poll = Some(|s: &mut DesktopState, now, tx| {
         let mut changed = s.poll_runtime();
+        changed |= s.poll_image_lightbox(now, tx);
         changed |= s.sync_runtime_font_families(tx);
         changed |= s.drain_pending_transcript_scroll(tx);
         changed |= s.try_drain_pending_diff_scroll(tx);
@@ -1881,6 +2202,7 @@ fn main() {
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wh.wake());
             s.wake_cb = Some(Arc::clone(&wake_cb));
             s.workbench.files.attach_wake_cb(Arc::clone(&wake_cb));
+            s.attach_attachment_wake_cb(Arc::clone(&wake_cb));
             if !is_snap_mode {
                 let bridge = HostBridge::start_default(Arc::clone(&wake_cb));
                 s.attach_host_bridge(bridge);
@@ -4046,6 +4368,7 @@ mod tests {
                     1,
                     ThreadEventPayload::MessageUser {
                         text: "第一轮问题".into(),
+                        attachments: Vec::new(),
                     },
                 ),
                 mk(
@@ -4086,6 +4409,7 @@ mod tests {
                     6,
                     ThreadEventPayload::MessageUser {
                         text: "第二轮问题".into(),
+                        attachments: Vec::new(),
                     },
                 ),
                 mk(
@@ -4195,6 +4519,7 @@ mod tests {
                 "2026-12-01T10:00:00Z",
                 ThreadEventPayload::MessageUser {
                     text: "多波次检查并汇报结果".into(),
+                    attachments: Vec::new(),
                 },
             );
             push(
@@ -5148,6 +5473,7 @@ mod tests {
                 "2026-12-01T10:00:00Z",
                 ThreadEventPayload::MessageUser {
                     text: "上一轮问题".into(),
+                    attachments: Vec::new(),
                 },
             );
             push_ev(
@@ -5274,6 +5600,7 @@ mod tests {
                 "2026-12-01T10:01:00Z",
                 ThreadEventPayload::MessageUser {
                     text: "检查 active thread 飞入动画".into(),
+                    attachments: Vec::new(),
                 },
             );
             push_ev(
@@ -5428,6 +5755,7 @@ mod tests {
                 "2026-12-01T10:02:00Z",
                 ThreadEventPayload::MessageUser {
                     text: "帮我分析一下当前项目".into(),
+                    attachments: Vec::new(),
                 },
             );
             push_ev(
@@ -5720,6 +6048,7 @@ mod tests {
                     1,
                     ThreadEventPayload::MessageUser {
                         text: "帮我分析一下当前项目".into(),
+                        attachments: Vec::new(),
                     },
                 ),
                 (
@@ -6313,6 +6642,7 @@ mod tests {
                     created_at: "2026-12-02T09:10:00Z".into(),
                     payload: pigcode_protocol::ThreadEventPayload::MessageUser {
                         text: "检查独立思考流式行".into(),
+                        attachments: Vec::new(),
                     },
                 },
             },
@@ -7116,6 +7446,7 @@ mod tests {
             id: 2,
             text: "第三个问题：检查导航预览".into(),
             pills: Vec::new(),
+            attachments: Vec::new(),
         });
         let mut rt = Runtime::new(s, view, (1440.0, 920.0), Env::new(false, 2.0));
         let dt = 1.0 / 60.0;
@@ -8738,5 +9069,372 @@ new file mode 100644
         );
 
         drop(fs::remove_dir_all(&profile_dir));
+    }
+
+    #[test]
+    fn m2_wave16_composer_image_paste_drop_validation_and_pure_image_submit() {
+        use pigcode_protocol::{DESKTOP_MAX_IMAGE_BYTES, MAX_MESSAGE_ATTACHMENTS};
+        use rune::{ClipboardContent, ClipboardImage};
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("pigcode_wave16_drop_{nonce}"));
+        fs::create_dir_all(&tmp_dir).expect("create drop tmp dir");
+
+        let valid_png = make_demo_ui_png(64, 48, 0);
+        let valid_png_path = tmp_dir.join("dropped-screenshot.png");
+        fs::write(&valid_png_path, &valid_png).unwrap();
+        let invalid_txt_path = tmp_dir.join("notes.txt");
+        fs::write(&invalid_txt_path, b"not an image at all").unwrap();
+        let oversized_path = tmp_dir.join("too-big.png");
+        let mut oversized = valid_png.to_vec();
+        oversized.resize(DESKTOP_MAX_IMAGE_BYTES + 128, 0);
+        fs::write(&oversized_path, &oversized).unwrap();
+
+        let mut state = DesktopState {
+            home_view: HomeView::Thread("th_showcase".into()),
+            terminal_drawer_open: false,
+            approval_decision: crate::state::ApprovalDecision::AllowedOnce,
+            ..DesktopState::default()
+        };
+        state.workbench.open = false;
+
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(state, view, (1440.0, 920.0), env);
+        rt.frame(0.0);
+
+        // 1. Focus composer and paste a real `ClipboardImage` via Rune `rt.paste_content` ->
+        // triggers `TextArea::on_input_paste`, stages PNG, expands composer, mounts preview strip!
+        let (cx, cy) = rt.find("composer_input").expect("composer_input");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+
+        let clip_img = ClipboardImage::from_png(Arc::clone(&valid_png)).expect("valid clip png");
+        rt.paste_content(ClipboardContent::new("").with_image(clip_img));
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer.pending_images.len(), 1);
+        assert_eq!(
+            rt.state.composer.pending_images[0].file_name,
+            "pasted-image.png"
+        );
+        assert_eq!(rt.state.composer.pending_images[0].mime_type, "image/png");
+        assert_eq!(rt.state.composer.pending_images[0].width, Some(64));
+        assert_eq!(rt.state.composer.pending_images[0].height, Some(48));
+        assert!(rt.state.composer.has_content());
+        assert!(rt.state.composer.is_expanded(false));
+        assert!(rt.find("composer-attachments-strip").is_some());
+        assert!(rt.find("composer-image-btn").is_some());
+        assert!(rt.find("composer-send-btn").is_some());
+
+        // 1b. Unfocused window-root `on_paste_content` also attaches clipboard images seamlessly!
+        let (hdr_x, hdr_y) = rt.find("thread-header").expect("thread header");
+        rt.pointer_down(hdr_x, hdr_y);
+        rt.pointer_up(hdr_x, hdr_y);
+        rt.frame(0.0);
+        let clip_img_unfocused =
+            ClipboardImage::from_png(Arc::clone(&valid_png)).expect("valid clip png");
+        rt.paste_content(ClipboardContent::new("").with_image(clip_img_unfocused));
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer.pending_images.len(), 2);
+        rt.update(|s, _| {
+            let id = s.composer.pending_images[1].local_id;
+            s.remove_composer_image(id);
+        });
+        rt.frame(0.0);
+        rt.frame(0.35);
+        // Re-focus composer for plain-text paste check.
+        let (cx2, cy2) = rt.find("composer_input").expect("composer_input");
+        rt.pointer_down(cx2, cy2);
+        rt.pointer_up(cx2, cy2);
+        rt.frame(0.0);
+
+        // 2. Plain-text paste must NOT be consumed by image paste hook (M0 text paste untouched).
+        rt.paste_content(ClipboardContent::new("普通中文粘贴"));
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer.edit.text, "普通中文粘贴");
+        assert_eq!(rt.state.composer.pending_images.len(), 1);
+
+        // Clear text so we can test drop + pure-image submit cleanly.
+        rt.update(|s, _| {
+            s.composer.edit.clear();
+            s.composer.sync_after_change();
+        });
+        rt.frame(0.0);
+
+        // 3. Real `rt.drop_files` onto `home-main-column` / `composer_box`:
+        let (bx, by) = rt.find("composer_box").expect("composer_box");
+        rt.drop_files(vec![valid_png_path.clone()], Some((bx, by)));
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer.pending_images.len(), 2);
+        assert_eq!(
+            rt.state.composer.pending_images[1].file_name,
+            "dropped-screenshot.png"
+        );
+
+        // Invalid non-image file is rejected with toast and never added.
+        rt.drop_files(vec![invalid_txt_path], Some((bx, by)));
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer.pending_images.len(), 2);
+        assert_eq!(
+            rt.state.toast_message.as_deref(),
+            Some("仅支持 PNG、JPEG、WebP 或 GIF 图片")
+        );
+
+        // Oversized (> 10 MiB) file is rejected with toast and never added.
+        rt.drop_files(vec![oversized_path], Some((bx, by)));
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer.pending_images.len(), 2);
+        assert_eq!(
+            rt.state.toast_message.as_deref(),
+            Some("图片超过 10 MB 大小限制")
+        );
+
+        // > 6 images limit rejected with exact Chinese toast.
+        rt.update(|s, _| {
+            for idx in 0..(MAX_MESSAGE_ATTACHMENTS - 2) {
+                assert!(s.attach_image_bytes(format!("extra-{idx}.png"), Arc::clone(&valid_png)));
+            }
+            assert_eq!(s.composer.pending_images.len(), MAX_MESSAGE_ATTACHMENTS);
+            assert!(!s.attach_image_bytes("seventh.png".into(), Arc::clone(&valid_png)));
+        });
+        assert_eq!(
+            rt.state.composer.pending_images.len(),
+            MAX_MESSAGE_ATTACHMENTS
+        );
+        assert_eq!(
+            rt.state.toast_message.as_deref(),
+            Some("单条消息最多附加 6 张图片")
+        );
+
+        // 4. Clicking `composer-img-remove-{id}` removes that draft without opening lightbox.
+        let remove_id = rt.state.composer.pending_images[0].local_id;
+        rt.frame(0.0);
+        let (rx, ry) = rt
+            .find(&format!("composer-img-remove-{remove_id}"))
+            .expect("thumbnail remove button");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.composer.pending_images.len(),
+            MAX_MESSAGE_ATTACHMENTS - 1
+        );
+        assert!(
+            rt.state.image_lightbox.is_none(),
+            "clicking × remove must not open lightbox"
+        );
+
+        // 5. Pure-image submit (empty text + staged image) via Send button renders bubble thumbnail!
+        rt.update(|s, _| {
+            s.composer.pending_images.truncate(1);
+            s.composer.edit.clear();
+            for img in s.composer_image_handles.values() {
+                let _ = img.wait().ok();
+            }
+        });
+        rt.frame(0.0);
+        rt.frame(0.35);
+        let only_id = rt.state.composer.pending_images[0].local_id;
+        assert!(rt.state.composer.edit.text.is_empty());
+        assert!(rt.state.composer.has_content());
+        let (sx, sy) = rt.find("composer-send-btn").expect("send button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        rt.frame(0.2);
+        assert!(rt.state.composer.pending_images.is_empty());
+        assert_eq!(
+            rt.state.composer.messages.last().map(|m| m.attachments.len()),
+            Some(1)
+        );
+        assert!(rt.find(&format!("user-bubble-img-local:{only_id}")).is_some());
+
+        drop(fs::remove_dir_all(&tmp_dir));
+    }
+
+    #[test]
+    fn m2_wave16_live_host_image_upload_read_and_bubble_lightbox() {
+        use pigcode_host::{HostConfig, HostStartOptions};
+        use pigcode_protocol::PermissionMode;
+        use rune::{ClipboardContent, ClipboardImage};
+
+        let profile_dir = tempfile::tempdir().expect("temp profile dir");
+        let repo_dir = init_temp_git_repo();
+
+        let mut cfg = HostConfig::local_default();
+        cfg.profile_dir = profile_dir.path().to_path_buf();
+        cfg.runtime = "desktop".into();
+        cfg.display_name = "Wave16 Mac".into();
+        cfg.lan_port = None;
+
+        let mut opts = HostStartOptions::new(cfg);
+        opts.lan_config_override = Some(None);
+        opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
+
+        let bridge = HostBridge::start_with_options(opts, Arc::new(|| {}));
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::new_live(), view, (1440.0, 920.0), env);
+        rt.update(|s, _| {
+            s.workbench.open = false;
+            s.terminal_drawer_open = false;
+            s.attach_host_bridge(bridge);
+        });
+        rt.frame(0.0);
+
+        // 1. Hydrate local host + mock adapter + add temp project.
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.local_host_id.is_some()
+                    && s.composer_agent_options()
+                        .iter()
+                        .any(|a| a.id == "mock-e2e" && a.available)
+            }),
+            "local host and mock adapter must hydrate"
+        );
+        let repo_path_str = repo_dir.path().to_string_lossy().into_owned();
+        rt.update(|s, _| s.add_project_path(repo_path_str, Some("img-e2e-repo".into())));
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.projects.iter().any(|p| p.name == "img-e2e-repo")
+            }),
+            "project must appear in sidebar"
+        );
+
+        // 2. On New Thread, paste a PNG image (pure-image message, empty text!) and submit ->
+        // uploads via `attachment.upload`, creates thread via `thread.create` with `attachmentIds`.
+        let demo_png = make_demo_ui_png(96, 64, 1);
+        rt.update(|s, tx| {
+            s.open_new_thread(tx);
+            s.selected_instance_id = Some("mock-e2e".into());
+            s.selected_model_id = Some("mock-model".into());
+            s.selected_permission_mode = PermissionMode::FullAccess;
+            let clip_img = ClipboardImage::from_png(Arc::clone(&demo_png)).expect("clip png");
+            assert!(s.handle_composer_paste(&ClipboardContent::new("").with_image(clip_img)));
+            assert!(s.composer.edit.text.is_empty());
+            assert_eq!(s.composer.pending_images.len(), 1);
+            s.submit_composer_tx(tx);
+        });
+
+        // 3. Wait for `ThreadCreated` + `MessageUser` event carrying `ImageAttachmentRef` metadata!
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                let HomeView::Thread(tid) = &s.home_view else {
+                    return false;
+                };
+                s.store
+                    .timeline(&pigcode_protocol::ThreadId(tid.clone()))
+                    .is_some_and(|tl| {
+                        tl.projected_turns()
+                            .iter()
+                            .any(|t| t.user_text.is_none() && t.user_attachments.len() == 1)
+                    })
+            }),
+            "pure-image MessageUser turn with 1 ImageAttachmentRef must arrive from real HostRuntime"
+        );
+
+        let (thread_id, att_id) = {
+            let HomeView::Thread(tid) = &rt.state.home_view else {
+                panic!("expected active thread");
+            };
+            let tl = rt
+                .state
+                .store
+                .timeline(&pigcode_protocol::ThreadId(tid.clone()))
+                .expect("timeline");
+            let turn = tl
+                .projected_turns()
+                .into_iter()
+                .find(|t| !t.user_attachments.is_empty())
+                .expect("turn with attachment");
+            assert!(turn.has_user_message());
+            assert!(turn.user_text.is_none());
+            (
+                pigcode_protocol::ThreadId(tid.clone()),
+                turn.user_attachments[0].id.0.clone(),
+            )
+        };
+
+        // 4. Clear cached image handle and verify real `attachment.read` RPC hydrates thumbnail!
+        rt.update(|s, _| {
+            s.attachment_images.remove(&att_id);
+            s.attachment_bytes.remove(&att_id);
+            s.attachment_read_inflight.remove(&att_id);
+            s.ensure_thread_attachments_loaded(&thread_id);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.attachment_images.contains_key(&att_id)
+            }),
+            "attachment.read RPC must re-hydrate attachment_images cache"
+        );
+        rt.update(|s, _| {
+            if let Some(img) = s.attachment_images.get(&att_id) {
+                let _ = img.wait().ok();
+            }
+            // Add an optimistic 2nd user message so Turn Navigator (`>= 2` turns) mounts
+            // and we can verify Turn 0's `"1 张图片"` preview card fallback directly in the UI tree!
+            s.pending_live_sends.push(crate::state::OptimisticUserMessage {
+                id: 999,
+                thread_id: Some(thread_id.0.clone()),
+                text: "顺便帮我确认按钮圆角".into(),
+                attachments: Vec::new(),
+                baseline_seq: 1000,
+                matched_seq: None,
+                created_at_ms: chrono::Utc::now().timestamp_millis(),
+            });
+            s.transcript_stick_bottom = false;
+            s.transcript_follow_bottom = false;
+            s.force_turn_nav_preview_idx = Some(0);
+        });
+        rt.frame(0.0);
+        rt.frame(0.15);
+
+        // Verify Turn Navigator fallback displays `"1 张图片"` on pure-image turn!
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|txt| txt.contains("1 张图片"))),
+            "Turn Navigator preview must show `1 张图片` fallback for pure-image turn"
+        );
+
+        // 5. Click user bubble thumbnail -> opens full-window zoomable `rune_kit::Preview` lightbox!
+        let bubble_img_key = format!("user-bubble-img-{att_id}");
+        let (ix, iy) = rt.find(&bubble_img_key).expect("bubble thumbnail element");
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(0.0);
+        assert!(rt.state.image_lightbox.is_some());
+        assert!(rt.find("image-lightbox-scrim").is_some());
+        assert!(rt.find("image-preview").is_some());
+        assert!(rt.find("image-preview-controls").is_some());
+        assert!(rt.find("image-lightbox-header").is_some());
+
+        // 6. When zoomed in, first Esc fits back (`owns_escape`), second Esc closes lightbox!
+        rt.update(|s, tx| {
+            s.image_lightbox_zoom.zoom_in(tx);
+            assert!(s.image_lightbox_zoom.owns_escape());
+            assert!(ui::handle_global_shortcut(s, &key(Key::Escape), tx));
+            assert!(
+                s.image_lightbox.is_some(),
+                "first Esc while zoomed must fit instead of closing"
+            );
+            assert!(!s.image_lightbox_zoom.owns_escape());
+            assert!(ui::handle_global_shortcut(s, &key(Key::Escape), tx));
+            assert!(
+                s.image_lightbox.is_none(),
+                "second Esc when fitted must close lightbox"
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("image-preview").is_none());
+
+        if let Some(mut b) = rt.state.host_bridge.take() {
+            b.shutdown();
+        }
     }
 }

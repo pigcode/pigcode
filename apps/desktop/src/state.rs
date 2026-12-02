@@ -23,10 +23,11 @@ use pigcode_protocol::{
     PROTOCOL_VERSION, PermissionMode, ProjectId, ProjectSummary, ThreadId, ThreadStatus,
     ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
 };
-use rune::{Anim, Curve, Easing, Ime, Live, PointerPress, Spring, TextEdit, Tx};
+use rune::{Anim, Curve, Easing, Image, ImageCache, Ime, Live, PointerPress, Spring, TextEdit, Tx};
+use rune_kit::ImageZoom;
 use rune_kit::diff::{DiffMode, DiffState, parse as parse_diff};
 
-use crate::composer::ComposerState;
+use crate::composer::{ComposerImageDraft, ComposerState};
 use crate::host_bridge::HostBridge;
 use crate::terminal_view::TerminalViewState;
 use crate::ui::theme::{AccentPreset, AppearanceConfig, HostDotColor, MotionPref, ThemeMode};
@@ -1184,12 +1185,21 @@ pub struct OptimisticUserMessage {
     pub id: u64,
     pub thread_id: Option<String>,
     pub text: String,
+    pub attachments: Vec<ComposerImageDraft>,
     pub baseline_seq: u64,
     /// Set once a server-echoed `MessageUser` with `seq > baseline_seq` adopts this bubble's
     /// stable key (`u-local-{id}`) so handoff from optimistic echo to real turn has zero flicker.
     pub matched_seq: Option<u64>,
     /// Local Unix timestamp in milliseconds captured on submit for the bubble chevron menu header.
     pub created_at_ms: i64,
+}
+
+/// Active full-window zoomable image lightbox overlay backed by `rune_kit::Preview`.
+#[derive(Clone)]
+pub struct ImageLightboxState {
+    pub title: String,
+    pub image: Image,
+    pub natural_size: [f32; 2],
 }
 
 /// Icon identity carried across live `SummaryGroup` tail preview roll transitions.
@@ -1718,6 +1728,15 @@ pub struct DesktopState {
     pub terminal_drawer_frac: f32,
     pub pty_status: String,
     pub wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub window_size: [f32; 2],
+    // Composer & transcript image attachments cache + full-window lightbox
+    pub attachment_image_cache: ImageCache,
+    pub composer_image_handles: HashMap<u64, Image>,
+    pub attachment_images: HashMap<String, Image>,
+    pub attachment_bytes: HashMap<String, Arc<[u8]>>,
+    pub attachment_read_inflight: HashSet<String>,
+    pub image_lightbox: Option<ImageLightboxState>,
+    pub image_lightbox_zoom: ImageZoom,
     // Local scheduled tasks (`schedules.json`)
     pub scheduled_tasks: Vec<ScheduledTask>,
     pub schedule_form: ScheduleDraftForm,
@@ -2158,6 +2177,14 @@ impl Default for DesktopState {
             terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
             pty_status: "Headless 确定性仿真器".into(),
             wake_cb: None,
+            window_size: [1360.0, 860.0],
+            attachment_image_cache: ImageCache::new(Arc::new(|| {})),
+            composer_image_handles: HashMap::new(),
+            attachment_images: HashMap::new(),
+            attachment_bytes: HashMap::new(),
+            attachment_read_inflight: HashSet::new(),
+            image_lightbox: None,
+            image_lightbox_zoom: ImageZoom::new(),
             scheduled_tasks: vec![
                 ScheduledTask {
                     id: "sched_clippy".into(),
@@ -2329,6 +2356,14 @@ impl DesktopState {
             terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
             pty_status: "正在启动本机 PTY…".into(),
             wake_cb: None,
+            window_size: [1360.0, 860.0],
+            attachment_image_cache: ImageCache::new(Arc::new(|| {})),
+            composer_image_handles: HashMap::new(),
+            attachment_images: HashMap::new(),
+            attachment_bytes: HashMap::new(),
+            attachment_read_inflight: HashSet::new(),
+            image_lightbox: None,
+            image_lightbox_zoom: ImageZoom::new(),
             scheduled_tasks: Vec::new(),
             schedule_form: ScheduleDraftForm::default(),
             last_schedule_check: Instant::now(),
@@ -3092,20 +3127,24 @@ impl DesktopState {
             return;
         }
         let body = self.composer.edit.text.trim().to_owned();
-        if let Some(rewritten) = self.try_execute_slash_command(&body, tx) {
+        if self.composer.pending_images.is_empty()
+            && let Some(rewritten) = self.try_execute_slash_command(&body, tx)
+        {
             if let Some(prompt) = rewritten {
                 self.submit_plain_prompt_tx(prompt, tx);
             }
             return;
         }
-        let had_content =
-            !body.is_empty() || self.composer.edit.pills().next().is_some();
+        let had_content = self.composer.has_content();
         let was_new_thread = matches!(self.home_view, HomeView::NewThread);
         if self.composer.submit() && had_content {
             if was_new_thread {
                 self.home_view = HomeView::Thread("th_showcase".into());
             }
-            if let Some(last) = self.composer.messages.last() {
+            if let Some(last) = self.composer.messages.last().cloned() {
+                for img in &last.attachments {
+                    self.cache_local_image_for_bubble(img);
+                }
                 let row_key = format!("u-local-{}", last.id);
                 self.launch_sent_bubble(&row_key, was_new_thread, tx);
             }

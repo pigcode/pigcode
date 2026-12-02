@@ -2,10 +2,13 @@
 //! the embedded `pigcode_host::HostRuntime` plus any paired `RemoteRpcSession` peers.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use pigcode_client::{
     HostChannel, HostSlot, OfflineSnapshot, RemoteHostCredentials, RemotePairingUpdate,
     RemoteRpcSession,
@@ -15,7 +18,8 @@ use pigcode_host::rpc::RoleRpcDispatcher;
 use pigcode_host::settings::SettingsStore;
 use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
 use pigcode_protocol::methods::{
-    AgentConfigureParams, AgentConfigureResult, AgentListResult, CheckpointCreateParams,
+    AgentConfigureParams, AgentConfigureResult, AgentListResult, AttachmentReadParams,
+    AttachmentReadResult, AttachmentUploadParams, AttachmentUploadResult, CheckpointCreateParams,
     CheckpointCreateResult, CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams,
     CheckpointListResult, CheckpointRestoreParams, CheckpointRestoreResult, DevicesListResult,
     DevicesRevokeParams, HostSetNameParams, HostSetNameResult, HostStatusResult,
@@ -33,10 +37,10 @@ use pigcode_protocol::noise::{StaticKeypair, StaticPrivateKey};
 use pigcode_protocol::pairing::{DesktopPairPayload, TransportChannel};
 use pigcode_protocol::rpc::{RpcMessage, RpcRequest};
 use pigcode_protocol::{
-    AgentInstanceOption, ApprovalDecision, CheckpointId, CheckpointSummary, CommandId, DeviceId,
-    DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, PROTOCOL_VERSION, PermissionMode,
-    ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId, ThreadId, ThreadSummary,
-    WorktreeId, WorktreeSummary,
+    AgentInstanceOption, ApprovalDecision, AttachmentId, CheckpointId, CheckpointSummary,
+    CommandId, DeviceId, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary,
+    PROTOCOL_VERSION, PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId,
+    ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -88,6 +92,26 @@ pub struct HostHydrationPayload {
     pub devices: Vec<DeviceSummary>,
 }
 
+/// Raw image bytes queued from the UI composer to be uploaded via `attachment.upload`.
+#[derive(Clone)]
+pub struct UploadImagePayload {
+    pub local_id: u64,
+    pub file_name: String,
+    pub mime_type: String,
+    pub bytes: Arc<[u8]>,
+}
+
+impl fmt::Debug for UploadImagePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadImagePayload")
+            .field("local_id", &self.local_id)
+            .field("file_name", &self.file_name)
+            .field("mime_type", &self.mime_type)
+            .field("bytes_len", &self.bytes.len())
+            .finish()
+    }
+}
+
 /// Commands dispatched asynchronously from the Rune UI thread to the Host runtime thread.
 #[derive(Debug)]
 pub enum BridgeCommand {
@@ -132,6 +156,7 @@ pub enum BridgeCommand {
         permission_mode: PermissionMode,
         plan_mode: bool,
         text: String,
+        images: Vec<UploadImagePayload>,
     },
     ThreadUpdate {
         host_id: HostId,
@@ -148,6 +173,12 @@ pub enum BridgeCommand {
         model_id: Option<String>,
         permission_mode: Option<PermissionMode>,
         plan_mode: Option<bool>,
+        images: Vec<UploadImagePayload>,
+    },
+    AttachmentRead {
+        host_id: HostId,
+        thread_id: Option<ThreadId>,
+        attachment_id: AttachmentId,
     },
     RunInterrupt {
         host_id: HostId,
@@ -305,6 +336,17 @@ pub enum BridgeEvent {
     ThreadCreated {
         host_id: HostId,
         result: ThreadCreateResult,
+    },
+    AttachmentsUploaded {
+        uploaded: Vec<(AttachmentId, UploadImagePayload)>,
+    },
+    AttachmentLoaded {
+        attachment_id: AttachmentId,
+        mime_type: String,
+        bytes: Arc<[u8]>,
+    },
+    AttachmentReadFailed {
+        attachment_id: AttachmentId,
     },
     CheckpointsLoaded {
         thread_id: ThreadId,
@@ -996,7 +1038,16 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             permission_mode,
             plan_mode,
             text,
+            images,
         } => {
+            let attachment_ids = match upload_images_to_host(ctx, &host_id, None, images).await {
+                Ok(ids) => ids,
+                Err(err) => {
+                    ctx.emitter
+                        .send(BridgeEvent::Error(format!("上传图片失败: {err}")));
+                    return;
+                }
+            };
             let res: Result<ThreadCreateResult, String> = dispatch_typed(
                 ctx,
                 &host_id,
@@ -1010,6 +1061,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     permission_mode,
                     plan_mode: Some(plan_mode),
                     text,
+                    attachment_ids,
                 }),
             )
             .await;
@@ -1075,7 +1127,17 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             model_id,
             permission_mode,
             plan_mode,
+            images,
         } => {
+            let attachment_ids =
+                match upload_images_to_host(ctx, &host_id, Some(thread_id.clone()), images).await {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        ctx.emitter
+                            .send(BridgeEvent::Error(format!("上传图片失败: {err}")));
+                        return;
+                    }
+                };
             let res: Result<RunStartResult, String> = dispatch_typed(
                 ctx,
                 &host_id,
@@ -1088,12 +1150,50 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     model_id,
                     permission_mode,
                     plan_mode,
+                    attachment_ids,
                 }),
             )
             .await;
             if let Err(err) = res {
                 ctx.emitter
                     .send(BridgeEvent::Error(format!("发送消息失败: {err}")));
+            }
+        }
+        BridgeCommand::AttachmentRead {
+            host_id,
+            thread_id,
+            attachment_id,
+        } => {
+            let res: Result<AttachmentReadResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::ATTACHMENT_READ,
+                Some(&AttachmentReadParams {
+                    attachment_id: attachment_id.clone(),
+                    thread_id,
+                }),
+            )
+            .await;
+            match res {
+                Ok(loaded) => match BASE64_STANDARD.decode(loaded.data_base64.as_bytes()) {
+                    Ok(bytes) => {
+                        ctx.emitter.send(BridgeEvent::AttachmentLoaded {
+                            attachment_id: loaded.attachment.id,
+                            mime_type: loaded.mime_type,
+                            bytes: Arc::from(bytes),
+                        });
+                    }
+                    Err(err) => {
+                        warn!(?attachment_id, error = %err, "failed to base64-decode attachment");
+                        ctx.emitter
+                            .send(BridgeEvent::AttachmentReadFailed { attachment_id });
+                    }
+                },
+                Err(err) => {
+                    warn!(?attachment_id, error = %err, "attachment.read RPC failed");
+                    ctx.emitter
+                        .send(BridgeEvent::AttachmentReadFailed { attachment_id });
+                }
             }
         }
         BridgeCommand::RunInterrupt {
@@ -1736,6 +1836,35 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         }
         BridgeCommand::Shutdown => {}
     }
+}
+
+async fn upload_images_to_host(
+    ctx: &BridgeContext,
+    host_id: &HostId,
+    thread_id: Option<ThreadId>,
+    images: Vec<UploadImagePayload>,
+) -> Result<Vec<AttachmentId>, String> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::with_capacity(images.len());
+    let mut uploaded = Vec::with_capacity(images.len());
+    for img in images {
+        let params = AttachmentUploadParams {
+            data_base64: BASE64_STANDARD.encode(&img.bytes),
+            file_name: Some(img.file_name.clone()),
+            mime_type: Some(img.mime_type.clone()),
+            thread_id: thread_id.clone(),
+        };
+        let res: AttachmentUploadResult =
+            dispatch_typed(ctx, host_id, desktop_only::ATTACHMENT_UPLOAD, Some(&params)).await?;
+        let id = res.attachment.id;
+        ids.push(id.clone());
+        uploaded.push((id, img));
+    }
+    ctx.emitter
+        .send(BridgeEvent::AttachmentsUploaded { uploaded });
+    Ok(ids)
 }
 
 async fn dispatch_typed<P: Serialize, R: serde::de::DeserializeOwned>(

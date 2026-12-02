@@ -20,7 +20,7 @@ use rune::{
     Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, SystemMaterial, TextStyle, Transition, Tx,
     col, el, row, text,
 };
-use rune_kit::{TooltipAppearance, TooltipStyle};
+use rune_kit::{Preview, TooltipAppearance, TooltipStyle, scrim};
 
 use crate::state::{
     DesktopState, PrimaryNav, SIDEBAR_DEFAULT_W, SettingsSection, SplitterId, WORKBENCH_DEFAULT_W,
@@ -251,6 +251,11 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .key("pigcode-window-root")
         .w_full()
         .h_full()
+        .on_layout(|s: &mut DesktopState, rect| {
+            if rect[2] > 60.0 && rect[3] > 60.0 {
+                s.window_size = [rect[2], rect[3]];
+            }
+        })
         .on_key_preview(handle_global_shortcut)
         .child(frost_surface);
 
@@ -272,6 +277,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     }
 
     command_palette::mount_command_palette(state, &t, &mut layer);
+    mount_image_lightbox(state, &t, &mut layer);
 
     if let Some(msg) = &state.toast_message {
         let toast = el()
@@ -300,7 +306,83 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         layer.push(toast);
     }
 
-    rune_kit::root(window_root, layer)
+    rune_kit::root(window_root, layer).on_paste_content(|s: &mut DesktopState, content, tx| {
+        let was_expanded = s.composer.is_expanded(false);
+        if s.handle_composer_paste(content) && s.composer.is_expanded(false) != was_expanded {
+            tx.focus_when_shown("composer_input", false);
+        }
+    })
+}
+
+/// Mounts the full-window zoomable `rune_kit::Preview` image lightbox over a translucent scrim.
+fn mount_image_lightbox(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    let Some(lb) = &state.image_lightbox else {
+        return;
+    };
+    let scrim_alpha = if t.dark { 0.78 } else { 0.64 };
+    layer.push(
+        scrim::<DesktopState>("image-lightbox-scrim", |s| {
+            s.close_image_lightbox();
+        })
+        .fill(Color::BLACK.alpha(scrim_alpha)),
+    );
+
+    let natural = lb
+        .image
+        .intrinsic_size()
+        .or_else(|| lb.image.size().map(|[w, h]| [w as f32, h as f32]))
+        .unwrap_or(lb.natural_size);
+    let image_el = el()
+        .key("image-lightbox-picture")
+        .pixels(lb.image.pixels());
+
+    let preview = Preview::new(
+        |s: &mut DesktopState| &mut s.image_lightbox_zoom,
+        natural,
+        image_el,
+    )
+    .icons(&icons::MINUS, &icons::PLUS)
+    .labels("缩小", "适应窗口", "放大", "关闭预览")
+    .on_close(|s: &mut DesktopState, _tx| {
+        s.close_image_lightbox();
+    })
+    .build(
+        &state.image_lightbox_zoom,
+        &t.kit,
+        state.window_size,
+        t.reduce_motion,
+    );
+    layer.push(preview);
+
+    let dim_label = format!("{} × {}", natural[0].round() as u32, natural[1].round() as u32);
+    let title_pill = row()
+        .key("image-lightbox-header")
+        .pin(Some(0.0), Some(12.0), Some(0.0), None)
+        .justify_center()
+        .child(
+            row()
+                .px(12.0)
+                .py(5.0)
+                .gap(8.0)
+                .center_y()
+                .radius(14.0)
+                .fill(t.elevated_bg.alpha(0.92))
+                .border(0.5, t.control_border)
+                .box_shadow(t.overlay_shadow_key)
+                .child(
+                    text(lb.title.clone())
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .truncate()
+                        .max_w(360.0),
+                )
+                .child(
+                    text(dim_label)
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
+        );
+    layer.push(title_pill);
 }
 
 /// Builds the visible 1px hairline between panes without shifting width on hover (no layout jank).
@@ -494,6 +576,14 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
     };
 
     if ev.key == Key::Escape {
+        if state.image_lightbox.is_some() {
+            if state.image_lightbox_zoom.owns_escape() {
+                state.image_lightbox_zoom.fit(tx);
+            } else {
+                state.close_image_lightbox();
+            }
+            return true;
+        }
         if state.palette.open {
             state.close_command_palette();
             return true;

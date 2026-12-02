@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,23 +11,25 @@ use pigcode_client::{HostChannel, ThreadTimeline};
 use pigcode_protocol::pairing::DesktopPairPayload;
 use pigcode_protocol::{
     AgentInstanceOption, ApprovalDecision as ProtoApprovalDecision, CheckpointId,
-    CheckpointPhase as ProtoCheckpointPhase, DeviceRole, HostEvent, HostId, PermissionMode,
-    ProjectId, QuestionAnswer, RunId, ThreadEventPayload, ThreadId, ThreadStatus, WorktreeId,
-    WorktreeStatus,
+    CheckpointPhase as ProtoCheckpointPhase, DESKTOP_MAX_IMAGE_BYTES, DeviceRole, HostEvent,
+    HostId, PermissionMode, ProjectId, QuestionAnswer, RunId, ThreadEventPayload, ThreadId,
+    ThreadStatus, WorktreeId, WorktreeStatus,
 };
-use rune::{Key, KeyEvent, Tx};
+use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
-use crate::composer::{ThreadMentionRef, TriggerKind, parse_slash_command};
+use crate::composer::{
+    ComposerImageDraft, ThreadMentionRef, TriggerKind, parse_slash_command, path_looks_like_image,
+};
 use crate::host_bridge::{
-    BridgeCommand, BridgeEvent, DesktopUiPrefs, HostBridge, build_agent_configure_payload,
-    format_relative_timestamp,
+    BridgeCommand, BridgeEvent, DesktopUiPrefs, HostBridge, UploadImagePayload,
+    build_agent_configure_payload, format_relative_timestamp,
 };
 use crate::state::{
     ActivePairingState, AgentConfigItem, AgentModelItem, AppearanceFontSizeField,
     AppearanceHexField, CheckpointItem, CheckpointPhase, DesktopState, HomeView, HostUiMeta,
-    LocalPreviewProbeStatus, OptimisticUserMessage, PrimaryNav, ProjectUiItem, RemoteHostDialog,
-    RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask, SettingsSection, ThreadDisplay,
-    TurnCheckpointDiff, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind,
+    ImageLightboxState, LocalPreviewProbeStatus, OptimisticUserMessage, PrimaryNav, ProjectUiItem,
+    RemoteHostDialog, RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask, SettingsSection,
+    ThreadDisplay, TurnCheckpointDiff, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind,
     schedule_label_for_mins,
 };
 use crate::ui::theme::{
@@ -250,6 +252,7 @@ impl DesktopState {
             BridgeEvent::HostEvent { host_id, event } => {
                 let mut should_refresh_thread_artifacts = None;
                 let mut should_mark_read = None;
+                let mut should_fetch_attachments = None;
                 let mut newly_added_project = None;
                 match &event {
                     HostEvent::ProjectChanged { project, removed } if !removed => {
@@ -262,6 +265,12 @@ impl DesktopState {
                             HomeView::Thread(tid) if tid == &tev.thread_id.0
                         );
                         if is_active_thread {
+                            if let ThreadEventPayload::MessageUser { attachments, .. } =
+                                &tev.payload
+                                && !attachments.is_empty()
+                            {
+                                should_fetch_attachments = Some(tev.thread_id.clone());
+                            }
                             if matches!(
                                 tev.payload,
                                 ThreadEventPayload::RunCompleted { .. }
@@ -290,6 +299,9 @@ impl DesktopState {
                 }
 
                 self.store.apply_event_for_host(&host_id, event);
+                if let Some(tid) = should_fetch_attachments {
+                    self.ensure_thread_attachments_loaded(&tid);
+                }
                 if let Some((hid, tid, seq)) = should_mark_read {
                     self.store.mark_thread_read(&tid, seq);
                     self.send_bridge(BridgeCommand::ThreadUpdate {
@@ -398,14 +410,17 @@ impl DesktopState {
                 self.store.apply_thread_subscribe(&thread_id, snapshot);
                 self.sync_from_store();
                 self.fetch_missing_turn_checkpoint_diffs(&thread_id);
+                self.ensure_thread_attachments_loaded(&thread_id);
             }
             BridgeEvent::ThreadEventsLoaded { thread_id, page } => {
                 self.store.apply_thread_events(&thread_id, page);
                 self.sync_from_store();
                 self.fetch_missing_turn_checkpoint_diffs(&thread_id);
+                self.ensure_thread_attachments_loaded(&thread_id);
             }
             BridgeEvent::ThreadCreated { host_id, result } => {
                 let tid = result.thread.id.0.clone();
+                let tid_typed = result.thread.id.clone();
                 self.store.apply_event_for_host(
                     &host_id,
                     HostEvent::ThreadChanged {
@@ -423,7 +438,37 @@ impl DesktopState {
                 self.active_thread_tab = "main".into();
                 self.thread_details_popover_open = false;
                 self.sync_workspace_for_thread(&tid);
+                self.ensure_thread_attachments_loaded(&tid_typed);
                 self.persist_ui_prefs();
+            }
+            BridgeEvent::AttachmentsUploaded { uploaded } => {
+                for (att_id, payload) in uploaded {
+                    if let Some(existing) = self.composer_image_handles.get(&payload.local_id).cloned()
+                    {
+                        self.attachment_bytes
+                            .insert(att_id.0.clone(), Arc::clone(&payload.bytes));
+                        self.attachment_images.insert(att_id.0.clone(), existing);
+                        self.attachment_read_inflight.remove(&att_id.0);
+                    } else {
+                        let _ = self.cache_canonical_attachment_bytes(&att_id.0, payload.bytes);
+                    }
+                }
+            }
+            BridgeEvent::AttachmentLoaded {
+                attachment_id,
+                mime_type,
+                bytes,
+            } => {
+                tracing::debug!(
+                    attachment_id = %attachment_id.0,
+                    %mime_type,
+                    bytes = bytes.len(),
+                    "loaded image attachment"
+                );
+                let _ = self.cache_canonical_attachment_bytes(&attachment_id.0, bytes);
+            }
+            BridgeEvent::AttachmentReadFailed { attachment_id } => {
+                self.attachment_read_inflight.remove(&attachment_id.0);
             }
             BridgeEvent::CheckpointsLoaded {
                 thread_id,
@@ -1111,6 +1156,7 @@ impl DesktopState {
         self.ensure_selected_agent_valid();
         self.sync_workspace_for_thread(thread_id);
         self.sync_active_thread_checkpoints(&th.id);
+        self.ensure_thread_attachments_loaded(&th.id);
         self.send_bridge(BridgeCommand::ThreadOpen {
             host_id: th.host_id,
             thread_id: th.id,
@@ -1440,7 +1486,9 @@ impl DesktopState {
             let candidates = self.composer.filtered_candidates();
             let popup_open = self.composer.active_trigger().is_some() && !candidates.is_empty();
             let raw = self.composer.edit.text.trim().to_owned();
-            if let Some(rewritten) = self.try_execute_slash_command(&raw, tx) {
+            if self.composer.pending_images.is_empty()
+                && let Some(rewritten) = self.try_execute_slash_command(&raw, tx)
+            {
                 if let Some(prompt) = rewritten {
                     self.submit_plain_prompt_tx(prompt, tx);
                 }
@@ -1460,13 +1508,16 @@ impl DesktopState {
         if self.composer.submit_count > before {
             if self.live_mode {
                 if let Some(msg) = self.composer.messages.last().cloned() {
-                    self.dispatch_submitted_text(msg.text, tx);
+                    self.dispatch_submitted_message(msg.text, msg.attachments, tx);
                 }
             } else {
                 if was_new_thread {
                     self.home_view = HomeView::Thread("th_showcase".into());
                 }
-                if let Some(msg) = self.composer.messages.last() {
+                if let Some(msg) = self.composer.messages.last().cloned() {
+                    for img in &msg.attachments {
+                        self.cache_local_image_for_bubble(img);
+                    }
                     let row_key = format!("u-local-{}", msg.id);
                     self.launch_sent_bubble(&row_key, was_new_thread, tx);
                 }
@@ -1480,7 +1531,7 @@ impl DesktopState {
         self.composer.edit.replace_text(&prompt);
         if self.composer.submit() {
             if self.live_mode {
-                self.dispatch_submitted_text(prompt, tx);
+                self.dispatch_submitted_message(prompt, Vec::new(), tx);
             } else {
                 if was_new_thread {
                     self.home_view = HomeView::Thread("th_showcase".into());
@@ -1502,18 +1553,22 @@ impl DesktopState {
             self.composer.blocked_during_preedit += 1;
             return;
         }
-        let body = self.composer.edit.text.trim().to_owned();
-        if body.is_empty() {
+        if !self.composer.has_content() {
             return;
         }
-        if let Some(rewritten) = self.try_execute_slash_command(&body, tx) {
+        let body = self.composer.edit.text.trim().to_owned();
+        if self.composer.pending_images.is_empty()
+            && let Some(rewritten) = self.try_execute_slash_command(&body, tx)
+        {
             if let Some(prompt) = rewritten {
                 self.submit_plain_prompt_tx(prompt, tx);
             }
             return;
         }
-        if self.composer.submit() {
-            self.dispatch_submitted_text(body, tx);
+        if self.composer.submit()
+            && let Some(msg) = self.composer.messages.last().cloned()
+        {
+            self.dispatch_submitted_message(msg.text, msg.attachments, tx);
         }
     }
 
@@ -1538,10 +1593,16 @@ impl DesktopState {
                 continue;
             };
             let target_trimmed = opt.text.trim();
+            let target_has_images = !opt.attachments.is_empty();
             let exact = tl.events.iter().find(|ev| {
                 ev.seq > opt.baseline_seq
                     && !claimed.contains(&(tid.to_owned(), ev.seq))
-                    && matches!(&ev.payload, ThreadEventPayload::MessageUser { text } if text.trim() == target_trimmed)
+                    && matches!(
+                        &ev.payload,
+                        ThreadEventPayload::MessageUser { text, attachments }
+                            if text.trim() == target_trimmed
+                                && (!target_has_images || !attachments.is_empty())
+                    )
             });
             let fallback = exact.or_else(|| {
                 tl.events.iter().find(|ev| {
@@ -1562,9 +1623,23 @@ impl DesktopState {
         }
     }
 
-    fn dispatch_submitted_text(&mut self, text: String, tx: &mut Tx) {
+    fn dispatch_submitted_message(
+        &mut self,
+        text: String,
+        attachments: Vec<ComposerImageDraft>,
+        tx: &mut Tx,
+    ) {
         self.user_message_menu = None;
         let created_at_ms = chrono::Utc::now().timestamp_millis();
+        let upload_images: Vec<UploadImagePayload> = attachments
+            .iter()
+            .map(|img| UploadImagePayload {
+                local_id: img.local_id,
+                file_name: img.file_name.clone(),
+                mime_type: img.mime_type.clone(),
+                bytes: Arc::clone(&img.bytes),
+            })
+            .collect();
         match self.home_view.clone() {
             HomeView::NewThread | HomeView::Schedules => {
                 let Some(project_id) = self.selected_project_id.clone() else {
@@ -1586,6 +1661,7 @@ impl DesktopState {
                     id: local_id,
                     thread_id: None,
                     text: text.clone(),
+                    attachments,
                     baseline_seq: 0,
                     matched_seq: None,
                     created_at_ms,
@@ -1613,6 +1689,7 @@ impl DesktopState {
                     permission_mode: self.selected_permission_mode,
                     plan_mode: self.selected_plan_mode,
                     text,
+                    images: upload_images,
                 });
             }
             HomeView::PendingThread(_) => {
@@ -1639,6 +1716,7 @@ impl DesktopState {
                     id: local_id,
                     thread_id: Some(tid.clone()),
                     text: text.clone(),
+                    attachments,
                     baseline_seq,
                     matched_seq: None,
                     created_at_ms,
@@ -1653,6 +1731,7 @@ impl DesktopState {
                     model_id: self.selected_model_id.clone(),
                     permission_mode: Some(self.selected_permission_mode),
                     plan_mode: Some(self.selected_plan_mode),
+                    images: upload_images,
                 });
             }
         }
@@ -2464,7 +2543,7 @@ impl DesktopState {
         }
         if self.live_mode {
             self.home_view = HomeView::NewThread;
-            self.dispatch_submitted_text(prompt, tx);
+            self.dispatch_submitted_message(prompt, Vec::new(), tx);
         } else {
             self.home_view = HomeView::Thread("th_showcase".into());
             self.submit_plain_prompt_tx(prompt, tx);
@@ -2495,6 +2574,257 @@ impl DesktopState {
             self.run_scheduled_task_now(&id, tx);
         }
         true
+    }
+
+    // ---- Wave 16: Composer Image Attachments, Host Read/Upload Cache & Full-Window Lightbox ----
+
+    /// Re-binds the attachment `ImageCache` to the Rune window waker so async image decodes repaint.
+    pub fn attach_attachment_wake_cb(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.attachment_image_cache = ImageCache::new(wake);
+        self.composer_image_handles.clear();
+        let pending = self.composer.pending_images.clone();
+        for draft in &pending {
+            let _ = self.cache_composer_image_handle(draft);
+        }
+        let existing_bytes: Vec<(String, Arc<[u8]>)> = self
+            .attachment_bytes
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        self.attachment_images.clear();
+        for (id, bytes) in existing_bytes {
+            let img = self.attachment_image_cache.load(bytes.to_vec());
+            self.attachment_images.insert(id, img);
+        }
+    }
+
+    pub fn cache_composer_image_handle(&mut self, draft: &ComposerImageDraft) -> Image {
+        let img = self.attachment_image_cache.load(draft.bytes.to_vec());
+        self.composer_image_handles
+            .insert(draft.local_id, img.clone());
+        img
+    }
+
+    pub fn cache_local_image_for_bubble(&mut self, draft: &ComposerImageDraft) {
+        let key = format!("local:{}", draft.local_id);
+        let img = self
+            .composer_image_handles
+            .get(&draft.local_id)
+            .cloned()
+            .unwrap_or_else(|| self.attachment_image_cache.load(draft.bytes.to_vec()));
+        self.attachment_bytes
+            .insert(key.clone(), Arc::clone(&draft.bytes));
+        self.attachment_images.insert(key, img);
+    }
+
+    pub fn cache_canonical_attachment_bytes(
+        &mut self,
+        attachment_id: &str,
+        bytes: Arc<[u8]>,
+    ) -> Image {
+        let img = self.attachment_image_cache.load(bytes.to_vec());
+        self.attachment_bytes
+            .insert(attachment_id.to_owned(), bytes);
+        self.attachment_images
+            .insert(attachment_id.to_owned(), img.clone());
+        self.attachment_read_inflight.remove(attachment_id);
+        img
+    }
+
+    /// Queues `attachment.read` RPCs for any image attachments in `thread_id`'s timeline that are
+    /// neither cached nor already in flight.
+    pub fn ensure_thread_attachments_loaded(&mut self, thread_id: &ThreadId) {
+        if !self.live_mode {
+            return;
+        }
+        let Some(host_id) = self.store.thread(thread_id).map(|t| t.host_id.clone()) else {
+            return;
+        };
+        let Some(tl) = self.store.timeline(thread_id) else {
+            return;
+        };
+        let missing: Vec<pigcode_protocol::AttachmentId> = tl
+            .projected_turns()
+            .into_iter()
+            .flat_map(|turn| turn.user_attachments)
+            .map(|att| att.id)
+            .filter(|id| {
+                !self.attachment_images.contains_key(&id.0)
+                    && !self.attachment_read_inflight.contains(&id.0)
+            })
+            .collect();
+        for att_id in missing {
+            if self.attachment_read_inflight.insert(att_id.0.clone()) {
+                self.send_bridge(BridgeCommand::AttachmentRead {
+                    host_id: host_id.clone(),
+                    thread_id: Some(thread_id.clone()),
+                    attachment_id: att_id,
+                });
+            }
+        }
+    }
+
+    /// Validates raw bytes and stages an image into the composer preview strip.
+    pub fn attach_image_bytes(&mut self, file_name: String, bytes: Arc<[u8]>) -> bool {
+        match self.composer.push_image_bytes(file_name, bytes) {
+            Ok(draft) => {
+                let _ = self.cache_composer_image_handle(&draft);
+                true
+            }
+            Err(err) => {
+                self.show_toast(err);
+                false
+            }
+        }
+    }
+
+    /// Reads local image paths (bounded to `DESKTOP_MAX_IMAGE_BYTES + 1` to avoid OOM on huge files)
+    /// and attaches valid images to the composer.
+    pub fn attach_image_files_from_paths(&mut self, paths: &[PathBuf]) -> usize {
+        let mut added = 0usize;
+        let max_read = (DESKTOP_MAX_IMAGE_BYTES + 1) as u64;
+        for path in paths {
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "image.png".into());
+            let Ok(file) = std::fs::File::open(path) else {
+                self.show_toast("无法读取选中的图片文件");
+                continue;
+            };
+            let mut buf = Vec::new();
+            if file.take(max_read).read_to_end(&mut buf).is_err() {
+                self.show_toast("无法读取选中的图片文件");
+                continue;
+            }
+            if self.attach_image_bytes(file_name, Arc::from(buf)) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Reads platform-neutral `FileHandle`s returned by `tx.pick_files` (bounded to
+    /// `DESKTOP_MAX_IMAGE_BYTES + 1`) and attaches valid images to the composer.
+    pub fn attach_picked_file_handles(&mut self, handles: Vec<FileHandle>) -> usize {
+        let mut added = 0usize;
+        let max_read = (DESKTOP_MAX_IMAGE_BYTES + 1) as u64;
+        for handle in handles {
+            let file_name = handle.name().to_owned();
+            let Ok(reader) = handle.reader() else {
+                self.show_toast("无法读取选中的图片文件");
+                continue;
+            };
+            let mut buf = Vec::new();
+            if reader.take(max_read).read_to_end(&mut buf).is_err() {
+                self.show_toast("无法读取选中的图片文件");
+                continue;
+            }
+            if self.attach_image_bytes(file_name, Arc::from(buf)) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Intercepts clipboard paste for images or image files on the composer/main column.
+    /// Returns `true` when consumed (image or image files handled), `false` for plain text paste
+    /// so normal text insertion & M0 Chinese IME stay untouched.
+    pub fn handle_composer_paste(&mut self, content: &ClipboardContent) -> bool {
+        if self.nav != PrimaryNav::Home
+            || self.active_thread_offline_host().is_some()
+            || matches!(self.home_view, HomeView::Schedules)
+        {
+            return false;
+        }
+        if let Some(img) = content.image() {
+            let bytes: Arc<[u8]> = Arc::from(img.png());
+            let _ = self.attach_image_bytes("pasted-image.png".into(), bytes);
+            return true;
+        }
+        if !content.files().is_empty() {
+            let image_paths: Vec<PathBuf> = content
+                .files()
+                .iter()
+                .filter(|p| path_looks_like_image(p))
+                .cloned()
+                .collect();
+            if !image_paths.is_empty() {
+                let _ = self.attach_image_files_from_paths(&image_paths);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_composer_drop_hover(&mut self, hovering: bool) {
+        self.composer.image_drop_hover = hovering
+            && self.active_thread_offline_host().is_none()
+            && !matches!(self.home_view, HomeView::Schedules);
+    }
+
+    pub fn attach_dropped_files(&mut self, paths: &[PathBuf]) {
+        self.composer.image_drop_hover = false;
+        if self.active_thread_offline_host().is_some()
+            || matches!(self.home_view, HomeView::Schedules)
+        {
+            return;
+        }
+        let _ = self.attach_image_files_from_paths(paths);
+    }
+
+    pub fn remove_composer_image(&mut self, local_id: u64) {
+        if self.composer.remove_pending_image(local_id) {
+            let still_used_optimistic = self
+                .pending_live_sends
+                .iter()
+                .any(|o| o.attachments.iter().any(|a| a.local_id == local_id));
+            if !still_used_optimistic {
+                self.composer_image_handles.remove(&local_id);
+            }
+        }
+    }
+
+    /// Opens the full-window zoomable `rune_kit::Preview` image lightbox.
+    pub fn open_image_lightbox(&mut self, title: String, image: Image) {
+        let natural_size = image
+            .intrinsic_size()
+            .or_else(|| image.size().map(|[w, h]| [w as f32, h as f32]))
+            .unwrap_or([640.0, 480.0]);
+        self.image_lightbox_zoom.reset();
+        self.image_lightbox = Some(ImageLightboxState {
+            title,
+            image,
+            natural_size,
+        });
+    }
+
+    pub fn open_image_lightbox_for_draft(&mut self, local_id: u64) {
+        let Some(title) = self
+            .composer
+            .pending_images
+            .iter()
+            .find(|d| d.local_id == local_id)
+            .map(|d| d.file_name.clone())
+        else {
+            return;
+        };
+        if let Some(img) = self.composer_image_handles.get(&local_id).cloned() {
+            self.open_image_lightbox(title, img);
+        }
+    }
+
+    pub fn close_image_lightbox(&mut self) {
+        self.image_lightbox = None;
+        self.image_lightbox_zoom.reset();
+    }
+
+    pub fn poll_image_lightbox(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if self.image_lightbox.is_some() && self.image_lightbox_zoom.gliding() {
+            self.image_lightbox_zoom.poll(now, tx)
+        } else {
+            false
+        }
     }
 
     // ---- Settings RPC actions ----

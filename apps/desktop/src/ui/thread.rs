@@ -12,8 +12,8 @@ use pigcode_protocol::{
     PlanStepStatus, ProjectId, QuestionItem,
 };
 use rune::{
-    Anim, Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, Spring, Transition, Tx, col, el,
-    hairline, icon, row, text,
+    Anim, Color, Cursor, Drag, El, FileDialogOptions, Icon, Phase, ScrollSpec, Spring, SurfaceFit,
+    Transition, Tx, col, el, hairline, icon, row, text,
 };
 use rune_kit::{
     Placement, PopupItem, PopupList, Switch, TextArea, TextInput, popover, scrim,
@@ -87,6 +87,12 @@ pub fn build_home_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .h_full()
         .fill(t.content_bg)
         .clip_rounded(0.0)
+        .on_drop_hover(|s: &mut DesktopState, hovering, _tx| {
+            s.set_composer_drop_hover(hovering);
+        })
+        .on_drop_files(|s: &mut DesktopState, paths, _tx| {
+            s.attach_dropped_files(paths);
+        })
         .on_layout(|s: &mut DesktopState, rect| {
             if rect[2] > 120.0 {
                 s.main_col_width = rect[2];
@@ -317,13 +323,17 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .on_edit(|s: &mut DesktopState| &mut s.composer.edit)
         .on_key(|s: &mut DesktopState, ev, tx| s.handle_composer_key_tx(ev, tx))
         .on_change(|s: &mut DesktopState, _tx| s.composer.sync_after_change())
+        .on_input_paste(|s: &mut DesktopState, content, _tx| s.handle_composer_paste(content))
         .build(&t.kit)
         .key("composer_input");
 
     let card_footer = build_composer_controls(state, t, layer);
+    let attach_strip = build_composer_attachments_strip(state, t);
+    let drop_hover = state.composer.image_drop_hover;
 
-    // Inner independent white/content card: ALL FOUR corners rounded (16px), ZERO focus border.
-    let inner_card = col()
+    // Inner independent white/content card: ALL FOUR corners rounded (16px), subtle hairline
+    // highlight only while dragging image files over the drop zone.
+    let mut inner_card = col()
         .key("composer_box")
         .w_full()
         .radius(16.0)
@@ -331,9 +341,17 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .px(12.0)
         .pt(8.0)
         .pb(10.0)
-        .gap(8.0)
-        .child(editor)
-        .child(card_footer);
+        .gap(8.0);
+    if drop_hover {
+        inner_card = inner_card.border(1.0, t.focus_border);
+    }
+    if let Some(strip) = attach_strip {
+        inner_card = inner_card.child(strip);
+    }
+    if drop_hover {
+        inner_card = inner_card.child(build_composer_drop_hint(t));
+    }
+    inner_card = inner_card.child(editor).child(card_footer);
 
     // Outer gray frame (r=18): 2px soft gray tray margin around the inner card, ZERO outer border.
     // Uses `w_full().max_w(680.0).min_w(0.0)` unless "页面全宽显示" is enabled.
@@ -1292,7 +1310,8 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         // into the 2-row card with the editor above and internal action bar (`+`, Agent/Model,
         // Send/Stop) below inside the same `r=20` card.
         mount_composer_popup(state, t, layer);
-        let expanded = state.composer.is_expanded(false);
+        let drop_hover = state.composer.image_drop_hover;
+        let expanded = state.composer.is_expanded(false) || drop_hover;
         let editor = TextArea::new(&state.composer.edit)
             .plain()
             .label("会话输入框")
@@ -1315,6 +1334,14 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                     tx.focus_when_shown("composer_input", false);
                 }
             })
+            .on_input_paste(|s: &mut DesktopState, content, tx| {
+                let was_expanded = s.composer.is_expanded(false);
+                let consumed = s.handle_composer_paste(content);
+                if consumed && s.composer.is_expanded(false) != was_expanded {
+                    tx.focus_when_shown("composer_input", false);
+                }
+                consumed
+            })
             .build(&t.kit)
             .key("composer_input");
 
@@ -1335,19 +1362,28 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             })
             .child(icon(&icons::PLUS, 13.0).color(t.text_secondary));
 
+        let image_btn = build_composer_image_picker_btn(t);
+        let attach_strip = build_composer_attachments_strip(state, t);
         let right_cluster = build_agent_and_send_cluster(state, t, layer);
+        let box_border_w = if drop_hover { 1.0 } else { 0.5 };
+        let box_border_col = if drop_hover {
+            t.focus_border
+        } else {
+            t.control_border
+        };
 
         let composer_card = if expanded {
             let bottom_bar = row()
                 .key("composer-bottom-bar")
                 .w_full()
                 .center_y()
-                .gap(8.0)
+                .gap(6.0)
                 .child(attach_btn)
+                .child(image_btn)
                 .child(el().grow(1.0))
                 .child(right_cluster);
 
-            col()
+            let mut card = col()
                 .key("composer_box")
                 .w_full()
                 .px(12.0)
@@ -1356,21 +1392,27 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .gap(8.0)
                 .radius(20.0)
                 .fill(t.content_bg)
-                .border(0.5, t.control_border)
+                .border(box_border_w, box_border_col)
                 .on_layout(|s: &mut DesktopState, rect| {
                     if rect[2] > 120.0 {
                         s.composer.last_box_width = rect[2];
                     }
-                })
-                .child(
-                    el().w_full()
-                        .min_w(0.0)
-                        .on_layout(|s: &mut DesktopState, rect| {
-                            s.composer.observe_editor_height(rect[3], 22.0);
-                        })
-                        .child(editor),
-                )
-                .child(bottom_bar)
+                });
+            if let Some(strip) = attach_strip {
+                card = card.child(strip);
+            }
+            if drop_hover {
+                card = card.child(build_composer_drop_hint(t));
+            }
+            card.child(
+                el().w_full()
+                    .min_w(0.0)
+                    .on_layout(|s: &mut DesktopState, rect| {
+                        s.composer.observe_editor_height(rect[3], 22.0);
+                    })
+                    .child(editor),
+            )
+            .child(bottom_bar)
         } else {
             row()
                 .key("composer_box")
@@ -1378,17 +1420,18 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .min_h(42.0)
                 .px(10.0)
                 .py(8.0)
-                .gap(8.0)
+                .gap(6.0)
                 .center_y()
                 .radius(20.0)
                 .fill(t.content_bg)
-                .border(0.5, t.control_border)
+                .border(box_border_w, box_border_col)
                 .on_layout(|s: &mut DesktopState, rect| {
                     if rect[2] > 120.0 {
                         s.composer.last_box_width = rect[2];
                     }
                 })
                 .child(attach_btn)
+                .child(image_btn)
                 .child(
                     el().grow(1.0)
                         .shrink()
@@ -2417,10 +2460,132 @@ fn build_bottom_terminal_drawer(state: &DesktopState, t: &PigcodeTheme) -> El {
     drawer
 }
 
+fn build_composer_image_picker_btn(t: &PigcodeTheme) -> El {
+    el().key("composer-image-btn")
+        .role("button")
+        .label("添加图片（支持粘贴或拖拽）")
+        .help("添加图片（支持粘贴或拖拽）")
+        .help_above()
+        .size(24.0, 24.0)
+        .radius(12.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .fill(t.field_bg)
+        .hover(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press_tx(|_s: &mut DesktopState, tx: &mut Tx| {
+            let options = FileDialogOptions {
+                title: "选择图片附件".into(),
+                ..Default::default()
+            }
+            .filter("图片", &["png", "jpg", "jpeg", "webp", "gif"]);
+            tx.pick_files(options, |s: &mut DesktopState, result, _tx| match result {
+                Ok(Some(handles)) => {
+                    let _ = s.attach_picked_file_handles(handles);
+                }
+                Ok(None) => {}
+                Err(err) => s.show_toast(format!("打开文件选择器失败：{err}")),
+            });
+        })
+        .child(icon(&icons::FILE_IMAGE, 13.0).color(t.text_secondary))
+}
+
+fn build_composer_drop_hint(t: &PigcodeTheme) -> El {
+    row()
+        .key("composer-drop-hint")
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(8.0)
+        .fill(t.field_bg)
+        .border(0.5, t.hairline)
+        .child(icon(&icons::FILE_IMAGE, 13.0).color(t.text_secondary))
+        .child(
+            text("松开以添加图片附件")
+                .font(t.ty_caption)
+                .color(t.text_secondary),
+        )
+}
+
+fn build_composer_attachments_strip(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
+    if state.composer.pending_images.is_empty() {
+        return None;
+    }
+    let cursor = t.interactive_cursor();
+    let mut strip = row()
+        .key("composer-attachments-strip")
+        .w_full()
+        .gap(8.0)
+        .py(2.0)
+        .center_y()
+        .scroll_x()
+        .instant_changes();
+
+    for draft in &state.composer.pending_images {
+        let local_id = draft.local_id;
+        let thumb_content = if let Some(img) = state.composer_image_handles.get(&local_id)
+            && img.is_ready()
+        {
+            el().w_full()
+                .h_full()
+                .pixels_fit(img.pixels(), SurfaceFit::Fill)
+        } else {
+            el().w_full()
+                .h_full()
+                .center()
+                .child(icon(&icons::FILE_IMAGE, 18.0).color(t.text_muted))
+        };
+
+        let remove_btn = el()
+            .key(format!("composer-img-remove-{local_id}"))
+            .role("button")
+            .label(format!("移除 {}", draft.file_name))
+            .help("移除图片")
+            .help_above()
+            .pin(None, Some(3.0), Some(3.0), None)
+            .size(18.0, 18.0)
+            .radius(9.0)
+            .center()
+            .fill(Color::BLACK.alpha(0.65))
+            .hover(Color::BLACK.alpha(0.84))
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .cursor(cursor)
+            .on_press(move |s: &mut DesktopState| {
+                s.remove_composer_image(local_id);
+            })
+            .child(icon(&icons::CLOSE, 9.5).color(Color::WHITE));
+
+        let tile = el()
+            .key(format!("composer-img-tile-{local_id}"))
+            .role("button")
+            .label(format!("预览 {}", draft.file_name))
+            .help(draft.file_name.clone())
+            .help_above()
+            .size(56.0, 56.0)
+            .radius(8.0)
+            .fill(t.field_bg)
+            .border(0.5, t.hairline)
+            .clip_rounded(8.0)
+            .cursor(cursor)
+            .on_press(move |s: &mut DesktopState| {
+                s.open_image_lightbox_for_draft(local_id);
+            })
+            .child(thumb_content)
+            .child(remove_btn);
+
+        strip = strip.child(tile);
+    }
+
+    Some(strip)
+}
+
 fn build_composer_controls(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     row()
         .w_full()
         .center_y()
+        .gap(6.0)
         .child(
             el().key("new-composer-attach")
                 .role("button")
@@ -2438,6 +2603,7 @@ fn build_composer_controls(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
                 })
                 .child(icon(&icons::PLUS, 13.0).color(t.text_secondary)),
         )
+        .child(build_composer_image_picker_btn(t))
         .child(el().grow(1.0))
         .child(build_agent_and_send_cluster(state, t, layer))
 }
