@@ -1,0 +1,975 @@
+//! Redesigned Composer Agent & Model selector popover matching `pigcode/pigcode-electron`'s
+//! two-pane `ModelPicker` refined to RFC 04 design standards:
+//! - Left rail: Favorites (`Star`) + official Agent brand SVG tabs (`20px`, zero square backing).
+//! - Right pane: inline search input + scrollable model list with provider name, default/context
+//!   meta, active checkmark, `⌘1..9` hints, and per-model star favorites.
+//! - Footer: compact reasoning effort selector, Plan mode toggle, and upward inline Permission
+//!   mode switcher (`PermissionSwitch`).
+
+use pigcode_protocol::{AgentInstanceOption, PermissionMode};
+use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
+use rune_kit::{Placement, TextInput, popover, scrim};
+
+use crate::state::{DesktopState, SettingsSection};
+use crate::state_sync::permission_mode_label;
+use crate::ui::icons;
+use crate::ui::theme::{PigcodeTheme, hex_rgb};
+
+pub const FAVORITES_TAB: &str = "__favorites__";
+
+struct PickerRowItem {
+    instance_id: String,
+    agent_id: String,
+    instance_name: String,
+    available: bool,
+    model_id: Option<String>,
+    model_label: String,
+    is_default: bool,
+    context_window: Option<u32>,
+}
+
+/// Builds the composer Agent/Model pill trigger and mounts the two-pane floating picker popover
+/// onto `layer` when open (works in both live mode and deterministic showcase/snap mode).
+pub fn build_composer_agent_selector(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let selected_agent = state.selected_composer_agent();
+    let (chip_agent_id, chip_instance_id, chip_agent_name) = match selected_agent {
+        Some(inst) => (
+            inst.agent_id.as_str(),
+            Some(inst.id.as_str()),
+            inst.display_name.as_str(),
+        ),
+        None => (
+            state.selected_instance_id.as_deref().unwrap_or("claude"),
+            state.selected_instance_id.as_deref(),
+            state.selected_agent_label.as_str(),
+        ),
+    };
+
+    let (perm_icon, perm_color) = permission_icon_and_color(state.selected_permission_mode, t);
+    let open = state.agent_picker_open;
+
+    let mut chip = row()
+        .key("composer-agent-chip")
+        .role("button")
+        .label(format!("切换 Agent 与模型：{}", state.selected_agent_label))
+        .h(26.0)
+        .px(7.0)
+        .gap(5.0)
+        .center_y()
+        .radius(13.0)
+        .cursor(t.interactive_cursor())
+        .fill(if open { t.selected } else { Color::TRANSPARENT })
+        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            let next = !s.agent_picker_open;
+            s.agent_picker_open = next;
+            s.model_picker_permission_open = false;
+            s.project_picker_open = false;
+            s.host_picker_open = false;
+            s.workdir_picker_open = false;
+            s.branch_picker_open = false;
+            if next {
+                s.model_picker_search.replace_text("");
+                let default_tab = s
+                    .selected_instance_id
+                    .clone()
+                    .or_else(|| s.composer_agent_options().first().map(|a| a.id.clone()))
+                    .unwrap_or_else(|| FAVORITES_TAB.into());
+                s.model_picker_tab = default_tab;
+                tx.focus_when_shown("model-picker-search-input", false);
+            }
+        })
+        .child(icons::agent_brand_icon(
+            chip_agent_id,
+            chip_instance_id,
+            chip_agent_name,
+            14.5,
+            t,
+        ))
+        .child(
+            text(state.selected_agent_label.clone())
+                .font(t.ty_caption)
+                .color(t.text_primary)
+                .truncate()
+                .max_w(164.0),
+        );
+
+    if let Some(eff) = state.selected_effort.as_deref() {
+        chip = chip.child(
+            text(effort_short_label(eff))
+                .font(t.ty_small)
+                .color(t.text_muted),
+        );
+    }
+    if state.selected_plan_mode {
+        chip = chip.child(text("Plan").font(t.ty_small).color(t.text_secondary));
+    }
+
+    chip = chip
+        .child(icon(perm_icon, 12.5).color(perm_color))
+        .child(icon(&icons::CHEVRON_DOWN, 10.5).color(t.text_muted));
+
+    if !open {
+        chip = chip.hover(t.hover).press(t.selected);
+    }
+
+    if open {
+        mount_model_picker_popover(state, t, layer);
+    }
+
+    chip
+}
+
+fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    let options = state.composer_agent_options();
+    let active_tab = resolve_active_tab(state, options);
+    let fav_gold = if t.dark {
+        hex_rgb(0xE8, 0xB3, 0x39)
+    } else {
+        hex_rgb(0xC9, 0x8A, 0x18)
+    };
+
+    // --- Left vertical rail: Favorites + official Agent brand icon tabs ---
+    let fav_selected = active_tab == FAVORITES_TAB;
+    let mut fav_btn = el()
+        .key("model-rail-favorites")
+        .role("tab")
+        .label("收藏的模型")
+        .size(32.0, 32.0)
+        .radius(8.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .fill(if fav_selected {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| {
+            s.model_picker_tab = FAVORITES_TAB.into();
+            s.model_picker_permission_open = false;
+        })
+        .child(
+            icon(
+                if fav_selected {
+                    &icons::STAR_FILLED
+                } else {
+                    &icons::STAR
+                },
+                15.0,
+            )
+            .color(if fav_selected {
+                fav_gold
+            } else {
+                t.text_secondary
+            }),
+        );
+    if !fav_selected {
+        fav_btn = fav_btn.hover(t.hover).press(t.selected);
+    }
+
+    let mut rail = col()
+        .key("model-picker-rail")
+        .w(46.0)
+        .h_full()
+        .py(8.0)
+        .gap(4.0)
+        .items_center()
+        .fill(t.field_bg)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(fav_btn)
+        .child(el().w(22.0).h(1.0).my(2.0).fill(t.hairline).a11y_hidden());
+
+    for inst in options {
+        let selected = active_tab == inst.id;
+        let is_current = state.selected_instance_id.as_deref() == Some(inst.id.as_str());
+        let tab_id = inst.id.clone();
+
+        let mut brand_el =
+            icons::agent_brand_icon(&inst.agent_id, Some(&inst.id), &inst.display_name, 19.0, t);
+        if !inst.available {
+            brand_el = brand_el.opacity(0.48);
+        }
+
+        let mut tab_btn = el()
+            .key(format!("model-rail-agent-{}", inst.id))
+            .role("tab")
+            .label(inst.display_name.clone())
+            .size(32.0, 32.0)
+            .radius(8.0)
+            .center()
+            .cursor(t.interactive_cursor())
+            .fill(if selected {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut DesktopState| {
+                s.model_picker_tab = tab_id.clone();
+                s.model_picker_permission_open = false;
+            })
+            .child(brand_el);
+
+        if is_current {
+            tab_btn = tab_btn.child(
+                el().size(7.0, 7.0)
+                    .radius(3.5)
+                    .fill(t.success)
+                    .border(1.5, if selected { t.selected } else { t.field_bg })
+                    .pin(None, None, Some(3.0), Some(3.0))
+                    .a11y_hidden(),
+            );
+        }
+        if !selected {
+            tab_btn = tab_btn.hover(t.hover).press(t.selected);
+        }
+        rail = rail.child(tab_btn);
+    }
+
+    // --- Right pane: Search header + scrollable Model rows ---
+    let query_raw = state.model_picker_search.text.clone();
+    let query = query_raw.trim().to_ascii_lowercase();
+
+    let mut search_bar = row()
+        .key("model-picker-search-bar")
+        .w_full()
+        .h(38.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(icon(&icons::SEARCH, 13.0).color(t.text_muted))
+        .child(
+            el().grow(1.0).shrink().min_w(0.0).child(
+                TextInput::new(&state.model_picker_search)
+                    .plain()
+                    .label("搜索模型")
+                    .placeholder("搜索模型…")
+                    .width(None)
+                    .on_edit(|s: &mut DesktopState| &mut s.model_picker_search)
+                    .build(&t.kit)
+                    .key("model-picker-search-input"),
+            ),
+        );
+    if !query_raw.is_empty() {
+        search_bar = search_bar.child(
+            el().key("model-picker-search-clear")
+                .role("button")
+                .label("清空搜索")
+                .size(20.0, 20.0)
+                .radius(5.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| {
+                    s.model_picker_search.replace_text("");
+                })
+                .child(icon(&icons::CLOSE, 10.5).color(t.text_muted)),
+        );
+    }
+
+    let rows = collect_picker_rows(state, options, &active_tab, &query);
+    let mut list_col = col()
+        .key("model-picker-list")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(8.0)
+        .pt(6.0)
+        .pb(12.0)
+        .gap(2.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(20.0)
+        .scroll_margin(12.0);
+
+    if options.is_empty() {
+        list_col = list_col.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(8.0)
+                .px(16.0)
+                .child(
+                    text("当前主机暂无可用 Agent")
+                        .font(t.ty_caption)
+                        .color(t.text_muted),
+                )
+                .child(
+                    el().key("model-picker-open-settings")
+                        .role("button")
+                        .h(26.0)
+                        .px(12.0)
+                        .radius(13.0)
+                        .center()
+                        .cursor(t.interactive_cursor())
+                        .fill(t.content_bg)
+                        .border(0.5, t.control_border)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .on_press(|s: &mut DesktopState| {
+                            s.agent_picker_open = false;
+                            s.model_picker_permission_open = false;
+                            s.open_settings(SettingsSection::Agents);
+                        })
+                        .child(
+                            text("打开 Agent 设置…")
+                                .font(t.ty_caption)
+                                .color(t.text_primary),
+                        ),
+                ),
+        );
+    } else if rows.is_empty() {
+        let empty_msg = if active_tab == FAVORITES_TAB && query.is_empty() {
+            "暂无收藏模型，点击星标收藏常用模型"
+        } else {
+            "没有匹配的模型"
+        };
+        list_col = list_col.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(6.0)
+                .px(16.0)
+                .children(
+                    (active_tab == FAVORITES_TAB && query.is_empty())
+                        .then(|| icon(&icons::STAR, 18.0).color(t.text_muted)),
+                )
+                .child(text(empty_msg).font(t.ty_caption).color(t.text_muted)),
+        );
+    } else {
+        for (idx, item) in rows.into_iter().enumerate() {
+            let is_current = state.selected_instance_id.as_deref()
+                == Some(item.instance_id.as_str())
+                && (item.model_id.is_none()
+                    || state.selected_model_id.as_deref() == item.model_id.as_deref());
+            let fav_model_key = item
+                .model_id
+                .as_deref()
+                .unwrap_or(item.model_label.as_str());
+            let is_fav = state.is_favorite_model(&item.instance_id, fav_model_key);
+
+            let iid_choose = item.instance_id.clone();
+            let mid_choose = item.model_id.clone();
+            let iid_fav = item.instance_id.clone();
+            let mid_fav = fav_model_key.to_owned();
+            let row_key = format!(
+                "model-row-{}-{}",
+                item.instance_id,
+                item.model_id.as_deref().unwrap_or("default")
+            );
+            let star_key = format!(
+                "model-star-{}-{}",
+                item.instance_id,
+                item.model_id.as_deref().unwrap_or("default")
+            );
+
+            let mut line1 = row().w_full().min_w(0.0).gap(6.0).center_y().child(
+                text(item.model_label.clone())
+                    .font(if is_current { t.ty_ui_medium } else { t.ty_ui })
+                    .color(t.text_primary)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+            if item.is_default {
+                line1 = line1.child(text("默认").font(t.ty_small).color(t.text_muted));
+            }
+
+            let mut sub_parts = vec![item.instance_name.clone()];
+            if let Some(ctx_k) = item.context_window {
+                sub_parts.push(format!("{ctx_k}K"));
+            }
+            if !item.available {
+                sub_parts.push("未安装".into());
+            }
+            let line2 = text(sub_parts.join(" · "))
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .truncate();
+
+            let star_btn = el()
+                .key(star_key)
+                .role("button")
+                .label(if is_fav { "取消收藏" } else { "收藏模型" })
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(move |s: &mut DesktopState| {
+                    s.toggle_favorite_model(&iid_fav, &mid_fav);
+                })
+                .child(
+                    icon(
+                        if is_fav {
+                            &icons::STAR_FILLED
+                        } else {
+                            &icons::STAR
+                        },
+                        12.0,
+                    )
+                    .color(if is_fav { fav_gold } else { t.text_muted }),
+                );
+
+            let mut trailing = row().gap(5.0).center_y();
+            if is_current {
+                trailing = trailing.child(icon(&icons::CHECK, 12.5).color(t.text_primary));
+            }
+            if idx < 9 {
+                let sc = if cfg!(target_os = "macos") {
+                    format!("⌘{}", idx + 1)
+                } else {
+                    format!("^{}", idx + 1)
+                };
+                trailing = trailing.child(text(sc).font(t.ty_small).color(t.text_muted));
+            }
+            trailing = trailing.child(star_btn);
+
+            let mut row_el = row()
+                .key(row_key)
+                .role("option")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .cursor(t.interactive_cursor())
+                .fill(if is_current {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    s.select_composer_agent_keep_open(&iid_choose, mid_choose.clone());
+                });
+
+            if active_tab == FAVORITES_TAB {
+                row_el = row_el.child(icons::agent_brand_icon(
+                    &item.agent_id,
+                    Some(&item.instance_id),
+                    &item.instance_name,
+                    15.0,
+                    t,
+                ));
+            }
+
+            row_el = row_el
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(line1)
+                        .child(line2),
+                )
+                .child(trailing);
+
+            if !is_current {
+                row_el = row_el.hover(t.hover).press(t.selected);
+            }
+            if !item.available {
+                row_el = row_el.opacity(0.65);
+            }
+            list_col = list_col.child(row_el);
+        }
+    }
+
+    let right_pane = col()
+        .key("model-picker-pane")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.elevated_bg)
+        .clip_rounded(0.0)
+        .child(search_bar)
+        .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden())
+        .child(list_col);
+
+    let body = row()
+        .key("model-picker-body")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .clip_rounded(0.0)
+        .child(rail)
+        .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
+        .child(right_pane);
+
+    // --- Bottom footer bar: Effort selector (left) + Plan toggle & Permission switch (right) ---
+    let footer = build_picker_footer(state, t);
+
+    let frame = col()
+        .key("model-picker-popover")
+        .w(456.0)
+        .h(344.0)
+        .clip_rounded(11.0)
+        .on_key_preview(handle_model_picker_key)
+        .child(body)
+        .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden())
+        .child(footer);
+
+    layer.push(
+        scrim::<DesktopState>("model-picker-scrim", |s| {
+            s.agent_picker_open = false;
+            s.model_picker_permission_open = false;
+        })
+        .fill(Color::TRANSPARENT),
+    );
+    // Inset inner clipped surface by 1px so opaque rail/pane/footer fills never paint over
+    // `popover::raised`'s outer 1px rounded border.
+    let surface =
+        popover::raised(&t.kit, el().padding(1.0).child(frame), 12.0).on_press(|s: &mut DesktopState| {
+            s.model_picker_permission_open = false;
+        });
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "composer-agent-chip",
+        Placement::TopEnd,
+        8.0,
+    ));
+
+    if state.model_picker_permission_open {
+        mount_permission_submenu(state, t, layer);
+    }
+}
+
+fn build_picker_footer(state: &DesktopState, t: &PigcodeTheme) -> El {
+    // Left: quiet inline reasoning effort segmented control (默认 / 低 / 中 / 高)
+    let effort_stops: [(Option<&'static str>, &'static str); 4] = [
+        (None, "默认"),
+        (Some("low"), "低"),
+        (Some("medium"), "中"),
+        (Some("high"), "高"),
+    ];
+    let mut effort_bar = row()
+        .key("model-effort-control")
+        .padding(2.0)
+        .gap(1.0)
+        .center_y()
+        .radius(7.0)
+        .fill(t.content_bg)
+        .border(0.5, t.control_border);
+    for (val, label) in effort_stops {
+        let active = state.selected_effort.as_deref() == val;
+        let next_val = val.map(ToOwned::to_owned);
+        let seg_key = format!("model-effort-{}", val.unwrap_or("default"));
+        let mut seg = el()
+            .key(seg_key)
+            .role("button")
+            .h(20.0)
+            .px(7.0)
+            .radius(5.0)
+            .center()
+            .cursor(t.interactive_cursor())
+            .fill(if active {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut DesktopState| {
+                s.selected_effort = next_val.clone();
+            })
+            .child(text(label).font(t.ty_small).color(if active {
+                t.text_primary
+            } else {
+                t.text_muted
+            }));
+        if !active {
+            seg = seg.hover(t.hover);
+        }
+        effort_bar = effort_bar.child(seg);
+    }
+
+    // Right: Plan toggle + Permission mode switcher
+    let plan_on = state.selected_plan_mode;
+    let mut plan_btn = row()
+        .key("model-plan-toggle")
+        .role("button")
+        .label("切换 Plan 规划模式")
+        .h(26.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(7.0)
+        .cursor(t.interactive_cursor())
+        .fill(if plan_on {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| {
+            s.selected_plan_mode = !s.selected_plan_mode;
+            s.model_picker_permission_open = false;
+        })
+        .child(
+            icon(
+                if plan_on {
+                    &icons::LIST_CHECKS
+                } else {
+                    &icons::BOT
+                },
+                12.5,
+            )
+            .color(if plan_on {
+                t.text_primary
+            } else {
+                t.text_muted
+            }),
+        )
+        .child(
+            text(if plan_on { "Plan" } else { "执行" })
+                .font(t.ty_caption)
+                .color(if plan_on {
+                    t.text_primary
+                } else {
+                    t.text_secondary
+                }),
+        );
+    if !plan_on {
+        plan_btn = plan_btn.hover(t.hover).press(t.selected);
+    }
+
+    let (perm_icon, perm_color) = permission_icon_and_color(state.selected_permission_mode, t);
+    let perm_open = state.model_picker_permission_open;
+    let perm_label_color = if state.selected_permission_mode == PermissionMode::FullAccess {
+        t.warning
+    } else if perm_open {
+        t.text_primary
+    } else {
+        t.text_secondary
+    };
+
+    let mut perm_btn = row()
+        .key("model-permission-btn")
+        .role("button")
+        .label("切换权限策略")
+        .h(26.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(7.0)
+        .cursor(t.interactive_cursor())
+        .fill(if perm_open {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| {
+            s.model_picker_permission_open = !s.model_picker_permission_open;
+        })
+        .child(icon(perm_icon, 12.5).color(perm_color))
+        .child(
+            text(permission_mode_label(state.selected_permission_mode))
+                .font(t.ty_caption)
+                .color(perm_label_color),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, 10.0).color(t.text_muted));
+    if !perm_open {
+        perm_btn = perm_btn.hover(t.hover).press(t.selected);
+    }
+
+    row()
+        .key("model-picker-footer")
+        .w_full()
+        .h(42.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(t.field_bg)
+        .child(effort_bar)
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(plan_btn)
+                .child(perm_btn),
+        )
+}
+
+fn mount_permission_submenu(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    let modes: [(PermissionMode, &'static str); 4] = [
+        (
+            PermissionMode::ApprovalRequired,
+            "敏感命令与写入前先请求你的确认",
+        ),
+        (
+            PermissionMode::AutoAcceptEdits,
+            "自动应用文件编辑，执行命令前确认",
+        ),
+        (PermissionMode::Auto, "按 Agent 策略自动判断安全操作"),
+        (
+            PermissionMode::FullAccess,
+            "无需确认直接执行命令与修改文件",
+        ),
+    ];
+
+    let mut menu_col = col()
+        .key("model-permission-menu")
+        .w(264.0)
+        .padding(5.0)
+        .gap(2.0)
+        .on_key_preview(handle_model_picker_key);
+
+    for (mode, desc) in modes {
+        let active = state.selected_permission_mode == mode;
+        let (glyph, glyph_color) = permission_icon_and_color(mode, t);
+        let label_color = if mode == PermissionMode::FullAccess {
+            t.warning
+        } else {
+            t.text_primary
+        };
+        let mut item = row()
+            .key(format!("model-perm-opt-{mode:?}"))
+            .role("menuitemradio")
+            .w_full()
+            .px(9.0)
+            .py(7.0)
+            .gap(8.0)
+            .center_y()
+            .radius(7.0)
+            .cursor(t.interactive_cursor())
+            .fill(if active {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut DesktopState| {
+                s.selected_permission_mode = mode;
+                s.model_picker_permission_open = false;
+            })
+            .child(icon(glyph, 13.5).color(glyph_color))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(permission_mode_label(mode))
+                            .font(if active { t.ty_ui_medium } else { t.ty_ui })
+                            .color(label_color),
+                    )
+                    .child(text(desc).font(t.ty_small).color(t.text_muted).wrap()),
+            )
+            .children(active.then(|| icon(&icons::CHECK, 12.5).color(t.text_primary)));
+        if !active {
+            item = item.hover(t.hover).press(t.selected);
+        }
+        menu_col = menu_col.child(item);
+    }
+
+    let surface = popover::raised(&t.kit, menu_col, 10.0).on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "model-permission-btn",
+        Placement::TopEnd,
+        6.0,
+    ));
+}
+
+fn resolve_active_tab(state: &DesktopState, options: &[AgentInstanceOption]) -> String {
+    if state.model_picker_tab == FAVORITES_TAB {
+        return FAVORITES_TAB.into();
+    }
+    if !state.model_picker_tab.is_empty()
+        && options.iter().any(|a| a.id == state.model_picker_tab)
+    {
+        return state.model_picker_tab.clone();
+    }
+    state
+        .selected_instance_id
+        .clone()
+        .filter(|id| options.iter().any(|a| &a.id == id))
+        .or_else(|| options.first().map(|a| a.id.clone()))
+        .unwrap_or_else(|| FAVORITES_TAB.into())
+}
+
+fn collect_picker_rows(
+    state: &DesktopState,
+    options: &[AgentInstanceOption],
+    active_tab: &str,
+    query: &str,
+) -> Vec<PickerRowItem> {
+    let mut out = Vec::new();
+    let matches_query = |label: &str, id: &str, agent_name: &str| {
+        query.is_empty()
+            || label.to_ascii_lowercase().contains(query)
+            || id.to_ascii_lowercase().contains(query)
+            || agent_name.to_ascii_lowercase().contains(query)
+    };
+
+    if active_tab == FAVORITES_TAB {
+        for inst in options {
+            if inst.models.is_empty() {
+                if state.is_favorite_model(&inst.id, &inst.display_name)
+                    && matches_query(&inst.display_name, &inst.id, &inst.display_name)
+                {
+                    out.push(PickerRowItem {
+                        instance_id: inst.id.clone(),
+                        agent_id: inst.agent_id.clone(),
+                        instance_name: inst.display_name.clone(),
+                        available: inst.available,
+                        model_id: None,
+                        model_label: inst.display_name.clone(),
+                        is_default: true,
+                        context_window: None,
+                    });
+                }
+            } else {
+                for model in &inst.models {
+                    if state.is_favorite_model(&inst.id, &model.id)
+                        && matches_query(&model.display_name, &model.id, &inst.display_name)
+                    {
+                        out.push(PickerRowItem {
+                            instance_id: inst.id.clone(),
+                            agent_id: inst.agent_id.clone(),
+                            instance_name: inst.display_name.clone(),
+                            available: inst.available,
+                            model_id: Some(model.id.clone()),
+                            model_label: model.display_name.clone(),
+                            is_default: inst.default_model_id.as_deref() == Some(model.id.as_str()),
+                            context_window: model.context_window,
+                        });
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    if let Some(inst) = options.iter().find(|a| a.id == active_tab) {
+        if inst.models.is_empty() {
+            if matches_query(&inst.display_name, &inst.id, &inst.display_name) {
+                out.push(PickerRowItem {
+                    instance_id: inst.id.clone(),
+                    agent_id: inst.agent_id.clone(),
+                    instance_name: inst.display_name.clone(),
+                    available: inst.available,
+                    model_id: None,
+                    model_label: inst.display_name.clone(),
+                    is_default: true,
+                    context_window: None,
+                });
+            }
+        } else {
+            for model in &inst.models {
+                if matches_query(&model.display_name, &model.id, &inst.display_name) {
+                    out.push(PickerRowItem {
+                        instance_id: inst.id.clone(),
+                        agent_id: inst.agent_id.clone(),
+                        instance_name: inst.display_name.clone(),
+                        available: inst.available,
+                        model_id: Some(model.id.clone()),
+                        model_label: model.display_name.clone(),
+                        is_default: inst.default_model_id.as_deref() == Some(model.id.as_str()),
+                        context_window: model.context_window,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn permission_icon_and_color(mode: PermissionMode, t: &PigcodeTheme) -> (&'static Icon, Color) {
+    match mode {
+        PermissionMode::FullAccess => (&icons::SHIELD_ALERT, t.warning),
+        PermissionMode::ApprovalRequired => (&icons::SHIELD_CHECK, t.success),
+        PermissionMode::AutoAcceptEdits | PermissionMode::Auto => {
+            (&icons::SHIELD, t.text_secondary)
+        }
+    }
+}
+
+/// Handles keyboard shortcuts while the ModelPicker popover is open:
+/// - `Escape`: closes the upward permission submenu first, then the picker popover.
+/// - `Cmd/Ctrl + 1..9`: selects the `n`-th visible model row (`model-picker.tsx` parity).
+/// - `Enter` (when permission submenu is closed): selects the first matching model row.
+pub(crate) fn handle_model_picker_key(state: &mut DesktopState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if !state.agent_picker_open {
+        return false;
+    }
+
+    if ev.key == Key::Escape {
+        if state.model_picker_permission_open {
+            state.model_picker_permission_open = false;
+            return true;
+        }
+        state.agent_picker_open = false;
+        return true;
+    }
+
+    let primary = if cfg!(target_os = "macos") {
+        ev.mods.cmd
+    } else {
+        ev.mods.ctrl
+    };
+
+    let digit_char = match &ev.key {
+        Key::Command(ch) if ch.is_ascii_digit() && *ch != '0' => Some(*ch),
+        Key::Text(s) if primary => s
+            .chars()
+            .next()
+            .filter(|ch| s.len() == 1 && ch.is_ascii_digit() && *ch != '0'),
+        _ => None,
+    };
+
+    if let Some(ch) = digit_char {
+        let idx = (ch as u8 - b'1') as usize;
+        if select_picker_row_at(state, idx) {
+            state.model_picker_permission_open = false;
+            return true;
+        }
+    }
+
+    if ev.key == Key::Enter
+        && !state.model_picker_permission_open
+        && !ev.mods.shift
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && select_picker_row_at(state, 0)
+    {
+        return true;
+    }
+
+    false
+}
+
+fn select_picker_row_at(state: &mut DesktopState, idx: usize) -> bool {
+    let options = state.composer_agent_options().to_vec();
+    let active_tab = resolve_active_tab(state, &options);
+    let query = state.model_picker_search.text.trim().to_ascii_lowercase();
+    let rows = collect_picker_rows(state, &options, &active_tab, &query);
+    let Some(chosen) = rows.get(idx) else {
+        return false;
+    };
+    state.select_composer_agent_keep_open(&chosen.instance_id, chosen.model_id.clone());
+    true
+}
+
+fn effort_short_label(effort: &str) -> &'static str {
+    match effort {
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        _ => "默认",
+    }
+}

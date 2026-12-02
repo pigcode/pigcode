@@ -5,18 +5,22 @@
 //! + floating overlays (`Menu`, `Tooltip`, `PopupList`, `⌘K` Command Palette, toast).
 
 pub mod command_palette;
+pub mod file_viewer;
 pub mod icons;
+pub mod model_picker;
 pub mod settings;
 pub mod shell;
 pub mod sidebar;
 pub mod theme;
 pub mod thread;
+pub mod transcript;
 pub mod workbench;
 
 use rune::{
-    Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, SystemMaterial, Transition, Tx, col, el,
-    row, text,
+    Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, SystemMaterial, TextStyle, Transition, Tx,
+    col, el, row, text,
 };
+use rune_kit::{TooltipAppearance, TooltipStyle};
 
 use crate::state::{
     DesktopState, PrimaryNav, SIDEBAR_DEFAULT_W, SettingsSection, SplitterId, WORKBENCH_DEFAULT_W,
@@ -28,6 +32,24 @@ use crate::ui::thread::PANEL_SPRING;
 pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     let dark = state.theme_mode.resolve_dark(cx.system_dark());
     let t = PigcodeTheme::build_with_appearance(dark, state.accent, &state.appearance);
+    let tip_font = TextStyle::new(11.5, 500.0)
+        .family(t.ty_ui.family)
+        .lh(16.0)
+        .features("'tnum' 1");
+    let mut help_look = TooltipStyle::from_kit(&t.kit, TooltipAppearance::Compact)
+        .fill(t.tooltip_bg)
+        .ink(t.tooltip_fg)
+        .border(if dark { 0.5 } else { 0.0 }, t.control_border)
+        .radius(6.0)
+        .padding(7.0, 4.0)
+        .font(tip_font)
+        .shadows([t.overlay_shadow_key])
+        .help_look()
+        .delay(0.35);
+    if state.force_tooltip_key.is_some() {
+        help_look = help_look.fade(0.0, 0.0, 1.0);
+    }
+    cx.help_look(help_look);
     let mut layer: Vec<El> = Vec::new();
 
     let topbar = shell::build_topbar(state, &t, cx, &mut layer);
@@ -90,8 +112,42 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     panes_row = panes_row.child(workbench_shell);
 
     // Paint splitter handles in an unoccluded overlay track AFTER all panes (matching `rune_kit::SplitPane`)
-    // so adjacent panes never steal hover or cursor hits from the 9px resize grip.
-    let mut splitter_track = row()
+    // so adjacent panes never steal hover or cursor hits from the resize grips.
+    // Keep `workbench-splitter-anchor` -> `workbench-splitter-handle` at the same child slot in
+    // both split and maximized states so one continuous drag smoothly spans split <-> full <-> split!
+    let main_spacer = if maximized {
+        el().key("splitter-spacer-main")
+            .w(0.0)
+            .min_w(0.0)
+            .h_full()
+            .a11y_hidden()
+    } else {
+        el().key("splitter-spacer-main")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h_full()
+            .a11y_hidden()
+    };
+    let wb_spacer = if maximized {
+        el().key("splitter-spacer-workbench")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h_full()
+            .a11y_hidden()
+    } else {
+        el().key("splitter-spacer-workbench")
+            .w(if show_workbench {
+                state.workbench.width
+            } else {
+                0.0
+            })
+            .min_w(0.0)
+            .h_full()
+            .a11y_hidden()
+    };
+    let splitter_track = row()
         .key("content-splitter-track")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .child(
@@ -108,42 +164,19 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .child(build_vertical_splitter_anchor(
             SplitterId::Sidebar,
             state.sidebar_open,
-        ));
-    if maximized {
-        splitter_track = splitter_track.child(
-            el().key("splitter-spacer-workbench-max")
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .h_full()
-                .a11y_hidden(),
-        );
-    } else {
-        splitter_track = splitter_track
-            .child(
-                el().key("splitter-spacer-main")
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .h_full()
-                    .a11y_hidden(),
-            )
-            .child(build_vertical_splitter_anchor(
-                SplitterId::Workbench,
-                show_wb_splitter,
-            ))
-            .child(
-                el().key("splitter-spacer-workbench")
-                    .w(if show_workbench {
-                        state.workbench.width
-                    } else {
-                        0.0
-                    })
-                    .min_w(0.0)
-                    .h_full()
-                    .a11y_hidden(),
-            );
-    }
+            false,
+            state,
+            &t,
+        ))
+        .child(main_spacer)
+        .child(build_vertical_splitter_anchor(
+            SplitterId::Workbench,
+            show_workbench,
+            maximized,
+            state,
+            &t,
+        ))
+        .child(wb_spacer);
 
     let mut content_container = el()
         .key("unified-content-container")
@@ -155,7 +188,11 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .clip_rounded(12.0)
         .on_layout(|s: &mut DesktopState, rect| {
             if rect[2] > 320.0 {
+                let changed = (s.content_width - rect[2]).abs() > 0.5;
                 s.content_width = rect[2];
+                if changed {
+                    s.clamp_panes_to_content_width();
+                }
             }
         })
         .child(panes_row)
@@ -166,7 +203,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
 
     if matches!(
         state.active_splitter,
-        Some(SplitterId::Sidebar | SplitterId::Workbench)
+        Some(SplitterId::Sidebar | SplitterId::Workbench | SplitterId::FileExplorer)
     ) {
         content_container = content_container.child(
             el().key("content-splitter-drag-shield")
@@ -279,6 +316,7 @@ fn build_vertical_divider(
         SplitterId::Sidebar => "sidebar-splitter-wrap",
         SplitterId::Workbench => "workbench-splitter-wrap",
         SplitterId::Terminal => "terminal-splitter-wrap",
+        SplitterId::FileExplorer => "wb-files-explorer-splitter-wrap",
     };
 
     let line_color = if !visible {
@@ -300,8 +338,17 @@ fn build_vertical_divider(
         .transition(Transition::none())
 }
 
-/// Builds the unoccluded 9px wide overlay drag handle anchored on top of a vertical divider.
-fn build_vertical_splitter_anchor(id: SplitterId, visible: bool) -> El {
+/// Builds the unoccluded overlay drag handle anchored on top of a vertical divider.
+/// When `maximized_edge` is true (`SplitterId::Workbench` in full-width mode), the handle sits
+/// just inside `[5..13px]` of the workbench's left edge (or `[0..9px]` when sidebar is closed)
+/// so it NEVER shadows `sidebar-splitter-handle` and dragging right smoothly restores split view.
+fn build_vertical_splitter_anchor(
+    id: SplitterId,
+    visible: bool,
+    maximized_edge: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
     let (anchor_key, handle_key, label) = match id {
         SplitterId::Sidebar => (
             "sidebar-splitter-anchor",
@@ -318,20 +365,51 @@ fn build_vertical_splitter_anchor(id: SplitterId, visible: bool) -> El {
             "terminal-splitter-handle",
             "调整底部终端高度",
         ),
+        SplitterId::FileExplorer => (
+            "wb-files-explorer-splitter-anchor",
+            "wb-files-explorer-splitter",
+            "调整文件树宽度",
+        ),
     };
 
+    let anchor_w = if visible && !maximized_edge { 1.0 } else { 0.0 };
     let mut anchor = el()
         .key(anchor_key)
-        .w(if visible { 1.0 } else { 0.0 })
-        .min_w(if visible { 1.0 } else { 0.0 })
+        .w(anchor_w)
+        .min_w(anchor_w)
         .h_full();
 
     if visible {
-        let hit = el()
+        let mut hit = el()
             .key(handle_key)
             .role("separator")
-            .label(label)
-            .pin(Some(-4.0), Some(0.0), Some(-4.0), Some(0.0))
+            .label(label);
+        hit = if maximized_edge {
+            let offset_x = if state.sidebar_open { 5.0 } else { 0.0 };
+            let active = state.active_splitter == Some(id);
+            let hovered = state.hovered_splitter == Some(id);
+            let edge_hint = if active {
+                t.focus_border.alpha(0.55)
+            } else if hovered {
+                t.focus_border.alpha(0.32)
+            } else {
+                Color::TRANSPARENT
+            };
+            hit.absolute(offset_x, 0.0)
+                .w(8.0)
+                .h_full()
+                .child(
+                    el().absolute(0.0, 0.0)
+                        .w(2.0)
+                        .h_full()
+                        .fill(edge_hint)
+                        .a11y_hidden()
+                        .transition(Transition::none()),
+                )
+        } else {
+            hit.pin(Some(-4.0), Some(0.0), Some(-4.0), Some(0.0))
+        };
+        hit = hit
             .hit()
             .fill(Color::TRANSPARENT)
             .cursor(Cursor::ResizeEw)
@@ -350,9 +428,14 @@ fn build_vertical_splitter_anchor(id: SplitterId, visible: bool) -> El {
                         match id {
                             SplitterId::Sidebar => s.sidebar_drag_origin_w = Some(s.sidebar_width),
                             SplitterId::Workbench => {
-                                s.workbench_drag_origin_w = Some(s.workbench.width);
+                                let origin = if s.workbench.maximized {
+                                    s.workbench_full_avail()
+                                } else {
+                                    s.workbench.width
+                                };
+                                s.workbench_drag_origin_w = Some(origin);
                             }
-                            SplitterId::Terminal => {}
+                            SplitterId::Terminal | SplitterId::FileExplorer => {}
                         }
                     }
                     Phase::Move => {
@@ -362,10 +445,16 @@ fn build_vertical_splitter_anchor(id: SplitterId, visible: bool) -> El {
                                 s.set_sidebar_width(origin + d.dx);
                             }
                             SplitterId::Workbench => {
-                                let origin = s.workbench_drag_origin_w.unwrap_or(s.workbench.width);
-                                s.set_workbench_width(origin - d.dx);
+                                let origin = s.workbench_drag_origin_w.unwrap_or_else(|| {
+                                    if s.workbench.maximized {
+                                        s.workbench_full_avail()
+                                    } else {
+                                        s.workbench.width
+                                    }
+                                });
+                                s.drag_workbench_to(origin - d.dx);
                             }
-                            SplitterId::Terminal => {}
+                            SplitterId::Terminal | SplitterId::FileExplorer => {}
                         }
                         tx.instant();
                     }
@@ -374,15 +463,18 @@ fn build_vertical_splitter_anchor(id: SplitterId, visible: bool) -> El {
                         match id {
                             SplitterId::Sidebar => s.sidebar_drag_origin_w = None,
                             SplitterId::Workbench => s.workbench_drag_origin_w = None,
-                            SplitterId::Terminal => {}
+                            SplitterId::Terminal | SplitterId::FileExplorer => {}
                         }
                     }
                 },
             )
             .on_double_press(move |s: &mut DesktopState| match id {
                 SplitterId::Sidebar => s.set_sidebar_width(SIDEBAR_DEFAULT_W),
-                SplitterId::Workbench => s.set_workbench_width(WORKBENCH_DEFAULT_W),
-                SplitterId::Terminal => {}
+                SplitterId::Workbench => {
+                    s.workbench.maximized = false;
+                    s.set_workbench_width(WORKBENCH_DEFAULT_W);
+                }
+                SplitterId::Terminal | SplitterId::FileExplorer => {}
             });
         anchor = anchor.child(hit);
     }
@@ -391,6 +483,10 @@ fn build_vertical_splitter_anchor(id: SplitterId, visible: bool) -> El {
 }
 
 pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.agent_picker_open && model_picker::handle_model_picker_key(state, ev, tx) {
+        return true;
+    }
+
     let primary = if cfg!(target_os = "macos") {
         ev.mods.cmd
     } else {
@@ -407,6 +503,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.app_menu.submenu = None;
             return true;
         }
+        if state.workbench.open && state.workbench.files.find_open {
+            state.workbench.files.close_find();
+            return true;
+        }
         if state.workbench.add_menu_open {
             state.workbench.add_menu_open = false;
             return true;
@@ -419,12 +519,20 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.sidebar_context_menu = None;
             return true;
         }
-        if state.thread_details_open {
-            state.thread_details_open = false;
+        if state.user_message_menu.is_some() {
+            state.user_message_menu = None;
+            return true;
+        }
+        if state.thread_details_popover_open {
+            state.thread_details_popover_open = false;
             return true;
         }
         if state.settings.remote_host_dialog.is_some() {
             state.close_remote_host_dialog(true);
+            return true;
+        }
+        if state.model_picker_permission_open {
+            state.model_picker_permission_open = false;
             return true;
         }
         if state.project_picker_open
@@ -441,6 +549,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.workdir_picker_open = false;
             state.branch_picker_open = false;
             state.agent_picker_open = false;
+            state.model_picker_permission_open = false;
             state.settings.appearance_open_menu = None;
             state.settings.add_agent_menu_open = false;
             state.settings.default_host_menu_open = false;
@@ -469,8 +578,23 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
                 state.open_new_thread(tx);
                 return true;
             }
+            ('f', false) => {
+                if state.nav == PrimaryNav::Home
+                    && state.workbench.open
+                    && state.workbench.active_tab().is_some_and(|tab| {
+                        matches!(
+                            tab.kind,
+                            crate::state::WorkbenchTabKind::Files
+                                | crate::state::WorkbenchTabKind::FilePreview(_)
+                        )
+                    })
+                {
+                    state.workbench.files.open_find(tx);
+                    return true;
+                }
+            }
             ('b', true) => {
-                state.sidebar_open = !state.sidebar_open;
+                state.toggle_sidebar();
                 return true;
             }
             ('r', true) => {

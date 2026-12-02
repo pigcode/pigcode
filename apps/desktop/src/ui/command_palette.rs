@@ -8,7 +8,7 @@
 use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, hairline, icon, row, text};
 use rune_kit::TextInput;
 
-use crate::state::{DesktopState, PaletteFilter, SettingsSection, WorkbenchTab, WorkbenchTabKind};
+use crate::state::{DesktopState, PaletteFilter, SettingsSection};
 use crate::ui::icons;
 use crate::ui::theme::{HostDotColor, PigcodeTheme, ThemeMode};
 
@@ -187,7 +187,7 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
 pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut Tx) {
     state.close_command_palette();
     match action {
-        PaletteAction::OpenThread(id) => state.open_thread(&id),
+        PaletteAction::OpenThread(id) => state.open_thread_tx(&id, tx),
         PaletteAction::SelectProject(id) => {
             state.open_new_thread_for_project(&id, tx);
         }
@@ -201,17 +201,7 @@ pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut 
             state.set_theme_mode(next, tx);
         }
         PaletteAction::OpenDiff => {
-            let badge = (state.workbench.diff_file_count > 0)
-                .then(|| state.workbench.diff_file_count.to_string());
-            state.workbench.open_or_focus(WorkbenchTab {
-                id: "tab:diff".into(),
-                kind: WorkbenchTabKind::Diff,
-                title: "改动".into(),
-                badge,
-                closable: true,
-                preview: false,
-            });
-            state.refresh_active_diff();
+            state.open_diff_for_turn_or_session(None);
         }
         PaletteAction::ToggleTerminal => {
             state.toggle_terminal_drawer();

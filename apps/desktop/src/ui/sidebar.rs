@@ -10,9 +10,9 @@
 //!   mark read/unread, archive/unarchive), zero secondary hover darkening on active rows.
 //! - NO bottom host bar (host management & adding hosts live exclusively in Settings).
 
-use pigcode_protocol::ThreadStatus;
-use rune::{Color, El, Icon, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{Menu, MenuItem, Placement, TextInput};
+use pigcode_protocol::{ProjectId, ThreadStatus, WorktreeStatus};
+use rune::{Anim, Color, El, Icon, ScrollSpec, Tx, col, el, hairline, icon, row, text};
+use rune_kit::{Menu, MenuItem, Placement, TextInput, popover, scrim};
 
 use crate::state::{
     DesktopState, HomeView, PrimaryNav, ProjectUiItem, SettingsSection, SidebarContextMenu,
@@ -20,7 +20,7 @@ use crate::state::{
     WorkbenchTabKind,
 };
 use crate::ui::icons;
-use crate::ui::theme::{HostDotColor, PigcodeTheme};
+use crate::ui::theme::{HostDotColor, PigcodeTheme, hex_rgba};
 
 pub fn build_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     match state.nav {
@@ -79,9 +79,11 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         .key("sidebar-filter-btn")
         .role("button")
         .label("自定义侧栏")
+        .help("自定义侧栏")
         .size(22.0, 22.0)
         .radius(6.0)
         .center()
+        .cursor(t.interactive_cursor())
         .fill(if state.sidebar_menu_open || filter_active {
             t.selected
         } else {
@@ -101,135 +103,11 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         filter_trigger = filter_trigger.hover(t.hover).press(t.selected);
     }
 
-    let check_badge = |active: bool| if active { "✓" } else { "" };
-    let mut customize_menu = Menu::new("sidebar-customize-menu")
-        .trigger(filter_trigger)
-        .placement(Placement::BottomEnd)
-        .gutter(6.0)
-        .min_width(196.0)
-        .open(state.sidebar_menu_open)
-        .group_label("分组方式")
-        .item(
-            MenuItem::new(SidebarGrouping::Project.label())
-                .icon(&icons::FOLDER)
-                .badge(check_badge(
-                    state.sidebar_grouping == SidebarGrouping::Project,
-                ))
-                .on_select(|s: &mut DesktopState| {
-                    s.sidebar_grouping = SidebarGrouping::Project;
-                    s.sidebar_menu_open = false;
-                }),
-        )
-        .item(
-            MenuItem::new(SidebarGrouping::Updated.label())
-                .icon(&icons::CLOCK)
-                .badge(check_badge(
-                    state.sidebar_grouping == SidebarGrouping::Updated,
-                ))
-                .on_select(|s: &mut DesktopState| {
-                    s.sidebar_grouping = SidebarGrouping::Updated;
-                    s.sidebar_menu_open = false;
-                }),
-        )
-        .item(
-            MenuItem::new(SidebarGrouping::Status.label())
-                .icon(&icons::SLIDERS)
-                .badge(check_badge(
-                    state.sidebar_grouping == SidebarGrouping::Status,
-                ))
-                .on_select(|s: &mut DesktopState| {
-                    s.sidebar_grouping = SidebarGrouping::Status;
-                    s.sidebar_menu_open = false;
-                }),
-        )
-        .separator()
-        .group_label("排序与显示")
-        .item(
-            MenuItem::new("按更新时间排序")
-                .badge(check_badge(
-                    state.sidebar_thread_order == SidebarThreadOrder::Updated,
-                ))
-                .on_select(|s: &mut DesktopState| {
-                    s.sidebar_thread_order = SidebarThreadOrder::Updated;
-                    s.sidebar_menu_open = false;
-                }),
-        )
-        .item(
-            MenuItem::new("按状态排序")
-                .badge(check_badge(
-                    state.sidebar_thread_order == SidebarThreadOrder::Status,
-                ))
-                .on_select(|s: &mut DesktopState| {
-                    s.sidebar_thread_order = SidebarThreadOrder::Status;
-                    s.sidebar_menu_open = false;
-                }),
-        )
-        .item(
-            MenuItem::new("显示更新时间")
-                .badge(check_badge(state.sidebar_show_time))
-                .on_select(|s: &mut DesktopState| {
-                    s.sidebar_show_time = !s.sidebar_show_time;
-                    s.sidebar_menu_open = false;
-                }),
-        )
-        .item(
-            MenuItem::new("显示已归档会话")
-                .badge(check_badge(state.sidebar_show_archived))
-                .on_select(|s: &mut DesktopState| {
-                    s.sidebar_show_archived = !s.sidebar_show_archived;
-                    s.sidebar_menu_open = false;
-                }),
-        )
-        .separator()
-        .group_label("筛选状态")
-        .item(
-            MenuItem::new("全部会话")
-                .badge(check_badge(
-                    state.sidebar_status_scope == SidebarStatusScope::All,
-                ))
-                .on_select(|s: &mut DesktopState| {
-                    s.sidebar_status_scope = SidebarStatusScope::All;
-                    s.sidebar_menu_open = false;
-                }),
-        )
-        .item(
-            MenuItem::new("仅进行中 / 待审批")
-                .badge(check_badge(
-                    state.sidebar_status_scope == SidebarStatusScope::Attention,
-                ))
-                .on_select(|s: &mut DesktopState| {
-                    s.sidebar_status_scope = SidebarStatusScope::Attention;
-                    s.sidebar_menu_open = false;
-                }),
-        )
-        .item(
-            MenuItem::new("仅未读")
-                .badge(check_badge(
-                    state.sidebar_status_scope == SidebarStatusScope::Unread,
-                ))
-                .on_select(|s: &mut DesktopState| {
-                    s.sidebar_status_scope = SidebarStatusScope::Unread;
-                    s.sidebar_menu_open = false;
-                }),
-        );
-
-    let has_unread = state.threads.iter().any(|th| th.unread);
-    if has_unread {
-        customize_menu = customize_menu
-            .separator()
-            .item(
-                MenuItem::new("全部标为已读").on_select(|s: &mut DesktopState| {
-                    s.mark_all_threads_read();
-                    s.sidebar_menu_open = false;
-                }),
-            );
+    if state.sidebar_menu_open {
+        mount_sidebar_customize_popover(state, filter_active, t, layer);
     }
 
-    let filter_btn = customize_menu
-        .on_close(|s: &mut DesktopState| {
-            s.sidebar_menu_open = false;
-        })
-        .build(&t.kit, layer);
+    let filter_btn = filter_trigger;
 
     let section_title = match state.sidebar_grouping {
         SidebarGrouping::Project => "项目",
@@ -264,7 +142,7 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         );
 
     let visible_threads = filtered_sorted_threads(state);
-    let mut list_groups = col().key("sidebar-project-groups").w_full().gap(6.0);
+    let mut list_groups = col().key("sidebar-project-groups").w_full().gap(14.0);
 
     // Pinned threads float in their own top section (matching legacy `workspace-sidebar.tsx`).
     let pinned_threads: Vec<&ThreadDisplay> = visible_threads
@@ -274,8 +152,12 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
         .collect();
     if !pinned_threads.is_empty() {
         let mut pinned_group = col().key("sidebar-pinned-group").w_full().gap(2.0).child(
-            el().px(8.0)
+            row()
+                .px(8.0)
                 .py(2.0)
+                .gap(5.0)
+                .center_y()
+                .child(icon(&icons::PIN, 10.5).color(t.text_muted))
                 .child(text("置顶").font(t.ty_small).color(t.text_muted)),
         );
         for th in pinned_threads {
@@ -309,6 +191,7 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                             .gap(6.0)
                             .center_y()
                             .radius(7.0)
+                            .cursor(t.interactive_cursor())
                             .border(0.5, t.control_border)
                             .hover(t.hover)
                             .press(t.selected)
@@ -329,20 +212,30 @@ fn build_work_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                 let mut group = col()
                     .key(format!("proj-group-{}", proj.id))
                     .w_full()
-                    .gap(2.0)
-                    .child(build_project_row(proj, open, t));
+                    .gap(4.0)
+                    .child(build_project_row(proj, open, proj_threads.len(), state, t));
 
                 if open {
-                    if proj_threads.is_empty() {
+                    if proj.is_git {
+                        group = group.child(build_git_project_worktrees(
+                            proj,
+                            &proj_threads,
+                            state,
+                            t,
+                        ));
+                    } else if proj_threads.is_empty() {
                         group = group.child(
-                            el().px(26.0)
+                            el().pl(26.0)
                                 .py(4.0)
-                                .child(text("还没有会话").font(t.ty_caption).color(t.text_muted)),
+                                .child(text("还没有会话").font(t.ty_small).color(t.text_muted)),
                         );
                     } else {
+                        let mut threads_col = col().w_full().pl(10.0).gap(2.0);
                         for th in proj_threads {
-                            group = group.child(build_thread_row(th, false, state, t));
+                            threads_col =
+                                threads_col.child(build_compact_thread_row(th, state, t));
                         }
+                        group = group.child(threads_col);
                     }
                 }
                 list_groups = list_groups.child(group);
@@ -480,10 +373,18 @@ fn status_priority(status: ThreadStatus) -> u8 {
     }
 }
 
-/// Interactive project row matching legacy `ProjectRow`:
-/// click toggles expand/collapse, hover reveals trailing `+` to start a thread in this project,
-/// secondary-click opens the project context menu.
-fn build_project_row(proj: &ProjectUiItem, open: bool, t: &PigcodeTheme) -> El {
+/// Orca-inspired Project / Repo header row (`stablyai/orca` `SectionHeader.tsx`):
+/// - Leading crisp folder/repo mark + `13px semibold` primary repository name.
+/// - Subtle remote-host context (`6px` colored host dot + muted host name) beside the repo name
+///   when the project lives on a remote host (keeping nested thread rows uncluttered).
+/// - Trailing hover actions (`+` new thread in project + collapse chevron; thread count when collapsed).
+fn build_project_row(
+    proj: &ProjectUiItem,
+    open: bool,
+    thread_count: usize,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
     let toggle_id = proj.id.clone();
     let add_id = proj.id.clone();
     let ctx_id = proj.id.clone();
@@ -492,32 +393,124 @@ fn build_project_row(proj: &ProjectUiItem, open: bool, t: &PigcodeTheme) -> El {
     } else {
         &icons::FOLDER
     };
+    let chev_icon = if open {
+        &icons::CHEVRON_DOWN
+    } else {
+        &icons::CHEVRON_RIGHT
+    };
+
+    let remote_host = state
+        .host_meta(&proj.host_id)
+        .filter(|h| !h.is_local);
 
     let add_thread_btn = el()
         .key(format!("proj-add-{}", proj.id))
         .role("button")
         .label(format!("在 {} 中新建会话", proj.name))
+        .help(format!("在 {} 中新建会话", proj.name))
+        .help_above()
         .size(20.0, 20.0)
         .radius(5.0)
         .center()
-        .hover(t.hover)
+        .cursor(t.interactive_cursor())
+        .hover(t.selected)
         .press(t.selected)
-        .group_opacity(0.0, 1.0)
         .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
             s.open_new_thread_for_project(&add_id, tx);
         })
         .child(icon(&icons::PLUS, 12.0).color(t.text_secondary));
+
+    let hover_actions = row()
+        .pin(None, Some(0.0), Some(0.0), Some(0.0))
+        .gap(2.0)
+        .center_y()
+        .group_opacity(0.0, 1.0)
+        .child(
+            el().size(18.0, 20.0)
+                .center()
+                .child(icon(chev_icon, 10.5).color(t.text_muted)),
+        )
+        .child(add_thread_btn);
+
+    let mut trailing = el().w(40.0).h(20.0);
+    if !open && thread_count > 0 {
+        trailing = trailing.child(
+            row()
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .justify_end()
+                .center_y()
+                .pr(2.0)
+                .group_opacity(1.0, 0.0)
+                .child(
+                    el().h(16.0)
+                        .min_w(16.0)
+                        .px(5.0)
+                        .radius(8.0)
+                        .center()
+                        .fill(t.field_bg)
+                        .child(
+                            text(thread_count.to_string())
+                                .font(t.ty_small)
+                                .color(t.text_muted),
+                        ),
+                ),
+        );
+    }
+    trailing = trailing.child(hover_actions);
+
+    let mut title_cluster = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(proj.name.clone())
+                .font(t.ty_ui_semibold)
+                .color(t.text_primary)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+
+    if let Some(h) = remote_host {
+        let host_dot = if h.online {
+            el().size(5.5, 5.5).radius(2.75).fill(h.dot.color(t.dark))
+        } else {
+            el().size(5.5, 5.5)
+                .radius(2.75)
+                .fill(Color::TRANSPARENT)
+                .border(1.0, t.text_muted)
+        };
+        title_cluster = title_cluster.child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .shrink()
+                .min_w(0.0)
+                .child(host_dot)
+                .child(
+                    text(h.name.clone())
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+    }
 
     row()
         .key(format!("proj-row-{}", proj.id))
         .role("button")
         .w_full()
         .h(28.0)
-        .pl(8.0)
+        .pl(6.0)
         .pr(4.0)
-        .gap(7.0)
+        .gap(6.0)
         .center_y()
-        .radius(8.0)
+        .radius(7.0)
+        .cursor(t.interactive_cursor())
         .hover_group_pointer()
         .hover(t.hover)
         .press(t.selected)
@@ -531,16 +524,479 @@ fn build_project_row(proj: &ProjectUiItem, open: bool, t: &PigcodeTheme) -> El {
             });
         })
         .child(icon(folder_icon, 14.0).color(t.text_secondary))
+        .child(title_cluster)
+        .child(trailing)
+}
+
+struct WorktreeBucket<'a> {
+    worktree_id: Option<String>,
+    label: String,
+    badge: Option<&'static str>,
+    threads: Vec<&'a ThreadDisplay>,
+}
+
+/// Rolled-up worktree activity indicator (matching Orca `WorktreeCardStatusSlot`):
+/// surfaces the highest-priority status among threads inside this worktree, or a quiet branch icon.
+fn build_worktree_status_slot(threads: &[&ThreadDisplay], t: &PigcodeTheme) -> El {
+    let rolled_dot = if threads
+        .iter()
+        .any(|th| th.status == ThreadStatus::WaitingApproval)
+    {
+        Some(t.warning)
+    } else if threads.iter().any(|th| th.status == ThreadStatus::Running) {
+        Some(t.success)
+    } else if threads.iter().any(|th| th.status == ThreadStatus::Failed) {
+        Some(t.danger)
+    } else if threads.iter().any(|th| th.unread) {
+        Some(t.text_primary)
+    } else {
+        None
+    };
+
+    let inner = match rolled_dot {
+        Some(col) => el().size(6.5, 6.5).radius(3.25).fill(col),
+        None => icon(&icons::GIT_BRANCH, 12.0).color(t.text_muted),
+    };
+    el().size(14.0, 18.0).center().child(inner)
+}
+
+/// Orca-inspired Level 2 (Worktree Card) & Level 3 (Compact Single-Line Thread Rows) inside an
+/// expanded Git project (`Project -> Worktree Card -> Compact Threads`), preserving RFC 04
+/// monochrome surfaces (zero shadow, zero blue selection, zero left accent bars).
+fn build_git_project_worktrees(
+    proj: &ProjectUiItem,
+    proj_threads: &[&ThreadDisplay],
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let mut buckets: Vec<WorktreeBucket<'_>> = Vec::new();
+
+    // Main project working directory is always listed first.
+    let (main_label, main_badge) = match proj.default_branch.as_deref().filter(|b| !b.is_empty()) {
+        Some(branch) => (branch.to_owned(), Some("主目录")),
+        None => ("主工作目录".into(), None),
+    };
+    let main_threads: Vec<&ThreadDisplay> = proj_threads
+        .iter()
+        .copied()
+        .filter(|th| th.worktree_id.is_none())
+        .collect();
+    buckets.push(WorktreeBucket {
+        worktree_id: None,
+        label: main_label,
+        badge: main_badge,
+        threads: main_threads,
+    });
+
+    // Active managed & discovered Git worktrees.
+    let mut seen_wt_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for wt in state
+        .store
+        .worktrees_for_project(&ProjectId(proj.id.clone()))
+        .iter()
+        .filter(|w| w.status == WorktreeStatus::Active)
+    {
+        seen_wt_ids.insert(wt.id.0.clone());
+        let label = wt
+            .branch
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                wt.path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(wt.path.as_str())
+                    .to_owned()
+            });
+        let wt_threads: Vec<&ThreadDisplay> = proj_threads
+            .iter()
+            .copied()
+            .filter(|th| th.worktree_id.as_deref() == Some(wt.id.0.as_str()))
+            .collect();
+        buckets.push(WorktreeBucket {
+            worktree_id: Some(wt.id.0.clone()),
+            label,
+            badge: None,
+            threads: wt_threads,
+        });
+    }
+
+    // Preserve any thread bound to a worktree ID not yet returned by `worktree.list`.
+    for th in proj_threads {
+        if let Some(wid) = &th.worktree_id
+            && seen_wt_ids.insert(wid.clone())
+        {
+            let label = th
+                .worktree_branch
+                .clone()
+                .unwrap_or_else(|| wid.clone());
+            let wt_threads: Vec<&ThreadDisplay> = proj_threads
+                .iter()
+                .copied()
+                .filter(|item| item.worktree_id.as_deref() == Some(wid.as_str()))
+                .collect();
+            buckets.push(WorktreeBucket {
+                worktree_id: Some(wid.clone()),
+                label,
+                badge: None,
+                threads: wt_threads,
+            });
+        }
+    }
+
+    let mut container = col()
+        .key(format!("proj-worktrees-{}", proj.id))
+        .w_full()
+        .pl(2.0)
+        .gap(4.0);
+
+    for bucket in buckets {
+        let wt_open = state.is_worktree_expanded(&proj.id, bucket.worktree_id.as_deref());
+        let wt_suffix = bucket.worktree_id.as_deref().unwrap_or("main");
+        let contains_active = bucket.threads.iter().any(|th| {
+            matches!(&state.home_view, HomeView::Thread(id) if id == &th.id)
+        });
+        let has_attention = bucket.threads.iter().any(|th| {
+            th.unread
+                || matches!(
+                    th.status,
+                    ThreadStatus::WaitingApproval | ThreadStatus::Running | ThreadStatus::Failed
+                )
+        });
+
+        let card_fill = if contains_active {
+            if t.dark {
+                hex_rgba(0xFF, 0xFF, 0xFF, 0.04)
+            } else {
+                hex_rgba(0x21, 0x21, 0x26, 0.028)
+            }
+        } else {
+            Color::TRANSPARENT
+        };
+        let card_border = if contains_active {
+            t.hairline
+        } else {
+            Color::TRANSPARENT
+        };
+
+        let mut wt_card = col()
+            .key(format!("wt-group-{}-{wt_suffix}", proj.id))
+            .w_full()
+            .px(6.0)
+            .py(5.0)
+            .gap(3.0)
+            .radius(10.0)
+            .fill(card_fill)
+            .border(0.5, card_border)
+            .child(build_worktree_row(
+                proj,
+                bucket.worktree_id.as_deref(),
+                &bucket.label,
+                bucket.badge,
+                wt_open,
+                contains_active || has_attention,
+                &bucket.threads,
+                t,
+            ));
+
+        if wt_open {
+            if bucket.threads.is_empty() {
+                wt_card = wt_card.child(
+                    el().pl(20.0)
+                        .py(2.0)
+                        .child(text("暂无会话").font(t.ty_small).color(t.text_muted)),
+                );
+            } else {
+                let mut threads_col = col().w_full().min_w(0.0).pl(12.0).gap(1.0);
+                for th in bucket.threads {
+                    threads_col = threads_col.child(build_compact_thread_row(th, state, t));
+                }
+                wt_card = wt_card.child(threads_col);
+            }
+        }
+        container = container.child(wt_card);
+    }
+
+    container
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_worktree_row(
+    proj: &ProjectUiItem,
+    worktree_id: Option<&str>,
+    label: &str,
+    badge: Option<&'static str>,
+    open: bool,
+    emphasized: bool,
+    threads: &[&ThreadDisplay],
+    t: &PigcodeTheme,
+) -> El {
+    let wt_suffix = worktree_id.unwrap_or("main");
+    let pid_toggle = proj.id.clone();
+    let wid_toggle = worktree_id.map(ToOwned::to_owned);
+    let pid_add = proj.id.clone();
+    let wid_add = worktree_id.map(ToOwned::to_owned);
+    let pid_ctx = proj.id.clone();
+    let wid_ctx = worktree_id.map(ToOwned::to_owned);
+    let label_ctx = label.to_owned();
+    let thread_count = threads.len();
+
+    let add_btn = el()
+        .key(format!("wt-add-{}-{wt_suffix}", proj.id))
+        .role("button")
+        .label(format!("在工作目录 {label} 中新建会话"))
+        .help(format!("在工作目录 {label} 中新建会话"))
+        .help_above()
+        .size(20.0, 20.0)
+        .radius(5.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .hover(t.selected)
+        .press(t.selected)
+        .pin(None, Some(0.0), Some(0.0), Some(0.0))
+        .group_opacity(0.0, 1.0)
+        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+            s.open_new_thread_for_worktree(&pid_add, wid_add.as_deref(), tx);
+        })
+        .child(icon(&icons::PLUS, 11.5).color(t.text_secondary));
+
+    let mut trailing = el().size(22.0, 20.0);
+    if !open && thread_count > 0 {
+        trailing = trailing.child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .group_opacity(1.0, 0.0)
+                .child(
+                    text(thread_count.to_string())
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
+        );
+    }
+    trailing = trailing.child(add_btn);
+
+    let mut label_cluster = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
         .child(
-            text(proj.name.clone())
-                .font(t.ty_ui_medium)
-                .color(t.text_primary)
+            text(label.to_owned())
+                .font(if emphasized {
+                    t.ty_ui_medium
+                } else {
+                    t.ty_ui
+                })
+                .color(if emphasized {
+                    t.text_primary
+                } else {
+                    t.text_body
+                })
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+
+    if let Some(tag) = badge {
+        // Understated Orca `primary` pill badge (`主目录`).
+        label_cluster = label_cluster.child(
+            el().px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(t.field_bg)
+                .border(0.5, t.hairline)
+                .child(text(tag).font(t.ty_small).color(t.text_muted)),
+        );
+    }
+
+    row()
+        .key(format!("wt-row-{}-{wt_suffix}", proj.id))
+        .role("button")
+        .w_full()
+        .h(24.0)
+        .pl(2.0)
+        .pr(2.0)
+        .gap(6.0)
+        .center_y()
+        .radius(6.0)
+        .cursor(t.interactive_cursor())
+        .hover_group_pointer()
+        .hover(t.hover)
+        .press(t.selected)
+        .on_press(move |s: &mut DesktopState| {
+            s.toggle_worktree_expanded(&pid_toggle, wid_toggle.as_deref());
+        })
+        .on_secondary_press(move |s: &mut DesktopState, point, _tx: &mut Tx| {
+            s.sidebar_context_menu = Some(SidebarContextMenu::Worktree {
+                project_id: pid_ctx.clone(),
+                worktree_id: wid_ctx.clone(),
+                label: label_ctx.clone(),
+                point,
+            });
+        })
+        .child(build_worktree_status_slot(threads, t))
+        .child(label_cluster)
+        .child(trailing)
+}
+
+/// Orca-inspired single-line compact thread row (`worktree-card-compact-agent-row.tsx`) used
+/// inside Project / Worktree groups: `[status dot] [Agent SVG] [title] [time / hover Pin+Archive]`.
+/// Strictly zero secondary hover darkening on active rows (`if !active`).
+fn build_compact_thread_row(
+    th: &ThreadDisplay,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let active = matches!(&state.home_view, HomeView::Thread(id) if id == &th.id);
+    let is_offline = state.host_meta(&th.host_id).is_some_and(|h| !h.online);
+
+    let dot_color = match th.status {
+        ThreadStatus::WaitingApproval => t.warning,
+        ThreadStatus::Running => t.success,
+        ThreadStatus::Failed => t.danger,
+        _ if th.unread => t.text_primary,
+        _ => t.text_muted.alpha(0.36),
+    };
+
+    let title_color = if active || th.unread {
+        t.text_primary
+    } else if th.archived || is_offline {
+        t.text_muted
+    } else {
+        t.text_secondary
+    };
+    // Uniform font size & weight across active, inactive, and unread states (zero click jump).
+    let title_font = t.ty_ui;
+
+    let pin_tid = th.id.clone();
+    let arch_tid = th.id.clone();
+    let pin_btn = el()
+        .key(format!("thread-pin-{}", th.id))
+        .role("button")
+        .label(if th.pinned { "取消置顶" } else { "置顶会话" })
+        .help(if th.pinned { "取消置顶" } else { "置顶会话" })
+        .help_above()
+        .size(18.0, 18.0)
+        .radius(4.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .hover(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(move |s: &mut DesktopState| {
+            s.toggle_thread_pinned(&pin_tid);
+        })
+        .child(icon(&icons::PIN, 10.5).color(if th.pinned {
+            t.text_primary
+        } else {
+            t.text_muted
+        }));
+
+    let archive_btn = el()
+        .key(format!("thread-archive-{}", th.id))
+        .role("button")
+        .label(if th.archived { "取消归档" } else { "归档会话" })
+        .help(if th.archived { "取消归档" } else { "归档会话" })
+        .help_above()
+        .size(18.0, 18.0)
+        .radius(4.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .hover(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(move |s: &mut DesktopState| {
+            s.toggle_thread_archived(&arch_tid);
+        })
+        .child(icon(&icons::ARCHIVE, 10.5).color(t.text_muted));
+
+    let hover_actions = row()
+        .key(format!("thread-hover-actions-{}", th.id))
+        .pin(None, Some(0.0), Some(0.0), Some(0.0))
+        .gap(2.0)
+        .center_y()
+        .group_opacity(0.0, 1.0)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .child(pin_btn)
+        .child(archive_btn);
+
+    let mut trailing_slot = el().min_w(38.0).h(18.0);
+    if state.sidebar_show_time {
+        trailing_slot = trailing_slot.child(
+            row()
+                .key(format!("thread-time-{}", th.id))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .justify_end()
+                .center_y()
+                .group_opacity(1.0, 0.0)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .child(
+                    text(th.time_label.clone())
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
+        );
+    }
+    trailing_slot = trailing_slot.child(hover_actions);
+
+    let tid = th.id.clone();
+    let ctx_tid = th.id.clone();
+    let mut thread_row = row()
+        .key(format!("thread-row-{}", th.id))
+        .role("button")
+        .w_full()
+        .min_w(0.0)
+        .h(26.0)
+        .px(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(6.0)
+        .cursor(t.interactive_cursor())
+        .hover_group_pointer()
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .fill(if active {
+            t.surface_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+            tx.instant();
+            s.open_thread_tx(&tid, tx);
+        })
+        .on_secondary_press(move |s: &mut DesktopState, point, _tx: &mut Tx| {
+            s.sidebar_context_menu = Some(SidebarContextMenu::Thread {
+                thread_id: ctx_tid.clone(),
+                point,
+            });
+        })
+        .child(el().size(5.5, 5.5).radius(2.75).fill(dot_color))
+        .child(icons::agent_brand_icon(
+            &th.agent_id,
+            th.instance_id.as_deref(),
+            &th.agent_name,
+            13.0,
+            t,
+        ))
+        .child(
+            text(th.title.clone())
+                .key(format!("thread-title-{}", th.id))
+                .font(title_font)
+                .color(title_color)
                 .truncate()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0),
         )
-        .child(add_thread_btn)
+        .child(trailing_slot);
+
+    if !active {
+        thread_row = thread_row.hover(t.hover).press(t.selected);
+    }
+    thread_row
 }
 
 fn build_thread_row(
@@ -552,56 +1008,166 @@ fn build_thread_row(
     let active = matches!(&state.home_view, HomeView::Thread(id) if id == &th.id);
     let host = state.host_meta(&th.host_id);
     let is_remote = host.is_some_and(|h| !h.is_local);
+    let is_offline = host.is_some_and(|h| !h.online);
 
+    // RFC 04 §6.1: blue dot is reserved strictly for host identity; thread status dots use
+    // semantic warning/success/danger, crisp graphite ink for unread, and quiet muted for idle.
     let dot_color = match th.status {
         ThreadStatus::WaitingApproval => t.warning,
         ThreadStatus::Running => t.success,
         ThreadStatus::Failed => t.danger,
-        _ if th.unread => HostDotColor::Blue.color(t.dark),
-        _ => t.text_muted.alpha(0.55),
+        _ if th.unread => t.text_primary,
+        _ => t.text_muted.alpha(0.42),
     };
 
-    let mut line1 = row()
-        .w_full()
-        .gap(7.0)
+    let status_lane = el()
+        .size(14.0, 18.0)
+        .center()
+        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color));
+
+    let title_color = if active || th.unread {
+        t.text_primary
+    } else if th.archived || is_offline {
+        t.text_muted
+    } else {
+        t.text_body
+    };
+    // Uniform font size & weight across active, inactive, and unread states (zero click jump).
+    let title_font = t.ty_ui;
+
+    let pin_tid = th.id.clone();
+    let arch_tid = th.id.clone();
+    let pin_btn = el()
+        .key(format!("thread-pin-{}", th.id))
+        .role("button")
+        .label(if th.pinned { "取消置顶" } else { "置顶会话" })
+        .help(if th.pinned { "取消置顶" } else { "置顶会话" })
+        .help_above()
+        .size(20.0, 20.0)
+        .radius(5.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .hover(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(move |s: &mut DesktopState| {
+            s.toggle_thread_pinned(&pin_tid);
+        })
+        .child(icon(&icons::PIN, 11.0).color(if th.pinned {
+            t.text_primary
+        } else {
+            t.text_muted
+        }));
+
+    let archive_btn = el()
+        .key(format!("thread-archive-{}", th.id))
+        .role("button")
+        .label(if th.archived { "取消归档" } else { "归档会话" })
+        .help(if th.archived { "取消归档" } else { "归档会话" })
+        .help_above()
+        .size(20.0, 20.0)
+        .radius(5.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .hover(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(move |s: &mut DesktopState| {
+            s.toggle_thread_archived(&arch_tid);
+        })
+        .child(icon(&icons::ARCHIVE, 11.0).color(t.text_muted));
+
+    let hover_actions = row()
+        .key(format!("thread-hover-actions-{}", th.id))
+        .pin(None, Some(0.0), Some(0.0), Some(0.0))
+        .gap(2.0)
         .center_y()
-        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+        .group_opacity(0.0, 1.0)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .child(pin_btn)
+        .child(archive_btn);
+
+    let mut trailing_slot = el().min_w(42.0).h(20.0);
+    if state.sidebar_show_time {
+        trailing_slot = trailing_slot.child(
+            row()
+                .key(format!("thread-time-{}", th.id))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .justify_end()
+                .center_y()
+                .group_opacity(1.0, 0.0)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .child(
+                    text(th.time_label.clone())
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
+        );
+    }
+    trailing_slot = trailing_slot.child(hover_actions);
+
+    let line1 = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(status_lane)
         .child(
             text(th.title.clone())
-                .font(if th.unread { t.ty_ui_medium } else { t.ty_ui })
-                .color(if active || th.unread {
-                    t.text_primary
-                } else {
-                    t.text_body
-                })
+                .key(format!("thread-title-{}", th.id))
+                .font(title_font)
+                .color(title_color)
                 .truncate()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0),
-        );
+        )
+        .child(trailing_slot);
 
-    if state.sidebar_show_time {
-        line1 = line1.child(
-            text(th.time_label.clone())
-                .font(t.ty_small)
-                .color(t.text_muted),
-        );
-    }
-
-    let mut line2 = row().w_full().pl(13.0).gap(5.0).center_y();
+    let mut line2 = row().w_full().min_w(0.0).pl(20.0).gap(5.0).center_y();
     if is_remote && let Some(h) = host {
+        let host_dot = if h.online {
+            el().size(6.0, 6.0).radius(3.0).fill(h.dot.color(t.dark))
+        } else {
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(Color::TRANSPARENT)
+                .border(1.0, t.text_muted)
+        };
         line2 = line2
-            .child(el().size(6.0, 6.0).radius(3.0).fill(h.dot.color(t.dark)))
-            .child(text(h.name.clone()).font(t.ty_small).color(t.text_muted))
-            .child(text("·").font(t.ty_small).color(t.text_muted));
+            .child(host_dot)
+            .child(text(h.name.clone()).font(t.ty_small).color(t.text_muted));
+        if !h.online {
+            line2 = line2.child(text("离线").font(t.ty_small).color(t.text_muted));
+        }
+        line2 = line2.child(text("·").font(t.ty_small).color(t.text_muted));
     }
     line2 = line2
-        .child(icon(&icons::BOT, 11.0).color(t.text_muted))
+        .child(icons::agent_brand_icon(
+            &th.agent_id,
+            th.instance_id.as_deref(),
+            &th.agent_name,
+            11.5,
+            t,
+        ))
         .child(
             text(th.agent_name.clone())
                 .font(t.ty_small)
                 .color(t.text_muted),
         );
+    if show_project && let Some(branch) = &th.worktree_branch {
+        line2 = line2
+            .child(text("·").font(t.ty_small).color(t.text_muted))
+            .child(icon(&icons::GIT_BRANCH, 10.0).color(t.text_muted))
+            .child(
+                text(branch.clone())
+                    .font(t.ty_small)
+                    .color(t.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+    }
     if show_project && let Some(proj) = state.project_by_id(&th.project_id) {
         line2 = line2
             .child(text("·").font(t.ty_small).color(t.text_muted))
@@ -609,7 +1175,9 @@ fn build_thread_row(
                 text(proj.name.clone())
                     .font(t.ty_small)
                     .color(t.text_muted)
-                    .truncate(),
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
             );
     }
 
@@ -619,16 +1187,26 @@ fn build_thread_row(
         .key(format!("thread-row-{}", th.id))
         .role("button")
         .w_full()
-        .px(8.0)
+        .min_w(0.0)
+        .pl(6.0)
+        .pr(6.0)
         .py(6.0)
         .gap(2.0)
         .radius(8.0)
+        .cursor(t.interactive_cursor())
+        .hover_group_pointer()
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
         .fill(if active {
-            t.selected
+            t.surface_active
         } else {
             Color::TRANSPARENT
         })
-        .on_press(move |s: &mut DesktopState| s.open_thread(&tid))
+        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+            tx.instant();
+            s.open_thread_tx(&tid, tx);
+        })
         .on_secondary_press(move |s: &mut DesktopState, point, _tx: &mut Tx| {
             s.sidebar_context_menu = Some(SidebarContextMenu::Thread {
                 thread_id: ctx_tid.clone(),
@@ -637,6 +1215,7 @@ fn build_thread_row(
         })
         .child(line1)
         .child(line2);
+    // Strict RFC 04 & settings style rule: zero secondary hover darkening on selected rows.
     if !active {
         thread_row = thread_row.hover(t.hover).press(t.selected);
     }
@@ -656,9 +1235,11 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
 
             let p_new = pid.clone();
             let p_browse = pid.clone();
+            let p_manage_wt = pid.clone();
             let p_up = pid.clone();
             let p_down = pid.clone();
             let p_remove = pid.clone();
+            let is_git = state.project_by_id(&pid).is_some_and(|p| p.is_git);
 
             let mut menu = Menu::new("sidebar-project-context-menu")
                 .at(point.x, point.y)
@@ -688,6 +1269,18 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                         }),
                 );
 
+            if is_git {
+                menu = menu.item(
+                    MenuItem::new("管理 Worktree…")
+                        .icon(&icons::GIT_BRANCH)
+                        .on_select_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                            s.sidebar_context_menu = None;
+                            s.open_new_thread_for_project(&p_manage_wt, tx);
+                            s.workdir_picker_open = true;
+                        }),
+                );
+            }
+
             if can_up || can_down {
                 menu = menu.separator();
             }
@@ -715,6 +1308,64 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                         s.sidebar_context_menu = None;
                         s.remove_project(&p_remove);
                     }),
+                )
+                .on_close(|s: &mut DesktopState| {
+                    s.sidebar_context_menu = None;
+                })
+                .build(&t.kit, layer);
+        }
+        SidebarContextMenu::Worktree {
+            project_id,
+            worktree_id,
+            label,
+            point,
+        } => {
+            let p_new = project_id.clone();
+            let w_new = worktree_id.clone();
+            let p_browse = project_id.clone();
+            let w_browse = worktree_id.clone();
+            let p_manage = project_id.clone();
+
+            let _ = Menu::new("sidebar-worktree-context-menu")
+                .at(point.x, point.y)
+                .open(true)
+                .min_width(184.0)
+                .group_label(label.clone())
+                .item(
+                    MenuItem::new("在此目录新建会话")
+                        .icon(&icons::PENCIL)
+                        .on_select_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                            s.sidebar_context_menu = None;
+                            s.open_new_thread_for_worktree(&p_new, w_new.as_deref(), tx);
+                        }),
+                )
+                .item(
+                    MenuItem::new("查看目录文件")
+                        .icon(&icons::FOLDER)
+                        .on_select(move |s: &mut DesktopState| {
+                            s.sidebar_context_menu = None;
+                            s.select_project(&p_browse);
+                            s.select_draft_worktree(w_browse.clone());
+                            s.workbench.open = true;
+                            s.workbench.open_or_focus(WorkbenchTab {
+                                id: "tab:files".into(),
+                                kind: WorkbenchTabKind::Files,
+                                title: "文件".into(),
+                                badge: None,
+                                closable: true,
+                                preview: false,
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    MenuItem::new("管理 / 新建 Worktree…")
+                        .icon(&icons::GIT_BRANCH)
+                        .on_select_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                            s.sidebar_context_menu = None;
+                            s.open_new_thread_for_project(&p_manage, tx);
+                            s.workdir_picker_open = true;
+                        }),
                 )
                 .on_close(|s: &mut DesktopState| {
                     s.sidebar_context_menu = None;
@@ -808,6 +1459,7 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .gap(8.0)
         .center_y()
         .radius(8.0)
+        .cursor(t.interactive_cursor())
         .fill(t.content_bg)
         .border(0.5, t.control_border)
         .hover(t.hover)
@@ -901,8 +1553,13 @@ fn flat_nav_row(
         .gap(8.0)
         .center_y()
         .radius(8.0)
+        .cursor(t.interactive_cursor())
+        .hover_group_pointer()
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
         .fill(if active {
-            t.selected
+            t.surface_active
         } else {
             Color::TRANSPARENT
         })
@@ -913,12 +1570,18 @@ fn flat_nav_row(
         }))
         .child(
             text(label)
-                .font(if active { t.ty_ui_medium } else { t.ty_ui })
+                .font(t.ty_ui)
                 .color(if active { t.text_primary } else { t.text_body })
                 .grow(1.0),
         );
     if let Some(sc) = shortcut {
-        row_el = row_el.child(text(sc).font(t.ty_small).color(t.text_muted));
+        row_el = row_el.child(
+            text(sc)
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .group_opacity(0.0, 1.0)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT),
+        );
     }
     if !active {
         row_el = row_el.hover(t.hover).press(t.selected);
@@ -935,11 +1598,228 @@ fn small_icon_btn(
     el().key(key)
         .role("button")
         .label(a11y)
+        .help(a11y)
         .size(22.0, 22.0)
         .radius(6.0)
         .center()
+        .cursor(t.interactive_cursor())
         .fill(Color::TRANSPARENT)
         .hover(t.hover)
         .press(t.selected)
         .child(icon(glyph, 13.0).color(t.text_muted))
+}
+
+/// Custom floating「自定义侧栏」popover matching `pigcode/pigcode-electron`'s `sidebar-menu.tsx`:
+/// clean inline trailing checkmarks (zero gray `<kbd>` keycap squares), section labels, reset
+/// shortcut when filters deviate from defaults, and mark-all-read action.
+fn mount_sidebar_customize_popover(
+    state: &DesktopState,
+    filter_active: bool,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
+    let cursor = t.interactive_cursor();
+    let has_unread = state.threads.iter().any(|th| th.unread);
+
+    let section_label = |label: &'static str| {
+        el().w_full()
+            .px(8.0)
+            .pt(4.0)
+            .pb(2.0)
+            .child(text(label).font(t.ty_small).color(t.text_muted))
+    };
+
+    let choice_row = |key: &'static str,
+                      glyph: Option<&'static Icon>,
+                      label: &'static str,
+                      checked: bool,
+                      on_click: fn(&mut DesktopState)| {
+        let mut r = row()
+            .key(key)
+            .role("menuitemcheckbox")
+            .w_full()
+            .h(28.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .cursor(cursor)
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(on_click);
+        if let Some(ic) = glyph {
+            r = r.child(icon(ic, 13.0).color(if checked {
+                t.text_primary
+            } else {
+                t.text_muted
+            }));
+        }
+        r.child(
+            text(label)
+                .font(if checked { t.ty_ui_medium } else { t.ty_ui })
+                .color(t.text_primary)
+                .grow(1.0),
+        )
+        .children(checked.then(|| icon(&icons::CHECK, 12.5).color(t.text_primary)))
+    };
+
+    let mut filter_head = row()
+        .w_full()
+        .px(8.0)
+        .pt(4.0)
+        .pb(2.0)
+        .center_y()
+        .child(
+            text("筛选状态")
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .grow(1.0),
+        );
+    if filter_active {
+        filter_head = filter_head.child(
+            el().key("sidebar-customize-reset")
+                .role("button")
+                .px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .cursor(cursor)
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| {
+                    s.sidebar_grouping = SidebarGrouping::Project;
+                    s.sidebar_status_scope = SidebarStatusScope::All;
+                    s.sidebar_show_archived = false;
+                })
+                .child(text("重置").font(t.ty_small).color(t.text_secondary)),
+        );
+    }
+
+    let mut mark_read_row = row()
+        .key("sidebar-customize-mark-read")
+        .role("menuitem")
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .child(
+            text("全部标为已读")
+                .font(t.ty_ui)
+                .color(if has_unread {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                })
+                .grow(1.0),
+        );
+    if has_unread {
+        mark_read_row = mark_read_row
+            .cursor(cursor)
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(|s: &mut DesktopState| {
+                s.mark_all_threads_read();
+                s.sidebar_menu_open = false;
+            });
+    } else {
+        mark_read_row = mark_read_row.opacity(0.55);
+    }
+
+    let body = col()
+        .key("sidebar-customize-popover")
+        .w(212.0)
+        .padding(6.0)
+        .gap(1.0)
+        .child(section_label("分组方式"))
+        .child(choice_row(
+            "sidebar-group-project",
+            Some(&icons::FOLDER),
+            SidebarGrouping::Project.label(),
+            state.sidebar_grouping == SidebarGrouping::Project,
+            |s| s.sidebar_grouping = SidebarGrouping::Project,
+        ))
+        .child(choice_row(
+            "sidebar-group-updated",
+            Some(&icons::CLOCK),
+            SidebarGrouping::Updated.label(),
+            state.sidebar_grouping == SidebarGrouping::Updated,
+            |s| s.sidebar_grouping = SidebarGrouping::Updated,
+        ))
+        .child(choice_row(
+            "sidebar-group-status",
+            Some(&icons::SLIDERS),
+            SidebarGrouping::Status.label(),
+            state.sidebar_grouping == SidebarGrouping::Status,
+            |s| s.sidebar_grouping = SidebarGrouping::Status,
+        ))
+        .child(hairline(t.hairline).w_full().my(4.0))
+        .child(section_label("排序与显示"))
+        .child(choice_row(
+            "sidebar-order-updated",
+            Some(&icons::CLOCK),
+            "按更新时间排序",
+            state.sidebar_thread_order == SidebarThreadOrder::Updated,
+            |s| s.sidebar_thread_order = SidebarThreadOrder::Updated,
+        ))
+        .child(choice_row(
+            "sidebar-order-status",
+            Some(&icons::SLIDERS),
+            "按状态排序",
+            state.sidebar_thread_order == SidebarThreadOrder::Status,
+            |s| s.sidebar_thread_order = SidebarThreadOrder::Status,
+        ))
+        .child(choice_row(
+            "sidebar-show-time",
+            Some(&icons::EYE),
+            "显示更新时间",
+            state.sidebar_show_time,
+            |s| s.sidebar_show_time = !s.sidebar_show_time,
+        ))
+        .child(choice_row(
+            "sidebar-show-archived",
+            Some(&icons::ARCHIVE),
+            "显示已归档会话",
+            state.sidebar_show_archived,
+            |s| s.sidebar_show_archived = !s.sidebar_show_archived,
+        ))
+        .child(hairline(t.hairline).w_full().my(4.0))
+        .child(filter_head)
+        .child(choice_row(
+            "sidebar-filter-all",
+            None,
+            "全部会话",
+            state.sidebar_status_scope == SidebarStatusScope::All,
+            |s| s.sidebar_status_scope = SidebarStatusScope::All,
+        ))
+        .child(choice_row(
+            "sidebar-filter-attention",
+            None,
+            "仅进行中 / 待审批",
+            state.sidebar_status_scope == SidebarStatusScope::Attention,
+            |s| s.sidebar_status_scope = SidebarStatusScope::Attention,
+        ))
+        .child(choice_row(
+            "sidebar-filter-unread",
+            None,
+            "仅未读",
+            state.sidebar_status_scope == SidebarStatusScope::Unread,
+            |s| s.sidebar_status_scope = SidebarStatusScope::Unread,
+        ))
+        .child(hairline(t.hairline).w_full().my(4.0))
+        .child(mark_read_row);
+
+    layer.push(
+        scrim::<DesktopState>("sidebar-customize-scrim", |s| {
+            s.sidebar_menu_open = false;
+        })
+        .fill(Color::TRANSPARENT),
+    );
+    let surface = popover::raised(&t.kit, body, 10.0).on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "sidebar-filter-btn",
+        Placement::BottomEnd,
+        6.0,
+    ));
 }

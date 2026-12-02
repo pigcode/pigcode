@@ -118,6 +118,7 @@ const COMMAND_CANDIDATES: &[StaticCandidate] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentMessage {
+    pub id: u64,
     pub text: String,
     pub pills: Vec<String>,
 }
@@ -127,11 +128,17 @@ pub struct ComposerState {
     pub popup_active: usize,
     pub popup_dismissed_at: Option<usize>,
     pub messages: Vec<SentMessage>,
+    pub next_msg_id: u64,
     pub event_log: Vec<String>,
     pub submit_count: usize,
     pub blocked_during_preedit: usize,
     /// Dynamic `@` mention candidates synced from the active workspace's real file index.
     pub workspace_files: Vec<String>,
+    /// Sticky multiline expansion matching `pigcode-electron/packages/ui-composer/src/composer-layout.ts`:
+    /// once content wraps to 2+ lines or contains a newline/pill, stays expanded until emptied.
+    pub wrapped: bool,
+    /// Measured inner width of `composer_box` in logical pixels to prevent single-line crowding.
+    pub last_box_width: f32,
 }
 
 impl Default for ComposerState {
@@ -143,13 +150,17 @@ impl Default for ComposerState {
             popup_active: 0,
             popup_dismissed_at: None,
             messages: vec![SentMessage {
+                id: 0,
                 text: "欢迎体验 Pigcode Rust + Rune 门禁 PoC。请在此用中文拼音输入法测试预编辑、选词、回删、@ 引用、/ 命令及 ⇧↵ 换行。".into(),
                 pills: Vec::new(),
             }],
+            next_msg_id: 1,
             event_log: vec!["Composer 初始化完成（rich + pill + IME 保护就绪）".into()],
             submit_count: 0,
             blocked_during_preedit: 0,
             workspace_files: Vec::new(),
+            wrapped: false,
+            last_box_width: 580.0,
         }
     }
 }
@@ -165,6 +176,59 @@ impl ComposerState {
 
     pub fn is_composing(&self) -> bool {
         self.edit.preedit().is_some()
+    }
+
+    /// Returns whether the composer has non-empty user text or inline `@` pills ready to send.
+    #[must_use]
+    pub fn has_content(&self) -> bool {
+        !self.edit.text.trim().is_empty() || self.edit.pills().next().is_some()
+    }
+
+    /// Returns whether the composer card should render in two-row expanded layout (full-width
+    /// editor above the bottom action bar) matching `pigcode-electron/packages/ui-composer/src/composer-layout.ts`.
+    /// Stays expanded once wrapped until emptied, and automatically expands when the center column
+    /// is too narrow for an uncrowded inline single-line layout.
+    #[must_use]
+    pub fn is_expanded(&self, tall: bool) -> bool {
+        tall || self.wrapped
+            || self.edit.pills().next().is_some()
+            || self.edit.text.contains('\n')
+            || (self.last_box_width > 0.0 && self.last_box_width < 660.0)
+    }
+
+    /// Updates sticky `wrapped` state from current editor text/pills (returns `true` if it changed).
+    pub fn sync_wrap_state(&mut self) -> bool {
+        let prev = self.wrapped;
+        let is_empty = self.edit.text.is_empty() && self.edit.pills().next().is_none();
+        if is_empty {
+            self.wrapped = false;
+        } else if self.edit.text.contains('\n') || self.edit.pills().next().is_some() {
+            self.wrapped = true;
+        } else {
+            // Estimate inline text width against the compact editor slot (~box_width - 280px controls).
+            let compact_budget = (self.last_box_width - 280.0).max(120.0);
+            let est_w: f32 = self
+                .edit
+                .text
+                .chars()
+                .map(|c| if c.is_ascii() { 8.0 } else { 15.0 })
+                .sum();
+            if est_w > compact_budget {
+                self.wrapped = true;
+            }
+        }
+        self.wrapped != prev
+    }
+
+    /// Observes measured editor height from Rune `on_layout` (`height > line * 1.5` matches Electron's
+    /// `dom.scrollHeight - padding > line * 1.5`).
+    pub fn observe_editor_height(&mut self, height: f32, line_height: f32) {
+        let is_empty = self.edit.text.is_empty() && self.edit.pills().next().is_none();
+        if is_empty {
+            self.wrapped = false;
+        } else if line_height > 0.0 && height > line_height * 1.5 {
+            self.wrapped = true;
+        }
     }
 
     pub fn active_trigger(&self) -> Option<ActiveTrigger> {
@@ -261,6 +325,7 @@ impl ComposerState {
     }
 
     pub fn sync_after_change(&mut self) {
+        self.sync_wrap_state();
         if self.active_trigger().is_none() {
             self.popup_active = 0;
             if self.popup_dismissed_at.is_some() {
@@ -310,6 +375,7 @@ impl ComposerState {
         }
         self.popup_active = 0;
         self.popup_dismissed_at = None;
+        self.sync_wrap_state();
         true
     }
 
@@ -335,12 +401,16 @@ impl ComposerState {
             self.push_log("执行 /clear");
             return true;
         }
+        let id = self.next_msg_id;
+        self.next_msg_id = self.next_msg_id.saturating_add(1);
         self.messages.push(SentMessage {
+            id,
             text: body.clone(),
             pills: pills.clone(),
         });
         self.submit_count += 1;
         self.edit.clear();
+        self.wrapped = false;
         self.popup_active = 0;
         self.popup_dismissed_at = None;
         self.push_log(format!(
@@ -409,6 +479,7 @@ impl ComposerState {
                 if ev.mods.shift {
                     // Shift+Enter inserts a newline instead of submitting.
                     self.edit.insert("\n");
+                    self.wrapped = true;
                     self.push_log("⇧↵ 插入换行");
                     true
                 } else if ev.mods.cmd || ev.mods.ctrl || (!ev.mods.alt && !ev.mods.shift) {

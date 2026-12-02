@@ -14,20 +14,21 @@
 //! - Live Diff tab (`rune_kit::diff::DiffView` Unified/Split + git refresh) & Checkpoints with
 //!   two-step restore confirmation.
 
-use rune::{Color, El, Icon, ScrollSpec, Tx, col, el, hairline, icon, row, text};
+use rune::{Anim, Color, El, Icon, ScrollSpec, Tx, col, el, hairline, icon, row, text};
 use rune_kit::diff::{DiffMode, DiffView};
-use rune_kit::{Markdown, Menu, MenuItem, Placement, TextInput};
+use rune_kit::TextInput;
 
-use crate::state::{CheckpointItem, CheckpointPhase, DesktopState, WorkbenchTab, WorkbenchTabKind};
+use crate::state::{
+    CheckpointItem, CheckpointPhase, DesktopState, WorkbenchDiffScope, WorkbenchTab,
+    WorkbenchTabKind,
+};
 use crate::terminal_view::{TerminalSurfaceKeys, build_terminal_surface_with_keys};
+use crate::ui::file_viewer;
 use crate::ui::icons;
 use crate::ui::theme::PigcodeTheme;
-use crate::workspace_fs::{DirEntryInfo, LoadedFile, format_byte_size};
 
-const FILES_SPLIT_BREAKPOINT: f32 = 390.0;
-
-pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    let tab_bar = build_workbench_tab_bar(state, t, layer);
+pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<El>) -> El {
+    let tab_bar = build_workbench_tab_bar(state, t);
     let content = build_active_tab_content(state, t);
 
     col()
@@ -47,7 +48,7 @@ pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .child(content)
 }
 
-fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
     let active_id = state.workbench.active_tab_id.as_deref();
 
     let mut tab_list = row().key("workbench-tab-list").h_full().gap(2.0).center_y();
@@ -69,134 +70,37 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .scroll_edge_fade(12.0)
         .child(tab_list);
 
-    let add_open = state.workbench.add_menu_open;
-    let mut add_trigger = el()
+    // Direct zero-click `+` launcher opening a monochrome `"新标签页"` tab immediately.
+    let add_btn = el()
         .key("workbench-add-tab-btn")
         .role("button")
-        .label("添加工作台标签页")
+        .label("新标签页")
+        .help("新标签页")
         .size(26.0, 26.0)
         .radius(6.0)
         .center()
-        .fill(if add_open {
-            t.selected
-        } else {
-            Color::TRANSPARENT
-        })
-        .on_press(|s: &mut DesktopState| {
-            s.workbench.add_menu_open = !s.workbench.add_menu_open;
+        .cursor(t.interactive_cursor())
+        .hover(t.hover)
+        .press(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            tx.instant();
+            s.workbench.open_new_tab();
+            s.workbench.files.ensure_search_index();
         })
         .child(icon(&icons::PLUS, 13.5).color(t.text_secondary));
-    if !add_open {
-        add_trigger = add_trigger.hover(t.hover).press(t.selected);
-    }
-
-    let diff_badge =
-        (state.workbench.diff_file_count > 0).then(|| state.workbench.diff_file_count.to_string());
-
-    let mut diff_item = MenuItem::new("改动（Diff）")
-        .icon(&icons::DIFF_PM)
-        .on_select(|s: &mut DesktopState| {
-            s.workbench.add_menu_open = false;
-            let badge =
-                (s.workbench.diff_file_count > 0).then(|| s.workbench.diff_file_count.to_string());
-            s.workbench.open_or_focus(WorkbenchTab {
-                id: "tab:diff".into(),
-                kind: WorkbenchTabKind::Diff,
-                title: "改动".into(),
-                badge,
-                closable: true,
-                preview: false,
-            });
-        });
-    if let Some(badge) = diff_badge {
-        diff_item = diff_item.badge(badge);
-    }
-
-    let mut add_menu = Menu::new("workbench-add-menu")
-        .trigger(add_trigger)
-        .placement(Placement::BottomStart)
-        .gutter(6.0)
-        .min_width(204.0)
-        .open(add_open)
-        .group_label("打开面板")
-        .item(
-            MenuItem::new("文件")
-                .icon(&icons::FOLDER)
-                .on_select(|s: &mut DesktopState| {
-                    s.workbench.add_menu_open = false;
-                    s.workbench.open_or_focus(WorkbenchTab {
-                        id: "tab:files".into(),
-                        kind: WorkbenchTabKind::Files,
-                        title: "文件".into(),
-                        badge: None,
-                        closable: true,
-                        preview: false,
-                    });
-                }),
-        )
-        .item(diff_item)
-        .item(
-            MenuItem::new("终端")
-                .icon(&icons::TERMINAL)
-                .on_select(|s: &mut DesktopState| {
-                    s.workbench.add_menu_open = false;
-                    let _ = s.open_new_workbench_terminal();
-                }),
-        )
-        .item(
-            MenuItem::new("检查点")
-                .icon(&icons::CLOCK)
-                .on_select(|s: &mut DesktopState| {
-                    s.workbench.add_menu_open = false;
-                    s.workbench.open_or_focus(WorkbenchTab {
-                        id: "tab:checkpoints".into(),
-                        kind: WorkbenchTabKind::Checkpoints,
-                        title: "检查点".into(),
-                        badge: None,
-                        closable: true,
-                        preview: false,
-                    });
-                }),
-        )
-        .item(
-            MenuItem::new("浏览器")
-                .icon(&icons::GLOBE)
-                .on_select(|s: &mut DesktopState| {
-                    s.workbench.add_menu_open = false;
-                    s.workbench.open_or_focus(WorkbenchTab {
-                        id: "tab:browser".into(),
-                        kind: WorkbenchTabKind::Browser,
-                        title: "浏览器".into(),
-                        badge: None,
-                        closable: true,
-                        preview: false,
-                    });
-                }),
-        );
-
-    if let Some(last) = state.workbench.recently_closed.last() {
-        let reopen_title = format!("重新打开「{}」", last.title);
-        add_menu = add_menu
-            .separator()
-            .item(
-                MenuItem::new(reopen_title).on_select(|s: &mut DesktopState| {
-                    s.workbench.add_menu_open = false;
-                    s.reopen_last_closed_workbench_tab();
-                }),
-            );
-    }
-
-    let add_btn = add_menu
-        .on_close(|s: &mut DesktopState| {
-            s.workbench.add_menu_open = false;
-        })
-        .build(&t.kit, layer);
 
     let maximized = state.workbench.maximized;
     let mut max_btn = el()
         .key("workbench-maximize-btn")
         .role("button")
         .label(if maximized {
+            "还原右侧工作台"
+        } else {
+            "最大化右侧工作台"
+        })
+        .help(if maximized {
             "还原右侧工作台"
         } else {
             "最大化右侧工作台"
@@ -235,6 +139,7 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .key("workbench-right-toggle")
         .role("button")
         .label("收起右侧工作台")
+        .help("收起右侧工作台")
         .size(26.0, 26.0)
         .radius(6.0)
         .center()
@@ -292,12 +197,18 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, t: &PigcodeTheme) -> E
         .center_y()
         .radius(6.0)
         .hover_group_pointer()
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
         .fill(if active {
-            t.selected
+            t.surface_active
         } else {
             Color::TRANSPARENT
         })
-        .on_press(move |s: &mut DesktopState| s.workbench.select_tab(&select_id))
+        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+            tx.instant();
+            s.workbench.select_tab(&select_id);
+        })
         .on_double_press(move |s: &mut DesktopState| s.workbench.promote_preview(&pin_id))
         .on_middle_press(move |s: &mut DesktopState, _tx: &mut Tx| {
             s.workbench.close_tab(&mid_id);
@@ -305,7 +216,7 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, t: &PigcodeTheme) -> E
         .child(icon(glyph, 13.0).color(icon_color))
         .child(
             text(tab.title.clone())
-                .font(if active { t.ty_ui_medium } else { t.ty_ui })
+                .font(t.ty_ui)
                 .color(if active {
                     t.text_primary
                 } else if tab.preview {
@@ -331,6 +242,8 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, t: &PigcodeTheme) -> E
             .radius(4.0)
             .center()
             .hover(t.hover)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
             .on_press(move |s: &mut DesktopState| s.workbench.close_tab(&close_id))
             .child(icon(&icons::CLOSE, 9.5).color(t.text_muted));
         if !active {
@@ -348,6 +261,7 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, t: &PigcodeTheme) -> E
 
 fn tab_icon(kind: &WorkbenchTabKind) -> &'static Icon {
     match kind {
+        WorkbenchTabKind::NewTab => &icons::PLUS,
         WorkbenchTabKind::Files => &icons::FOLDER,
         WorkbenchTabKind::Diff => &icons::DIFF_PM,
         WorkbenchTabKind::FilePreview(_) => &icons::FILE,
@@ -359,34 +273,259 @@ fn tab_icon(kind: &WorkbenchTabKind) -> &'static Icon {
 
 fn build_active_tab_content(state: &DesktopState, t: &PigcodeTheme) -> El {
     let Some(active) = state.workbench.active_tab() else {
-        return build_surface_launcher(state, t);
+        return build_new_tab_home(state, t);
     };
 
     match &active.kind {
-        WorkbenchTabKind::Files => build_files_tab_body(state, t),
+        WorkbenchTabKind::NewTab => build_new_tab_home(state, t),
+        WorkbenchTabKind::Files => file_viewer::build_files_tab_body(state, t),
         WorkbenchTabKind::Diff => build_diff_tab_body(state, t),
-        WorkbenchTabKind::FilePreview(path) => build_standalone_file_tab_body(path, state, t),
+        WorkbenchTabKind::FilePreview(path) => {
+            file_viewer::build_standalone_file_tab_body(path, state, t)
+        }
         WorkbenchTabKind::Terminal(seq) => build_terminal_tab_body(*seq, state, t),
-        WorkbenchTabKind::Browser => build_browser_tab_body(t),
+        WorkbenchTabKind::Browser => build_browser_tab_body(state, t),
         WorkbenchTabKind::Checkpoints => build_checkpoints_tab_body(state, t),
     }
 }
 
-/// Top-left empty workbench launcher matching legacy `right-panel.tsx` / `surface-launcher.css`.
-fn build_surface_launcher(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let mut items = col()
+fn looks_like_url(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.contains(char::is_whitespace) {
+        return false;
+    }
+    s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("localhost:")
+        || s.starts_with("127.0.0.1:")
+        || s.starts_with("www.")
+}
+
+fn normalize_browser_url(raw: &str) -> String {
+    let s = raw.trim();
+    if s.starts_with("http://") || s.starts_with("https://") {
+        s.to_owned()
+    } else {
+        format!("http://{s}")
+    }
+}
+
+fn matching_workspace_files(state: &DesktopState, query: &str, limit: usize) -> Vec<String> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for path in &state.workbench.files.all_files_index {
+        if path.to_ascii_lowercase().contains(&q) {
+            out.push(path.clone());
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        for (entry, _) in state.workbench.files.visible_tree_rows() {
+            if !entry.is_dir && entry.rel_path.to_ascii_lowercase().contains(&q) {
+                out.push(entry.rel_path);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn submit_new_tab_query(s: &mut DesktopState) {
+    let query = s.workbench.new_tab_query.text.trim().to_owned();
+    if query.is_empty() {
+        return;
+    }
+    if looks_like_url(&query) {
+        let url = normalize_browser_url(&query);
+        s.workbench.browser_url_edit.replace_text(&url);
+        s.workbench.open_or_replace_new_tab(WorkbenchTab {
+            id: "tab:browser".into(),
+            kind: WorkbenchTabKind::Browser,
+            title: "浏览器".into(),
+            badge: None,
+            closable: true,
+            preview: false,
+        });
+        return;
+    }
+    s.workbench.files.ensure_search_index();
+    if let Some(first) = matching_workspace_files(s, &query, 1).into_iter().next() {
+        s.workbench.open_file_preview(&first, true);
+    }
+}
+
+/// Pigcode monochrome graphite `"新标签页"` home launcher:
+/// top search/URL jump input + responsive 2-column (1-column `< 340px`) flat hairline surface
+/// grid replacing the active `"新标签页"` slot in-place + subtle `"最近关闭"` row when non-empty.
+fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let effective_w = if state.workbench.maximized {
+        state.workbench.rendered_width.max(state.workbench.width)
+    } else if state.workbench.rendered_width > 60.0 {
+        state.workbench.rendered_width
+    } else {
+        state.workbench.width
+    };
+    let single_col = effective_w < 340.0;
+    let query = state.workbench.new_tab_query.text.trim();
+    let is_url = looks_like_url(query);
+    let matches = if query.is_empty() || is_url {
+        Vec::new()
+    } else {
+        matching_workspace_files(state, query, 6)
+    };
+
+    let search_bar = row()
+        .key("wb-new-tab-search-wrap")
         .w_full()
-        .max_w(320.0)
-        .gap(6.0)
-        .child(text("打开面板").font(t.ty_caption).color(t.text_muted))
-        .child(launcher_row(
+        .h(38.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(10.0)
+        .fill(t.field_bg)
+        .border(0.5, t.control_border)
+        .child(icon(&icons::SEARCH, 14.0).color(t.text_muted))
+        .child(
+            el().grow(1.0).shrink().min_w(0.0).child(
+                TextInput::new(&state.workbench.new_tab_query)
+                    .plain()
+                    .label("搜索文件或输入 URL")
+                    .placeholder("搜索文件或输入 URL…")
+                    .width(None)
+                    .on_edit(|s: &mut DesktopState| &mut s.workbench.new_tab_query)
+                    .on_change(|s: &mut DesktopState, _tx| {
+                        s.workbench.files.ensure_search_index();
+                    })
+                    .on_submit(|s: &mut DesktopState, _tx| {
+                        submit_new_tab_query(s);
+                    })
+                    .build(&t.kit)
+                    .key("wb_new_tab_query_input"),
+            ),
+        );
+
+    let mut inner = col()
+        .w_full()
+        .max_w(420.0)
+        .gap(18.0)
+        .child(search_bar);
+
+    if is_url {
+        let target_url = normalize_browser_url(query);
+        let url_for_click = target_url.clone();
+        inner = inner.child(
+            row()
+                .key("wb-new-tab-open-url")
+                .role("button")
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .border(0.5, t.hairline)
+                .fill(t.content_bg)
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .press(t.selected)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .press_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(move |s: &mut DesktopState| {
+                    s.workbench.browser_url_edit.replace_text(&url_for_click);
+                    s.workbench.open_or_replace_new_tab(WorkbenchTab {
+                        id: "tab:browser".into(),
+                        kind: WorkbenchTabKind::Browser,
+                        title: "浏览器".into(),
+                        badge: None,
+                        closable: true,
+                        preview: false,
+                    });
+                })
+                .child(icon(&icons::GLOBE, 14.0).color(t.text_secondary))
+                .child(
+                    text(format!("在浏览器中打开 {target_url}"))
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+    } else if !matches.is_empty() {
+        let mut results = col()
+            .key("wb-new-tab-results")
+            .w_full()
+            .radius(10.0)
+            .border(0.5, t.hairline)
+            .fill(t.content_bg)
+            .clip_rounded(10.0);
+        for (idx, path) in matches.into_iter().enumerate() {
+            if idx > 0 {
+                results = results.child(hairline(t.hairline).w_full());
+            }
+            let file_name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+            let dir = path.rsplit_once('/').map(|(d, _)| d.to_owned());
+            let open_path = path.clone();
+            let mut r = row()
+                .key(format!("wb-new-tab-match-{idx}"))
+                .role("button")
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .press(t.selected)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .press_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(move |s: &mut DesktopState| {
+                    s.workbench.open_file_preview(&open_path, true);
+                })
+                .child(icon(&icons::FILE, 13.0).color(t.text_muted))
+                .child(
+                    text(file_name)
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .truncate(),
+                );
+            if let Some(parent) = dir {
+                r = r.child(
+                    text(parent)
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                );
+            }
+            results = results.child(r);
+        }
+        inner = inner.child(results);
+    }
+
+    let diff_badge =
+        (state.workbench.diff_file_count > 0).then(|| state.workbench.diff_file_count.to_string());
+
+    let cards = vec![
+        new_tab_surface_card(
             "wb-launch-files",
             &icons::FOLDER,
             "文件",
-            "浏览项目目录、搜索并预览文件",
+            "浏览项目目录与代码",
+            None,
             t,
             |s| {
-                s.workbench.open_or_focus(WorkbenchTab {
+                s.workbench.open_or_replace_new_tab(WorkbenchTab {
                     id: "tab:files".into(),
                     kind: WorkbenchTabKind::Files,
                     title: "文件".into(),
@@ -395,44 +534,38 @@ fn build_surface_launcher(state: &DesktopState, t: &PigcodeTheme) -> El {
                     preview: false,
                 });
             },
-        ))
-        .child(launcher_row(
+        ),
+        new_tab_surface_card(
             "wb-launch-diff",
             &icons::DIFF_PM,
             "改动",
-            "以统一或分栏视图检查工作区变更",
+            "审查当前会话或工作区变更",
+            diff_badge.as_deref(),
             t,
             |s| {
-                let badge = (s.workbench.diff_file_count > 0)
-                    .then(|| s.workbench.diff_file_count.to_string());
-                s.workbench.open_or_focus(WorkbenchTab {
-                    id: "tab:diff".into(),
-                    kind: WorkbenchTabKind::Diff,
-                    title: "改动".into(),
-                    badge,
-                    closable: true,
-                    preview: false,
-                });
+                s.open_diff_for_turn_or_session(None);
             },
-        ))
-        .child(launcher_row(
+        ),
+        new_tab_surface_card(
             "wb-launch-terminal",
             &icons::TERMINAL,
             "终端",
-            "启动独立嵌入式实时 PTY 终端会话",
+            "嵌入式实时 PTY 终端",
+            None,
             t,
             |s| {
                 let _ = s.open_new_workbench_terminal();
             },
-        ))
-        .child(launcher_row(
+        ),
+        new_tab_surface_card(
             "wb-launch-checkpoints",
             &icons::CLOCK,
             "检查点",
-            "查看历史快照并在需要时回退工作区",
+            "查看并恢复历史快照",
+            None,
             t,
             |s| {
-                s.workbench.open_or_focus(WorkbenchTab {
+                s.workbench.open_or_replace_new_tab(WorkbenchTab {
                     id: "tab:checkpoints".into(),
                     kind: WorkbenchTabKind::Checkpoints,
                     title: "检查点".into(),
@@ -441,15 +574,16 @@ fn build_surface_launcher(state: &DesktopState, t: &PigcodeTheme) -> El {
                     preview: false,
                 });
             },
-        ))
-        .child(launcher_row(
+        ),
+        new_tab_surface_card(
             "wb-launch-browser",
             &icons::GLOBE,
             "浏览器",
-            "预览本地开发服务页面",
+            "预览本地开发页面",
+            None,
             t,
             |s| {
-                s.workbench.open_or_focus(WorkbenchTab {
+                s.workbench.open_or_replace_new_tab(WorkbenchTab {
                     id: "tab:browser".into(),
                     kind: WorkbenchTabKind::Browser,
                     title: "浏览器".into(),
@@ -458,726 +592,158 @@ fn build_surface_launcher(state: &DesktopState, t: &PigcodeTheme) -> El {
                     preview: false,
                 });
             },
-        ));
+        ),
+    ];
+
+    let mut grid = col().w_full().gap(8.0);
+    if single_col {
+        for card in cards {
+            grid = grid.child(card);
+        }
+    } else {
+        let mut iter = cards.into_iter();
+        while let Some(left) = iter.next() {
+            let mut r = row()
+                .w_full()
+                .gap(8.0)
+                .child(el().grow(1.0).shrink().min_w(0.0).child(left));
+            if let Some(right) = iter.next() {
+                r = r.child(el().grow(1.0).shrink().min_w(0.0).child(right));
+            } else {
+                r = r.child(el().grow(1.0).shrink().min_w(0.0));
+            }
+            grid = grid.child(r);
+        }
+    }
+
+    inner = inner.child(
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(text("打开").font(t.ty_small).color(t.text_muted))
+            .child(grid),
+    );
 
     if let Some(last) = state.workbench.recently_closed.last() {
         let title = last.title.clone();
-        items = items.child(
-            row()
-                .key("wb-launch-reopen")
-                .role("button")
+        inner = inner.child(
+            col()
                 .w_full()
-                .h(32.0)
-                .mt(4.0)
-                .px(10.0)
                 .gap(8.0)
-                .center_y()
-                .radius(8.0)
-                .hover(t.hover)
-                .on_press(|s: &mut DesktopState| s.reopen_last_closed_workbench_tab())
-                .child(icon(&icons::REFRESH, 13.0).color(t.text_muted))
+                .child(hairline(t.hairline).w_full())
+                .child(text("最近关闭").font(t.ty_small).color(t.text_muted))
                 .child(
-                    text(format!("重新打开「{title}」"))
-                        .font(t.ty_caption)
-                        .color(t.text_secondary),
+                    row()
+                        .key("wb-launch-reopen")
+                        .role("button")
+                        .w_full()
+                        .h(34.0)
+                        .px(10.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(8.0)
+                        .border(0.5, t.hairline)
+                        .fill(t.content_bg)
+                        .cursor(t.interactive_cursor())
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .press_motion(Anim::INSTANT, Anim::INSTANT)
+                        .on_press(|s: &mut DesktopState| s.reopen_last_closed_workbench_tab())
+                        .child(icon(&icons::REFRESH, 13.0).color(t.text_muted))
+                        .child(
+                            text(format!("重新打开「{title}」"))
+                                .font(t.ty_caption)
+                                .color(t.text_secondary)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        ),
                 ),
         );
     }
 
     col()
-        .key("wb-empty-launcher")
+        .key("wb-new-tab-home")
         .w_full()
         .grow(1.0)
         .shrink()
+        .min_w(0.0)
         .min_h(0.0)
-        .px(20.0)
-        .py(22.0)
-        .child(items)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .items_center()
+        .px(24.0)
+        .py(28.0)
+        .child(inner)
 }
 
-fn launcher_row(
+fn new_tab_surface_card(
     key: &'static str,
     glyph: &'static Icon,
     title: &'static str,
     desc: &'static str,
+    badge: Option<&str>,
     t: &PigcodeTheme,
     on_press: fn(&mut DesktopState),
 ) -> El {
+    let mut title_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(title)
+                .font(t.ty_ui_medium)
+                .color(t.text_primary)
+                .truncate(),
+        );
+    if let Some(b) = badge {
+        title_row = title_row.child(
+            el().px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(t.field_bg)
+                .child(text(b.to_owned()).font(t.ty_small).color(t.text_muted)),
+        );
+    }
+
     row()
         .key(key)
         .role("button")
         .w_full()
-        .px(10.0)
-        .py(8.0)
+        .min_w(0.0)
+        .px(11.0)
+        .py(10.0)
         .gap(10.0)
         .center_y()
-        .radius(8.0)
+        .radius(10.0)
+        .fill(t.content_bg)
         .border(0.5, t.hairline)
+        .cursor(t.interactive_cursor())
         .hover(t.hover)
         .press(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
         .on_press(on_press)
-        .child(icon(glyph, 15.0).color(t.text_secondary))
+        .child(
+            el().size(28.0, 28.0)
+                .radius(7.0)
+                .fill(t.field_bg)
+                .center()
+                .child(icon(glyph, 14.0).color(t.text_secondary)),
+        )
         .child(
             col()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(title).font(t.ty_ui_medium).color(t.text_primary))
+                .child(title_row)
                 .child(text(desc).font(t.ty_small).color(t.text_muted).truncate()),
         )
-}
-
-// ============================================================================
-// Real Files Tab (`files-surface.tsx` + `file-explorer.tsx` + `file-viewer.tsx`)
-// ============================================================================
-
-fn build_files_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let files = &state.workbench.files;
-    let selected_path = files.selected_path.as_deref();
-    let loaded = selected_path.and_then(|p| files.loaded_file(p));
-    let effective_w = if state.workbench.maximized {
-        state.workbench.rendered_width.max(state.workbench.width)
-    } else {
-        state.workbench.width
-    };
-    let narrow = effective_w < FILES_SPLIT_BREAKPOINT;
-
-    let toolbar = build_file_toolbar(
-        selected_path,
-        loaded,
-        true,
-        files.explorer_open,
-        files.markdown_preview,
-        &files.root_name,
-        t,
-    );
-
-    let body = if narrow {
-        if files.explorer_open {
-            build_file_explorer(state, t, true)
-        } else {
-            build_file_viewer(selected_path, loaded, files.markdown_preview, t)
-        }
-    } else if files.explorer_open {
-        let explorer_w = (effective_w * 0.38).clamp(152.0, 240.0);
-        row()
-            .key("wb-files-split")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .min_h(0.0)
-            .child(
-                el().key("wb-file-explorer-col")
-                    .w(explorer_w)
-                    .h_full()
-                    .min_w(0.0)
-                    .child(build_file_explorer(state, t, false)),
-            )
-            .child(el().w(1.0).h_full().fill(t.hairline))
-            .child(build_file_viewer(
-                selected_path,
-                loaded,
-                files.markdown_preview,
-                t,
-            ))
-    } else {
-        build_file_viewer(selected_path, loaded, files.markdown_preview, t)
-    };
-
-    col()
-        .key("wb-files-pane")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .min_h(0.0)
-        .child(toolbar)
-        .child(hairline(t.hairline).w_full())
-        .child(body)
-}
-
-fn build_standalone_file_tab_body(path: &str, state: &DesktopState, t: &PigcodeTheme) -> El {
-    let files = &state.workbench.files;
-    let loaded = files.loaded_file(path);
-    let toolbar = build_file_toolbar(
-        Some(path),
-        loaded,
-        false,
-        false,
-        files.markdown_preview,
-        &files.root_name,
-        t,
-    );
-
-    col()
-        .key(format!("wb-file-tab-{path}"))
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .min_h(0.0)
-        .child(toolbar)
-        .child(hairline(t.hairline).w_full())
-        .child(build_file_viewer(
-            Some(path),
-            loaded,
-            files.markdown_preview,
-            t,
-        ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_file_toolbar(
-    path: Option<&str>,
-    loaded: Option<&LoadedFile>,
-    show_explorer_toggle: bool,
-    explorer_open: bool,
-    markdown_preview: bool,
-    root_name: &str,
-    t: &PigcodeTheme,
-) -> El {
-    let mut bar = row()
-        .key("wb-files-toolbar")
-        .w_full()
-        .h(34.0)
-        .px(8.0)
-        .gap(6.0)
-        .center_y();
-
-    if show_explorer_toggle {
-        let mut toggle = el()
-            .key("wb-files-toggle-tree")
-            .role("button")
-            .label(if explorer_open {
-                "收起文件目录"
-            } else {
-                "展开文件目录"
-            })
-            .size(24.0, 24.0)
-            .radius(5.0)
-            .center()
-            .fill(if explorer_open {
-                t.selected
-            } else {
-                Color::TRANSPARENT
-            })
-            .on_press(|s: &mut DesktopState| {
-                s.workbench.files.explorer_open = !s.workbench.files.explorer_open;
-            })
-            .child(icon(&icons::SIDEBAR_LEFT, 13.5).color(if explorer_open {
-                t.text_primary
-            } else {
-                t.text_muted
-            }));
-        if !explorer_open {
-            toggle = toggle.hover(t.hover).press(t.selected);
-        }
-        bar = bar.child(toggle);
-    }
-
-    // Breadcrumbs: root › dir › file
-    let mut crumbs = row()
-        .key("wb-files-breadcrumbs")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(3.0)
-        .center_y()
-        .scroll_x();
-
-    crumbs = crumbs.child(
-        el().key("wb-crumb-root")
-            .role("button")
-            .px(4.0)
-            .py(2.0)
-            .radius(4.0)
-            .hover(t.hover)
-            .on_press(|s: &mut DesktopState| s.workbench.files.reveal_dir(""))
-            .child(
-                text(root_name.to_owned())
-                    .font(t.ty_caption)
-                    .color(t.text_muted),
-            ),
-    );
-
-    if let Some(rel) = path {
-        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-        let mut accum = String::new();
-        for (idx, seg) in parts.iter().enumerate() {
-            let is_last = idx + 1 == parts.len();
-            if !accum.is_empty() {
-                accum.push('/');
-            }
-            accum.push_str(seg);
-            crumbs = crumbs.child(text("›").font(t.ty_small).color(t.text_muted));
-            if is_last {
-                crumbs = crumbs.child(
-                    text((*seg).to_owned())
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .truncate(),
-                );
-            } else {
-                let target_dir = accum.clone();
-                crumbs = crumbs.child(
-                    el().key(format!("wb-crumb-{target_dir}"))
-                        .role("button")
-                        .px(4.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .hover(t.hover)
-                        .on_press(move |s: &mut DesktopState| {
-                            s.workbench.files.reveal_dir(&target_dir);
-                        })
-                        .child(
-                            text((*seg).to_owned())
-                                .font(t.ty_caption)
-                                .color(t.text_muted),
-                        ),
-                );
-            }
-        }
-    }
-
-    bar = bar.child(crumbs);
-
-    if let Some(file) = loaded {
-        bar = bar.child(
-            text(format_byte_size(file.byte_size))
-                .font(t.ty_small)
-                .color(t.text_muted),
-        );
-        if file.is_markdown && !file.is_binary {
-            bar = bar.child(
-                row()
-                    .key("wb-files-md-mode")
-                    .role("button")
-                    .label(if markdown_preview {
-                        "切换到源码视图"
-                    } else {
-                        "切换到 Markdown 预览"
-                    })
-                    .h(22.0)
-                    .px(7.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(5.0)
-                    .border(0.5, t.control_border)
-                    .hover(t.hover)
-                    .on_press(|s: &mut DesktopState| {
-                        s.workbench.files.markdown_preview = !s.workbench.files.markdown_preview;
-                    })
-                    .child(
-                        icon(
-                            if markdown_preview {
-                                &icons::CODE
-                            } else {
-                                &icons::EYE
-                            },
-                            11.5,
-                        )
-                        .color(t.text_secondary),
-                    )
-                    .child(
-                        text(if markdown_preview { "源码" } else { "预览" })
-                            .font(t.ty_small)
-                            .color(t.text_secondary),
-                    ),
-            );
-        }
-    }
-
-    if show_explorer_toggle && let Some(rel) = path {
-        let open_path = rel.to_owned();
-        bar = bar.child(
-            el().key("wb-files-open-tab")
-                .role("button")
-                .label("在独立标签页打开")
-                .size(22.0, 22.0)
-                .radius(5.0)
-                .center()
-                .hover(t.hover)
-                .on_press(move |s: &mut DesktopState| {
-                    s.workbench.open_file_preview(&open_path, true);
-                })
-                .child(icon(&icons::EXTERNAL_TAB, 12.0).color(t.text_muted)),
-        );
-    }
-
-    bar
-}
-
-fn build_file_explorer(state: &DesktopState, t: &PigcodeTheme, collapse_on_select: bool) -> El {
-    let files = &state.workbench.files;
-    let visible = files.visible_tree_rows();
-    let searching = !files.search_edit.text.trim().is_empty();
-
-    let header = row()
-        .key("wb-file-explorer-head")
-        .w_full()
-        .h(30.0)
-        .px(8.0)
-        .gap(6.0)
-        .center_y()
-        .child(
-            text(files.root_name.clone())
-                .font(t.ty_caption)
-                .color(t.text_secondary)
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            el().key("wb-files-refresh")
-                .role("button")
-                .label("刷新文件树")
-                .size(22.0, 22.0)
-                .radius(5.0)
-                .center()
-                .hover(t.hover)
-                .on_press(|s: &mut DesktopState| s.workbench.files.refresh())
-                .child(icon(&icons::REFRESH, 12.0).color(t.text_muted)),
-        );
-
-    let search_box = el()
-        .key("wb-files-search-wrap")
-        .w_full()
-        .px(8.0)
-        .pb(6.0)
-        .child(
-            el().w_full().h(26.0).radius(6.0).fill(t.field_bg).child(
-                TextInput::new(&files.search_edit)
-                    .plain()
-                    .label("搜索文件")
-                    .placeholder("搜索文件…")
-                    .leading_icon(&icons::SEARCH)
-                    .width(None)
-                    .on_edit(|s: &mut DesktopState| &mut s.workbench.files.search_edit)
-                    .on_change(|s: &mut DesktopState, _tx| {
-                        s.workbench.files.ensure_search_index();
-                    })
-                    .build(&t.kit)
-                    .key("wb_files_search_input"),
-            ),
-        );
-
-    let mut tree = col()
-        .key("wb-file-tree")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .min_h(0.0)
-        .px(6.0)
-        .pb(8.0)
-        .gap(1.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
-
-    if visible.is_empty() {
-        tree = tree.child(
-            el().w_full().py(20.0).center().child(
-                text(if searching {
-                    "未找到匹配文件"
-                } else {
-                    "目录为空"
-                })
-                .font(t.ty_caption)
-                .color(t.text_muted),
-            ),
-        );
-    } else {
-        for (entry, depth) in visible {
-            tree = tree.child(build_explorer_row(
-                &entry,
-                depth,
-                searching,
-                collapse_on_select,
-                state,
-                t,
-            ));
-        }
-    }
-
-    col()
-        .key("wb-file-explorer")
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .child(header)
-        .child(search_box)
-        .child(tree)
-}
-
-fn build_explorer_row(
-    entry: &DirEntryInfo,
-    depth: usize,
-    searching: bool,
-    collapse_on_select: bool,
-    state: &DesktopState,
-    t: &PigcodeTheme,
-) -> El {
-    let indent = 6.0 + depth as f32 * 12.0;
-    if entry.is_dir {
-        let expanded = state
-            .workbench
-            .files
-            .expanded_dirs
-            .contains(&entry.rel_path);
-        let dir_path = entry.rel_path.clone();
-        row()
-            .key(format!("tree-dir-{}", entry.rel_path))
-            .role("button")
-            .w_full()
-            .h(26.0)
-            .pl(indent)
-            .pr(6.0)
-            .gap(5.0)
-            .center_y()
-            .radius(6.0)
-            .hover(t.hover)
-            .on_press(move |s: &mut DesktopState| {
-                s.workbench.files.toggle_dir(&dir_path);
-            })
-            .child(
-                icon(
-                    if expanded {
-                        &icons::CHEVRON_DOWN
-                    } else {
-                        &icons::CHEVRON_RIGHT
-                    },
-                    11.0,
-                )
-                .color(t.text_muted),
-            )
-            .child(icon(&icons::FOLDER, 13.0).color(t.text_secondary))
-            .child(
-                text(entry.name.clone())
-                    .font(t.ty_ui)
-                    .color(t.text_primary)
-                    .truncate()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
-            )
-    } else {
-        let selected =
-            state.workbench.files.selected_path.as_deref() == Some(entry.rel_path.as_str());
-        let click_path = entry.rel_path.clone();
-        let dbl_path = entry.rel_path.clone();
-        let label = if searching {
-            entry.rel_path.clone()
-        } else {
-            entry.name.clone()
-        };
-
-        let mut item = row()
-            .key(format!("tree-file-{}", entry.rel_path))
-            .role("button")
-            .w_full()
-            .h(26.0)
-            .pl(indent + if searching { 4.0 } else { 14.0 })
-            .pr(6.0)
-            .gap(6.0)
-            .center_y()
-            .radius(6.0)
-            .fill(if selected {
-                t.selected
-            } else {
-                Color::TRANSPARENT
-            })
-            .on_press(move |s: &mut DesktopState| {
-                s.workbench.files.select_file(&click_path);
-                if collapse_on_select {
-                    s.workbench.files.explorer_open = false;
-                }
-            })
-            .on_double_press(move |s: &mut DesktopState| {
-                s.workbench.open_file_preview(&dbl_path, true);
-            })
-            .child(icon(&icons::FILE, 13.0).color(if selected {
-                t.text_primary
-            } else {
-                t.text_muted
-            }))
-            .child(
-                text(label)
-                    .font(if selected { t.ty_ui_medium } else { t.ty_ui })
-                    .color(if selected {
-                        t.text_primary
-                    } else {
-                        t.text_body
-                    })
-                    .truncate()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
-            );
-        if !selected {
-            item = item.hover(t.hover);
-        }
-        item
-    }
-}
-
-fn build_file_viewer(
-    selected_path: Option<&str>,
-    loaded: Option<&LoadedFile>,
-    markdown_preview: bool,
-    t: &PigcodeTheme,
-) -> El {
-    let Some(path) = selected_path else {
-        return col()
-            .key("wb-file-viewer-empty")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .min_h(0.0)
-            .h_full()
-            .center()
-            .gap(8.0)
-            .child(icon(&icons::FILE, 20.0).color(t.text_muted))
-            .child(
-                text("选择一个文件查看")
-                    .font(t.ty_caption)
-                    .color(t.text_muted),
-            );
-    };
-
-    let Some(file) = loaded else {
-        return col()
-            .key("wb-file-viewer-loading")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .min_h(0.0)
-            .h_full()
-            .center()
-            .child(
-                text(format!("正在加载 {path}…"))
-                    .font(t.ty_caption)
-                    .color(t.text_muted),
-            );
-    };
-
-    if let Some(err) = &file.error {
-        return col()
-            .key("wb-file-viewer-error")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .min_h(0.0)
-            .h_full()
-            .center()
-            .px(16.0)
-            .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap());
-    }
-
-    if file.is_binary {
-        return col()
-            .key("wb-file-viewer-binary")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .min_h(0.0)
-            .h_full()
-            .center()
-            .gap(6.0)
-            .child(icon(&icons::FILE, 20.0).color(t.text_muted))
-            .child(
-                text("二进制文件，不支持文本预览")
-                    .font(t.ty_ui)
-                    .color(t.text_secondary),
-            )
-            .child(
-                text(format_byte_size(file.byte_size))
-                    .font(t.ty_caption)
-                    .color(t.text_muted),
-            );
-    }
-
-    if file.is_markdown && markdown_preview {
-        return col()
-            .key(format!("wb-file-viewer-md-{path}"))
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .min_h(0.0)
-            .h_full()
-            .px(16.0)
-            .py(14.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(Markdown::new(&file.content).build(&t.kit));
-    }
-
-    // Line-numbered monospace code viewer (horizontal + vertical scroll, no mid-token wrapping).
-    let mut inner_lines = col().py(8.0);
-
-    if file.lines.is_empty() {
-        inner_lines = inner_lines.child(
-            el().px(14.0)
-                .py(8.0)
-                .child(text("（空文件）").font(t.ty_caption).color(t.text_muted)),
-        );
-    } else {
-        for (idx, line) in file.lines.iter().enumerate() {
-            let line_no = idx + 1;
-            inner_lines = inner_lines.child(
-                row()
-                    .h(19.0)
-                    .pr(16.0)
-                    .gap(10.0)
-                    .center_y()
-                    .child(
-                        el().w(38.0).pr(4.0).justify_end().child(
-                            text(line_no.to_string())
-                                .font(t.ty_small)
-                                .color(t.text_muted.alpha(0.75)),
-                        ),
-                    )
-                    .child(
-                        text(if line.is_empty() {
-                            " ".to_owned()
-                        } else {
-                            line.clone()
-                        })
-                        .font(t.ty_mono)
-                        .color(t.text_primary),
-                    ),
-            );
-        }
-    }
-
-    if file.truncated {
-        inner_lines = inner_lines.child(
-            el().px(14.0).pt(10.0).pb(6.0).child(
-                text(format!(
-                    "仅展示前 {} 行（共 {} 行，{}）",
-                    file.lines.len(),
-                    file.total_lines,
-                    format_byte_size(file.byte_size)
-                ))
-                .font(t.ty_small)
-                .color(t.text_muted),
-            ),
-        );
-    }
-
-    el().key(format!("wb-file-viewer-code-{path}"))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .min_h(0.0)
-        .h_full()
-        .scroll_xy()
-        .child(inner_lines)
 }
 
 // ============================================================================
@@ -1187,6 +753,59 @@ fn build_file_viewer(
 fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
     let is_split = state.workbench.diff_state.mode() == DiffMode::Split;
     let file_count = state.workbench.diff_file_count;
+    let scope = state.workbench.diff_scope;
+
+    let scope_btn = |key: &'static str, label: &'static str, target: WorkbenchDiffScope| {
+        let active = scope == target;
+        let mut btn = el()
+            .key(key)
+            .role("button")
+            .h(20.0)
+            .px(7.0)
+            .radius(5.0)
+            .center()
+            .cursor(t.interactive_cursor())
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .fill(if active {
+                t.surface_active
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut DesktopState| s.set_workbench_diff_scope(target))
+            .child(
+                text(label)
+                    .font(t.ty_small)
+                    .color(if active {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    }),
+            );
+        if !active {
+            btn = btn.hover(t.hover).press(t.selected);
+        }
+        btn
+    };
+
+    let scope_toggle = row()
+        .key("wb-diff-scope-toggle")
+        .padding(1.5)
+        .gap(1.0)
+        .center_y()
+        .radius(6.5)
+        .fill(t.field_bg)
+        .border(0.5, t.hairline)
+        .child(scope_btn(
+            "wb-diff-scope-session",
+            "当前会话",
+            WorkbenchDiffScope::Session,
+        ))
+        .child(scope_btn(
+            "wb-diff-scope-workspace",
+            "工作区",
+            WorkbenchDiffScope::Workspace,
+        ));
 
     let summary_bar = row()
         .key("wb-diff-summary")
@@ -1195,20 +814,13 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .px(12.0)
         .gap(8.0)
         .center_y()
+        .child(scope_toggle)
         .child(
-            text(format!("{file_count} 个文件变更"))
+            text(format!("{file_count} 文件"))
                 .font(t.ty_caption)
-                .color(t.text_secondary),
-        )
-        .child(
-            text(if state.workbench.diff_is_live_git {
-                "· Git"
-            } else {
-                "· 示例"
-            })
-            .font(t.ty_small)
-            .color(t.text_muted)
-            .grow(1.0),
+                .color(t.text_secondary)
+                .grow(1.0)
+                .truncate(),
         )
         .child(
             text(format!("+{}", state.workbench.diff_added))
@@ -1223,10 +835,12 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(
             el().key("wb-diff-refresh")
                 .role("button")
-                .label("刷新工作区改动")
+                .label("刷新改动")
+                .help("刷新改动")
                 .size(22.0, 22.0)
                 .radius(5.0)
                 .center()
+                .cursor(t.interactive_cursor())
                 .hover(t.hover)
                 .on_press(|s: &mut DesktopState| s.refresh_active_diff())
                 .child(icon(&icons::REFRESH, 12.0).color(t.text_muted)),
@@ -1238,6 +852,7 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .px(8.0)
                 .radius(5.0)
                 .center()
+                .cursor(t.interactive_cursor())
                 .border(0.5, t.control_border)
                 .hover(t.hover)
                 .on_press(|s: &mut DesktopState| {
@@ -1256,21 +871,29 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         );
 
     let body = if file_count == 0 && state.workbench.diff_is_live_git {
+        let empty_title = if scope == WorkbenchDiffScope::Session {
+            "当前会话暂无文件改动"
+        } else {
+            "工作区暂无未提交改动"
+        };
+        let empty_hint = if scope == WorkbenchDiffScope::Session {
+            "Agent 在当前会话编辑文件后将在此显示增量 Diff，也可切换查看整个工作区"
+        } else {
+            "编辑文件或让 Agent 改动代码后将在此实时显示 Diff"
+        };
         col()
             .w_full()
             .grow(1.0)
             .center()
+            .px(20.0)
             .gap(6.0)
             .child(icon(&icons::CHECK, 20.0).color(t.text_muted))
+            .child(text(empty_title).font(t.ty_ui).color(t.text_secondary))
             .child(
-                text("工作区暂无未提交改动")
-                    .font(t.ty_ui)
-                    .color(t.text_secondary),
-            )
-            .child(
-                text("编辑文件或让 Agent 改动代码后将在此实时显示 Diff")
+                text(empty_hint)
                     .font(t.ty_caption)
-                    .color(t.text_muted),
+                    .color(t.text_muted)
+                    .wrap(),
             )
     } else {
         let mut diff_kit = t.kit.clone();
@@ -1344,7 +967,12 @@ fn build_terminal_tab_body(seq: usize, state: &DesktopState, t: &PigcodeTheme) -
 // Browser & Checkpoints Tabs
 // ============================================================================
 
-fn build_browser_tab_body(t: &PigcodeTheme) -> El {
+fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let url = if state.workbench.browser_url_edit.text.trim().is_empty() {
+        "http://localhost:3000"
+    } else {
+        state.workbench.browser_url_edit.text.trim()
+    };
     col()
         .key("wb-browser-pane")
         .w_full()
@@ -1363,9 +991,10 @@ fn build_browser_tab_body(t: &PigcodeTheme) -> El {
                 .border(0.5, t.hairline)
                 .child(icon(&icons::GLOBE, 13.0).color(t.text_muted))
                 .child(
-                    text("http://localhost:5173")
+                    text(url.to_owned())
                         .font(t.ty_caption)
-                        .color(t.text_secondary),
+                        .color(t.text_secondary)
+                        .truncate(),
                 ),
         )
         .child(
@@ -1413,11 +1042,12 @@ fn build_checkpoints_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .gap(4.0)
                 .center_y()
                 .radius(5.0)
+                .cursor(t.interactive_cursor())
                 .border(0.5, t.control_border)
                 .hover(t.hover)
                 .on_press(|s: &mut DesktopState| s.create_manual_checkpoint())
                 .child(icon(&icons::PLUS, 11.0).color(t.text_secondary))
-                .child(text("创建快照").font(t.ty_small).color(t.text_secondary)),
+                .child(text("创建检查点").font(t.ty_small).color(t.text_secondary)),
         );
 
     let mut list = col()
@@ -1475,6 +1105,7 @@ fn checkpoint_card(cp: &CheckpointItem, confirming: bool, t: &PigcodeTheme) -> E
         CheckpointPhase::Manual => t.text_primary,
     };
 
+    let display_label = crate::state::normalize_checkpoint_label(cp.phase, cp.label.as_deref());
     let mut meta = row().w_full().gap(6.0).center_y().child(
         el().px(6.0)
             .py(2.0)
@@ -1482,7 +1113,7 @@ fn checkpoint_card(cp: &CheckpointItem, confirming: bool, t: &PigcodeTheme) -> E
             .fill(t.field_bg)
             .child(text(cp.phase.label()).font(t.ty_small).color(phase_color)),
     );
-    if let Some(label) = &cp.label {
+    if let Some(label) = &display_label {
         meta = meta.child(
             text(label.clone())
                 .font(t.ty_ui)
@@ -1503,10 +1134,7 @@ fn checkpoint_card(cp: &CheckpointItem, confirming: bool, t: &PigcodeTheme) -> E
 
     let cp_id = cp.id.clone();
     let confirm_id = cp.id.clone();
-    let label_desc = cp
-        .label
-        .clone()
-        .unwrap_or_else(|| cp.phase.label().to_owned());
+    let label_desc = display_label.unwrap_or_else(|| cp.phase.label().to_owned());
 
     let actions = if confirming {
         row()

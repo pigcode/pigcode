@@ -69,6 +69,8 @@ pub struct DesktopUiPrefs {
     pub host_colors: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<crate::ui::theme::AppearanceConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_details_open: Option<bool>,
 }
 
 /// Complete initial/refreshed snapshot hydrated from a single Host (local or remote).
@@ -77,6 +79,8 @@ pub struct HostHydrationPayload {
     pub slot: HostSlot,
     pub projects: Vec<ProjectSummary>,
     pub threads: Vec<ThreadSummary>,
+    pub worktrees: HashMap<ProjectId, Vec<WorktreeSummary>>,
+    pub project_git_info: HashMap<ProjectId, (bool, Option<String>)>,
     pub agents: Vec<AgentInstanceOption>,
     pub default_instance_id: Option<String>,
     pub relay_view: Option<RelayViewResult>,
@@ -176,6 +180,12 @@ pub enum BridgeCommand {
         from_checkpoint_id: Option<CheckpointId>,
         to_checkpoint_id: Option<CheckpointId>,
     },
+    TurnCheckpointDiff {
+        host_id: HostId,
+        thread_id: ThreadId,
+        from_checkpoint_id: CheckpointId,
+        to_checkpoint_id: CheckpointId,
+    },
     CheckpointRestore {
         host_id: HostId,
         thread_id: ThreadId,
@@ -271,6 +281,11 @@ pub enum BridgeEvent {
         host_id: HostId,
         project: ProjectSummary,
     },
+    ProjectGitProbed {
+        project_id: ProjectId,
+        is_git: bool,
+        branch: Option<String>,
+    },
     WorktreesLoaded {
         project_id: ProjectId,
         worktrees: Vec<WorktreeSummary>,
@@ -298,6 +313,11 @@ pub enum BridgeEvent {
     CheckpointDiffLoaded {
         thread_id: ThreadId,
         diff: CheckpointDiffResult,
+    },
+    TurnCheckpointDiffLoaded {
+        from_checkpoint_id: CheckpointId,
+        to_checkpoint_id: CheckpointId,
+        diff: Option<CheckpointDiffResult>,
     },
     CheckpointRestored {
         thread_id: ThreadId,
@@ -711,10 +731,39 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             .await;
             match res {
                 Ok(added) => {
+                    let project = added.project;
+                    let pid = project.id.clone();
+                    let root_path = project.root_path.clone();
                     ctx.emitter.send(BridgeEvent::ProjectAdded {
-                        host_id,
-                        project: added.project,
+                        host_id: host_id.clone(),
+                        project,
                     });
+                    if let Ok(list) = dispatch_typed::<_, WorktreeListResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::WORKTREE_LIST,
+                        Some(&WorktreeListParams {
+                            project_id: pid.clone(),
+                        }),
+                    )
+                    .await
+                    {
+                        ctx.emitter.send(BridgeEvent::WorktreesLoaded {
+                            project_id: pid.clone(),
+                            worktrees: list.worktrees,
+                        });
+                    }
+                    if let Some(root) = root_path {
+                        let emitter = ctx.emitter.clone();
+                        drop(tokio::task::spawn_blocking(move || {
+                            let (is_git, branch, _) = inspect_local_git(Path::new(&root));
+                            emitter.send(BridgeEvent::ProjectGitProbed {
+                                project_id: pid,
+                                is_git,
+                                branch,
+                            });
+                        }));
+                    }
                 }
                 Err(err) => ctx
                     .emitter
@@ -735,10 +784,40 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             .await;
             match res {
                 Ok(added) => {
+                    let project = added.project;
+                    let pid = project.id.clone();
+                    let root_path = project.root_path.clone();
+                    let is_local = host_id == ctx.local_host_id;
                     ctx.emitter.send(BridgeEvent::ProjectAdded {
-                        host_id,
-                        project: added.project,
+                        host_id: host_id.clone(),
+                        project,
                     });
+                    if let Ok(list) = dispatch_typed::<_, WorktreeListResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::WORKTREE_LIST,
+                        Some(&WorktreeListParams {
+                            project_id: pid.clone(),
+                        }),
+                    )
+                    .await
+                    {
+                        ctx.emitter.send(BridgeEvent::WorktreesLoaded {
+                            project_id: pid.clone(),
+                            worktrees: list.worktrees,
+                        });
+                    }
+                    if is_local && let Some(root) = root_path {
+                        let emitter = ctx.emitter.clone();
+                        drop(tokio::task::spawn_blocking(move || {
+                            let (is_git, branch, _) = inspect_local_git(Path::new(&root));
+                            emitter.send(BridgeEvent::ProjectGitProbed {
+                                project_id: pid,
+                                is_git,
+                                branch,
+                            });
+                        }));
+                    }
                 }
                 Err(err) => ctx
                     .emitter
@@ -879,23 +958,6 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                             thread_id: thread_id.clone(),
                             checkpoints: cps.checkpoints,
                         });
-                    }
-                    if let Ok(diff) = dispatch_typed::<_, CheckpointDiffResult>(
-                        ctx,
-                        &host_id,
-                        desktop_only::CHECKPOINT_DIFF,
-                        Some(&CheckpointDiffParams {
-                            thread_id: thread_id.clone(),
-                            from_checkpoint_id: None,
-                            to_checkpoint_id: None,
-                            cursor: None,
-                            limit_bytes: Some(256 * 1024),
-                        }),
-                    )
-                    .await
-                    {
-                        ctx.emitter
-                            .send(BridgeEvent::CheckpointDiffLoaded { thread_id, diff });
                     }
                 }
                 Err(err) => ctx
@@ -1174,6 +1236,31 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .send(BridgeEvent::CheckpointDiffLoaded { thread_id, diff });
             }
         }
+        BridgeCommand::TurnCheckpointDiff {
+            host_id,
+            thread_id,
+            from_checkpoint_id,
+            to_checkpoint_id,
+        } => {
+            let res = dispatch_typed::<_, CheckpointDiffResult>(
+                ctx,
+                &host_id,
+                desktop_only::CHECKPOINT_DIFF,
+                Some(&CheckpointDiffParams {
+                    thread_id: thread_id.clone(),
+                    from_checkpoint_id: Some(from_checkpoint_id.clone()),
+                    to_checkpoint_id: Some(to_checkpoint_id.clone()),
+                    cursor: None,
+                    limit_bytes: Some(256 * 1024),
+                }),
+            )
+            .await;
+            ctx.emitter.send(BridgeEvent::TurnCheckpointDiffLoaded {
+                from_checkpoint_id,
+                to_checkpoint_id,
+                diff: res.ok(),
+            });
+        }
         BridgeCommand::CheckpointRestore {
             host_id,
             thread_id,
@@ -1192,26 +1279,9 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             match res {
                 Ok(restored) => {
                     ctx.emitter.send(BridgeEvent::CheckpointRestored {
-                        thread_id: thread_id.clone(),
+                        thread_id,
                         checkpoint_id: restored.checkpoint_id,
                     });
-                    if let Ok(diff) = dispatch_typed::<_, CheckpointDiffResult>(
-                        ctx,
-                        &host_id,
-                        desktop_only::CHECKPOINT_DIFF,
-                        Some(&CheckpointDiffParams {
-                            thread_id: thread_id.clone(),
-                            from_checkpoint_id: None,
-                            to_checkpoint_id: None,
-                            cursor: None,
-                            limit_bytes: Some(256 * 1024),
-                        }),
-                    )
-                    .await
-                    {
-                        ctx.emitter
-                            .send(BridgeEvent::CheckpointDiffLoaded { thread_id, diff });
-                    }
                 }
                 Err(err) => ctx
                     .emitter
@@ -1779,10 +1849,40 @@ async fn hydrate_local_host(
         last_error: None,
     };
 
+    let mut worktrees = HashMap::new();
+    let mut project_git_info = HashMap::new();
+    for proj in &projects.projects {
+        let wts = local_call::<_, WorktreeListResult>(
+            rpc,
+            desktop_only::WORKTREE_LIST,
+            Some(&WorktreeListParams {
+                project_id: proj.id.clone(),
+            }),
+        )
+        .await
+        .map(|r| r.worktrees)
+        .unwrap_or_default();
+        let has_wts = !wts.is_empty();
+        worktrees.insert(proj.id.clone(), wts);
+        let (is_git, branch) = if let Some(root) = proj.root_path.clone() {
+            tokio::task::spawn_blocking(move || {
+                let (is_git, branch, _) = inspect_local_git(Path::new(&root));
+                (is_git, branch)
+            })
+            .await
+            .unwrap_or((false, None))
+        } else {
+            (false, None)
+        };
+        project_git_info.insert(proj.id.clone(), (is_git || has_wts, branch));
+    }
+
     Ok(HostHydrationPayload {
         slot,
         projects: projects.projects,
         threads: threads.threads,
+        worktrees,
+        project_git_info,
         agents: draft.instances,
         default_instance_id: draft.default_instance_id,
         relay_view,
@@ -1859,10 +1959,35 @@ async fn hydrate_remote_host(session: &RemoteRpcSession) -> Result<HostHydration
         last_error: None,
     };
 
+    let mut worktrees = HashMap::new();
+    let mut project_git_info = HashMap::new();
+    for proj in &projects.projects {
+        let wts = session
+            .call_typed::<_, WorktreeListResult>(
+                desktop_only::WORKTREE_LIST,
+                Some(&WorktreeListParams {
+                    project_id: proj.id.clone(),
+                }),
+            )
+            .await
+            .map(|r| r.worktrees)
+            .unwrap_or_default();
+        let has_wt_thread = threads
+            .threads
+            .iter()
+            .any(|th| th.project_id == proj.id && th.worktree_id.is_some());
+        if !wts.is_empty() || has_wt_thread {
+            project_git_info.insert(proj.id.clone(), (true, None));
+        }
+        worktrees.insert(proj.id.clone(), wts);
+    }
+
     Ok(HostHydrationPayload {
         slot,
         projects: projects.projects,
         threads: threads.threads,
+        worktrees,
+        project_git_info,
         agents: draft.instances,
         default_instance_id: draft.default_instance_id,
         relay_view,

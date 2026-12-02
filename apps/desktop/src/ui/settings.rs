@@ -8,7 +8,10 @@
 
 use pigcode_protocol::{DevicePlatform, DeviceRole, PermissionMode};
 use qrcode::QrCode;
-use rune::{Color, El, Icon, ScrollSpec, Tx, col, el, hairline, icon, row, text};
+use rune::{
+    Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, Transition, Tx, col, el, hairline, icon, row,
+    text,
+};
 use rune_kit::{Placement, Slider, Switch, TextInput, popover, scrim};
 
 use crate::host_bridge::format_relative_timestamp;
@@ -21,7 +24,7 @@ use crate::ui::icons;
 use crate::ui::theme::{
     AccentPreset, CodeFontChoice, ContentFontChoice, DiffMarkerStyle, FontWeightChoice,
     HostDotColor, MotionPref, PigcodeTheme, THEME_PRESETS, ThemeMode, UiFontChoice,
-    find_theme_preset, hex_rgb, parse_hex_rgb,
+    find_theme_preset, hex_rgb, hsv_to_color, parse_hex_rgb,
 };
 
 const ACP_PRESETS: &[(&str, &str)] = &[
@@ -318,7 +321,13 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
                     .on_press(move |s: &mut DesktopState| {
                         s.add_acp_preset_agent(preset_id, display_name);
                     })
-                    .child(icon(&icons::BOT, 13.0).color(t.text_muted))
+                    .child(icons::agent_brand_icon(
+                        "acp",
+                        Some(preset_id),
+                        display_name,
+                        15.0,
+                        t,
+                    ))
                     .child(
                         text(display_name)
                             .font(t.ty_ui)
@@ -379,7 +388,6 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
         let mut list_col = col().key("settings-agent-list").w_full().py(4.0).gap(2.0);
         for (idx, agent) in state.settings.agents.iter().enumerate() {
             let selected = state.settings.selected_agent_idx == idx;
-            let glyph = agent_glyph(&agent.id);
             let status_dot = if agent.installed {
                 t.success
             } else {
@@ -413,11 +421,13 @@ fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
                         s.settings.agent_binary_edit.replace_text(&a.binary_path);
                     }
                 })
-                .child(icon(glyph, 16.0).color(if selected {
-                    t.text_primary
-                } else {
-                    t.text_secondary
-                }))
+                .child(icons::agent_brand_icon(
+                    &agent.agent_id,
+                    Some(&agent.id),
+                    &agent.name,
+                    18.0,
+                    t,
+                ))
                 .child(
                     col()
                         .grow(1.0)
@@ -1026,6 +1036,8 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         );
     }
 
+    let accent_picker_open = state.settings.appearance_open_menu
+        == Some(AppearanceMenuKind::ColorPicker(AppearanceHexField::Accent));
     let accent_hex_capsule = build_hex_color_capsule(
         "appearance-accent-hex",
         "强调色 Hex 值",
@@ -1033,8 +1045,19 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         &state.settings.appearance_accent_hex_edit,
         AppearanceHexField::Accent,
         editing_dark,
+        accent_picker_open,
         t,
     );
+    if accent_picker_open {
+        mount_hsv_color_picker_popover(
+            state,
+            AppearanceHexField::Accent,
+            editing_dark,
+            "appearance-accent-hex",
+            t,
+            layer,
+        );
+    }
 
     let accent_controls = row()
         .gap(8.0)
@@ -1043,6 +1066,10 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .child(accent_hex_capsule);
 
     // ---- Row 4 & 5: 背景 & 前景 editable hex capsules ----
+    let bg_picker_open = state.settings.appearance_open_menu
+        == Some(AppearanceMenuKind::ColorPicker(
+            AppearanceHexField::Background,
+        ));
     let bg_hex_capsule = build_hex_color_capsule(
         "appearance-bg-hex",
         "背景色 Hex 值",
@@ -1050,9 +1077,24 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         &state.settings.appearance_bg_hex_edit,
         AppearanceHexField::Background,
         editing_dark,
+        bg_picker_open,
         t,
     );
+    if bg_picker_open {
+        mount_hsv_color_picker_popover(
+            state,
+            AppearanceHexField::Background,
+            editing_dark,
+            "appearance-bg-hex",
+            t,
+            layer,
+        );
+    }
 
+    let fg_picker_open = state.settings.appearance_open_menu
+        == Some(AppearanceMenuKind::ColorPicker(
+            AppearanceHexField::Foreground,
+        ));
     let fg_hex_capsule = build_hex_color_capsule(
         "appearance-fg-hex",
         "前景色 Hex 值",
@@ -1060,8 +1102,19 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         &state.settings.appearance_fg_hex_edit,
         AppearanceHexField::Foreground,
         editing_dark,
+        fg_picker_open,
         t,
     );
+    if fg_picker_open {
+        mount_hsv_color_picker_popover(
+            state,
+            AppearanceHexField::Foreground,
+            editing_dark,
+            "appearance-fg-hex",
+            t,
+            layer,
+        );
+    }
 
     // ---- Row 6: 字体 (UI Font selector) ----
     let ui_font_trigger = capsule_trigger(
@@ -1742,6 +1795,8 @@ fn build_color_mode_card(mode: ThemeMode, active: bool, t: &PigcodeTheme) -> El 
 }
 
 /// Editable `[● #RRGGBB]` color capsule used by `强调色`, `背景`, and `前景`.
+/// Clicking the color swatch dot opens the ChatGPT-style floating HSV color picker popover.
+#[allow(clippy::too_many_arguments)]
 fn build_hex_color_capsule(
     key: &'static str,
     label: &'static str,
@@ -1749,6 +1804,7 @@ fn build_hex_color_capsule(
     edit: &rune::TextEdit,
     field: AppearanceHexField,
     editing_dark: bool,
+    picker_open: bool,
     t: &PigcodeTheme,
 ) -> El {
     let input = TextInput::new(edit)
@@ -1768,24 +1824,210 @@ fn build_hex_color_capsule(
         })
         .build(&t.kit);
 
+    let mut swatch_btn = el()
+        .key(format!("{key}-swatch"))
+        .role("button")
+        .label(format!("打开{label}取色器"))
+        .size(22.0, 22.0)
+        .radius(11.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .fill(if picker_open {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(move |s: &mut DesktopState| {
+            s.toggle_appearance_color_picker(field, editing_dark);
+        })
+        .child(
+            el().size(14.0, 14.0)
+                .radius(7.0)
+                .fill(dot_color)
+                .border(0.5, t.control_border),
+        );
+    if !picker_open {
+        swatch_btn = swatch_btn.hover(t.hover).press(t.selected);
+    }
+
     row()
         .key(key)
         .h(32.0)
-        .w(112.0)
-        .pl(10.0)
+        .w(116.0)
+        .pl(6.0)
         .pr(6.0)
-        .gap(7.0)
+        .gap(5.0)
         .center_y()
         .radius(16.0)
         .fill(t.content_bg)
-        .border(0.5, t.control_border)
-        .child(
-            el().size(12.0, 12.0)
-                .radius(6.0)
-                .fill(dot_color)
-                .border(0.5, t.control_border),
+        .border(
+            0.5,
+            if picker_open {
+                t.focus_border
+            } else {
+                t.control_border
+            },
         )
+        .child(swatch_btn)
         .child(el().grow(1.0).shrink().min_w(0.0).child(input))
+}
+
+/// ChatGPT-style floating HSV Color Picker popover anchored beneath an Appearance color capsule:
+/// rounded elevated card containing a GPU-rendered 2D Saturation-Value gradient square seamlessly
+/// paired with a horizontal full-rainbow Hue slider strip and draggable white-ringed swatch handles.
+fn mount_hsv_color_picker_popover(
+    state: &DesktopState,
+    field: AppearanceHexField,
+    editing_dark: bool,
+    anchor_key: &'static str,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
+    const SPECTRUM_W: f32 = 224.0;
+    const SV_H: f32 = 188.0;
+    const HUE_H: f32 = 28.0;
+    const HANDLE_D: f32 = 20.0;
+    const HANDLE_R: f32 = HANDLE_D * 0.5;
+
+    let (hue, sat, val) = state.settings.appearance_picker_hsv;
+    let pure_hue = hsv_to_color(hue, 1.0, 1.0);
+    let picked = hsv_to_color(hue, sat, val);
+
+    // 13-stop smooth sRGB full-rainbow gradient (0° -> 360° every 30°).
+    let rainbow_stops: [(f32, Color); 13] = [
+        (0.0 / 12.0, hex_rgb(0xFF, 0x00, 0x00)),
+        (1.0 / 12.0, hex_rgb(0xFF, 0x80, 0x00)),
+        (2.0 / 12.0, hex_rgb(0xFF, 0xFF, 0x00)),
+        (3.0 / 12.0, hex_rgb(0x80, 0xFF, 0x00)),
+        (4.0 / 12.0, hex_rgb(0x00, 0xFF, 0x00)),
+        (5.0 / 12.0, hex_rgb(0x00, 0xFF, 0x80)),
+        (6.0 / 12.0, hex_rgb(0x00, 0xFF, 0xFF)),
+        (7.0 / 12.0, hex_rgb(0x00, 0x80, 0xFF)),
+        (8.0 / 12.0, hex_rgb(0x00, 0x00, 0xFF)),
+        (9.0 / 12.0, hex_rgb(0x80, 0x00, 0xFF)),
+        (10.0 / 12.0, hex_rgb(0xFF, 0x00, 0xFF)),
+        (11.0 / 12.0, hex_rgb(0xFF, 0x00, 0x80)),
+        (1.0, hex_rgb(0xFF, 0x00, 0x00)),
+    ];
+
+    let sv_gradient = el()
+        .w(SPECTRUM_W)
+        .h(SV_H)
+        .linear_gradient(
+            std::f32::consts::FRAC_PI_2,
+            [(0.0, Color::WHITE), (1.0, pure_hue)],
+        )
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .gradient(Color::TRANSPARENT, Color::BLACK)
+                .a11y_hidden(),
+        );
+
+    let hue_gradient = el()
+        .w(SPECTRUM_W)
+        .h(HUE_H)
+        .linear_gradient(std::f32::consts::FRAC_PI_2, rainbow_stops);
+
+    let clipped_spectrum = col()
+        .w(SPECTRUM_W)
+        .h(SV_H + HUE_H)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .border(0.5, t.hairline)
+        .child(sv_gradient)
+        .child(hue_gradient);
+
+    // Clamp circular swatch handles neatly inside the inner spectrum bounds with a crisp
+    // double-ring (subtle dark rim + 2.5px white ring) so handles remain 100% legible over
+    // both pure-white spectrum corners and Light mode's white popover bezel.
+    let sv_handle_x = (sat * SPECTRUM_W - HANDLE_R).clamp(1.0, SPECTRUM_W - HANDLE_D - 1.0);
+    let sv_handle_y = ((1.0 - val) * SV_H - HANDLE_R).clamp(1.0, SV_H - HANDLE_D - 1.0);
+    let hue_handle_x =
+        ((hue / 360.0) * SPECTRUM_W - HANDLE_R).clamp(1.0, SPECTRUM_W - HANDLE_D - 1.0);
+    let hue_handle_y = (HUE_H - HANDLE_D) * 0.5;
+
+    let build_handle = |key: &'static str, swatch: Color, x: f32, y: f32| -> El {
+        el().key(key)
+            .size(HANDLE_D, HANDLE_D)
+            .radius(HANDLE_R)
+            .center()
+            .border(1.0, t.kit.alpha(Color::BLACK, 0.24))
+            .box_shadow(t.overlay_shadow_key)
+            .absolute(x, y)
+            .transition(Transition::none())
+            .a11y_hidden()
+            .child(
+                el().size(HANDLE_D - 2.0, HANDLE_D - 2.0)
+                    .radius(HANDLE_R - 1.0)
+                    .fill(swatch)
+                    .border(2.5, Color::WHITE),
+            )
+    };
+
+    let sv_handle = build_handle("hsv-sv-handle", picked, sv_handle_x, sv_handle_y);
+
+    let sv_hit = el()
+        .key("hsv-sv-plane")
+        .role("slider")
+        .label("选择饱和度与明度")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(HUE_H))
+        .hit()
+        .cursor(Cursor::Crosshair)
+        .on_drag(move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
+            if matches!(d.phase, Phase::Down | Phase::Move | Phase::Up) {
+                let next_s = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+                let next_v = (1.0 - d.y / d.h.max(1.0)).clamp(0.0, 1.0);
+                let cur_h = s.settings.appearance_picker_hsv.0;
+                s.set_appearance_color_hsv(field, editing_dark, cur_h, next_s, next_v);
+                tx.instant();
+            }
+        })
+        .child(sv_handle);
+
+    let hue_handle = build_handle("hsv-hue-handle", pure_hue, hue_handle_x, hue_handle_y);
+
+    let hue_hit = el()
+        .key("hsv-hue-strip")
+        .role("slider")
+        .label("选择色相")
+        .pin(Some(0.0), Some(SV_H), Some(0.0), Some(0.0))
+        .hit()
+        .cursor(Cursor::Pointer)
+        .on_drag(move |s: &mut DesktopState, d: &mut Drag, tx: &mut Tx| {
+            if matches!(d.phase, Phase::Down | Phase::Move | Phase::Up) {
+                let next_h = ((d.x / d.w.max(1.0)).clamp(0.0, 1.0)) * 360.0;
+                let (_, cur_s, cur_v) = s.settings.appearance_picker_hsv;
+                s.set_appearance_color_hsv(field, editing_dark, next_h, cur_s, cur_v);
+                tx.instant();
+            }
+        })
+        .child(hue_handle);
+
+    let picker_card = el()
+        .key("appearance-hsv-picker-popover")
+        .padding(6.0)
+        .child(
+            el().w(SPECTRUM_W)
+                .h(SV_H + HUE_H)
+                .child(clipped_spectrum)
+                .child(sv_hit)
+                .child(hue_hit),
+        );
+
+    layer.push(
+        scrim::<DesktopState>("appearance-hsv-picker-scrim", |s| {
+            s.settings.appearance_open_menu = None;
+        })
+        .fill(Color::TRANSPARENT),
+    );
+    let surface = popover::raised(&t.kit, picker_card, 16.0).on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        anchor_key,
+        Placement::BottomEnd,
+        6.0,
+    ));
 }
 
 /// Compact numeric `[14] px` box used by `界面字号`, `内容字体大小`, and `代码字体大小`.
@@ -3900,17 +4142,5 @@ fn format_six_digit_code(code: &str) -> String {
         format!("{} {}", &digits[..3], &digits[3..])
     } else {
         code.to_owned()
-    }
-}
-
-fn agent_glyph(id: &str) -> &'static Icon {
-    if id.starts_with("claude") {
-        &icons::SPARK
-    } else if id.starts_with("codex") {
-        &icons::LAYERS
-    } else if id.starts_with("antigravity") || id.starts_with("gemini") {
-        &icons::CUBE_LOGO
-    } else {
-        &icons::BOT
     }
 }

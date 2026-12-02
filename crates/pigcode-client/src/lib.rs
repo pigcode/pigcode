@@ -20,7 +20,14 @@ pub use remote::{
     RemoteClientError, RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,
     RemoteSessionWelcome, current_desktop_platform, notification_to_host_event,
 };
-pub use timeline::{ThreadTimeline, TimelineItem, ToolTraceItem};
+pub use timeline::{
+    ProjectedTurn, SummaryCategory, SummaryCounts, SummaryIconKind, ThreadTimeline, TimelineItem,
+    ToolFamily, ToolStatus, ToolTraceItem, TurnAnswer, TurnCheckpoint, TurnFileChange, TurnNotice,
+    TurnQuestionItem, TurnStatus, TurnSubagentCall, TurnToolCall, TurnWorkItem, WorkEntry,
+    active_summary_item, classify_tool_family, group_summaries, is_empty_streaming_shell,
+    is_hidden_tool, joins_summary, summary_category, summary_counts, summary_icon_kind,
+    turn_elapsed_secs,
+};
 
 /// Active transport channel connecting this client to a Host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

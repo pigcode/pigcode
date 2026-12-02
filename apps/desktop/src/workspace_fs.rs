@@ -1,15 +1,23 @@
-//! Real local workspace filesystem browser & file viewer state for the right workbench.
+//! Real local workspace filesystem browser & multi-format file viewer state for the right workbench.
 //!
-//! Backs the Files tab (explorer + file viewer + Markdown preview/source toggle) and dedicated
-//! file preview tabs with real directory listings and file reads from disk, matching the legacy
-//! Pigcode Electron workbench UX (`files-surface.tsx` + `file-explorer.tsx` + `file-viewer.tsx`).
+//! Supports:
+//! - Live directory explorer with search index & file-kind detection.
+//! - Precomputed per-line syntax highlighting (`rune_kit::syntax::lang_for_path` + `highlight`)
+//!   up to `512 KiB` / `2000` display lines with tab expansion and stable horizontal width estimates.
+//! - Rich Markdown metadata (YAML frontmatter key/value parsing + body split).
+//! - RFC-4180 CSV / TSV table parsing (quoted fields, escaped quotes, capped at `500` rows).
+//! - Raster image & SVG decoding via `rune::ImageCache` + interactive `rune_kit::StageZoom`.
+//! - 1-based line selection (`L12` / `L12–L28`), word-wrap toggle, and Unicode-safe in-file find.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
-use rune::TextEdit;
+use rune::{Image, ImageCache, TextEdit, Tx};
+use rune_kit::StageZoom;
+use rune_kit::syntax::{Highlight, highlight as syntax_highlight, lang_for_path};
 
 const IGNORED_NAMES: &[&str] = &[
     ".git",
@@ -24,11 +32,40 @@ const IGNORED_NAMES: &[&str] = &[
     ".turbo",
 ];
 
-const MAX_FILE_BYTES: u64 = 256 * 1024;
-const MAX_DISPLAY_LINES: usize = 500;
+pub const MAX_FILE_BYTES: u64 = 512 * 1024;
+pub const MAX_DISPLAY_LINES: usize = 2000;
+pub const MAX_CSV_ROWS: usize = 500;
+const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_INDEX_FILES: usize = 800;
 const MAX_INDEX_DEPTH: usize = 6;
 const MAX_GIT_DIFF_BYTES: usize = 160 * 1024;
+
+pub const FILE_EXPLORER_DEFAULT_W: f32 = 220.0;
+pub const FILE_EXPLORER_MIN_W: f32 = 150.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Code,
+    Markdown,
+    Image,
+    Svg,
+    Csv,
+    Tsv,
+    Binary,
+}
+
+impl FileKind {
+    /// Whether this file kind supports toggling between a rich preview and raw/highlighted source.
+    #[must_use]
+    pub const fn supports_preview_toggle(self) -> bool {
+        matches!(self, Self::Markdown | Self::Svg | Self::Csv | Self::Tsv)
+    }
+
+    #[must_use]
+    pub const fn is_image_like(self) -> bool {
+        matches!(self, Self::Image | Self::Svg)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntryInfo {
@@ -37,13 +74,29 @@ pub struct DirEntryInfo {
     pub is_dir: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindMatch {
+    pub line_idx: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedFile {
     pub byte_size: u64,
     pub content: String,
     pub lines: Vec<String>,
+    pub expanded_lines: Vec<String>,
+    pub line_highlights: Vec<Vec<Highlight>>,
+    pub max_line_chars: usize,
     pub total_lines: usize,
-    pub is_markdown: bool,
+    pub kind: FileKind,
+    pub language: Option<String>,
+    pub language_label: String,
+    pub frontmatter: Vec<(String, String)>,
+    pub markdown_body: String,
+    pub csv_rows: Vec<Vec<String>>,
+    pub csv_total_rows: usize,
     pub is_binary: bool,
     pub truncated: bool,
     pub error: Option<String>,
@@ -57,9 +110,21 @@ pub struct WorkspaceFilesState {
     pub search_edit: TextEdit,
     pub all_files_index: Vec<String>,
     pub explorer_open: bool,
+    pub explorer_width: f32,
+    pub explorer_drag_origin_w: Option<f32>,
     pub selected_path: Option<String>,
     pub markdown_preview: bool,
+    pub wrap_lines: Option<bool>,
+    pub selected_lines: Option<(usize, usize)>,
+    pub find_open: bool,
+    pub find_query: TextEdit,
+    pub find_active_idx: usize,
     pub file_cache: HashMap<String, LoadedFile>,
+    pub image_cache: ImageCache,
+    pub image_handles: HashMap<String, Image>,
+    pub image_zoom: StageZoom,
+    pub image_stage_size: [f32; 2],
+    wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for WorkspaceFilesState {
@@ -69,6 +134,13 @@ impl Default for WorkspaceFilesState {
 }
 
 impl WorkspaceFilesState {
+    fn new_image_cache(wake: Option<&Arc<dyn Fn() + Send + Sync>>) -> ImageCache {
+        match wake {
+            Some(cb) => ImageCache::new(Arc::clone(cb)),
+            None => ImageCache::new(Arc::new(|| {})),
+        }
+    }
+
     /// Lightweight empty state with zero filesystem I/O (used before the first live frame).
     #[must_use]
     pub fn empty() -> Self {
@@ -80,9 +152,21 @@ impl WorkspaceFilesState {
             search_edit: TextEdit::new(""),
             all_files_index: Vec::new(),
             explorer_open: true,
+            explorer_width: FILE_EXPLORER_DEFAULT_W,
+            explorer_drag_origin_w: None,
             selected_path: None,
             markdown_preview: true,
+            wrap_lines: None,
+            selected_lines: None,
+            find_open: false,
+            find_query: TextEdit::new(""),
+            find_active_idx: 0,
             file_cache: HashMap::new(),
+            image_cache: Self::new_image_cache(None),
+            image_handles: HashMap::new(),
+            image_zoom: StageZoom::default(),
+            image_stage_size: [520.0, 420.0],
+            wake_cb: None,
         }
     }
 
@@ -102,9 +186,21 @@ impl WorkspaceFilesState {
             search_edit: TextEdit::new(""),
             all_files_index: Vec::new(),
             explorer_open: true,
+            explorer_width: FILE_EXPLORER_DEFAULT_W,
+            explorer_drag_origin_w: None,
             selected_path: None,
             markdown_preview: true,
+            wrap_lines: None,
+            selected_lines: None,
+            find_open: false,
+            find_query: TextEdit::new(""),
+            find_active_idx: 0,
             file_cache: HashMap::new(),
+            image_cache: Self::new_image_cache(None),
+            image_handles: HashMap::new(),
+            image_zoom: StageZoom::default(),
+            image_stage_size: [520.0, 420.0],
+            wake_cb: None,
         };
 
         let root_entries = state.load_dir("");
@@ -127,11 +223,32 @@ impl WorkspaceFilesState {
         state
     }
 
+    /// Attaches the Rune window wake callback so asynchronous image decodes repaint immediately.
+    pub fn attach_wake_cb(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.image_cache = ImageCache::new(Arc::clone(&wake));
+        self.wake_cb = Some(wake);
+        self.image_handles.clear();
+        if let Some(path) = self.selected_path.clone()
+            && self
+                .file_cache
+                .get(&path)
+                .is_some_and(|f| f.kind.is_image_like())
+        {
+            let _ = self.ensure_image_loaded(&path);
+        }
+    }
+
+    #[must_use]
+    pub fn wake_cb(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.wake_cb.clone()
+    }
+
     /// Re-reads the workspace directory cache and currently open file from disk.
     pub fn refresh(&mut self) {
         self.dir_cache.clear();
         self.all_files_index.clear();
         self.file_cache.clear();
+        self.image_handles.clear();
 
         let _ = self.load_dir("");
         let expanded: Vec<String> = self.expanded_dirs.iter().cloned().collect();
@@ -141,6 +258,17 @@ impl WorkspaceFilesState {
         if let Some(path) = self.selected_path.clone() {
             self.ensure_loaded(&path);
         }
+    }
+
+    pub fn set_explorer_width(&mut self, width: f32, container_w: f32) {
+        let max_w = (container_w * 0.5).clamp(180.0, 420.0);
+        self.explorer_width = width.clamp(FILE_EXPLORER_MIN_W, max_w);
+    }
+
+    #[must_use]
+    pub fn clamped_explorer_width(&self, container_w: f32) -> f32 {
+        let max_w = (container_w * 0.5).clamp(180.0, 420.0);
+        self.explorer_width.clamp(FILE_EXPLORER_MIN_W, max_w)
     }
 
     pub fn toggle_dir(&mut self, rel_path: &str) {
@@ -179,20 +307,199 @@ impl WorkspaceFilesState {
     }
 
     pub fn select_file(&mut self, rel_path: &str) {
+        if self.selected_path.as_deref() != Some(rel_path) {
+            self.selected_lines = None;
+            self.find_active_idx = 0;
+            self.image_zoom = StageZoom::default();
+        }
         self.selected_path = Some(rel_path.to_owned());
         self.ensure_loaded(rel_path);
     }
 
     pub fn ensure_loaded(&mut self, rel_path: &str) {
-        if self.file_cache.contains_key(rel_path) {
-            return;
+        if !self.file_cache.contains_key(rel_path) {
+            let loaded = read_workspace_file(&self.root, rel_path);
+            self.file_cache.insert(rel_path.to_owned(), loaded);
         }
-        let loaded = read_workspace_file(&self.root, rel_path);
-        self.file_cache.insert(rel_path.to_owned(), loaded);
+        if self
+            .file_cache
+            .get(rel_path)
+            .is_some_and(|f| f.kind.is_image_like() && f.error.is_none())
+        {
+            let _ = self.ensure_image_loaded(rel_path);
+        }
+    }
+
+    pub fn ensure_image_loaded(&mut self, rel_path: &str) -> Option<Image> {
+        if let Some(existing) = self.image_handles.get(rel_path) {
+            return Some(existing.clone());
+        }
+        let full = self.root.join(rel_path);
+        let meta = fs::metadata(&full).ok()?;
+        if meta.len() > MAX_IMAGE_BYTES {
+            return None;
+        }
+        let bytes = fs::read(&full).ok()?;
+        let img = if is_svg_path(rel_path) {
+            self.image_cache.svg(bytes, 1024.0, 2.0)
+        } else {
+            self.image_cache.load(bytes)
+        };
+        self.image_handles.insert(rel_path.to_owned(), img.clone());
+        Some(img)
+    }
+
+    /// Synchronously waits for an image or SVG file to finish decoding (for headless tests/snaps).
+    #[allow(dead_code)]
+    pub fn wait_image_loaded(&mut self, rel_path: &str) -> Option<[u32; 2]> {
+        let img = self.ensure_image_loaded(rel_path)?;
+        img.wait().ok()
+    }
+
+    #[must_use]
+    pub fn image_handle(&self, rel_path: &str) -> Option<&Image> {
+        self.image_handles.get(rel_path)
     }
 
     pub fn loaded_file(&self, rel_path: &str) -> Option<&LoadedFile> {
         self.file_cache.get(rel_path)
+    }
+
+    /// Effective word-wrap mode: user override if set, else wrapped for prose/Markdown/plain text
+    /// and unwrapped (with sticky gutter + horizontal scroll) for structured code/SVG/CSV.
+    #[must_use]
+    pub fn effective_wrap(&self, file: &LoadedFile) -> bool {
+        self.wrap_lines.unwrap_or_else(|| {
+            matches!(file.kind, FileKind::Markdown)
+                || (matches!(file.kind, FileKind::Code) && file.language.is_none())
+        })
+    }
+
+    pub fn toggle_wrap(&mut self, file: &LoadedFile) {
+        self.wrap_lines = Some(!self.effective_wrap(file));
+    }
+
+    /// Click on a 1-based line number: single-click selects (or toggles off if already the sole
+    /// selected line); Shift-click extends a range from the anchor line.
+    pub fn click_line_number(&mut self, line_no: usize, shift: bool) {
+        if line_no == 0 {
+            return;
+        }
+        if shift {
+            if let Some((anchor, _)) = self.selected_lines {
+                self.selected_lines = Some((anchor, line_no));
+            } else {
+                self.selected_lines = Some((line_no, line_no));
+            }
+            return;
+        }
+        if self.selected_lines == Some((line_no, line_no)) {
+            self.selected_lines = None;
+        } else {
+            self.selected_lines = Some((line_no, line_no));
+        }
+    }
+
+    pub fn clear_line_selection(&mut self) {
+        self.selected_lines = None;
+    }
+
+    #[must_use]
+    pub fn selected_line_range(&self) -> Option<(usize, usize)> {
+        self.selected_lines.map(|(a, b)| (a.min(b), a.max(b)))
+    }
+
+    #[must_use]
+    pub fn selected_line_badge(&self) -> Option<String> {
+        let (start, end) = self.selected_line_range()?;
+        if start == end {
+            Some(format!("L{start}"))
+        } else {
+            Some(format!("L{start}–L{end}"))
+        }
+    }
+
+    /// Returns selected lines joined by `\n` when a line selection is active, otherwise full file content.
+    #[must_use]
+    pub fn copy_text_for_file(&self, rel_path: &str) -> Option<String> {
+        let file = self.loaded_file(rel_path)?;
+        if file.is_binary && file.kind != FileKind::Svg {
+            return None;
+        }
+        if let Some((start, end)) = self.selected_line_range()
+            && !file.lines.is_empty()
+        {
+            let lo = start.saturating_sub(1).min(file.lines.len());
+            let hi = end.min(file.lines.len());
+            if lo < hi {
+                return Some(file.lines[lo..hi].join("\n"));
+            }
+        }
+        Some(file.content.clone())
+    }
+
+    pub fn open_find(&mut self, tx: &mut Tx) {
+        self.find_open = true;
+        self.find_query.focused = true;
+        tx.focus_when_shown("wb_files_find_input", false);
+    }
+
+    pub fn close_find(&mut self) {
+        self.find_open = false;
+        self.find_query.focused = false;
+    }
+
+    #[must_use]
+    pub fn find_matches(&self, rel_path: &str) -> Vec<FindMatch> {
+        let query = self.find_query.text.trim();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let Some(file) = self.loaded_file(rel_path) else {
+            return Vec::new();
+        };
+        let query_lower = query.to_lowercase();
+        if query_lower.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (line_idx, line) in file.expanded_lines.iter().enumerate() {
+            for (byte_start, byte_end) in find_matches_in_line(line, &query_lower) {
+                out.push(FindMatch {
+                    line_idx,
+                    byte_start,
+                    byte_end,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn step_find(&mut self, rel_path: &str, delta: isize, tx: &mut Tx) {
+        let matches = self.find_matches(rel_path);
+        if matches.is_empty() {
+            self.find_active_idx = 0;
+            return;
+        }
+        let len = matches.len() as isize;
+        let cur = (self.find_active_idx.min(matches.len() - 1)) as isize;
+        let next = ((cur + delta).rem_euclid(len)) as usize;
+        self.find_active_idx = next;
+        let line_no = matches[next].line_idx + 1;
+        tx.scroll_key_to(format!("wb-code-line-{line_no}"), 0.35);
+    }
+
+    pub fn jump_to_active_find(&mut self, rel_path: &str, tx: &mut Tx) {
+        let matches = self.find_matches(rel_path);
+        if matches.is_empty() {
+            self.find_active_idx = 0;
+            return;
+        }
+        if self.find_active_idx >= matches.len() {
+            self.find_active_idx = 0;
+        }
+        let line_no = matches[self.find_active_idx].line_idx + 1;
+        tx.scroll_key_to(format!("wb-code-line-{line_no}"), 0.35);
     }
 
     pub fn ensure_search_index(&mut self) {
@@ -364,40 +671,74 @@ fn collect_files_recursive(root: &Path, dir_rel: &str, depth: usize, out: &mut V
     }
 }
 
+fn empty_loaded_error(rel_path: &str, byte_size: u64, error: String) -> LoadedFile {
+    let kind = classify_path_kind(rel_path);
+    let language = detect_language_for_path(rel_path, kind);
+    let language_label = display_language_label(rel_path, kind, language.as_deref());
+    LoadedFile {
+        byte_size,
+        content: String::new(),
+        lines: Vec::new(),
+        expanded_lines: Vec::new(),
+        line_highlights: Vec::new(),
+        max_line_chars: 0,
+        total_lines: 0,
+        kind,
+        language,
+        language_label,
+        frontmatter: Vec::new(),
+        markdown_body: String::new(),
+        csv_rows: Vec::new(),
+        csv_total_rows: 0,
+        is_binary: false,
+        truncated: false,
+        error: Some(error),
+    }
+}
+
 fn read_workspace_file(root: &Path, rel_path: &str) -> LoadedFile {
     let full = root.join(rel_path);
-    let is_markdown = is_markdown_path(rel_path);
+    let initial_kind = classify_path_kind(rel_path);
     let meta = match fs::metadata(&full) {
         Ok(m) => m,
-        Err(err) => {
-            return LoadedFile {
-                byte_size: 0,
-                content: String::new(),
-                lines: Vec::new(),
-                total_lines: 0,
-                is_markdown,
-                is_binary: false,
-                truncated: false,
-                error: Some(format!("无法读取文件：{err}")),
-            };
-        }
+        Err(err) => return empty_loaded_error(rel_path, 0, format!("无法读取文件：{err}")),
     };
 
     let byte_size = meta.len();
+
+    // Raster image files bypass text/NUL decoding and load directly into `ImageCache`.
+    if initial_kind == FileKind::Image {
+        let error = (byte_size > MAX_IMAGE_BYTES).then(|| {
+            format!(
+                "图片体积过大（{}），超过预览上限 {}",
+                format_byte_size(byte_size),
+                format_byte_size(MAX_IMAGE_BYTES)
+            )
+        });
+        return LoadedFile {
+            byte_size,
+            content: String::new(),
+            lines: Vec::new(),
+            expanded_lines: Vec::new(),
+            line_highlights: Vec::new(),
+            max_line_chars: 0,
+            total_lines: 0,
+            kind: FileKind::Image,
+            language: None,
+            language_label: display_language_label(rel_path, FileKind::Image, None),
+            frontmatter: Vec::new(),
+            markdown_body: String::new(),
+            csv_rows: Vec::new(),
+            csv_total_rows: 0,
+            is_binary: true,
+            truncated: false,
+            error,
+        };
+    }
+
     let bytes = match fs::read(&full) {
         Ok(b) => b,
-        Err(err) => {
-            return LoadedFile {
-                byte_size,
-                content: String::new(),
-                lines: Vec::new(),
-                total_lines: 0,
-                is_markdown,
-                is_binary: false,
-                truncated: false,
-                error: Some(format!("无法读取文件：{err}")),
-            };
-        }
+        Err(err) => return empty_loaded_error(rel_path, byte_size, format!("无法读取文件：{err}")),
     };
 
     let probe_len = bytes.len().min(8192);
@@ -406,8 +747,17 @@ fn read_workspace_file(root: &Path, rel_path: &str) -> LoadedFile {
             byte_size,
             content: String::new(),
             lines: Vec::new(),
+            expanded_lines: Vec::new(),
+            line_highlights: Vec::new(),
+            max_line_chars: 0,
             total_lines: 0,
-            is_markdown: false,
+            kind: FileKind::Binary,
+            language: None,
+            language_label: "二进制".into(),
+            frontmatter: Vec::new(),
+            markdown_body: String::new(),
+            csv_rows: Vec::new(),
+            csv_total_rows: 0,
             is_binary: true,
             truncated: false,
             error: None,
@@ -417,7 +767,12 @@ fn read_workspace_file(root: &Path, rel_path: &str) -> LoadedFile {
     let mut truncated = false;
     let slice = if bytes.len() as u64 > MAX_FILE_BYTES {
         truncated = true;
-        &bytes[..MAX_FILE_BYTES as usize]
+        let mut end = MAX_FILE_BYTES as usize;
+        // Avoid splitting multi-byte UTF-8 when truncating raw bytes.
+        while end > 0 && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+            end -= 1;
+        }
+        &bytes[..end]
     } else {
         &bytes[..]
     };
@@ -425,29 +780,462 @@ fn read_workspace_file(root: &Path, rel_path: &str) -> LoadedFile {
     let content = String::from_utf8_lossy(slice).into_owned();
     let all_lines: Vec<String> = content.lines().map(ToOwned::to_owned).collect();
     let total_lines = all_lines.len();
-    let lines = if total_lines > MAX_DISPLAY_LINES {
+    let lines: Vec<String> = if total_lines > MAX_DISPLAY_LINES {
         truncated = true;
         all_lines.into_iter().take(MAX_DISPLAY_LINES).collect()
     } else {
         all_lines
     };
 
+    let expanded_lines: Vec<String> = lines.iter().map(|l| tab_expand_line(l)).collect();
+    let max_line_chars = expanded_lines
+        .iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    let language = detect_language_for_path(rel_path, initial_kind);
+    let language_label = display_language_label(rel_path, initial_kind, language.as_deref());
+    let line_highlights = compute_line_highlights(language.as_deref(), &expanded_lines);
+
+    let (frontmatter, markdown_body) = if initial_kind == FileKind::Markdown {
+        parse_markdown_frontmatter(&content)
+    } else {
+        (Vec::new(), String::new())
+    };
+
+    let (csv_rows, csv_total_rows) = match initial_kind {
+        FileKind::Csv => parse_delimited_table(&content, ',', MAX_CSV_ROWS),
+        FileKind::Tsv => parse_delimited_table(&content, '\t', MAX_CSV_ROWS),
+        _ => (Vec::new(), 0),
+    };
+
     LoadedFile {
         byte_size,
         content,
         lines,
+        expanded_lines,
+        line_highlights,
+        max_line_chars,
         total_lines,
-        is_markdown,
+        kind: initial_kind,
+        language,
+        language_label,
+        frontmatter,
+        markdown_body,
+        csv_rows,
+        csv_total_rows,
         is_binary: false,
         truncated,
         error: None,
     }
 }
 
+/// Expands `\t` to 4-column tab stops so monospace columns and highlight offsets match 1:1.
+#[must_use]
+pub fn tab_expand_line(line: &str) -> String {
+    if !line.contains('\t') {
+        return line.to_owned();
+    }
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut col = 0usize;
+    for ch in line.chars() {
+        if ch == '\t' {
+            let spaces = 4 - (col % 4);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+        } else {
+            out.push(ch);
+            col += 1;
+        }
+    }
+    out
+}
+
+/// Computes per-line `rune_kit::syntax::Highlight` spans in a single forward pass over `lines`.
+#[must_use]
+pub fn compute_line_highlights(lang: Option<&str>, expanded_lines: &[String]) -> Vec<Vec<Highlight>> {
+    let mut per_line: Vec<Vec<Highlight>> = vec![Vec::new(); expanded_lines.len()];
+    let Some(lang) = lang else {
+        return per_line;
+    };
+    if expanded_lines.is_empty() {
+        return per_line;
+    }
+
+    let total_bytes: usize = expanded_lines.iter().map(|l| l.len() + 1).sum();
+    let mut joined = String::with_capacity(total_bytes);
+    let mut line_bounds: Vec<(usize, usize)> = Vec::with_capacity(expanded_lines.len());
+    for (idx, line) in expanded_lines.iter().enumerate() {
+        if idx > 0 {
+            joined.push('\n');
+        }
+        let start = joined.len();
+        joined.push_str(line);
+        let end = joined.len();
+        line_bounds.push((start, end));
+    }
+
+    let highlights = syntax_highlight(Some(lang), &joined);
+    if highlights.is_empty() {
+        return per_line;
+    }
+
+    let mut line_idx = 0usize;
+    for (range, paint) in highlights.iter() {
+        while line_idx < line_bounds.len() && line_bounds[line_idx].1 <= range.start {
+            line_idx += 1;
+        }
+        let mut cursor = line_idx;
+        while cursor < line_bounds.len() {
+            let (l_start, l_end) = line_bounds[cursor];
+            if l_start >= range.end {
+                break;
+            }
+            let s = range.start.max(l_start);
+            let e = range.end.min(l_end);
+            if s < e {
+                let rel_s = s - l_start;
+                let rel_e = e - l_start;
+                let target = &expanded_lines[cursor];
+                if rel_e <= target.len()
+                    && target.is_char_boundary(rel_s)
+                    && target.is_char_boundary(rel_e)
+                {
+                    per_line[cursor].push((rel_s..rel_e, *paint));
+                }
+            }
+            if range.end <= l_end {
+                break;
+            }
+            cursor += 1;
+        }
+    }
+    per_line
+}
+
+/// Parses optional leading YAML frontmatter (`---` ... `---`) from a Markdown document.
+#[must_use]
+pub fn parse_markdown_frontmatter(content: &str) -> (Vec<(String, String)>, String) {
+    let normalized = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let rest = if let Some(r) = normalized.strip_prefix("---\r\n") {
+        r
+    } else if let Some(r) = normalized.strip_prefix("---\n") {
+        r
+    } else {
+        return (Vec::new(), content.to_owned());
+    };
+
+    let mut offset = 0usize;
+    let mut pairs = Vec::new();
+    let mut closed_at = None;
+    for (idx, segment) in rest.split_inclusive('\n').enumerate() {
+        if idx >= 48 {
+            break;
+        }
+        let trimmed = segment.trim_end_matches(['\r', '\n']).trim();
+        offset += segment.len();
+        if trimmed == "---" || trimmed == "..." {
+            closed_at = Some(offset);
+            break;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim();
+            if !key.is_empty() && !val.is_empty() {
+                pairs.push((key.to_owned(), val.to_owned()));
+            }
+        }
+    }
+
+    if let Some(body_start) = closed_at
+        && !pairs.is_empty()
+    {
+        let body = rest[body_start..].trim_start_matches(['\r', '\n']).to_owned();
+        return (pairs, body);
+    }
+
+    (Vec::new(), content.to_owned())
+}
+
+/// RFC-4180 CSV/TSV parser supporting quoted fields, escaped `""`, and embedded newlines.
+/// Returns `(rows_capped, total_rows)`.
+#[must_use]
+pub fn parse_delimited_table(content: &str, delimiter: char, max_rows: usize) -> (Vec<Vec<String>>, usize) {
+    let src = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut total_rows = 0usize;
+    let mut current_row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = src.chars().peekable();
+
+    let push_row = |row_cells: &mut Vec<String>, rows: &mut Vec<Vec<String>>, total: &mut usize| {
+        if row_cells.is_empty() || (row_cells.len() == 1 && row_cells[0].is_empty()) {
+            row_cells.clear();
+            return;
+        }
+        *total += 1;
+        if rows.len() < max_rows {
+            rows.push(std::mem::take(row_cells));
+        } else {
+            row_cells.clear();
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+            continue;
+        }
+
+        if ch == '"' && field.is_empty() {
+            in_quotes = true;
+        } else if ch == delimiter {
+            current_row.push(std::mem::take(&mut field));
+        } else if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            current_row.push(std::mem::take(&mut field));
+            push_row(&mut current_row, &mut rows, &mut total_rows);
+        } else if ch == '\n' {
+            current_row.push(std::mem::take(&mut field));
+            push_row(&mut current_row, &mut rows, &mut total_rows);
+        } else {
+            field.push(ch);
+        }
+    }
+
+    if !field.is_empty() || !current_row.is_empty() {
+        current_row.push(field);
+        push_row(&mut current_row, &mut rows, &mut total_rows);
+    }
+
+    // Pad ragged rows to uniform column count so table columns align cleanly.
+    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+    for r in &mut rows {
+        if r.len() < col_count {
+            r.resize_with(col_count, String::new);
+        }
+    }
+
+    (rows, total_rows)
+}
+
+/// Unicode-safe case-insensitive non-overlapping search returning exact UTF-8 byte ranges in `line`.
+#[must_use]
+pub fn find_matches_in_line(line: &str, query_lower: &str) -> Vec<(usize, usize)> {
+    if line.is_empty() || query_lower.is_empty() {
+        return Vec::new();
+    }
+    if line.is_ascii() && query_lower.is_ascii() {
+        let lower = line.to_ascii_lowercase();
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        let qlen = query_lower.len();
+        while pos + qlen <= lower.len() {
+            if let Some(found) = lower[pos..].find(query_lower) {
+                let start = pos + found;
+                let end = start + qlen;
+                out.push((start, end));
+                pos = end;
+            } else {
+                break;
+            }
+        }
+        return out;
+    }
+
+    // Build lowercased string alongside byte-boundary map back to `line`.
+    let mut lowered = String::with_capacity(line.len());
+    let mut byte_map: Vec<usize> = Vec::with_capacity(line.len() + 1);
+    for (orig_idx, ch) in line.char_indices() {
+        for lc in ch.to_lowercase() {
+            let len = lc.len_utf8();
+            for _ in 0..len {
+                byte_map.push(orig_idx);
+            }
+            lowered.push(lc);
+        }
+    }
+    byte_map.push(line.len());
+
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let qlen = query_lower.len();
+    while pos + qlen <= lowered.len() {
+        if let Some(found) = lowered[pos..].find(query_lower) {
+            let l_start = pos + found;
+            let l_end = l_start + qlen;
+            let orig_start = byte_map[l_start];
+            let orig_end = byte_map[l_end];
+            if orig_start < orig_end
+                && orig_end <= line.len()
+                && line.is_char_boundary(orig_start)
+                && line.is_char_boundary(orig_end)
+            {
+                out.push((orig_start, orig_end));
+            }
+            pos = l_end;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn classify_path_kind(path: &str) -> FileKind {
+    if is_markdown_path(path) {
+        FileKind::Markdown
+    } else if is_svg_path(path) {
+        FileKind::Svg
+    } else if is_raster_image_path(path) {
+        FileKind::Image
+    } else if is_csv_path(path) {
+        FileKind::Csv
+    } else if is_tsv_path(path) {
+        FileKind::Tsv
+    } else {
+        FileKind::Code
+    }
+}
+
+#[must_use]
+pub fn detect_language_for_path(path: &str, kind: FileKind) -> Option<String> {
+    if let Some(lang) = lang_for_path(path) {
+        return Some(lang.to_owned());
+    }
+    match kind {
+        FileKind::Svg => Some("xml".into()),
+        FileKind::Markdown => Some("markdown".into()),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn display_language_label(path: &str, kind: FileKind, lang: Option<&str>) -> String {
+    match kind {
+        FileKind::Image => {
+            let ext = Path::new(path)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("IMG")
+                .to_ascii_uppercase();
+            return ext;
+        }
+        FileKind::Svg => return "SVG".into(),
+        FileKind::Csv => return "CSV".into(),
+        FileKind::Tsv => return "TSV".into(),
+        FileKind::Markdown => return "Markdown".into(),
+        FileKind::Binary => return "二进制".into(),
+        FileKind::Code => {}
+    }
+
+    match lang.map(str::to_ascii_lowercase).as_deref() {
+        Some("rust" | "rs") => "Rust".into(),
+        Some("typescript" | "ts") => "TypeScript".into(),
+        Some("tsx") => "TSX".into(),
+        Some("javascript" | "js") => "JavaScript".into(),
+        Some("jsx") => "JSX".into(),
+        Some("json" | "jsonc") => "JSON".into(),
+        Some("toml") => "TOML".into(),
+        Some("yaml" | "yml") => "YAML".into(),
+        Some("python" | "py") => "Python".into(),
+        Some("go") => "Go".into(),
+        Some("dart") => "Dart".into(),
+        Some("swift") => "Swift".into(),
+        Some("bash" | "sh" | "zsh" | "shell") => "Shell".into(),
+        Some("html") => "HTML".into(),
+        Some("css") => "CSS".into(),
+        Some("scss") => "SCSS".into(),
+        Some("sql") => "SQL".into(),
+        Some("xml") => "XML".into(),
+        Some("dockerfile") => "Dockerfile".into(),
+        Some("makefile") => "Makefile".into(),
+        Some("c") => "C".into(),
+        Some("cpp" | "c++") => "C++".into(),
+        Some("java") => "Java".into(),
+        Some("kotlin" | "kt") => "Kotlin".into(),
+        Some(other) => other.to_ascii_uppercase(),
+        None => "纯文本".into(),
+    }
+}
+
 #[must_use]
 pub fn is_markdown_path(path: &str) -> bool {
-    let lower = path.to_lowercase();
+    let lower = path.to_ascii_lowercase();
     lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
+}
+
+#[must_use]
+pub fn is_svg_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".svg")
+}
+
+#[must_use]
+pub fn is_raster_image_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".bmp")
+        || lower.ends_with(".ico")
+        || lower.ends_with(".avif")
+}
+
+#[must_use]
+pub fn is_image_path(path: &str) -> bool {
+    is_raster_image_path(path) || is_svg_path(path)
+}
+
+#[must_use]
+pub fn is_csv_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".csv")
+}
+
+#[must_use]
+pub fn is_tsv_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".tsv")
+}
+
+#[must_use]
+pub fn is_text_doc_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    is_markdown_path(path)
+        || is_csv_path(path)
+        || is_tsv_path(path)
+        || lower.ends_with(".txt")
+        || lower.ends_with(".log")
+        || lower.ends_with(".rst")
+        || matches!(name, "license" | "readme" | "changelog" | "authors" | "notice")
+}
+
+#[must_use]
+pub fn is_code_path(path: &str) -> bool {
+    !is_markdown_path(path) && !is_image_path(path) && lang_for_path(path).is_some()
 }
 
 #[must_use]

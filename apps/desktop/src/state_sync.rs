@@ -11,7 +11,7 @@ use pigcode_protocol::{
     ProjectId, QuestionAnswer, RunId, ThreadEventPayload, ThreadId, ThreadStatus, WorktreeId,
     WorktreeStatus,
 };
-use rune::KeyEvent;
+use rune::{KeyEvent, Tx};
 
 use crate::host_bridge::{
     BridgeCommand, BridgeEvent, DesktopUiPrefs, HostBridge, build_agent_configure_payload,
@@ -20,8 +20,9 @@ use crate::host_bridge::{
 use crate::state::{
     ActivePairingState, AgentConfigItem, AgentModelItem, AppearanceFontSizeField,
     AppearanceHexField, CheckpointItem, CheckpointPhase, DesktopState, HomeView, HostUiMeta,
-    PrimaryNav, ProjectUiItem, RemoteHostDialog, RemotePairingBanner, SettingsSection,
-    ThreadDisplay,
+    OptimisticUserMessage, PrimaryNav, ProjectUiItem, RemoteHostDialog, RemotePairingBanner,
+    SettingsSection, ThreadDisplay, TurnCheckpointDiff, WorkbenchDiffScope, WorkbenchTab,
+    WorkbenchTabKind,
 };
 use crate::ui::theme::{
     AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
@@ -39,6 +40,8 @@ impl DesktopState {
         self.projects.clear();
         self.threads.clear();
         self.expanded_projects.clear();
+        self.collapsed_worktrees.clear();
+        self.project_git_info.clear();
         self.workbench.clear_for_live_boot();
         self.composer.messages.clear();
         self.composer.submit_count = 0;
@@ -50,13 +53,36 @@ impl DesktopState {
         self.selected_instance_id = None;
         self.selected_model_id = None;
         self.selected_agent_label = "Agent".into();
-        self.process_expanded = false;
+        self.transcript_block_expanded.clear();
+        self.wrapped_code_blocks.clear();
+        self.turn_checkpoint_diffs.clear();
+        self.turn_checkpoint_diffs_in_flight.clear();
+        self.reset_turn_navigator_transient();
+        self.reset_transcript_follow_bottom();
+        self.pending_scroll_transcript_bottom = false;
+        self.pending_live_sends.clear();
+        self.user_message_menu = None;
+        self.copied_feedback_key = None;
+        self.copied_feedback_expires_at = None;
         self.home_view = HomeView::NewThread;
         self.settings.agents.clear();
         self.settings.devices.clear();
         self.settings.active_pairing = None;
         self.settings.remote_pairing_banner = None;
         self.restored_initial_thread = false;
+    }
+
+    /// Pushes Rune's runtime `(sans, mono)` slot families whenever `appearance.code_font` changes
+    /// so inline code (`Family::Mono`) and the embedded PTY follow user monospace overrides while
+    /// defaulting to bundled `("Inter", "OpenMono")`.
+    pub fn sync_runtime_font_families(&mut self, tx: &mut rune::Tx) -> bool {
+        let desired_mono = self.appearance.code_font.slot_family();
+        if self.applied_mono_slot == desired_mono {
+            return false;
+        }
+        self.applied_mono_slot = desired_mono;
+        tx.set_font_families(crate::ui::theme::BUNDLED_FONT_FAMILIES.0, desired_mono);
+        true
     }
 
     /// Unified Rune `spec.poll` hook draining both live PTY terminals and async HostBridge events.
@@ -66,6 +92,12 @@ impl DesktopState {
             changed = true;
         }
         if self.expire_toast_if_needed() {
+            changed = true;
+        }
+        if self.sync_turn_nav_active_from_scroll() {
+            changed = true;
+        }
+        if self.expire_turn_nav_preview_if_needed() {
             changed = true;
         }
         // Poll pairing.view periodically while a live pairing invitation is visible in Settings.
@@ -140,6 +172,26 @@ impl DesktopState {
                 }
                 self.store.set_host_projects(&host_id, payload.projects);
                 self.store.set_host_threads(&host_id, payload.threads);
+                for (pid, wts) in payload.worktrees {
+                    if !wts.is_empty() {
+                        self.project_git_info
+                            .entry(pid.0.clone())
+                            .and_modify(|info| info.0 = true)
+                            .or_insert((true, None));
+                    }
+                    self.store.set_project_worktrees(&pid, wts);
+                }
+                for (pid, (is_git, branch)) in payload.project_git_info {
+                    self.project_git_info
+                        .entry(pid.0)
+                        .and_modify(|entry| {
+                            entry.0 = entry.0 || is_git;
+                            if branch.is_some() {
+                                entry.1 = branch.clone();
+                            }
+                        })
+                        .or_insert((is_git, branch));
+                }
                 self.store
                     .set_host_agents(&host_id, payload.agents, payload.default_instance_id);
                 if let Some(slot) = self.store.host_slot_mut(&host_id) {
@@ -203,6 +255,8 @@ impl DesktopState {
                             if matches!(
                                 tev.payload,
                                 ThreadEventPayload::RunCompleted { .. }
+                                    | ThreadEventPayload::RunFailed { .. }
+                                    | ThreadEventPayload::RunInterrupted { .. }
                                     | ThreadEventPayload::CheckpointCreated { .. }
                             ) {
                                 should_refresh_thread_artifacts =
@@ -238,23 +292,25 @@ impl DesktopState {
                 }
                 self.sync_from_store();
 
-                if self.selected_project_id.is_none()
-                    && let Some(pid) = newly_added_project
-                {
-                    self.select_project(&pid);
+                if let Some(pid) = newly_added_project {
+                    if self.live_mode {
+                        self.send_bridge(BridgeCommand::WorktreeList {
+                            host_id: host_id.clone(),
+                            project_id: ProjectId(pid.clone()),
+                        });
+                    }
+                    if self.selected_project_id.is_none() {
+                        self.select_project(&pid);
+                    }
                 }
 
                 if let Some((hid, tid)) = should_refresh_thread_artifacts {
                     self.send_bridge(BridgeCommand::CheckpointList {
-                        host_id: hid.clone(),
+                        host_id: hid,
                         thread_id: tid.clone(),
                     });
-                    self.send_bridge(BridgeCommand::CheckpointDiff {
-                        host_id: hid,
-                        thread_id: tid,
-                        from_checkpoint_id: None,
-                        to_checkpoint_id: None,
-                    });
+                    self.refresh_active_diff();
+                    self.fetch_missing_turn_checkpoint_diffs(&tid);
                     self.workbench.files.refresh();
                 }
             }
@@ -273,11 +329,34 @@ impl DesktopState {
                 self.select_project(&pid);
                 self.show_toast(format!("已添加项目「{name}」"));
             }
+            BridgeEvent::ProjectGitProbed {
+                project_id,
+                is_git,
+                branch,
+            } => {
+                self.project_git_info
+                    .entry(project_id.0)
+                    .and_modify(|entry| {
+                        entry.0 = entry.0 || is_git;
+                        if branch.is_some() {
+                            entry.1 = branch.clone();
+                        }
+                    })
+                    .or_insert((is_git, branch));
+                self.sync_from_store();
+            }
             BridgeEvent::WorktreesLoaded {
                 project_id,
                 worktrees,
             } => {
+                if !worktrees.is_empty() {
+                    self.project_git_info
+                        .entry(project_id.0.clone())
+                        .and_modify(|entry| entry.0 = true)
+                        .or_insert((true, None));
+                }
                 self.store.set_project_worktrees(&project_id, worktrees);
+                self.sync_from_store();
             }
             BridgeEvent::WorktreeCreated {
                 project_id,
@@ -288,10 +367,15 @@ impl DesktopState {
                     .branch
                     .clone()
                     .unwrap_or_else(|| worktree.path.clone());
+                self.project_git_info
+                    .entry(project_id.0.clone())
+                    .and_modify(|entry| entry.0 = true)
+                    .or_insert((true, None));
                 let mut list = self.store.worktrees_for_project(&project_id).to_vec();
                 list.retain(|w| w.id != worktree.id);
                 list.push(worktree);
                 self.store.set_project_worktrees(&project_id, list);
+                self.sync_from_store();
                 if self.selected_project_id.as_deref() == Some(project_id.0.as_str()) {
                     self.select_draft_worktree(Some(wt_id));
                 }
@@ -303,10 +387,12 @@ impl DesktopState {
             } => {
                 self.store.apply_thread_subscribe(&thread_id, snapshot);
                 self.sync_from_store();
+                self.fetch_missing_turn_checkpoint_diffs(&thread_id);
             }
             BridgeEvent::ThreadEventsLoaded { thread_id, page } => {
                 self.store.apply_thread_events(&thread_id, page);
                 self.sync_from_store();
+                self.fetch_missing_turn_checkpoint_diffs(&thread_id);
             }
             BridgeEvent::ThreadCreated { host_id, result } => {
                 let tid = result.thread.id.0.clone();
@@ -316,10 +402,16 @@ impl DesktopState {
                         thread: result.thread,
                     },
                 );
+                // Rebind any optimistic New-Thread send to the newly created thread ID.
+                for opt in &mut self.pending_live_sends {
+                    if opt.thread_id.is_none() {
+                        opt.thread_id = Some(tid.clone());
+                    }
+                }
                 self.sync_from_store();
                 self.home_view = HomeView::Thread(tid.clone());
                 self.active_thread_tab = "main".into();
-                self.thread_details_open = false;
+                self.thread_details_popover_open = false;
                 self.sync_workspace_for_thread(&tid);
                 self.persist_ui_prefs();
             }
@@ -330,11 +422,25 @@ impl DesktopState {
                 self.store.set_thread_checkpoints(&thread_id, checkpoints);
                 if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0) {
                     self.sync_active_thread_checkpoints(&thread_id);
+                    self.refresh_active_diff();
+                    self.fetch_missing_turn_checkpoint_diffs(&thread_id);
                 }
             }
             BridgeEvent::CheckpointDiffLoaded { thread_id, diff } => {
                 if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0) {
                     self.workbench.apply_patch_text(&diff.patch, true);
+                }
+            }
+            BridgeEvent::TurnCheckpointDiffLoaded {
+                from_checkpoint_id,
+                to_checkpoint_id,
+                diff,
+            } => {
+                let key = (from_checkpoint_id.0, to_checkpoint_id.0);
+                self.turn_checkpoint_diffs_in_flight.remove(&key);
+                if let Some(res) = diff {
+                    self.turn_checkpoint_diffs
+                        .insert(key, TurnCheckpointDiff::from_patch(&res.patch));
                 }
             }
             BridgeEvent::CheckpointRestored {
@@ -345,7 +451,7 @@ impl DesktopState {
                 self.workbench.files.refresh();
                 self.show_toast(format!("已恢复检查点 {}", short_id(&checkpoint_id.0)));
                 if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0) {
-                    self.workbench.refresh_diff();
+                    self.refresh_active_diff();
                 }
             }
             BridgeEvent::AgentsUpdated { host_id, instances } => {
@@ -452,15 +558,41 @@ impl DesktopState {
                 branches,
                 patch_text,
             } => {
+                let root_str = root.to_string_lossy().into_owned();
+                let mut touched_project = false;
+                for proj in &self.projects {
+                    if proj.root_path.as_deref() == Some(root_str.as_str()) {
+                        self.project_git_info
+                            .entry(proj.id.clone())
+                            .and_modify(|entry| {
+                                entry.0 = entry.0 || is_git_repo;
+                                if branch.is_some() {
+                                    entry.1 = branch.clone();
+                                }
+                            })
+                            .or_insert((is_git_repo, branch.clone()));
+                        touched_project = true;
+                    }
+                }
                 if self.workbench.files.root == root {
                     self.workspace_is_git = is_git_repo;
                     self.selected_branch = branch.unwrap_or_default();
                     self.workspace_branches = branches;
                     self.workbench.apply_patch_text(&patch_text, true);
                 }
+                if touched_project {
+                    self.sync_from_store();
+                }
             }
             BridgeEvent::Toast(msg) => self.show_toast(msg),
-            BridgeEvent::Error(err) => self.show_toast(err),
+            BridgeEvent::Error(err) => {
+                if let HomeView::PendingThread(local_id) = self.home_view {
+                    self.pending_live_sends
+                        .retain(|o| o.id != local_id || o.thread_id.is_some());
+                    self.home_view = HomeView::NewThread;
+                }
+                self.show_toast(err);
+            }
         }
     }
 
@@ -470,6 +602,7 @@ impl DesktopState {
         if !self.live_mode {
             return;
         }
+        self.reconcile_live_sends();
 
         // 1. Hosts (local first, then remotes alphabetically).
         let mut slots: Vec<_> = self.store.host_slots().cloned().collect();
@@ -535,11 +668,21 @@ impl DesktopState {
                     .map(|h| h.0.clone())
                     .or_else(|| self.local_host_id.as_ref().map(|h| h.0.clone()))
                     .unwrap_or_default();
+                let probed = self.project_git_info.get(&p.id.0);
+                let has_worktrees = !self.store.worktrees_for_project(&p.id).is_empty();
+                let has_wt_thread = self
+                    .store
+                    .threads()
+                    .any(|th| th.project_id == p.id && th.worktree_id.is_some());
+                let is_git = probed.is_some_and(|(g, _)| *g) || has_worktrees || has_wt_thread;
+                let default_branch = probed.and_then(|(_, b)| b.clone());
                 ProjectUiItem {
                     id: p.id.0.clone(),
                     name: p.name.clone(),
                     host_id: hid,
                     root_path: p.root_path.clone(),
+                    is_git,
+                    default_branch,
                 }
             })
             .collect();
@@ -563,11 +706,32 @@ impl DesktopState {
             .into_iter()
             .enumerate()
             .map(|(idx, th)| {
+                let eff_agent_id = th
+                    .last_agent_id
+                    .as_deref()
+                    .unwrap_or(&th.default_agent_id)
+                    .to_owned();
                 let agent_name = self.resolve_agent_display_name(
                     &th.host_id,
-                    th.last_agent_id.as_deref().unwrap_or(&th.default_agent_id),
+                    &eff_agent_id,
                     th.default_instance_id.as_deref(),
                 );
+                let worktree_id = th.worktree_id.as_ref().map(|w| w.0.clone());
+                let worktree_branch = th.worktree_id.as_ref().and_then(|wid| {
+                    self.store
+                        .worktrees_for_project(&th.project_id)
+                        .iter()
+                        .find(|w| &w.id == wid)
+                        .map(|w| {
+                            w.branch.clone().unwrap_or_else(|| {
+                                w.path
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or(w.path.as_str())
+                                    .to_owned()
+                            })
+                        })
+                });
                 let unread = th.unread || th.latest_seq > th.read_seq;
                 ThreadDisplay {
                     id: th.id.0,
@@ -576,7 +740,11 @@ impl DesktopState {
                     title: th.title,
                     subtitle: String::new(),
                     time_label: format_relative_timestamp(&th.updated_at),
+                    agent_id: eff_agent_id,
+                    instance_id: th.default_instance_id,
                     agent_name,
+                    worktree_id,
+                    worktree_branch,
                     status: th.status,
                     pinned: th.pinned,
                     archived: th.archived,
@@ -646,15 +814,18 @@ impl DesktopState {
             .checkpoints
             .iter()
             .rev()
-            .map(|cp| CheckpointItem {
-                id: cp.id.0.clone(),
-                phase: match cp.phase {
+            .map(|cp| {
+                let phase = match cp.phase {
                     ProtoCheckpointPhase::Baseline => CheckpointPhase::Baseline,
                     ProtoCheckpointPhase::Final => CheckpointPhase::Final,
                     ProtoCheckpointPhase::Manual => CheckpointPhase::Manual,
-                },
-                label: cp.label.clone(),
-                created_at: format_relative_timestamp(&cp.created_at),
+                };
+                CheckpointItem {
+                    id: cp.id.0.clone(),
+                    phase,
+                    label: crate::state::normalize_checkpoint_label(phase, cp.label.as_deref()),
+                    created_at: format_relative_timestamp(&cp.created_at),
+                }
             })
             .collect();
         if cps.is_empty() {
@@ -666,14 +837,15 @@ impl DesktopState {
                     label,
                 } = &ev.payload
                 {
+                    let cp_phase = match phase {
+                        ProtoCheckpointPhase::Baseline => CheckpointPhase::Baseline,
+                        ProtoCheckpointPhase::Final => CheckpointPhase::Final,
+                        ProtoCheckpointPhase::Manual => CheckpointPhase::Manual,
+                    };
                     cps.push(CheckpointItem {
                         id: checkpoint_id.0.clone(),
-                        phase: match phase {
-                            ProtoCheckpointPhase::Baseline => CheckpointPhase::Baseline,
-                            ProtoCheckpointPhase::Final => CheckpointPhase::Final,
-                            ProtoCheckpointPhase::Manual => CheckpointPhase::Manual,
-                        },
-                        label: label.clone(),
+                        phase: cp_phase,
+                        label: crate::state::normalize_checkpoint_label(cp_phase, label.as_deref()),
                         created_at: format_relative_timestamp(&ev.created_at),
                     });
                 }
@@ -1022,8 +1194,22 @@ impl DesktopState {
             .map_or(&[], |s| s.agents.as_slice())
     }
 
-    /// Selects an Agent instance (and optional model) in the Composer.
+    /// Selects an Agent instance (and optional model) in the Composer and closes the picker.
+    #[allow(dead_code)]
     pub fn select_composer_agent(&mut self, instance_id: &str, model_id: Option<String>) {
+        self.select_composer_agent_keep_open(instance_id, model_id);
+        self.agent_picker_open = false;
+        self.model_picker_permission_open = false;
+    }
+
+    /// Selects an Agent instance (and optional model) in the Composer without closing the picker,
+    /// matching `pigcode/pigcode-electron` `ModelPicker` (so effort/Plan/permission can be tuned
+    /// right in the footer before dismissing with Esc or clicking outside).
+    pub fn select_composer_agent_keep_open(
+        &mut self,
+        instance_id: &str,
+        model_id: Option<String>,
+    ) {
         self.selected_instance_id = Some(instance_id.to_owned());
         self.selected_model_id = model_id.clone();
         if let Some(inst) = self
@@ -1038,7 +1224,16 @@ impl DesktopState {
             self.selected_model_id = eff_model.clone();
             self.selected_agent_label = format_agent_chip_label(&inst, eff_model.as_deref());
         }
-        self.agent_picker_open = false;
+    }
+
+    /// Resolves the currently selected Agent instance metadata for rendering brand icons & controls.
+    #[must_use]
+    pub fn selected_composer_agent(&self) -> Option<&AgentInstanceOption> {
+        let opts = self.composer_agent_options();
+        self.selected_instance_id
+            .as_deref()
+            .and_then(|id| opts.iter().find(|a| a.id == id))
+            .or_else(|| opts.first())
     }
 
     /// Returns the owning host metadata when viewing a thread whose Host is currently offline.
@@ -1074,26 +1269,34 @@ impl DesktopState {
     }
 
     /// Handles a key event inside the Composer `TextArea`, automatically routing Enter submission
-    /// to real `thread.create` / `run.start` RPCs in live mode while preserving M0 Gate 1 behavior.
-    pub fn handle_composer_key(&mut self, ev: &KeyEvent) -> bool {
+    /// to real `thread.create` / `run.start` RPCs in live mode and triggering Rune `Tx::launch`
+    /// composer-to-transcript bubble flights while preserving M0 Gate 1 behavior.
+    pub fn handle_composer_key_tx(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if self.active_thread_offline_host().is_some() {
             return true;
         }
+        let was_new_thread = matches!(self.home_view, HomeView::NewThread);
         let before = self.composer.submit_count;
         let handled = self.composer.handle_key(ev);
         if self.composer.submit_count > before {
             if self.live_mode {
                 if let Some(msg) = self.composer.messages.last().cloned() {
-                    self.dispatch_submitted_text(msg.text);
+                    self.dispatch_submitted_text(msg.text, tx);
                 }
-            } else if matches!(self.home_view, HomeView::NewThread) {
-                self.home_view = HomeView::Thread("th_showcase".into());
+            } else {
+                if was_new_thread {
+                    self.home_view = HomeView::Thread("th_showcase".into());
+                }
+                if let Some(msg) = self.composer.messages.last() {
+                    let row_key = format!("u-local-{}", msg.id);
+                    self.launch_sent_bubble(&row_key, was_new_thread, tx);
+                }
             }
         }
         handled
     }
 
-    pub(crate) fn submit_composer_live(&mut self) {
+    pub(crate) fn submit_composer_live_tx(&mut self, tx: &mut Tx) {
         if let Some(host) = self.active_thread_offline_host() {
             self.show_toast(format!("主机「{}」当前离线，重连后可继续发送", host.name));
             return;
@@ -1107,11 +1310,58 @@ impl DesktopState {
             return;
         }
         if self.composer.submit() {
-            self.dispatch_submitted_text(body);
+            self.dispatch_submitted_text(body, tx);
         }
     }
 
-    fn dispatch_submitted_text(&mut self, text: String) {
+    pub(crate) fn reconcile_live_sends(&mut self) {
+        if self.pending_live_sends.is_empty() {
+            return;
+        }
+        let mut claimed: std::collections::HashSet<(String, u64)> = self
+            .pending_live_sends
+            .iter()
+            .filter_map(|o| Some((o.thread_id.clone()?, o.matched_seq?)))
+            .collect();
+
+        for opt in &mut self.pending_live_sends {
+            if opt.matched_seq.is_some() {
+                continue;
+            }
+            let Some(tid) = opt.thread_id.as_deref() else {
+                continue;
+            };
+            let Some(tl) = self.store.timeline(&ThreadId(tid.to_owned())) else {
+                continue;
+            };
+            let target_trimmed = opt.text.trim();
+            let exact = tl.events.iter().find(|ev| {
+                ev.seq > opt.baseline_seq
+                    && !claimed.contains(&(tid.to_owned(), ev.seq))
+                    && matches!(&ev.payload, ThreadEventPayload::MessageUser { text } if text.trim() == target_trimmed)
+            });
+            let fallback = exact.or_else(|| {
+                tl.events.iter().find(|ev| {
+                    ev.seq > opt.baseline_seq
+                        && !claimed.contains(&(tid.to_owned(), ev.seq))
+                        && matches!(&ev.payload, ThreadEventPayload::MessageUser { .. })
+                })
+            });
+            if let Some(ev) = fallback {
+                opt.matched_seq = Some(ev.seq);
+                claimed.insert((tid.to_owned(), ev.seq));
+            }
+        }
+        // Keep history bounded while retaining recent matched IDs so bubble keys stay stable.
+        if self.pending_live_sends.len() > 64 {
+            let drain = self.pending_live_sends.len() - 64;
+            self.pending_live_sends.drain(0..drain);
+        }
+    }
+
+    fn dispatch_submitted_text(&mut self, text: String, tx: &mut Tx) {
+        self.user_message_menu = None;
+        let created_at_ms = chrono::Utc::now().timestamp_millis();
         match self.home_view.clone() {
             HomeView::NewThread | HomeView::Schedules => {
                 let Some(project_id) = self.selected_project_id.clone() else {
@@ -1128,6 +1378,25 @@ impl DesktopState {
                     self.show_toast(format!("主机「{}」当前离线，重连后可继续发送", host.name));
                     return;
                 }
+                let local_id = self.allocate_local_send_id();
+                self.pending_live_sends.push(OptimisticUserMessage {
+                    id: local_id,
+                    thread_id: None,
+                    text: text.clone(),
+                    baseline_seq: 0,
+                    matched_seq: None,
+                    created_at_ms,
+                });
+                // Enter optimistic thread view immediately in the same input commit so
+                // `u-local-{id}/bubble` mounts NOW and `Tx::launch` flies it directly out of the
+                // centered New-Thread composer (`composer_input`) before `ThreadCreated` arrives.
+                self.home_view = HomeView::PendingThread(local_id);
+                self.active_thread_tab = "main".into();
+                self.thread_details_popover_open = false;
+                self.transcript_motion.clear();
+                self.reset_transcript_follow_bottom();
+                let row_key = format!("u-local-{local_id}");
+                self.launch_sent_bubble(&row_key, true, tx);
                 let instance_id = self
                     .selected_instance_id
                     .clone()
@@ -1143,6 +1412,9 @@ impl DesktopState {
                     text,
                 });
             }
+            HomeView::PendingThread(_) => {
+                self.show_toast("正在创建会话，请稍候…");
+            }
             HomeView::Thread(tid) => {
                 let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned() else {
                     self.show_toast("当前会话尚未就绪");
@@ -1154,6 +1426,22 @@ impl DesktopState {
                     self.show_toast(format!("主机「{}」当前离线，重连后可继续发送", host.name));
                     return;
                 }
+                let baseline_seq = self
+                    .store
+                    .timeline(&th.id)
+                    .and_then(|tl| tl.events.last().map(|e| e.seq))
+                    .unwrap_or(0);
+                let local_id = self.allocate_local_send_id();
+                self.pending_live_sends.push(OptimisticUserMessage {
+                    id: local_id,
+                    thread_id: Some(tid.clone()),
+                    text: text.clone(),
+                    baseline_seq,
+                    matched_seq: None,
+                    created_at_ms,
+                });
+                let row_key = format!("u-local-{local_id}");
+                self.launch_sent_bubble(&row_key, false, tx);
                 self.send_bridge(BridgeCommand::RunStart {
                     host_id: th.host_id,
                     thread_id: th.id,
@@ -1399,17 +1687,155 @@ impl DesktopState {
         });
     }
 
-    /// Refreshes the Diff tab (using Host `checkpoint.diff` when viewing a live thread, else local Git).
+    /// Fetches immutable per-turn `(baseline, final)` checkpoint diffs for ended turns in
+    /// `thread_id` that are neither cached nor currently in-flight.
+    pub fn fetch_missing_turn_checkpoint_diffs(&mut self, thread_id: &ThreadId) {
+        if !self.live_mode {
+            return;
+        }
+        let Some(th) = self.store.thread(thread_id).cloned() else {
+            return;
+        };
+        let Some(tl) = self.store.timeline(thread_id) else {
+            return;
+        };
+        let mut to_fetch = Vec::new();
+        for turn in tl.projected_turns() {
+            if !turn.status.is_ended() {
+                continue;
+            }
+            if let Some((from_cp, to_cp)) = turn.checkpoint_pair() {
+                let key = (from_cp.0.clone(), to_cp.0.clone());
+                if !self.turn_checkpoint_diffs.contains_key(&key)
+                    && !self.turn_checkpoint_diffs_in_flight.contains(&key)
+                {
+                    to_fetch.push((from_cp.clone(), to_cp.clone()));
+                }
+            }
+        }
+        for (from_cp, to_cp) in to_fetch {
+            self.turn_checkpoint_diffs_in_flight
+                .insert((from_cp.0.clone(), to_cp.0.clone()));
+            self.send_bridge(BridgeCommand::TurnCheckpointDiff {
+                host_id: th.host_id.clone(),
+                thread_id: th.id.clone(),
+                from_checkpoint_id: from_cp,
+                to_checkpoint_id: to_cp,
+            });
+        }
+    }
+
+    /// Resolves the session-scoped checkpoint range `(first_baseline, latest_final_if_idle)` for
+    /// `thread_id` when checkpoints exist.
+    fn session_checkpoint_range(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Option<(CheckpointId, Option<CheckpointId>)> {
+        let tl = self.store.timeline(thread_id)?;
+        let is_running = tl.active_run.is_some();
+
+        let first_baseline = tl
+            .checkpoints
+            .iter()
+            .find(|c| c.phase == pigcode_protocol::CheckpointPhase::Baseline)
+            .map(|c| c.id.clone())
+            .or_else(|| {
+                tl.events.iter().find_map(|ev| match &ev.payload {
+                    ThreadEventPayload::CheckpointCreated {
+                        checkpoint_id,
+                        phase: pigcode_protocol::CheckpointPhase::Baseline,
+                        ..
+                    } => Some(checkpoint_id.clone()),
+                    _ => None,
+                })
+            })?;
+
+        let latest_final = if is_running {
+            None
+        } else {
+            tl.checkpoints
+                .iter()
+                .rev()
+                .find(|c| c.phase == pigcode_protocol::CheckpointPhase::Final)
+                .map(|c| c.id.clone())
+                .or_else(|| {
+                    tl.events.iter().rev().find_map(|ev| match &ev.payload {
+                        ThreadEventPayload::CheckpointCreated {
+                            checkpoint_id,
+                            phase: pigcode_protocol::CheckpointPhase::Final,
+                            ..
+                        } => Some(checkpoint_id.clone()),
+                        _ => None,
+                    })
+                })
+        };
+
+        Some((first_baseline, latest_final))
+    }
+
+    /// Switches the workbench `改动` (Diff) tab scope (`当前会话` vs `工作区`) and refreshes it.
+    pub fn set_workbench_diff_scope(&mut self, scope: WorkbenchDiffScope) {
+        if self.workbench.diff_scope == scope {
+            return;
+        }
+        self.workbench.diff_scope = scope;
+        self.refresh_active_diff();
+    }
+
+    /// Opens the right workbench `改动` tab, optionally scoped to a specific turn's checkpoint pair.
+    pub fn open_diff_for_turn_or_session(&mut self, turn_pair: Option<(String, String)>) {
+        if let Some(pair) = &turn_pair
+            && let Some(cached) = self.turn_checkpoint_diffs.get(pair).cloned()
+            && !cached.patch.is_empty()
+        {
+            self.workbench.diff_scope = WorkbenchDiffScope::Session;
+            self.workbench.apply_patch_text(&cached.patch, self.live_mode);
+        } else if self.live_mode
+            && let HomeView::Thread(tid) = &self.home_view
+            && let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned()
+        {
+            self.workbench.diff_scope = WorkbenchDiffScope::Session;
+            if let Some((from_id, to_id)) = turn_pair {
+                self.send_bridge(BridgeCommand::CheckpointDiff {
+                    host_id: th.host_id,
+                    thread_id: th.id,
+                    from_checkpoint_id: Some(CheckpointId(from_id)),
+                    to_checkpoint_id: Some(CheckpointId(to_id)),
+                });
+            } else {
+                self.refresh_active_diff();
+            }
+        }
+        let badge = (self.workbench.diff_file_count > 0)
+            .then(|| self.workbench.diff_file_count.to_string());
+        self.workbench.open_or_replace_new_tab(WorkbenchTab {
+            id: "tab:diff".into(),
+            kind: WorkbenchTabKind::Diff,
+            title: "改动".into(),
+            badge,
+            closable: true,
+            preview: false,
+        });
+    }
+
+    /// Refreshes the Diff tab (using Host `checkpoint.diff` scoped to `Session` checkpoints or
+    /// `Workspace` HEAD..WORKTREE when viewing a live thread, else local Git).
     pub fn refresh_active_diff(&mut self) {
         if self.live_mode
             && let HomeView::Thread(tid) = &self.home_view
             && let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned()
         {
+            let range = self.session_checkpoint_range(&th.id);
+            self.workbench.diff_has_session_checkpoints = range.is_some();
+            let (from_checkpoint_id, to_checkpoint_id) = match (self.workbench.diff_scope, range) {
+                (WorkbenchDiffScope::Session, Some((from_cp, to_cp))) => (Some(from_cp), to_cp),
+                _ => (None, None),
+            };
             self.send_bridge(BridgeCommand::CheckpointDiff {
                 host_id: th.host_id,
                 thread_id: th.id,
-                from_checkpoint_id: None,
-                to_checkpoint_id: None,
+                from_checkpoint_id,
+                to_checkpoint_id,
             });
             return;
         }
@@ -1820,10 +2246,11 @@ impl DesktopState {
             default_permission_mode: Some(self.settings.default_permission_mode),
             host_colors,
             appearance: Some(self.appearance.clone()),
+            thread_details_open: Some(self.thread_details_open),
         })));
     }
 
-    fn apply_ui_prefs(&mut self, prefs: DesktopUiPrefs) {
+    pub(crate) fn apply_ui_prefs(&mut self, prefs: DesktopUiPrefs) {
         if let Some(mode) = prefs.theme_mode.as_deref() {
             self.theme_mode = match mode {
                 "System" => ThemeMode::System,
@@ -1851,7 +2278,24 @@ impl DesktopState {
         if let Some(frosted) = prefs.frosted_chrome {
             self.frosted_chrome = frosted;
         }
-        if let Some(appearance) = prefs.appearance {
+        if let Some(details_open) = prefs.thread_details_open {
+            self.thread_details_open = details_open;
+        }
+        let mut migrated_defaults = false;
+        if let Some(mut appearance) = prefs.appearance {
+            // Migrate untouched legacy pre-Wave-7 default font sizes (`13 / 13 / 12`) to the
+            // `opencode-rune`-aligned `13 / 14 / 13` defaults once, preserving user customizations.
+            if appearance.defaults_version < crate::ui::theme::APPEARANCE_DEFAULTS_VERSION {
+                if appearance.ui_font_size == 13
+                    && appearance.content_font_size == 13
+                    && appearance.code_font_size == 12
+                {
+                    appearance.content_font_size = 14;
+                    appearance.code_font_size = 13;
+                }
+                appearance.defaults_version = crate::ui::theme::APPEARANCE_DEFAULTS_VERSION;
+                migrated_defaults = true;
+            }
             self.appearance = appearance;
         }
         if let Some(restore) = prefs.restore_last_thread {
@@ -1875,6 +2319,9 @@ impl DesktopState {
         let dark_slot = self.theme_mode == ThemeMode::Dark;
         self.settings.appearance_editing_dark = dark_slot;
         self.sync_appearance_inputs(dark_slot);
+        if migrated_defaults {
+            self.persist_ui_prefs();
+        }
     }
 
     // ---- ChatGPT-style Appearance Studio mutations, import/export & reset ----
@@ -1952,6 +2399,66 @@ impl DesktopState {
         self.persist_ui_prefs();
     }
 
+    /// Opens or closes the ChatGPT-style floating HSV color picker anchored to a hex capsule.
+    pub fn toggle_appearance_color_picker(&mut self, field: AppearanceHexField, dark_slot: bool) {
+        let target = crate::state::AppearanceMenuKind::ColorPicker(field);
+        if self.settings.appearance_open_menu == Some(target) {
+            self.settings.appearance_open_menu = None;
+            return;
+        }
+        let hex = {
+            let slot = self.appearance.slot(dark_slot);
+            match field {
+                AppearanceHexField::Accent => slot.effective_accent_hex(dark_slot, self.accent),
+                AppearanceHexField::Background => slot.effective_bg_hex(dark_slot),
+                AppearanceHexField::Foreground => slot.effective_fg_hex(dark_slot),
+            }
+        };
+        let (h, s, v) = crate::ui::theme::parse_hex_rgb(&hex)
+            .map(|(r, g, b)| crate::ui::theme::rgb_to_hsv(r, g, b))
+            .unwrap_or((0.0, 0.0, 0.15));
+        self.settings.appearance_picker_hsv = (h, s, v);
+        self.settings.appearance_open_menu = Some(target);
+    }
+
+    /// Updates an Appearance color field live from the floating HSV color picker (preserving hue
+    /// when dragging across achromatic black/white regions) and keeps the hex capsule in sync.
+    pub fn set_appearance_color_hsv(
+        &mut self,
+        field: AppearanceHexField,
+        dark_slot: bool,
+        hue: f32,
+        sat: f32,
+        val: f32,
+    ) {
+        let h = hue.clamp(0.0, 360.0);
+        let s = sat.clamp(0.0, 1.0);
+        let v = val.clamp(0.0, 1.0);
+        self.settings.appearance_picker_hsv = (h, s, v);
+        let (r, g, b) = crate::ui::theme::hsv_to_rgb(h, s, v);
+        let hex = crate::ui::theme::format_rgb_hex(r, g, b);
+        match field {
+            AppearanceHexField::Accent => {
+                self.settings.appearance_accent_hex_edit.replace_text(&hex);
+                if self.appearance.separate_light_dark {
+                    self.appearance.slot_mut(dark_slot).accent_hex = Some(hex);
+                } else {
+                    self.appearance.light.accent_hex = Some(hex.clone());
+                    self.appearance.dark.accent_hex = Some(hex);
+                }
+            }
+            AppearanceHexField::Background => {
+                self.settings.appearance_bg_hex_edit.replace_text(&hex);
+                self.appearance.slot_mut(dark_slot).bg_hex = Some(hex);
+            }
+            AppearanceHexField::Foreground => {
+                self.settings.appearance_fg_hex_edit.replace_text(&hex);
+                self.appearance.slot_mut(dark_slot).fg_hex = Some(hex);
+            }
+        }
+        self.persist_ui_prefs();
+    }
+
     /// Parses and applies an edited `#RRGGBB` capsule value in real time when valid.
     pub fn apply_appearance_hex_input(&mut self, field: AppearanceHexField, dark_slot: bool) {
         let raw = match field {
@@ -1962,6 +2469,18 @@ impl DesktopState {
         let Some(hex) = normalize_hex(&raw) else {
             return;
         };
+        if self.settings.appearance_open_menu
+            == Some(crate::state::AppearanceMenuKind::ColorPicker(field))
+            && let Some((r, g, b)) = crate::ui::theme::parse_hex_rgb(&hex)
+        {
+            let (h, s, v) = crate::ui::theme::rgb_to_hsv(r, g, b);
+            let keep_h = if s <= 1e-4 {
+                self.settings.appearance_picker_hsv.0
+            } else {
+                h
+            };
+            self.settings.appearance_picker_hsv = (keep_h, s, v);
+        }
         match field {
             AppearanceHexField::Accent => {
                 if self.appearance.separate_light_dark {
@@ -2244,7 +2763,7 @@ fn format_agent_chip_label(inst: &AgentInstanceOption, model_id: Option<&str>) -
     if let Some(mid) = model_id
         && let Some(model) = inst.models.iter().find(|m| m.id == mid)
     {
-        return format!("{} · {}", inst.display_name, model.display_name);
+        return model.display_name.clone();
     }
     inst.display_name.clone()
 }

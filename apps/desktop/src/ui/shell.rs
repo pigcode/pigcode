@@ -31,6 +31,7 @@ pub fn build_topbar(
         .key("topbar-sidebar-toggle")
         .role("button")
         .label("切换侧栏")
+        .help("切换侧栏")
         .size(28.0, 28.0)
         .radius(6.0)
         .center()
@@ -38,7 +39,7 @@ pub fn build_topbar(
         .hover(t.hover)
         .press(t.selected)
         .on_press(|s: &mut DesktopState| {
-            s.sidebar_open = !s.sidebar_open;
+            s.toggle_sidebar();
         })
         .child(
             icon(&icons::SIDEBAR_LEFT, 15.0).color(if state.sidebar_open {
@@ -117,6 +118,7 @@ pub fn build_windows_app_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .key("win-app-menu-btn")
         .role("button")
         .label("Pigcode 应用菜单")
+        .help("应用菜单")
         .size(28.0, 28.0)
         .radius(6.0)
         .center()
@@ -203,7 +205,7 @@ pub fn build_windows_app_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .on_select(|s: &mut DesktopState| {
                     s.app_menu.open = false;
                     s.app_menu.submenu = None;
-                    s.sidebar_open = !s.sidebar_open;
+                    s.toggle_sidebar();
                 }),
         ),
         MenuEntry::item(

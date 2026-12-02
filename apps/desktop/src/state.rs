@@ -8,25 +8,28 @@
 //! - `anomalyco/opencode-rune`-inspired multi-tab workbench + bottom terminal drawer
 //! - Settings pages (General, Appearance, Mobile, Remote Hosts, Agent) & `⌘K` command palette.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pigcode_client::ClientStore;
 use pigcode_host::{HostConfig, HostRuntime};
 use pigcode_protocol::methods::{PairingStartResult, PairingViewResult, RelayViewResult};
 use pigcode_protocol::{
-    DeviceSummary, HostEvent, HostId, HostSummary, PROTOCOL_VERSION, PermissionMode, ProjectId,
-    ProjectSummary, ThreadId, ThreadStatus, ThreadSummary,
+    AgentInstanceOption, AgentModelOption, DeviceSummary, HostEvent, HostId, HostSummary,
+    PROTOCOL_VERSION, PermissionMode, ProjectId, ProjectSummary, ThreadId, ThreadStatus,
+    ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
 };
-use rune::{Ime, PointerPress, TextEdit, Tx};
+use rune::{Anim, Curve, Easing, Ime, Live, PointerPress, Spring, TextEdit, Tx};
 use rune_kit::diff::{DiffMode, DiffState, parse as parse_diff};
 
 use crate::composer::ComposerState;
 use crate::host_bridge::HostBridge;
 use crate::terminal_view::TerminalViewState;
-use crate::ui::theme::{AccentPreset, AppearanceConfig, HostDotColor, ThemeMode};
+use crate::ui::theme::{AccentPreset, AppearanceConfig, HostDotColor, MotionPref, ThemeMode};
 use crate::workspace_fs::{WorkspaceFilesState, diff_stats, load_workspace_git_diff};
 
 pub const RAIL_COLLAPSED_W: f32 = 48.0;
@@ -36,13 +39,16 @@ pub const SIDEBAR_DEFAULT_W: f32 = 260.0;
 pub const SIDEBAR_MIN_W: f32 = 190.0;
 pub const SIDEBAR_MAX_W: f32 = 400.0;
 pub const WORKBENCH_DEFAULT_W: f32 = 420.0;
-pub const WORKBENCH_MIN_W: f32 = 280.0;
-pub const WORKBENCH_MAX_W: f32 = 680.0;
+pub const WORKBENCH_MIN_W: f32 = 240.0;
+pub const WORKBENCH_MAXIMIZE_SNAP_MARGIN: f32 = 160.0;
 pub const MAIN_MIN_W: f32 = 340.0;
 pub const TERMINAL_DRAWER_DEFAULT_FRAC: f32 = 0.24;
 pub const TERMINAL_DRAWER_MIN_FRAC: f32 = 0.14;
 pub const TERMINAL_DRAWER_MAX_FRAC: f32 = 0.65;
 pub const RECENTLY_CLOSED_LIMIT: usize = 30;
+/// Minimum main-column width required to dock `ThreadDetails` persistently beside the transcript
+/// (matching `pigcode-electron` `thread-details.tsx` responsive breakpoint).
+pub const THREAD_DETAILS_DOCK_MIN_W: f32 = 920.0;
 
 /// Which split divider is currently being dragged or hovered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +56,7 @@ pub enum SplitterId {
     Sidebar,
     Workbench,
     Terminal,
+    FileExplorer,
 }
 
 /// Primary icon rail navigation (first phase: Home + bottom Settings only).
@@ -60,11 +67,14 @@ pub enum PrimaryNav {
     Settings,
 }
 
-/// Active view inside Home (New Thread empty state, Schedules view, or Active Thread).
+/// Active view inside Home (New Thread empty state, Schedules view, Pending Thread, or Active Thread).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HomeView {
     NewThread,
     Schedules,
+    /// Optimistic active-thread view shown immediately on New-Thread submit so the user bubble
+    /// launches via `Tx::launch` in the exact input frame before `ThreadCreated` lands.
+    PendingThread(u64),
     Thread(String),
 }
 
@@ -112,6 +122,12 @@ pub enum SidebarContextMenu {
         project_id: String,
         point: PointerPress,
     },
+    Worktree {
+        project_id: String,
+        worktree_id: Option<String>,
+        label: String,
+        point: PointerPress,
+    },
     Thread {
         thread_id: String,
         point: PointerPress,
@@ -125,6 +141,8 @@ pub struct ProjectUiItem {
     pub name: String,
     pub host_id: String,
     pub root_path: Option<String>,
+    pub is_git: bool,
+    pub default_branch: Option<String>,
 }
 
 /// One live tab inside the bottom terminal drawer (matching legacy `terminal-drawer.tsx`).
@@ -189,7 +207,11 @@ pub struct ThreadDisplay {
     pub title: String,
     pub subtitle: String,
     pub time_label: String,
+    pub agent_id: String,
+    pub instance_id: Option<String>,
     pub agent_name: String,
+    pub worktree_id: Option<String>,
+    pub worktree_branch: Option<String>,
     pub status: ThreadStatus,
     pub pinned: bool,
     pub archived: bool,
@@ -200,12 +222,65 @@ pub struct ThreadDisplay {
 /// Dynamic tab types inside the right multi-tab workbench (referencing `anomalyco/opencode-rune`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkbenchTabKind {
+    NewTab,
     Files,
     Diff,
     FilePreview(String),
     Terminal(usize),
     Browser,
     Checkpoints,
+}
+
+/// Scope for the right workbench `改动` (Diff) tab: strictly the current thread/session's
+/// checkpoint diff vs full repository uncommitted worktree changes (`HEAD..WORKTREE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkbenchDiffScope {
+    #[default]
+    Session,
+    Workspace,
+}
+
+/// Cached immutable Git diff stats & patch for one turn's `(baseline, final)` checkpoint pair.
+#[derive(Debug, Clone, Default)]
+pub struct TurnCheckpointDiff {
+    pub files: Vec<(String, usize, usize)>,
+    pub added: usize,
+    pub removed: usize,
+    pub patch: String,
+}
+
+impl TurnCheckpointDiff {
+    #[must_use]
+    pub fn from_patch(patch: &str) -> Self {
+        let parsed = parse_diff(patch);
+        let mut files = Vec::with_capacity(parsed.len());
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for f in parsed {
+            let a = f.additions();
+            let r = f.deletions();
+            added += a;
+            removed += r;
+            files.push((f.path().to_owned(), a, r));
+        }
+        Self {
+            files,
+            added,
+            removed,
+            patch: patch.to_owned(),
+        }
+    }
+}
+
+/// Interior-mutable scroll geometry cache for the side Turn Navigator so active-turn tracking
+/// inside `on_scroll_offset` and `on_layout_any` never triggers per-pixel view rebuilds.
+#[derive(Debug, Default)]
+pub struct TurnNavScrollMetrics {
+    pub scroll_viewport_top: f32,
+    pub scroll_viewport_h: f32,
+    pub scroll_y: f32,
+    /// Content-space top `y` offset of each user turn bubble (indexed by user turn index).
+    pub turn_tops: Vec<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,11 +305,38 @@ impl CheckpointPhase {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Baseline => "基线",
-            Self::Final => "结束",
-            Self::Manual => "手动",
+            Self::Baseline => "运行前基线",
+            Self::Final => "运行后快照",
+            Self::Manual => "手动检查点",
         }
     }
+}
+
+/// Normalizes host checkpoint labels, stripping raw internal English placeholders
+/// (`"before run"`, `"after run"`, `"baseline"`, `"final"`, `"manual"`) so the Checkpoints
+/// workbench displays crisp Chinese phase titles without redundant English labels.
+#[must_use]
+pub fn normalize_checkpoint_label(phase: CheckpointPhase, raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "before run"
+            | "before-run"
+            | "baseline"
+            | "after run"
+            | "after-run"
+            | "final"
+            | "manual"
+            | "manual checkpoint"
+    ) || trimmed == phase.label()
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 #[derive(Debug, Clone)]
@@ -254,9 +356,14 @@ pub struct WorkbenchState {
     pub active_tab_id: Option<String>,
     pub recently_closed: Vec<WorkbenchTab>,
     pub add_menu_open: bool,
+    pub new_tab_query: TextEdit,
+    pub next_new_tab_seq: usize,
+    pub browser_url_edit: TextEdit,
     pub files: WorkspaceFilesState,
     pub terminals: HashMap<usize, TerminalViewState>,
     pub diff_state: DiffState,
+    pub diff_scope: WorkbenchDiffScope,
+    pub diff_has_session_checkpoints: bool,
     pub diff_file_count: usize,
     pub diff_added: usize,
     pub diff_removed: usize,
@@ -327,9 +434,14 @@ impl WorkbenchState {
             active_tab_id: Some("tab:files".into()),
             recently_closed: Vec::new(),
             add_menu_open: false,
+            new_tab_query: TextEdit::new(""),
+            next_new_tab_seq: 1,
+            browser_url_edit: TextEdit::new("http://localhost:3000"),
             files,
             terminals: HashMap::new(),
             diff_state,
+            diff_scope: WorkbenchDiffScope::Session,
+            diff_has_session_checkpoints: true,
             diff_file_count,
             diff_added,
             diff_removed,
@@ -359,7 +471,8 @@ impl WorkbenchState {
         }
     }
 
-    /// Lightweight clean workbench state for live Host startup (no eager disk/git I/O, no mock diffs).
+    /// Lightweight clean workbench state for live Host startup (no eager disk/git I/O, no mock
+    /// diffs, zero pre-seeded tabs — opening an empty panel spawns a monochrome `"新标签页"`).
     #[must_use]
     pub fn empty_live() -> Self {
         let mut diff_state = DiffState::new(parse_diff(""));
@@ -369,30 +482,18 @@ impl WorkbenchState {
             maximized: false,
             width: WORKBENCH_DEFAULT_W,
             rendered_width: WORKBENCH_DEFAULT_W,
-            tabs: vec![
-                WorkbenchTab {
-                    id: "tab:files".into(),
-                    kind: WorkbenchTabKind::Files,
-                    title: "文件".into(),
-                    badge: None,
-                    closable: true,
-                    preview: false,
-                },
-                WorkbenchTab {
-                    id: "tab:diff".into(),
-                    kind: WorkbenchTabKind::Diff,
-                    title: "改动".into(),
-                    badge: None,
-                    closable: true,
-                    preview: false,
-                },
-            ],
-            active_tab_id: Some("tab:files".into()),
+            tabs: Vec::new(),
+            active_tab_id: None,
             recently_closed: Vec::new(),
             add_menu_open: false,
+            new_tab_query: TextEdit::new(""),
+            next_new_tab_seq: 1,
+            browser_url_edit: TextEdit::new("http://localhost:3000"),
             files: WorkspaceFilesState::empty(),
             terminals: HashMap::new(),
             diff_state,
+            diff_scope: WorkbenchDiffScope::Session,
+            diff_has_session_checkpoints: false,
             diff_file_count: 0,
             diff_added: 0,
             diff_removed: 0,
@@ -425,6 +526,53 @@ impl WorkbenchState {
         }
     }
 
+    /// Opens a fresh `"新标签页"` launcher tab and resets its search/URL input.
+    pub fn open_new_tab(&mut self) {
+        let seq = self.next_new_tab_seq;
+        self.next_new_tab_seq += 1;
+        let id = format!("tab:new:{seq}");
+        self.new_tab_query.replace_text("");
+        self.add_menu_open = false;
+        self.open = true;
+        self.active_tab_id = Some(id.clone());
+        self.tabs.push(WorkbenchTab {
+            id,
+            kind: WorkbenchTabKind::NewTab,
+            title: "新标签页".into(),
+            badge: None,
+            closable: true,
+            preview: false,
+        });
+    }
+
+    /// Launches `tab` by replacing the currently active `"新标签页"` tab in-place (or focusing an
+    /// already-open singleton tab and closing the `"新标签页"`), falling back to `open_or_focus`
+    /// when the active tab is not a `NewTab`.
+    pub fn open_or_replace_new_tab(&mut self, tab: WorkbenchTab) {
+        self.open = true;
+        self.add_menu_open = false;
+        if let WorkbenchTabKind::FilePreview(ref path) = tab.kind {
+            self.files.ensure_loaded(path);
+        }
+        let active_new_idx = self.active_tab_id.as_deref().and_then(|aid| {
+            self.tabs
+                .iter()
+                .position(|t| t.id == aid && matches!(t.kind, WorkbenchTabKind::NewTab))
+        });
+        if let Some(new_idx) = active_new_idx {
+            if let Some(existing_idx) = self.tabs.iter().position(|t| t.id == tab.id) {
+                let existing_id = self.tabs[existing_idx].id.clone();
+                self.tabs.remove(new_idx);
+                self.active_tab_id = Some(existing_id);
+                return;
+            }
+            self.tabs[new_idx] = tab.clone();
+            self.active_tab_id = Some(tab.id);
+            return;
+        }
+        self.open_or_focus(tab);
+    }
+
     pub fn open_or_focus(&mut self, tab: WorkbenchTab) {
         self.open = true;
         if let WorkbenchTabKind::FilePreview(ref path) = tab.kind {
@@ -449,7 +597,7 @@ impl WorkbenchState {
     pub fn open_file_preview(&mut self, path: &str, pin: bool) {
         self.files.select_file(path);
         let file_name = path.rsplit('/').next().unwrap_or(path);
-        self.open_or_focus(WorkbenchTab {
+        self.open_or_replace_new_tab(WorkbenchTab {
             id: format!("tab:file:{path}"),
             kind: WorkbenchTabKind::FilePreview(path.to_owned()),
             title: file_name.to_owned(),
@@ -474,7 +622,7 @@ impl WorkbenchState {
         }
         self.terminals.insert(seq, term);
         let id = format!("tab:terminal:{seq}");
-        self.open_or_focus(WorkbenchTab {
+        self.open_or_replace_new_tab(WorkbenchTab {
             id,
             kind: WorkbenchTabKind::Terminal(seq),
             title: format!("终端 {seq}"),
@@ -493,9 +641,18 @@ impl WorkbenchState {
         if let WorkbenchTabKind::Terminal(seq) = removed.kind {
             self.terminals.remove(&seq);
         }
-        self.recently_closed.push(removed);
-        if self.recently_closed.len() > RECENTLY_CLOSED_LIMIT {
-            self.recently_closed.remove(0);
+        if !matches!(removed.kind, WorkbenchTabKind::NewTab) {
+            self.recently_closed.push(removed);
+            if self.recently_closed.len() > RECENTLY_CLOSED_LIMIT {
+                self.recently_closed.remove(0);
+            }
+        }
+        if self.tabs.is_empty() {
+            self.open = false;
+            self.maximized = false;
+            self.add_menu_open = false;
+            self.active_tab_id = None;
+            return;
         }
         if self.active_tab_id.as_deref() == Some(id) {
             let next_idx = idx.min(self.tabs.len().saturating_sub(1));
@@ -518,7 +675,7 @@ impl WorkbenchState {
                 }
                 self.terminals.insert(seq, term);
             }
-            self.open_or_focus(tab);
+            self.open_or_replace_new_tab(tab);
         }
     }
 
@@ -556,10 +713,18 @@ impl WorkbenchState {
             return false;
         }
         let explorer_open = self.files.explorer_open;
+        let explorer_width = self.files.explorer_width;
         let markdown_preview = self.files.markdown_preview;
+        let wrap_lines = self.files.wrap_lines;
+        let wake_cb = self.files.wake_cb();
         let mut next_files = WorkspaceFilesState::from_root(root);
         next_files.explorer_open = explorer_open;
+        next_files.explorer_width = explorer_width;
         next_files.markdown_preview = markdown_preview;
+        next_files.wrap_lines = wrap_lines;
+        if let Some(cb) = wake_cb {
+            next_files.attach_wake_cb(cb);
+        }
         self.files = next_files;
         // Close stale file-preview tabs belonging to the previous workspace root.
         self.tabs
@@ -702,6 +867,7 @@ pub enum RemotePairingBanner {
 pub enum AppearanceMenuKind {
     ThemePreset,
     AccentPreset,
+    ColorPicker(AppearanceHexField),
     UiFont,
     UiWeight,
     ContentFont,
@@ -768,6 +934,7 @@ pub struct SettingsState {
     pub appearance_advanced_open: bool,
     pub appearance_editing_dark: bool,
     pub appearance_open_menu: Option<AppearanceMenuKind>,
+    pub appearance_picker_hsv: (f32, f32, f32),
     pub appearance_accent_hex_edit: TextEdit,
     pub appearance_bg_hex_edit: TextEdit,
     pub appearance_fg_hex_edit: TextEdit,
@@ -906,14 +1073,389 @@ impl SettingsState {
             appearance_advanced_open: false,
             appearance_editing_dark: false,
             appearance_open_menu: None,
-            appearance_accent_hex_edit: TextEdit::new("#262626"),
+            appearance_picker_hsv: (0.0, 0.0, 0.15),
+            appearance_accent_hex_edit: TextEdit::new("#242424"),
             appearance_bg_hex_edit: TextEdit::new("#FFFFFF"),
-            appearance_fg_hex_edit: TextEdit::new("#202020"),
+            appearance_fg_hex_edit: TextEdit::new("#161616"),
             appearance_ui_size_edit: TextEdit::new("13"),
-            appearance_content_size_edit: TextEdit::new("15"),
-            appearance_code_size_edit: TextEdit::new("12"),
+            appearance_content_size_edit: TextEdit::new("14"),
+            appearance_code_size_edit: TextEdit::new("13"),
         }
     }
+}
+
+/// Optimistic user message echo kept from composer submit until the daemon echoes
+/// `ThreadEventPayload::MessageUser`, enabling same-commit `Tx::launch` bubble flight
+/// matching `anomalyco/opencode-rune` (`apps/desktop/src/session/inbox/send.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptimisticUserMessage {
+    pub id: u64,
+    pub thread_id: Option<String>,
+    pub text: String,
+    pub baseline_seq: u64,
+    /// Set once a server-echoed `MessageUser` with `seq > baseline_seq` adopts this bubble's
+    /// stable key (`u-local-{id}`) so handoff from optimistic echo to real turn has zero flicker.
+    pub matched_seq: Option<u64>,
+    /// Local Unix timestamp in milliseconds captured on submit for the bubble chevron menu header.
+    pub created_at_ms: i64,
+}
+
+/// Icon identity carried across live `SummaryGroup` tail preview roll transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewIconKind {
+    Brain,
+    File,
+    Search,
+    Pencil,
+    Globe,
+    Terminal,
+    Plug,
+    Spark,
+}
+
+/// Snapshot of one active `SummaryGroup` tail preview item (`[🧠 正在思考 ...]` or
+/// `[>_ 已执行 ...]`) preserved across vertical roll-out / roll-in transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryPreviewSnapshot {
+    pub item_key: String,
+    pub icon: PreviewIconKind,
+    pub verb: String,
+    pub detail: String,
+    pub is_reasoning: bool,
+    pub is_running: bool,
+    pub is_error: bool,
+}
+
+/// Per-frame GPU `Live` horizontal marquee bindings for a streaming reasoning single-line peek.
+pub struct MarqueeFrame {
+    pub display_w: f32,
+    pub overflow: f32,
+    pub offset: rune::live::Binding<[f32; 2]>,
+}
+
+/// Per-frame GPU `Live` vertical roll bindings for an active `SummaryGroup` tail preview switch.
+pub struct PreviewRollFrame {
+    pub current: SummaryPreviewSnapshot,
+    pub outgoing: Option<SummaryPreviewSnapshot>,
+    pub in_offset: rune::live::Binding<[f32; 2]>,
+    pub in_opacity: rune::live::Binding<f32>,
+    pub out_offset: rune::live::Binding<[f32; 2]>,
+    pub out_opacity: rune::live::Binding<f32>,
+}
+
+struct MarqueeSlot {
+    key: String,
+    last_text: String,
+    measured_text: String,
+    measured_w: Option<f32>,
+    last_max_viewport_w: f32,
+    viewport_w: Option<f32>,
+    offset: Live<[f32; 2]>,
+}
+
+struct PreviewRollSlot {
+    key: String,
+    current: SummaryPreviewSnapshot,
+    outgoing: Option<SummaryPreviewSnapshot>,
+    in_offset: Live<[f32; 2]>,
+    in_opacity: Live<f32>,
+    out_offset: Live<[f32; 2]>,
+    out_opacity: Live<f32>,
+}
+
+/// Bounded GPU `Live` motion tracks driving server-driven streaming transcript animations even
+/// across `spec.poll` (`Commit::Unprompted`) commits:
+/// 1. Single-line horizontal moving-text marquee for streaming reasoning (`reasoning-peek`).
+/// 2. Vertical roll cross-transition when an active `SummaryGroup` tail preview switches item type
+///    (`思考` <-> `已执行 ...`).
+#[derive(Default)]
+pub struct TranscriptMotionState {
+    marquees: RefCell<Vec<MarqueeSlot>>,
+    rolls: RefCell<Vec<PreviewRollSlot>>,
+}
+
+const MAX_TRANSCRIPT_MOTION_SLOTS: usize = 16;
+
+impl TranscriptMotionState {
+    /// Clears cached animation tracks (e.g. when switching threads).
+    pub fn clear(&self) {
+        self.marquees.borrow_mut().clear();
+        self.rolls.borrow_mut().clear();
+    }
+
+    /// Synchronizes a single-line streaming reasoning marquee track and returns smoothed horizontal
+    /// translation bindings that glide newly streamed text leftward inside its soft-faded viewport.
+    pub fn sync_marquee(
+        &self,
+        key: &str,
+        text: &str,
+        approx_w: f32,
+        approx_delta: impl Fn(&str) -> f32,
+        max_viewport_w: f32,
+        reduce_motion: bool,
+    ) -> MarqueeFrame {
+        let mut slots = self.marquees.borrow_mut();
+        let pos = if let Some(i) = slots.iter().position(|s| s.key == key) {
+            i
+        } else {
+            if slots.len() >= MAX_TRANSCRIPT_MOTION_SLOTS {
+                slots.remove(0);
+            }
+            let init_overflow = (approx_w - max_viewport_w).max(0.0);
+            slots.push(MarqueeSlot {
+                key: key.to_owned(),
+                last_text: text.to_owned(),
+                measured_text: String::new(),
+                measured_w: None,
+                last_max_viewport_w: max_viewport_w,
+                viewport_w: None,
+                offset: Live::new([-init_overflow, 0.0]),
+            });
+            slots.len() - 1
+        };
+
+        let slot = &mut slots[pos];
+        let max_w_changed = (slot.last_max_viewport_w - max_viewport_w).abs() > 0.5;
+        if max_w_changed {
+            slot.last_max_viewport_w = max_viewport_w;
+            slot.viewport_w = None;
+        }
+        let content_w = if let Some(mw) = slot.measured_w {
+            if slot.measured_text == text {
+                mw
+            } else if !slot.measured_text.is_empty() && text.starts_with(&slot.measured_text) {
+                mw + approx_delta(&text[slot.measured_text.len()..])
+            } else {
+                approx_w
+            }
+        } else {
+            approx_w
+        };
+        let eff_viewport_w = slot
+            .viewport_w
+            .map_or(max_viewport_w, |vw| vw.min(max_viewport_w));
+        let overflow = (content_w - eff_viewport_w).max(0.0);
+        let target_x = -overflow;
+        let display_w = content_w.min(max_viewport_w).max(1.0);
+
+        if reduce_motion {
+            slot.last_text.clear();
+            slot.last_text.push_str(text);
+            let _ = slot.offset.snap([target_x, 0.0]);
+            return MarqueeFrame {
+                display_w,
+                overflow,
+                offset: (&slot.offset).into(),
+            };
+        }
+
+        if slot.last_text != text {
+            let shares_prefix = !slot.last_text.is_empty()
+                && !text.is_empty()
+                && text
+                    .chars()
+                    .take(6)
+                    .eq(slot.last_text.chars().take(6));
+            if shares_prefix || slot.last_text.is_empty() {
+                // Continuing the same streaming line: smoothly glide leftward as new tokens arrive.
+                let _ = slot.offset.set([target_x, 0.0]);
+            } else if overflow > 0.0 {
+                // Switched to a fresh long line: glide from start of the line to its trailing edge.
+                let _ = slot.offset.pulse([0.0, 0.0], [target_x, 0.0], Duration::ZERO);
+            } else {
+                // Switched to a fresh short line: snap cleanly to x = 0.
+                let _ = slot.offset.snap([0.0, 0.0]);
+            }
+            slot.last_text.clear();
+            slot.last_text.push_str(text);
+        } else if max_w_changed {
+            let _ = slot.offset.snap([target_x, 0.0]);
+        }
+
+        MarqueeFrame {
+            display_w,
+            overflow,
+            offset: slot
+                .offset
+                .smooth_with(Curve::tween(0.24, Easing::EASE_OUT))
+                .rest_with(Curve::tween(0.32, Easing::EASE_OUT)),
+        }
+    }
+
+    /// Records the exact laid-out pixel width of the marquee clip viewport (`on_layout`) ONLY when
+    /// parent flex actually shrunk it below `requested_display_w` (e.g., to leave room for the
+    /// leading icon/verb and trailing chevron). When text is still shorter than the available row
+    /// (`viewport_w >= requested_display_w - 0.5`), clears any stale flex ceiling so short
+    /// incremental token growth stays pinned at `x = 0` with zero bounce or spurious left fade.
+    pub fn record_marquee_viewport_width(
+        &self,
+        key: &str,
+        viewport_w: f32,
+        requested_display_w: f32,
+        reduce_motion: bool,
+    ) {
+        if !viewport_w.is_finite() || viewport_w <= 0.0 {
+            return;
+        }
+        let mut slots = self.marquees.borrow_mut();
+        let Some(slot) = slots.iter_mut().find(|s| s.key == key) else {
+            return;
+        };
+        let shrunk_by_parent = viewport_w < requested_display_w - 0.5;
+        let next_vp = shrunk_by_parent.then_some(viewport_w);
+        if match (slot.viewport_w, next_vp) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() < 0.5,
+            _ => false,
+        } {
+            return;
+        }
+        let first_vp = slot.viewport_w.is_none();
+        slot.viewport_w = next_vp;
+        if let Some(measured_w) = slot.measured_w {
+            let eff_vp = next_vp.unwrap_or(slot.last_max_viewport_w);
+            let target_x = -(measured_w - eff_vp).max(0.0);
+            if (target_x - slot.offset.get()[0]).abs() > 0.5 {
+                if reduce_motion || first_vp || next_vp.is_none() {
+                    let _ = slot.offset.snap([target_x, 0.0]);
+                } else {
+                    let _ = slot.offset.set([target_x, 0.0]);
+                }
+            }
+        }
+    }
+
+    /// Records the exact Parley-laid-out pixel width of a marquee track from `on_layout`,
+    /// refining its horizontal `Live` offset directly on the GPU without triggering a rebuild.
+    pub fn record_marquee_width(
+        &self,
+        key: &str,
+        text: &str,
+        measured_w: f32,
+        max_viewport_w: f32,
+        reduce_motion: bool,
+    ) {
+        if !measured_w.is_finite() || measured_w <= 0.0 {
+            return;
+        }
+        let mut slots = self.marquees.borrow_mut();
+        let Some(slot) = slots.iter_mut().find(|s| s.key == key) else {
+            return;
+        };
+        if slot.last_text != text {
+            return;
+        }
+        let first_measure = slot.measured_w.is_none();
+        slot.measured_text.clear();
+        slot.measured_text.push_str(text);
+        slot.measured_w = Some(measured_w);
+        let eff_viewport_w = slot
+            .viewport_w
+            .map_or(max_viewport_w, |vw| vw.min(max_viewport_w));
+        let target_x = -(measured_w - eff_viewport_w).max(0.0);
+        if (target_x - slot.offset.get()[0]).abs() > 0.5 {
+            if reduce_motion || first_measure {
+                let _ = slot.offset.snap([target_x, 0.0]);
+            } else {
+                let _ = slot.offset.set([target_x, 0.0]);
+            }
+        }
+    }
+
+    /// Synchronizes an active `SummaryGroup` tail preview roll track: pulses incoming upward roll
+    /// (`+15 -> 0`, opacity `0 -> 1`) and outgoing upward exit (`0 -> -14`, opacity `1 -> 0`)
+    /// whenever the active item changes (`Reasoning` <-> `Tool` or `Tool A` -> `Tool B`).
+    pub fn sync_preview_roll(
+        &self,
+        key: &str,
+        next: SummaryPreviewSnapshot,
+        reduce_motion: bool,
+    ) -> PreviewRollFrame {
+        let mut slots = self.rolls.borrow_mut();
+        let pos = if let Some(i) = slots.iter().position(|s| s.key == key) {
+            i
+        } else {
+            if slots.len() >= MAX_TRANSCRIPT_MOTION_SLOTS {
+                slots.remove(0);
+            }
+            slots.push(PreviewRollSlot {
+                key: key.to_owned(),
+                current: next.clone(),
+                outgoing: None,
+                in_offset: Live::new([0.0, 0.0]),
+                in_opacity: Live::new(1.0),
+                out_offset: Live::new([0.0, 0.0]),
+                out_opacity: Live::new(0.0),
+            });
+            slots.len() - 1
+        };
+
+        let slot = &mut slots[pos];
+        if reduce_motion {
+            slot.outgoing = None;
+            slot.current = next;
+            let _ = slot.in_offset.snap([0.0, 0.0]);
+            let _ = slot.in_opacity.snap(1.0);
+            let _ = slot.out_offset.snap([0.0, 0.0]);
+            let _ = slot.out_opacity.snap(0.0);
+            return PreviewRollFrame {
+                current: slot.current.clone(),
+                outgoing: None,
+                in_offset: (&slot.in_offset).into(),
+                in_opacity: (&slot.in_opacity).into(),
+                out_offset: (&slot.out_offset).into(),
+                out_opacity: (&slot.out_opacity).into(),
+            };
+        }
+
+        if slot.current.item_key != next.item_key {
+            let prev = std::mem::replace(&mut slot.current, next);
+            slot.outgoing = Some(prev);
+            let _ = slot.in_offset.pulse([0.0, 15.0], [0.0, 0.0], Duration::ZERO);
+            let _ = slot
+                .in_opacity
+                .pulse(0.0, 1.0, Duration::from_millis(25));
+            let _ = slot
+                .out_offset
+                .pulse([0.0, 0.0], [0.0, -14.0], Duration::ZERO);
+            let _ = slot.out_opacity.pulse(1.0, 0.0, Duration::ZERO);
+        } else {
+            // Same active item continuing to stream: update details without re-triggering roll.
+            slot.current = next;
+        }
+
+        PreviewRollFrame {
+            current: slot.current.clone(),
+            outgoing: slot.outgoing.clone(),
+            in_offset: slot
+                .in_offset
+                .smooth_with(Anim::INSTANT)
+                .rest_with(Spring::new(0.28, 0.0)),
+            in_opacity: slot
+                .in_opacity
+                .smooth_with(Anim::INSTANT)
+                .rest_with(Curve::tween(0.22, Easing::EASE_OUT)),
+            out_offset: slot
+                .out_offset
+                .smooth_with(Anim::INSTANT)
+                .rest_with(Spring::new(0.26, 0.0)),
+            out_opacity: slot
+                .out_opacity
+                .smooth_with(Anim::INSTANT)
+                .rest_with(Curve::ease_in_out(0.14)),
+        }
+    }
+}
+
+/// Open state for the `opencode-rune`-style user bubble chevron popover menu
+/// (`今天, HH:MM` / `复制消息` / `从此消息创建新会话` / `撤销`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserMessageMenuState {
+    pub anchor_key: String,
+    pub message_key: String,
+    pub body: String,
+    pub timestamp_label: String,
+    pub checkpoint_id: Option<String>,
 }
 
 /// Complete desktop application state.
@@ -936,6 +1478,7 @@ pub struct DesktopState {
     pub accent: AccentPreset,
     pub frosted_chrome: bool,
     pub appearance: AppearanceConfig,
+    pub applied_mono_slot: &'static str,
     pub window_focused: bool,
     // Primary & secondary navigation
     pub nav: PrimaryNav,
@@ -951,10 +1494,19 @@ pub struct DesktopState {
     pub active_splitter: Option<SplitterId>,
     pub hovered_splitter: Option<SplitterId>,
     pub content_width: f32,
+    pub main_col_width: f32,
     pub main_col_height: f32,
+    /// Measured width of `thread-transcript-stage` (reflects actual available width even when
+    /// `ThreadDetails` is docked beside the transcript).
+    pub transcript_stage_width: f32,
     // Secondary sidebar arrangement, expand state, and context menus
     pub projects: Vec<ProjectUiItem>,
     pub expanded_projects: HashSet<String>,
+    /// Collapsed worktree keys (`"{project_id}::main"` or `"{project_id}::{worktree_id}"`);
+    /// worktree rows default to expanded so newly hydrated worktrees are visible immediately.
+    pub collapsed_worktrees: HashSet<String>,
+    /// Probed Git repository status & main working directory branch per project ID.
+    pub project_git_info: HashMap<String, (bool, Option<String>)>,
     pub sidebar_menu_open: bool,
     pub sidebar_grouping: SidebarGrouping,
     pub sidebar_thread_order: SidebarThreadOrder,
@@ -977,22 +1529,94 @@ pub struct DesktopState {
     pub selected_model_id: Option<String>,
     pub selected_permission_mode: PermissionMode,
     pub selected_plan_mode: bool,
+    pub selected_effort: Option<String>,
     pub selected_agent_label: String,
     pub project_picker_open: bool,
     pub host_picker_open: bool,
     pub workdir_picker_open: bool,
     pub branch_picker_open: bool,
     pub agent_picker_open: bool,
+    pub model_picker_tab: String,
+    pub model_picker_search: TextEdit,
+    pub model_picker_permission_open: bool,
+    pub favorite_models: HashSet<String>,
     pub branch_search_edit: TextEdit,
     pub new_branch_edit: TextEdit,
     pub new_worktree_edit: TextEdit,
-    pub process_expanded: bool,
-    pub expanded_tool_ids: HashSet<String>,
+    /// Independent per-block/per-group expand overrides keyed by stable block ID
+    /// (reasoning blocks, tool groups, individual tools, subagents).
+    pub transcript_block_expanded: HashMap<String, bool>,
+    /// Per-code-block line-wrap overrides keyed by `<markdown-key>:<code-index>`.
+    pub wrapped_code_blocks: HashSet<String>,
+    /// Scroll-driven opacity (`0.0` at bottom, `1.0` when scrolled up) for the jump-to-bottom pill.
+    pub transcript_jump_opacity: Live<f32>,
+    /// GPU `Live` motion tracks for streaming reasoning horizontal marquee and summary-group
+    /// tail preview vertical roll transitions across `spec.poll` commits.
+    pub transcript_motion: TranscriptMotionState,
+    /// Whether the transcript scroll viewport auto-sticks to the bottom (always `true` in normal
+    /// runtime; only toggled by snap scenes inspecting top-of-turn work items).
+    pub transcript_stick_bottom: bool,
+    /// State-driven bottom-follow flag toggled strictly on `El::on_at_bottom_if` edge transitions
+    /// (`offset >= max - 1.0`). Combined with `transcript_stick_bottom` and
+    /// `transcript_at_bottom_exact` to gate `ScrollSpec.stick_bottom` so Rune's `settle_all()` on
+    /// macOS window uncover/refocus never re-pins a scrolled-up viewport back to the bottom.
+    pub transcript_follow_bottom: bool,
+    /// Whether the transcript scroll viewport is currently near its bottom edge (72px threshold,
+    /// updated from `on_scroll_offset`, driving the jump-to-bottom pill and `launch_sent_bubble`).
+    pub transcript_at_bottom: Arc<AtomicBool>,
+    /// Exact bottom proximity (`dist_from_bottom <= 1.0`), updated synchronously inside
+    /// `on_scroll_offset` so even if `settle_all()` runs before `Action::AtBottom` drains,
+    /// `view()` already sees `false` on the very first frame after scrolling up.
+    pub transcript_at_bottom_exact: Arc<AtomicBool>,
+    /// Last `ScrollSpec.stick_bottom` value committed by `view()`, used by `on_at_bottom_if` to
+    /// ensure a mid-glide commit that temporarily saw `at_bottom_exact == false` still re-commits
+    /// `stick_bottom: true` once the glide lands at bottom.
+    pub transcript_committed_stick_bottom: Arc<AtomicBool>,
+    /// Deferred bottom-scroll request set by `open_thread` (when no `&mut Tx` is in scope, e.g.
+    /// async `HostConnected` thread restoration) and drained via `drain_pending_transcript_scroll`
+    /// in `spec.poll` or immediately by `open_thread_tx`.
+    pub pending_scroll_transcript_bottom: bool,
+    /// Monotonic local send ID used to key newly submitted user bubbles (`u-local-{id}/bubble`)
+    /// for Rune `Tx::launch` composer-to-transcript flights.
+    pub next_local_send_id: u64,
+    /// Optimistic live user messages pending or matched to daemon `MessageUser` echo.
+    pub pending_live_sends: Vec<OptimisticUserMessage>,
+    /// Last bubble key passed to `tx.launch("composer_input", ...)` (observable for tests/diag).
+    pub last_launched_bubble_key: Option<String>,
+    /// Open floating action menu anchored to a user message bubble's inside-right chevron.
+    pub user_message_menu: Option<UserMessageMenuState>,
+    /// Optional element key whose Rune `.help(...)` tooltip is force-opened (used solely by
+    /// headless visual verification snap scenes; always `None` during normal interactive use).
+    pub force_tooltip_key: Option<String>,
+    /// Temporary inline "copied" check-icon feedback key + expiry.
+    pub copied_feedback_key: Option<String>,
+    pub copied_feedback_expires_at: Option<Instant>,
+    /// Cached immutable Git diffs per turn checkpoint pair `(baseline_id, final_id)`.
+    pub turn_checkpoint_diffs: HashMap<(String, String), TurnCheckpointDiff>,
+    /// Deduplication set for in-flight `BridgeCommand::TurnCheckpointDiff` requests.
+    pub turn_checkpoint_diffs_in_flight: HashSet<(String, String)>,
+    /// Side Turn Navigator hover / active / bookmark state.
+    pub turn_nav_hovered_rail: Option<usize>,
+    pub turn_nav_hovered_card: bool,
+    pub turn_nav_active_preview: Option<usize>,
+    /// Short grace deadline (~140ms) before dismissing the hover preview card after leaving both
+    /// the tick bar and the hover-bridge card wrapper, eliminating flicker on pointer travel.
+    pub turn_nav_close_deadline: Option<Instant>,
+    pub force_turn_nav_preview_idx: Option<usize>,
+    pub turn_nav_active_idx: usize,
+    pub turn_nav_active_atomic: Arc<AtomicUsize>,
+    pub turn_nav_scroll_metrics: Arc<Mutex<TurnNavScrollMetrics>>,
+    pub bookmarked_turns: HashSet<(String, String)>,
     pub approval_decision: ApprovalDecision,
     pub question_draft_selected: HashMap<String, Vec<String>>,
     pub question_draft_custom: HashMap<String, TextEdit>,
     pub active_thread_tab: String,
+    /// Persistent docked `ThreadDetails` open state (preserved across thread switches and saved
+    /// in `DesktopUiPrefs`; rendered docked when `main_col_width >= THREAD_DETAILS_DOCK_MIN_W`).
     pub thread_details_open: bool,
+    /// Transient narrow-mode `ThreadDetails` popover state (closed on scrim click / Esc / thread
+    /// switch / clicking diff without clobbering `thread_details_open`).
+    pub thread_details_popover_open: bool,
     pub pending_restore_thread_id: Option<String>,
     pub restored_initial_thread: bool,
     pub pairing_poll_counter: u32,
@@ -1067,6 +1691,42 @@ impl Default for DesktopState {
             });
         }
 
+        let wt_pigcode_feat = WorktreeSummary {
+            id: WorktreeId("wt_feat_desktop".into()),
+            project_id: proj_pigcode.id.clone(),
+            thread_id: Some(ThreadId("th_worktree_ui".into())),
+            path: "~/.pigcode/worktrees/pigcode/feat-m2-desktop".into(),
+            branch: Some("feat/m2-desktop".into()),
+            cwd: Some("~/.pigcode/worktrees/pigcode/feat-m2-desktop".into()),
+            status: WorktreeStatus::Active,
+            external: false,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            removed_at: None,
+        };
+        let wt_relay_tls = WorktreeSummary {
+            id: WorktreeId("wt_relay_tls".into()),
+            project_id: proj_relay.id.clone(),
+            thread_id: Some(ThreadId("th_tls".into())),
+            path: "/srv/pigcode/worktrees/relay/fix-tls-reload".into(),
+            branch: Some("fix/tls-reload".into()),
+            cwd: Some("/srv/pigcode/worktrees/relay/fix-tls-reload".into()),
+            status: WorktreeStatus::Active,
+            external: false,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            removed_at: None,
+        };
+        store.set_project_worktrees(&proj_pigcode.id, vec![wt_pigcode_feat]);
+        store.set_project_worktrees(&proj_relay.id, vec![wt_relay_tls]);
+
+        let sample_agents = sample_composer_agents();
+        store.set_host_agents(
+            &local_summary.id,
+            sample_agents.clone(),
+            Some("claude".into()),
+        );
+        store.set_host_agents(&remote_linux_id, sample_agents.clone(), Some("codex".into()));
+        store.set_host_agents(&remote_nas_id, sample_agents, Some("claude".into()));
+
         let threads = vec![
             ThreadDisplay {
                 id: "th_showcase".into(),
@@ -1075,12 +1735,16 @@ impl Default for DesktopState {
                 title: "showcase".into(),
                 subtitle: "检查 README 是否需要更新".into(),
                 time_label: "刚刚".into(),
+                agent_id: "claude".into(),
+                instance_id: Some("claude".into()),
                 agent_name: "Claude Code".into(),
+                worktree_id: None,
+                worktree_branch: None,
                 status: ThreadStatus::Running,
                 pinned: false,
                 archived: false,
                 unread: false,
-                updated_rank: 5,
+                updated_rank: 6,
             },
             ThreadDisplay {
                 id: "th_approve".into(),
@@ -1089,11 +1753,33 @@ impl Default for DesktopState {
                 title: "approve".into(),
                 subtitle: "审批流与会话权限检查".into(),
                 time_label: "刚刚".into(),
+                agent_id: "claude".into(),
+                instance_id: Some("claude".into()),
                 agent_name: "Claude Code".into(),
+                worktree_id: None,
+                worktree_branch: None,
                 status: ThreadStatus::Idle,
                 pinned: false,
                 archived: false,
                 unread: false,
+                updated_rank: 5,
+            },
+            ThreadDisplay {
+                id: "th_worktree_ui".into(),
+                project_id: proj_pigcode.id.0.clone(),
+                host_id: local_summary.id.0.clone(),
+                title: "Worktree 树形侧栏".into(),
+                subtitle: "对齐多工作目录树形导航与品牌图标".into(),
+                time_label: "5 分钟".into(),
+                agent_id: "acp".into(),
+                instance_id: Some("antigravity".into()),
+                agent_name: "Antigravity".into(),
+                worktree_id: Some("wt_feat_desktop".into()),
+                worktree_branch: Some("feat/m2-desktop".into()),
+                status: ThreadStatus::Completed,
+                pinned: false,
+                archived: false,
+                unread: true,
                 updated_rank: 4,
             },
             ThreadDisplay {
@@ -1103,7 +1789,11 @@ impl Default for DesktopState {
                 title: "WS 慢消费者隔离".into(),
                 subtitle: "为中继会话背压增加有界队列".into(),
                 time_label: "10:42".into(),
+                agent_id: "acp".into(),
+                instance_id: Some("codex".into()),
                 agent_name: "Codex".into(),
+                worktree_id: None,
+                worktree_branch: None,
                 status: ThreadStatus::WaitingApproval,
                 pinned: false,
                 archived: false,
@@ -1117,7 +1807,11 @@ impl Default for DesktopState {
                 title: "TLS 证书加载".into(),
                 subtitle: "验证 rustls 热重载边界".into(),
                 time_label: "周一".into(),
+                agent_id: "acp".into(),
+                instance_id: Some("codex".into()),
                 agent_name: "Codex".into(),
+                worktree_id: Some("wt_relay_tls".into()),
+                worktree_branch: Some("fix/tls-reload".into()),
                 status: ThreadStatus::Completed,
                 pinned: false,
                 archived: false,
@@ -1131,7 +1825,11 @@ impl Default for DesktopState {
                 title: "Docker 备份脚本".into(),
                 subtitle: "自动化增量快照校验".into(),
                 time_label: "周日".into(),
+                agent_id: "claude".into(),
+                instance_id: Some("claude".into()),
                 agent_name: "Claude Code".into(),
+                worktree_id: None,
+                worktree_branch: None,
                 status: ThreadStatus::Idle,
                 pinned: false,
                 archived: false,
@@ -1146,20 +1844,30 @@ impl Default for DesktopState {
                 name: proj_pigcode.name.clone(),
                 host_id: local_summary.id.0.clone(),
                 root_path: proj_pigcode.root_path.clone(),
+                is_git: true,
+                default_branch: Some("main".into()),
             },
             ProjectUiItem {
                 id: proj_relay.id.0.clone(),
                 name: proj_relay.name.clone(),
                 host_id: remote_linux_id.0.clone(),
                 root_path: proj_relay.root_path.clone(),
+                is_git: true,
+                default_branch: Some("main".into()),
             },
             ProjectUiItem {
                 id: proj_homelab.id.0.clone(),
                 name: proj_homelab.name.clone(),
                 host_id: remote_nas_id.0.clone(),
                 root_path: proj_homelab.root_path.clone(),
+                is_git: false,
+                default_branch: None,
             },
         ];
+        let project_git_info: HashMap<String, (bool, Option<String>)> = projects
+            .iter()
+            .map(|p| (p.id.clone(), (p.is_git, p.default_branch.clone())))
+            .collect();
         let expanded_projects: HashSet<String> = projects.iter().map(|p| p.id.clone()).collect();
 
         for th in &threads {
@@ -1170,19 +1878,19 @@ impl Default for DesktopState {
                     project_id: ProjectId(th.project_id.clone()),
                     title: th.title.clone(),
                     status: th.status,
-                    pinned: false,
-                    archived: false,
-                    unread: false,
+                    pinned: th.pinned,
+                    archived: th.archived,
+                    unread: th.unread,
                     read_seq: 0,
                     latest_seq: 1,
-                    default_agent_id: "claude".into(),
-                    default_instance_id: None,
-                    last_agent_id: None,
+                    default_agent_id: th.agent_id.clone(),
+                    default_instance_id: th.instance_id.clone(),
+                    last_agent_id: Some(th.agent_id.clone()),
                     last_model_id: None,
                     permission_mode: PermissionMode::FullAccess,
                     plan_mode: false,
                     last_run_id: None,
-                    worktree_id: None,
+                    worktree_id: th.worktree_id.clone().map(WorktreeId),
                     pending_kind: None,
                     updated_at: "2026-12-01T00:00:00Z".into(),
                 },
@@ -1252,6 +1960,7 @@ impl Default for DesktopState {
             accent: AccentPreset::Graphite,
             frosted_chrome: true,
             appearance: AppearanceConfig::default(),
+            applied_mono_slot: crate::ui::theme::BUNDLED_FONT_FAMILIES.1,
             window_focused: true,
             nav: PrimaryNav::Home,
             home_view: HomeView::Thread("th_showcase".into()),
@@ -1266,9 +1975,13 @@ impl Default for DesktopState {
             active_splitter: None,
             hovered_splitter: None,
             content_width: 1306.0,
+            main_col_width: 960.0,
             main_col_height: 814.0,
+            transcript_stage_width: 0.0,
             projects,
             expanded_projects,
+            collapsed_worktrees: HashSet::new(),
+            project_git_info,
             sidebar_menu_open: false,
             sidebar_grouping: SidebarGrouping::Project,
             sidebar_thread_order: SidebarThreadOrder::Updated,
@@ -1287,25 +2000,60 @@ impl Default for DesktopState {
             workspace_is_git: true,
             workspace_branches: vec!["main".into(), "feat/m2-desktop".into()],
             selected_instance_id: Some("claude".into()),
-            selected_model_id: None,
+            selected_model_id: Some("claude-sonnet-4-5".into()),
             selected_permission_mode: PermissionMode::FullAccess,
             selected_plan_mode: false,
-            selected_agent_label: "Fake Sage".into(),
+            selected_effort: None,
+            selected_agent_label: "Claude Sonnet 4.5".into(),
             project_picker_open: false,
             host_picker_open: false,
             workdir_picker_open: false,
             branch_picker_open: false,
             agent_picker_open: false,
+            model_picker_tab: "claude".into(),
+            model_picker_search: TextEdit::new(""),
+            model_picker_permission_open: false,
+            favorite_models: HashSet::from([
+                "claude/claude-sonnet-4-5".into(),
+                "codex/gpt-5.3-codex".into(),
+            ]),
             branch_search_edit: TextEdit::new(""),
             new_branch_edit: TextEdit::new(""),
             new_worktree_edit: TextEdit::new(""),
-            process_expanded: true,
-            expanded_tool_ids: HashSet::new(),
+            transcript_block_expanded: HashMap::new(),
+            wrapped_code_blocks: HashSet::new(),
+            transcript_jump_opacity: Live::new(0.0),
+            transcript_motion: TranscriptMotionState::default(),
+            transcript_stick_bottom: true,
+            transcript_follow_bottom: true,
+            transcript_at_bottom: Arc::new(AtomicBool::new(true)),
+            transcript_at_bottom_exact: Arc::new(AtomicBool::new(true)),
+            transcript_committed_stick_bottom: Arc::new(AtomicBool::new(true)),
+            pending_scroll_transcript_bottom: false,
+            next_local_send_id: 1,
+            pending_live_sends: Vec::new(),
+            last_launched_bubble_key: None,
+            user_message_menu: None,
+            force_tooltip_key: None,
+            copied_feedback_key: None,
+            copied_feedback_expires_at: None,
+            turn_checkpoint_diffs: HashMap::new(),
+            turn_checkpoint_diffs_in_flight: HashSet::new(),
+            turn_nav_hovered_rail: None,
+            turn_nav_hovered_card: false,
+            turn_nav_active_preview: None,
+            turn_nav_close_deadline: None,
+            force_turn_nav_preview_idx: None,
+            turn_nav_active_idx: 0,
+            turn_nav_active_atomic: Arc::new(AtomicUsize::new(0)),
+            turn_nav_scroll_metrics: Arc::new(Mutex::new(TurnNavScrollMetrics::default())),
+            bookmarked_turns: HashSet::new(),
             approval_decision: ApprovalDecision::Pending,
             question_draft_selected: HashMap::new(),
             question_draft_custom: HashMap::new(),
             active_thread_tab: "main".into(),
             thread_details_open: false,
+            thread_details_popover_open: false,
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -1356,6 +2104,7 @@ impl DesktopState {
             accent: AccentPreset::Graphite,
             frosted_chrome: true,
             appearance: AppearanceConfig::default(),
+            applied_mono_slot: crate::ui::theme::BUNDLED_FONT_FAMILIES.1,
             window_focused: true,
             nav: PrimaryNav::Home,
             home_view: HomeView::NewThread,
@@ -1370,9 +2119,13 @@ impl DesktopState {
             active_splitter: None,
             hovered_splitter: None,
             content_width: 1306.0,
+            main_col_width: 960.0,
             main_col_height: 814.0,
+            transcript_stage_width: 0.0,
             projects: Vec::new(),
             expanded_projects: HashSet::new(),
+            collapsed_worktrees: HashSet::new(),
+            project_git_info: HashMap::new(),
             sidebar_menu_open: false,
             sidebar_grouping: SidebarGrouping::Project,
             sidebar_thread_order: SidebarThreadOrder::Updated,
@@ -1394,22 +2147,54 @@ impl DesktopState {
             selected_model_id: None,
             selected_permission_mode: PermissionMode::FullAccess,
             selected_plan_mode: false,
+            selected_effort: None,
             selected_agent_label: "Agent".into(),
             project_picker_open: false,
             host_picker_open: false,
             workdir_picker_open: false,
             branch_picker_open: false,
             agent_picker_open: false,
+            model_picker_tab: String::new(),
+            model_picker_search: TextEdit::new(""),
+            model_picker_permission_open: false,
+            favorite_models: HashSet::new(),
             branch_search_edit: TextEdit::new(""),
             new_branch_edit: TextEdit::new(""),
             new_worktree_edit: TextEdit::new(""),
-            process_expanded: false,
-            expanded_tool_ids: HashSet::new(),
+            transcript_block_expanded: HashMap::new(),
+            wrapped_code_blocks: HashSet::new(),
+            transcript_jump_opacity: Live::new(0.0),
+            transcript_motion: TranscriptMotionState::default(),
+            transcript_stick_bottom: true,
+            transcript_follow_bottom: true,
+            transcript_at_bottom: Arc::new(AtomicBool::new(true)),
+            transcript_at_bottom_exact: Arc::new(AtomicBool::new(true)),
+            transcript_committed_stick_bottom: Arc::new(AtomicBool::new(true)),
+            pending_scroll_transcript_bottom: false,
+            next_local_send_id: 1,
+            pending_live_sends: Vec::new(),
+            last_launched_bubble_key: None,
+            user_message_menu: None,
+            force_tooltip_key: None,
+            copied_feedback_key: None,
+            copied_feedback_expires_at: None,
+            turn_checkpoint_diffs: HashMap::new(),
+            turn_checkpoint_diffs_in_flight: HashSet::new(),
+            turn_nav_hovered_rail: None,
+            turn_nav_hovered_card: false,
+            turn_nav_active_preview: None,
+            turn_nav_close_deadline: None,
+            force_turn_nav_preview_idx: None,
+            turn_nav_active_idx: 0,
+            turn_nav_active_atomic: Arc::new(AtomicUsize::new(0)),
+            turn_nav_scroll_metrics: Arc::new(Mutex::new(TurnNavScrollMetrics::default())),
+            bookmarked_turns: HashSet::new(),
             approval_decision: ApprovalDecision::Pending,
             question_draft_selected: HashMap::new(),
             question_draft_custom: HashMap::new(),
             active_thread_tab: "main".into(),
             thread_details_open: false,
+            thread_details_popover_open: false,
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -1439,28 +2224,91 @@ impl DesktopState {
         self.rail_drag_origin_w = None;
     }
 
-    /// Clamps sidebar width while guaranteeing the center pane keeps at least `MAIN_MIN_W`.
-    pub fn set_sidebar_width(&mut self, width: f32) {
-        let right_used = if self.nav == PrimaryNav::Home && self.workbench.open {
-            self.workbench.width
+    /// Available horizontal span outside the primary icon rail and secondary sidebar.
+    #[must_use]
+    pub fn workbench_full_avail(&self) -> f32 {
+        let left_used = if self.sidebar_open {
+            self.sidebar_width + 1.0
         } else {
             0.0
         };
-        let avail_max =
-            (self.content_width - right_used - MAIN_MIN_W).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+        (self.content_width - left_used - 1.0).max(WORKBENCH_MIN_W)
+    }
+
+    /// Maximum split-mode width for the right workbench while keeping the main column `>= MAIN_MIN_W`.
+    #[must_use]
+    pub fn workbench_split_max(&self) -> f32 {
+        let left_used = if self.sidebar_open {
+            self.sidebar_width + 1.0
+        } else {
+            0.0
+        };
+        (self.content_width - left_used - MAIN_MIN_W - 1.0).max(WORKBENCH_MIN_W)
+    }
+
+    /// Clamps sidebar width while guaranteeing the center (or maximized workbench) pane keeps minimum room.
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        let right_used = if self.nav == PrimaryNav::Home && self.workbench.open {
+            if self.workbench.maximized {
+                WORKBENCH_MIN_W + 1.0
+            } else {
+                self.workbench.width + MAIN_MIN_W + 2.0
+            }
+        } else {
+            MAIN_MIN_W + 1.0
+        };
+        let avail_max = (self.content_width - right_used).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
         self.sidebar_width = width.clamp(SIDEBAR_MIN_W, avail_max);
     }
 
-    /// Clamps right workbench width while guaranteeing the center pane keeps at least `MAIN_MIN_W`.
+    /// Clamps right workbench width across the entire available split span (no 680px cap)
+    /// while guaranteeing the center pane keeps at least `MAIN_MIN_W`.
     pub fn set_workbench_width(&mut self, width: f32) {
-        let left_used = if self.sidebar_open {
-            self.sidebar_width
-        } else {
-            0.0
-        };
-        let avail_max =
-            (self.content_width - left_used - MAIN_MIN_W).clamp(WORKBENCH_MIN_W, WORKBENCH_MAX_W);
+        let avail_max = self.workbench_split_max();
         self.workbench.width = width.clamp(WORKBENCH_MIN_W, avail_max);
+    }
+
+    /// Continuous full-span drag for the right workbench divider:
+    /// stretches past `680px` across the entire space outside primary + secondary nav,
+    /// snaps smoothly into full-width (`maximized = true`) when dragged within
+    /// `WORKBENCH_MAXIMIZE_SNAP_MARGIN` of `full_avail` (preserving pre-maximized `width`),
+    /// and drags cleanly back into split view when pulled rightward from full-width.
+    pub fn drag_workbench_to(&mut self, requested: f32) {
+        let full_avail = self.workbench_full_avail();
+        let snap_threshold = (full_avail - WORKBENCH_MAXIMIZE_SNAP_MARGIN).max(WORKBENCH_MIN_W);
+        if requested >= snap_threshold {
+            self.workbench.maximized = true;
+        } else {
+            self.workbench.maximized = false;
+            let split_max = self.workbench_split_max();
+            self.workbench.width = requested.clamp(WORKBENCH_MIN_W, split_max);
+        }
+    }
+
+    /// Re-clamps sidebar and right workbench widths after window resize or toggling the sidebar open.
+    pub fn clamp_panes_to_content_width(&mut self) {
+        if self.content_width <= 320.0 {
+            return;
+        }
+        let split_max = self.workbench_split_max();
+        if self.workbench.width > split_max {
+            self.workbench.width = split_max;
+        } else if self.workbench.width < WORKBENCH_MIN_W {
+            self.workbench.width = WORKBENCH_MIN_W;
+        }
+        if self.sidebar_open {
+            let max_sb = (self.content_width - MAIN_MIN_W - 1.0).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+            if self.sidebar_width > max_sb {
+                self.sidebar_width = max_sb;
+            }
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+        if self.sidebar_open {
+            self.clamp_panes_to_content_width();
+        }
     }
 
     pub fn set_terminal_frac(&mut self, frac: f32) {
@@ -1474,7 +2322,7 @@ impl DesktopState {
     pub fn active_thread(&self) -> Option<&ThreadDisplay> {
         match &self.home_view {
             HomeView::Thread(id) => self.threads.iter().find(|t| &t.id == id),
-            HomeView::NewThread | HomeView::Schedules => None,
+            HomeView::NewThread | HomeView::Schedules | HomeView::PendingThread(_) => None,
         }
     }
 
@@ -1485,7 +2333,8 @@ impl DesktopState {
     pub fn open_new_thread(&mut self, tx: &mut Tx) {
         self.nav = PrimaryNav::Home;
         self.home_view = HomeView::NewThread;
-        self.thread_details_open = false;
+        self.thread_details_popover_open = false;
+        self.user_message_menu = None;
         self.project_picker_open = false;
         self.host_picker_open = false;
         self.workdir_picker_open = false;
@@ -1496,23 +2345,191 @@ impl DesktopState {
         tx.focus_when_shown("composer_input", false);
     }
 
+    /// Opens a New Thread pre-filled with `body` in the active project/host/worktree context
+    /// ("从此消息创建新会话" from the user bubble chevron menu).
+    pub fn fork_new_thread_from_message(&mut self, body: &str, tx: &mut Tx) {
+        self.user_message_menu = None;
+        self.open_new_thread(tx);
+        self.composer.edit.replace_text(body);
+        self.composer.edit.set_caret(self.composer.edit.text.len());
+        self.composer.sync_after_change();
+        self.show_toast("已载入该消息，发送即可创建新会话");
+    }
+
+    /// Rewinds / undoes from a user bubble ("撤销"): restores the prompt back into the composer
+    /// and restores the turn's baseline checkpoint when available in live mode.
+    pub fn undo_user_message(
+        &mut self,
+        body: &str,
+        checkpoint_id: Option<&str>,
+        tx: &mut Tx,
+    ) {
+        self.user_message_menu = None;
+        self.composer.edit.replace_text(body);
+        self.composer.edit.set_caret(self.composer.edit.text.len());
+        self.composer.edit.focused = true;
+        self.composer.sync_after_change();
+        tx.focus_when_shown("composer_input", false);
+        if let Some(cp_id) = checkpoint_id {
+            if self.live_mode {
+                self.restore_checkpoint(cp_id, "撤销消息前");
+                return;
+            }
+            self.show_toast("已将消息恢复至输入框（演示模式下不改动磁盘）");
+        } else {
+            self.show_toast("已将消息恢复至输入框");
+        }
+    }
+
     pub fn open_new_thread_for_project(&mut self, project_id: &str, tx: &mut Tx) {
         self.select_project(project_id);
         self.open_new_thread(tx);
     }
 
+    /// Opens New Thread pre-bound to a specific Git worktree (`Some(id)`) or main working directory (`None`).
+    pub fn open_new_thread_for_worktree(
+        &mut self,
+        project_id: &str,
+        worktree_id: Option<&str>,
+        tx: &mut Tx,
+    ) {
+        self.select_project(project_id);
+        self.select_draft_worktree(worktree_id.map(ToOwned::to_owned));
+        self.open_new_thread(tx);
+    }
+
+    #[must_use]
+    pub fn worktree_collapse_key(project_id: &str, worktree_id: Option<&str>) -> String {
+        match worktree_id {
+            Some(wid) => format!("{project_id}::{wid}"),
+            None => format!("{project_id}::main"),
+        }
+    }
+
+    #[must_use]
+    pub fn is_worktree_expanded(&self, project_id: &str, worktree_id: Option<&str>) -> bool {
+        !self
+            .collapsed_worktrees
+            .contains(&Self::worktree_collapse_key(project_id, worktree_id))
+    }
+
+    pub fn toggle_worktree_expanded(&mut self, project_id: &str, worktree_id: Option<&str>) {
+        let key = Self::worktree_collapse_key(project_id, worktree_id);
+        if !self.collapsed_worktrees.remove(&key) {
+            self.collapsed_worktrees.insert(key);
+        }
+    }
+
     pub fn open_schedules(&mut self) {
         self.nav = PrimaryNav::Home;
         self.home_view = HomeView::Schedules;
-        self.thread_details_open = false;
+        self.thread_details_popover_open = false;
+        self.user_message_menu = None;
         self.unfocus_all_terminals();
+    }
+
+    /// Returns `true` when the main conversation column is wide enough to dock `ThreadDetails`
+    /// persistently beside the transcript without a backdrop scrim.
+    #[must_use]
+    pub fn can_dock_thread_details(&self) -> bool {
+        self.main_col_width >= THREAD_DETAILS_DOCK_MIN_W
+    }
+
+    /// Returns `true` when `ThreadDetails` is currently visible (either docked or popover).
+    #[must_use]
+    pub fn is_thread_details_visible(&self) -> bool {
+        if self.can_dock_thread_details() {
+            self.thread_details_open
+        } else {
+            self.thread_details_popover_open
+        }
+    }
+
+    /// Toggles `ThreadDetails` in the active responsive mode (persistent docked preference in
+    /// wide mode vs transient popover in narrow mode).
+    pub fn toggle_thread_details(&mut self) {
+        if self.can_dock_thread_details() {
+            self.thread_details_open = !self.thread_details_open;
+            self.thread_details_popover_open = false;
+            self.persist_ui_prefs();
+        } else {
+            self.thread_details_popover_open = !self.thread_details_popover_open;
+        }
+    }
+
+    /// Toggles bookmark membership for `(thread_scope, turn_key)` in the Side Turn Navigator.
+    pub fn toggle_turn_bookmark(&mut self, scope: &str, turn_key: &str) {
+        let key = (scope.to_owned(), turn_key.to_owned());
+        if !self.bookmarked_turns.remove(&key) {
+            self.bookmarked_turns.insert(key);
+        }
+    }
+
+    #[must_use]
+    pub fn is_turn_bookmarked(&self, scope: &str, turn_key: &str) -> bool {
+        self.bookmarked_turns
+            .contains(&(scope.to_owned(), turn_key.to_owned()))
+    }
+
+    /// Syncs `turn_nav_active_idx` from the scroll-driven `AtomicUsize` without triggering view
+    /// rebuilds on unchanged scroll ticks.
+    pub fn sync_turn_nav_active_from_scroll(&mut self) -> bool {
+        let next = self.turn_nav_active_atomic.load(Ordering::Relaxed);
+        if next != self.turn_nav_active_idx {
+            self.turn_nav_active_idx = next;
+            return true;
+        }
+        false
+    }
+
+    /// Dismisses the Turn Navigator hover preview card once its ~140ms leave grace expires.
+    pub fn expire_turn_nav_preview_if_needed(&mut self) -> bool {
+        if let Some(deadline) = self.turn_nav_close_deadline
+            && Instant::now() >= deadline
+        {
+            self.turn_nav_close_deadline = None;
+            if self.turn_nav_hovered_rail.is_none()
+                && !self.turn_nav_hovered_card
+                && self.turn_nav_active_preview.is_some()
+            {
+                self.turn_nav_active_preview = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resets transient Side Turn Navigator hover & layout metrics on thread switch.
+    pub(crate) fn reset_turn_navigator_transient(&mut self) {
+        self.turn_nav_hovered_rail = None;
+        self.turn_nav_hovered_card = false;
+        self.turn_nav_active_preview = None;
+        self.turn_nav_close_deadline = None;
+        self.turn_nav_active_idx = 0;
+        self.turn_nav_active_atomic.store(0, Ordering::Relaxed);
+        if let Ok(mut m) = self.turn_nav_scroll_metrics.lock() {
+            m.turn_tops.clear();
+            m.scroll_y = 0.0;
+        }
+    }
+
+    /// Resets all transcript bottom-following trackers when opening/switching a thread,
+    /// starting a new thread, jumping to bottom, or submitting a message that scrolls to bottom.
+    pub(crate) fn reset_transcript_follow_bottom(&mut self) {
+        self.transcript_follow_bottom = true;
+        self.transcript_at_bottom.store(true, Ordering::Relaxed);
+        self.transcript_at_bottom_exact
+            .store(true, Ordering::Relaxed);
+        self.transcript_jump_opacity.set(0.0);
     }
 
     pub fn open_thread(&mut self, thread_id: &str) {
         self.nav = PrimaryNav::Home;
         self.home_view = HomeView::Thread(thread_id.to_owned());
         self.active_thread_tab = "main".into();
-        self.thread_details_open = false;
+        // Preserve docked `thread_details_open` across thread switches; only dismiss narrow popover.
+        self.thread_details_popover_open = false;
+        self.user_message_menu = None;
         self.project_picker_open = false;
         self.host_picker_open = false;
         self.workdir_picker_open = false;
@@ -1520,10 +2537,36 @@ impl DesktopState {
         self.agent_picker_open = false;
         self.question_draft_selected.clear();
         self.question_draft_custom.clear();
+        self.transcript_motion.clear();
+        self.reset_turn_navigator_transient();
+        // Reset sticky bottom trackers so switching from a scrolled-up thread opens following the
+        // bottom and never suppresses `Tx::launch` on the newly opened thread.
+        self.reset_transcript_follow_bottom();
+        self.pending_scroll_transcript_bottom = self.transcript_stick_bottom;
         if let Some(th) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             th.unread = false;
         }
         self.on_thread_opened_live(thread_id);
+    }
+
+    /// Opens `thread_id` and immediately queues an instant scroll-to-bottom pin on `tx` so
+    /// switching from a scrolled-up thread (under `tx.instant()` / `Commit::Instant`) never leaves
+    /// the newly opened thread stuck at the previous thread's scroll offset.
+    pub fn open_thread_tx(&mut self, thread_id: &str, tx: &mut Tx) {
+        self.open_thread(thread_id);
+        self.drain_pending_transcript_scroll(tx);
+    }
+
+    /// Drains any deferred `pending_scroll_transcript_bottom` flag queued by `open_thread` without
+    /// a `&mut Tx` (e.g. async startup thread restoration inside `poll_host_bridge`).
+    pub(crate) fn drain_pending_transcript_scroll(&mut self, tx: &mut Tx) -> bool {
+        if std::mem::take(&mut self.pending_scroll_transcript_bottom)
+            && self.transcript_stick_bottom
+        {
+            tx.scroll_to_bottom_instant("thread-transcript-scroll");
+            return true;
+        }
+        false
     }
 
     pub fn toggle_project_expanded(&mut self, project_id: &str) {
@@ -1619,6 +2662,10 @@ impl DesktopState {
         self.rail_hovered = None;
         self.sidebar_menu_open = false;
         self.sidebar_context_menu = None;
+        self.user_message_menu = None;
+        if section == SettingsSection::Appearance {
+            self.sync_appearance_inputs(self.theme_mode == ThemeMode::Dark);
+        }
     }
 
     pub fn open_command_palette(&mut self, tx: &mut Tx) {
@@ -1737,11 +2784,15 @@ impl DesktopState {
     }
 
     pub fn toggle_workbench(&mut self) {
-        self.workbench.open = !self.workbench.open;
-        if !self.workbench.open {
+        if self.workbench.open {
+            self.workbench.open = false;
             self.workbench.maximized = false;
-        } else if self.workbench.tabs.is_empty() {
-            self.reopen_last_closed_workbench_tab();
+            self.workbench.add_menu_open = false;
+        } else {
+            self.workbench.open = true;
+            if self.workbench.tabs.is_empty() {
+                self.workbench.open_new_tab();
+            }
         }
     }
 
@@ -1837,16 +2888,82 @@ impl DesktopState {
         false
     }
 
+    pub fn is_reduced_motion(&self) -> bool {
+        matches!(self.appearance.reduce_motion, MotionPref::On)
+    }
+
+    pub(crate) fn allocate_local_send_id(&mut self) -> u64 {
+        let id = self.next_local_send_id;
+        self.next_local_send_id = self.next_local_send_id.saturating_add(1);
+        id
+    }
+
+    /// Launches a newly submitted user bubble from the composer input (`composer_input`) to its
+    /// destination slot (`{row_key}/bubble`) in the transcript, matching `anomalyco/opencode-rune`
+    /// (`crates/session-view/src/composer/mod.rs::land`).
+    ///
+    /// - When the transcript is at the bottom (or transitioning from New Thread) and reduce-motion
+    ///   is off: triggers Rune's native unclipped screen-space flight (`tx.launch`).
+    /// - When scrolled up reading earlier turns: snaps smoothly to bottom without launching
+    ///   offscreen.
+    pub(crate) fn launch_sent_bubble(
+        &mut self,
+        bubble_row_key: &str,
+        force_flight: bool,
+        tx: &mut Tx,
+    ) {
+        let dest = format!("{bubble_row_key}/bubble");
+        if self.is_reduced_motion() {
+            if !force_flight
+                && (!self.transcript_follow_bottom
+                    || !self.transcript_at_bottom_exact.load(Ordering::Relaxed))
+            {
+                tx.scroll_to_bottom_instant("thread-transcript-scroll");
+            }
+            self.reset_transcript_follow_bottom();
+            self.last_launched_bubble_key = None;
+            return;
+        }
+        if force_flight || self.transcript_at_bottom.load(Ordering::Relaxed) {
+            if !force_flight
+                && (!self.transcript_follow_bottom
+                    || !self.transcript_at_bottom_exact.load(Ordering::Relaxed))
+            {
+                tx.scroll_to_bottom_instant("thread-transcript-scroll");
+            }
+            self.reset_transcript_follow_bottom();
+            tx.unclipped_flights();
+            tx.launch("composer_input", dest.clone());
+            self.last_launched_bubble_key = Some(dest);
+        } else {
+            tx.scroll_to_bottom_instant("thread-transcript-scroll");
+            self.reset_transcript_follow_bottom();
+            self.last_launched_bubble_key = None;
+        }
+    }
+
+    #[cfg(test)]
     pub fn submit_composer(&mut self) {
+        let mut scratch = Tx::default();
+        self.submit_composer_tx(&mut scratch);
+    }
+
+    pub fn submit_composer_tx(&mut self, tx: &mut Tx) {
         if self.live_mode {
-            self.submit_composer_live();
+            self.submit_composer_live_tx(tx);
             return;
         }
         let had_content = !self.composer.edit.text.trim().is_empty()
             || self.composer.edit.pills().next().is_some();
-        self.composer.submit();
-        if had_content && matches!(self.home_view, HomeView::NewThread) {
-            self.home_view = HomeView::Thread("th_showcase".into());
+        let was_new_thread = matches!(self.home_view, HomeView::NewThread);
+        if self.composer.submit() && had_content {
+            if was_new_thread {
+                self.home_view = HomeView::Thread("th_showcase".into());
+            }
+            if let Some(last) = self.composer.messages.last() {
+                let row_key = format!("u-local-{}", last.id);
+                self.launch_sent_bubble(&row_key, was_new_thread, tx);
+            }
         }
     }
 
@@ -1874,15 +2991,170 @@ impl DesktopState {
     }
 
     pub fn expire_toast_if_needed(&mut self) -> bool {
+        let mut changed = false;
+        let now = Instant::now();
         if let Some(deadline) = self.toast_expires_at
-            && Instant::now() >= deadline
+            && now >= deadline
         {
             self.toast_message = None;
             self.toast_expires_at = None;
-            return true;
+            changed = true;
         }
-        false
+        if let Some(deadline) = self.copied_feedback_expires_at
+            && now >= deadline
+        {
+            self.copied_feedback_key = None;
+            self.copied_feedback_expires_at = None;
+            changed = true;
+        }
+        changed
     }
+
+    /// Returns whether a transcript collapsible block (reasoning, tool group, tool detail,
+    /// subagent) is currently expanded, falling back to `default_open` when never toggled.
+    #[must_use]
+    pub fn is_transcript_block_expanded(&self, key: &str, default_open: bool) -> bool {
+        self.transcript_block_expanded
+            .get(key)
+            .copied()
+            .unwrap_or(default_open)
+    }
+
+    /// Independently toggles one transcript collapsible block without affecting any other block.
+    pub fn toggle_transcript_block(&mut self, key: &str, default_open: bool) {
+        let next = !self.is_transcript_block_expanded(key, default_open);
+        self.transcript_block_expanded.insert(key.to_owned(), next);
+    }
+
+    pub fn toggle_code_block_wrap(&mut self, key: &str) {
+        if !self.wrapped_code_blocks.remove(key) {
+            self.wrapped_code_blocks.insert(key.to_owned());
+        }
+    }
+
+    #[must_use]
+    pub fn is_copied_feedback_active(&self, key: &str) -> bool {
+        self.copied_feedback_key.as_deref() == Some(key)
+    }
+
+    pub fn mark_copied(&mut self, key: impl Into<String>, toast_msg: impl Into<String>) {
+        self.copied_feedback_key = Some(key.into());
+        self.copied_feedback_expires_at = Some(Instant::now() + Duration::from_millis(1600));
+        self.show_toast(toast_msg);
+    }
+
+    pub fn toggle_favorite_model(&mut self, instance_id: &str, model_id: &str) {
+        let key = format!("{instance_id}/{model_id}");
+        if !self.favorite_models.remove(&key) {
+            self.favorite_models.insert(key);
+        }
+    }
+
+    #[must_use]
+    pub fn is_favorite_model(&self, instance_id: &str, model_id: &str) -> bool {
+        self.favorite_models
+            .contains(&format!("{instance_id}/{model_id}"))
+    }
+}
+
+fn sample_composer_agents() -> Vec<AgentInstanceOption> {
+    let all_perms = vec![
+        PermissionMode::FullAccess,
+        PermissionMode::AutoAcceptEdits,
+        PermissionMode::ApprovalRequired,
+        PermissionMode::Auto,
+    ];
+    vec![
+        AgentInstanceOption {
+            id: "claude".into(),
+            agent_id: "claude".into(),
+            display_name: "Claude Code".into(),
+            available: true,
+            models: vec![
+                AgentModelOption {
+                    id: "claude-sonnet-4-5".into(),
+                    display_name: "Claude Sonnet 4.5".into(),
+                    context_window: Some(200),
+                },
+                AgentModelOption {
+                    id: "claude-opus-4-1".into(),
+                    display_name: "Claude Opus 4.1".into(),
+                    context_window: Some(200),
+                },
+                AgentModelOption {
+                    id: "claude-haiku-3-5".into(),
+                    display_name: "Claude Haiku 3.5".into(),
+                    context_window: Some(200),
+                },
+            ],
+            default_model_id: Some("claude-sonnet-4-5".into()),
+            supported_permission_modes: all_perms.clone(),
+            supports_plan_mode: true,
+        },
+        AgentInstanceOption {
+            id: "codex".into(),
+            agent_id: "acp".into(),
+            display_name: "Codex".into(),
+            available: true,
+            models: vec![
+                AgentModelOption {
+                    id: "gpt-5.3-codex".into(),
+                    display_name: "GPT-5.3 Codex".into(),
+                    context_window: Some(256),
+                },
+                AgentModelOption {
+                    id: "o4-mini".into(),
+                    display_name: "o4-mini".into(),
+                    context_window: Some(200),
+                },
+            ],
+            default_model_id: Some("gpt-5.3-codex".into()),
+            supported_permission_modes: all_perms.clone(),
+            supports_plan_mode: true,
+        },
+        AgentInstanceOption {
+            id: "antigravity".into(),
+            agent_id: "acp".into(),
+            display_name: "Antigravity".into(),
+            available: true,
+            models: vec![
+                AgentModelOption {
+                    id: "gemini-2.5-pro".into(),
+                    display_name: "Gemini 2.5 Pro".into(),
+                    context_window: Some(1000),
+                },
+                AgentModelOption {
+                    id: "gemini-2.5-flash".into(),
+                    display_name: "Gemini 2.5 Flash".into(),
+                    context_window: Some(1000),
+                },
+            ],
+            default_model_id: Some("gemini-2.5-pro".into()),
+            supported_permission_modes: all_perms.clone(),
+            supports_plan_mode: true,
+        },
+        AgentInstanceOption {
+            id: "opencode".into(),
+            agent_id: "acp".into(),
+            display_name: "OpenCode".into(),
+            available: true,
+            models: vec![
+                AgentModelOption {
+                    id: "opencode-auto".into(),
+                    display_name: "Auto".into(),
+                    context_window: Some(200),
+                },
+                AgentModelOption {
+                    id: "opencode-sonnet".into(),
+                    display_name: "Claude Sonnet".into(),
+                    context_window: Some(200),
+                },
+            ],
+            default_model_id: Some("opencode-auto".into()),
+            supported_permission_modes: all_perms,
+            supports_plan_mode: false,
+        },
+    ]
 }
 
 pub const SAMPLE_DIFF_PATCH: &str = "\

@@ -1,0 +1,5248 @@
+//! Conversation transcript view (`ui/transcript.rs`):
+//! - Full-width scroll viewport with centered readable column (`max_w = 780px`, full-width when
+//!   `appearance.full_width_page` is enabled) and a zero-rebuild scroll-driven jump-to-bottom pill.
+//! - Continuous cross-message text selection (`.selection_group(true)` on the transcript column,
+//!   `.selectable(true)` on user messages, reasoning, tool outputs, notices/errors, and Markdown
+//!   with `.selection_group(false)` on inner Markdown roots so drag-select & Cmd/Ctrl+A/C span
+//!   paragraphs and turns seamlessly with a graphite-matched selection highlight).
+//! - `rune_kit::Markdown` wired with `Highlighter::builtin()`, custom `code_frame` (language label,
+//!   line-wrap toggle, working one-click Copy button), `diff_frame`, and 15/24 RFC 04 typography.
+//! - Electron-faithful two-layer Turn + SummaryGroup collapsing model powered by
+//!   `pigcode_client::ThreadTimeline::projected_turns()`:
+//!   - **Layer 1 (`WorkHeader`)**: completed turns with a final answer collapse their entire `work`
+//!     process behind a quiet `用时 N 秒 ›` header (default collapsed, independently toggleable per
+//!     turn); active, failed, interrupted, or answerless turns keep `work` open.
+//!   - **Layer 2 (`WorkList` + `SummaryGroup`)**: consecutive reasoning & Explore/Run/Change tool
+//!     waves fold into a single `SummaryGroup` (default collapsed, priority representative icon +
+//!     concise Chinese stats, live tail preview while running, and a 1px vertical hairline +
+//!     height-capped scrollable list when expanded).
+
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Local, TimeZone, Utc};
+use pigcode_client::{
+    ProjectedTurn, SummaryCounts, SummaryIconKind, ThreadTimeline, ToolFamily, ToolStatus,
+    TurnQuestionItem, TurnStatus, TurnSubagentCall, TurnToolCall, TurnWorkItem, WorkEntry,
+    active_summary_item, classify_tool_family, summary_counts, summary_icon_kind,
+};
+use pigcode_protocol::{
+    CheckpointId, CheckpointPhase, NoticeLevel, RunId, ThreadEvent, ThreadEventPayload, ThreadId,
+};
+use rune::{
+    Anim, Color, Easing, El, Icon, LoopSpec, ScrollPos, ScrollSpec, Spring, TextStyle, Tx, col,
+    el, hairline, icon, row, text,
+};
+use rune_kit::{Markdown, Placement, popover, scrim};
+use rune_kit::syntax::Highlighter;
+use serde_json::json;
+
+use crate::state::{
+    DesktopState, HomeView, PreviewIconKind, SummaryPreviewSnapshot, UserMessageMenuState,
+    WorkbenchTab, WorkbenchTabKind,
+};
+use crate::ui::icons;
+use crate::ui::theme::PigcodeTheme;
+
+/// Comfortable editorial reading width for the centered transcript column, ported directly
+/// from `anomalyco/opencode-rune` (`crates/opencode-ui/src/style.rs::CONTENT_W = 696.0`, i.e.,
+/// `--container-session: 744px` minus `24px` side padding each side).
+pub const TRANSCRIPT_MAX_W: f32 = 696.0;
+
+/// Composer dock width (`CONTENT_W + 2 * DOCK_SIDE = 720.0`, 12pt wider on each side than reply
+/// prose, matching `anomalyco/opencode-rune` `crates/opencode-ui/src/style.rs::DOCK_W`).
+pub const TRANSCRIPT_DOCK_W: f32 = TRANSCRIPT_MAX_W + 24.0;
+
+/// Maximum user message bubble width (`64ch` of 14px Inter = `570.5pt`, matching
+/// `anomalyco/opencode-rune` `crates/opencode-ui/src/style.rs::BUBBLE_MAX`).
+const BUBBLE_MAX: f32 = 570.5;
+
+/// Effective transcript stage width: computes the exact target stage width from current panel
+/// visibility (`content_width` minus sidebar, workbench, and docked `ThreadDetails`) and adopts
+/// the layout-measured `transcript_stage_width` once it converges within `24pt`, eliminating
+/// 1-frame stale widths whenever a side panel opens, closes, or docks.
+fn effective_transcript_stage_width(state: &DesktopState) -> f32 {
+    let sidebar_used = if state.sidebar_open {
+        state.sidebar_width + 1.0
+    } else {
+        0.0
+    };
+    let workbench_used = if state.workbench.open && !state.workbench.maximized {
+        state.workbench.width + 1.0
+    } else {
+        0.0
+    };
+    let docked_details_used = if state.can_dock_thread_details() && state.thread_details_open {
+        288.0
+    } else {
+        0.0
+    };
+    let computed =
+        (state.content_width - sidebar_used - workbench_used - docked_details_used).max(260.0);
+    if state.transcript_stage_width > 60.0 && (state.transcript_stage_width - computed).abs() <= 24.0
+    {
+        state.transcript_stage_width
+    } else {
+        computed
+    }
+}
+
+/// Left padding on `thread-transcript-scroll` ensuring the left-edge Turn Navigator never crowds
+/// or overlaps transcript tables/code frames at `640..780px` stage widths while keeping wide
+/// viewports cleanly centered.
+fn transcript_left_padding(state: &DesktopState, show_turn_nav: bool, stage_w: f32, rail_w: f32) -> f32 {
+    if !show_turn_nav {
+        return 24.0;
+    }
+    let min_clear = rail_w + 8.0;
+    if state.appearance.full_width_page {
+        return min_clear.max(24.0);
+    }
+    let natural_gutter = (stage_w - TRANSCRIPT_MAX_W) * 0.5;
+    if natural_gutter < min_clear {
+        min_clear
+    } else {
+        24.0
+    }
+}
+
+/// Computes the exact available text column width for Markdown tables & code blocks so
+/// `rune_kit::MarkdownStyle::text_width` fits multi-column tables cleanly inside the viewport
+/// with cell wrapping and zero horizontal right-edge overflow, accounting for docked
+/// `ThreadDetails` and Turn Navigator left clearance.
+pub(crate) fn transcript_text_width(state: &DesktopState) -> f32 {
+    let stage_w = effective_transcript_stage_width(state);
+    let show_nav_est = stage_w >= TURN_NAV_MIN_STAGE_W;
+    let rail_w = if stage_w >= TURN_NAV_WIDE_STAGE_W {
+        48.0
+    } else {
+        32.0
+    };
+    let left_pad = transcript_left_padding(state, show_nav_est, stage_w, rail_w);
+    let viewport_inner = (stage_w - left_pad - 24.0).max(260.0);
+    if state.appearance.full_width_page {
+        viewport_inner
+    } else {
+        viewport_inner.min(TRANSCRIPT_MAX_W)
+    }
+}
+
+/// Maximum height of an expanded [`WorkEntry::SummaryGroup`] inner trace list before scrolling
+/// (matches `pigcode-electron` `calc(16lh + 15 * 8px)` = `16 * 24 + 120 = 504px`, capped comfortably).
+const SUMMARY_GROUP_MAX_H: f32 = 420.0;
+
+/// Stable collapse-state key for a turn's Layer 1 `WorkHeader`.
+#[must_use]
+pub fn work_block_key(scope: &str, turn_key: &str) -> String {
+    format!("work:{scope}:{turn_key}")
+}
+
+/// Stable collapse-state key for a Layer 2 `SummaryGroup`.
+#[must_use]
+pub fn summary_block_key(scope: &str, turn_key: &str, group_key: &str) -> String {
+    format!("summary:{scope}:{turn_key}:{group_key}")
+}
+
+/// Stable collapse-state key for a standalone reasoning block.
+#[must_use]
+pub fn reasoning_block_key(scope: &str, turn_key: &str, item_key: &str) -> String {
+    format!("reasoning:{scope}:{turn_key}:{item_key}")
+}
+
+/// Stable collapse-state key for an individual tool detail inset/diff preview.
+#[must_use]
+pub fn tool_block_key(scope: &str, tool_id: &str) -> String {
+    format!("tool:{scope}:{tool_id}")
+}
+
+/// Stable collapse-state key for a nested subagent detail card.
+#[must_use]
+pub fn subagent_block_key(scope: &str, tool_id: &str) -> String {
+    format!("subagent:{scope}:{tool_id}")
+}
+
+/// Lightweight user-turn descriptor powering the left-edge Side Turn Navigator (`turn-navigator`).
+struct TurnNavItem {
+    scope: String,
+    turn_key: String,
+    user_key: String,
+    user_prompt: String,
+    assistant_preview: String,
+}
+
+/// Minimum transcript stage width to display the compact (`32px`) Side Turn Navigator.
+const TURN_NAV_MIN_STAGE_W: f32 = 640.0;
+/// Transcript stage width above which the Side Turn Navigator widens to `48px`.
+const TURN_NAV_WIDE_STAGE_W: f32 = 864.0;
+/// Number of neighbor ticks on each side participating in the fisheye hover staircase.
+const TURN_NAV_BUMP_REACH: usize = 4;
+
+/// Strips Markdown formatting markers into concise plain preview text for the Turn Navigator card.
+pub(crate) fn plain_preview(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(256));
+    let mut in_fence = false;
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        // Strip leading heading `#`, blockquote `>`, and list markers `- ` / `* ` / `1. `.
+        let mut s = trimmed;
+        while let Some(rest) = s
+            .strip_prefix('#')
+            .or_else(|| s.strip_prefix('>'))
+            .map(str::trim_start)
+        {
+            s = rest;
+        }
+        if let Some(rest) = s
+            .strip_prefix("- [x] ")
+            .or_else(|| s.strip_prefix("- [X] "))
+            .or_else(|| s.strip_prefix("- [ ] "))
+            .or_else(|| s.strip_prefix("- "))
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("+ "))
+        {
+            s = rest.trim_start();
+        } else {
+            let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0
+                && let Some(rest) = s[digits..].strip_prefix(". ")
+            {
+                s = rest.trim_start();
+            }
+        }
+        if s.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        // Convert inline `[label](url)` -> `label`, and strip `*`, `_`, `` ` ``, `~`.
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '['
+                && let Some(close_br) = chars[i + 1..].iter().position(|&c| c == ']')
+            {
+                let close_br = i + 1 + close_br;
+                if close_br + 1 < chars.len()
+                    && chars[close_br + 1] == '('
+                    && let Some(close_par) = chars[close_br + 2..].iter().position(|&c| c == ')')
+                {
+                    for &ch in &chars[i + 1..close_br] {
+                        if !matches!(ch, '`' | '*' | '~') {
+                            out.push(ch);
+                        }
+                    }
+                    i = close_br + 2 + close_par + 1;
+                    continue;
+                }
+            }
+            let ch = chars[i];
+            if !matches!(ch, '`' | '*' | '~') {
+                out.push(ch);
+            }
+            i += 1;
+        }
+        if out.len() >= 280 {
+            break;
+        }
+    }
+    // Collapse consecutive ASCII whitespace.
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() && in_fence {
+        raw.trim().to_owned()
+    } else {
+        collapsed
+    }
+}
+
+/// Renders the full transcript area: scrollable viewport with centered readable column +
+/// left-edge Side Turn Navigator + scroll-driven floating "回到底部" pill + anchored user menu.
+pub fn build_transcript_stage(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    mount_user_message_menu(state, t, layer);
+
+    let (column, user_turns) = if state.live_mode {
+        build_live_column(state, t)
+    } else {
+        build_sample_column(state, t)
+    };
+
+    if let Ok(mut m) = state.turn_nav_scroll_metrics.lock() {
+        m.turn_tops.truncate(user_turns.len());
+    }
+
+    let stage_w = effective_transcript_stage_width(state);
+    let show_turn_nav = user_turns.len() >= 2 && stage_w >= TURN_NAV_MIN_STAGE_W;
+    let rail_w = if stage_w >= TURN_NAV_WIDE_STAGE_W {
+        48.0
+    } else {
+        32.0
+    };
+
+    let jump_op = state.transcript_jump_opacity.clone();
+    let at_bottom_flag = state.transcript_at_bottom.clone();
+    let at_bottom_exact = state.transcript_at_bottom_exact.clone();
+    let nav_metrics_vp = state.turn_nav_scroll_metrics.clone();
+    let nav_metrics_scroll = state.turn_nav_scroll_metrics.clone();
+    let nav_active_atomic = state.turn_nav_active_atomic.clone();
+    let stick_bottom = state.transcript_stick_bottom
+        && state.transcript_follow_bottom
+        && state.transcript_at_bottom_exact.load(Ordering::Relaxed);
+    state
+        .transcript_committed_stick_bottom
+        .store(stick_bottom, Ordering::Relaxed);
+    let left_pad = transcript_left_padding(state, show_turn_nav, stage_w, rail_w);
+    let scroller = col()
+        .key("thread-transcript-scroll")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .pl(left_pad)
+        .pr(24.0)
+        .pt(8.0)
+        .pb(20.0)
+        .items_center()
+        .scroll(ScrollSpec { stick_bottom })
+        .on_layout_any(move |rect, tx| {
+            tx.live_only();
+            if let Ok(mut m) = nav_metrics_vp.lock() {
+                m.scroll_viewport_top = rect[1];
+                m.scroll_viewport_h = rect[3];
+            }
+        })
+        .on_scroll_offset(move |pos: ScrollPos| {
+            let dist_from_bottom = (pos.max[1] - pos.offset[1]).max(0.0);
+            at_bottom_exact.store(dist_from_bottom <= 1.0, Ordering::Relaxed);
+            let show = pos.max[1] > 48.0 && dist_from_bottom > 72.0;
+            at_bottom_flag.store(!show, Ordering::Relaxed);
+            jump_op.set(if show { 1.0 } else { 0.0 });
+
+            if let Ok(mut m) = nav_metrics_scroll.lock() {
+                m.scroll_y = pos.offset[1];
+                m.scroll_viewport_h = pos.viewport[1];
+                if !m.turn_tops.is_empty() {
+                    let next_idx = if dist_from_bottom <= 2.0 {
+                        m.turn_tops.len().saturating_sub(1)
+                    } else {
+                        let threshold = pos.offset[1] + pos.viewport[1] / 3.0;
+                        m.turn_tops
+                            .iter()
+                            .rposition(|&top| top <= threshold)
+                            .unwrap_or(0)
+                    };
+                    nav_active_atomic.store(next_idx, Ordering::Relaxed);
+                }
+            }
+        })
+        .on_at_bottom_if(|s: &mut DesktopState, at| {
+            s.transcript_at_bottom_exact.store(at, Ordering::Relaxed);
+            let changed = s.transcript_follow_bottom != at
+                || (at
+                    && s.transcript_stick_bottom
+                    && !s.transcript_committed_stick_bottom.load(Ordering::Relaxed));
+            s.transcript_follow_bottom = at;
+            changed
+        })
+        .child(column);
+
+    let turn_nav_overlay = show_turn_nav.then(|| {
+        build_turn_navigator(&user_turns, rail_w, state, t, layer)
+    });
+
+    let jump_pill = el()
+        .key("transcript-jump-bottom-btn")
+        .role("button")
+        .label("回到底部")
+        .help("回到底部")
+        .help_above()
+        .size(32.0, 32.0)
+        .center()
+        .radius(16.0)
+        .fill(t.elevated_bg)
+        .border(1.0, t.hairline)
+        .box_shadow(t.overlay_shadow_key)
+        .cursor(t.interactive_cursor())
+        .hover(t.hover)
+        .press(t.selected)
+        .live_opacity(&state.transcript_jump_opacity)
+        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            s.reset_transcript_follow_bottom();
+            tx.scroll_to_bottom("thread-transcript-scroll");
+        })
+        .child(icon(&icons::ARROW_DOWN, 15.0).color(t.text_primary));
+
+    let jump_overlay = row()
+        .key("transcript-jump-overlay")
+        .pin(Some(0.0), None, Some(0.0), Some(12.0))
+        .w_full()
+        .justify_center()
+        .child(jump_pill);
+
+    el().key("thread-transcript-stage")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .on_layout_tx(|s: &mut DesktopState, rect, tx| {
+            if rect[2] > 60.0 && (s.transcript_stage_width - rect[2]).abs() > 0.5 {
+                s.transcript_stage_width = rect[2];
+            } else {
+                tx.live_only();
+            }
+        })
+        .child(scroller)
+        .children(turn_nav_overlay)
+        .child(jump_overlay)
+}
+
+/// Left-edge vertically-centered minimap rail (`turn-navigator`) with `BUMP_REACH = 4` fisheye
+/// hover staircase, bookmark tinting, click jump, and scrim-free anchored hover preview card.
+fn build_turn_navigator(
+    user_turns: &[TurnNavItem],
+    rail_w: f32,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let active_idx = state
+        .turn_nav_active_idx
+        .min(user_turns.len().saturating_sub(1));
+    let hovered_idx = state
+        .turn_nav_hovered_rail
+        .or(state.force_turn_nav_preview_idx);
+
+    let mut rail = col()
+        .key("turn-navigator")
+        .w(rail_w)
+        .py(6.0)
+        .gap(0.0);
+
+    for (idx, item) in user_turns.iter().enumerate() {
+        let is_active = idx == active_idx;
+        let is_bookmarked = state.is_turn_bookmarked(&item.scope, &item.turn_key);
+
+        let idle_w = if is_active || is_bookmarked {
+            10.0
+        } else {
+            6.0
+        };
+        let idle_color = if is_active {
+            t.text_primary
+        } else if is_bookmarked {
+            t.text_primary.alpha(0.62)
+        } else {
+            t.text_primary.alpha(0.24)
+        };
+
+        let (bar_w, bar_color) = if let Some(h) = hovered_idx {
+            let d = idx.abs_diff(h);
+            if d < TURN_NAV_BUMP_REACH {
+                let bump_w: f32 = match d {
+                    0 => 20.0,
+                    1 => 14.0,
+                    2 => 10.0,
+                    _ => 7.5,
+                };
+                let bump_alpha: f32 = match d {
+                    0 => 1.0,
+                    1 => 0.72,
+                    2 => 0.50,
+                    _ => 0.34,
+                };
+                let color = if is_active || d == 0 {
+                    t.text_primary
+                } else {
+                    let base_a: f32 = if is_bookmarked { 0.62 } else { 0.24 };
+                    t.text_primary.alpha(base_a.max(bump_alpha))
+                };
+                (bump_w.max(idle_w), color)
+            } else {
+                (idle_w, idle_color)
+            }
+        } else {
+            (idle_w, idle_color)
+        };
+
+        let mut bar = el()
+            .key(format!("turn-nav-bar-{idx}"))
+            .w(bar_w)
+            .h(2.5)
+            .radius(1.25)
+            .fill(bar_color);
+        if !t.reduce_motion {
+            bar = bar.motion(Spring::new(0.14, 0.0));
+        }
+
+        let jump_user_key = item.user_key.clone();
+        let prompt_label = plain_preview(&item.user_prompt);
+        let item_row = row()
+            .key(format!("turn-nav-item-{idx}"))
+            .role("button")
+            .label(format!("跳转到第 {} 轮：{}", idx + 1, prompt_label))
+            .w_full()
+            .h(12.0)
+            .pl(12.0)
+            .center_y()
+            .cursor(t.interactive_cursor())
+            .on_hover_change(move |s: &mut DesktopState, hovered: bool, tx: &mut Tx| {
+                if s.is_reduced_motion() {
+                    tx.instant();
+                } else {
+                    tx.motion(Spring::new(0.14, 0.0));
+                }
+                if hovered {
+                    s.turn_nav_hovered_rail = Some(idx);
+                    s.turn_nav_active_preview = Some(idx);
+                    s.turn_nav_close_deadline = None;
+                } else if s.turn_nav_hovered_rail == Some(idx) {
+                    s.turn_nav_hovered_rail = None;
+                    if !s.turn_nav_hovered_card {
+                        s.turn_nav_close_deadline =
+                            Some(Instant::now() + Duration::from_millis(140));
+                    }
+                }
+            })
+            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                // Clear bottom-following before jumping so Wave 12's `stick_bottom` never snaps
+                // the viewport back down on subsequent frames or window refocus.
+                s.transcript_follow_bottom = false;
+                s.transcript_at_bottom_exact.store(false, Ordering::Relaxed);
+                s.turn_nav_active_idx = idx;
+                s.turn_nav_active_atomic.store(idx, Ordering::Relaxed);
+                tx.scroll_key_to(jump_user_key.clone(), 12.0);
+            })
+            .child(bar);
+
+        rail = rail.child(item_row);
+    }
+
+    // Mount hover preview card (NO scrim) anchored with `offset = 0.0` inside a `pl(6.0)` hit
+    // hover-bridge wrapper so moving pointer from a tick bar to the bookmark button has zero
+    // dead gap and zero flicker (paired with the 140ms leave grace deadline).
+    let preview_idx = state
+        .force_turn_nav_preview_idx
+        .or(state.turn_nav_active_preview);
+    if let Some(pidx) = preview_idx
+        && let Some(item) = user_turns.get(pidx)
+    {
+        let bookmarked = state.is_turn_bookmarked(&item.scope, &item.turn_key);
+        let bm_scope = item.scope.clone();
+        let bm_turn_key = item.turn_key.clone();
+        let jump_key_card = item.user_key.clone();
+        let prompt_title = plain_preview(&item.user_prompt);
+        let bookmark_btn = el()
+            .key(format!("turn-nav-bookmark-{pidx}"))
+            .role("button")
+            .label(if bookmarked { "取消书签" } else { "添加书签" })
+            .help(if bookmarked { "取消书签" } else { "添加书签" })
+            .help_above()
+            .size(22.0, 22.0)
+            .radius(6.0)
+            .center()
+            .cursor(t.interactive_cursor())
+            .hover(t.hover)
+            .press(t.selected)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(move |s: &mut DesktopState| {
+                s.toggle_turn_bookmark(&bm_scope, &bm_turn_key);
+            })
+            .child(
+                icon(
+                    if bookmarked {
+                        &icons::BOOKMARK_FILLED
+                    } else {
+                        &icons::BOOKMARK
+                    },
+                    13.0,
+                )
+                .color(if bookmarked {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                }),
+            );
+
+        let card = col()
+            .key("turn-nav-preview-card")
+            .w(276.0)
+            .radius(14.0)
+            .fill(t.elevated_bg)
+            .border(0.5, t.hairline)
+            .box_shadow(t.overlay_shadow_key)
+            .px(14.0)
+            .py(12.0)
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        el().role("button")
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .cursor(t.interactive_cursor())
+                            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                                s.transcript_follow_bottom = false;
+                                s.transcript_at_bottom_exact
+                                    .store(false, Ordering::Relaxed);
+                                s.turn_nav_active_idx = pidx;
+                                s.turn_nav_active_atomic.store(pidx, Ordering::Relaxed);
+                                tx.scroll_key_to(jump_key_card.clone(), 12.0);
+                            })
+                            .child(
+                                text(prompt_title)
+                                    .font(t.ty_ui_medium)
+                                    .color(t.text_primary)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(bookmark_btn),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .max_h(58.0)
+                    .clip_rounded(0.0)
+                    .child(
+                        text(item.assistant_preview.clone())
+                            .w_full()
+                            .font(t.ty_caption)
+                            .color(t.text_secondary)
+                            .wrap_anywhere()
+                            .max_lines(3),
+                    ),
+            );
+
+        let bridge = el()
+            .key("turn-nav-preview-bridge")
+            .pl(6.0)
+            .hit()
+            .on_hover_change(|s: &mut DesktopState, hovered: bool, tx: &mut Tx| {
+                tx.instant();
+                s.turn_nav_hovered_card = hovered;
+                if hovered {
+                    s.turn_nav_close_deadline = None;
+                } else if s.turn_nav_hovered_rail.is_none() {
+                    s.turn_nav_close_deadline =
+                        Some(Instant::now() + Duration::from_millis(140));
+                }
+            })
+            .child(card);
+
+        layer.push(popover::anchored(
+            &t.kit,
+            bridge,
+            &format!("turn-nav-item-{pidx}"),
+            Placement::RightStart,
+            0.0,
+        ));
+    }
+
+    col()
+        .key("turn-navigator-rail-wrap")
+        .pin(Some(0.0), Some(0.0), None, Some(0.0))
+        .w(rail_w)
+        .justify_center()
+        .child(rail)
+}
+
+fn transcript_column_shell(state: &DesktopState) -> El {
+    let mut column = col()
+        .key("thread-transcript-column")
+        .w_full()
+        .min_w(0.0)
+        .gap(0.0)
+        .selection_group(true);
+    if !state.appearance.full_width_page {
+        column = column.max_w(TRANSCRIPT_MAX_W);
+    }
+    column
+}
+
+fn user_message_text_style(t: &PigcodeTheme) -> TextStyle {
+    // Matches `anomalyco/opencode-rune` `BUBBLE` (`14/21`, weight `440`).
+    t.ty_user_bubble
+}
+
+/// Formats an RFC 3339 timestamp string into `opencode-rune`'s Chinese menu header
+/// (`今天, HH:MM` / `昨天, HH:MM` / `M月D日, HH:MM`).
+fn format_menu_timestamp_rfc3339(raw: Option<&str>) -> String {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return "刚刚".into();
+    };
+    let Ok(parsed) = DateTime::parse_from_rfc3339(s) else {
+        return "刚刚".into();
+    };
+    format_menu_timestamp_local(parsed.with_timezone(&Local))
+}
+
+fn format_menu_timestamp_ms(ms: i64) -> String {
+    match Local.timestamp_millis_opt(ms).single() {
+        Some(dt) => format_menu_timestamp_local(dt),
+        None => "刚刚".into(),
+    }
+}
+
+fn format_menu_timestamp_local(dt: DateTime<Local>) -> String {
+    let today = Local::now().date_naive();
+    let d = dt.date_naive();
+    let hm = dt.format("%H:%M");
+    if d == today {
+        format!("今天, {hm}")
+    } else if Some(d) == today.pred_opt() {
+        format!("昨天, {hm}")
+    } else {
+        format!("{}, {hm}", dt.format("%-m月%-d日"))
+    }
+}
+
+/// Resolves the user message's `created_at` RFC 3339 timestamp from the timeline events.
+fn resolve_turn_user_timestamp(tl: &ThreadTimeline, turn: &ProjectedTurn) -> String {
+    let raw = turn
+        .user_seq
+        .and_then(|seq| {
+            tl.events
+                .iter()
+                .find(|ev| ev.seq == seq)
+                .map(|ev| ev.created_at.as_str())
+        })
+        .or(turn.started_at.as_deref());
+    format_menu_timestamp_rfc3339(raw)
+}
+
+fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNavItem>) {
+    let mut column = transcript_column_shell(state);
+    let mut nav_items = Vec::new();
+
+    // Optimistic New-Thread -> Active-Thread view: mounts `u-local-{id}` directly under
+    // `thread-transcript-column` with `pt(12.0)` so `Tx::launch` flies seamlessly out of the
+    // centered New-Thread composer AND keeps the exact same NodeId when `ThreadCreated`,
+    // `MessageUser`, and `RunStarted` arrive mid-flight.
+    if let HomeView::PendingThread(pending_id) = state.home_view {
+        let pending_msgs: Vec<&crate::state::OptimisticUserMessage> = state
+            .pending_live_sends
+            .iter()
+            .filter(|o| o.thread_id.is_none() || o.id == pending_id)
+            .collect();
+        for (idx, opt) in pending_msgs.iter().enumerate() {
+            let user_key = format!("u-local-{}", opt.id);
+            let nav_idx = nav_items.len();
+            nav_items.push(TurnNavItem {
+                scope: "pending".into(),
+                turn_key: user_key.clone(),
+                user_key: user_key.clone(),
+                user_prompt: opt.text.clone(),
+                assistant_preview: "正在回复…".into(),
+            });
+            column = column.child(render_user_turn(
+                user_key,
+                Some(nav_idx),
+                &opt.text,
+                &[],
+                if idx == 0 { 12.0 } else { 32.0 },
+                format_menu_timestamp_ms(opt.created_at_ms),
+                None,
+                state,
+                t,
+            ));
+        }
+        column = column.child(
+            el().key("pending-thread-status")
+                .w_full()
+                .pt(20.0)
+                .child(render_active_turn_status(TurnStatus::Running, None, t)),
+        );
+        return (
+            column.child(
+                el().key("transcript-bottom-spacer")
+                    .w_full()
+                    .h(28.0)
+                    .a11y_hidden(),
+            ),
+            nav_items,
+        );
+    }
+
+    let thread_scope = state
+        .active_thread()
+        .map(|th| th.id.as_str())
+        .unwrap_or("live");
+
+    let pending_unmatched: Vec<&crate::state::OptimisticUserMessage> = state
+        .pending_live_sends
+        .iter()
+        .filter(|o| o.matched_seq.is_none() && o.thread_id.as_deref() == Some(thread_scope))
+        .collect();
+
+    let Some(tl) = state.active_timeline() else {
+        if !pending_unmatched.is_empty() {
+            for (idx, opt) in pending_unmatched.iter().enumerate() {
+                let user_key = format!("u-local-{}", opt.id);
+                let nav_idx = nav_items.len();
+                nav_items.push(TurnNavItem {
+                    scope: thread_scope.to_owned(),
+                    turn_key: user_key.clone(),
+                    user_key: user_key.clone(),
+                    user_prompt: opt.text.clone(),
+                    assistant_preview: if state.is_active_thread_running() {
+                        "正在回复…".into()
+                    } else {
+                        "暂无回复".into()
+                    },
+                });
+                column = column.child(render_user_turn(
+                    user_key,
+                    Some(nav_idx),
+                    &opt.text,
+                    &[],
+                    if idx == 0 { 12.0 } else { 32.0 },
+                    format_menu_timestamp_ms(opt.created_at_ms),
+                    None,
+                    state,
+                    t,
+                ));
+            }
+            if state.is_active_thread_running() {
+                column = column.child(
+                    el().key("pending-thread-status")
+                        .w_full()
+                        .pt(20.0)
+                        .child(render_active_turn_status(TurnStatus::Running, None, t)),
+                );
+            }
+            return (
+                column.child(
+                    el().key("transcript-bottom-spacer")
+                        .w_full()
+                        .h(28.0)
+                        .a11y_hidden(),
+                ),
+                nav_items,
+            );
+        }
+        return (
+            column.child(
+                row().w_full().py(28.0).justify_center().child(
+                    text("正在加载会话记录…")
+                        .font(t.ty_caption)
+                        .color(t.text_muted),
+                ),
+            ),
+            nav_items,
+        );
+    };
+
+    if tl.has_more {
+        column = column.child(
+            row().w_full().justify_center().child(
+                el().key("thread-load-older-btn")
+                    .role("button")
+                    .h(26.0)
+                    .px(12.0)
+                    .radius(13.0)
+                    .center()
+                    .cursor(t.interactive_cursor())
+                    .border(0.5, t.control_border)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(|s: &mut DesktopState| s.load_older_thread_events())
+                    .child(
+                        text("加载更早消息")
+                            .font(t.ty_caption)
+                            .color(t.text_secondary),
+                    ),
+            ),
+        );
+    }
+
+    let turns = tl.projected_turns();
+    if turns.is_empty() && pending_unmatched.is_empty() && !state.is_active_thread_running() {
+        return (
+            column.child(
+                row().w_full().py(28.0).justify_center().child(
+                    text("暂无消息，在下方输入开始对话")
+                        .font(t.ty_caption)
+                        .color(t.text_muted),
+                ),
+            ),
+            nav_items,
+        );
+    }
+
+    for (idx, turn) in turns.iter().enumerate() {
+        let timestamp_label = resolve_turn_user_timestamp(tl, turn);
+        column = append_projected_turn(
+            column,
+            thread_scope,
+            idx == 0,
+            turn,
+            timestamp_label,
+            &mut nav_items,
+            state,
+            t,
+        );
+    }
+
+    // Optimistic live user bubbles mounted DIRECTLY under `thread-transcript-column` with the
+    // exact same path (`.../thread-transcript-column/u-local-{id}/#0/bubble`) and top padding
+    // (`12.0` if first turn else `32.0`) that `append_projected_turn` uses once the daemon echoes
+    // `MessageUser`, so mid-flight `NodeId` and `bubble.local` never change on poll reconciliation!
+    for (idx, opt) in pending_unmatched.iter().enumerate() {
+        let pt = if turns.is_empty() && idx == 0 {
+            12.0
+        } else {
+            32.0
+        };
+        let user_key = format!("u-local-{}", opt.id);
+        let nav_idx = nav_items.len();
+        nav_items.push(TurnNavItem {
+            scope: thread_scope.to_owned(),
+            turn_key: user_key.clone(),
+            user_key: user_key.clone(),
+            user_prompt: opt.text.clone(),
+            assistant_preview: if state.is_active_thread_running() {
+                "正在回复…".into()
+            } else {
+                "暂无回复".into()
+            },
+        });
+        column = column.child(render_user_turn(
+            user_key,
+            Some(nav_idx),
+            &opt.text,
+            &[],
+            pt,
+            format_menu_timestamp_ms(opt.created_at_ms),
+            None,
+            state,
+            t,
+        ));
+    }
+
+    // Fallback running line if the host reported an active run before any turn event arrived.
+    let any_turn_active = turns.iter().any(|turn| !turn.status.is_ended());
+    if state.is_active_thread_running() && !any_turn_active {
+        column = column.child(
+            el().w_full()
+                .pt(20.0)
+                .child(render_active_turn_status(TurnStatus::Running, None, t)),
+        );
+    }
+
+    (
+        column.child(
+            el().key("transcript-bottom-spacer")
+                .w_full()
+                .h(28.0)
+                .a11y_hidden(),
+        ),
+        nav_items,
+    )
+}
+
+/// Showcase / headless snapshot transcript built from canonical [`ThreadEvent`]s through the
+/// exact same [`ThreadTimeline::projected_turns()`] + two-layer `WorkHeader` / `SummaryGroup`
+/// pipeline used in live mode.
+fn build_sample_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNavItem>) {
+    let timeline = sample_showcase_timeline();
+    let turns = timeline.projected_turns();
+    let scope = "th_showcase";
+
+    let mut column = transcript_column_shell(state);
+    let mut nav_items = Vec::new();
+    for (idx, turn) in turns.iter().enumerate() {
+        let timestamp_label = if idx == 0 {
+            "今天, 10:00".into()
+        } else {
+            "今天, 10:02".into()
+        };
+        column = append_projected_turn(
+            column,
+            scope,
+            idx == 0,
+            turn,
+            timestamp_label,
+            &mut nav_items,
+            state,
+            t,
+        );
+    }
+
+    // Render any live messages submitted through the composer in showcase mode (skip M0 welcome),
+    // mounted directly under `thread-transcript-column` keyed `u-local-{id}/bubble` so
+    // `Tx::launch` flies them smoothly out of `composer_input`.
+    for msg in state.composer.messages.iter().skip(1) {
+        let user_key = format!("u-local-{}", msg.id);
+        let nav_idx = nav_items.len();
+        nav_items.push(TurnNavItem {
+            scope: scope.to_owned(),
+            turn_key: user_key.clone(),
+            user_key: user_key.clone(),
+            user_prompt: msg.text.clone(),
+            assistant_preview: "暂无回复".into(),
+        });
+        column = column.child(render_user_turn(
+            user_key,
+            Some(nav_idx),
+            &msg.text,
+            &msg.pills,
+            32.0,
+            "今天, 10:05".into(),
+            None,
+            state,
+            t,
+        ));
+    }
+
+    (
+        column.child(
+            el().key("transcript-bottom-spacer")
+                .w_full()
+                .h(28.0)
+                .a11y_hidden(),
+        ),
+        nav_items,
+    )
+}
+
+/// Builds a realistic two-turn showcase timeline exercising:
+/// - Turn 1 (`run_sample_1`, 18s): baseline/final checkpoints, reasoning, intermediate narration,
+///   and a mixed Explore + Edit(diff) + Bash wave merged into ONE `SummaryGroup`
+///   (`已查阅 3 项，已执行 4 命令，已修改 1 文件`) + Markdown answer with Rust `code_frame`.
+/// - Turn 2 (`run_sample_2`, 26s): multi-wave 8-command verification interleaved with 3 reasoning
+///   blocks + checkpoints that collapse cleanly into ONE `SummaryGroup` (`已执行 8 命令`).
+pub fn sample_showcase_timeline() -> ThreadTimeline {
+    let mut tl = ThreadTimeline::default();
+    let tid = ThreadId("th_showcase".into());
+    let mut seq = 0u64;
+    let mut push = |run_id: &str, ts: &str, payload: ThreadEventPayload| {
+        seq += 1;
+        tl.apply_event(ThreadEvent {
+            seq,
+            thread_id: tid.clone(),
+            run_id: Some(RunId(run_id.into())),
+            created_at: ts.into(),
+            payload,
+        });
+    };
+
+    // --- Turn 1: Inspect + Edit + Verify (18s) ---
+    let r1 = "run_sample_1";
+    push(
+        r1,
+        "2026-12-01T10:00:00Z",
+        ThreadEventPayload::MessageUser {
+            text: "检查 README 是否需要更新，并核对协议超时与重试配置".into(),
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:00Z",
+        ThreadEventPayload::RunStarted {
+            agent_id: Some("claude".into()),
+            instance_id: Some("claude".into()),
+            model_id: Some("claude-sonnet-4-5".into()),
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:00Z",
+        ThreadEventPayload::CheckpointCreated {
+            checkpoint_id: CheckpointId("cp_sample_1_base".into()),
+            phase: CheckpointPhase::Baseline,
+            label: Some("更新超时配置与 README 前".into()),
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:01Z",
+        ThreadEventPayload::Reasoning {
+            text: "先检查 README.md 是否包含过期的超时说明，再定位 pigcode-protocol 中的客户端构造逻辑，确认默认值与重试策略后再运行测试验证。".into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:02Z",
+        ThreadEventPayload::MessageAssistant {
+            text: "我先核对 README 文档和协议层的客户端构造实现，再补充超时与重试配置。".into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:03Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "sample-tool-read-0".into(),
+            tool_name: "Read".into(),
+            summary: Some("README.md".into()),
+            input: Some(json!({ "file_path": "README.md" })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:04Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "sample-tool-read-0".into(),
+            tool_name: "Read".into(),
+            is_error: false,
+            output: Some("# Pigcode\n\nLocal-first multi-host agent desktop.".into()),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:05Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "sample-tool-search-0".into(),
+            tool_name: "Glob".into(),
+            summary: Some("crates/pigcode-protocol/src/**/*.rs".into()),
+            input: Some(json!({ "pattern": "crates/pigcode-protocol/src/**/*.rs" })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:05Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "sample-tool-search-0".into(),
+            tool_name: "Glob".into(),
+            is_error: false,
+            output: Some(
+                "crates/pigcode-protocol/src/lib.rs\ncrates/pigcode-protocol/src/protocol.rs"
+                    .into(),
+            ),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:06Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "sample-tool-read-1".into(),
+            tool_name: "Read".into(),
+            summary: Some("crates/pigcode-protocol/src/protocol.rs".into()),
+            input: Some(json!({ "file_path": "crates/pigcode-protocol/src/protocol.rs" })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:06Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "sample-tool-read-1".into(),
+            tool_name: "Read".into(),
+            is_error: false,
+            output: Some("let timeout = Duration::from_secs(5);".into()),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:08Z",
+        ThreadEventPayload::Reasoning {
+            text: "当前默认超时仅 5 秒且缺少重试上限；将超时调整为 30 秒并设置 retry_limit = 3，再跑协议单测与状态检查。".into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:09Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "sample-tool-edit-1".into(),
+            tool_name: "Edit".into(),
+            summary: Some("crates/pigcode-protocol/src/protocol.rs".into()),
+            input: Some(json!({
+                "file_path": "crates/pigcode-protocol/src/protocol.rs",
+                "old_string": "let timeout = Duration::from_secs(5);",
+                "new_string": "let timeout = Duration::from_secs(30);\nlet retry_limit: u32 = 3;\nlet backoff = Duration::from_millis(250);"
+            })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:10Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "sample-tool-edit-1".into(),
+            tool_name: "Edit".into(),
+            is_error: false,
+            output: Some(
+                concat!(
+                    "@@ -14,5 +14,7 @@ pub fn build_client()\n",
+                    "     let mut client = Client::new(config);\n",
+                    "-    let timeout = Duration::from_secs(5);\n",
+                    "+    let timeout = Duration::from_secs(30);\n",
+                    "+    let retry_limit: u8 = 3;\n",
+                    "     client.set_timeout(timeout);",
+                )
+                .into(),
+            ),
+            parent_tool_use_id: None,
+        },
+    );
+    for (tid, cmd, out) in [
+        (
+            "sample-tool-shell-0",
+            "git status --short",
+            " M Cargo.toml\n M README.md\n M crates/pigcode-protocol/src/protocol.rs",
+        ),
+        (
+            "sample-tool-shell-1",
+            "cargo test -p pigcode-protocol",
+            "test result: ok. 14 passed; 0 failed; 0 ignored",
+        ),
+        (
+            "sample-tool-shell-2",
+            "cargo clippy -p pigcode-protocol --all-targets -- -D warnings",
+            "Finished `dev` profile target(s) in 1.12s",
+        ),
+        (
+            "sample-tool-shell-3",
+            "git diff --stat",
+            " crates/pigcode-protocol/src/protocol.rs | 4 ++-\n 1 file changed, 3 insertions(+), 1 deletion(-)",
+        ),
+    ] {
+        push(
+            r1,
+            "2026-12-01T10:00:13Z",
+            ThreadEventPayload::ToolStarted {
+                tool_id: tid.into(),
+                tool_name: "Bash".into(),
+                summary: Some(cmd.into()),
+                input: Some(json!({ "command": cmd })),
+                parent_tool_use_id: None,
+            },
+        );
+        push(
+            r1,
+            "2026-12-01T10:00:15Z",
+            ThreadEventPayload::ToolCompleted {
+                tool_id: tid.into(),
+                tool_name: "Bash".into(),
+                is_error: false,
+                output: Some(out.into()),
+                parent_tool_use_id: None,
+            },
+        );
+    }
+
+    // Standalone PlanCard (`ExitPlanMode`) breaking the summary group cleanly
+    let plan_md = "\
+# 抽出协议超时与重试策略
+
+1. 新建 `crates/pigcode-protocol/src/protocol.rs` 中的默认超时常量 `DEFAULT_TIMEOUT_SECS = 30`
+2. 保持 `Client::new` 对外签名不变，补齐 `set_retries(3)` 链式接口
+3. 为 `build_client` 补充单元测试并执行全量 `cargo test` 与 `clippy`";
+    push(
+        r1,
+        "2026-12-01T10:00:16Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "sample-tool-plan-1".into(),
+            tool_name: "ExitPlanMode".into(),
+            summary: Some("抽出协议超时与重试策略".into()),
+            input: Some(json!({ "plan": plan_md })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:16Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "sample-tool-plan-1".into(),
+            tool_name: "ExitPlanMode".into(),
+            is_error: false,
+            output: Some(plan_md.into()),
+            parent_tool_use_id: None,
+        },
+    );
+
+    push(
+        r1,
+        "2026-12-01T10:00:16Z",
+        ThreadEventPayload::SubagentStarted {
+            tool_id: "sample-subagent-t1-explore".into(),
+            name: Some("Explore".into()),
+            prompt: Some("扫描 README.md 与 Cargo.toml，确认新特性说明是否完整。".into()),
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:16Z",
+        ThreadEventPayload::SubagentCompleted {
+            tool_id: "sample-subagent-t1-explore".into(),
+            is_error: false,
+            summary: Some("检查 README 是否需要更新".into()),
+        },
+    );
+
+    let assistant_md_1 = "\
+已核对协议超时配置，将默认超时调整为 `30s` 并补齐重试上限：
+
+```rust
+pub fn build_client() -> Result<Client, ProtocolError> {
+    let mut client = Client::new(ClientConfig::default());
+    client.set_timeout(Duration::from_secs(30)).set_retries(3);
+    Ok(client)
+}
+```
+
+- 已核对 `README.md` 与 `Cargo.toml`，协议单测与静态检查均已通过。";
+
+    push(
+        r1,
+        "2026-12-01T10:00:17Z",
+        ThreadEventPayload::MessageAssistant {
+            text: assistant_md_1.into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:18Z",
+        ThreadEventPayload::CheckpointCreated {
+            checkpoint_id: CheckpointId("cp_sample_1_final".into()),
+            phase: CheckpointPhase::Final,
+            label: Some("协议超时与单测验证完成".into()),
+        },
+    );
+    push(
+        r1,
+        "2026-12-01T10:00:18Z",
+        ThreadEventPayload::RunCompleted {
+            checkpoint_id: Some(CheckpointId("cp_sample_1_final".into())),
+        },
+    );
+
+    // --- Turn 2: Mixed collapsed SummaryGroup + intermediate narration + 8-command expanded SummaryGroup (26s) ---
+    let r2 = "run_sample_2";
+    push(
+        r2,
+        "2026-12-01T10:02:00Z",
+        ThreadEventPayload::MessageUser {
+            text: "执行全量工作区测试与静态检查，确认没有回归".into(),
+        },
+    );
+    push(
+        r2,
+        "2026-12-01T10:02:00Z",
+        ThreadEventPayload::RunStarted {
+            agent_id: Some("claude".into()),
+            instance_id: Some("claude".into()),
+            model_id: Some("claude-sonnet-4-5".into()),
+        },
+    );
+    push(
+        r2,
+        "2026-12-01T10:02:00Z",
+        ThreadEventPayload::CheckpointCreated {
+            checkpoint_id: CheckpointId("cp_sample_2_base".into()),
+            phase: CheckpointPhase::Baseline,
+            label: Some("全量测试前".into()),
+        },
+    );
+
+    // Wave A: Read-only exploration -> folds into SummaryGroup #1 (`已查阅 3 项`), keeping Turn 2
+    // strictly read-only so Turn 2 renders NO `FileSummary` card even when workspace has dirty diff.
+    for (tid, name, summary, fp, out) in [
+        (
+            "sample-v-read-1",
+            "Read",
+            "Cargo.toml",
+            Some("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\", \"apps/desktop\"]",
+        ),
+        (
+            "sample-v-glob-1",
+            "Glob",
+            "crates/pigcode-client/src/**/*.rs",
+            None,
+            "crates/pigcode-client/src/lib.rs\ncrates/pigcode-client/src/timeline.rs",
+        ),
+        (
+            "sample-v-read-2",
+            "Read",
+            "crates/pigcode-client/src/timeline.rs",
+            Some("crates/pigcode-client/src/timeline.rs"),
+            "pub fn group_summaries(work: &[TurnWorkItem]) -> Vec<WorkEntry>",
+        ),
+    ] {
+        push(
+            r2,
+            "2026-12-01T10:02:02Z",
+            ThreadEventPayload::ToolStarted {
+                tool_id: tid.into(),
+                tool_name: name.into(),
+                summary: Some(summary.into()),
+                input: fp.map(|p| json!({ "file_path": p })),
+                parent_tool_use_id: None,
+            },
+        );
+        push(
+            r2,
+            "2026-12-01T10:02:03Z",
+            ThreadEventPayload::ToolCompleted {
+                tool_id: tid.into(),
+                tool_name: name.into(),
+                is_error: false,
+                output: Some(out.into()),
+                parent_tool_use_id: None,
+            },
+        );
+    }
+
+    // Intermediate assistant narration (preserved inside `turn.work`, separates SummaryGroup #1 and #2)
+    push(
+        r2,
+        "2026-12-01T10:02:04Z",
+        ThreadEventPayload::MessageAssistant {
+            text: "已核对工作区成员并补齐时间线投影逻辑，下面分批执行全量测试与静态检查。".into(),
+            parent_tool_use_id: None,
+        },
+    );
+
+    struct SampleWave<'a> {
+        thought: &'a str,
+        cmds: &'a [(&'a str, &'a str, &'a str)],
+    }
+
+    let verify_waves: &[SampleWave<'_>] = &[
+        SampleWave {
+            thought: "第一轮先跑核心协议与客户端状态机单测，确认事件投影与序列化无异常。",
+            cmds: &[
+                (
+                    "sample-v-cmd-1",
+                    "cargo test -p pigcode-protocol",
+                    "test result: ok. 14 passed; 0 failed",
+                ),
+                (
+                    "sample-v-cmd-2",
+                    "cargo test -p pigcode-client",
+                    "test result: ok. 9 passed; 0 failed",
+                ),
+                (
+                    "sample-v-cmd-3",
+                    "cargo test -p pigcode-terminal",
+                    "test result: ok. 6 passed; 0 failed",
+                ),
+            ],
+        },
+        SampleWave {
+            thought: "核心 crate 均已通过，继续验证桌面端 UI 门禁与无头渲染测试。",
+            cmds: &[
+                (
+                    "sample-v-cmd-4",
+                    "cargo test -p pigcode-desktop -- --nocapture",
+                    "test result: ok. 29 passed; 0 failed",
+                ),
+                (
+                    "sample-v-cmd-5",
+                    "cargo clippy -p pigcode-client --all-targets -- -D warnings",
+                    "Finished `dev` profile target(s)",
+                ),
+                (
+                    "sample-v-cmd-6",
+                    "cargo clippy -p pigcode-desktop --all-targets -- -D warnings",
+                    "Finished `dev` profile target(s)",
+                ),
+            ],
+        },
+        SampleWave {
+            thought: "单测与 clippy 全部零警告，最后核对工作区改动清单与分支状态。",
+            cmds: &[
+                (
+                    "sample-v-cmd-7",
+                    "git status --short",
+                    " M crates/pigcode-client/src/timeline.rs\n M apps/desktop/src/ui/transcript.rs",
+                ),
+                (
+                    "sample-v-cmd-8",
+                    "git diff --stat",
+                    " 2 files changed, 412 insertions(+), 108 deletions(-)",
+                ),
+            ],
+        },
+    ];
+
+    for wave in verify_waves {
+        push(
+            r2,
+            "2026-12-01T10:02:06Z",
+            ThreadEventPayload::Reasoning {
+                text: wave.thought.into(),
+                parent_tool_use_id: None,
+            },
+        );
+        for (tid, cmd, out) in wave.cmds {
+            push(
+                r2,
+                "2026-12-01T10:02:10Z",
+                ThreadEventPayload::ToolStarted {
+                    tool_id: (*tid).into(),
+                    tool_name: "Bash".into(),
+                    summary: Some((*cmd).into()),
+                    input: Some(json!({ "command": *cmd })),
+                    parent_tool_use_id: None,
+                },
+            );
+            push(
+                r2,
+                "2026-12-01T10:02:14Z",
+                ThreadEventPayload::ToolCompleted {
+                    tool_id: (*tid).into(),
+                    tool_name: "Bash".into(),
+                    is_error: false,
+                    output: Some((*out).into()),
+                    parent_tool_use_id: None,
+                },
+            );
+        }
+    }
+
+    // Subagent invocation (`Explore`) matching Electron `timeline-work-middle-light.png`
+    push(
+        r2,
+        "2026-12-01T10:02:22Z",
+        ThreadEventPayload::SubagentStarted {
+            tool_id: "sample-subagent-explore-1".into(),
+            name: Some("Explore".into()),
+            prompt: Some("扫描 README.md 与 Cargo.toml，确认新特性说明是否完整。".into()),
+        },
+    );
+    push(
+        r2,
+        "2026-12-01T10:02:24Z",
+        ThreadEventPayload::SubagentCompleted {
+            tool_id: "sample-subagent-explore-1".into(),
+            is_error: false,
+            summary: Some("检查 README 是否需要更新".into()),
+        },
+    );
+
+    let assistant_md_2 = "\
+完成了，格式化与校验逻辑已抽到 `crates/pigcode-client/src/timeline.rs`，以下是本次变更评审摘要：
+
+## 改动
+
+| 改动 | 判断 |
+| --- | --- |
+| `membership-gate.tsx` + 两个测试 | 登录页/会员门视觉重做：去装饰、放大 logo 与主操作按钮，并补充边界单测 |
+| 删除 `docs/verification/2026-09-11-ask-tool/*`（14 个证据文件） | 与项目「证据留存」的惯例相反，建议确认是否需要回迁到归档目录后再合并 |
+| 删除根目录 3 个 `.node` 产物 | 平台子包 `cursor-runtime-native-<platform>` 已有独立构建产物，清理根目录残留合理 |
+| `.omc/*`、`.cursor/rules/pigcursor-workflow.mdc`、`.zcodeignore` | 本地工具状态与工作流规则，是否入库需按团队约定处理并同步更新忽略规则 |
+
+```rust
+pub fn format_summary(count: usize) -> String {
+    format!(\"已核对 {count} 项检查，全量工作区零回归\")
+}
+```
+
+- [x] `clippy --all-targets -- -D warnings` 通过
+- [x] 全量工作区 42 条测试全部通过
+- [ ] README 的用法说明留到下一步
+
+> 排版基于 `opencode-rune` 原生 Rune/Parley 指标（14/22.4 正文、13/20 表格与代码块），窄屏下自动折行无右侧截断。";
+
+    push(
+        r2,
+        "2026-12-01T10:02:25Z",
+        ThreadEventPayload::MessageAssistant {
+            text: assistant_md_2.into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        r2,
+        "2026-12-01T10:02:26Z",
+        ThreadEventPayload::CheckpointCreated {
+            checkpoint_id: CheckpointId("cp_sample_2_final".into()),
+            phase: CheckpointPhase::Final,
+            label: Some("全量检查通过".into()),
+        },
+    );
+    push(
+        r2,
+        "2026-12-01T10:02:26Z",
+        ThreadEventPayload::RunCompleted {
+            checkpoint_id: Some(CheckpointId("cp_sample_2_final".into())),
+        },
+    );
+
+    tl
+}
+
+// ---------------------------------------------------------------------------
+// Layer 1: ProjectedTurn + WorkHeader + Final Answer + Notices + Status
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn append_projected_turn(
+    mut column: El,
+    scope: &str,
+    is_first_turn: bool,
+    turn: &ProjectedTurn,
+    timestamp_label: String,
+    nav_items: &mut Vec<TurnNavItem>,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let has_user = turn.user_text.is_some();
+
+    // 1. User prompt bubble mounted DIRECTLY under `thread-transcript-column` (NEVER wrapped inside
+    //    `turn-{key}`), adopting `u-local-{id}` when matched to an optimistic send so its full
+    //    Rune `NodeId` and `bubble.local` remain 100% invariant across `PendingThread` ->
+    //    `ThreadCreated` -> `MessageUser` -> `RunStarted` mid-flight poll echoes.
+    if let Some(body) = turn.user_text.as_deref() {
+        let matched_local_id = turn.user_seq.and_then(|seq| {
+            state
+                .pending_live_sends
+                .iter()
+                .find(|o| o.thread_id.as_deref() == Some(scope) && o.matched_seq == Some(seq))
+                .map(|o| o.id)
+        });
+        let user_key = match (matched_local_id, turn.user_seq) {
+            (Some(local_id), _) => format!("u-local-{local_id}"),
+            (None, Some(seq)) => format!("turn-user-{seq}"),
+            (None, None) => format!("turn-user-{}", turn.key),
+        };
+        let assistant_preview = turn
+            .answer
+            .as_ref()
+            .map(|a| plain_preview(&a.text))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if !turn.status.is_ended() {
+                    "正在回复…".into()
+                } else {
+                    "暂无回复".into()
+                }
+            });
+        let nav_idx = nav_items.len();
+        nav_items.push(TurnNavItem {
+            scope: scope.to_owned(),
+            turn_key: turn.key.clone(),
+            user_key: user_key.clone(),
+            user_prompt: body.to_owned(),
+            assistant_preview,
+        });
+        let pt = if is_first_turn { 12.0 } else { 32.0 };
+        let baseline_cp = turn
+            .checkpoints
+            .iter()
+            .find(|cp| cp.phase == CheckpointPhase::Baseline)
+            .or_else(|| turn.checkpoints.first())
+            .map(|cp| cp.checkpoint_id.0.clone());
+        column = column.child(render_user_turn(
+            user_key,
+            Some(nav_idx),
+            body,
+            &[],
+            pt,
+            timestamp_label,
+            baseline_cp,
+            state,
+            t,
+        ));
+    }
+
+    // 2..8. Assistant work, notices, final answer, error/status, file summary, and turn actions.
+    // Positioned as a sibling directly after the user bubble with crisp 20pt breathing room
+    // (`timeline.css` `.turn { gap: 20px }` & `opencode-rune` `rhythm::M = 20pt`).
+    let mut turn_col = col()
+        .key(format!("turn-{}", turn.key))
+        .w_full()
+        .min_w(0.0)
+        .pt(if has_user { 20.0 } else { 0.0 })
+        .pb(16.0)
+        .gap(20.0);
+    let mut has_body = false;
+
+    // 2. Layer 1: Outer `WorkHeader` + Layer 2: `WorkList` (direct children of `.turn`, `gap: 20px`)
+    if !turn.work.is_empty() {
+        has_body = true;
+        let forced = turn.is_work_forced_open();
+        let can_toggle = turn.can_toggle_work();
+        let w_key = work_block_key(scope, &turn.key);
+        let work_open = if forced {
+            true
+        } else {
+            state.is_transcript_block_expanded(&w_key, false)
+        };
+
+        let mut work_section = col()
+            .key(format!("turn-work-{}", turn.key))
+            .w_full()
+            .min_w(0.0)
+            .gap(20.0);
+
+        if turn.status.is_ended() {
+            work_section = work_section.child(render_work_header(
+                turn,
+                &w_key,
+                can_toggle,
+                work_open,
+                t,
+            ));
+        }
+
+        if work_open {
+            work_section = work_section.child(render_work_list(scope, turn, state, t));
+        }
+
+        turn_col = turn_col.child(work_section);
+    }
+
+    // 3. Notices (always outside `work` so they stay visible when work is collapsed)
+    for notice in &turn.notices {
+        has_body = true;
+        turn_col = turn_col.child(render_notice_banner(
+            format!("turn-notice-{}-{}", turn.key, notice.key),
+            notice.level,
+            &notice.message,
+            t,
+        ));
+    }
+
+    // 4. Final assistant answer (rendered outside `work`, always visible even when work collapses)
+    if let Some(answer) = &turn.answer {
+        has_body = true;
+        let md_key = format!("turn-answer-{}", turn.key);
+        turn_col = turn_col.child(render_assistant_message(
+            md_key,
+            &answer.text,
+            answer.streaming,
+            state,
+            t,
+        ));
+    }
+
+    // 5. Turn error / interrupted banners (outside `work`)
+    if let Some(err) = turn.error.as_deref() {
+        has_body = true;
+        turn_col = turn_col.child(render_error_banner(
+            format!("turn-error-{}", turn.key),
+            err,
+            t,
+        ));
+    } else if turn.status == TurnStatus::Interrupted {
+        has_body = true;
+        turn_col = turn_col.child(render_interrupted_banner(
+            format!("turn-interrupted-{}", turn.key),
+            turn.interrupted_reason.as_deref(),
+            t,
+        ));
+    }
+
+    // 6. Quiet running/queued status line when turn is active and not waiting for approval/question
+    let has_streaming_answer = turn
+        .answer
+        .as_ref()
+        .is_some_and(|a| !a.text.trim().is_empty());
+    if matches!(turn.status, TurnStatus::Queued | TurnStatus::Running) && !has_streaming_answer {
+        has_body = true;
+        let elapsed = active_turn_elapsed_secs(turn.started_at.as_deref());
+        turn_col = turn_col.child(render_active_turn_status(turn.status, elapsed, t));
+    }
+
+    // 7. Accurate per-turn `FileSummary` card (`改了 N 个文件 +a -d`, matches `file-summary.tsx`):
+    //    Prefers cached immutable `TurnCheckpointDiff` for `(baseline, final)` if loaded (rendering
+    //    nothing when 0 files changed), else falls back to `turn.files` extracted from this turn's
+    //    completed `FileWrite` tools (rendering nothing on read-only turns).
+    if turn.status.is_ended()
+        && let Some(summary_el) = render_accurate_turn_file_summary(scope, turn, state, t)
+    {
+        has_body = true;
+        turn_col = turn_col.child(summary_el);
+    }
+
+    // 8. TurnActions tucked directly below the turn (Copy icon + optional Checkpoint icon —
+    //    matches `turn-actions.tsx` & `timeline.css` `.turn-actions { margin-top: -12px }`)
+    if turn.status.is_ended()
+        && let Some(answer) = &turn.answer
+        && !answer.streaming
+        && !answer.text.trim().is_empty()
+    {
+        has_body = true;
+        turn_col = turn_col.child(render_turn_actions(
+            format!("turn-answer-{}", turn.key),
+            &answer.text,
+            !turn.checkpoints.is_empty(),
+            state,
+            t,
+        ));
+    }
+
+    if has_body {
+        column = column.child(turn_col);
+    }
+    column
+}
+
+fn format_work_header_label(turn: &ProjectedTurn) -> String {
+    if turn.status == TurnStatus::Interrupted {
+        return "已停止".into();
+    }
+    match turn.elapsed_secs() {
+        Some(0) => "用时不到 1 秒".into(),
+        Some(secs) if secs < 60 => format!("用时 {secs} 秒"),
+        Some(secs) => {
+            let mins = secs / 60;
+            let rem = secs % 60;
+            if rem == 0 {
+                format!("用时 {mins} 分")
+            } else {
+                format!("用时 {mins} 分 {rem} 秒")
+            }
+        }
+        None => "已处理".into(),
+    }
+}
+
+/// Layer 1 `WorkHeader` matched to `pigcode-electron` `.work-head` & `opencode-rune`:
+/// quiet hover-darken-only text + chevron (zero box hover fill) over a full-width `1px` hairline.
+fn render_work_header(
+    turn: &ProjectedTurn,
+    block_key: &str,
+    can_toggle: bool,
+    open: bool,
+    t: &PigcodeTheme,
+) -> El {
+    let label = format_work_header_label(turn);
+    let inner = if !can_toggle {
+        row()
+            .center_y()
+            .child(text(label).font(t.ty_cv_ui).color(t.cv_subtle))
+    } else {
+        let chevron = if open {
+            &icons::CHEVRON_DOWN
+        } else {
+            &icons::CHEVRON_RIGHT
+        };
+        let toggle_block_key = block_key.to_owned();
+        let a11y_label = if open {
+            format!("收起处理过程（{label}）")
+        } else {
+            format!("展开处理过程（{label}）")
+        };
+
+        row()
+            .key(format!("work-toggle-{}", turn.key))
+            .role("button")
+            .label(a11y_label)
+            .gap(8.0)
+            .center_y()
+            .cursor(t.interactive_cursor())
+            .hover_group_pointer()
+            .on_press(move |s: &mut DesktopState| {
+                s.toggle_transcript_block(&toggle_block_key, false);
+            })
+            .child(
+                text(label)
+                    .font(t.ty_cv_ui)
+                    .color(t.cv_subtle)
+                    .group_color(t.text_primary),
+            )
+            .child(
+                icon(chevron, 13.0)
+                    .color(t.cv_subtlest)
+                    .group_color(t.text_primary),
+            )
+    };
+
+    col()
+        .key(format!("work-header-{}", turn.key))
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(row().w_full().center_y().child(inner))
+        .child(el().w_full().h(1.0).fill(t.cv_hairline).a11y_hidden())
+}
+
+fn active_turn_elapsed_secs(started_at: Option<&str>) -> Option<u64> {
+    let raw = started_at.filter(|s| !s.trim().is_empty())?;
+    let started = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
+    let secs = (Utc::now() - started).num_seconds();
+    (0..=86_400).contains(&secs).then_some(secs as u64)
+}
+
+fn format_running_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} 秒")
+    } else {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins} 分")
+        } else {
+            format!("{mins} 分 {rem} 秒")
+        }
+    }
+}
+
+/// 3×3 dot-matrix active indicator matching `pigcode-electron/packages/ui-primitives/src/styles/indicators.css`
+/// (8-frame wandering pulse cycle; static 3rd frame under `reduce_motion`).
+fn render_dot_matrix(t: &PigcodeTheme) -> El {
+    const STATIC_ON: [bool; 9] = [true, true, false, true, true, false, false, false, true];
+    const DELAYS: [f64; 9] = [0.175, 0.525, 0.875, 0.0, 0.35, 0.70, 1.05, 0.175, 0.525];
+
+    let mut grid = col()
+        .key("live-dot-matrix")
+        .size(11.0, 11.0)
+        .justify_between()
+        .a11y_hidden();
+
+    for r in 0..3 {
+        let mut row_el = row().w_full().justify_between();
+        for c in 0..3 {
+            let idx = r * 3 + c;
+            let mut dot = el()
+                .key(format!("dm-{idx}"))
+                .size(2.5, 2.5)
+                .radius(1.25)
+                .fill(t.cv_subtle);
+            if t.reduce_motion {
+                dot = dot.opacity(if STATIC_ON[idx] { 1.0 } else { 0.12 });
+            } else {
+                dot = dot.looping(LoopSpec::opacity(1.4, DELAYS[idx], 0.12, 1.0));
+            }
+            row_el = row_el.child(dot);
+        }
+        grid = grid.child(row_el);
+    }
+
+    el().size(15.0, 15.0).center().child(grid)
+}
+
+fn render_active_turn_status(
+    status: TurnStatus,
+    elapsed_secs: Option<u64>,
+    t: &PigcodeTheme,
+) -> El {
+    let label = match status {
+        TurnStatus::Queued => "排队中",
+        _ => "工作中",
+    };
+    let mut line = row()
+        .key("live-running-indicator")
+        .gap(8.0)
+        .center_y()
+        .child(render_dot_matrix(t))
+        .child(render_shimmer_text(
+            "live-running-label",
+            label,
+            t.ty_cv_ui,
+            t.cv_subtlest,
+            t.text_primary,
+            t,
+        ));
+    if let Some(secs) = elapsed_secs {
+        line = line.child(
+            text(format_running_duration(secs))
+                .key("live-running-time")
+                .font(t.ty_cv_mono_sm)
+                .color(t.cv_subtlest),
+        );
+    }
+    line
+}
+
+fn render_turn_actions(
+    md_key: String,
+    body: &str,
+    show_checkpoint_jump: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let copy_key = format!("copy-{md_key}");
+    let copied = state.is_copied_feedback_active(&copy_key);
+    let body_owned = body.to_owned();
+    let copy_btn_key = format!("{md_key}-copy-btn");
+    let force_copy_help = state.force_tooltip_key.as_deref() == Some(copy_btn_key.as_str());
+
+    let mut copy_btn = el()
+        .key(copy_btn_key)
+        .role("button")
+        .label("复制回答")
+        .help(if copied { "已复制" } else { "复制回答" })
+        .help_above()
+        .size(24.0, 24.0)
+        .center()
+        .radius(6.0)
+        .cursor(t.interactive_cursor())
+        .hover(t.hover)
+        .press(t.selected)
+        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+            tx.copy(&body_owned);
+            s.mark_copied(copy_key.clone(), "已复制回答");
+        })
+        .child(
+            icon(if copied { &icons::CHECK } else { &icons::COPY }, 12.5).color(if copied {
+                t.cv_added
+            } else {
+                t.cv_subtle
+            }),
+        );
+    if force_copy_help {
+        copy_btn = copy_btn.help_open(true);
+    }
+
+    let mut actions = row()
+        .key(format!("{md_key}-actions"))
+        .w_full()
+        .mt(-12.0)
+        .gap(4.0)
+        .center_y()
+        .child(copy_btn);
+
+    if show_checkpoint_jump {
+        let cp_btn_key = format!("{md_key}-cp-btn");
+        let force_cp_help = state.force_tooltip_key.as_deref() == Some(cp_btn_key.as_str());
+        let mut cp_btn = el()
+            .key(cp_btn_key)
+            .role("button")
+            .label("查看检查点")
+            .help("查看检查点")
+            .help_above()
+            .size(24.0, 24.0)
+            .center()
+            .radius(6.0)
+            .cursor(t.interactive_cursor())
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(|s: &mut DesktopState| {
+                open_checkpoints_tab(s);
+            })
+            .child(icon(&icons::CLOCK, 12.5).color(t.cv_subtle));
+        if force_cp_help {
+            cp_btn = cp_btn.help_open(true);
+        }
+        actions = actions.child(cp_btn);
+    }
+
+    actions
+}
+
+/// Renders a turn's `FileSummary` strictly from this turn's immutable `(baseline, final)`
+/// checkpoint diff (when cached) or this turn's completed `FileWrite` tools (`turn.files`).
+/// Returns `None` for read-only turns or 0-file diffs (never leaks unrelated repo dirty files).
+fn render_accurate_turn_file_summary(
+    scope: &str,
+    turn: &ProjectedTurn,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> Option<El> {
+    let cp_pair = turn
+        .checkpoint_pair()
+        .map(|(a, b)| (a.0.clone(), b.0.clone()));
+    if let Some(pair) = &cp_pair
+        && let Some(cached) = state.turn_checkpoint_diffs.get(pair)
+    {
+        if cached.files.is_empty() {
+            return None;
+        }
+        return Some(render_file_summary_card(
+            format!("turn-files-{}", turn.key),
+            format!("files:{scope}:{}", turn.key),
+            Some(pair.clone()),
+            cached.files.len(),
+            cached.added,
+            cached.removed,
+            &cached.files,
+            state,
+            t,
+        ));
+    }
+
+    if turn.files.is_empty() {
+        return None;
+    }
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+    let entries: Vec<(String, usize, usize)> = turn
+        .files
+        .iter()
+        .map(|f| {
+            total_added += f.added;
+            total_removed += f.removed;
+            (f.path.clone(), f.added, f.removed)
+        })
+        .collect();
+    Some(render_file_summary_card(
+        format!("turn-files-{}", turn.key),
+        format!("files:{scope}:{}", turn.key),
+        cp_pair,
+        entries.len(),
+        total_added,
+        total_removed,
+        &entries,
+        state,
+        t,
+    ))
+}
+
+/// Expandable `FileSummary` card matched 1:1 to `pigcode-electron` `file-summary.tsx` & `file-summary.css`:
+/// `height: 40px`, `border-radius: 12px`, `border: 1px solid var(--cv-border)`, `background: var(--cv-card)`,
+/// leading chevron + `15px` medium `"改了 N 个文件"` + adjacent `+a -d`; expanding lists per-file rows
+/// with filename, relative parent path, `+a -d`, and a `"审查"` button opening the Diff tab.
+#[allow(clippy::too_many_arguments)]
+fn render_file_summary_card(
+    card_key: String,
+    block_key: String,
+    turn_cp_pair: Option<(String, String)>,
+    diff_count: usize,
+    diff_added: usize,
+    diff_removed: usize,
+    entries: &[(String, usize, usize)],
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let can_expand = !entries.is_empty();
+    let expanded = can_expand && state.is_transcript_block_expanded(&block_key, false);
+    let chev = if expanded {
+        &icons::CHEVRON_DOWN
+    } else {
+        &icons::CHEVRON_RIGHT
+    };
+    let toggle_key = block_key.clone();
+    let head_pair = turn_cp_pair.clone();
+
+    let mut head = row()
+        .key(format!("{card_key}-head"))
+        .role("button")
+        .w_full()
+        .h(40.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .cursor(t.interactive_cursor())
+        .hover(t.hover)
+        .press(t.selected)
+        .on_press(move |s: &mut DesktopState| {
+            if can_expand {
+                s.toggle_transcript_block(&toggle_key, false);
+            } else {
+                s.open_diff_for_turn_or_session(head_pair.clone());
+            }
+        })
+        .child(icon(chev, 12.0).color(t.cv_subtlest))
+        .child(
+            text(format!("改了 {diff_count} 个文件"))
+                .font(t.ty_cv_ui_medium)
+                .color(t.text_primary),
+        );
+
+    if diff_added > 0 || diff_removed > 0 {
+        head = head.child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(format!("+{diff_added}"))
+                        .font(t.ty_cv_ui)
+                        .color(t.cv_added),
+                )
+                .child(
+                    text(format!("-{diff_removed}"))
+                        .font(t.ty_cv_ui)
+                        .color(t.cv_removed),
+                ),
+        );
+    }
+
+    let mut card = col()
+        .key(card_key)
+        .w_full()
+        .min_w(0.0)
+        .radius(12.0)
+        .fill(t.elevated_bg)
+        .border(1.0, t.hairline)
+        .clip_rounded(12.0)
+        .child(head);
+
+    if expanded {
+        let mut list = col().w_full().min_w(0.0);
+        for (idx, (path, add, rem)) in entries.iter().enumerate() {
+            if idx > 0 {
+                list = list.child(el().w_full().h(1.0).fill(t.cv_hairline).a11y_hidden());
+            }
+            let (name, parent) = split_file_path(path);
+            let fp_open = path.clone();
+            let row_pair = turn_cp_pair.clone();
+            let review_pair = turn_cp_pair.clone();
+            let mut file_btn = row()
+                .role("button")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .px(4.0)
+                .py(2.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .on_press(move |s: &mut DesktopState| {
+                    s.open_diff_for_turn_or_session(row_pair.clone());
+                })
+                .child(icon(&icons::FILE, 15.0).color(t.cv_file_fg))
+                .child(
+                    text(name.to_owned())
+                        .font(t.ty_cv_ui_medium)
+                        .color(t.text_primary)
+                        .truncate(),
+                );
+            if let Some(dir) = parent {
+                file_btn = file_btn.child(
+                    text(dir.to_owned())
+                        .font(t.ty_cv_ui)
+                        .color(t.cv_subtlest)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                );
+            }
+            if *add > 0 || *rem > 0 {
+                file_btn = file_btn.child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .children((*add > 0).then(|| {
+                            text(format!("+{add}"))
+                                .font(t.ty_cv_diff_count)
+                                .color(t.cv_added)
+                        }))
+                        .children((*rem > 0).then(|| {
+                            text(format!("-{rem}"))
+                                .font(t.ty_cv_diff_count)
+                                .color(t.cv_removed)
+                        })),
+                );
+            }
+
+            let review_btn = el()
+                .role("button")
+                .h(28.0)
+                .px(8.0)
+                .radius(8.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .fill(t.elevated_bg)
+                .border(1.0, t.hairline)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(move |s: &mut DesktopState| {
+                    s.open_diff_for_turn_or_session(review_pair.clone());
+                })
+                .child(text("审查").font(t.ty_cv_sm).color(t.text_primary));
+
+            let open_btn = el()
+                .role("button")
+                .label(format!("打开文件 {path}"))
+                .help("在工作台打开")
+                .help_above()
+                .size(28.0, 28.0)
+                .radius(8.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(move |s: &mut DesktopState| {
+                    s.open_workspace_file_from_trace(&fp_open);
+                })
+                .child(icon(&icons::EXTERNAL_LINK, 12.5).color(t.cv_subtle));
+
+            list = list.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .fill(t.content_bg.alpha(0.55))
+                    .child(file_btn)
+                    .child(review_btn)
+                    .child(open_btn),
+            );
+        }
+        card = card
+            .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden())
+            .child(list);
+    }
+
+    card
+}
+
+fn split_file_path(path: &str) -> (&str, Option<&str>) {
+    match path.rsplit_once('/') {
+        Some((dir, name)) if !name.is_empty() => (name, (!dir.is_empty()).then_some(dir)),
+        _ => (path, None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2: WorkList + SummaryGroup
+// ---------------------------------------------------------------------------
+
+fn render_work_list(
+    scope: &str,
+    turn: &ProjectedTurn,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let entries = turn.grouped_work();
+    let is_turn_active = !turn.status.is_ended();
+    let has_streaming_answer = turn
+        .answer
+        .as_ref()
+        .is_some_and(|a| !a.text.trim().is_empty());
+
+    // Exact `pigcode-electron` `.turn-work { gap: 16px }`
+    let mut list = col()
+        .key(format!("work-list-{}", turn.key))
+        .w_full()
+        .min_w(0.0)
+        .gap(16.0);
+
+    for (entry_idx, entry) in entries.iter().enumerate() {
+        let is_tail = is_turn_active && !has_streaming_answer && entry_idx + 1 == entries.len();
+        match entry {
+            WorkEntry::SummaryGroup { key, items } => {
+                list = list.child(render_summary_group(
+                    scope, &turn.key, key, items, is_tail, state, t,
+                ));
+            }
+            WorkEntry::Item(item) => {
+                list = list.child(render_standalone_work_item(
+                    scope, &turn.key, item, state, t,
+                ));
+            }
+        }
+    }
+
+    list
+}
+
+fn render_standalone_work_item(
+    scope: &str,
+    turn_key: &str,
+    item: &TurnWorkItem,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    match item {
+        // Intermediate formal assistant output acts as a clear visual divider between tool groups
+        // (matching `opencode-rune` `rhythm::M = 20pt` prose-to-activity breathing room).
+        TurnWorkItem::Message { key, text: body, .. } => el()
+            .key(format!("turn-msg-divider-{turn_key}-{key}"))
+            .w_full()
+            .min_w(0.0)
+            .py(4.0)
+            .child(render_assistant_message(
+                format!("turn-msg-{turn_key}-{key}"),
+                body,
+                false,
+                state,
+                t,
+            )),
+        TurnWorkItem::Reasoning {
+            key,
+            text: thought,
+            streaming,
+            ..
+        } => {
+            let block_key = reasoning_block_key(scope, turn_key, key);
+            let toggle_key = format!("reasoning-toggle-{turn_key}-{key}");
+            let label = if *streaming { "正在思考" } else { "思考" };
+            render_reasoning_block(
+                format!("reasoning-{turn_key}-{key}"),
+                &block_key,
+                toggle_key,
+                label,
+                thought,
+                *streaming,
+                true,
+                state,
+                t,
+            )
+        }
+        TurnWorkItem::Tool { tool, .. } => render_tool_item(scope, tool, true, state, t),
+        TurnWorkItem::Subagent { subagent, .. } => render_subagent_block(scope, subagent, state, t),
+        TurnWorkItem::Question { question, .. } => render_question_block(question, t),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_summary_group(
+    scope: &str,
+    turn_key: &str,
+    group_key: &str,
+    items: &[TurnWorkItem],
+    is_tail: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let block_key = summary_block_key(scope, turn_key, group_key);
+    let expanded = state.is_transcript_block_expanded(&block_key, false);
+    let toggle_block_key = block_key.clone();
+
+    let any_error = items.iter().any(|item| {
+        matches!(
+            item,
+            TurnWorkItem::Tool { tool, .. } if tool.status == ToolStatus::Error
+        )
+    });
+
+    let live_preview = is_tail && !expanded;
+    let chevron = if expanded {
+        &icons::CHEVRON_DOWN
+    } else {
+        &icons::CHEVRON_RIGHT
+    };
+
+    // Quiet hover-darken-only trigger (no gray hover box fill; foreground deepens to `text_primary`).
+    let toggle = if live_preview {
+        let snap = build_live_tail_snapshot(items);
+        let a11y_label = if snap.detail.is_empty() {
+            format!("展开{}", snap.verb)
+        } else {
+            format!("展开{} {}", snap.verb, snap.detail)
+        };
+        let roll_key = format!("summary-roll:{scope}:{turn_key}:{group_key}");
+        let roll = state
+            .transcript_motion
+            .sync_preview_roll(&roll_key, snap, t.reduce_motion);
+        // Use the full remaining row width right up to the trailing chevron in both centered
+        // (696px) and full-width modes (deducting only icon + `正在思考` + gaps + chevron ~92px).
+        let max_marquee_w = marquee_max_width(state);
+        let pad = 4.0;
+        let out_layer = {
+            let mut out = el()
+                .key("preview-out")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .h(24.0)
+                .live_offset(roll.out_offset)
+                .live_opacity(roll.out_opacity)
+                .a11y_hidden();
+            if let Some(prev) = &roll.outgoing {
+                out = out.child(render_summary_preview_line(
+                    &format!("summary-out-{turn_key}-{group_key}"),
+                    prev,
+                    false,
+                    max_marquee_w,
+                    state,
+                    t,
+                ));
+            }
+            out
+        };
+        let in_layer = el()
+            .key("preview-in")
+            .pin(Some(0.0), Some(0.0), Some(0.0), None)
+            .h(24.0)
+            .live_offset(roll.in_offset)
+            .live_opacity(roll.in_opacity)
+            .child(render_summary_preview_line(
+                &format!("summary-in-{turn_key}-{group_key}"),
+                &roll.current,
+                true,
+                max_marquee_w,
+                state,
+                t,
+            ));
+        let roll_viewport = el()
+            .key(format!("summary-tail-slot-{turn_key}-{group_key}"))
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(24.0 + 2.0 * pad)
+            .py(pad)
+            .mt(-pad)
+            .mb(-pad)
+            .clip_fade(0.0, pad, 0.0, pad)
+            .child(
+                el().key(format!("summary-roll-stage-{turn_key}-{group_key}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .h(24.0)
+                    .child(out_layer)
+                    .child(in_layer),
+            );
+
+        row()
+            .key(format!("summary-toggle-{turn_key}-{group_key}"))
+            .role("button")
+            .label(a11y_label)
+            .w_full()
+            .min_h(24.0)
+            .gap(8.0)
+            .center_y()
+            .cursor(t.interactive_cursor())
+            .hover_group_pointer()
+            .on_press(move |s: &mut DesktopState| {
+                s.toggle_transcript_block(&toggle_block_key, false);
+            })
+            .child(roll_viewport)
+            .child(
+                icon(chevron, 12.0)
+                    .color(t.cv_subtlest)
+                    .group_color(t.text_primary)
+                    .group_opacity(0.0, 1.0),
+            )
+    } else {
+        let counts = summary_counts(items);
+        let icon_kind = summary_icon_kind(items);
+        let lead_icon = summary_group_icon(icon_kind);
+        let label_text = format_summary_group_label(&counts, is_tail, expanded);
+        let icon_color = if any_error { t.danger } else { t.cv_subtle };
+        let text_color = if any_error { t.danger } else { t.cv_subtle };
+
+        let mut lead_glyph = icon(lead_icon, 14.5).color(icon_color);
+        if !any_error {
+            lead_glyph = lead_glyph.group_color(t.text_primary);
+        }
+        let mut lbl = text(label_text.clone())
+            .font(t.ty_cv_ui)
+            .color(text_color)
+            .truncate()
+            .shrink()
+            .min_w(0.0);
+        if !any_error {
+            lbl = lbl.group_color(t.text_primary);
+        }
+
+        row()
+            .key(format!("summary-toggle-{turn_key}-{group_key}"))
+            .role("button")
+            .label(if expanded {
+                format!("收起{label_text}")
+            } else {
+                format!("展开{label_text}")
+            })
+            .min_h(24.0)
+            .gap(8.0)
+            .center_y()
+            .cursor(t.interactive_cursor())
+            .hover_group_pointer()
+            .on_press(move |s: &mut DesktopState| {
+                s.toggle_transcript_block(&toggle_block_key, false);
+            })
+            .child(lead_glyph)
+            .child(lbl)
+            .child(
+                icon(chevron, 12.0)
+                    .color(t.cv_subtlest)
+                    .group_color(t.text_primary),
+            )
+    };
+
+    let mut container = col()
+        .key(format!("summary-group-{turn_key}-{group_key}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(row().w_full().min_w(0.0).center_y().child(toggle));
+
+    if !expanded {
+        return container;
+    }
+
+    // Expanded inner trace following `opencode-rune` nested rail (`crates/opencode-ui/src/style.rs`:
+    // 1px vertical rail 2pt in, content 14pt in, `gap: 10px`, `scroll_edge_fade(24.0)`).
+    // All collapsible items inside `SummaryGroup` (Reasoning, Shell, Tools) default-collapse
+    // cleanly so expanding a group presents a scannable trace list; clicking any row expands it.
+    let mut inner_col = col()
+        .key(format!("summary-scroll-{turn_key}-{group_key}"))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .max_h(SUMMARY_GROUP_MAX_H)
+        .gap(10.0)
+        .scroll(ScrollSpec {
+            stick_bottom: is_tail,
+        })
+        .scroll_edge_fade(24.0);
+
+    for item in items {
+        match item {
+            TurnWorkItem::Reasoning {
+                key,
+                text: thought,
+                streaming,
+                ..
+            } => {
+                if !thought.trim().is_empty() {
+                    inner_col = inner_col.child(render_inline_group_reasoning(
+                        scope,
+                        turn_key,
+                        key,
+                        thought,
+                        *streaming,
+                        state,
+                        t,
+                    ));
+                }
+            }
+            TurnWorkItem::Tool { tool, .. } => {
+                inner_col = inner_col.child(render_tool_item(scope, tool, false, state, t));
+            }
+            _ => {}
+        }
+    }
+
+    container = container.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .pl(2.0)
+            .gap(11.0)
+            .items_stretch()
+            .child(el().w(1.0).fill(t.hairline).a11y_hidden())
+            .child(inner_col),
+    );
+    container
+}
+
+/// Renders thinking/reasoning inline inside an expanded `SummaryGroup`:
+/// - **Default collapsed (`default_open = false`)** with a `13px` (`t.ty_cv_ui`) header matching
+///   sibling tool rows (`🧠 思考 · <heading or first-line snippet> >`), instant hover darkening.
+/// - **Expanded body** renders as muted Markdown via [`PigcodeTheme::thought_markdown_style`]
+///   (`13/20` in `cv_subtle`) wrapped in the `opencode-rune` second-level `14px` interactive
+///   nested rail (brightens on hover and collapses the thought on click).
+fn render_inline_group_reasoning(
+    scope: &str,
+    turn_key: &str,
+    item_key: &str,
+    thought: &str,
+    streaming: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let block_key = reasoning_block_key(scope, turn_key, item_key);
+    let expanded = state.is_transcript_block_expanded(&block_key, false);
+    let toggle_block_key = block_key.clone();
+    let rail_block_key = block_key.clone();
+    let root_key = format!("group-reasoning-{turn_key}-{item_key}");
+    let toggle_key = format!("group-reasoning-toggle-{turn_key}-{item_key}");
+    let tag = if streaming { "正在思考" } else { "思考" };
+    let chevron = if expanded {
+        &icons::CHEVRON_DOWN
+    } else {
+        &icons::CHEVRON_RIGHT
+    };
+
+    let heading_preview = (!expanded)
+        .then(|| extract_reasoning_heading(thought))
+        .flatten();
+
+    let label_el = if streaming {
+        render_shimmer_text(
+            format!("{root_key}-shimmer"),
+            tag,
+            t.ty_cv_ui,
+            t.cv_subtlest,
+            t.text_primary,
+            t,
+        )
+    } else {
+        text(tag)
+            .font(t.ty_cv_ui)
+            .color(t.cv_subtlest)
+            .group_color(t.text_primary)
+    };
+
+    let mut header = row()
+        .key(toggle_key)
+        .role("button")
+        .label(if expanded { "收起思考" } else { "展开思考" })
+        .shrink()
+        .min_w(0.0)
+        .min_h(22.0)
+        .gap(6.0)
+        .center_y()
+        .cursor(t.interactive_cursor())
+        .hover_group_pointer()
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
+        .on_press(move |s: &mut DesktopState| {
+            s.toggle_transcript_block(&toggle_block_key, false);
+        })
+        .child(
+            icon(&icons::BRAIN, 13.5)
+                .color(t.cv_subtlest)
+                .group_color(t.text_primary),
+        )
+        .child(label_el);
+
+    if let Some(h) = heading_preview {
+        header = header.child(
+            text(format!("· {h}"))
+                .font(t.ty_cv_ui)
+                .color(t.cv_subtle)
+                .group_color(t.text_primary)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    }
+
+    header = header.child(
+        icon(chevron, 12.0)
+            .color(t.cv_subtlest)
+            .group_color(t.text_primary),
+    );
+
+    let mut block = col()
+        .key(root_key.clone())
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(row().w_full().min_w(0.0).center_y().child(header));
+
+    if expanded {
+        let body = render_thought_markdown(
+            format!("{root_key}-body"),
+            thought,
+            streaming,
+            state,
+            t,
+        );
+        let body_scroll = col()
+            .w_full()
+            .min_w(0.0)
+            .max_h(180.0)
+            .scroll(ScrollSpec {
+                stick_bottom: streaming,
+            })
+            .child(body);
+
+        block = block.child(render_collapsible_nested_rail(
+            format!("{root_key}-rail"),
+            body_scroll,
+            rail_block_key,
+            false,
+            t,
+        ));
+    }
+
+    block
+}
+
+/// Interactive `opencode-rune` `nested_collapsible` rail (`crates/opencode-ui/src/style.rs:304-337`):
+/// `14px` left indent with a `14px` clickable rail strip on the left containing a `1px` vertical
+/// hairline `2px` in (matching `t.hairline` visibility at `0.5` rest opacity, brightening
+/// instantaneously to `2x` on `1.0` hover, and collapsing the thought block on click without
+/// entering Tab order).
+fn render_collapsible_nested_rail(
+    rail_key: String,
+    content: El,
+    block_key: String,
+    default_open: bool,
+    t: &PigcodeTheme,
+) -> El {
+    // At rest (`group_opacity = 0.5`), effective alpha matches `t.hairline` (crisp, matching the
+    // outer `SummaryGroup` rail); on hover (`group_opacity = 1.0`), it doubles to signal collapse.
+    let rail_color = t.hairline.alpha((t.hairline.a * 2.0).min(0.45));
+    let rail_line = el()
+        .key(format!("{rail_key}-line"))
+        .pin(Some(2.0), Some(0.0), None, Some(0.0))
+        .w(1.0)
+        .fill(rail_color)
+        .group_opacity(0.5, 1.0)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .a11y_hidden();
+    let rail_strip = el()
+        .key(rail_key)
+        .pin(Some(0.0), Some(2.0), None, Some(2.0))
+        .w(14.0)
+        .cursor(t.interactive_cursor())
+        .hover_group()
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
+        .focusable(false)
+        .on_press(move |s: &mut DesktopState| {
+            s.toggle_transcript_block(&block_key, default_open);
+        })
+        .child(rail_line);
+    col()
+        .w_full()
+        .min_w(0.0)
+        .pl(14.0)
+        .child(rail_strip)
+        .child(content)
+}
+
+/// Renders an expanded reasoning body as muted `13/20` Markdown (`opencode-rune` `style.rs:132`),
+/// inheriting `cv_subtle` across text, bold, headings, and inline code chips while keeping
+/// cross-message selection continuous inside the enclosing `.selection_group(true)`.
+fn render_thought_markdown(
+    body_key: String,
+    thought: &str,
+    streaming: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let text_w = (transcript_text_width(state) - 38.0).max(220.0);
+    let md_style = t.thought_markdown_style(text_w);
+    let mut md = Markdown::new(thought.trim())
+        .style(md_style)
+        .highlighter(Highlighter::builtin())
+        .selectable(true)
+        .scroll_wide(true)
+        .wrap_anywhere(true)
+        .streaming(streaming);
+    if streaming && !t.reduce_motion {
+        md = md.reveal(0.18);
+    }
+    md.build(&t.kit).key(body_key).selection_group(false)
+}
+
+fn summary_group_icon(kind: SummaryIconKind) -> &'static Icon {
+    match kind {
+        SummaryIconKind::Browser => &icons::GLOBE,
+        SummaryIconKind::Change => &icons::PENCIL,
+        SummaryIconKind::Run => &icons::TERMINAL,
+        SummaryIconKind::Explore => &icons::SEARCH,
+        SummaryIconKind::Reasoning => &icons::BRAIN,
+    }
+}
+
+fn format_summary_group_label(counts: &SummaryCounts, is_tail: bool, expanded: bool) -> String {
+    if counts.total_actions() == 0 {
+        return "思考过程".into();
+    }
+
+    // Change-only collapsed shortcut: display concise edited filename(s) like Electron `summary-group.tsx`.
+    if !expanded
+        && counts.explore == 0
+        && counts.run == 0
+        && counts.unresolved == 0
+        && !counts.files.is_empty()
+    {
+        let verb = if is_tail { "修改" } else { "已修改" };
+        return match counts.files.as_slice() {
+            [only] => format!("{verb} {}", short_filename(only)),
+            [first, second] => {
+                format!("{verb} {}、{}", short_filename(first), short_filename(second))
+            }
+            [first, ..] => format!(
+                "{verb} {} 等 {} 个文件",
+                short_filename(first),
+                counts.files.len()
+            ),
+            [] => unreachable!(),
+        };
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if counts.explore > 0 {
+        parts.push(if is_tail {
+            format!("查阅 {} 项", counts.explore)
+        } else {
+            format!("已查阅 {} 项", counts.explore)
+        });
+    }
+    if counts.run > 0 {
+        parts.push(if is_tail {
+            format!("执行 {} 命令", counts.run)
+        } else {
+            format!("已执行 {} 命令", counts.run)
+        });
+    }
+    if !counts.files.is_empty() {
+        parts.push(if is_tail {
+            format!("修改 {} 文件", counts.files.len())
+        } else {
+            format!("已修改 {} 文件", counts.files.len())
+        });
+    }
+    if counts.unresolved > 0 {
+        parts.push(if is_tail {
+            format!("修改 {} 处", counts.unresolved)
+        } else {
+            format!("已修改 {} 处", counts.unresolved)
+        });
+    }
+    parts.join("，")
+}
+
+fn preview_icon_glyph(kind: PreviewIconKind) -> &'static Icon {
+    match kind {
+        PreviewIconKind::Brain => &icons::BRAIN,
+        PreviewIconKind::File => &icons::FILE,
+        PreviewIconKind::Search => &icons::SEARCH,
+        PreviewIconKind::Pencil => &icons::PENCIL,
+        PreviewIconKind::Globe => &icons::GLOBE,
+        PreviewIconKind::Terminal => &icons::TERMINAL,
+        PreviewIconKind::Plug => &icons::PLUG,
+        PreviewIconKind::Spark => &icons::SPARK,
+    }
+}
+
+/// Builds a live `SummaryGroup` tail preview snapshot matching `pigcode-electron` `summary-group.tsx`:
+/// shows the active item (`active_summary_item`) or the latest item (`items.last()`) so completed
+/// commands remain visible (`已执行 ...`) until the next reasoning or tool begins.
+fn build_live_tail_snapshot(items: &[TurnWorkItem]) -> SummaryPreviewSnapshot {
+    let Some(current) = active_summary_item(items).or_else(|| items.last()) else {
+        return SummaryPreviewSnapshot {
+            item_key: "idle".into(),
+            icon: PreviewIconKind::Spark,
+            verb: "正在处理".into(),
+            detail: String::new(),
+            is_reasoning: false,
+            is_running: true,
+            is_error: false,
+        };
+    };
+    match current {
+        TurnWorkItem::Reasoning {
+            key,
+            text,
+            streaming,
+            ..
+        } => SummaryPreviewSnapshot {
+            item_key: format!("r-{key}"),
+            icon: PreviewIconKind::Brain,
+            verb: if *streaming { "正在思考" } else { "思考" }.into(),
+            detail: latest_reasoning_line(text),
+            is_reasoning: true,
+            is_running: *streaming,
+            is_error: false,
+        },
+        TurnWorkItem::Tool { tool, .. } => {
+            let family = classify_tool_family(&tool.name);
+            let is_running = tool.status == ToolStatus::Running;
+            let is_error = tool.status == ToolStatus::Error;
+            let (icon_kind, verb) = match family {
+                ToolFamily::FileRead => (
+                    PreviewIconKind::File,
+                    if is_running { "正在读取" } else { "已读取" },
+                ),
+                ToolFamily::Search | ToolFamily::WebFetch => (
+                    PreviewIconKind::Search,
+                    if is_running { "正在搜索" } else { "已搜索" },
+                ),
+                ToolFamily::FileWrite => (
+                    PreviewIconKind::Pencil,
+                    if is_running { "正在修改" } else { "已修改" },
+                ),
+                ToolFamily::Browser => (
+                    PreviewIconKind::Globe,
+                    if is_running { "正在浏览" } else { "已浏览" },
+                ),
+                ToolFamily::Shell | ToolFamily::TaskOutput | ToolFamily::TaskStop => (
+                    PreviewIconKind::Terminal,
+                    if is_running { "正在执行" } else { "已执行" },
+                ),
+                _ => (
+                    PreviewIconKind::Plug,
+                    if is_running { "正在调用" } else { "已调用" },
+                ),
+            };
+            let detail = tool
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| display_tool_target(tool));
+            SummaryPreviewSnapshot {
+                item_key: format!("t-{}", tool.id),
+                icon: icon_kind,
+                verb: verb.into(),
+                detail,
+                is_reasoning: false,
+                is_running,
+                is_error,
+            }
+        }
+        _ => SummaryPreviewSnapshot {
+            item_key: "other".into(),
+            icon: PreviewIconKind::Spark,
+            verb: "正在处理".into(),
+            detail: String::new(),
+            is_reasoning: false,
+            is_running: true,
+            is_error: false,
+        },
+    }
+}
+
+/// Renders one `SummaryGroup` tail preview line (`[🧠 正在思考] <moving marquee>` or
+/// `[>_ 已执行 Peek at sibling demo directories]`) with zero `·` dot separator (8pt gap matching
+/// `pigcode-electron/packages/ui-primitives/src/styles/tool-row.css`).
+fn render_summary_preview_line(
+    slot_prefix: &str,
+    snap: &SummaryPreviewSnapshot,
+    is_live_in: bool,
+    max_marquee_w: f32,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let icon_color = if snap.is_error {
+        t.danger
+    } else {
+        t.cv_subtle
+    };
+    let mut lead = icon(preview_icon_glyph(snap.icon), 15.0).color(icon_color);
+    if !snap.is_error {
+        lead = lead.group_color(t.text_primary);
+    }
+
+    let verb_el = if snap.is_running && !snap.is_error {
+        render_shimmer_text(
+            format!("{slot_prefix}-verb"),
+            &snap.verb,
+            t.ty_cv_ui,
+            t.cv_subtlest,
+            t.text_primary,
+            t,
+        )
+    } else {
+        let mut lbl = text(snap.verb.clone())
+            .font(t.ty_cv_ui)
+            .color(if snap.is_error { t.danger } else { t.cv_subtle });
+        if !snap.is_error {
+            lbl = lbl.group_color(t.text_primary);
+        }
+        lbl
+    };
+
+    let mut line = row()
+        .key(format!("{slot_prefix}-row"))
+        .w_full()
+        .min_w(0.0)
+        .h(24.0)
+        .gap(8.0)
+        .center_y()
+        .child(lead)
+        .child(verb_el);
+
+    if !snap.detail.is_empty() {
+        if snap.is_reasoning {
+            if is_live_in {
+                line = line.child(render_reasoning_marquee(
+                    &format!("{slot_prefix}-marquee"),
+                    &snap.detail,
+                    max_marquee_w,
+                    state,
+                    t,
+                ));
+            } else {
+                // Frozen outgoing reasoning line during upward roll exit (left-only fade matching
+                // `pigcode-electron` `tool-cards.css:348`).
+                let approx_w = approx_label_width(&snap.detail, t.ty_cv_ui.size);
+                let overflow = (approx_w - max_marquee_w).max(0.0);
+                let left_fade = if overflow > 0.0 { 24.0 } else { 0.0 };
+                line = line.child(
+                    el().w(approx_w.min(max_marquee_w).max(1.0))
+                        .h(22.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .clip_fade(left_fade, 0.0, 0.0, 0.0)
+                        .child(
+                            row()
+                                .absolute(0.0, 0.0)
+                                .h(22.0)
+                                .center_y()
+                                .offset(-overflow, 0.0)
+                                .child(
+                                    text(snap.detail.clone())
+                                        .font(t.ty_cv_ui)
+                                        .color(t.cv_subtlest),
+                                ),
+                        ),
+                );
+            }
+        } else {
+            line = line.child(
+                text(snap.detail.clone())
+                    .font(t.ty_cv_ui)
+                    .color(t.cv_subtlest)
+                    .group_color(t.text_primary)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+        }
+    }
+
+    line
+}
+
+/// Available horizontal width for the streaming reasoning marquee viewport: uses the full
+/// remaining transcript row width right up to the trailing chevron in both centered (`696px`)
+/// and full-width modes (reserving ~`92px` for icon + `正在思考` + gaps + chevron).
+pub(crate) fn marquee_max_width(state: &DesktopState) -> f32 {
+    (transcript_text_width(state) - 92.0).max(160.0)
+}
+
+/// Single-line horizontal moving-text marquee matching `pigcode-electron` `.reasoning-peek`:
+/// as new reasoning tokens stream onto the latest line, the inner unwrapped text track smoothly
+/// glides leftward via a GPU `Live<[f32; 2]>` track inside a soft-faded viewport (`clip_fade`),
+/// keeping short text flush beside `正在思考` with zero wasted gap and honoring `reduce_motion`.
+fn render_reasoning_marquee(
+    slot_key: &str,
+    peek: &str,
+    max_viewport_w: f32,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let font_size = t.ty_cv_ui.size;
+    let approx_w = approx_label_width(peek, font_size);
+    let frame = state.transcript_motion.sync_marquee(
+        slot_key,
+        peek,
+        approx_w,
+        |delta| approx_label_width(delta, font_size),
+        max_viewport_w,
+        t.reduce_motion,
+    );
+    let left_fade = if frame.overflow > 0.5 { 24.0 } else { 0.0 };
+    let vp_key = slot_key.to_owned();
+    let requested_display_w = frame.display_w;
+    let measure_key = slot_key.to_owned();
+    let measure_text = peek.to_owned();
+    let reduce_motion = t.reduce_motion;
+
+    el().key(format!("{slot_key}-viewport"))
+        .w(frame.display_w)
+        .h(22.0)
+        .shrink()
+        .min_w(0.0)
+        .clip_fade(left_fade, 0.0, 0.0, 0.0)
+        .on_layout(move |s: &mut DesktopState, rect| {
+            s.transcript_motion.record_marquee_viewport_width(
+                &vp_key,
+                rect[2],
+                requested_display_w,
+                reduce_motion,
+            );
+        })
+        .child(
+            row()
+                .key(format!("{slot_key}-track"))
+                .absolute(0.0, 0.0)
+                .h(22.0)
+                .center_y()
+                .live_offset(frame.offset)
+                .on_layout(move |s: &mut DesktopState, rect| {
+                    s.transcript_motion.record_marquee_width(
+                        &measure_key,
+                        &measure_text,
+                        rect[2],
+                        max_viewport_w,
+                        reduce_motion,
+                    );
+                })
+                .child(
+                    text(peek.to_owned())
+                        .font(t.ty_cv_ui)
+                        .color(t.cv_subtlest)
+                        .group_color(t.text_primary),
+                ),
+        )
+}
+
+/// Returns the latest non-empty line of streaming reasoning text (exact match to
+/// `pigcode-electron/packages/ui-chat/src/reasoning.tsx::lastLine`).
+fn latest_reasoning_line(thought: &str) -> String {
+    thought
+        .trim()
+        .rsplit('\n')
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn short_filename(path: &str) -> &str {
+    path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(path)
+}
+
+// ---------------------------------------------------------------------------
+// User Message (`opencode-rune` bubble + hover chevron menu),
+// Reasoning, Assistant Markdown & Code Frames
+// ---------------------------------------------------------------------------
+
+/// Chevron inset from top/right inside the user bubble (`8 + (21 - 20) / 2 = 8.5`, matching
+/// `anomalyco/opencode-rune` `crates/session-view/src/timeline/parts.rs::MENU_INSET`).
+const USER_MENU_INSET: f32 = 8.5;
+
+#[allow(clippy::too_many_arguments)]
+fn render_user_turn(
+    key: String,
+    nav_idx: Option<usize>,
+    body: &str,
+    pills: &[String],
+    pt: f32,
+    timestamp_label: String,
+    checkpoint_id: Option<String>,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let anchor_key = format!("user-menu-{key}");
+    let menu_open = state
+        .user_message_menu
+        .as_ref()
+        .is_some_and(|m| m.anchor_key == anchor_key);
+
+    let fill = t.cv_user_fill;
+    let msg_key_for_btn = key.clone();
+    let body_for_btn = body.to_owned();
+    let ts_for_btn = timestamp_label.clone();
+    let cp_for_btn = checkpoint_id.clone();
+    let anchor_for_btn = anchor_key.clone();
+
+    let msg_key_for_rclick = key.clone();
+    let body_for_rclick = body.to_owned();
+    let ts_for_rclick = timestamp_label;
+    let cp_for_rclick = checkpoint_id;
+    let anchor_for_rclick = anchor_key.clone();
+
+    let mut chevron_btn = el()
+        .key(anchor_key)
+        .role("button")
+        .label("消息操作")
+        .help("消息操作")
+        .help_above()
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .on_press(move |s: &mut DesktopState| {
+            let same = s
+                .user_message_menu
+                .as_ref()
+                .is_some_and(|m| m.anchor_key == anchor_for_btn);
+            if same {
+                s.user_message_menu = None;
+            } else {
+                s.user_message_menu = Some(UserMessageMenuState {
+                    message_key: msg_key_for_btn.clone(),
+                    anchor_key: anchor_for_btn.clone(),
+                    body: body_for_btn.clone(),
+                    timestamp_label: ts_for_btn.clone(),
+                    checkpoint_id: cp_for_btn.clone(),
+                });
+            }
+        })
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.cv_subtle));
+    if menu_open {
+        chevron_btn = chevron_btn.fill(t.selected);
+    } else {
+        chevron_btn = chevron_btn.hover(t.hover).press(t.selected);
+    }
+
+    // 16pt horizontal fade of the bubble surface directly left of the 20x20 chevron so wrapped
+    // prompt words never clash with the corner trigger (`opencode-rune` `parts.rs:208-213`).
+    let fade = el()
+        .key("menu-fade")
+        .w(16.0)
+        .h(20.0)
+        .linear_gradient(
+            std::f32::consts::FRAC_PI_2,
+            [(0.0, fill.alpha(0.0)), (1.0, fill)],
+        )
+        .a11y_hidden();
+    let under = el()
+        .key("menu-under")
+        .size(20.0, 20.0)
+        .fill(fill)
+        .child(chevron_btn);
+    let corner_base = row()
+        .key("menu")
+        .pin(None, Some(USER_MENU_INSET), Some(USER_MENU_INSET), None)
+        .h(20.0)
+        .radius(4.0)
+        .child(fade)
+        .child(under);
+    let corner = if menu_open {
+        corner_base.opacity(1.0)
+    } else {
+        corner_base.group_opacity(0.0, 1.0)
+    };
+
+    // Exact `opencode-rune` user bubble (`14/21`, `px(12) py(8)`, `r=10`, soft neutral `cv_user_fill`,
+    // NO outer border, NO external copy button, NO model caption underneath). Mounted directly
+    // under `thread-transcript-column` so `{key}/#0/bubble` stays 100% invariant mid-flight.
+    let mut bubble = col()
+        .key("bubble")
+        .max_w(BUBBLE_MAX)
+        .shrink()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(fill)
+        .hover_group_pointer()
+        .on_secondary_press(move |s: &mut DesktopState, _press, _tx: &mut Tx| {
+            s.user_message_menu = Some(UserMessageMenuState {
+                message_key: msg_key_for_rclick.clone(),
+                anchor_key: anchor_for_rclick.clone(),
+                body: body_for_rclick.clone(),
+                timestamp_label: ts_for_rclick.clone(),
+                checkpoint_id: cp_for_rclick.clone(),
+            });
+        })
+        .child(
+            text(body.to_owned())
+                .font(user_message_text_style(t))
+                .color(t.text_primary)
+                .wrap_anywhere()
+                .selectable(true)
+                .selection_color(t.selection_bg)
+                .copy_breaks(2, 2),
+        );
+
+    if !pills.is_empty() {
+        let mut pill_row = row().gap(6.0).flex_wrap();
+        for p in pills {
+            pill_row = pill_row.child(
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(icon(&icons::FILE, 13.5).color(t.cv_file_fg))
+                    .child(text(p.clone()).font(t.ty_cv_ui_medium).color(t.cv_file_fg)),
+            );
+        }
+        bubble = bubble.child(pill_row);
+    }
+
+    bubble = bubble.child(corner);
+
+    let mut outer = row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .pt(pt)
+        .justify_end()
+        .child(row().w_frac(0.82).justify_end().child(bubble));
+
+    if let Some(idx) = nav_idx {
+        let metrics = state.turn_nav_scroll_metrics.clone();
+        outer = outer.on_layout_any(move |rect, tx| {
+            tx.live_only();
+            if let Ok(mut m) = metrics.lock() {
+                let content_top = (rect[1] - m.scroll_viewport_top) + m.scroll_y;
+                if m.turn_tops.len() <= idx {
+                    m.turn_tops.resize(idx + 1, content_top);
+                }
+                m.turn_tops[idx] = content_top;
+            }
+        });
+    }
+
+    outer
+}
+
+/// Mounts the floating user-message action menu (timestamp header + `复制消息` / `从此消息创建新会话`
+/// / `撤销`) into the app's top overlay `layer` when opened from a user bubble's `v` chevron or
+/// right-click context menu.
+fn mount_user_message_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    let Some(menu) = state.user_message_menu.as_ref() else {
+        return;
+    };
+
+    let body_copy = menu.body.clone();
+    let body_fork = menu.body.clone();
+    let body_undo = menu.body.clone();
+    let cp_undo = menu.checkpoint_id.clone();
+    let copy_feedback_key = format!("copy-{}", menu.anchor_key);
+
+    let menu_item = |item_key: &'static str,
+                     glyph: &'static Icon,
+                     label: &'static str,
+                     danger: bool| {
+        let fg = if danger { t.danger } else { t.text_primary };
+        let icon_fg = if danger { t.danger } else { t.cv_subtle };
+        row()
+            .key(item_key)
+            .role("menuitem")
+            .label(label)
+            .w_full()
+            .h(30.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .cursor(t.interactive_cursor())
+            .hover(t.hover)
+            .press(t.selected)
+            .child(icon(glyph, 13.5).color(icon_fg))
+            .child(text(label).font(t.ty_cv_sm).color(fg))
+    };
+
+    let card = col()
+        .key("user-message-menu-popover")
+        .w(196.0)
+        .px(4.0)
+        .py(4.0)
+        .gap(2.0)
+        .child(
+            row()
+                .key("user-menu-timestamp")
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .center_y()
+                .child(
+                    text(menu.timestamp_label.clone())
+                        .font(t.ty_cv_sm)
+                        .color(t.cv_subtlest),
+                ),
+        )
+        .child(hairline(t.hairline).w_full().my(2.0))
+        .child(
+            menu_item("user-menu-copy", &icons::COPY, "复制消息", false).on_press_tx(
+                move |s: &mut DesktopState, tx: &mut Tx| {
+                    tx.copy(&body_copy);
+                    s.user_message_menu = None;
+                    s.mark_copied(copy_feedback_key.clone(), "已复制消息");
+                },
+            ),
+        )
+        .child(
+            menu_item("user-menu-fork", &icons::FORK, "从此消息创建新会话", false).on_press_tx(
+                move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.fork_new_thread_from_message(&body_fork, tx);
+                },
+            ),
+        )
+        .child(hairline(t.hairline).w_full().my(2.0))
+        .child(
+            menu_item("user-menu-undo", &icons::UNDO, "撤销", false).on_press_tx(
+                move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.undo_user_message(&body_undo, cp_undo.as_deref(), tx);
+                },
+            ),
+        );
+
+    layer.push(
+        scrim::<DesktopState>("user-message-menu-scrim", |s| {
+            s.user_message_menu = None;
+        })
+        .fill(Color::TRANSPARENT),
+    );
+    let surface = popover::raised(&t.kit, card, 10.0).on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        &menu.anchor_key,
+        Placement::BottomEnd,
+        6.0,
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_reasoning_block(
+    key: String,
+    block_key: &str,
+    toggle_key: String,
+    heading: &str,
+    thought: &str,
+    streaming: bool,
+    show_icon: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    // Matches `pigcode-electron/packages/ui-chat/src/reasoning.tsx`: standalone reasoning defaults
+    // to collapsed (`default_open = false`), showing `[🧠 正在思考]` + single-line horizontal
+    // moving-text marquee while streaming (click expands full scrollable reasoning body).
+    let expanded = state.is_transcript_block_expanded(block_key, false);
+    let chevron = if expanded {
+        &icons::CHEVRON_DOWN
+    } else {
+        &icons::CHEVRON_RIGHT
+    };
+    let toggle_block_key = block_key.to_owned();
+    let rail_block_key = block_key.to_owned();
+
+    // Quiet hover-darken-only trigger (no gray hover box fill). `.shrink().min_w(0.0)` keeps
+    // tight hug on short text while capping cleanly at the parent column on overflowing marquees.
+    let mut toggle = row()
+        .key(toggle_key)
+        .role("button")
+        .shrink()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .cursor(t.interactive_cursor())
+        .hover_group_pointer()
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .hover_motion_within(Anim::INSTANT, Anim::INSTANT)
+        .on_press(move |s: &mut DesktopState| {
+            s.toggle_transcript_block(&toggle_block_key, false);
+        });
+    if show_icon {
+        toggle = toggle.child(
+            icon(&icons::BRAIN, 15.0)
+                .color(t.cv_subtlest)
+                .group_color(t.text_primary),
+        );
+    }
+    let heading_el = if streaming {
+        render_shimmer_text(
+            format!("{key}-heading-shimmer"),
+            heading,
+            t.ty_cv_ui,
+            t.cv_subtlest,
+            t.text_primary,
+            t,
+        )
+    } else {
+        text(heading.to_owned())
+            .font(t.ty_cv_ui)
+            .color(t.cv_subtlest)
+            .group_color(t.text_primary)
+    };
+    toggle = toggle.child(heading_el);
+
+    if streaming && !expanded {
+        let peek = latest_reasoning_line(thought);
+        if !peek.is_empty() {
+            let max_marquee_w = marquee_max_width(state);
+            toggle = toggle.child(render_reasoning_marquee(
+                &format!("reasoning-marquee-{block_key}"),
+                &peek,
+                max_marquee_w,
+                state,
+                t,
+            ));
+        }
+    }
+
+    toggle = toggle.child(
+        icon(chevron, 12.5)
+            .color(t.cv_subtlest)
+            .group_color(t.text_primary),
+    );
+
+    let body_key = format!("{key}-body");
+    let rail_key = format!("{key}-rail");
+    let mut block = col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .gap(if show_icon { 12.0 } else { 4.0 })
+        .child(row().w_full().min_w(0.0).center_y().child(toggle));
+
+    if expanded {
+        let reasoning_md = render_thought_markdown(body_key, thought, streaming, state, t);
+        let body_scroll = col()
+            .w_full()
+            .min_w(0.0)
+            .max_h(240.0)
+            .scroll(ScrollSpec {
+                stick_bottom: streaming,
+            })
+            .child(reasoning_md);
+
+        if show_icon {
+            // Standalone reasoning: interactive `opencode-rune` nested rail (`14pt` indent).
+            block = block.child(render_collapsible_nested_rail(
+                rail_key,
+                body_scroll,
+                rail_block_key,
+                false,
+                t,
+            ));
+        } else {
+            block = block.child(body_scroll);
+        }
+    }
+
+    block
+}
+
+fn render_assistant_message(
+    md_key: String,
+    body: &str,
+    streaming: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    render_styled_markdown(md_key, body, transcript_text_width(state), streaming, state, t)
+}
+
+/// Shared `opencode-rune`-grade Markdown renderer used by both the conversation transcript and
+/// the workbench Markdown file preview: `transcript_markdown_style(text_w)`, `Highlighter::builtin()`,
+/// custom monochrome `code_frame` (language label + wrap toggle + one-click Copy) and `diff_frame`,
+/// selectable across paragraphs inside an enclosing `.selection_group(true)`.
+pub(crate) fn render_styled_markdown(
+    md_key: String,
+    body: &str,
+    text_w: f32,
+    streaming: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let md_style = t.transcript_markdown_style(text_w);
+    let wrapped_set: HashSet<String> = state.wrapped_code_blocks.clone();
+    let copied_active = state.copied_feedback_key.clone();
+
+    let key_for_wrap = md_key.clone();
+    let key_for_code = md_key.clone();
+    let key_for_diff = md_key.clone();
+    let copied_for_code = copied_active.clone();
+    let copied_for_diff = copied_active;
+
+    let card_bg = t.cv_code_block_bg;
+    let hairline_col = t.hairline;
+    let hover_col = t.hover;
+    let selected_col = t.selected;
+    let cv_subtle = t.cv_subtle;
+    let text_primary = t.text_primary;
+    let success_col = t.cv_added;
+    let ty_lang = t.ty_cv_mono_sm;
+    let cursor = t.interactive_cursor();
+
+    let rendered = Markdown::new(body)
+        .style(md_style)
+        .highlighter(Highlighter::builtin())
+        .selectable(true)
+        .scroll_wide(true)
+        .wrap_anywhere(true)
+        .streaming(streaming)
+        .code_wrap(move |index, _src| wrapped_set.contains(&format!("{key_for_wrap}:{index}")))
+        .code_frame(move |card, cf| {
+            let block_id = format!("{key_for_code}:{}", cf.index);
+            let copy_key = format!("code-copy:{block_id}");
+            let is_copied = copied_for_code.as_deref() == Some(copy_key.as_str());
+            let lang_label = cf
+                .language
+                .filter(|l| !l.trim().is_empty())
+                .unwrap_or("text")
+                .to_ascii_lowercase();
+            let src_copy = cf.source.to_owned();
+            let wrap_id = block_id.clone();
+
+            // `opencode-rune` crisp code card (`radius: 8px`, `0.5px` hairline, `24x24` `r=6`
+            // Wrap & Copy icon buttons) with clean language header and working wrap/copy.
+            let mut wrap_btn = el()
+                .key(format!("code-wrap-{block_id}"))
+                .role("button")
+                .label("切换自动换行")
+                .help(if cf.wrapped {
+                    "取消自动换行"
+                } else {
+                    "自动换行"
+                })
+                .help_above()
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .cursor(cursor)
+                .fill(if cf.wrapped {
+                    selected_col
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    s.toggle_code_block_wrap(&wrap_id);
+                })
+                .child(icon(&icons::WRAP_TEXT, 12.5).color(if cf.wrapped {
+                    text_primary
+                } else {
+                    cv_subtle
+                }));
+            if !cf.wrapped {
+                wrap_btn = wrap_btn.hover(hover_col).press(selected_col);
+            }
+
+            let copy_btn = el()
+                .key(format!("code-copy-{block_id}"))
+                .role("button")
+                .label("复制代码")
+                .help(if is_copied { "已复制" } else { "复制代码" })
+                .help_above()
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .cursor(cursor)
+                .hover(hover_col)
+                .press(selected_col)
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    tx.copy(&src_copy);
+                    s.mark_copied(copy_key.clone(), "已复制代码");
+                })
+                .child(
+                    icon(if is_copied { &icons::CHECK } else { &icons::COPY }, 12.5).color(
+                        if is_copied { success_col } else { cv_subtle },
+                    ),
+                );
+
+            let header = row()
+                .key(format!("code-header-{block_id}"))
+                .w_full()
+                .pl(12.0)
+                .pr(6.0)
+                .pt(6.0)
+                .gap(2.0)
+                .center_y()
+                .child(text(lang_label).font(ty_lang).color(cv_subtle))
+                .child(el().grow(1.0))
+                .child(wrap_btn)
+                .child(copy_btn);
+
+            col()
+                .key(format!("code-frame-{block_id}"))
+                .w_full()
+                .min_w(0.0)
+                .radius(8.0)
+                .fill(card_bg)
+                .border(0.5, hairline_col)
+                .clip_rounded(8.0)
+                .child(header)
+                .child(card)
+        })
+        .diff_frame(move |card, df| {
+            let block_id = format!("{key_for_diff}:diff:{}", df.index);
+            let copy_key = format!("diff-copy:{block_id}");
+            let is_copied = copied_for_diff.as_deref() == Some(copy_key.as_str());
+            let src_copy = df.source.to_owned();
+
+            let copy_btn = el()
+                .key(format!("diff-copy-{block_id}"))
+                .role("button")
+                .label("复制 Diff")
+                .help(if is_copied { "已复制" } else { "复制 Diff" })
+                .help_above()
+                .size(28.0, 28.0)
+                .radius(8.0)
+                .center()
+                .cursor(cursor)
+                .hover(hover_col)
+                .press(selected_col)
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    tx.copy(&src_copy);
+                    s.mark_copied(copy_key.clone(), "已复制 Diff");
+                })
+                .child(
+                    icon(if is_copied { &icons::CHECK } else { &icons::COPY }, 12.5).color(
+                        if is_copied { success_col } else { cv_subtle },
+                    ),
+                );
+
+            let header = row()
+                .key(format!("code-header-{block_id}"))
+                .w_full()
+                .pl(12.0)
+                .pr(8.0)
+                .pt(8.0)
+                .gap(2.0)
+                .center_y()
+                .child(text("diff").font(ty_lang).color(cv_subtle))
+                .child(el().grow(1.0))
+                .child(copy_btn);
+
+            col()
+                .key(format!("diff-frame-{block_id}"))
+                .w_full()
+                .min_w(0.0)
+                .radius(8.0)
+                .fill(card_bg)
+                .border(0.5, hairline_col)
+                .clip_rounded(8.0)
+                .child(header)
+                .child(card)
+        })
+        .build(&t.kit)
+        .key(md_key.clone())
+        // Clear inner Markdown selection_group so selection seamlessly crosses turns & messages
+        // inside the enclosing `thread-transcript-column` `.selection_group(true)`.
+        .selection_group(false);
+
+    el().key(format!("{md_key}-wrap"))
+        .w_full()
+        .min_w(0.0)
+        .child(rendered)
+}
+
+// ---------------------------------------------------------------------------
+// Differentiated Tool Rows (Read / Search / Edit+Diff / Shell+Output / Other)
+// ---------------------------------------------------------------------------
+
+fn render_tool_item(
+    scope: &str,
+    tool: &TurnToolCall,
+    show_icon: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    match classify_tool_family(&tool.name) {
+        ToolFamily::SwitchMode => render_plan_card(scope, tool, state, t),
+        ToolFamily::FileRead => render_read_tool_row(scope, tool, show_icon, state, t),
+        ToolFamily::Search | ToolFamily::WebFetch => {
+            render_search_tool_row(scope, tool, show_icon, state, t)
+        }
+        ToolFamily::FileWrite => render_edit_tool_row(scope, tool, show_icon, state, t),
+        ToolFamily::Shell | ToolFamily::TaskOutput | ToolFamily::TaskStop => {
+            render_shell_tool_row(scope, tool, show_icon, state, t)
+        }
+        ToolFamily::Browser => render_other_tool_row(scope, tool, show_icon, &icons::GLOBE, state, t),
+        _ => render_other_tool_row(scope, tool, show_icon, &icons::PLUG, state, t),
+    }
+}
+
+/// Plan card matched 1:1 to `pigcode-electron` `tools/plan.tsx` & `tool-cards.css`:
+/// `12px`-radius `elevated_bg` card, `1px` border, `📋 计划` header + `28x28` icon-only Copy button,
+/// and rendered `15/24` Markdown plan body.
+fn render_plan_card(
+    scope: &str,
+    tool: &TurnToolCall,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let plan_text = tool
+        .output
+        .as_deref()
+        .or(tool.summary.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(plan_md) = plan_text else {
+        return render_other_tool_row(scope, tool, true, &icons::LIST_CHECKS, state, t);
+    };
+
+    let copy_key = format!("plan-copy:{}", tool.id);
+    let copied = state.is_copied_feedback_active(&copy_key);
+    let plan_copy = plan_md.to_owned();
+
+    let header = row()
+        .w_full()
+        .h(40.0)
+        .pt(8.0)
+        .pl(16.0)
+        .pr(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(icon(&icons::LIST_CHECKS, 15.0).color(t.cv_subtle))
+        .child(
+            text("计划")
+                .font(t.ty_cv_ui_medium)
+                .color(t.text_primary)
+                .grow(1.0),
+        )
+        .child(
+            el().key(format!("plan-copy-btn-{}", tool.id))
+                .role("button")
+                .label("复制计划")
+                .help(if copied { "已复制" } else { "复制计划" })
+                .help_above()
+                .size(28.0, 28.0)
+                .radius(8.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    tx.copy(&plan_copy);
+                    s.mark_copied(copy_key.clone(), "已复制计划");
+                })
+                .child(
+                    icon(if copied { &icons::CHECK } else { &icons::COPY }, 12.5).color(if copied {
+                        t.cv_added
+                    } else {
+                        t.cv_subtle
+                    }),
+                ),
+        );
+
+    let body = el()
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .pt(8.0)
+        .pb(16.0)
+        .child(render_assistant_message(
+            format!("plan-md-{}", tool.id),
+            plan_md,
+            false,
+            state,
+            t,
+        ));
+
+    col()
+        .key(format!("plan-card-{}", tool.id))
+        .w_full()
+        .min_w(0.0)
+        .radius(12.0)
+        .fill(t.elevated_bg)
+        .border(1.0, t.hairline)
+        .clip_rounded(12.0)
+        .child(header)
+        .child(body)
+}
+
+fn tool_status_color(tool: &TurnToolCall, t: &PigcodeTheme) -> Color {
+    match tool.status {
+        ToolStatus::Running => t.warning,
+        ToolStatus::Error => t.danger,
+        ToolStatus::Completed | ToolStatus::Stopped => t.cv_subtlest,
+    }
+}
+
+fn display_tool_target(tool: &TurnToolCall) -> String {
+    tool.command
+        .as_deref()
+        .or(tool.file_path.as_deref())
+        .or(tool.summary.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(tool.name.as_str())
+        .to_owned()
+}
+
+fn display_file_target(tool: &TurnToolCall) -> String {
+    tool.file_path
+        .as_deref()
+        .or(tool.summary.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(short_filename)
+        .unwrap_or(tool.name.as_str())
+        .to_owned()
+}
+
+fn render_pending_approval_badge(t: &PigcodeTheme) -> El {
+    el().px(6.0)
+        .py(1.0)
+        .radius(4.0)
+        .border(0.5, t.warning.alpha(0.5))
+        .child(text("等待审批").font(t.ty_small).color(t.warning))
+}
+
+/// Read row matched to `pigcode-electron` `tool-row.css` & `opencode-rune`:
+/// quiet hover-darken-only verb + FileChip (`15px` file icon + primary filename) + optional red `"执行失败"`.
+fn render_read_tool_row(
+    scope: &str,
+    tool: &TurnToolCall,
+    show_icon: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let verb = match tool.status {
+        ToolStatus::Running => "正在读取",
+        ToolStatus::Stopped => "已停止读取",
+        ToolStatus::Completed | ToolStatus::Error => "已读取",
+    };
+    let is_running = tool.status == ToolStatus::Running;
+    let is_error = tool.status == ToolStatus::Error;
+    let target = display_file_target(tool);
+    let file_path = tool.file_path.clone().or_else(|| {
+        tool.summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains(' '))
+            .map(str::to_owned)
+    });
+    let block_key = tool_block_key(scope, &tool.id);
+    let has_output = tool
+        .output
+        .as_deref()
+        .is_some_and(|out| !out.trim().is_empty());
+    let expanded = state.is_transcript_block_expanded(&block_key, false);
+
+    // Quiet hover-darken-only trigger (zero gray hover box fill).
+    let mut line = row()
+        .key(format!("live-tool-row-{}", tool.id))
+        .role("button")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .cursor(t.interactive_cursor())
+        .hover_group_pointer()
+        .on_press(move |s: &mut DesktopState| {
+            if let Some(ref fp) = file_path {
+                s.open_workspace_file_from_trace(fp);
+            } else if has_output {
+                s.toggle_transcript_block(&block_key, false);
+            }
+        });
+
+    if show_icon {
+        let mut g = icon(&icons::FILE, 15.0).color(tool_status_color(tool, t));
+        if !is_error && !is_running {
+            g = g.group_color(t.text_primary);
+        }
+        line = line.child(g);
+    }
+    let verb_el = if is_running {
+        render_shimmer_text(
+            format!("tool-verb-{}", tool.id),
+            verb,
+            t.ty_cv_ui,
+            t.cv_subtlest,
+            t.text_primary,
+            t,
+        )
+    } else {
+        text(verb)
+            .font(t.ty_cv_ui)
+            .color(t.cv_subtlest)
+            .group_color(t.text_primary)
+    };
+    line = line
+        .child(verb_el)
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .shrink()
+                .min_w(0.0)
+                .child(icon(&icons::FILE, 14.5).color(t.cv_file_fg))
+                .child(
+                    text(target)
+                        .font(t.ty_cv_ui)
+                        .color(t.cv_subtle)
+                        .group_color(t.text_primary)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+    if is_error {
+        line = line.child(text("执行失败").font(t.ty_cv_ui).color(t.danger));
+    }
+    if tool.pending_approval {
+        line = line.child(render_pending_approval_badge(t));
+    }
+
+    let mut wrap = col().w_full().min_w(0.0).gap(8.0).child(line);
+    if expanded
+        && let Some(out) = tool.output.as_deref()
+        && !out.trim().is_empty()
+    {
+        wrap = wrap.child(render_tool_output_inset(
+            &tool.id, None, out, is_error, state, t,
+        ));
+    }
+    wrap
+}
+
+/// Search / Glob row matched to `pigcode-electron` & `opencode-rune`:
+/// quiet hover-darken-only verb + pattern + expandable output.
+fn render_search_tool_row(
+    scope: &str,
+    tool: &TurnToolCall,
+    show_icon: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let verb = match tool.status {
+        ToolStatus::Running => "正在搜索",
+        ToolStatus::Stopped => "已停止搜索",
+        ToolStatus::Completed | ToolStatus::Error => "已搜索",
+    };
+    let is_running = tool.status == ToolStatus::Running;
+    let is_error = tool.status == ToolStatus::Error;
+    let target = tool
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(tool.name.as_str())
+        .to_owned();
+    let has_output = tool
+        .output
+        .as_deref()
+        .is_some_and(|out| !out.trim().is_empty());
+    let block_key = tool_block_key(scope, &tool.id);
+    let expanded = state.is_transcript_block_expanded(&block_key, false);
+
+    let mut line = row()
+        .key(format!("live-tool-row-{}", tool.id))
+        .role("button")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .cursor(t.interactive_cursor())
+        .hover_group_pointer()
+        .on_press(move |s: &mut DesktopState| {
+            if has_output {
+                s.toggle_transcript_block(&block_key, false);
+            }
+        });
+
+    if show_icon {
+        let mut g = icon(&icons::SEARCH, 15.0).color(tool_status_color(tool, t));
+        if !is_error && !is_running {
+            g = g.group_color(t.text_primary);
+        }
+        line = line.child(g);
+    }
+    let verb_el = if is_running {
+        render_shimmer_text(
+            format!("tool-verb-{}", tool.id),
+            verb,
+            t.ty_cv_ui,
+            t.cv_subtlest,
+            t.text_primary,
+            t,
+        )
+    } else {
+        text(verb)
+            .font(t.ty_cv_ui)
+            .color(t.cv_subtlest)
+            .group_color(t.text_primary)
+    };
+    line = line.child(verb_el).child(
+        text(target)
+            .font(t.ty_cv_ui)
+            .color(t.cv_subtle)
+            .group_color(t.text_primary)
+            .truncate()
+            .shrink()
+            .min_w(0.0),
+    );
+    if is_error {
+        line = line.child(text("执行失败").font(t.ty_cv_ui).color(t.danger));
+    }
+    if tool.pending_approval {
+        line = line.child(render_pending_approval_badge(t));
+    }
+    if has_output && expanded {
+        line = line.child(
+            icon(&icons::CHEVRON_DOWN, 12.5)
+                .color(t.cv_subtlest)
+                .group_color(t.text_primary),
+        );
+    }
+
+    let mut wrap = col().w_full().min_w(0.0).gap(8.0).child(line);
+    if expanded
+        && let Some(out) = tool.output.as_deref()
+        && !out.trim().is_empty()
+    {
+        wrap = wrap.child(render_tool_output_inset(
+            &tool.id, None, out, is_error, state, t,
+        ));
+    }
+    wrap
+}
+
+/// Edit / Write row matched to `pigcode-electron` & `opencode-rune`:
+/// quiet hover-darken-only verb + FileChip + mono `+a -d` diff counts + expandable inline diff preview.
+fn render_edit_tool_row(
+    scope: &str,
+    tool: &TurnToolCall,
+    show_icon: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let lower = tool.name.to_ascii_lowercase();
+    let is_write = lower.contains("write") || lower.contains("create");
+    let is_running = tool.status == ToolStatus::Running;
+    let is_error = tool.status == ToolStatus::Error;
+    let verb = match tool.status {
+        ToolStatus::Running => {
+            if is_write { "正在写入" } else { "正在修改" }
+        }
+        ToolStatus::Stopped => "已停止修改",
+        ToolStatus::Completed | ToolStatus::Error => {
+            if is_write { "已写入" } else { "已修改" }
+        }
+    };
+    let target = display_file_target(tool);
+    let open_path = tool.file_path.clone();
+    let diff_lines = tool.output.as_deref().map(extract_diff_preview_lines);
+    let (added, removed) = diff_lines
+        .as_deref()
+        .map(count_diff_lines)
+        .unwrap_or((0, 0));
+    let has_preview = tool
+        .output
+        .as_deref()
+        .is_some_and(|o| !o.trim().is_empty());
+    let block_key = tool_block_key(scope, &tool.id);
+    let expanded = state.is_transcript_block_expanded(&block_key, false);
+
+    // Quiet hover-darken-only trigger (no gray hover fill box).
+    let mut header = row()
+        .key(format!("live-tool-row-{}", tool.id))
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .hover_group_pointer();
+
+    if show_icon {
+        let mut g = icon(&icons::PENCIL, 15.0).color(tool_status_color(tool, t));
+        if !is_error && !is_running {
+            g = g.group_color(t.text_primary);
+        }
+        header = header.child(g);
+    }
+    let verb_el = if is_running {
+        render_shimmer_text(
+            format!("tool-verb-{}", tool.id),
+            verb,
+            t.ty_cv_ui,
+            t.cv_subtlest,
+            t.text_primary,
+            t,
+        )
+    } else {
+        text(verb)
+            .font(t.ty_cv_ui)
+            .color(t.cv_subtlest)
+            .group_color(t.text_primary)
+    };
+    header = header.child(verb_el);
+
+    let file_chip_inner = row()
+        .gap(6.0)
+        .center_y()
+        .shrink()
+        .min_w(0.0)
+        .child(icon(&icons::FILE, 14.5).color(t.cv_file_fg))
+        .child(
+            text(target)
+                .font(t.ty_cv_ui)
+                .color(t.cv_subtle)
+                .group_color(t.text_primary)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+
+    if let Some(fp) = open_path {
+        header = header.child(
+            el().key(format!("tool-edit-file-{}", tool.id))
+                .role("button")
+                .cursor(t.interactive_cursor())
+                .on_press(move |s: &mut DesktopState| {
+                    s.open_workspace_file_from_trace(&fp);
+                })
+                .child(file_chip_inner)
+                .shrink()
+                .min_w(0.0),
+        );
+    } else {
+        header = header.child(file_chip_inner);
+    }
+
+    if added > 0 || removed > 0 {
+        header = header.child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .children((added > 0).then(|| {
+                    text(format!("+{added}"))
+                        .font(t.ty_cv_diff_count)
+                        .color(t.cv_added)
+                }))
+                .children((removed > 0).then(|| {
+                    text(format!("-{removed}"))
+                        .font(t.ty_cv_diff_count)
+                        .color(t.cv_removed)
+                })),
+        );
+    }
+    if is_error {
+        header = header.child(text("执行失败").font(t.ty_cv_ui).color(t.danger));
+    }
+    if tool.pending_approval {
+        header = header.child(render_pending_approval_badge(t));
+    }
+    if has_preview {
+        let preview_tip = if expanded {
+            "收起改动预览"
+        } else {
+            "展开改动预览"
+        };
+        header = header.child(
+            el().key(format!("tool-edit-toggle-{}", tool.id))
+                .role("button")
+                .label(preview_tip)
+                .help(preview_tip)
+                .help_above()
+                .size(22.0, 22.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .on_press(move |s: &mut DesktopState| {
+                    s.toggle_transcript_block(&block_key, false);
+                })
+                .child(
+                    icon(
+                        if expanded {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        12.5,
+                    )
+                    .color(t.cv_subtlest)
+                    .group_color(t.text_primary),
+                ),
+        );
+    }
+
+    let mut wrap = col().w_full().min_w(0.0).gap(8.0).child(header);
+    if expanded
+        && let Some(out) = tool.output.as_deref()
+        && !out.trim().is_empty()
+    {
+        if let Some(lines) = diff_lines.filter(|l| !l.is_empty()) {
+            wrap = wrap.child(render_inline_diff_preview(&tool.id, &lines, t));
+        } else {
+            wrap = wrap.child(render_tool_output_inset(
+                &tool.id, None, out, is_error, state, t,
+            ));
+        }
+    }
+    wrap
+}
+
+/// Terminal-style Shell/Command row:
+/// quiet hover-darken-only `$ command` mono line expanding into a unified single-card Shell output.
+fn render_shell_tool_row(
+    scope: &str,
+    tool: &TurnToolCall,
+    show_icon: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let is_running = tool.status == ToolStatus::Running;
+    let is_error = tool.status == ToolStatus::Error;
+    let verb = match tool.status {
+        ToolStatus::Running => "正在执行",
+        ToolStatus::Stopped => "已停止",
+        ToolStatus::Completed | ToolStatus::Error => "已执行",
+    };
+    let command = tool
+        .command
+        .as_deref()
+        .or(tool.summary.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(tool.name.as_str())
+        .to_owned();
+    let has_detail = !command.is_empty()
+        || tool
+            .output
+            .as_deref()
+            .is_some_and(|o| !o.trim().is_empty());
+    // Inside `SummaryGroup` (`!show_icon`), all tool cards default-collapse cleanly even on error
+    // (inline red `执行失败` stays visible); standalone live/error/pending rows keep auto-open.
+    let default_open = show_icon && (is_error || is_running || tool.pending_approval);
+    let block_key = tool_block_key(scope, &tool.id);
+    let expanded = state.is_transcript_block_expanded(&block_key, default_open);
+
+    // Quiet hover-darken-only trigger (no gray hover box fill).
+    let mut line = row()
+        .key(format!("live-tool-row-{}", tool.id))
+        .role("button")
+        .w_full()
+        .min_w(0.0)
+        .min_h(22.0)
+        .gap(6.0)
+        .center_y()
+        .cursor(t.interactive_cursor())
+        .hover_group_pointer()
+        .on_press(move |s: &mut DesktopState| {
+            if has_detail {
+                s.toggle_transcript_block(&block_key, default_open);
+            }
+        });
+
+    if show_icon {
+        let mut g = icon(&icons::TERMINAL, 14.0).color(tool_status_color(tool, t));
+        if !is_error && !is_running {
+            g = g.group_color(t.text_primary);
+        }
+        line = line.child(g);
+    }
+    let verb_el = if is_running {
+        render_shimmer_text(
+            format!("tool-verb-{}", tool.id),
+            verb,
+            t.ty_cv_ui,
+            t.cv_subtlest,
+            t.text_primary,
+            t,
+        )
+    } else {
+        text(verb)
+            .font(t.ty_cv_ui)
+            .color(t.cv_subtlest)
+            .group_color(t.text_primary)
+    };
+    line = line
+        .child(verb_el)
+        .child(
+            text(format!("$ {command}"))
+                .font(t.ty_tool_code)
+                .color(t.cv_subtle)
+                .group_color(t.text_primary)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    if is_error {
+        line = line.child(text("执行失败").font(t.ty_cv_ui).color(t.danger));
+    }
+    if tool.pending_approval {
+        line = line.child(render_pending_approval_badge(t));
+    }
+    if has_detail {
+        line = line.child(
+            icon(
+                if expanded {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                11.5,
+            )
+            .color(t.cv_subtlest)
+            .group_color(t.text_primary),
+        );
+    }
+
+    let mut wrap = col().w_full().min_w(0.0).gap(6.0).child(line);
+    if expanded && has_detail {
+        let out_str = tool.output.as_deref().unwrap_or("");
+        wrap = wrap.child(render_tool_output_inset(
+            &tool.id,
+            Some(&command),
+            out_str,
+            is_error,
+            state,
+            t,
+        ));
+    }
+    wrap
+}
+
+fn render_other_tool_row(
+    scope: &str,
+    tool: &TurnToolCall,
+    show_icon: bool,
+    glyph: &'static Icon,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let is_running = tool.status == ToolStatus::Running;
+    let is_error = tool.status == ToolStatus::Error;
+    let has_output = tool
+        .output
+        .as_deref()
+        .is_some_and(|o| !o.trim().is_empty());
+    // Inside `SummaryGroup` (`!show_icon`), all tool cards default-collapse cleanly even on error.
+    let default_open = show_icon && is_error;
+    let block_key = tool_block_key(scope, &tool.id);
+    let expanded = state.is_transcript_block_expanded(&block_key, default_open);
+
+    // Quiet hover-darken-only trigger (no gray hover box fill).
+    let mut line = row()
+        .key(format!("live-tool-row-{}", tool.id))
+        .role("button")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .cursor(t.interactive_cursor())
+        .hover_group_pointer()
+        .on_press(move |s: &mut DesktopState| {
+            if has_output {
+                s.toggle_transcript_block(&block_key, default_open);
+            }
+        });
+
+    if show_icon {
+        let mut g = icon(glyph, 15.0).color(tool_status_color(tool, t));
+        if !is_error && !is_running {
+            g = g.group_color(t.text_primary);
+        }
+        line = line.child(g);
+    }
+    line = line.child(
+        text(tool.name.clone())
+            .font(t.ty_cv_ui)
+            .color(t.cv_subtlest)
+            .group_color(t.text_primary),
+    );
+    if let Some(s) = tool.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        line = line.child(
+            text(s.to_owned())
+                .font(t.ty_cv_ui)
+                .color(t.cv_subtle)
+                .group_color(t.text_primary)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    }
+    if is_error {
+        line = line.child(text("执行失败").font(t.ty_cv_ui).color(t.danger));
+    }
+    if tool.pending_approval {
+        line = line.child(render_pending_approval_badge(t));
+    }
+    if has_output && expanded {
+        line = line.child(
+            icon(&icons::CHEVRON_DOWN, 12.5)
+                .color(t.cv_subtlest)
+                .group_color(t.text_primary),
+        );
+    }
+
+    let mut wrap = col().w_full().min_w(0.0).gap(8.0).child(line);
+    if expanded
+        && let Some(out) = tool.output.as_deref()
+        && !out.trim().is_empty()
+    {
+        wrap = wrap.child(render_tool_output_inset(
+            &tool.id, None, out, is_error, state, t,
+        ));
+    }
+    wrap
+}
+
+/// Unified single-card Shell / Tool Output container (`r=8`, single `code_inset_bg` `#FAFAFA`/`#242424`
+/// fill, `0.5px` hairline border, zero shadow, zero split mid-card divider):
+/// - Quiet top-left `Shell` (or `输出`) label
+/// - **ONE** top-right `24x24` Copy icon button with tooltip (`复制输出` / `复制命令`)
+/// - Optional `$ command` + scrollable monospace output seamlessly inside the same card
+/// - Quiet bottom-right footer (`退出码 N` / `执行失败`) when a non-zero exit code or error occurs.
+fn render_tool_output_inset(
+    tool_id: &str,
+    command: Option<&str>,
+    output: &str,
+    is_error: bool,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let trimmed_out = output.trim_end();
+    let clipped: String = if trimmed_out.chars().count() > 1600 {
+        let head: String = trimmed_out.chars().take(1600).collect();
+        format!("{head}\n…（输出已截断）")
+    } else {
+        trimmed_out.to_owned()
+    };
+
+    let cmd_mono = t.ty_tool_code;
+    let copy_key = format!("tool-copy:{tool_id}");
+    let copied = state.is_copied_feedback_active(&copy_key);
+    let (copy_payload, copy_tip, copy_toast) = if !trimmed_out.is_empty() {
+        (trimmed_out.to_owned(), "复制输出", "已复制输出")
+    } else if let Some(cmd) = command {
+        (cmd.to_owned(), "复制命令", "已复制命令")
+    } else {
+        (String::new(), "复制输出", "已复制输出")
+    };
+
+    let copy_btn = el()
+        .key(format!("tool-copy-btn-{tool_id}"))
+        .role("button")
+        .label(copy_tip)
+        .help(if copied { "已复制" } else { copy_tip })
+        .help_above()
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .hover(t.hover)
+        .press(t.selected)
+        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+            tx.copy(&copy_payload);
+            s.mark_copied(copy_key.clone(), copy_toast);
+        })
+        .child(
+            icon(if copied { &icons::CHECK } else { &icons::COPY }, 12.0).color(if copied {
+                t.cv_added
+            } else {
+                t.cv_subtle
+            }),
+        );
+
+    let card_title = if command.is_some() { "Shell" } else { "输出" };
+    let header = row()
+        .key(format!("tool-inset-head-{tool_id}"))
+        .w_full()
+        .min_w(0.0)
+        .pl(14.0)
+        .pr(10.0)
+        .pt(8.0)
+        .pb(2.0)
+        .center_y()
+        .child(text(card_title).font(t.ty_cv_sm).color(t.cv_subtlest))
+        .child(el().grow(1.0))
+        .child(copy_btn);
+
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .pt(4.0)
+        .pb(10.0)
+        .gap(6.0);
+
+    if let Some(cmd) = command {
+        body = body.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .items_start()
+                .child(text("$").font(cmd_mono).color(t.cv_subtlest))
+                .child(
+                    text(cmd.to_owned())
+                        .font(cmd_mono)
+                        .color(t.text_primary)
+                        .wrap_anywhere()
+                        .selectable(true)
+                        .selection_color(t.selection_bg)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    if !clipped.is_empty() {
+        body = body.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .max_h(184.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    text(clipped)
+                        .font(cmd_mono)
+                        .color(t.cv_subtle)
+                        .wrap_anywhere()
+                        .selectable(true)
+                        .selection_color(t.selection_bg)
+                        .copy_breaks(2, 2),
+                ),
+        );
+    }
+
+    let footer_label = match extract_exit_code(trimmed_out) {
+        Some(code) if code != 0 => Some(format!("退出码 {code}")),
+        Some(_) if is_error => Some("执行失败".into()),
+        None if is_error => Some("执行失败".into()),
+        _ => None,
+    };
+
+    let mut card = col()
+        .key(format!("tool-inset-{tool_id}"))
+        .w_full()
+        .min_w(0.0)
+        .radius(8.0)
+        .fill(t.code_inset_bg)
+        .border(0.5, t.hairline)
+        .clip_rounded(8.0)
+        .child(header)
+        .child(body);
+
+    if let Some(status_text) = footer_label {
+        card = card.child(
+            row()
+                .key(format!("tool-inset-footer-{tool_id}"))
+                .w_full()
+                .px(14.0)
+                .pb(8.0)
+                .justify_end()
+                .center_y()
+                .child(text(status_text).font(t.ty_cv_sm).color(t.cv_subtlest)),
+        );
+    }
+
+    card
+}
+
+fn extract_diff_preview_lines(output: &str) -> Vec<&str> {
+    let lines: Vec<&str> = output.lines().take(24).collect();
+    let looks_like_diff = lines.iter().any(|l| {
+        l.starts_with("@@")
+            || l.starts_with("+++ ")
+            || l.starts_with("--- ")
+            || (l.starts_with('+') && !l.starts_with("+++"))
+            || (l.starts_with('-') && !l.starts_with("---"))
+    });
+    if looks_like_diff { lines } else { Vec::new() }
+}
+
+fn count_diff_lines(lines: &[&str]) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in lines {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+/// Inline diff preview matched 1:1 to `pigcode-electron` `tool-cards.css` `.inline-diff`:
+/// `border-radius: 12px`, `border: 1px solid var(--cv-border)`, `background: var(--cv-card)`,
+/// `12/20` mono, and `3px` left accent bar on added/removed lines.
+fn render_inline_diff_preview(tool_id: &str, lines: &[&str], t: &PigcodeTheme) -> El {
+    let diff_mono = TextStyle {
+        line_height: 20.0,
+        ..t.ty_cv_mono
+    };
+    let mut body = col().w_full().py(4.0);
+    for (idx, raw) in lines.iter().enumerate() {
+        let is_hunk = raw.starts_with("@@") || raw.starts_with("+++") || raw.starts_with("---");
+        let is_add = !is_hunk && raw.starts_with('+');
+        let is_del = !is_hunk && raw.starts_with('-');
+        let (bg, fg, bar_col) = if is_hunk {
+            (Color::TRANSPARENT, t.cv_subtlest, Color::TRANSPARENT)
+        } else if is_add {
+            (t.diff_add_bg, t.text_primary, t.cv_added)
+        } else if is_del {
+            (t.diff_del_bg, t.text_primary, t.cv_removed)
+        } else {
+            (Color::TRANSPARENT, t.cv_subtle, Color::TRANSPARENT)
+        };
+        let shown = if raw.is_empty() { " " } else { *raw };
+        body = body.child(
+            row()
+                .key(format!("edit-diff-{tool_id}-{idx}"))
+                .w_full()
+                .fill(bg)
+                .items_stretch()
+                .child(el().w(3.0).fill(bar_col).a11y_hidden())
+                .child(
+                    el().grow(1.0).shrink().min_w(0.0).px(10.0).child(
+                        text(shown.to_owned())
+                            .font(diff_mono)
+                            .color(fg)
+                            .wrap()
+                            .selectable(true)
+                            .selection_color(t.selection_bg),
+                    ),
+                ),
+        );
+    }
+
+    let footer = row()
+        .w_full()
+        .h(28.0)
+        .px(12.0)
+        .center_y()
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .key(format!("edit-open-diff-{tool_id}"))
+                .role("button")
+                .h(22.0)
+                .px(6.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| {
+                    open_diff_tab(s);
+                })
+                .child(icon(&icons::DIFF_PM, 11.5).color(t.cv_subtle))
+                .child(text("在工作台查看完整改动").font(t.ty_cv_sm).color(t.cv_subtle)),
+        );
+
+    col()
+        .key(format!("tool-diff-preview-{tool_id}"))
+        .w_full()
+        .min_w(0.0)
+        .radius(12.0)
+        .fill(t.elevated_bg)
+        .border(1.0, t.hairline)
+        .clip_rounded(12.0)
+        .child(body)
+        .child(el().w_full().h(1.0).fill(t.cv_hairline).a11y_hidden())
+        .child(footer)
+}
+
+// ---------------------------------------------------------------------------
+// Subagent, Question, Notice, Error, Interrupted
+// ---------------------------------------------------------------------------
+
+/// Subagent row matched 1:1 to `pigcode-electron` `subagent-card.tsx` & `timeline-work-middle-light.png`:
+/// quiet inline `15/24` `ToolRow` (`BOT` 15px + `"子 Agent"` + olive-green `subagent.name` + task summary);
+/// clicking expands a `.tool-card` with prompt and result.
+fn render_subagent_block(
+    scope: &str,
+    subagent: &TurnSubagentCall,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let role_name = subagent
+        .name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Agent");
+    let preview = subagent
+        .summary
+        .as_deref()
+        .or(subagent.prompt.as_deref())
+        .unwrap_or("");
+
+    let block_key = subagent_block_key(scope, &subagent.tool_id);
+    let expanded = state.is_transcript_block_expanded(&block_key, false);
+    let has_detail = subagent.prompt.is_some() || subagent.summary.is_some();
+    let toggle_key = block_key.clone();
+
+    // Quiet hover-darken-only trigger (no gray hover box fill; preserves olive `cv_subagent_fg`).
+    let mut line = row()
+        .key(format!("live-subagent-toggle-{}", subagent.tool_id))
+        .role("button")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .cursor(t.interactive_cursor())
+        .hover_group_pointer()
+        .on_press(move |s: &mut DesktopState| {
+            if has_detail {
+                s.toggle_transcript_block(&toggle_key, false);
+            }
+        })
+        .child(
+            icon(&icons::BOT, 15.0)
+                .color(t.cv_subtle)
+                .group_color(t.text_primary),
+        )
+        .child(
+            text("子 Agent")
+                .font(t.ty_cv_ui)
+                .color(t.cv_subtle)
+                .group_color(t.text_primary),
+        )
+        .child(
+            text(role_name.to_owned())
+                .font(t.ty_cv_ui)
+                .color(t.cv_subagent_fg),
+        );
+
+    if !preview.is_empty() {
+        line = line.child(
+            text(preview.to_owned())
+                .font(t.ty_cv_ui)
+                .color(t.cv_subtle)
+                .group_color(t.text_primary)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    }
+
+    match subagent.status {
+        ToolStatus::Error => {
+            line = line.child(text("执行失败").font(t.ty_cv_ui).color(t.danger));
+        }
+        ToolStatus::Stopped => {
+            line = line.child(text("已停止").font(t.ty_cv_ui).color(t.cv_subtlest));
+        }
+        ToolStatus::Running => {
+            line = line.child(el().size(6.0, 6.0).radius(3.0).fill(t.warning));
+        }
+        ToolStatus::Completed => {}
+    }
+
+    if has_detail && expanded {
+        line = line.child(
+            icon(&icons::CHEVRON_DOWN, 12.5)
+                .color(t.cv_subtlest)
+                .group_color(t.text_primary),
+        );
+    }
+
+    let mut wrap = col()
+        .key(format!("live-subagent-{}", subagent.tool_id))
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(line);
+
+    if expanded && has_detail {
+        let mut detail = col()
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(12.0)
+            .radius(12.0)
+            .fill(t.elevated_bg)
+            .border(1.0, t.hairline);
+        if let Some(p) = subagent.prompt.as_deref() {
+            detail = detail.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(text("任务").font(t.ty_cv_sm).color(t.cv_subtle))
+                    .child(
+                        text(p.to_owned())
+                            .font(t.ty_transcript)
+                            .color(t.text_primary)
+                            .wrap()
+                            .selectable(true)
+                            .selection_color(t.selection_bg),
+                    ),
+            );
+        }
+        if let Some(sum) = subagent.summary.as_deref() {
+            detail = detail.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(text("结果").font(t.ty_cv_sm).color(t.cv_subtle))
+                    .child(
+                        text(sum.to_owned())
+                            .font(t.ty_transcript)
+                            .color(if subagent.status == ToolStatus::Error {
+                                t.danger
+                            } else {
+                                t.text_primary
+                            })
+                            .wrap()
+                            .selectable(true)
+                            .selection_color(t.selection_bg),
+                    ),
+            );
+        }
+        wrap = wrap.child(detail);
+    }
+
+    wrap
+}
+
+fn render_question_block(question: &TurnQuestionItem, t: &PigcodeTheme) -> El {
+    let answered = !question.answers.is_empty();
+    let status_label = if answered { "已回答" } else { "等待回答" };
+    let mut card = col()
+        .key(format!("turn-question-{}", question.request_id.0))
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(t.elevated_bg)
+        .border(1.0, t.hairline)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::INFO_CIRCLE, 15.0).color(t.cv_subtle))
+                .child(
+                    text("交互确认")
+                        .font(t.ty_cv_ui_medium)
+                        .color(t.text_primary)
+                        .grow(1.0),
+                )
+                .child(
+                    text(status_label)
+                        .font(t.ty_cv_sm)
+                        .color(if answered { t.cv_subtlest } else { t.warning }),
+                ),
+        );
+
+    for q in &question.questions {
+        let mut q_col = col().w_full().min_w(0.0).gap(3.0).child(
+            text(q.question.clone())
+                .font(t.ty_cv_ui_medium)
+                .color(t.text_primary)
+                .wrap()
+                .selectable(true)
+                .selection_color(t.selection_bg),
+        );
+        if let Some(ans) = question.answers.iter().find(|a| a.question_id == q.id) {
+            let mut parts: Vec<String> = ans.selected.clone();
+            if let Some(custom) = ans.custom_text.as_deref().filter(|s| !s.trim().is_empty()) {
+                parts.push(custom.trim().to_owned());
+            }
+            if !parts.is_empty() {
+                q_col = q_col.child(
+                    text(parts.join("、"))
+                        .font(t.ty_cv_ui)
+                        .color(t.cv_subtle)
+                        .wrap()
+                        .selectable(true)
+                        .selection_color(t.selection_bg),
+                );
+            }
+        }
+        card = card.child(q_col);
+    }
+
+    card
+}
+
+fn render_notice_banner(key: String, level: NoticeLevel, message: &str, t: &PigcodeTheme) -> El {
+    let (glyph, accent, bg): (&'static Icon, Color, Color) = match level {
+        NoticeLevel::Info => (&icons::INFO_CIRCLE, t.cv_subtle, t.cv_inline_code),
+        NoticeLevel::Warning => (&icons::ALERT_CIRCLE, t.warning, t.warning.alpha(0.14)),
+        NoticeLevel::Error => (&icons::ALERT_CIRCLE, t.danger, t.danger.alpha(0.10)),
+    };
+
+    row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(6.0)
+        .gap(8.0)
+        .items_start()
+        .radius(8.0)
+        .fill(bg)
+        .child(el().pt(3.0).child(icon(glyph, 14.0).color(accent)))
+        .child(
+            text(message.to_owned())
+                .font(t.ty_cv_sm)
+                .color(accent)
+                .wrap()
+                .selectable(true)
+                .selection_color(t.selection_bg)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+}
+
+fn render_error_banner(key: String, message: &str, t: &PigcodeTheme) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .items_start()
+        .radius(8.0)
+        .fill(t.cv_removed.alpha(0.10))
+        .child(el().pt(4.0).child(icon(&icons::ALERT_CIRCLE, 15.0).color(t.danger)))
+        .child(
+            text(format!("运行失败：{message}"))
+                .font(t.ty_cv_ui)
+                .color(t.danger)
+                .wrap()
+                .selectable(true)
+                .selection_color(t.selection_bg)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+}
+
+fn render_interrupted_banner(key: String, reason: Option<&str>, t: &PigcodeTheme) -> El {
+    let label = match reason.filter(|r| !r.trim().is_empty()) {
+        Some(r) => format!("运行已中断（{}）", r.trim()),
+        None => "运行已中断".into(),
+    };
+    row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(t.cv_inline_code)
+        .child(icon(&icons::STOP_CIRCLE, 14.0).color(t.cv_subtle))
+        .child(
+            text(label)
+                .font(t.ty_cv_sm)
+                .color(t.cv_subtle)
+                .wrap()
+                .selectable(true)
+                .selection_color(t.selection_bg)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+}
+
+fn open_diff_tab(s: &mut DesktopState) {
+    s.open_diff_for_turn_or_session(None);
+}
+
+fn open_checkpoints_tab(s: &mut DesktopState) {
+    s.workbench.open_or_replace_new_tab(WorkbenchTab {
+        id: "tab:checkpoints".into(),
+        kind: WorkbenchTabKind::Checkpoints,
+        title: "检查点".into(),
+        badge: None,
+        closable: true,
+        preview: false,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Shimmer, Thought Heading Extraction, and Exit-Code Parsing
+// ---------------------------------------------------------------------------
+
+/// GPU-driven soft-clip text shimmer matching `anomalyco/opencode-rune` `working.rs`:
+/// a soft-edged band slides across a lit copy of `words` via `LoopSpec::slide` (zero Rust
+/// rebuilds per frame), falling back to calm static text when `t.reduce_motion` is enabled.
+fn render_shimmer_text(
+    key: impl Into<String>,
+    words: &str,
+    font: TextStyle,
+    base_color: Color,
+    lit_color: Color,
+    t: &PigcodeTheme,
+) -> El {
+    // Status verbs (`正在思考`, `正在执行`, `工作中`) must never shrink or ellipsize when
+    // paired with a wide trailing marquee or file path.
+    let base = text(words.to_owned())
+        .key("base")
+        .font(font)
+        .color(base_color);
+    if t.reduce_motion || words.trim().is_empty() {
+        return row().key(key).child(base);
+    }
+
+    let approx_w = approx_label_width(words, font.size).clamp(48.0, 480.0);
+    let band_w = (approx_w * 0.36).clamp(32.0, 96.0);
+    let soft = band_w * 0.45;
+    let x0 = -band_w;
+    let x1 = approx_w + band_w * 0.65;
+    let period = 1.85;
+    let spec_window =
+        LoopSpec::slide(period, [x0 / band_w, 0.0], [x1 / band_w, 0.0]).easing(Easing::LINEAR);
+    let spec_copy =
+        LoopSpec::slide(period, [-x0 / band_w, 0.0], [-x1 / band_w, 0.0]).easing(Easing::LINEAR);
+
+    let lit_copy = el()
+        .key("lit")
+        .absolute(0.0, 0.0)
+        .w(band_w)
+        .h_full()
+        .looping(spec_copy)
+        .child(
+            text(words.to_owned())
+                .font(font)
+                .color(lit_color)
+                .absolute(0.0, 0.0),
+        );
+    let sheen = el()
+        .key("sheen")
+        .absolute(0.0, 0.0)
+        .w(band_w)
+        .h_full()
+        .clip_fade(soft, 0.0, soft, 0.0)
+        .looping(spec_window)
+        .child(lit_copy);
+
+    row()
+        .key(key)
+        .clip_rounded(0.0)
+        .child(base)
+        .child(sheen)
+}
+
+fn approx_label_width(words: &str, font_size: f32) -> f32 {
+    words
+        .chars()
+        .map(|c| {
+            if !c.is_ascii() {
+                font_size * 1.0
+            } else {
+                match c {
+                    'i' | 'l' | 'I' | 'j' | 'f' | 't' | 'r' | ' ' | '.' | ',' | ':' | ';' | '!'
+                    | '\'' | '`' | '|' => font_size * 0.34,
+                    'm' | 'w' | 'M' | 'W' | '@' | '%' => font_size * 0.82,
+                    'A'..='Z' => font_size * 0.66,
+                    _ => font_size * 0.55,
+                }
+            }
+        })
+        .sum()
+}
+
+/// Extracts the latest completed Markdown heading (`**Heading**`, `# Heading`, or concise first
+/// sentence) from a reasoning stream, matching `opencode-rune` `working/heading.rs`.
+fn extract_reasoning_heading(thought: &str) -> Option<String> {
+    let mut latest_heading: Option<String> = None;
+    for raw in thought.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('#') {
+            let clean = rest.trim_start_matches('#').trim();
+            if !clean.is_empty() {
+                latest_heading = Some(clean.to_owned());
+            }
+            continue;
+        }
+        if let Some(inner) = line.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
+            let clean = inner.trim();
+            if !clean.is_empty() && !clean.contains("**") {
+                latest_heading = Some(clean.to_owned());
+            }
+        }
+    }
+    if latest_heading.is_some() {
+        return latest_heading;
+    }
+    thought
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+/// Parses a numeric exit code from common shell output formats (e.g. `exit code 1`,
+/// `exit status: 127`, `exited with code 2`, `退出码 1`) for the unified Shell card footer.
+fn extract_exit_code(output: &str) -> Option<i32> {
+    const PATTERNS: &[&str] = &[
+        "退出码:",
+        "退出码：",
+        "退出码 ",
+        "exit code:",
+        "exit code ",
+        "exit status:",
+        "exit status ",
+        "exited with code ",
+        "exited with status ",
+    ];
+    for line in output.lines().rev() {
+        let lower = line.to_ascii_lowercase();
+        for pat in PATTERNS {
+            if let Some(idx) = lower.rfind(pat) {
+                let tail = lower[idx + pat.len()..].trim_start();
+                let digits: String = tail
+                    .chars()
+                    .enumerate()
+                    .take_while(|&(i, c)| c.is_ascii_digit() || (i == 0 && c == '-'))
+                    .map(|(_, c)| c)
+                    .collect();
+                if let Ok(code) = digits.parse::<i32>() {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
+}

@@ -6,8 +6,40 @@
 //! - Zero drop shadow on the main container and panels; soft ambient shadow reserved for overlays only.
 
 use rune::{Color, ColorScheme, Cursor, Family, Shadow, TextStyle};
-use rune_kit::{Kit, PaletteFocus, PaletteSeed};
+use rune_kit::syntax::{Syntax, SyntaxTheme};
+use rune_kit::{Kit, MarkdownStyle, PaletteFocus, PaletteSeed, TableShrink};
 use serde::{Deserialize, Serialize};
+
+/// Bundled open-source SIL OFL 1.1 fonts matching `anomalyco/opencode-rune`:
+/// - `InterVariable.ttf`: variable sans delivering real `440/530/600/670` weights for Latin &
+///   digits while Rune's automatic system CJK fallback renders PingFang SC / YaHei / Noto Sans CJK.
+/// - `OpenMono-{Regular,Bold,Italic}.ttf`: crisp monospace for inline code, fenced code blocks,
+///   diffs, and the embedded PTY terminal.
+pub const BUNDLED_FONTS: &[&[u8]] = &[
+    include_bytes!("../../assets/fonts/InterVariable.ttf"),
+    include_bytes!("../../assets/fonts/OpenMono-Regular.ttf"),
+    include_bytes!("../../assets/fonts/OpenMono-Bold.ttf"),
+    include_bytes!("../../assets/fonts/OpenMono-Italic.ttf"),
+];
+
+/// Declared weight ranges for bundled static mono cuts so `530`-weight inline code stays on
+/// `OpenMono-Regular` (`100..=599`) rather than jumping to `OpenMono-Bold` (`600..=900`),
+/// matching `anomalyco/opencode-rune` `apps/desktop/src/shell/appearance/mod.rs::FACE_WEIGHTS`.
+pub const BUNDLED_FACE_WEIGHTS: &[rune::text::FaceWeights] = &[
+    rune::text::FaceWeights {
+        family: "OpenMono",
+        weight: 400.0,
+        range: (100.0, 599.0),
+    },
+    rune::text::FaceWeights {
+        family: "OpenMono",
+        weight: 700.0,
+        range: (600.0, 900.0),
+    },
+];
+
+/// Default `(sans, mono)` font slot families registered on `AppSpec::families`.
+pub const BUNDLED_FONT_FAMILIES: (&str, &str) = ("Inter", "OpenMono");
 
 /// User-selected appearance mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,7 +116,7 @@ impl AccentPreset {
     #[must_use]
     pub const fn hex(self, dark: bool) -> &'static str {
         match (self, dark) {
-            (Self::Graphite, false) => "#262626",
+            (Self::Graphite, false) => "#242424",
             (Self::Graphite, true) => "#EDEDED",
             (Self::Cobalt, false) => "#2563EB",
             (Self::Cobalt, true) => "#3B82F6",
@@ -102,7 +134,7 @@ impl AccentPreset {
     #[must_use]
     pub fn primary_bg(self, dark: bool) -> Color {
         match (self, dark) {
-            (Self::Graphite, false) => hex_rgb(0x26, 0x26, 0x26),
+            (Self::Graphite, false) => hex_rgb(0x24, 0x24, 0x24),
             (Self::Graphite, true) => hex_rgb(0xED, 0xED, 0xED),
             (Self::Cobalt, false) => hex_rgb(0x25, 0x63, 0xEB),
             (Self::Cobalt, true) => hex_rgb(0x3B, 0x82, 0xF6),
@@ -173,10 +205,10 @@ pub const THEME_PRESETS: &[ThemePresetDef] = &[
         id: "pigcode",
         name: "Pigcode",
         light_bg: "#FFFFFF",
-        light_fg: "#202020",
-        light_accent: "#262626",
-        dark_bg: "#1D1D1D",
-        dark_fg: "#EDEDED",
+        light_fg: "#161616",
+        light_accent: "#242424",
+        dark_bg: "#161616",
+        dark_fg: "#FAFAFA",
         dark_accent: "#EDEDED",
     },
     ThemePresetDef {
@@ -275,7 +307,7 @@ impl UiFontChoice {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::System => "系统",
+            Self::System => "默认",
             Self::Inter => "Inter",
             Self::PingFang => "苹方",
             Self::SourceHan => "思源黑体",
@@ -310,7 +342,7 @@ impl ContentFontChoice {
     pub const fn label(self) -> &'static str {
         match self {
             Self::SameAsUi => "与界面字体相同",
-            Self::System => "系统",
+            Self::System => "默认",
             Self::Inter => "Inter",
             Self::Serif => "衬线体",
         }
@@ -332,6 +364,7 @@ impl ContentFontChoice {
 pub enum CodeFontChoice {
     #[default]
     System,
+    OpenMono,
     JetBrainsMono,
     SfMono,
     FiraCode,
@@ -341,6 +374,7 @@ pub enum CodeFontChoice {
 impl CodeFontChoice {
     pub const ALL: &'static [Self] = &[
         Self::System,
+        Self::OpenMono,
         Self::JetBrainsMono,
         Self::SfMono,
         Self::FiraCode,
@@ -350,7 +384,8 @@ impl CodeFontChoice {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::System => "系统",
+            Self::System => "默认",
+            Self::OpenMono => "OpenMono",
             Self::JetBrainsMono => "JetBrains Mono",
             Self::SfMono => "SF Mono",
             Self::FiraCode => "Fira Code",
@@ -362,10 +397,24 @@ impl CodeFontChoice {
     pub const fn family(self) -> Family {
         match self {
             Self::System => Family::Mono,
+            Self::OpenMono => Family::Named("OpenMono"),
             Self::JetBrainsMono => Family::Named("JetBrains Mono"),
             Self::SfMono => Family::SystemMono,
             Self::FiraCode => Family::Named("Fira Code"),
             Self::Menlo => Family::Named("Menlo"),
+        }
+    }
+
+    /// CSS family list applied to Rune's mono slot so inline code and code blocks both follow
+    /// the user's selected monospace face while falling back cleanly to bundled `OpenMono`.
+    #[must_use]
+    pub const fn slot_family(self) -> &'static str {
+        match self {
+            Self::System | Self::OpenMono => "OpenMono",
+            Self::JetBrainsMono => "JetBrains Mono, OpenMono",
+            Self::SfMono => "ui-monospace, OpenMono",
+            Self::FiraCode => "Fira Code, OpenMono",
+            Self::Menlo => "Menlo, OpenMono",
         }
     }
 }
@@ -486,10 +535,16 @@ impl ThemeSlotConfig {
     }
 }
 
+/// Schema version for default appearance migrations (`13/13/12` -> `opencode-rune` `13/14/13`).
+pub const APPEARANCE_DEFAULTS_VERSION: u8 = 2;
+
 /// Complete ChatGPT-inspired appearance configuration persisted in `settings.json["desktop.uiPrefs"]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppearanceConfig {
+    /// Persisted defaults migration version (`0` for pre-Wave-7 configs, `2` for current).
+    #[serde(default)]
+    pub defaults_version: u8,
     #[serde(default)]
     pub light: ThemeSlotConfig,
     #[serde(default)]
@@ -530,10 +585,10 @@ const fn default_ui_font_size() -> u8 {
     13
 }
 const fn default_content_font_size() -> u8 {
-    15
+    14
 }
 const fn default_code_font_size() -> u8 {
-    12
+    13
 }
 const fn default_contrast() -> u8 {
     45
@@ -545,6 +600,7 @@ const fn default_true() -> bool {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
+            defaults_version: APPEARANCE_DEFAULTS_VERSION,
             light: ThemeSlotConfig::default(),
             dark: ThemeSlotConfig::default(),
             separate_light_dark: false,
@@ -633,6 +689,101 @@ fn contrast_factor(contrast: u8) -> f32 {
     }
 }
 
+/// Exact 1:1 `anomalyco/opencode-rune` (`oc-2` theme in `apps/desktop/assets/themes.json` &
+/// `crates/opencode-ui/src/palette.rs::Code`) 13-token syntax highlighting palette + diff ink.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CodeSyntaxPalette {
+    pub comment: Color,
+    pub string: Color,
+    pub keyword: Color,
+    pub primitive: Color,
+    pub property: Color,
+    pub ty: Color,
+    pub constant: Color,
+    pub punctuation: Color,
+    pub variable: Color,
+    /// Muted unhighlighted code base ink (`#6F6F6F` light / `#A0A0A0` dark) also bound to
+    /// `Syntax::Parameter` and `.code_block_text(...)`.
+    pub parameter: Color,
+    pub info: Color,
+    pub operator: Color,
+    pub regexp: Color,
+    pub diff_add: Color,
+    pub diff_delete: Color,
+}
+
+impl CodeSyntaxPalette {
+    /// Returns the exact `opencode-rune` (`oc-2`) Light or Dark 13-token syntax palette.
+    #[must_use]
+    pub fn opencode(dark: bool) -> Self {
+        if dark {
+            Self {
+                comment: hex_rgb(0xAE, 0xAE, 0xAE),
+                string: hex_rgb(0x96, 0xE3, 0xA6),
+                keyword: hex_rgb(0xF7, 0x99, 0xC6),
+                primitive: hex_rgb(0xF7, 0x99, 0xC6),
+                property: hex_rgb(0xFF, 0xC1, 0xA4),
+                ty: hex_rgb(0x9E, 0x99, 0xF7),
+                constant: hex_rgb(0x93, 0xE9, 0xF6),
+                punctuation: hex_rgb(0x70, 0x70, 0x70),
+                variable: hex_rgb(0xED, 0xED, 0xED),
+                parameter: hex_rgb(0xA0, 0xA0, 0xA0),
+                info: hex_rgb(0xFA, 0xCF, 0xFE),
+                operator: hex_rgb(0x70, 0x70, 0x70),
+                regexp: hex_rgb(0xA0, 0xA0, 0xA0),
+                diff_add: hex_rgb(0x6B, 0xD5, 0x86),
+                diff_delete: hex_rgb(0xF1, 0x74, 0x71),
+            }
+        } else {
+            Self {
+                comment: hex_rgb(0x5C, 0x5C, 0x5C),
+                string: hex_rgb(0x19, 0x8B, 0x43),
+                keyword: hex_rgb(0xC8, 0x3D, 0x8B),
+                primitive: hex_rgb(0xC8, 0x3D, 0x8B),
+                property: hex_rgb(0xD1, 0x64, 0x27),
+                ty: hex_rgb(0x52, 0x30, 0xC2),
+                constant: hex_rgb(0x00, 0x7B, 0x80),
+                punctuation: hex_rgb(0x6F, 0x6F, 0x6F),
+                variable: hex_rgb(0x17, 0x17, 0x17),
+                parameter: hex_rgb(0x6F, 0x6F, 0x6F),
+                info: hex_rgb(0x8C, 0x18, 0x96),
+                operator: hex_rgb(0x6F, 0x6F, 0x6F),
+                regexp: hex_rgb(0x6F, 0x6F, 0x6F),
+                diff_add: hex_rgb(0x19, 0x8B, 0x43),
+                diff_delete: hex_rgb(0xB8, 0x2D, 0x35),
+            }
+        }
+    }
+
+    /// Maps all 17 `rune_kit::syntax::Syntax` token kinds identically to `anomalyco/opencode-rune`
+    /// (`crates/opencode-ui/src/palette.rs::Code::syntax`), including bold Markdown headings.
+    #[must_use]
+    pub fn to_syntax_theme(self, base: SyntaxTheme) -> SyntaxTheme {
+        [
+            (Syntax::Keyword, self.keyword),
+            (Syntax::String, self.string),
+            (Syntax::Number, self.constant),
+            (Syntax::Comment, self.comment),
+            (Syntax::Type, self.ty),
+            (Syntax::Function, self.primitive),
+            (Syntax::Property, self.variable),
+            (Syntax::Punctuation, self.punctuation),
+            (Syntax::Inserted, self.diff_add),
+            (Syntax::Deleted, self.diff_delete),
+            (Syntax::Parameter, self.parameter),
+            (Syntax::Heading, self.keyword),
+            (Syntax::Link, self.info),
+            (Syntax::Operator, self.operator),
+            (Syntax::Regex, self.regexp),
+            (Syntax::Attribute, self.property),
+            (Syntax::Variable, self.variable),
+        ]
+        .into_iter()
+        .fold(base, |theme, (kind, color)| theme.with(kind, color))
+        .with_weight(Syntax::Heading, 700.0)
+    }
+}
+
 /// Complete Pigcode visual palette + typography + underlying `rune_kit::Kit`.
 #[derive(Clone)]
 pub struct PigcodeTheme {
@@ -640,6 +791,7 @@ pub struct PigcodeTheme {
     pub pointer_cursor: bool,
     pub reduce_motion: bool,
     pub kit: Kit,
+    pub code_syntax: CodeSyntaxPalette,
     // Outer ring & chrome
     pub ring_bg: Color,
     pub frost_veil: Color,
@@ -651,9 +803,13 @@ pub struct PigcodeTheme {
     pub elevated_bg: Color,
     pub field_bg: Color,
     pub code_inset_bg: Color,
+    /// Opaque active pill/row surface (`#F2F2F2` light / `#2E2E2E` dark, matching `cv_user_fill`
+    /// and `opencode-rune` `layer-02`) used uniformly across active sidebar rows and chrome tabs.
+    pub surface_active: Color,
     // Interactive overlays (strictly neutral)
     pub hover: Color,
     pub selected: Color,
+    pub selection_bg: Color,
     // Hairline borders
     pub hairline: Color,
     pub control_border: Color,
@@ -666,10 +822,30 @@ pub struct PigcodeTheme {
     // Primary action / switch on
     pub primary_bg: Color,
     pub primary_fg: Color,
-    // Semantic statuses
+    // Semantic statuses & diff tints
     pub success: Color,
     pub warning: Color,
     pub danger: Color,
+    pub diff_add_bg: Color,
+    pub diff_del_bg: Color,
+    // Conversation-area semantic tokens (1:1 `pigcode-electron` / `opencode-rune`)
+    pub cv_subtle: Color,
+    pub cv_subtlest: Color,
+    pub cv_hairline: Color,
+    pub cv_user_fill: Color,
+    pub cv_code_block_bg: Color,
+    pub cv_inline_code: Color,
+    pub cv_added: Color,
+    pub cv_removed: Color,
+    pub cv_file_fg: Color,
+    pub cv_subagent_fg: Color,
+    // Markdown link & task checkbox tokens (`opencode-rune` parity)
+    pub md_link: Color,
+    pub md_link_hover: Color,
+    pub md_checkbox_checked: Color,
+    pub md_checkbox_mark: Color,
+    pub md_checkbox_unchecked: Color,
+    pub md_checkbox_border: Color,
     // Tooltip
     pub tooltip_bg: Color,
     pub tooltip_fg: Color,
@@ -678,8 +854,18 @@ pub struct PigcodeTheme {
     pub ty_page_title: TextStyle,
     pub ty_heading: TextStyle,
     pub ty_transcript: TextStyle,
+    pub ty_user_bubble: TextStyle,
+    pub ty_thought: TextStyle,
+    pub ty_cv_ui: TextStyle,
+    pub ty_cv_ui_medium: TextStyle,
+    pub ty_cv_sm: TextStyle,
+    pub ty_cv_mono: TextStyle,
+    pub ty_tool_code: TextStyle,
+    pub ty_cv_mono_sm: TextStyle,
+    pub ty_cv_diff_count: TextStyle,
     pub ty_ui: TextStyle,
     pub ty_ui_medium: TextStyle,
+    pub ty_ui_semibold: TextStyle,
     pub ty_caption: TextStyle,
     pub ty_small: TextStyle,
     pub ty_mono: TextStyle,
@@ -701,19 +887,19 @@ impl PigcodeTheme {
         let accent_hex = slot.effective_accent_hex(dark, accent);
 
         let bg_rgb = parse_hex_rgb(&bg_hex).unwrap_or(if dark {
-            (0x1D, 0x1D, 0x1D)
+            (0x16, 0x16, 0x16)
         } else {
             (0xFF, 0xFF, 0xFF)
         });
         let fg_rgb = parse_hex_rgb(&fg_hex).unwrap_or(if dark {
-            (0xED, 0xED, 0xED)
+            (0xFA, 0xFA, 0xFA)
         } else {
-            (0x20, 0x20, 0x20)
+            (0x16, 0x16, 0x16)
         });
         let accent_rgb = parse_hex_rgb(&accent_hex).unwrap_or(if dark {
             (0xED, 0xED, 0xED)
         } else {
-            (0x26, 0x26, 0x26)
+            (0x24, 0x24, 0x24)
         });
 
         let content_bg = hex_rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2);
@@ -736,14 +922,14 @@ impl PigcodeTheme {
 
         let ring_rgb = if is_default_surfaces {
             if dark {
-                (0x16, 0x16, 0x18)
+                (0x0E, 0x0E, 0x0F)
             } else {
-                (0xF3, 0xF3, 0xF5)
+                (0xF5, 0xF5, 0xF5)
             }
         } else if dark {
-            blend_rgb(bg_rgb, (0x08, 0x08, 0x0A), 0.25)
+            blend_rgb(bg_rgb, (0x08, 0x08, 0x08), 0.25)
         } else {
-            blend_rgb(bg_rgb, fg_rgb, 0.05)
+            blend_rgb(bg_rgb, fg_rgb, 0.04)
         };
         let ring_bg = hex_rgb(ring_rgb.0, ring_rgb.1, ring_rgb.2);
 
@@ -765,16 +951,16 @@ impl PigcodeTheme {
         let rail_active = if dark {
             hex_rgba(0xFF, 0xFF, 0xFF, (0.10 * cf).clamp(0.05, 0.20))
         } else {
-            hex_rgba(0x21, 0x21, 0x26, (0.075 * cf).clamp(0.04, 0.16))
+            hex_rgba(0x00, 0x00, 0x00, (0.07 * cf).clamp(0.04, 0.16))
         };
         let elevated_rgb = if is_default_surfaces {
             if dark {
-                (0x22, 0x22, 0x25)
+                (0x24, 0x24, 0x24)
             } else {
                 (0xFF, 0xFF, 0xFF)
             }
         } else if dark {
-            blend_rgb(bg_rgb, (0xFF, 0xFF, 0xFF), 0.04)
+            blend_rgb(bg_rgb, (0xFF, 0xFF, 0xFF), 0.06)
         } else {
             blend_rgb(bg_rgb, (0xFF, 0xFF, 0xFF), 0.35)
         };
@@ -782,62 +968,65 @@ impl PigcodeTheme {
 
         let field_rgb = if is_default_surfaces {
             if dark {
-                (0x24, 0x24, 0x27)
+                (0x24, 0x24, 0x24)
             } else {
-                (0xF4, 0xF4, 0xF5)
+                (0xF5, 0xF5, 0xF5)
             }
         } else {
-            blend_rgb(bg_rgb, fg_rgb, if dark { 0.06 } else { 0.045 })
+            blend_rgb(bg_rgb, fg_rgb, if dark { 0.06 } else { 0.04 })
         };
         let field_bg = hex_rgb(field_rgb.0, field_rgb.1, field_rgb.2);
 
         let code_inset_rgb = if is_default_surfaces {
             if dark {
-                (0x16, 0x16, 0x18)
+                (0x24, 0x24, 0x24)
             } else {
-                (0xF6, 0xF6, 0xF7)
+                (0xFA, 0xFA, 0xFA)
             }
-        } else if dark {
-            blend_rgb(bg_rgb, (0x00, 0x00, 0x00), 0.22)
         } else {
-            blend_rgb(bg_rgb, fg_rgb, 0.035)
+            blend_rgb(bg_rgb, fg_rgb, if dark { 0.06 } else { 0.02 })
         };
         let code_inset_bg = hex_rgb(code_inset_rgb.0, code_inset_rgb.1, code_inset_rgb.2);
 
         let hover = if dark {
-            hex_rgba(0xFF, 0xFF, 0xFF, (0.045 * cf).clamp(0.02, 0.12))
+            hex_rgba(0xFF, 0xFF, 0xFF, (0.06 * cf).clamp(0.03, 0.12))
         } else {
-            hex_rgba(0x21, 0x21, 0x26, (0.045 * cf).clamp(0.02, 0.12))
+            hex_rgba(0x00, 0x00, 0x00, (0.04 * cf).clamp(0.02, 0.10))
         };
         let selected = if dark {
-            hex_rgba(0xFF, 0xFF, 0xFF, (0.075 * cf).clamp(0.035, 0.16))
+            hex_rgba(0xFF, 0xFF, 0xFF, (0.10 * cf).clamp(0.05, 0.18))
         } else {
-            hex_rgba(0x21, 0x21, 0x26, (0.075 * cf).clamp(0.035, 0.16))
+            hex_rgba(0x00, 0x00, 0x00, (0.075 * cf).clamp(0.035, 0.16))
+        };
+        let selection_bg = if dark {
+            hex_rgba(0xFF, 0xFF, 0xFF, (0.18 * cf).clamp(0.12, 0.28))
+        } else {
+            hex_rgba(0x00, 0x00, 0x00, (0.14 * cf).clamp(0.10, 0.24))
         };
         let hairline = if dark {
-            hex_rgba(0xFF, 0xFF, 0xFF, (0.09 * cf).clamp(0.04, 0.22))
+            hex_rgba(0xFF, 0xFF, 0xFF, (0.10 * cf).clamp(0.04, 0.22))
         } else {
-            hex_rgba(0x21, 0x21, 0x26, (0.10 * cf).clamp(0.04, 0.24))
+            hex_rgba(0x00, 0x00, 0x00, (0.09 * cf).clamp(0.04, 0.22))
         };
         let control_border = if dark {
-            hex_rgba(0xFF, 0xFF, 0xFF, (0.14 * cf).clamp(0.06, 0.30))
+            hex_rgba(0xFF, 0xFF, 0xFF, (0.15 * cf).clamp(0.06, 0.30))
         } else {
-            hex_rgba(0x21, 0x21, 0x26, (0.14 * cf).clamp(0.06, 0.30))
+            hex_rgba(0x00, 0x00, 0x00, (0.14 * cf).clamp(0.06, 0.30))
         };
         let focus_border = if dark {
             hex_rgb(0xD4, 0xD4, 0xD4)
         } else {
-            hex_rgb(0x26, 0x26, 0x26)
+            hex_rgb(0x24, 0x24, 0x24)
         };
 
         let body_mix = if dark { 0.88 } else { 0.90 };
-        let sec_mix = (0.62 * cf).clamp(0.42, 0.84);
-        let mut_mix = (0.44 * cf).clamp(0.28, 0.68);
+        let sec_mix = (0.64 * cf).clamp(0.42, 0.84);
+        let mut_mix = (0.46 * cf).clamp(0.28, 0.68);
         let text_body = if is_default_surfaces && appearance.contrast == 45 {
             if dark {
-                hex_rgb(0xD4, 0xD4, 0xD4)
+                hex_rgb(0xE0, 0xE0, 0xE0)
             } else {
-                hex_rgb(0x33, 0x33, 0x33)
+                hex_rgb(0x24, 0x24, 0x24)
             }
         } else {
             let c = blend_rgb(bg_rgb, fg_rgb, body_mix);
@@ -845,20 +1034,16 @@ impl PigcodeTheme {
         };
         let text_secondary = if is_default_surfaces && appearance.contrast == 45 {
             if dark {
-                hex_rgb(0x9A, 0x9A, 0x9A)
+                hex_rgb(0xAE, 0xAE, 0xAE)
             } else {
-                hex_rgb(0x60, 0x60, 0x60)
+                hex_rgb(0x5C, 0x5C, 0x5C)
             }
         } else {
             let c = blend_rgb(bg_rgb, fg_rgb, sec_mix);
             hex_rgb(c.0, c.1, c.2)
         };
         let text_muted = if is_default_surfaces && appearance.contrast == 45 {
-            if dark {
-                hex_rgb(0x70, 0x70, 0x76)
-            } else {
-                hex_rgb(0x8C, 0x8C, 0x92)
-            }
+            hex_rgb(0x80, 0x80, 0x80)
         } else {
             let c = blend_rgb(bg_rgb, fg_rgb, mut_mix);
             hex_rgb(c.0, c.1, c.2)
@@ -877,6 +1062,105 @@ impl PigcodeTheme {
             hex_rgb(0xF8, 0x71, 0x71)
         } else {
             hex_rgb(0xE0, 0x31, 0x31)
+        };
+        let diff_add_bg = if dark {
+            hex_rgba(0x4A, 0xDE, 0x80, 0.14)
+        } else {
+            hex_rgba(0x1E, 0x8A, 0x3E, 0.10)
+        };
+        let diff_del_bg = if dark {
+            hex_rgba(0xF8, 0x71, 0x71, 0.14)
+        } else {
+            hex_rgba(0xE0, 0x31, 0x31, 0.10)
+        };
+
+        // Conversation 3-tier ink & semantic accents aligned to `anomalyco/opencode-rune`
+        // (`apps/desktop/assets/theme.json`: `grey-700`/`grey-600` light, `grey-500`/`grey-600` dark,
+        // `layer-02` = `#F2F2F2` light / `#2E2E2E` dark for soft borderless user bubbles).
+        let cv_subtle = if is_default_surfaces && appearance.contrast == 45 {
+            if dark {
+                hex_rgb(0xAE, 0xAE, 0xAE)
+            } else {
+                hex_rgb(0x5C, 0x5C, 0x5C)
+            }
+        } else {
+            let c = blend_rgb(bg_rgb, fg_rgb, (0.64 * cf).clamp(0.45, 0.80));
+            hex_rgb(c.0, c.1, c.2)
+        };
+        let cv_subtlest = if is_default_surfaces && appearance.contrast == 45 {
+            hex_rgb(0x80, 0x80, 0x80)
+        } else {
+            let mix = if dark { 0.44 } else { 0.46 };
+            let c = blend_rgb(bg_rgb, fg_rgb, (mix * cf).clamp(0.28, 0.65));
+            hex_rgb(c.0, c.1, c.2)
+        };
+        let cv_hairline = hairline.alpha(hairline.a * 0.60);
+        let cv_user_fill = if is_default_surfaces {
+            if dark {
+                hex_rgb(0x2E, 0x2E, 0x2E)
+            } else {
+                hex_rgb(0xF2, 0xF2, 0xF2)
+            }
+        } else {
+            let c = blend_rgb(bg_rgb, fg_rgb, if dark { 0.10 } else { 0.055 });
+            hex_rgb(c.0, c.1, c.2)
+        };
+        let surface_active = cv_user_fill;
+        let cv_code_block_bg = if is_default_surfaces {
+            if dark {
+                hex_rgb(0x15, 0x15, 0x15)
+            } else {
+                hex_rgb(0xFC, 0xFC, 0xFC)
+            }
+        } else if dark {
+            let c = blend_rgb(bg_rgb, (0x00, 0x00, 0x00), 0.08);
+            hex_rgb(c.0, c.1, c.2)
+        } else {
+            let c = blend_rgb(bg_rgb, (0xFF, 0xFF, 0xFF), 0.35);
+            hex_rgb(c.0, c.1, c.2)
+        };
+        // `opencode-rune` `palette.rs:473`: `color-mix(in oklch, text-base 8%, transparent)`
+        let cv_inline_code = text_primary.alpha(0.08);
+        let (md_link, md_link_hover) = if dark {
+            (hex_rgb(0xA2, 0xBC, 0xFF), hex_rgb(0xC3, 0xD4, 0xFD))
+        } else {
+            (hex_rgb(0x3B, 0x5C, 0xF6), hex_rgb(0x0B, 0x34, 0xF4))
+        };
+        let (md_checkbox_checked, md_checkbox_mark, md_checkbox_unchecked, md_checkbox_border) =
+            if dark {
+                (
+                    hex_rgb(0x75, 0x75, 0x75),
+                    hex_rgb(0x3B, 0x3B, 0x3B),
+                    hex_rgb(0x3B, 0x3B, 0x3B),
+                    hex_rgb(0x62, 0x62, 0x62),
+                )
+            } else {
+                (
+                    hex_rgb(0xD2, 0xD2, 0xD2),
+                    hex_rgb(0xFF, 0xFF, 0xFF),
+                    hex_rgb(0xF9, 0xF9, 0xF9),
+                    hex_rgb(0xD1, 0xD1, 0xD1),
+                )
+            };
+        let cv_added = if dark {
+            hex_rgb(0x46, 0xBF, 0x72)
+        } else {
+            hex_rgb(0x1E, 0x8A, 0x3E)
+        };
+        let cv_removed = if dark {
+            hex_rgb(0xFF, 0x5C, 0x5C)
+        } else {
+            hex_rgb(0xE0, 0x31, 0x31)
+        };
+        let cv_file_fg = if dark {
+            hex_rgb(0x8F, 0xC5, 0xEF)
+        } else {
+            hex_rgb(0x1A, 0x70, 0xB8)
+        };
+        let cv_subagent_fg = if dark {
+            hex_rgb(0xC8, 0xCD, 0x90)
+        } else {
+            hex_rgb(0x6F, 0x7A, 0x2F)
         };
 
         // Lock rune-kit semantic surfaces to unified `content_bg` and graphite controls.
@@ -910,6 +1194,9 @@ impl PigcodeTheme {
         kit.c.border_focus = focus_border;
         kit.c.hover = hover;
         kit.c.pressed = selected;
+        kit.c.success.icon = success;
+        kit.c.warning.icon = warning;
+        kit.c.danger.icon = danger;
         kit.c.knob = Color::WHITE;
         kit.c.knob_on = primary_fg;
 
@@ -958,18 +1245,81 @@ impl PigcodeTheme {
         let ty_ui_medium = TextStyle::new(ui_sz, ui_med_w)
             .family(ui_fam)
             .lh((ui_sz + 5.0).round());
+        let ty_ui_semibold = TextStyle::new(ui_sz, 600.0)
+            .family(ui_fam)
+            .lh((ui_sz + 4.0).round());
         let ty_caption = TextStyle::new((ui_sz - 1.0).max(10.0), ui_w)
             .family(ui_fam)
             .lh((ui_sz + 3.0).round());
         let ty_small = TextStyle::new((ui_sz - 2.0).max(9.0), ui_w)
             .family(ui_fam)
             .lh((ui_sz + 1.0).round());
-        let ty_transcript = TextStyle::new(content_sz, content_w)
+        // `anomalyco/opencode-rune` (`crates/opencode-ui/src/style.rs` & `crates/session-view/src/style.rs`)
+        // native Rune/Parley typography scale:
+        // - `MD`: 14/22.4 (w440), `BUBBLE`: 14/21 (w440), `THOUGHT`: 13/20 (w440)
+        // - `UI`: 13/16 (w440, tracking -0.04), `UI_MED`: 13/16 (w530, tracking -0.04)
+        // - `CODE`: 13/20 mono (w440), `TOOL_CODE`: 13/20 mono (w440, tracking -0.04)
+        // - `PROMPT_META` / `UI_SMALL`: 12/18 (w440, tracking +0.05)
+        let cv_body_w = if (content_w - 400.0).abs() < 1.0 {
+            440.0
+        } else {
+            content_w
+        };
+        let cv_ui_w = if (ui_w - 400.0).abs() < 1.0 {
+            440.0
+        } else {
+            ui_w
+        };
+        let cv_ui_med_w = if (ui_w - 400.0).abs() < 1.0 {
+            530.0
+        } else {
+            (ui_w + 130.0).min(670.0)
+        };
+        let cv_code_w = if (code_w - 400.0).abs() < 1.0 {
+            440.0
+        } else {
+            code_w
+        };
+        let ty_transcript = TextStyle::new(content_sz, cv_body_w)
             .family(content_fam)
-            .lh((content_sz * 1.6).round());
+            .lh(content_sz * 1.6);
+        let ty_user_bubble = TextStyle::new(content_sz, cv_body_w)
+            .family(content_fam)
+            .lh(content_sz * 1.5);
+        let thought_sz = (content_sz - 1.0).max(11.0);
+        let ty_thought = TextStyle::new(thought_sz, cv_body_w)
+            .family(content_fam)
+            .lh((thought_sz + 7.0).round());
+        let ty_cv_ui = TextStyle::new(ui_sz, cv_ui_w)
+            .family(ui_fam)
+            .lh((ui_sz + 3.0).round())
+            .tracking(-0.04);
+        let ty_cv_ui_medium = TextStyle::new(ui_sz, cv_ui_med_w)
+            .family(ui_fam)
+            .lh((ui_sz + 3.0).round())
+            .tracking(-0.04);
+        let cv_sm_sz = (ui_sz - 1.0).max(11.0);
+        let ty_cv_sm = TextStyle::new(cv_sm_sz, cv_ui_w)
+            .family(ui_fam)
+            .lh((cv_sm_sz + 6.0).round())
+            .tracking(0.05);
         let ty_mono = TextStyle::new(code_sz, code_w)
             .family(code_fam)
             .lh((code_sz + 6.0).round());
+        let ty_cv_mono = TextStyle::new(code_sz, cv_code_w)
+            .family(code_fam)
+            .lh((code_sz + 7.0).round());
+        let ty_tool_code = TextStyle::new(code_sz, cv_code_w)
+            .family(code_fam)
+            .lh((code_sz + 7.0).round())
+            .tracking(-0.04);
+        let ty_cv_mono_sm = TextStyle::new((code_sz - 1.0).max(11.0), cv_code_w)
+            .family(code_fam)
+            .lh((code_sz + 5.0).round());
+        let ty_cv_diff_count = TextStyle::new(ui_sz, cv_code_w)
+            .family(code_fam)
+            .lh((ui_sz + 3.0).round())
+            .features("'tnum' 1");
 
         // Propagate chosen fonts, sizes, and weights into `rune_kit::Kit` so Markdown,
         // TextInput, Menu, Slider, and DiffView all follow Appearance settings live.
@@ -996,11 +1346,14 @@ impl PigcodeTheme {
             .lh((ui_sz + 1.0).round());
         kit.ty.mono = ty_mono;
 
+        let code_syntax = CodeSyntaxPalette::opencode(dark);
+
         Self {
             dark,
             pointer_cursor: appearance.pointer_cursor,
             reduce_motion: matches!(appearance.reduce_motion, MotionPref::On),
             kit,
+            code_syntax,
             ring_bg,
             frost_veil,
             search_bg,
@@ -1010,8 +1363,10 @@ impl PigcodeTheme {
             elevated_bg,
             field_bg,
             code_inset_bg,
+            surface_active,
             hover,
             selected,
+            selection_bg,
             hairline,
             control_border,
             focus_border,
@@ -1024,6 +1379,24 @@ impl PigcodeTheme {
             success,
             warning,
             danger,
+            diff_add_bg,
+            diff_del_bg,
+            cv_subtle,
+            cv_subtlest,
+            cv_hairline,
+            cv_user_fill,
+            cv_code_block_bg,
+            cv_inline_code,
+            cv_added,
+            cv_removed,
+            cv_file_fg,
+            cv_subagent_fg,
+            md_link,
+            md_link_hover,
+            md_checkbox_checked,
+            md_checkbox_mark,
+            md_checkbox_unchecked,
+            md_checkbox_border,
             tooltip_bg: hex_rgb(0x18, 0x18, 0x1B),
             tooltip_fg: Color::WHITE,
             ty_greeting: TextStyle::new((ui_sz + 9.0).max(20.0), 500.0)
@@ -1036,8 +1409,18 @@ impl PigcodeTheme {
                 .family(ui_fam)
                 .lh((ui_sz + 9.0).max(21.0)),
             ty_transcript,
+            ty_user_bubble,
+            ty_thought,
+            ty_cv_ui,
+            ty_cv_ui_medium,
+            ty_cv_sm,
+            ty_cv_mono,
+            ty_tool_code,
+            ty_cv_mono_sm,
+            ty_cv_diff_count,
             ty_ui,
             ty_ui_medium,
+            ty_ui_semibold,
             ty_caption,
             ty_small,
             ty_mono,
@@ -1054,6 +1437,139 @@ impl PigcodeTheme {
         } else {
             Cursor::Default
         }
+    }
+
+    /// Builds the `opencode-rune` 13-token syntax theme for Markdown code fences and code views.
+    #[must_use]
+    pub fn syntax_theme(&self) -> SyntaxTheme {
+        self.code_syntax
+            .to_syntax_theme(SyntaxTheme::from_kit(&self.kit))
+    }
+
+    /// Builds a transcript-aligned `MarkdownStyle` matching `anomalyco/opencode-rune` 1:1
+    /// (`crates/opencode-ui/src/style.rs::markdown_style`) refined to RFC 04 monochrome & zero-shadow:
+    /// - Body (`MD`): `14/22.4` (`1.6×`, weight `440`) in `text_primary`
+    /// - Headings (`MD_H`): `h1 = 17/25.5 w600`, `h2 = 15/22.5 w600`, `h3 = 14/21 w670`,
+    ///   `h4 = 14/21 w530` (muted), margins `28/12`, `24/10`, `20/8`
+    /// - Paragraphs: `0 / 12px` margin; strong weight `670`
+    /// - Inline code: `1.0×` mono, weight `530`, `cv_inline_code` bg, `4px` pad
+    /// - Lists: `32px` indent, outside markers, nested `16/28px`, `8px` gap, monochrome task checkboxes
+    /// - Quote: `0.5px` hairline rule, `8px` pad, `cv_subtle` text; transparent horizontal rule
+    /// - Code block (`CODE`): `13/20` mono, `12/10px` pad, `12/24px` margin, calm `#6F6F6F`/`#A0A0A0`
+    ///   unhighlighted base ink + exact 13-token `opencode-rune` Light/Dark syntax palette
+    /// - Table (`table_card` without drop shadow): `field_bg` 2pt inset frame + `content_bg` body,
+    ///   muted `530`-weight header, `13/20` tabular cell font, `(12, 8)`/`(12, 10)` padding,
+    ///   `12/16px` margin, `table_full_width(true)`, `table_column_align(false)`,
+    ///   `TableShrink::WidestFirst`, `table_min_column(80.0)`, `table_fade(0.0)`, `table_row_hover(None)`.
+    #[must_use]
+    pub fn transcript_markdown_style(&self, text_width: f32) -> MarkdownStyle {
+        let base_sz = self.ty_transcript.size;
+        let h_style = |delta: f32, weight: f32| {
+            let sz = (base_sz + delta).max(12.0);
+            TextStyle {
+                size: sz,
+                weight,
+                line_height: sz * 1.5,
+                tracking: 0.0,
+                ..self.ty_transcript
+            }
+        };
+        let table_font = TextStyle {
+            size: self.ty_cv_ui.size,
+            weight: self.ty_cv_ui.weight,
+            line_height: (self.ty_cv_ui.size + 7.0).round(),
+            tracking: -0.04,
+            ..self.ty_cv_ui
+        };
+        let syntax = self.syntax_theme();
+
+        MarkdownStyle::from_kit(&self.kit)
+            .body_font(self.ty_transcript)
+            .heading_font(1, h_style(3.0, 600.0))
+            .heading_font(2, h_style(1.0, 600.0))
+            .heading_font(3, h_style(0.0, 670.0))
+            .heading_font(4, h_style(0.0, 530.0))
+            .heading_margin(1, 28.0, 12.0)
+            .heading_margin(2, 24.0, 10.0)
+            .heading_margin(3, 20.0, 8.0)
+            .text(self.text_primary)
+            .strong_color(self.text_primary)
+            .strong_weight(670.0)
+            .muted(self.cv_subtle)
+            .link(self.md_link)
+            .link_underline(Color::TRANSPARENT)
+            .link_hover(self.md_link_hover)
+            .inline_code_bg(self.cv_inline_code)
+            .inline_code_font(1.0, 530.0)
+            .inline_code_pad(4.0)
+            .code_block(Color::TRANSPARENT, Color::TRANSPARENT)
+            .code_block_radius(0.0)
+            .code_block_padding(12.0, 10.0)
+            .code_block_font(self.ty_cv_mono)
+            .code_block_text(self.code_syntax.parameter)
+            .plain_code_text(self.cv_subtle)
+            .code_margin(12.0, 24.0)
+            .paragraph_margin(0.0, 12.0)
+            .list(32.0, 8.0)
+            .list_markers_outside(true)
+            .list_nested_indent(16.0, 28.0)
+            .list_margin(8.0, 12.0)
+            .task_checkbox(
+                13.0,
+                3.0,
+                10.0,
+                Some(3.5),
+                self.md_checkbox_checked,
+                self.md_checkbox_mark,
+                self.md_checkbox_unchecked,
+                self.md_checkbox_border,
+            )
+            .quote(self.hairline, 0.5, 8.0, self.cv_subtle)
+            .quote_margin(12.0, 12.0)
+            .rule(Color::TRANSPARENT)
+            .rule_margin(20.0, 20.0)
+            .table_frame(self.code_inset_bg, self.cv_hairline, 2.0)
+            .table_body(self.content_bg, 4.0, &[])
+            .table_rules(self.hairline)
+            .table_header_text(self.cv_subtle)
+            .table_header_weight(530.0)
+            .table_header_pad(12.0, 8.0)
+            .table_cell_padding(12.0, 10.0)
+            .table_font(table_font)
+            .table_tabular_figures(true)
+            .table_full_width(true)
+            .table_column_align(false)
+            .table_shrink(TableShrink::WidestFirst)
+            .table_min_column(80.0)
+            .table_row_hover(None)
+            .table_margin(12.0, 16.0)
+            .text_width(text_width.max(240.0))
+            .wide_fade(0.0)
+            .table_fade(0.0)
+            .table_scroll_bar(self.hairline, self.control_border)
+            .diff(self.diff_add_bg, self.diff_del_bg)
+            .diff_text(self.text_primary, self.text_primary)
+            .diff_hunk(self.cv_subtlest)
+            .syntax_theme(syntax)
+            .syntax_highlight(true)
+            .selection(self.selection_bg)
+    }
+
+    /// Builds muted Markdown styling for expanded Reasoning blocks (`opencode-rune` `style.rs:132`):
+    /// `THOUGHT` 13/20 body & headings, all text/strong/muted/inline-code inheriting `cv_subtle`
+    /// with `cv_inline_code` chips and zero drop shadows.
+    #[must_use]
+    pub fn thought_markdown_style(&self, text_width: f32) -> MarkdownStyle {
+        self.transcript_markdown_style(text_width)
+            .body_font(self.ty_thought)
+            .heading_font(1, self.ty_thought)
+            .heading_font(2, self.ty_thought)
+            .heading_font(3, self.ty_thought)
+            .heading_font(4, self.ty_thought)
+            .text(self.cv_subtle)
+            .strong_color(self.cv_subtle)
+            .muted(self.cv_subtle)
+            .inline_code_bg(self.cv_inline_code)
     }
 }
 
@@ -1087,4 +1603,61 @@ pub fn hex_rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
         b: srgb_channel(b),
         a,
     }
+}
+
+/// Converts sRGB `(r, g, b)` bytes into HSV `(hue_deg: 0..360, sat: 0..=1, val: 0..=1)`.
+#[must_use]
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = f32::from(r) / 255.0;
+    let gf = f32::from(g) / 255.0;
+    let bf = f32::from(b) / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+
+    let h = if delta <= 1e-6 {
+        0.0
+    } else if (max - rf).abs() <= 1e-6 {
+        60.0 * (((gf - bf) / delta).rem_euclid(6.0))
+    } else if (max - gf).abs() <= 1e-6 {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    };
+    let s = if max <= 1e-6 { 0.0 } else { delta / max };
+    (h.clamp(0.0, 360.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+/// Converts HSV `(hue_deg: 0..=360, sat: 0..=1, val: 0..=1)` into sRGB `(r, g, b)` bytes.
+#[must_use]
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = match h {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to_u8 = |ch: f32| ((ch + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    (to_u8(r1), to_u8(g1), to_u8(b1))
+}
+
+/// Converts HSV directly into a linear-space Rune [`Color`].
+#[must_use]
+pub fn hsv_to_color(h: f32, s: f32, v: f32) -> Color {
+    let (r, g, b) = hsv_to_rgb(h, s, v);
+    hex_rgb(r, g, b)
+}
+
+/// Formats sRGB bytes as an uppercase `#RRGGBB` hex string.
+#[must_use]
+pub fn format_rgb_hex(r: u8, g: u8, b: u8) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
 }

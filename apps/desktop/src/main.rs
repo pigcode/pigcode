@@ -118,6 +118,7 @@ fn scene_workbench_code_and_checkpoints(s: &mut DesktopState) {
 fn scene_thread_details_and_bottom_tabs(s: &mut DesktopState) {
     s.home_view = HomeView::Thread("th_showcase".into());
     s.thread_details_open = true;
+    s.thread_details_popover_open = true;
     s.terminal_drawer_open = true;
     let _ = s.open_new_bottom_terminal();
 }
@@ -157,8 +158,1493 @@ fn scene_command_palette(s: &mut DesktopState) {
     s.palette.query.focused = true;
 }
 
+fn configure_sample_expanded_work(s: &mut DesktopState, expand_last_group: bool) {
+    let turns = crate::ui::transcript::sample_showcase_timeline().projected_turns();
+    for (idx, turn) in turns.iter().enumerate() {
+        let wkey = crate::ui::transcript::work_block_key("th_showcase", &turn.key);
+        s.transcript_block_expanded.insert(wkey, true);
+        let group_keys: Vec<String> = turn
+            .grouped_work()
+            .into_iter()
+            .filter_map(|e| match e {
+                pigcode_client::WorkEntry::SummaryGroup { key, .. } => Some(key),
+                _ => None,
+            })
+            .collect();
+        let last_group_idx = group_keys.len().saturating_sub(1);
+        for (gidx, key) in group_keys.into_iter().enumerate() {
+            let skey = crate::ui::transcript::summary_block_key("th_showcase", &turn.key, &key);
+            // Keep earlier SummaryGroups collapsed (showing stats header `已查阅 2 项，已修改 1 文件 ›`),
+            // and expand Turn 2's trailing 8-command SummaryGroup (showing 1px hairline scrollable trace).
+            s.transcript_block_expanded
+                .insert(skey, idx == 1 && expand_last_group && gidx == last_group_idx);
+        }
+    }
+}
+
+fn scene_active_thread_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.sidebar_open = true;
+    s.workbench.open = true;
+    s.workbench.select_tab("tab:diff");
+    s.terminal_drawer_open = false;
+    s.transcript_block_expanded.clear();
+}
+
+fn scene_active_thread_dark(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Dark;
+    for tab in &mut s.bottom_terminals {
+        tab.terminal.set_light_theme(false);
+    }
+    for term in s.workbench.terminals.values_mut() {
+        term.set_light_theme(false);
+    }
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.sidebar_open = true;
+    s.workbench.open = true;
+    s.workbench.select_tab("tab:diff");
+    s.terminal_drawer_open = false;
+    s.transcript_block_expanded.clear();
+}
+
+fn scene_active_thread_centered(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.sidebar_open = true;
+    s.workbench.open = false;
+    s.terminal_drawer_open = false;
+    s.transcript_block_expanded.clear();
+    configure_sample_expanded_work(s, true);
+}
+
+fn scene_turn_collapsed_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.workbench.open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+}
+
+fn scene_turn_collapsed_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    s.workbench.open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+}
+
+fn scene_turn_expanded_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.workbench.open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    configure_sample_expanded_work(s, true);
+}
+
+fn scene_turn_expanded_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    s.workbench.open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    configure_sample_expanded_work(s, true);
+}
+
+fn configure_sample_work_showcase(s: &mut DesktopState) {
+    s.workbench.open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.transcript_stick_bottom = false;
+    configure_sample_expanded_work(s, true);
+    let t1_group = crate::ui::transcript::summary_block_key(
+        "th_showcase",
+        "run:run_sample_1",
+        "group-tool-sample-tool-read-0",
+    );
+    s.transcript_block_expanded.insert(t1_group, true);
+    // Expand one shell command into its two-section terminal console card inside the group.
+    let shell_key = crate::ui::transcript::tool_block_key("th_showcase", "sample-tool-shell-1");
+    s.transcript_block_expanded.insert(shell_key, true);
+}
+
+fn scene_turn_work_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_sample_work_showcase(s);
+}
+
+fn scene_turn_work_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_sample_work_showcase(s);
+}
+
+fn scene_turn_approval_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.workbench.open = false;
+    s.approval_decision = crate::state::ApprovalDecision::Pending;
+}
+
+fn scene_turn_files_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.workbench.open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.transcript_block_expanded
+        .insert("files:th_showcase:run:run_sample_2".into(), true);
+}
+
+fn scene_turn_middle_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.workbench.open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.transcript_stick_bottom = false;
+    configure_sample_expanded_work(s, false);
+}
+
+fn enrich_model_picker_sample(s: &mut DesktopState) {
+    use pigcode_protocol::{AgentInstanceOption, AgentModelOption, HostId, PermissionMode};
+
+    let all_perms = vec![
+        PermissionMode::FullAccess,
+        PermissionMode::ApprovalRequired,
+        PermissionMode::Auto,
+    ];
+    let mut agents = s.composer_agent_options().to_vec();
+    if let Some(oc) = agents.iter_mut().find(|a| a.id == "opencode") {
+        oc.models = vec![
+            AgentModelOption {
+                id: "big-pickle".into(),
+                display_name: "Big Pickle".into(),
+                context_window: Some(200),
+            },
+            AgentModelOption {
+                id: "glm-5".into(),
+                display_name: "GLM-5".into(),
+                context_window: Some(200),
+            },
+            AgentModelOption {
+                id: "glm-5-1".into(),
+                display_name: "GLM-5.1".into(),
+                context_window: Some(256),
+            },
+            AgentModelOption {
+                id: "deepseek-r1".into(),
+                display_name: "DeepSeek R1".into(),
+                context_window: Some(128),
+            },
+            AgentModelOption {
+                id: "deepseek-v3-2".into(),
+                display_name: "DeepSeek V3.2".into(),
+                context_window: Some(128),
+            },
+            AgentModelOption {
+                id: "deepseek-v4-1-flash".into(),
+                display_name: "DeepSeek V4.1 Flash Free".into(),
+                context_window: Some(128),
+            },
+            AgentModelOption {
+                id: "qwen-3-coder".into(),
+                display_name: "Qwen 3 Coder".into(),
+                context_window: Some(256),
+            },
+            AgentModelOption {
+                id: "kimi-k2-5".into(),
+                display_name: "Kimi K2.5".into(),
+                context_window: Some(256),
+            },
+        ];
+        oc.default_model_id = Some("big-pickle".into());
+        oc.supports_plan_mode = true;
+    }
+    if !agents.iter().any(|a| a.id == "acp") {
+        agents.push(AgentInstanceOption {
+            id: "acp".into(),
+            agent_id: "acp".into(),
+            display_name: "ACP Agent".into(),
+            available: true,
+            models: vec![AgentModelOption {
+                id: "default".into(),
+                display_name: "Default".into(),
+                context_window: Some(200),
+            }],
+            default_model_id: Some("default".into()),
+            supported_permission_modes: all_perms,
+            supports_plan_mode: false,
+        });
+    }
+    let host_id = HostId(s.selected_host_id.clone());
+    s.store
+        .set_host_agents(&host_id, agents, Some("opencode".into()));
+    s.selected_instance_id = Some("opencode".into());
+    s.selected_model_id = Some("big-pickle".into());
+    s.selected_agent_label = "Big Pickle".into();
+}
+
+fn scene_model_picker_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    enrich_model_picker_sample(s);
+    s.agent_picker_open = true;
+    s.model_picker_tab = "opencode".into();
+    s.model_picker_permission_open = false;
+    s.selected_effort = Some("medium".into());
+}
+
+fn scene_model_picker_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    enrich_model_picker_sample(s);
+    s.agent_picker_open = true;
+    s.model_picker_tab = "opencode".into();
+    s.model_picker_permission_open = false;
+    s.selected_effort = Some("high".into());
+    s.selected_plan_mode = true;
+}
+
+fn scene_sidebar_menu_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.workbench.open = false;
+    s.sidebar_menu_open = true;
+}
+
+fn scene_sidebar_menu_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    s.workbench.open = false;
+    s.sidebar_menu_open = true;
+}
+
+fn scene_new_thread_host_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.home_view = HomeView::NewThread;
+    s.workbench.open = false;
+    s.terminal_drawer_open = false;
+    s.host_picker_open = true;
+}
+
+fn scene_new_thread_host_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    s.home_view = HomeView::NewThread;
+    s.workbench.open = false;
+    s.terminal_drawer_open = false;
+    s.host_picker_open = true;
+}
+
+fn scene_new_thread_project_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.home_view = HomeView::NewThread;
+    s.workbench.open = false;
+    s.terminal_drawer_open = false;
+    s.project_picker_open = true;
+}
+
+fn scene_settings_hsv_picker_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Appearance);
+    s.select_theme_preset("chatgpt", false);
+    s.toggle_appearance_color_picker(crate::state::AppearanceHexField::Accent, false);
+}
+
+fn scene_settings_hsv_picker_dark(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Dark;
+    s.open_settings(SettingsSection::Appearance);
+    s.select_theme_preset("chatgpt", true);
+    s.toggle_appearance_color_picker(crate::state::AppearanceHexField::Accent, true);
+}
+
+fn scene_wave7_appearance_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Appearance);
+    s.settings.appearance_advanced_open = true;
+}
+
+fn scene_wave7_appearance_dark(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Dark;
+    s.open_settings(SettingsSection::Appearance);
+    s.settings.appearance_advanced_open = true;
+}
+
+fn configure_wave7_work_shell_scene(s: &mut DesktopState) {
+    use pigcode_protocol::{HostId, RunId, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus};
+    use serde_json::json;
+
+    let scope = "th_wave7_shell";
+    let tid = ThreadId(scope.into());
+    let host_id_str = s.selected_host_id.clone();
+    let host_id = HostId(host_id_str.clone());
+    let mut seq = 0u64;
+    let mut push = |ts: &str, payload: ThreadEventPayload| {
+        seq += 1;
+        s.store.apply_event_for_host(
+            &host_id,
+            pigcode_protocol::HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq,
+                    thread_id: tid.clone(),
+                    run_id: Some(RunId("run_w7_shell".into())),
+                    created_at: ts.into(),
+                    payload,
+                },
+            },
+        );
+    };
+
+    push(
+        "2026-12-01T10:15:00Z",
+        ThreadEventPayload::MessageUser {
+            text: "检查项目离线构建并核对失败命令的单卡输出与退出码".into(),
+        },
+    );
+    push(
+        "2026-12-01T10:15:00Z",
+        ThreadEventPayload::RunStarted {
+            agent_id: Some("claude".into()),
+            instance_id: Some("claude".into()),
+            model_id: Some("claude-sonnet-4-5".into()),
+        },
+    );
+    push(
+        "2026-12-01T10:15:01Z",
+        ThreadEventPayload::Reasoning {
+            text: "先核对工作区 Cargo.toml 并运行离线编译检查，若存在缺失符号或依赖错误则保留完整 stderr 与非零退出码，再确认 git 工作区状态。".into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-01T10:15:02Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "wave7-read-cargo".into(),
+            tool_name: "Read".into(),
+            summary: Some("Cargo.toml".into()),
+            input: Some(json!({ "file_path": "Cargo.toml" })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-01T10:15:02Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "wave7-read-cargo".into(),
+            tool_name: "Read".into(),
+            is_error: false,
+            output: Some("[workspace]\nmembers = [\"crates/*\", \"apps/desktop\"]".into()),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-01T10:15:03Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "wave7-shell-fail".into(),
+            tool_name: "Bash".into(),
+            summary: Some("cargo check --offline -p pigcode-desktop".into()),
+            input: Some(json!({ "command": "cargo check --offline -p pigcode-desktop" })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-01T10:15:05Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "wave7-shell-fail".into(),
+            tool_name: "Bash".into(),
+            is_error: true,
+            output: Some(
+                "error[E0433]: failed to resolve: could not find `legacy_stub` in `crate::ui`\n  --> apps/desktop/src/ui/transcript.rs:142:5\nerror: could not compile `pigcode-desktop` due to 1 previous error\nexit code 1".into(),
+            ),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-01T10:15:06Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "wave7-shell-ok".into(),
+            tool_name: "Bash".into(),
+            summary: Some("git status --short".into()),
+            input: Some(json!({ "command": "git status --short" })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-01T10:15:07Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "wave7-shell-ok".into(),
+            tool_name: "Bash".into(),
+            is_error: false,
+            output: Some(" M apps/desktop/src/ui/transcript.rs\n M apps/desktop/src/ui/theme.rs".into()),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-01T10:15:09Z",
+        ThreadEventPayload::MessageAssistant {
+            text: "已完成离线检查：定位到 `legacy_stub` 残留引用导致 `exit code 1`，工作区仅改动了桌面端主题与消息流文件。".into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-01T10:15:10Z",
+        ThreadEventPayload::RunCompleted {
+            checkpoint_id: None,
+        },
+    );
+
+    let turns = s
+        .store
+        .timeline(&tid)
+        .map(|tl| tl.projected_turns())
+        .unwrap_or_default();
+    s.live_mode = true;
+    s.threads.insert(
+        0,
+        crate::state::ThreadDisplay {
+            id: scope.into(),
+            project_id: "proj_pigcode".into(),
+            host_id: host_id_str,
+            title: "离线构建与单卡 Shell 校验".into(),
+            subtitle: "检查项目离线构建并核对失败命令的单卡输出与退出码".into(),
+            time_label: "刚刚".into(),
+            agent_id: "claude".into(),
+            instance_id: Some("claude".into()),
+            agent_name: "Claude Code".into(),
+            worktree_id: None,
+            worktree_branch: Some("main".into()),
+            status: ThreadStatus::Idle,
+            pinned: false,
+            archived: false,
+            unread: false,
+            updated_rank: 0,
+        },
+    );
+    s.home_view = HomeView::Thread(scope.into());
+    s.workbench.open = false;
+    s.terminal_drawer_open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.transcript_stick_bottom = false;
+    s.transcript_block_expanded.clear();
+
+    if let Some(turn) = turns.first() {
+        let wkey = crate::ui::transcript::work_block_key(scope, &turn.key);
+        s.transcript_block_expanded.insert(wkey, true);
+        for entry in turn.grouped_work() {
+            if let pigcode_client::WorkEntry::SummaryGroup { key, .. } = entry {
+                let skey = crate::ui::transcript::summary_block_key(scope, &turn.key, &key);
+                s.transcript_block_expanded.insert(skey, true);
+            }
+        }
+    }
+    s.transcript_block_expanded.insert(
+        crate::ui::transcript::tool_block_key(scope, "wave7-shell-fail"),
+        true,
+    );
+}
+
+fn scene_wave7_work_shell_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave7_work_shell_scene(s);
+}
+
+fn scene_wave7_work_shell_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave7_work_shell_scene(s);
+}
+
+fn configure_wave7_user_menu_tooltip_scene(s: &mut DesktopState) {
+    use pigcode_protocol::{
+        CheckpointId, CheckpointPhase, HostId, RunId, ThreadEvent, ThreadEventPayload, ThreadId,
+        ThreadStatus,
+    };
+
+    let scope = "th_wave7_user_menu";
+    let tid = ThreadId(scope.into());
+    let host_id_str = s.selected_host_id.clone();
+    let host_id = HostId(host_id_str.clone());
+    let prompt = "帮我分析一下当前项目";
+    let mut seq = 0u64;
+    let mut push = |ts: &str, payload: ThreadEventPayload| {
+        seq += 1;
+        s.store.apply_event_for_host(
+            &host_id,
+            pigcode_protocol::HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq,
+                    thread_id: tid.clone(),
+                    run_id: Some(RunId("run_w7_menu".into())),
+                    created_at: ts.into(),
+                    payload,
+                },
+            },
+        );
+    };
+
+    push(
+        "2026-12-01T10:02:00Z",
+        ThreadEventPayload::MessageUser {
+            text: prompt.into(),
+        },
+    );
+    push(
+        "2026-12-01T10:02:00Z",
+        ThreadEventPayload::RunStarted {
+            agent_id: Some("claude".into()),
+            instance_id: Some("claude".into()),
+            model_id: Some("claude-sonnet-4-5".into()),
+        },
+    );
+    push(
+        "2026-12-01T10:02:01Z",
+        ThreadEventPayload::CheckpointCreated {
+            checkpoint_id: CheckpointId("cp_w7_base".into()),
+            phase: CheckpointPhase::Baseline,
+            label: Some("分析前".into()),
+        },
+    );
+    push(
+        "2026-12-01T10:02:03Z",
+        ThreadEventPayload::MessageAssistant {
+            text: "当前工作区是一个以 **Rust + Rune** 原生 GPU 桌面端为核心的多端 Agent 工程：\n\n- `crates/pigcode-protocol`：统一协议与事件类型定义\n- `crates/pigcode-host`：本机守护进程、PTY 会话与远程盲转中继桥接\n- `apps/desktop`：原生 Rune 桌面端（支持流式气泡飞入、单卡 Shell 输出与完整文本选择）\n\n悬停任意图标按钮可查看即时文字提示，悬停或右键用户气泡可展开操作菜单。".into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-01T10:02:04Z",
+        ThreadEventPayload::CheckpointCreated {
+            checkpoint_id: CheckpointId("cp_w7_final".into()),
+            phase: CheckpointPhase::Final,
+            label: Some("项目结构分析完成".into()),
+        },
+    );
+    push(
+        "2026-12-01T10:02:04Z",
+        ThreadEventPayload::RunCompleted {
+            checkpoint_id: Some(CheckpointId("cp_w7_final".into())),
+        },
+    );
+
+    s.live_mode = true;
+    s.threads.insert(
+        0,
+        crate::state::ThreadDisplay {
+            id: scope.into(),
+            project_id: "proj_pigcode".into(),
+            host_id: host_id_str,
+            title: "项目结构与架构分析".into(),
+            subtitle: prompt.into(),
+            time_label: "刚刚".into(),
+            agent_id: "claude".into(),
+            instance_id: Some("claude".into()),
+            agent_name: "Claude Code".into(),
+            worktree_id: None,
+            worktree_branch: Some("main".into()),
+            status: ThreadStatus::Idle,
+            pinned: false,
+            archived: false,
+            unread: false,
+            updated_rank: 0,
+        },
+    );
+    s.home_view = HomeView::Thread(scope.into());
+    s.workbench.open = false;
+    s.workbench.diff_file_count = 0;
+    s.terminal_drawer_open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.transcript_stick_bottom = false;
+    s.transcript_block_expanded.clear();
+
+    s.user_message_menu = Some(crate::state::UserMessageMenuState {
+        message_key: "turn-user-1".into(),
+        anchor_key: "user-menu-turn-user-1".into(),
+        body: prompt.into(),
+        timestamp_label: "今天, 10:02".into(),
+        checkpoint_id: Some("cp_w7_base".into()),
+    });
+    s.force_tooltip_key = Some("turn-answer-run:run_w7_menu-copy-btn".into());
+}
+
+fn scene_wave7_user_menu_tooltip_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave7_user_menu_tooltip_scene(s);
+}
+
+fn scene_wave7_user_menu_tooltip_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave7_user_menu_tooltip_scene(s);
+}
+
+fn configure_wave8_streaming_scene(s: &mut DesktopState, show_command_preview: bool) {
+    use chrono::{Duration, Utc};
+    use pigcode_protocol::{
+        DeltaKind, HostEvent, HostId, RunId, ThreadEvent, ThreadEventPayload, ThreadId,
+        ThreadStatus,
+    };
+    use serde_json::json;
+
+    let scope = if show_command_preview {
+        "th_wave8_command"
+    } else {
+        "th_wave8_marquee"
+    };
+    let tid = ThreadId(scope.into());
+    let rid = RunId("run_w8_stream".into());
+    let host_id_str = s.selected_host_id.clone();
+    let host_id = HostId(host_id_str.clone());
+    let started_ts = (Utc::now()
+        - Duration::seconds(if show_command_preview { 12 } else { 11 }))
+    .to_rfc3339();
+    let now_ts = Utc::now().to_rfc3339();
+    let mut seq = 0u64;
+    let mut push = |ts: &str, payload: ThreadEventPayload| {
+        seq += 1;
+        s.store.apply_event_for_host(
+            &host_id,
+            HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq,
+                    thread_id: tid.clone(),
+                    run_id: Some(rid.clone()),
+                    created_at: ts.into(),
+                    payload,
+                },
+            },
+        );
+    };
+
+    push(
+        &started_ts,
+        ThreadEventPayload::MessageUser {
+            text: "帮我分析一下当前项目".into(),
+        },
+    );
+    push(
+        &started_ts,
+        ThreadEventPayload::RunStarted {
+            agent_id: Some("claude".into()),
+            instance_id: Some("claude".into()),
+            model_id: Some("claude-sonnet-4-5".into()),
+        },
+    );
+    push(
+        &started_ts,
+        ThreadEventPayload::MessageAssistant {
+            text: "I'll analyze the current project. Let me start by exploring the directory structure.".into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        &now_ts,
+        ThreadEventPayload::ToolStarted {
+            tool_id: "w8-cmd-1".into(),
+            tool_name: "Bash".into(),
+            summary: Some("List files in workspace root".into()),
+            input: Some(json!({ "command": "ls -la" })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        &now_ts,
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "w8-cmd-1".into(),
+            tool_name: "Bash".into(),
+            is_error: false,
+            output: Some("total 0\n.DS_Store".into()),
+            parent_tool_use_id: None,
+        },
+    );
+
+    if show_command_preview {
+        push(
+            &now_ts,
+            ThreadEventPayload::Reasoning {
+                text: "Let me look at what demo5/demo6 etc contain briefly to characterize the workspace.".into(),
+                parent_tool_use_id: None,
+            },
+        );
+        push(
+            &now_ts,
+            ThreadEventPayload::ToolStarted {
+                tool_id: "w8-cmd-2".into(),
+                tool_name: "Bash".into(),
+                summary: Some("Peek at sibling demo directories".into()),
+                input: Some(json!({ "command": "ls -la ../demo5 ../demo6" })),
+                parent_tool_use_id: None,
+            },
+        );
+        push(
+            &now_ts,
+            ThreadEventPayload::ToolCompleted {
+                tool_id: "w8-cmd-2".into(),
+                tool_name: "Bash".into(),
+                is_error: false,
+                output: Some("demo5: index.html\ndemo6: index.html".into()),
+                parent_tool_use_id: None,
+            },
+        );
+    } else {
+        // Active streaming reasoning line overflowing the marquee viewport with soft left/right fade.
+        s.store.apply_event_for_host(
+            &host_id,
+            HostEvent::ThreadDelta {
+                thread_id: tid.clone(),
+                run_id: rid.clone(),
+                revision: 1,
+                kind: DeltaKind::Reasoning,
+                delta: "Let me look at what demo5/demo6 etc contain briefly to characterize the workspace - that helps give useful analysis rather than just \"it's empty\".".into(),
+                tool_id: None,
+            },
+        );
+    }
+
+    s.live_mode = true;
+    s.threads.insert(
+        0,
+        crate::state::ThreadDisplay {
+            id: scope.into(),
+            project_id: "proj_pigcode".into(),
+            host_id: host_id_str,
+            title: "帮我分析一下当前项目".into(),
+            subtitle: "帮我分析一下当前项目".into(),
+            time_label: "刚刚".into(),
+            agent_id: "claude".into(),
+            instance_id: Some("claude".into()),
+            agent_name: "Claude Code".into(),
+            worktree_id: None,
+            worktree_branch: Some("main".into()),
+            status: ThreadStatus::Running,
+            pinned: false,
+            archived: false,
+            unread: false,
+            updated_rank: 0,
+        },
+    );
+    s.home_view = HomeView::Thread(scope.into());
+    s.workbench.open = false;
+    s.workbench.diff_file_count = 0;
+    s.terminal_drawer_open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.transcript_stick_bottom = false;
+    s.transcript_block_expanded.clear();
+}
+
+fn scene_wave8_marquee_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave8_streaming_scene(s, false);
+}
+
+fn scene_wave8_marquee_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave8_streaming_scene(s, false);
+}
+
+fn scene_wave8_command_preview_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave8_streaming_scene(s, true);
+}
+
+fn scene_wave8_command_preview_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave8_streaming_scene(s, true);
+}
+
+fn configure_wave8_clean_bubble_scene(s: &mut DesktopState) {
+    use pigcode_protocol::{
+        HostEvent, HostId, RunId, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
+    };
+    use serde_json::json;
+
+    let scope = "th_wave8_clean";
+    let tid = ThreadId(scope.into());
+    let rid = RunId("run_w8_clean".into());
+    let host_id_str = s.selected_host_id.clone();
+    let host_id = HostId(host_id_str.clone());
+    let mut seq = 0u64;
+    let mut push = |ts: &str, payload: ThreadEventPayload| {
+        seq += 1;
+        s.store.apply_event_for_host(
+            &host_id,
+            HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq,
+                    thread_id: tid.clone(),
+                    run_id: Some(rid.clone()),
+                    created_at: ts.into(),
+                    payload,
+                },
+            },
+        );
+    };
+
+    push(
+        "2026-12-01T10:00:00Z",
+        ThreadEventPayload::MessageUser {
+            text: "帮我分析一下当前项目".into(),
+        },
+    );
+    push(
+        "2026-12-01T10:00:00Z",
+        ThreadEventPayload::RunStarted {
+            agent_id: Some("claude".into()),
+            instance_id: Some("claude".into()),
+            model_id: Some("claude-sonnet-4-5".into()),
+        },
+    );
+    push(
+        "2026-12-01T10:00:12Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "w8-clean-read".into(),
+            tool_name: "Read".into(),
+            summary: Some("README.md".into()),
+            input: Some(json!({ "file_path": "README.md" })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-01T10:00:13Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "w8-clean-read".into(),
+            tool_name: "Read".into(),
+            is_error: false,
+            output: Some("# Pigcode".into()),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-01T10:01:26Z",
+        ThreadEventPayload::MessageAssistant {
+            text: "## Pigcode 项目分析\n\n### 一、项目是什么\n\n一句话：基于 **Rust + Rune** 原生 GPU 渲染架构的本地优先多主机 Agent 工作台，支持本机守护进程、远程盲转中继以及端到端加密会话同步。\n\n| 维度 | 现状 |\n| --- | --- |\n| 桌面端 | `apps/desktop`（Rust + Rune GPU 原生壳，支持单行跑马灯与流畅切换动效） |\n| 核心协议 | `crates/pigcode-protocol`（统一 RPC / 事件投影与 Schema 定义） |\n| 本机守护 | `crates/pigcode-host`（Agent 运行时、PTY 终端与检查点管理） |\n| 手机端 | `apps/mobile`（Flutter 远程协同与审批） |".into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-01T10:01:27Z",
+        ThreadEventPayload::RunCompleted {
+            checkpoint_id: None,
+        },
+    );
+
+    s.live_mode = true;
+    s.threads.insert(
+        0,
+        crate::state::ThreadDisplay {
+            id: scope.into(),
+            project_id: "proj_pigcode".into(),
+            host_id: host_id_str,
+            title: "帮我分析一下当前项目".into(),
+            subtitle: "帮我分析一下当前项目".into(),
+            time_label: "刚刚".into(),
+            agent_id: "claude".into(),
+            instance_id: Some("claude".into()),
+            agent_name: "Claude Code".into(),
+            worktree_id: None,
+            worktree_branch: Some("main".into()),
+            status: ThreadStatus::Idle,
+            pinned: false,
+            archived: false,
+            unread: false,
+            updated_rank: 0,
+        },
+    );
+    s.home_view = HomeView::Thread(scope.into());
+    s.workbench.open = false;
+    s.workbench.diff_file_count = 0;
+    s.terminal_drawer_open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.transcript_stick_bottom = false;
+    s.transcript_block_expanded.clear();
+}
+
+fn scene_wave8_clean_bubble_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave8_clean_bubble_scene(s);
+}
+
+fn scene_wave8_clean_bubble_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave8_clean_bubble_scene(s);
+}
+
+fn scene_wave9_marquee_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave8_streaming_scene(s, false);
+}
+
+fn scene_wave9_marquee_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave8_streaming_scene(s, false);
+}
+
+fn configure_wave9_markdown_scene(s: &mut DesktopState) {
+    use pigcode_protocol::{
+        HostEvent, HostId, RunId, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
+    };
+    use serde_json::json;
+
+    let scope = "th_wave9_markdown";
+    let tid = ThreadId(scope.into());
+    let rid = RunId("run_w9_md".into());
+    let host_id_str = s.selected_host_id.clone();
+    let host_id = HostId(host_id_str.clone());
+    let mut seq = 0u64;
+    let mut push = |ts: &str, payload: ThreadEventPayload| {
+        seq += 1;
+        s.store.apply_event_for_host(
+            &host_id,
+            HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq,
+                    thread_id: tid.clone(),
+                    run_id: Some(rid.clone()),
+                    created_at: ts.into(),
+                    payload,
+                },
+            },
+        );
+    };
+
+    push(
+        "2026-12-02T09:00:00Z",
+        ThreadEventPayload::MessageUser {
+            text: "总结桌面端 Markdown 排版、语法高亮与字体打包方案".into(),
+        },
+    );
+    push(
+        "2026-12-02T09:00:00Z",
+        ThreadEventPayload::RunStarted {
+            agent_id: Some("claude".into()),
+            instance_id: Some("claude".into()),
+            model_id: Some("claude-sonnet-4-5".into()),
+        },
+    );
+    push(
+        "2026-12-02T09:00:04Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "w9-read-theme".into(),
+            tool_name: "Read".into(),
+            summary: Some("apps/desktop/src/ui/theme.rs".into()),
+            input: Some(json!({ "file_path": "apps/desktop/src/ui/theme.rs" })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-02T09:00:05Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "w9-read-theme".into(),
+            tool_name: "Read".into(),
+            is_error: false,
+            output: Some("pub struct CodeSyntaxPalette".into()),
+            parent_tool_use_id: None,
+        },
+    );
+
+    let rich_md = "\
+# 排版与语法高亮对齐摘要
+
+已完成 **InterVariable**（可变字重 `440/530/600/670`）与 `OpenMono` 内置打包，并将 `transcript_markdown_style` 对齐至 OpenCode 规范：
+
+- 行内代码与正文保持 `1.0x` 等高并锁定 `530` 字重，嵌套列表缩进 `16 / 28px`
+  - [x] 内置 OFL 字体并自动回退系统中文（PingFang SC / 思源黑体）
+
+> 未着色代码基底采用中性灰（Light `#6F6F6F` / Dark `#A0A0A0`），与 13 色语法高亮保持平衡对比。
+
+## 核心代码实现
+
+```rust
+// Syncs OpenCode 13-token syntax palette & variable weights
+#[must_use]
+pub fn build_markdown_theme(dark: bool, width: f32) -> SyntaxConfig {
+    let retries: usize = 3;
+    let family = \"OpenMono\";
+    SyntaxConfig::new(dark, width.max(240.0), family, retries)
+}
+```
+
+### 规范参数对照表
+
+| 模块 | 对齐参数 | 效果说明 |
+| --- | --- | --- |
+| 行内与列表 | `inline_code_font(1.0, 530.0)` / `list(32, 8)` | 与 `14px` 正文齐平，外置项目符号与 `0.5px` 引用边栏 |
+| 代码与表格 | `code_margin(12, 24)` / `table_margin(12, 16)` | 13 色语法高亮与零投影自适应折行表格 |";
+
+    push(
+        "2026-12-02T09:00:18Z",
+        ThreadEventPayload::MessageAssistant {
+            text: rich_md.into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-02T09:00:18Z",
+        ThreadEventPayload::RunCompleted {
+            checkpoint_id: None,
+        },
+    );
+
+    s.live_mode = true;
+    s.threads.insert(
+        0,
+        crate::state::ThreadDisplay {
+            id: scope.into(),
+            project_id: "proj_pigcode".into(),
+            host_id: host_id_str,
+            title: "Markdown 排版与字体方案".into(),
+            subtitle: "已完成 InterVariable 与 13 色语法高亮对齐".into(),
+            time_label: "刚刚".into(),
+            agent_id: "claude".into(),
+            instance_id: Some("claude".into()),
+            agent_name: "Claude Code".into(),
+            worktree_id: None,
+            worktree_branch: Some("main".into()),
+            status: ThreadStatus::Idle,
+            pinned: false,
+            archived: false,
+            unread: false,
+            updated_rank: 0,
+        },
+    );
+    s.home_view = HomeView::Thread(scope.into());
+    s.workbench.open = false;
+    s.workbench.diff_file_count = 0;
+    s.terminal_drawer_open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.transcript_stick_bottom = false;
+    s.transcript_block_expanded.clear();
+}
+
+fn scene_wave9_markdown_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave9_markdown_scene(s);
+}
+
+fn scene_wave9_markdown_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave9_markdown_scene(s);
+}
+
+fn configure_wave10_alignment_scene(s: &mut DesktopState, expand_showcase_items: bool) {
+    use pigcode_protocol::{
+        HostEvent, HostId, RunId, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
+    };
+    use serde_json::json;
+
+    let scope = "th_wave10_align";
+    let tid = ThreadId(scope.into());
+    let rid = RunId("run_w10_align".into());
+    let host_id_str = s.selected_host_id.clone();
+    let host_id = HostId(host_id_str.clone());
+    let mut seq = 0u64;
+    let mut push = |ts: &str, payload: ThreadEventPayload| {
+        seq += 1;
+        s.store.apply_event_for_host(
+            &host_id,
+            HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq,
+                    thread_id: tid.clone(),
+                    run_id: Some(rid.clone()),
+                    created_at: ts.into(),
+                    payload,
+                },
+            },
+        );
+    };
+
+    push(
+        "2026-12-02T10:00:00Z",
+        ThreadEventPayload::MessageUser {
+            text: "对齐全端表面色、活动标签填充、折叠思考与 Markdown 样式".into(),
+        },
+    );
+    push(
+        "2026-12-02T10:00:00Z",
+        ThreadEventPayload::RunStarted {
+            agent_id: Some("claude".into()),
+            instance_id: Some("claude".into()),
+            model_id: Some("claude-sonnet-4-5".into()),
+        },
+    );
+    // Group item 1: Reasoning #1 (stays default-collapsed as `🧠 思考 · 检查主题与表格边框 >`)
+    push(
+        "2026-12-02T10:00:02Z",
+        ThreadEventPayload::Reasoning {
+            text: "**检查主题与表格边框**\n确认 `table_frame` 切换至 `code_inset_bg` 后在浅色与深色下都无投影。".into(),
+            parent_tool_use_id: None,
+        },
+    );
+    // Group item 2: Read tool
+    push(
+        "2026-12-02T10:00:03Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "w10-read-theme".into(),
+            tool_name: "Read".into(),
+            summary: Some("apps/desktop/src/ui/theme.rs".into()),
+            input: Some(json!({ "file_path": "apps/desktop/src/ui/theme.rs" })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-02T10:00:03Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "w10-read-theme".into(),
+            tool_name: "Read".into(),
+            is_error: false,
+            output: Some("pub surface_active: Color".into()),
+            parent_tool_use_id: None,
+        },
+    );
+    // Group item 3: Reasoning #2 (explicitly expanded in showcase snap to demonstrate muted Markdown + inline code)
+    push(
+        "2026-12-02T10:00:05Z",
+        ThreadEventPayload::Reasoning {
+            text: "**核对 Surface 与 Ink 层次**\n将 `surface_active` 对齐至 `cv_user_fill`（`#F2F2F2` / `#2E2E2E`），同时在展开思考内使用静谧灰 `cv_subtle` 渲染 Markdown 与行内代码芯片。".into(),
+            parent_tool_use_id: None,
+        },
+    );
+    // Group item 4: Shell ok (explicitly expanded in showcase snap to demonstrate `#FAFAFA`/`#242424` r=8 0.5px card)
+    push(
+        "2026-12-02T10:00:07Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "w10-shell-ok".into(),
+            tool_name: "Bash".into(),
+            summary: Some("cargo test -p pigcode-desktop".into()),
+            input: Some(json!({ "command": "cargo test -p pigcode-desktop" })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-02T10:00:08Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "w10-shell-ok".into(),
+            tool_name: "Bash".into(),
+            is_error: false,
+            output: Some("test result: ok. 39 passed; 0 failed".into()),
+            parent_tool_use_id: None,
+        },
+    );
+    // Group item 5: Failed Shell (stays default-collapsed even on error inside SummaryGroup!)
+    push(
+        "2026-12-02T10:00:09Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "w10-shell-err".into(),
+            tool_name: "Bash".into(),
+            summary: Some("cargo check --offline".into()),
+            input: Some(json!({ "command": "cargo check --offline" })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-02T10:00:10Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "w10-shell-err".into(),
+            tool_name: "Bash".into(),
+            is_error: true,
+            output: Some("error: failed to select a version\nexit code 101".into()),
+            parent_tool_use_id: None,
+        },
+    );
+    // Group item 6: Failed generic tool (also default-collapsed even on error inside SummaryGroup!)
+    push(
+        "2026-12-02T10:00:11Z",
+        ThreadEventPayload::ToolStarted {
+            tool_id: "w10-browser-err".into(),
+            tool_name: "browser_navigate".into(),
+            summary: Some("https://opencode.ai/docs".into()),
+            input: Some(json!({ "url": "https://opencode.ai/docs" })),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-02T10:00:11Z",
+        ThreadEventPayload::ToolCompleted {
+            tool_id: "w10-browser-err".into(),
+            tool_name: "browser_navigate".into(),
+            is_error: true,
+            output: Some("ERR_CONNECTION_REFUSED".into()),
+            parent_tool_use_id: None,
+        },
+    );
+
+    let answer_md = "\
+已完成全端表面色、活动标签与 Markdown 对齐，参考 [OpenCode Theme](https://opencode.ai) 规范：
+
+- [x] `surface_active` 统一四处活动标签与消息气泡（`#F2F2F2` / `#2E2E2E`）
+- [ ] 待视觉复核后进入下一阶段
+
+> 引用块内的行内代码 `code_inset_bg` 自动继承静谧灰，与正文形成清晰层级。
+
+```rust
+pub fn active_pill_fill(dark: bool) -> &'static str {
+    if dark { \"#2E2E2E\" } else { \"#F2F2F2\" }
+}
+```
+
+| 表面角色 | Light / Dark | 适用组件 |
+| --- | --- | --- |
+| `surface_active` | `#F2F2F2` / `#2E2E2E` | 侧栏会话行、会话/工作台/终端活动标签、用户气泡 |
+| `code_inset_bg` | `#FAFAFA` / `#242424` | 展开命令卡片（`0.5px` 细边）与 Markdown 表格外框 |";
+
+    push(
+        "2026-12-02T10:00:16Z",
+        ThreadEventPayload::MessageAssistant {
+            text: answer_md.into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-02T10:00:16Z",
+        ThreadEventPayload::RunCompleted {
+            checkpoint_id: None,
+        },
+    );
+
+    s.live_mode = true;
+    s.threads.insert(
+        0,
+        crate::state::ThreadDisplay {
+            id: scope.into(),
+            project_id: "proj_pigcode".into(),
+            host_id: host_id_str,
+            title: "Wave 10 视觉与表面色对齐".into(),
+            subtitle: "已完成 surface_active 与静谧思考 Markdown 对齐".into(),
+            time_label: "刚刚".into(),
+            agent_id: "claude".into(),
+            instance_id: Some("claude".into()),
+            agent_name: "Claude Code".into(),
+            worktree_id: None,
+            worktree_branch: Some("main".into()),
+            status: ThreadStatus::Idle,
+            pinned: false,
+            archived: false,
+            unread: false,
+            updated_rank: 0,
+        },
+    );
+    s.home_view = HomeView::Thread(scope.into());
+    s.workbench.open = true;
+    s.workbench.width = 276.0;
+    s.workbench.rendered_width = 276.0;
+    s.workbench.select_tab("tab:files");
+    s.terminal_drawer_open = true;
+    s.terminal_drawer_frac = 0.16;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.transcript_stick_bottom = false;
+    s.transcript_block_expanded.clear();
+
+    // Open WorkHeader + SummaryGroup so inner items are visible.
+    s.transcript_block_expanded.insert(
+        crate::ui::transcript::work_block_key(scope, "run:run_w10_align"),
+        true,
+    );
+    s.transcript_block_expanded.insert(
+        crate::ui::transcript::summary_block_key(
+            scope,
+            "run:run_w10_align",
+            "group-reasoning-3",
+        ),
+        true,
+    );
+    if expand_showcase_items {
+        // Expand Reasoning #2 (seq=6) + Shell ok (`w10-shell-ok`) while leaving Reasoning #1 &
+        // both error tools collapsed to showcase both default-collapsed rows & expanded cards!
+        s.transcript_block_expanded.insert(
+            crate::ui::transcript::reasoning_block_key(
+                scope,
+                "run:run_w10_align",
+                "reasoning-6",
+            ),
+            true,
+        );
+        s.transcript_block_expanded.insert(
+            crate::ui::transcript::tool_block_key(scope, "w10-shell-ok"),
+            true,
+        );
+    }
+}
+
+fn scene_wave10_alignment_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave10_alignment_scene(s, true);
+}
+
+fn scene_wave10_alignment_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave10_alignment_scene(s, true);
+}
+
+fn scene_wave10_markdown_light(s: &mut DesktopState) {
+    scene_wave10_alignment_light(s);
+    s.workbench.open = false;
+    s.terminal_drawer_open = false;
+    s.transcript_stick_bottom = true;
+}
+
+fn scene_wave10_markdown_dark(s: &mut DesktopState) {
+    scene_wave10_alignment_dark(s);
+    s.workbench.open = false;
+    s.terminal_drawer_open = false;
+    s.transcript_stick_bottom = true;
+}
+
+fn scene_wave11_polish_light(s: &mut DesktopState) {
+    scene_wave10_alignment_light(s);
+}
+
+fn scene_wave11_polish_dark(s: &mut DesktopState) {
+    scene_wave10_alignment_dark(s);
+}
+
+fn configure_wave13_nav_docked_scene(s: &mut DesktopState) {
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.sidebar_open = true;
+    s.workbench.open = false;
+    s.workbench.maximized = false;
+    s.terminal_drawer_open = false;
+    s.thread_details_open = true;
+    s.thread_details_popover_open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.transcript_stick_bottom = false;
+    s.transcript_follow_bottom = false;
+    s.transcript_at_bottom_exact
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    s.main_col_width = 1132.0;
+    s.transcript_stage_width = 844.0;
+    // Expand Turn 1's accurate per-turn FileSummary (`改了 1 个文件 +3 -1`), while read-only
+    // Turn 2 renders NO FileSummary even though workbench has sample dirty diff stats.
+    s.transcript_block_expanded
+        .insert("files:th_showcase:run:run_sample_1".into(), true);
+    // Add two follow-up user messages below Turn 2 so the left minimap shows a 4-turn fisheye
+    // staircase while Turn 1 (with FileSummary) and read-only Turn 2 (no FileSummary) sit on screen.
+    s.composer.messages.push(crate::composer::SentMessage {
+        id: 2,
+        text: "顺便检查下工作台最后标签页关闭后的面板状态".into(),
+        pills: Vec::new(),
+    });
+    s.composer.messages.push(crate::composer::SentMessage {
+        id: 3,
+        text: "把新标签页启动器的网格间距再收紧一点".into(),
+        pills: Vec::new(),
+    });
+    s.bookmarked_turns
+        .insert(("th_showcase".into(), "run:run_sample_1".into()));
+    s.turn_nav_active_idx = 0;
+    s.force_turn_nav_preview_idx = Some(0);
+}
+
+fn scene_wave13_nav_docked_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave13_nav_docked_scene(s);
+}
+
+fn scene_wave13_nav_docked_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave13_nav_docked_scene(s);
+}
+
+fn configure_wave13_workbench_newtab_scene(s: &mut DesktopState) {
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.sidebar_open = true;
+    s.terminal_drawer_open = false;
+    s.thread_details_open = false;
+    s.thread_details_popover_open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.workbench.open = true;
+    s.workbench.maximized = false;
+    s.workbench.width = 460.0;
+    s.workbench.rendered_width = 460.0;
+    s.workbench.tabs.clear();
+    s.workbench.active_tab_id = None;
+    s.workbench.recently_closed = vec![crate::state::WorkbenchTab {
+        id: "tab:diff".into(),
+        kind: crate::state::WorkbenchTabKind::Diff,
+        title: "改动".into(),
+        badge: Some("3".into()),
+        closable: true,
+        preview: false,
+    }];
+    s.workbench.open_new_tab();
+}
+
+fn scene_wave13_workbench_newtab_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave13_workbench_newtab_scene(s);
+}
+
+fn scene_wave13_workbench_newtab_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave13_workbench_newtab_scene(s);
+}
+
+fn configure_wave14_files_syntax_scene(s: &mut DesktopState) {
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.sidebar_open = true;
+    s.terminal_drawer_open = false;
+    s.thread_details_open = false;
+    s.thread_details_popover_open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.workbench.open = true;
+    s.workbench.maximized = false;
+    // Stretched well past the old 680px cap (`780px` at 1440x920) while keeping the transcript visible.
+    s.workbench.width = 780.0;
+    s.workbench.rendered_width = 780.0;
+    s.workbench.active_tab_id = Some("tab:files".into());
+    s.workbench.files.explorer_open = true;
+    s.workbench.files.explorer_width = 232.0;
+    s.workbench.files.reveal_dir("crates/pigcode-client/src");
+    s.workbench.files.select_file("crates/pigcode-client/src/timeline.rs");
+    s.workbench.files.wrap_lines = Some(false);
+    s.workbench.files.selected_lines = Some((12, 18));
+    s.workbench.files.find_open = true;
+    s.workbench.files.find_query.replace_text("pub");
+    s.workbench.files.find_active_idx = 0;
+    // Guarantee deterministic Git `M` status indicators in the tree regardless of repo cleanliness.
+    let has_timeline = s.workbench.diff_state.files().iter().any(|f| {
+        f.new_path.as_deref() == Some("crates/pigcode-client/src/timeline.rs")
+    });
+    if !has_timeline {
+        let patch = "\
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,2 +1,2 @@
+ [workspace]
+-resolver = \"2\"
++resolver = \"3\"
+diff --git a/crates/pigcode-client/src/timeline.rs b/crates/pigcode-client/src/timeline.rs
+--- a/crates/pigcode-client/src/timeline.rs
++++ b/crates/pigcode-client/src/timeline.rs
+@@ -1,2 +1,2 @@
+-// old
++// updated
+";
+        s.workbench.apply_patch_text(patch, false);
+    }
+}
+
+fn scene_wave14_files_syntax_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave14_files_syntax_scene(s);
+}
+
+fn scene_wave14_files_syntax_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave14_files_syntax_scene(s);
+}
+
+fn configure_wave14_files_markdown_scene(s: &mut DesktopState) {
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.sidebar_open = true;
+    s.terminal_drawer_open = false;
+    s.thread_details_open = false;
+    s.thread_details_popover_open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.workbench.open = true;
+    s.workbench.maximized = false;
+    s.workbench.width = 780.0;
+    s.workbench.rendered_width = 780.0;
+    s.workbench.active_tab_id = Some("tab:files".into());
+    s.workbench.files.explorer_open = true;
+    s.workbench.files.explorer_width = 216.0;
+    s.workbench.files.find_open = false;
+    s.workbench.files.markdown_preview = true;
+    s.workbench.files.select_file("README.md");
+}
+
+fn scene_wave14_files_markdown_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave14_files_markdown_scene(s);
+}
+
+fn scene_wave14_files_markdown_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave14_files_markdown_scene(s);
+}
+
 fn main() {
     let is_snap_mode = std::env::args().any(|arg| arg == "--snap");
+    rune::text::set_face_weights(ui::theme::BUNDLED_FACE_WEIGHTS);
 
     let mut spec = AppSpec::<DesktopState>::new(
         "Pigcode",
@@ -171,6 +1657,8 @@ fn main() {
         view,
     );
     spec.min_size = Some((960.0, 620.0));
+    spec.fonts = ui::theme::BUNDLED_FONTS;
+    spec.families = ui::theme::BUNDLED_FONT_FAMILIES;
     spec.scenes = &[
         ("ime-preedit", scene_ime_preedit),
         ("mention-popup", scene_mention_popup),
@@ -187,8 +1675,91 @@ fn main() {
         ("settings", scene_settings),
         ("dark-diff", scene_dark_diff),
         ("command-palette", scene_command_palette),
+        ("active-thread-light", scene_active_thread_light),
+        ("active-thread-dark", scene_active_thread_dark),
+        ("active-thread-centered", scene_active_thread_centered),
+        ("turn-collapsed-light", scene_turn_collapsed_light),
+        ("turn-collapsed-dark", scene_turn_collapsed_dark),
+        ("turn-expanded-light", scene_turn_expanded_light),
+        ("turn-expanded-dark", scene_turn_expanded_dark),
+        ("turn-work-light", scene_turn_work_light),
+        ("turn-work-dark", scene_turn_work_dark),
+        ("turn-approval-light", scene_turn_approval_light),
+        ("turn-files-light", scene_turn_files_light),
+        ("turn-middle-light", scene_turn_middle_light),
+        ("model-picker-light", scene_model_picker_light),
+        ("model-picker-dark", scene_model_picker_dark),
+        ("sidebar-menu-light", scene_sidebar_menu_light),
+        ("sidebar-menu-dark", scene_sidebar_menu_dark),
+        ("new-thread-host-light", scene_new_thread_host_light),
+        ("new-thread-host-dark", scene_new_thread_host_dark),
+        ("new-thread-project-light", scene_new_thread_project_light),
+        ("settings-hsv-picker-light", scene_settings_hsv_picker_light),
+        ("settings-hsv-picker-dark", scene_settings_hsv_picker_dark),
+        ("wave7-appearance-light", scene_wave7_appearance_light),
+        ("wave7-appearance-dark", scene_wave7_appearance_dark),
+        ("wave7-work-shell-light", scene_wave7_work_shell_light),
+        ("wave7-work-shell-dark", scene_wave7_work_shell_dark),
+        (
+            "wave7-user-menu-tooltip-light",
+            scene_wave7_user_menu_tooltip_light,
+        ),
+        (
+            "wave7-user-menu-tooltip-dark",
+            scene_wave7_user_menu_tooltip_dark,
+        ),
+        ("wave8-marquee-light", scene_wave8_marquee_light),
+        ("wave8-marquee-dark", scene_wave8_marquee_dark),
+        (
+            "wave8-command-preview-light",
+            scene_wave8_command_preview_light,
+        ),
+        (
+            "wave8-command-preview-dark",
+            scene_wave8_command_preview_dark,
+        ),
+        ("wave8-clean-bubble-light", scene_wave8_clean_bubble_light),
+        ("wave8-clean-bubble-dark", scene_wave8_clean_bubble_dark),
+        ("wave9-marquee-light", scene_wave9_marquee_light),
+        ("wave9-marquee-dark", scene_wave9_marquee_dark),
+        ("wave9-markdown-light", scene_wave9_markdown_light),
+        ("wave9-markdown-dark", scene_wave9_markdown_dark),
+        ("wave10-alignment-light", scene_wave10_alignment_light),
+        ("wave10-alignment-dark", scene_wave10_alignment_dark),
+        ("wave10-markdown-light", scene_wave10_markdown_light),
+        ("wave10-markdown-dark", scene_wave10_markdown_dark),
+        ("wave11-polish-light", scene_wave11_polish_light),
+        ("wave11-polish-dark", scene_wave11_polish_dark),
+        ("wave13-nav-docked-light", scene_wave13_nav_docked_light),
+        ("wave13-nav-docked-dark", scene_wave13_nav_docked_dark),
+        (
+            "wave13-workbench-newtab-light",
+            scene_wave13_workbench_newtab_light,
+        ),
+        (
+            "wave13-workbench-newtab-dark",
+            scene_wave13_workbench_newtab_dark,
+        ),
+        (
+            "wave14-files-syntax-light",
+            scene_wave14_files_syntax_light,
+        ),
+        ("wave14-files-syntax-dark", scene_wave14_files_syntax_dark),
+        (
+            "wave14-files-markdown-light",
+            scene_wave14_files_markdown_light,
+        ),
+        (
+            "wave14-files-markdown-dark",
+            scene_wave14_files_markdown_dark,
+        ),
     ];
-    spec.poll = Some(|s: &mut DesktopState, _now, _tx| s.poll_runtime());
+    spec.poll = Some(|s: &mut DesktopState, _now, tx| {
+        let mut changed = s.poll_runtime();
+        changed |= s.sync_runtime_font_families(tx);
+        changed |= s.drain_pending_transcript_scroll(tx);
+        changed
+    });
     spec.on_key = Some(ui::handle_global_shortcut);
 
     let mut app = App::new(spec)
@@ -219,6 +1790,7 @@ fn main() {
         handle.update(move |s, _tx| {
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wh.wake());
             s.wake_cb = Some(Arc::clone(&wake_cb));
+            s.workbench.files.attach_wake_cb(Arc::clone(&wake_cb));
             if !is_snap_mode {
                 let bridge = HostBridge::start_default(Arc::clone(&wake_cb));
                 s.attach_host_bridge(bridge);
@@ -770,7 +2342,7 @@ mod tests {
         rt.pointer_down(dx, dy);
         rt.pointer_up(dx, dy);
         rt.frame(0.0);
-        assert!(rt.state.thread_details_open);
+        assert!(rt.state.is_thread_details_visible());
         assert!(rt.find("thread-details-card").is_some());
     }
 
@@ -813,7 +2385,10 @@ mod tests {
         }
         assert!(rt.state.workbench.maximized);
         assert!(rt.find("home-main-column").is_none());
-        assert!(rt.find("workbench-splitter-handle").is_none());
+        // Maximized workbench keeps a left-edge drag handle inset inside its left border so
+        // users can drag back right to restore split view without shadowing the sidebar splitter.
+        assert!(rt.find("workbench-splitter-handle").is_some());
+        assert!(rt.find("sidebar-splitter-handle").is_some());
         let (max_wb, _) = rt
             .presented("right-workbench")
             .expect("maximized workbench");
@@ -889,15 +2464,23 @@ mod tests {
                 == 2
         );
 
-        // Closing all tabs keeps workbench open on the empty SurfaceLauncher (matching Electron).
+        // Closing the last tab immediately closes the right workbench panel; toggling open spawns
+        // a monochrome `"新标签页"` launcher whose surface choice replaces it in-place.
         let ids: Vec<String> = state.workbench.tabs.iter().map(|t| t.id.clone()).collect();
         for id in ids {
             state.workbench.close_tab(&id);
         }
-        assert!(state.workbench.open);
+        assert!(!state.workbench.open);
         assert!(state.workbench.tabs.is_empty());
         assert!(state.workbench.terminals.is_empty());
-        state.workbench.open_or_focus(WorkbenchTab {
+        state.toggle_workbench();
+        assert!(state.workbench.open);
+        assert_eq!(state.workbench.tabs.len(), 1);
+        assert!(matches!(
+            state.workbench.tabs[0].kind,
+            WorkbenchTabKind::NewTab
+        ));
+        state.workbench.open_or_replace_new_tab(WorkbenchTab {
             id: "tab:files".into(),
             kind: WorkbenchTabKind::Files,
             title: "文件".into(),
@@ -907,6 +2490,10 @@ mod tests {
         });
         assert!(state.workbench.open);
         assert_eq!(state.workbench.tabs.len(), 1);
+        assert!(matches!(
+            state.workbench.tabs[0].kind,
+            WorkbenchTabKind::Files
+        ));
     }
 
     #[test]
@@ -1036,7 +2623,7 @@ mod tests {
         assert!(rt.find(&format!("wb_terminal_surface_{seq}")).is_some());
         assert!(rt.find(&format!("wb_terminal_grid_{seq}")).is_some());
 
-        // Closing all tabs renders the empty SurfaceLauncher cleanly.
+        // Closing the last tab closes the right workbench panel; re-opening spawns `"新标签页"`.
         rt.update(|s, _| {
             let ids: Vec<String> = s.workbench.tabs.iter().map(|t| t.id.clone()).collect();
             for id in ids {
@@ -1044,7 +2631,11 @@ mod tests {
             }
         });
         rt.frame(0.0);
-        assert!(rt.find("wb-empty-launcher").is_some());
+        assert!(!rt.state.workbench.open);
+        rt.update(|s, _| s.toggle_workbench());
+        rt.frame(0.0);
+        assert!(rt.state.workbench.open);
+        assert!(rt.find("wb-new-tab-home").is_some());
     }
 
     #[test]
@@ -1740,11 +3331,22 @@ mod tests {
         assert!(rt.find("trig-workdir").is_some());
         assert!(rt.find("trig-branch").is_some());
 
-        // Clicking Host trigger opens the host menu.
+        // Clicking Project trigger opens the custom project popover (zero keycap boxes).
+        tap(&mut rt, "trig-project");
+        rt.frame(0.05);
+        assert!(
+            rt.state.project_picker_open,
+            "trig-project must open project popover"
+        );
+        assert!(rt.find("draft-project-popover").is_some());
+        rt.update(|s, _| s.project_picker_open = false);
+        rt.frame(0.08);
+
+        // Clicking Host trigger opens the custom host popover (zero keycap boxes).
         tap(&mut rt, "trig-host");
         rt.frame(0.1);
         assert!(rt.state.host_picker_open, "trig-host must open host menu");
-        assert!(rt.find("new-thread-host-menu-menu").is_some());
+        assert!(rt.find("draft-host-popover").is_some());
 
         // Clicking Workdir opens workdir popover.
         rt.update(|s, _| s.host_picker_open = false);
@@ -1783,7 +3385,7 @@ mod tests {
         tap(&mut rt, "appearance-mode-card-Dark");
         rt.frame(0.8);
         assert_eq!(rt.state.theme_mode, ThemeMode::Dark);
-        assert_eq!(rt.state.settings.appearance_bg_hex_edit.text, "#1D1D1D");
+        assert_eq!(rt.state.settings.appearance_bg_hex_edit.text, "#161616");
 
         // Switch back to Light and pick the ChatGPT preset from the Theme dropdown.
         tap(&mut rt, "appearance-mode-card-Light");
@@ -2154,5 +3756,4128 @@ mod tests {
         rt.frame(0.4);
         assert!(rt.find("thread-offline-banner").is_none());
         assert!(rt.find("composer_input").is_some());
+    }
+
+    #[test]
+    fn m2_transcript_selection_code_frame_copy_and_independent_collapse() {
+        use pigcode_protocol::{HostEvent, ThreadEvent, ThreadEventPayload, ThreadId};
+
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1440.0, 900.0), env);
+        let clip = rune::clipboard::memory();
+        rt.use_clipboard(&clip);
+        rt.update(|s, _| {
+            s.workbench.open = false;
+            s.terminal_drawer_open = false;
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected element `{key}` to be rendered"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        // 1. Centered readable column caps width at TRANSCRIPT_MAX_W (780pt), and expands in full-width mode.
+        let (scroll_r, _) = rt
+            .presented("thread-transcript-scroll")
+            .expect("thread-transcript-scroll");
+        let (col_r, _) = rt
+            .presented("thread-transcript-column")
+            .expect("thread-transcript-column");
+        assert!(
+            scroll_r[2] > 900.0,
+            "expected wide scroll viewport, got {}",
+            scroll_r[2]
+        );
+        assert!(
+            col_r[2] <= 780.5,
+            "centered transcript column should cap at 780pt, got {}",
+            col_r[2]
+        );
+        rt.update(|s, _| s.appearance.full_width_page = true);
+        rt.frame(0.1);
+        let (full_r, _) = rt
+            .presented("thread-transcript-column")
+            .expect("thread-transcript-column full");
+        assert!(
+            full_r[2] > 850.0,
+            "full_width_page should uncap transcript width, got {}",
+            full_r[2]
+        );
+        rt.update(|s, _| s.appearance.full_width_page = false);
+        rt.frame(0.15);
+
+        // 2. Custom Markdown code_frame renders with working Copy and Wrap buttons on Turn 1's answer
+        //    even while Turn 1's outer `WorkHeader` is collapsed by default.
+        //    Scroll to top so Turn 1's code frame is visible inside the scroll viewport.
+        rt.update(|_, tx| tx.scroll_to_y("thread-transcript-scroll", 0.0));
+        rt.frame(0.18);
+        let md_key = "turn-answer-run:run_sample_1";
+        let code_header = format!("code-header-{md_key}:0");
+        let code_copy = format!("code-copy-{md_key}:0");
+        let code_wrap = format!("code-wrap-{md_key}:0");
+        assert!(rt.find(&code_header).is_some());
+        tap(&mut rt, &code_copy);
+        rt.frame(0.2);
+        let copied_code = clip.text().expect("code frame copy should write clipboard");
+        assert!(
+            copied_code.contains("pub fn build_client"),
+            "expected Rust code in clipboard, got: {copied_code:?}"
+        );
+        assert_eq!(
+            rt.state.copied_feedback_key.as_deref(),
+            Some(format!("code-copy:{md_key}:0").as_str())
+        );
+
+        tap(&mut rt, &code_wrap);
+        rt.frame(0.25);
+        assert!(rt.state.wrapped_code_blocks.contains(&format!("{md_key}:0")));
+
+        // 3. Cross-message text selection via selection_group(true) + Cmd/Ctrl+A + Cmd/Ctrl+C.
+        let (md_r, _) = rt.presented(md_key).expect("turn-answer rect");
+        let px0 = md_r[0] + 16.0;
+        let px1 = md_r[0] + 140.0;
+        let py = md_r[1] + 12.0;
+        rt.pointer_move(px0, py);
+        rt.pointer_down(px0, py);
+        rt.pointer_move(px1, py);
+        rt.pointer_up(px1, py);
+        rt.frame(0.3);
+        let dragged = rt.selected_text();
+        assert!(
+            dragged.as_deref().is_some_and(|s| !s.is_empty()),
+            "drag on assistant paragraph at ({px0},{py})..({px1},{py}) (md_r={md_r:?}, hit={:?}) should select text",
+            rt.elements_at(px0, py),
+        );
+        let primary_mods = if cfg!(target_os = "macos") {
+            Mods {
+                cmd: true,
+                ..Mods::default()
+            }
+        } else {
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            }
+        };
+        rt.key(KeyEvent {
+            key: Key::Command('a'),
+            mods: primary_mods,
+        });
+        rt.frame(0.35);
+        let selected = rt
+            .selected_text()
+            .expect("Cmd/Ctrl+A inside selection_group should select transcript text");
+        assert!(
+            selected.contains("检查 README") && selected.contains("build_client"),
+            "cross-message selection must span user bubble AND assistant Markdown code block, got: {selected:?}"
+        );
+        rt.key(KeyEvent {
+            key: Key::Command('c'),
+            mods: primary_mods,
+        });
+        rt.frame(0.4);
+        assert!(
+            clip.text()
+                .is_some_and(|t| t.contains("检查 README") && t.contains("build_client")),
+            "Cmd/Ctrl+C must copy the cross-message transcript selection"
+        );
+
+        // 4. Two-layer independent collapse in showcase mode:
+        //    both completed turns start with Layer 1 (`WorkHeader`) collapsed; expanding Turn 1's
+        //    WorkHeader reveals its collapsed SummaryGroup without expanding Turn 2.
+        rt.update(|_, tx| tx.scroll_to_y("thread-transcript-scroll", 0.0));
+        rt.frame(0.42);
+        let t1_work_key =
+            crate::ui::transcript::work_block_key("th_showcase", "run:run_sample_1");
+        let t2_work_key =
+            crate::ui::transcript::work_block_key("th_showcase", "run:run_sample_2");
+        let t1_summary_key = crate::ui::transcript::summary_block_key(
+            "th_showcase",
+            "run:run_sample_1",
+            "group-tool-sample-tool-read-0",
+        );
+        assert!(!rt.state.is_transcript_block_expanded(&t1_work_key, false));
+        assert!(!rt.state.is_transcript_block_expanded(&t2_work_key, false));
+        assert!(
+            rt.find("summary-toggle-run:run_sample_1-group-tool-sample-tool-read-0")
+                .is_none(),
+            "SummaryGroup must be hidden while outer WorkHeader is collapsed"
+        );
+
+        tap(&mut rt, "work-toggle-run:run_sample_1");
+        rt.frame(0.46);
+        assert!(rt.state.is_transcript_block_expanded(&t1_work_key, false));
+        assert!(
+            !rt.state.is_transcript_block_expanded(&t2_work_key, false),
+            "expanding Turn 1 WorkHeader must never expand Turn 2"
+        );
+        assert!(
+            rt.find("summary-toggle-run:run_sample_1-group-tool-sample-tool-read-0")
+                .is_some(),
+            "expanding Turn 1 WorkHeader must reveal merged SummaryGroup"
+        );
+        assert!(
+            !rt.state.is_transcript_block_expanded(&t1_summary_key, false),
+            "Layer 2 SummaryGroup must default to collapsed"
+        );
+
+        tap(
+            &mut rt,
+            "summary-toggle-run:run_sample_1-group-tool-sample-tool-read-0",
+        );
+        rt.frame(0.5);
+        assert!(rt.state.is_transcript_block_expanded(&t1_summary_key, false));
+        assert!(
+            rt.find("summary-scroll-run:run_sample_1-group-tool-sample-tool-read-0")
+                .is_some(),
+            "expanding SummaryGroup must reveal scrollable inner trace"
+        );
+
+        // 5. Independent per-turn & per-group collapse state on a live two-turn timeline.
+        rt.update(|s, _| {
+            s.live_mode = true;
+            s.transcript_block_expanded.clear();
+            let tid = ThreadId("th_showcase".into());
+            let mk = |seq: u64, payload: ThreadEventPayload| ThreadEvent {
+                seq,
+                thread_id: tid.clone(),
+                run_id: None,
+                created_at: "2026-12-01T00:00:00Z".into(),
+                payload,
+            };
+            for ev in [
+                mk(
+                    1,
+                    ThreadEventPayload::MessageUser {
+                        text: "第一轮问题".into(),
+                    },
+                ),
+                mk(
+                    2,
+                    ThreadEventPayload::Reasoning {
+                        text: "第一轮思考内容".into(),
+                        parent_tool_use_id: None,
+                    },
+                ),
+                mk(
+                    3,
+                    ThreadEventPayload::ToolStarted {
+                        tool_id: "t_bash_1".into(),
+                        tool_name: "Bash".into(),
+                        summary: Some("echo one".into()),
+                        input: None,
+                        parent_tool_use_id: None,
+                    },
+                ),
+                mk(
+                    4,
+                    ThreadEventPayload::ToolCompleted {
+                        tool_id: "t_bash_1".into(),
+                        tool_name: "Bash".into(),
+                        is_error: false,
+                        output: Some("one".into()),
+                        parent_tool_use_id: None,
+                    },
+                ),
+                mk(
+                    5,
+                    ThreadEventPayload::MessageAssistant {
+                        text: "第一轮回答".into(),
+                        parent_tool_use_id: None,
+                    },
+                ),
+                mk(
+                    6,
+                    ThreadEventPayload::MessageUser {
+                        text: "第二轮问题".into(),
+                    },
+                ),
+                mk(
+                    7,
+                    ThreadEventPayload::Reasoning {
+                        text: "第二轮思考内容".into(),
+                        parent_tool_use_id: None,
+                    },
+                ),
+                mk(
+                    8,
+                    ThreadEventPayload::ToolStarted {
+                        tool_id: "t_read_2".into(),
+                        tool_name: "Read".into(),
+                        summary: Some("Cargo.toml".into()),
+                        input: None,
+                        parent_tool_use_id: None,
+                    },
+                ),
+                mk(
+                    9,
+                    ThreadEventPayload::ToolCompleted {
+                        tool_id: "t_read_2".into(),
+                        tool_name: "Read".into(),
+                        is_error: false,
+                        output: Some("[workspace]".into()),
+                        parent_tool_use_id: None,
+                    },
+                ),
+                mk(
+                    10,
+                    ThreadEventPayload::MessageAssistant {
+                        text: "第二轮回答".into(),
+                        parent_tool_use_id: None,
+                    },
+                ),
+            ] {
+                s.store.apply_event(HostEvent::ThreadEvent { event: ev });
+            }
+            s.home_view = HomeView::Thread("th_showcase".into());
+        });
+        rt.frame(0.6);
+
+        // Both live turns are completed with answers -> Layer 1 WorkHeader collapsed by default.
+        let live_w1 = crate::ui::transcript::work_block_key("th_showcase", "seq:1");
+        let live_w2 = crate::ui::transcript::work_block_key("th_showcase", "seq:6");
+        assert!(!rt.state.is_transcript_block_expanded(&live_w1, false));
+        assert!(!rt.state.is_transcript_block_expanded(&live_w2, false));
+
+        // Expand ONLY Turn 1's WorkHeader, then expand Turn 1's merged SummaryGroup (reasoning + bash).
+        tap(&mut rt, "work-toggle-seq:1");
+        rt.frame(0.65);
+        assert!(rt.state.is_transcript_block_expanded(&live_w1, false));
+        assert!(!rt.state.is_transcript_block_expanded(&live_w2, false));
+        assert!(
+            rt.find("summary-toggle-seq:1-group-reasoning-2").is_some(),
+            "Turn 1 reasoning + bash must fold into ONE SummaryGroup"
+        );
+        assert!(
+            rt.find("summary-toggle-seq:6-group-reasoning-7").is_none(),
+            "Turn 2 work must remain collapsed"
+        );
+
+        tap(&mut rt, "summary-toggle-seq:1-group-reasoning-2");
+        rt.frame(0.7);
+        let live_s1 =
+            crate::ui::transcript::summary_block_key("th_showcase", "seq:1", "group-reasoning-2");
+        let live_s2 =
+            crate::ui::transcript::summary_block_key("th_showcase", "seq:6", "group-reasoning-7");
+        assert!(rt.state.is_transcript_block_expanded(&live_s1, false));
+        assert!(!rt.state.is_transcript_block_expanded(&live_s2, false));
+    }
+
+    #[test]
+    fn m2_two_layer_turn_work_header_and_merged_summary_group() {
+        use pigcode_protocol::{
+            CheckpointId, CheckpointPhase, HostEvent, NoticeLevel, RunId, ThreadEvent,
+            ThreadEventPayload, ThreadId,
+        };
+        use serde_json::json;
+
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.update(|s, _| {
+            s.live_mode = true;
+            s.workbench.open = false;
+            s.terminal_drawer_open = false;
+            s.transcript_block_expanded.clear();
+
+            let tid = ThreadId("th_showcase".into());
+            let rid = Some(RunId("run_waves".into()));
+            let mut seq = 0u64;
+            let mut push = |ts: &str, payload: ThreadEventPayload| {
+                seq += 1;
+                s.store.apply_event(HostEvent::ThreadEvent {
+                    event: ThreadEvent {
+                        seq,
+                        thread_id: tid.clone(),
+                        run_id: rid.clone(),
+                        created_at: ts.into(),
+                        payload,
+                    },
+                });
+            };
+
+            push(
+                "2026-12-01T10:00:00Z",
+                ThreadEventPayload::MessageUser {
+                    text: "多波次检查并汇报结果".into(),
+                },
+            );
+            push(
+                "2026-12-01T10:00:01Z",
+                ThreadEventPayload::RunStarted {
+                    agent_id: Some("claude".into()),
+                    instance_id: None,
+                    model_id: None,
+                },
+            );
+            push(
+                "2026-12-01T10:00:01Z",
+                ThreadEventPayload::CheckpointCreated {
+                    checkpoint_id: CheckpointId("cp_w_base".into()),
+                    phase: CheckpointPhase::Baseline,
+                    label: None,
+                },
+            );
+            push(
+                "2026-12-01T10:00:02Z",
+                ThreadEventPayload::Notice {
+                    key: Some("info".into()),
+                    message: "外层提示在折叠时保持可见".into(),
+                    level: Some(NoticeLevel::Info),
+                },
+            );
+            push(
+                "2026-12-01T10:00:03Z",
+                ThreadEventPayload::Reasoning {
+                    text: "前置分析".into(),
+                    parent_tool_use_id: None,
+                },
+            );
+            push(
+                "2026-12-01T10:00:04Z",
+                ThreadEventPayload::MessageAssistant {
+                    text: "我先按批次运行验证命令。".into(),
+                    parent_tool_use_id: None,
+                },
+            );
+            for i in 1..=6usize {
+                if i == 4 {
+                    push(
+                        "2026-12-01T10:00:08Z",
+                        ThreadEventPayload::Reasoning {
+                            text: "前半段通过，继续执行后半段命令".into(),
+                            parent_tool_use_id: None,
+                        },
+                    );
+                }
+                let tool_id = format!("wave_cmd_{i}");
+                push(
+                    "2026-12-01T10:00:10Z",
+                    ThreadEventPayload::ToolStarted {
+                        tool_id: tool_id.clone(),
+                        tool_name: "Bash".into(),
+                        summary: Some(format!("cargo test --case {i}")),
+                        input: Some(json!({ "command": format!("cargo test --case {i}") })),
+                        parent_tool_use_id: None,
+                    },
+                );
+                push(
+                    "2026-12-01T10:00:11Z",
+                    ThreadEventPayload::ToolCompleted {
+                        tool_id,
+                        tool_name: "Bash".into(),
+                        is_error: false,
+                        output: Some("passed".into()),
+                        parent_tool_use_id: None,
+                    },
+                );
+            }
+            push(
+                "2026-12-01T10:00:15Z",
+                ThreadEventPayload::MessageAssistant {
+                    text: "全部 6 条命令验证通过。".into(),
+                    parent_tool_use_id: None,
+                },
+            );
+            push(
+                "2026-12-01T10:00:16Z",
+                ThreadEventPayload::CheckpointCreated {
+                    checkpoint_id: CheckpointId("cp_w_final".into()),
+                    phase: CheckpointPhase::Final,
+                    label: None,
+                },
+            );
+            push(
+                "2026-12-01T10:00:16Z",
+                ThreadEventPayload::RunCompleted {
+                    checkpoint_id: Some(CheckpointId("cp_w_final".into())),
+                },
+            );
+            s.home_view = HomeView::Thread("th_showcase".into());
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected element `{key}` to be rendered"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        // 1. Completed turn defaults to Layer 1 collapsed: WorkHeader + final answer + notice visible,
+        //    while intermediate message & merged SummaryGroup stay hidden until clicked.
+        assert!(rt.find("work-toggle-run:run_waves").is_some());
+        assert!(rt.find("turn-answer-run:run_waves").is_some());
+        assert!(rt.find("turn-notice-run:run_waves-notice-4").is_some());
+        assert!(rt.find("work-list-run:run_waves").is_none());
+
+        // 2. Expanding Layer 1 reveals intermediate message + ONE merged SummaryGroup (collapsed).
+        tap(&mut rt, "work-toggle-run:run_waves");
+        rt.frame(0.1);
+        assert!(rt.find("work-list-run:run_waves").is_some());
+        assert!(rt.find("turn-msg-run:run_waves-msg-6").is_some());
+        assert!(rt.find("summary-toggle-run:run_waves-group-tool-wave_cmd_1").is_some());
+        assert!(
+            rt.find("summary-scroll-run:run_waves-group-tool-wave_cmd_1")
+                .is_none(),
+            "SummaryGroup must default to collapsed when Layer 1 opens"
+        );
+
+        // 3. Expanding Layer 2 SummaryGroup reveals height-capped scrollable inner trace & all 6 cmds.
+        tap(&mut rt, "summary-toggle-run:run_waves-group-tool-wave_cmd_1");
+        rt.frame(0.2);
+        assert!(rt.find("summary-scroll-run:run_waves-group-tool-wave_cmd_1").is_some());
+        assert!(rt.find("live-tool-row-wave_cmd_1").is_some());
+        assert!(rt.find("live-tool-row-wave_cmd_6").is_some());
+    }
+
+    #[test]
+    fn m2_sidebar_thread_hover_actions_pin_and_archive() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // Hover over `th_approve` so its quick-action Pin & Archive icons fade in.
+        let (rx, ry) = rt
+            .find("thread-row-th_approve")
+            .expect("thread-row-th_approve");
+        rt.pointer_move(rx, ry);
+        rt.frame(0.2);
+
+        let (px, py) = rt
+            .find("thread-pin-th_approve")
+            .expect("thread-pin-th_approve");
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.3);
+        assert!(
+            rt.state
+                .threads
+                .iter()
+                .any(|th| th.id == "th_approve" && th.pinned),
+            "clicking hover Pin action should pin the thread"
+        );
+        assert!(
+            rt.find("sidebar-pinned-group").is_some(),
+            "pinned section should appear once a thread is pinned"
+        );
+
+        // Hover and archive `th_docker` -> hidden when `sidebar_show_archived` is false.
+        let (dx, dy) = rt
+            .find("thread-row-th_docker")
+            .expect("thread-row-th_docker");
+        rt.pointer_move(dx, dy);
+        rt.frame(0.4);
+        let (ax, ay) = rt
+            .find("thread-archive-th_docker")
+            .expect("thread-archive-th_docker");
+        rt.pointer_move(ax, ay);
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(0.5);
+        assert!(
+            rt.state
+                .threads
+                .iter()
+                .any(|th| th.id == "th_docker" && th.archived),
+            "clicking hover Archive action should archive the thread"
+        );
+        assert!(
+            rt.find("thread-row-th_docker").is_none(),
+            "archived thread should hide from sidebar while show_archived is false"
+        );
+    }
+
+    #[test]
+    fn m2_sidebar_git_project_worktree_hierarchy_and_non_git_flat() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected element `{key}`"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        // 1. Git project `proj_pigcode` renders Project -> Worktree -> Thread hierarchy.
+        assert!(rt.find("proj-row-proj_pigcode").is_some());
+        assert!(rt.find("wt-row-proj_pigcode-main").is_some());
+        assert!(rt.find("wt-row-proj_pigcode-wt_feat_desktop").is_some());
+        assert!(rt.find("thread-row-th_showcase").is_some());
+        assert!(rt.find("thread-row-th_worktree_ui").is_some());
+
+        // 2. Non-git project `proj_homelab` renders threads directly under project without worktree rows.
+        assert!(rt.find("proj-row-proj_homelab").is_some());
+        assert!(rt.find("wt-row-proj_homelab-main").is_none());
+        assert!(rt.find("thread-row-th_docker").is_some());
+
+        // 3. Collapsing one worktree hides ONLY its threads without collapsing sibling worktrees.
+        tap(&mut rt, "wt-row-proj_pigcode-wt_feat_desktop");
+        rt.frame(0.1);
+        assert!(
+            !rt.state
+                .is_worktree_expanded("proj_pigcode", Some("wt_feat_desktop"))
+        );
+        assert!(rt.find("thread-row-th_worktree_ui").is_none());
+        assert!(
+            rt.find("thread-row-th_showcase").is_some(),
+            "main worktree threads must stay visible when sibling worktree collapses"
+        );
+
+        // 4. Re-expand and click hover `+` on linked worktree -> opens New Thread bound to that worktree.
+        tap(&mut rt, "wt-row-proj_pigcode-wt_feat_desktop");
+        rt.frame(0.2);
+        assert!(rt.find("thread-row-th_worktree_ui").is_some());
+
+        let (wx, wy) = rt
+            .find("wt-row-proj_pigcode-wt_feat_desktop")
+            .expect("wt row");
+        rt.pointer_move(wx, wy);
+        rt.frame(0.25);
+        tap(&mut rt, "wt-add-proj_pigcode-wt_feat_desktop");
+        rt.frame(0.3);
+        assert_eq!(rt.state.home_view, HomeView::NewThread);
+        assert_eq!(
+            rt.state.selected_project_id.as_deref(),
+            Some("proj_pigcode")
+        );
+        assert_eq!(
+            rt.state.selected_worktree_id.as_deref(),
+            Some("wt_feat_desktop")
+        );
+    }
+
+    #[test]
+    fn m2_model_picker_two_pane_search_favorites_and_footer_controls() {
+        use pigcode_protocol::PermissionMode;
+
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected element `{key}`"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        // Open the two-pane picker from the composer chip.
+        tap(&mut rt, "composer-agent-chip");
+        rt.frame(0.1);
+        assert!(rt.state.agent_picker_open);
+        assert!(rt.find("model-picker-popover").is_some());
+        assert!(rt.find("model-rail-favorites").is_some());
+        assert!(rt.find("model-rail-agent-claude").is_some());
+        assert!(rt.find("model-rail-agent-codex").is_some());
+        assert!(rt.find("model-rail-agent-antigravity").is_some());
+
+        // `Cmd/Ctrl+2` selects the 2nd visible row (`Claude Opus 4.1`) while search is focused.
+        let primary_mods = Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        tap(&mut rt, "model-picker-search-input");
+        rt.frame(0.11);
+        rt.key(KeyEvent {
+            key: Key::Command('2'),
+            mods: primary_mods,
+        });
+        rt.frame(0.12);
+        assert!(rt.state.agent_picker_open);
+        assert_eq!(rt.state.selected_instance_id.as_deref(), Some("claude"));
+        assert_eq!(
+            rt.state.selected_model_id.as_deref(),
+            Some("claude-opus-4-1")
+        );
+        assert_eq!(rt.state.selected_agent_label, "Claude Opus 4.1");
+
+        // `Cmd/Ctrl+1` also works via global shortcut handler when no input inside picker is focused.
+        rt.update(|s, tx| {
+            assert!(ui::handle_global_shortcut(
+                s,
+                &KeyEvent {
+                    key: Key::Command('1'),
+                    mods: primary_mods,
+                },
+                tx,
+            ));
+        });
+        rt.frame(0.13);
+        assert_eq!(
+            rt.state.selected_model_id.as_deref(),
+            Some("claude-sonnet-4-5")
+        );
+
+        // Searching `"haiku"` and pressing `Enter` selects the first matching row (`Claude Haiku 3.5`).
+        tap(&mut rt, "model-picker-search-input");
+        rt.update(|s, _| s.model_picker_search.replace_text("haiku"));
+        rt.frame(0.14);
+        rt.key(key(Key::Enter));
+        rt.frame(0.145);
+        assert_eq!(
+            rt.state.selected_model_id.as_deref(),
+            Some("claude-haiku-3-5")
+        );
+        assert_eq!(rt.state.selected_agent_label, "Claude Haiku 3.5");
+        rt.update(|s, _| s.model_picker_search.replace_text(""));
+        rt.frame(0.148);
+
+        // Switch to Codex rail tab and search for `o4`.
+        tap(&mut rt, "model-rail-agent-codex");
+        rt.frame(0.15);
+        assert!(rt.find("model-row-codex-gpt-5.3-codex").is_some());
+        assert!(rt.find("model-row-codex-o4-mini").is_some());
+
+        rt.update(|s, _| s.model_picker_search.replace_text("o4"));
+        rt.frame(0.2);
+        assert!(rt.find("model-row-codex-gpt-5.3-codex").is_none());
+        assert!(rt.find("model-row-codex-o4-mini").is_some());
+
+        // Select `o4-mini`: updates composer immediately while keeping picker open for footer tweaks.
+        tap(&mut rt, "model-row-codex-o4-mini");
+        rt.frame(0.25);
+        assert!(rt.state.agent_picker_open);
+        assert_eq!(rt.state.selected_instance_id.as_deref(), Some("codex"));
+        assert_eq!(rt.state.selected_model_id.as_deref(), Some("o4-mini"));
+        assert_eq!(rt.state.selected_agent_label, "o4-mini");
+
+        // Star `o4-mini`, clear search, switch to Favorites tab, verify it appears.
+        tap(&mut rt, "model-star-codex-o4-mini");
+        rt.update(|s, _| s.model_picker_search.replace_text(""));
+        rt.frame(0.3);
+        assert!(rt.state.is_favorite_model("codex", "o4-mini"));
+        tap(&mut rt, "model-rail-favorites");
+        rt.frame(0.35);
+        assert!(rt.find("model-row-codex-o4-mini").is_some());
+
+        // Tune footer effort, Plan toggle, and upward Permission submenu.
+        tap(&mut rt, "model-effort-high");
+        tap(&mut rt, "model-plan-toggle");
+        tap(&mut rt, "model-permission-btn");
+        rt.frame(0.4);
+        assert_eq!(rt.state.selected_effort.as_deref(), Some("high"));
+        assert!(rt.state.selected_plan_mode);
+        assert!(rt.state.model_picker_permission_open);
+        assert!(rt.find("model-permission-menu").is_some());
+
+        // Pressing Escape (via AppSpec global key handler or search input focus) closes ONLY the
+        // permission submenu first, keeping ModelPicker open.
+        rt.update(|s, tx| {
+            assert!(ui::handle_global_shortcut(s, &key(Key::Escape), tx));
+        });
+        rt.frame(0.45);
+        assert!(!rt.state.model_picker_permission_open);
+        assert!(rt.state.agent_picker_open);
+
+        // Reopen permission menu and pick `ApprovalRequired`.
+        tap(&mut rt, "model-permission-btn");
+        rt.frame(0.5);
+        tap(&mut rt, "model-perm-opt-ApprovalRequired");
+        rt.frame(0.55);
+        assert_eq!(
+            rt.state.selected_permission_mode,
+            PermissionMode::ApprovalRequired
+        );
+        assert!(!rt.state.model_picker_permission_open);
+
+        // Focus search inside picker and press Escape -> `on_key_preview` closes ModelPicker cleanly.
+        tap(&mut rt, "model-picker-search-input");
+        rt.frame(0.58);
+        rt.key(key(Key::Escape));
+        rt.frame(0.6);
+        assert!(!rt.state.agent_picker_open);
+    }
+
+    #[test]
+    fn m2_active_thread_composer_single_line_to_multiline_wrap_and_narrow_bottom_bar() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // 1. In split view (sidebar + right workbench open), composer automatically uses expanded
+        //    2-row layout with internal bottom action bar so input text is never crowded.
+        assert!(rt.state.workbench.open);
+        assert!(rt.state.composer.is_expanded(false));
+        assert!(rt.find("composer-bottom-bar").is_some());
+
+        // 2. When workbench closes in a wide viewport, empty composer settles into compact 1-line mode.
+        rt.update(|s, _| {
+            s.workbench.open = false;
+            s.composer.edit.clear();
+            s.composer.wrapped = false;
+        });
+        rt.frame(0.1);
+        rt.frame(0.15);
+        assert!(
+            rt.state.composer.last_box_width >= 660.0,
+            "wide center column composer width should be >= 660px, got {}",
+            rt.state.composer.last_box_width
+        );
+        assert!(!rt.state.composer.is_expanded(false));
+        assert!(rt.find("composer-bottom-bar").is_none());
+
+        // 3. Pressing Shift+Enter wraps into 2-row expanded layout with bottom bar and preserves typing.
+        let (ix, iy) = rt.find("composer_input").expect("composer_input");
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(0.2);
+        rt.key(key(Key::Text("第一行".into())));
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.25);
+        assert!(rt.state.composer.wrapped);
+        assert!(rt.state.composer.is_expanded(false));
+        assert!(rt.find("composer-bottom-bar").is_some());
+
+        // Continued typing after layout transition still lands in `composer_input`.
+        rt.key(key(Key::Text("第二行".into())));
+        rt.frame(0.3);
+        assert_eq!(rt.state.composer.edit.text, "第一行\n第二行");
+
+        // 4. Editing back to single non-empty line stays expanded (sticky), clearing collapses back.
+        rt.update(|s, _| {
+            s.composer.edit.replace_text("短文本");
+            s.composer.sync_after_change();
+        });
+        rt.frame(0.35);
+        assert!(
+            rt.state.composer.wrapped,
+            "sticky wrap must stay expanded until composer is emptied"
+        );
+        rt.update(|s, _| {
+            s.composer.edit.clear();
+            s.composer.sync_after_change();
+        });
+        rt.frame(0.4);
+        assert!(!rt.state.composer.wrapped);
+        assert!(!rt.state.composer.is_expanded(false));
+    }
+
+    #[test]
+    fn m2_agent_brand_icon_detection_covers_official_providers() {
+        use crate::ui::icons::{AgentBrand, detect_agent_brand};
+
+        assert_eq!(
+            detect_agent_brand("claude", Some("claude"), "Claude Code"),
+            Some(AgentBrand::Claude)
+        );
+        assert_eq!(
+            detect_agent_brand("acp", Some("codex"), "Codex"),
+            Some(AgentBrand::Codex)
+        );
+        assert_eq!(
+            detect_agent_brand("acp", Some("antigravity"), "Antigravity"),
+            Some(AgentBrand::Antigravity)
+        );
+        assert_eq!(
+            detect_agent_brand("acp", Some("opencode"), "OpenCode"),
+            Some(AgentBrand::OpenCode)
+        );
+        assert_eq!(
+            detect_agent_brand("acp", Some("cursor-agent"), "Cursor"),
+            Some(AgentBrand::Cursor)
+        );
+        assert_eq!(
+            detect_agent_brand("acp", Some("grok"), "Grok"),
+            Some(AgentBrand::Grok)
+        );
+        assert_eq!(
+            detect_agent_brand("acp", Some("kiro"), "Kiro"),
+            Some(AgentBrand::Kiro)
+        );
+        assert_eq!(
+            detect_agent_brand("acp", Some("fake"), "Fake Agent"),
+            None
+        );
+    }
+
+    #[test]
+    fn m2_appearance_hsv_color_picker_math_and_live_drag_work() {
+        use crate::state::{AppearanceHexField, AppearanceMenuKind};
+        use crate::ui::theme::{format_rgb_hex, hsv_to_rgb, rgb_to_hsv};
+
+        // 1. Round-trip HSV math accuracy on saturated & edge colors.
+        for &(r, g, b) in &[
+            (255u8, 0u8, 0u8),
+            (0, 255, 0),
+            (0, 0, 255),
+            (1, 105, 204),
+            (219, 39, 119),
+            (255, 255, 255),
+            (0, 0, 0),
+        ] {
+            let (h, s, v) = rgb_to_hsv(r, g, b);
+            let (rr, gg, bb) = hsv_to_rgb(h, s, v);
+            assert!(
+                rr.abs_diff(r) <= 1 && gg.abs_diff(g) <= 1 && bb.abs_diff(b) <= 1,
+                "HSV round-trip mismatch for ({r},{g},{b}): got ({rr},{gg},{bb})"
+            );
+        }
+        assert_eq!(format_rgb_hex(1, 105, 204), "#0169CC");
+
+        // 2. Clicking the accent swatch opens the HSV popover, dragging Hue/SV updates live,
+        //    and Escape dismisses it cleanly.
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Appearance);
+            s.select_theme_preset("chatgpt", false);
+        });
+        rt.frame(0.0);
+
+        let (sx, sy) = rt
+            .find("appearance-accent-hex-swatch")
+            .expect("accent color swatch must exist");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.settings.appearance_open_menu,
+            Some(AppearanceMenuKind::ColorPicker(AppearanceHexField::Accent))
+        );
+        assert!(rt.find("appearance-hsv-picker-popover").is_some());
+        assert!(rt.find("hsv-sv-plane").is_some());
+        assert!(rt.find("hsv-hue-strip").is_some());
+
+        // Dragging on the SV plane updates the accent hex live.
+        let before_hex = rt.state.settings.appearance_accent_hex_edit.text.clone();
+        let (px, py) = rt.find("hsv-sv-plane").expect("hsv-sv-plane");
+        rt.pointer_down(px + 30.0, py - 24.0);
+        rt.pointer_move(px + 42.0, py - 30.0);
+        rt.pointer_up(px + 42.0, py - 30.0);
+        rt.frame(0.1);
+        assert_ne!(
+            rt.state.settings.appearance_accent_hex_edit.text, before_hex,
+            "dragging SV plane must update accent hex live"
+        );
+        assert_eq!(
+            rt.state.appearance.light.accent_hex.as_deref(),
+            Some(rt.state.settings.appearance_accent_hex_edit.text.as_str())
+        );
+
+        // Dragging on the Hue strip shifts the hue angle live.
+        let (hx, hy) = rt.find("hsv-hue-strip").expect("hsv-hue-strip");
+        let before_hue = rt.state.settings.appearance_picker_hsv.0;
+        rt.pointer_down(hx - 60.0, hy);
+        rt.pointer_up(hx - 60.0, hy);
+        rt.frame(0.15);
+        assert!(
+            (rt.state.settings.appearance_picker_hsv.0 - before_hue).abs() > 1.0,
+            "dragging Hue strip must shift hue"
+        );
+
+        // Escape closes the HSV popover cleanly.
+        rt.update(|s, tx| {
+            assert!(ui::handle_global_shortcut(s, &key(Key::Escape), tx));
+        });
+        rt.frame(0.2);
+        assert!(rt.state.settings.appearance_open_menu.is_none());
+        assert!(rt.find("appearance-hsv-picker-popover").is_none());
+    }
+
+    #[test]
+    fn m2_sidebar_customize_popover_toggles_preferences_cleanly() {
+        use crate::state::{SidebarGrouping, SidebarStatusScope, SidebarThreadOrder};
+
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing `{key}`"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+        rt.frame(0.0);
+
+        tap(&mut rt, "sidebar-filter-btn");
+        rt.frame(0.05);
+        assert!(rt.state.sidebar_menu_open);
+        assert!(rt.find("sidebar-customize-popover").is_some());
+        assert!(rt.find("sidebar-group-project").is_some());
+        assert!(rt.find("sidebar-group-updated").is_some());
+
+        tap(&mut rt, "sidebar-group-updated");
+        rt.frame(0.1);
+        assert_eq!(rt.state.sidebar_grouping, SidebarGrouping::Updated);
+
+        tap(&mut rt, "sidebar-order-status");
+        rt.frame(0.15);
+        assert_eq!(rt.state.sidebar_thread_order, SidebarThreadOrder::Status);
+
+        tap(&mut rt, "sidebar-filter-unread");
+        rt.frame(0.2);
+        assert_eq!(rt.state.sidebar_status_scope, SidebarStatusScope::Unread);
+        assert!(rt.find("sidebar-customize-reset").is_some());
+
+        tap(&mut rt, "sidebar-customize-reset");
+        rt.frame(0.25);
+        assert_eq!(rt.state.sidebar_grouping, SidebarGrouping::Project);
+        assert_eq!(rt.state.sidebar_status_scope, SidebarStatusScope::All);
+    }
+
+    #[test]
+    fn m2_checkpoint_label_normalization_and_phase_labels() {
+        use crate::state::{CheckpointPhase, normalize_checkpoint_label};
+
+        assert_eq!(CheckpointPhase::Baseline.label(), "运行前基线");
+        assert_eq!(CheckpointPhase::Final.label(), "运行后快照");
+        assert_eq!(CheckpointPhase::Manual.label(), "手动检查点");
+
+        assert_eq!(
+            normalize_checkpoint_label(CheckpointPhase::Baseline, Some("before run")),
+            None
+        );
+        assert_eq!(
+            normalize_checkpoint_label(CheckpointPhase::Final, Some("After Run")),
+            None
+        );
+        assert_eq!(
+            normalize_checkpoint_label(CheckpointPhase::Baseline, Some("  baseline  ")),
+            None
+        );
+        assert_eq!(
+            normalize_checkpoint_label(CheckpointPhase::Final, Some("final")),
+            None
+        );
+        assert_eq!(
+            normalize_checkpoint_label(CheckpointPhase::Manual, Some("manual")),
+            None
+        );
+        assert_eq!(
+            normalize_checkpoint_label(CheckpointPhase::Manual, Some("")),
+            None
+        );
+        assert_eq!(
+            normalize_checkpoint_label(CheckpointPhase::Manual, Some("重构前检查点")),
+            Some("重构前检查点".to_owned())
+        );
+    }
+
+    #[test]
+    fn m2_wave5_electron_typography_sections_and_orca_sidebar() {
+        use crate::ui::theme::PigcodeTheme;
+
+        // 1. Verify exact `anomalyco/opencode-rune` native Rune/Parley typography tokens on Light & Dark.
+        let sample = DesktopState::default();
+        for dark in [false, true] {
+            let t = PigcodeTheme::build_with_appearance(dark, sample.accent, &sample.appearance);
+            assert!((t.ty_transcript.size - 14.0).abs() < 0.01);
+            assert!((t.ty_transcript.line_height - 22.4).abs() < 0.01);
+            assert!((t.ty_transcript.weight - 440.0).abs() < 0.01);
+            assert!((t.ty_user_bubble.size - 14.0).abs() < 0.01);
+            assert!((t.ty_user_bubble.line_height - 21.0).abs() < 0.01);
+            assert!((t.ty_thought.size - 13.0).abs() < 0.01);
+            assert!((t.ty_thought.line_height - 20.0).abs() < 0.01);
+            assert!((t.ty_cv_ui.size - 13.0).abs() < 0.01);
+            assert!((t.ty_cv_ui.line_height - 16.0).abs() < 0.01);
+            assert!((t.ty_cv_ui.tracking + 0.04).abs() < 0.005);
+            assert!((t.ty_cv_mono.size - 13.0).abs() < 0.01);
+            assert!((t.ty_cv_mono.line_height - 20.0).abs() < 0.01);
+            assert!((t.ty_tool_code.size - 13.0).abs() < 0.01);
+            assert!((t.ty_tool_code.line_height - 20.0).abs() < 0.01);
+            assert!((t.ty_ui_semibold.size - 13.0).abs() < 0.01);
+            assert!((t.ty_ui_semibold.weight - 600.0).abs() < 0.01);
+        }
+
+        // 2. Verify PlanCard, inline Subagent, and expandable FileSummary in transcript.
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing `{key}`"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+        rt.update(|s, _| {
+            s.workbench.open = false;
+            s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+            configure_sample_expanded_work(s, true);
+        });
+        rt.frame(0.0);
+        rt.frame(0.05);
+
+        assert!(
+            rt.find("plan-card-sample-tool-plan-1").is_some(),
+            "Turn 1 expanded work must render dedicated PlanCard"
+        );
+        assert!(
+            rt.find("live-subagent-sample-subagent-explore-1").is_some(),
+            "Turn 2 expanded work must render inline Subagent row"
+        );
+        assert!(
+            rt.find("turn-files-run:run_sample_1-head").is_some(),
+            "Turn 1 (which edits protocol.rs) must render expandable per-turn FileSummary header"
+        );
+        assert!(
+            rt.find("turn-files-run:run_sample_2-head").is_none()
+                && rt.find("thread-changes-card-head").is_none(),
+            "read-only Turn 2 must NOT render a FileSummary card even when workspace has dirty diff"
+        );
+        rt.update(|_, tx| {
+            tx.instant();
+            tx.scroll_key_to("turn-files-run:run_sample_1-head", 120.0);
+        });
+        rt.frame(0.0);
+        rt.frame(0.35);
+        tap(&mut rt, "turn-files-run:run_sample_1-head");
+        rt.frame(0.1);
+        assert!(
+            rt.state
+                .is_transcript_block_expanded("files:th_showcase:run:run_sample_1", false),
+            "clicking Turn 1 FileSummary header must expand per-file list"
+        );
+
+        // 3. Verify Orca-inspired sidebar Worktree Cards and compact single-line thread rows.
+        let (wt_r, _) = rt
+            .presented("wt-group-proj_pigcode-wt_feat_desktop")
+            .expect("Orca worktree card must render");
+        assert!(wt_r[2] > 180.0 && wt_r[3] >= 48.0);
+        let (th_r, _) = rt
+            .presented("thread-row-th_showcase")
+            .expect("compact thread row inside worktree card must render");
+        assert!(
+            th_r[3] <= 30.0,
+            "compact single-line thread row should stay <= 30pt tall, got {}",
+            th_r[3]
+        );
+    }
+
+    #[test]
+    fn m2_wave6_opencode_table_wrap_launch_and_inline_thinking() {
+        use crate::ui::theme::MotionPref;
+        use std::sync::atomic::Ordering;
+
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        rt.update(|s, _| {
+            s.workbench.open = false;
+            s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+        });
+        rt.frame(0.0);
+        rt.frame(0.05);
+
+        // 1. Multi-column Chinese + long inline-code Markdown Table fits 100% inside TRANSCRIPT_MAX_W
+        //    (696pt) with wrapped cells and zero horizontal right-edge cutoff.
+        let (col_r, _) = rt
+            .presented("thread-transcript-column")
+            .expect("transcript column");
+        assert!(
+            col_r[2] <= crate::ui::transcript::TRANSCRIPT_MAX_W + 0.5,
+            "opencode-rune transcript column should cap at 696pt, got {}",
+            col_r[2]
+        );
+        let (ans_r, _) = rt
+            .presented("turn-answer-run:run_sample_2")
+            .expect("Turn 2 rich Markdown answer");
+        assert!(
+            ans_r[2] <= col_r[2] + 1.0,
+            "Markdown answer with wide Chinese + inline-code table must fit inside column ({} <= {})",
+            ans_r[2],
+            col_r[2]
+        );
+        // Verify narrow width with Workbench open still computes smaller text_width cleanly.
+        rt.update(|s, _| s.workbench.open = true);
+        rt.frame(0.08);
+        let narrow_tw = crate::ui::transcript::transcript_text_width(&rt.state);
+        assert!(
+            narrow_tw < crate::ui::transcript::TRANSCRIPT_MAX_W,
+            "opening workbench should narrow text_width below 696pt, got {narrow_tw}"
+        );
+        rt.update(|s, _| s.workbench.open = false);
+        rt.frame(0.1);
+
+        // 2. Composer-to-transcript `Tx::launch` bubble flight:
+        //    submitting from active thread mounts `u-local-{id}/bubble` in the same commit
+        //    and triggers `tx.launch("composer_input", "u-local-{id}/bubble")`.
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("测试气泡从输入框飞入对话列表");
+            s.composer.sync_after_change();
+            s.submit_composer_tx(tx);
+        });
+        rt.frame(0.15);
+        assert_eq!(
+            rt.state.last_launched_bubble_key.as_deref(),
+            Some("u-local-1/bubble"),
+            "submitting from active composer at bottom must trigger Tx::launch to u-local-1/bubble"
+        );
+        assert!(
+            rt.find("u-local-1").is_some(),
+            "submitted user message row u-local-1 must mount immediately in transcript"
+        );
+
+        // Reduce motion disables `Tx::launch` cleanly.
+        rt.update(|s, tx| {
+            s.appearance.reduce_motion = MotionPref::On;
+            s.composer.edit.replace_text("减少动态效果下跳过飞行动画");
+            s.composer.sync_after_change();
+            s.submit_composer_tx(tx);
+        });
+        rt.frame(0.2);
+        assert!(
+            rt.state.last_launched_bubble_key.is_none(),
+            "reduce_motion = On must skip Tx::launch"
+        );
+        assert!(rt.find("u-local-2").is_some());
+
+        // Scrolled-up state skips launch and jumps cleanly to bottom.
+        rt.update(|s, tx| {
+            s.appearance.reduce_motion = MotionPref::Off;
+            s.transcript_at_bottom.store(false, Ordering::Relaxed);
+            s.composer.edit.replace_text("上滚浏览时发送直接回到底部");
+            s.composer.sync_after_change();
+            s.submit_composer_tx(tx);
+        });
+        rt.frame(0.25);
+        assert!(
+            rt.state.last_launched_bubble_key.is_none(),
+            "submitting while scrolled up must jump to bottom instead of flying offscreen"
+        );
+        assert!(rt.state.transcript_at_bottom.load(Ordering::Relaxed));
+
+        // 3. Expanded multi-command SummaryGroup renders inline thinking/reasoning DEFAULT-COLLAPSED
+        //    (`default_open = false`, Wave 10 clean-by-default spec) with a clickable `思考 · ... >`
+        //    toggle that expands into muted Markdown independently alongside unified Shell cards.
+        rt.update(|s, _| {
+            configure_sample_work_showcase(s);
+        });
+        rt.frame(0.3);
+        let t1_turns = crate::ui::transcript::sample_showcase_timeline().projected_turns();
+        let t1_reasoning_key = t1_turns[0]
+            .grouped_work()
+            .into_iter()
+            .find_map(|e| match e {
+                pigcode_client::WorkEntry::SummaryGroup { items, .. } => items.into_iter().find_map(|it| match it {
+                    pigcode_client::TurnWorkItem::Reasoning { key, .. } => Some(key),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("Turn 1 SummaryGroup should contain a reasoning item");
+        let inline_toggle_key =
+            format!("group-reasoning-toggle-run:run_sample_1-{t1_reasoning_key}");
+        let inline_body_key = format!("group-reasoning-run:run_sample_1-{t1_reasoning_key}-body");
+        assert!(
+            rt.find(&inline_toggle_key).is_some(),
+            "expanded SummaryGroup must expose a clickable collapsible thinking toggle `{inline_toggle_key}`"
+        );
+        assert!(
+            rt.presented(&inline_body_key).is_none(),
+            "expanded SummaryGroup must default-collapse inline thinking `{inline_body_key}`"
+        );
+        assert!(
+            rt.find("tool-inset-sample-tool-shell-1").is_some(),
+            "explicitly expanded unified single-card Shell output must render inside expanded group"
+        );
+    }
+
+    #[test]
+    fn m2_wave7_bubble_fly_in_live_active_and_new_thread() {
+        use std::sync::atomic::Ordering;
+        use pigcode_protocol::{
+            HostId, PermissionMode, ProjectId, RunId, ThreadEvent, ThreadEventPayload, ThreadId,
+            ThreadStatus, ThreadSummary,
+        };
+
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected clickable node `{key}`"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        let push_ev = |s: &mut DesktopState,
+                       host: &HostId,
+                       thread: &str,
+                       run: &str,
+                       seq: u64,
+                       ts: &str,
+                       payload: ThreadEventPayload| {
+            s.store.apply_event_for_host(
+                host,
+                pigcode_protocol::HostEvent::ThreadEvent {
+                    event: ThreadEvent {
+                        seq,
+                        thread_id: ThreadId(thread.into()),
+                        run_id: Some(RunId(run.into())),
+                        created_at: ts.into(),
+                        payload,
+                    },
+                },
+            );
+        };
+
+        // Seed a live-mode active thread with one completed turn.
+        let tid = "th_live_flight";
+        let host_id_str = rt.state.selected_host_id.clone();
+        let host = HostId(host_id_str.clone());
+        let project_id_str = rt
+            .state
+            .selected_project_id
+            .clone()
+            .unwrap_or_else(|| "proj_pigcode".into());
+        rt.update(|s, _| {
+            s.live_mode = true;
+            s.workbench.open = false;
+            s.terminal_drawer_open = false;
+            s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+            push_ev(
+                s,
+                &host,
+                tid,
+                "run_0",
+                1,
+                "2026-12-01T10:00:00Z",
+                ThreadEventPayload::MessageUser {
+                    text: "上一轮问题".into(),
+                },
+            );
+            push_ev(
+                s,
+                &host,
+                tid,
+                "run_0",
+                2,
+                "2026-12-01T10:00:01Z",
+                ThreadEventPayload::MessageAssistant {
+                    text: "上一轮已完成。".into(),
+                    parent_tool_use_id: None,
+                },
+            );
+            push_ev(
+                s,
+                &host,
+                tid,
+                "run_0",
+                3,
+                "2026-12-01T10:00:02Z",
+                ThreadEventPayload::RunCompleted {
+                    checkpoint_id: None,
+                },
+            );
+            s.store.set_host_threads(
+                &host,
+                vec![ThreadSummary {
+                    id: ThreadId(tid.into()),
+                    host_id: host.clone(),
+                    project_id: ProjectId(project_id_str.clone()),
+                    title: "飞入动画回归测试".into(),
+                    status: ThreadStatus::Idle,
+                    pinned: false,
+                    archived: false,
+                    unread: false,
+                    read_seq: 3,
+                    latest_seq: 3,
+                    default_agent_id: "claude".into(),
+                    default_instance_id: Some("claude".into()),
+                    last_agent_id: Some("claude".into()),
+                    last_model_id: Some("claude-sonnet-4-5".into()),
+                    permission_mode: PermissionMode::ApprovalRequired,
+                    plan_mode: false,
+                    last_run_id: Some(RunId("run_0".into())),
+                    worktree_id: None,
+                    pending_kind: None,
+                    updated_at: "2026-12-01T10:00:02Z".into(),
+                }],
+            );
+            s.threads.insert(
+                0,
+                crate::state::ThreadDisplay {
+                    id: tid.into(),
+                    project_id: project_id_str.clone(),
+                    host_id: host_id_str.clone(),
+                    title: "飞入动画回归测试".into(),
+                    subtitle: "上一轮问题".into(),
+                    time_label: "刚刚".into(),
+                    agent_id: "claude".into(),
+                    instance_id: Some("claude".into()),
+                    agent_name: "Claude Code".into(),
+                    worktree_id: None,
+                    worktree_branch: Some("main".into()),
+                    status: ThreadStatus::Idle,
+                    pinned: false,
+                    archived: false,
+                    unread: false,
+                    updated_rank: 0,
+                },
+            );
+            s.open_thread(tid);
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // Scenario A: Active Thread submit via Enter + mid-flight daemon poll echo
+        // (`MessageUser` + `RunStarted`) MUST NOT destroy or snap the flying bubble.
+        rt.update(|s, _| {
+            s.composer.edit.replace_text("检查 active thread 飞入动画");
+            s.composer.edit.set_caret(s.composer.edit.text.len());
+            s.composer.edit.focused = true;
+            s.composer.sync_after_change();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let composer_y = rt
+            .presented("composer_input")
+            .expect("composer_input must be presented before submit")
+            .0[1];
+
+        tap(&mut rt, "composer_input");
+        rt.frame(1.0 / 60.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        let anim_0 = rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.last_launched_bubble_key.as_deref(),
+            Some("u-local-1/bubble"),
+            "active-thread live submit must invoke Tx::launch"
+        );
+        let y_step0 = rt
+            .presented("u-local-1/bubble")
+            .expect("u-local-1/bubble must mount immediately")
+            .0[1];
+        assert!(anim_0, "bubble launch must be animating on frame 0");
+        assert!(
+            (y_step0 - composer_y).abs() < 120.0,
+            "bubble frame 0 (y={y_step0}) must start near composer_input (y={composer_y})"
+        );
+
+        // Simulate daemon echoing `MessageUser` + `RunStarted` ~16ms later (mid-flight!).
+        // Because `u-local-1` stays a direct child of `thread-transcript-column` with invariant
+        // `bubble.local`, Rune keeps the flight alive instead of snapping it to rest.
+        rt.update(|s, _| {
+            push_ev(
+                s,
+                &host,
+                tid,
+                "run_1",
+                4,
+                "2026-12-01T10:01:00Z",
+                ThreadEventPayload::MessageUser {
+                    text: "检查 active thread 飞入动画".into(),
+                },
+            );
+            push_ev(
+                s,
+                &host,
+                tid,
+                "run_1",
+                5,
+                "2026-12-01T10:01:00Z",
+                ThreadEventPayload::RunStarted {
+                    agent_id: Some("claude".into()),
+                    instance_id: Some("claude".into()),
+                    model_id: Some("claude-sonnet-4-5".into()),
+                },
+            );
+            s.reconcile_live_sends();
+        });
+
+        let anim_after_echo = rt.frame(1.0 / 60.0);
+        let y_after_echo = rt
+            .presented("u-local-1/bubble")
+            .expect("u-local-1/bubble must remain presented after echo")
+            .0[1];
+        let _ = rt.frame(1.0 / 60.0);
+        let y_mid = rt
+            .presented("u-local-1/bubble")
+            .expect("u-local-1/bubble mid-flight")
+            .0[1];
+        for _ in 0..75 {
+            rt.frame(1.0 / 60.0);
+        }
+        let y_rest = rt
+            .presented("u-local-1/bubble")
+            .expect("u-local-1/bubble at rest")
+            .0[1];
+
+        eprintln!(
+            "WAVE7 ACTIVE-THREAD FLIGHT: composer_y={composer_y:.1} -> step0={y_step0:.1} -> after_echo={y_after_echo:.1} -> mid={y_mid:.1} -> rest={y_rest:.1}"
+        );
+        assert!(
+            anim_after_echo,
+            "flight must keep animating after mid-flight MessageUser + RunStarted echo"
+        );
+        assert!(
+            y_after_echo > y_rest + 40.0,
+            "bubble MUST NOT snap to rest (y={y_rest}) on mid-flight daemon echo (got y={y_after_echo})"
+        );
+        assert!(
+            y_mid < y_step0 && y_mid > y_rest + 10.0,
+            "bubble must glide monotonically upward from composer (step0={y_step0} -> mid={y_mid} -> rest={y_rest})"
+        );
+
+        // Scenario B: Live `NewThread` -> `PendingThread` -> `ThreadCreated` + `MessageUser` via
+        // clicking `composer-send-btn`.
+        rt.update(|s, tx| {
+            s.open_new_thread(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            s.composer.edit.replace_text("帮我分析一下当前项目");
+            s.composer.edit.set_caret(s.composer.edit.text.len());
+            s.composer.sync_after_change();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let new_composer_y = rt
+            .presented("composer_input")
+            .expect("centered NewThread composer_input must be presented")
+            .0[1];
+        assert!(
+            new_composer_y > 300.0,
+            "NewThread composer should be vertically centered (got y={new_composer_y})"
+        );
+
+        tap(&mut rt, "composer-send-btn");
+        let new_anim_0 = rt.frame(1.0 / 60.0);
+        assert!(
+            matches!(rt.state.home_view, HomeView::PendingThread(_)),
+            "NewThread submit must immediately enter HomeView::PendingThread in the input commit"
+        );
+        let launched_key = rt
+            .state
+            .last_launched_bubble_key
+            .clone()
+            .expect("NewThread submit must invoke Tx::launch");
+
+        let new_y0 = rt
+            .presented(&launched_key)
+            .expect("pending-thread bubble must be presented on frame 0")
+            .0[1];
+        assert!(new_anim_0, "NewThread bubble launch must animate on frame 0");
+        assert!(
+            new_y0 > 240.0,
+            "NewThread bubble must start near centered composer (got y={new_y0}, composer_y={new_composer_y})"
+        );
+
+        // Simulate `ThreadCreated` + `MessageUser` + `RunStarted` arriving mid-flight!
+        let new_tid = "th_live_new_2";
+        rt.update(|s, _| {
+            s.store.set_host_threads(
+                &host,
+                vec![ThreadSummary {
+                    id: ThreadId(new_tid.into()),
+                    host_id: host.clone(),
+                    project_id: ProjectId("proj_pigcode".into()),
+                    title: "帮我分析一下当前项目".into(),
+                    status: ThreadStatus::Running,
+                    pinned: false,
+                    archived: false,
+                    unread: false,
+                    read_seq: 2,
+                    latest_seq: 2,
+                    default_agent_id: "claude".into(),
+                    default_instance_id: Some("claude".into()),
+                    last_agent_id: Some("claude".into()),
+                    last_model_id: Some("claude-sonnet-4-5".into()),
+                    permission_mode: PermissionMode::ApprovalRequired,
+                    plan_mode: false,
+                    last_run_id: Some(RunId("run_new_1".into())),
+                    worktree_id: None,
+                    pending_kind: None,
+                    updated_at: "2026-12-01T10:02:00Z".into(),
+                }],
+            );
+            s.threads.insert(
+                0,
+                crate::state::ThreadDisplay {
+                    id: new_tid.into(),
+                    project_id: project_id_str.clone(),
+                    host_id: host_id_str.clone(),
+                    title: "帮我分析一下当前项目".into(),
+                    subtitle: "帮我分析一下当前项目".into(),
+                    time_label: "刚刚".into(),
+                    agent_id: "claude".into(),
+                    instance_id: Some("claude".into()),
+                    agent_name: "Claude Code".into(),
+                    worktree_id: None,
+                    worktree_branch: Some("main".into()),
+                    status: ThreadStatus::Running,
+                    pinned: false,
+                    archived: false,
+                    unread: false,
+                    updated_rank: 0,
+                },
+            );
+            push_ev(
+                s,
+                &host,
+                new_tid,
+                "run_new_1",
+                1,
+                "2026-12-01T10:02:00Z",
+                ThreadEventPayload::MessageUser {
+                    text: "帮我分析一下当前项目".into(),
+                },
+            );
+            push_ev(
+                s,
+                &host,
+                new_tid,
+                "run_new_1",
+                2,
+                "2026-12-01T10:02:00Z",
+                ThreadEventPayload::RunStarted {
+                    agent_id: Some("claude".into()),
+                    instance_id: Some("claude".into()),
+                    model_id: Some("claude-sonnet-4-5".into()),
+                },
+            );
+            for opt in &mut s.pending_live_sends {
+                if opt.thread_id.is_none() {
+                    opt.thread_id = Some(new_tid.into());
+                }
+            }
+            s.home_view = HomeView::Thread(new_tid.into());
+            s.reconcile_live_sends();
+        });
+
+        let new_anim_after = rt.frame(1.0 / 60.0);
+        let new_y_after = rt
+            .presented(&launched_key)
+            .expect("bubble must survive PendingThread -> Thread transition")
+            .0[1];
+        for _ in 0..75 {
+            rt.frame(1.0 / 60.0);
+        }
+        let new_y_rest = rt
+            .presented(&launched_key)
+            .expect("bubble settled at top of new thread")
+            .0[1];
+
+        eprintln!(
+            "WAVE7 NEW-THREAD FLIGHT: composer_y={new_composer_y:.1} -> step0={new_y0:.1} -> after_created={new_y_after:.1} -> rest={new_y_rest:.1}"
+        );
+        assert!(
+            new_anim_after,
+            "NewThread flight must continue smoothly after ThreadCreated + MessageUser echo"
+        );
+        assert!(
+            new_y_after > new_y_rest + 40.0,
+            "NewThread bubble must NOT snap on ThreadCreated (y_after={new_y_after}, rest={new_y_rest})"
+        );
+        assert!(
+            new_y_rest < 180.0,
+            "NewThread bubble must settle at the top of the transcript (got rest={new_y_rest})"
+        );
+
+        // Scenario C: `open_thread` must reset stale `transcript_at_bottom` so switching threads
+        // never silently suppresses future bubble launches.
+        rt.update(|s, _| {
+            s.transcript_at_bottom.store(false, Ordering::Relaxed);
+            s.open_thread(tid);
+        });
+        assert!(
+            rt.state.transcript_at_bottom.load(Ordering::Relaxed),
+            "open_thread must reset transcript_at_bottom to true"
+        );
+    }
+
+    #[test]
+    fn m2_wave7_collapsible_thinking_unified_shell_user_menu_and_migration() {
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected clickable node `{key}`"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.02);
+        };
+
+        // 1. Inline thinking inside expanded SummaryGroup is default-open AND independently collapsible.
+        rt.update(|s, _| {
+            configure_sample_work_showcase(s);
+        });
+        rt.frame(0.0);
+        let t1_turns = crate::ui::transcript::sample_showcase_timeline().projected_turns();
+        let t1_reasoning_key = t1_turns[0]
+            .grouped_work()
+            .into_iter()
+            .find_map(|e| match e {
+                pigcode_client::WorkEntry::SummaryGroup { items, .. } => items.into_iter().find_map(|it| match it {
+                    pigcode_client::TurnWorkItem::Reasoning { key, .. } => Some(key),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("Turn 1 SummaryGroup reasoning item");
+        let toggle_key = format!("group-reasoning-toggle-run:run_sample_1-{t1_reasoning_key}");
+        let body_key = format!("group-reasoning-run:run_sample_1-{t1_reasoning_key}-body");
+        assert!(rt.find(&toggle_key).is_some());
+        assert!(
+            rt.presented(&body_key).is_none(),
+            "inline reasoning inside expanded SummaryGroup must default to collapsed (Wave 10)"
+        );
+        tap(&mut rt, &toggle_key);
+        assert!(
+            rt.presented(&body_key).is_some(),
+            "clicking inline thinking toggle must expand muted Markdown thinking body"
+        );
+        assert!(
+            rt.find("tool-inset-sample-tool-shell-1").is_some(),
+            "toggling inline thinking must leave the enclosing SummaryGroup & tools open"
+        );
+        tap(&mut rt, &toggle_key);
+        rt.frame(0.25);
+        assert!(
+            rt.presented(&body_key).is_none(),
+            "clicking inline thinking toggle again must re-collapse only that thinking block"
+        );
+
+        // 2. Unified single-card Shell output (single Copy button + exit code footer).
+        rt.update(|s, _| {
+            configure_wave7_work_shell_scene(s);
+            s.transcript_block_expanded.insert(
+                crate::ui::transcript::tool_block_key("th_wave7_shell", "wave7-shell-ok"),
+                true,
+            );
+        });
+        rt.frame(0.05);
+        assert!(rt.find("tool-inset-wave7-shell-fail").is_some());
+        assert!(
+            rt.find("tool-copy-btn-wave7-shell-fail").is_some(),
+            "unified Shell card must expose a single top-right Copy button"
+        );
+        assert!(
+            rt.find("tool-copy-out-btn-wave7-shell-fail").is_none(),
+            "unified Shell card must NOT render a duplicate second Copy button"
+        );
+        assert!(
+            rt.find("tool-inset-footer-wave7-shell-fail").is_some(),
+            "failed Shell card with exit code 1 must render bottom-right exit-code footer"
+        );
+        assert!(
+            rt.find("tool-inset-wave7-shell-ok").is_some()
+                && rt.find("tool-inset-footer-wave7-shell-ok").is_none(),
+            "successful Shell card must render cleanly without an error footer"
+        );
+
+        // 3. User bubble chevron popover menu (`复制消息` / `从此消息创建新会话` / `撤销`) + tooltip.
+        rt.update(|s, _| {
+            configure_wave7_user_menu_tooltip_scene(s);
+        });
+        rt.frame(0.1);
+        assert!(
+            rt.find("user-message-menu-popover").is_some(),
+            "user bubble chevron menu popover must open cleanly"
+        );
+        assert!(rt.find("user-menu-copy").is_some());
+        assert!(rt.find("user-menu-fork").is_some());
+        assert!(rt.find("user-menu-undo").is_some());
+
+        // Click `复制消息` -> closes popover and sets copied feedback.
+        tap(&mut rt, "user-menu-copy");
+        assert!(
+            rt.state.user_message_menu.is_none(),
+            "clicking 复制消息 must dismiss popover"
+        );
+        assert!(
+            rt.state.copied_feedback_key.is_some(),
+            "clicking 复制消息 must mark copy feedback"
+        );
+
+        // Re-open menu and click `从此消息创建新会话` -> opens NewThread pre-filled with prompt.
+        rt.update(|s, _| {
+            configure_wave7_user_menu_tooltip_scene(s);
+        });
+        rt.frame(0.15);
+        tap(&mut rt, "user-menu-fork");
+        assert!(
+            matches!(rt.state.home_view, HomeView::NewThread),
+            "从此消息创建新会话 must navigate to HomeView::NewThread"
+        );
+        assert!(
+            rt.state.composer.edit.text.contains("帮我分析一下当前项目"),
+            "从此消息创建新会话 must pre-fill the composer with the user message"
+        );
+
+        // 4. `opencode-rune` Appearance defaults (13 / 14 / 13) + one-time legacy migration.
+        let def = crate::ui::theme::AppearanceConfig::default();
+        assert_eq!(def.ui_font_size, 13);
+        assert_eq!(def.content_font_size, 14);
+        assert_eq!(def.code_font_size, 13);
+        assert_eq!(
+            def.defaults_version,
+            crate::ui::theme::APPEARANCE_DEFAULTS_VERSION
+        );
+
+        let legacy_prefs: crate::host_bridge::DesktopUiPrefs = serde_json::from_str(
+            r#"{
+                "themeMode": "System",
+                "appearance": {
+                    "uiFontSize": 13,
+                    "contentFontSize": 13,
+                    "codeFontSize": 12
+                }
+            }"#,
+        )
+        .expect("legacy UI prefs JSON");
+        let mut s_legacy = DesktopState::default();
+        s_legacy.apply_ui_prefs(legacy_prefs);
+        assert_eq!(s_legacy.appearance.ui_font_size, 13);
+        assert_eq!(
+            s_legacy.appearance.content_font_size, 14,
+            "untouched legacy 13/13/12 prefs must auto-migrate content font size to 14"
+        );
+        assert_eq!(
+            s_legacy.appearance.code_font_size, 13,
+            "untouched legacy 13/13/12 prefs must auto-migrate code font size to 13"
+        );
+        assert_eq!(
+            s_legacy.appearance.defaults_version,
+            crate::ui::theme::APPEARANCE_DEFAULTS_VERSION
+        );
+
+        let custom_prefs: crate::host_bridge::DesktopUiPrefs = serde_json::from_str(
+            r#"{
+                "themeMode": "Dark",
+                "appearance": {
+                    "uiFontSize": 15,
+                    "contentFontSize": 16,
+                    "codeFontSize": 14
+                }
+            }"#,
+        )
+        .expect("custom UI prefs JSON");
+        let mut s_custom = DesktopState::default();
+        s_custom.apply_ui_prefs(custom_prefs);
+        assert_eq!(
+            (
+                s_custom.appearance.ui_font_size,
+                s_custom.appearance.content_font_size,
+                s_custom.appearance.code_font_size,
+            ),
+            (15, 16, 14),
+            "explicit user-customized font sizes must NOT be overwritten during migration"
+        );
+    }
+
+    #[test]
+    fn m2_wave8_marquee_preview_roll_and_no_model_caption() {
+        use pigcode_protocol::{
+            DeltaKind, HostEvent, HostId, RunId, ThreadEvent, ThreadEventPayload, ThreadId,
+            ThreadStatus,
+        };
+        use serde_json::json;
+
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+
+        // 1. Verify zero model caption below user bubbles on showcase threads.
+        rt.frame(0.0);
+        assert!(
+            rt.find("model-caption").is_none() && rt.find("meta-room").is_none(),
+            "showcase thread must NOT render any model caption below user bubbles"
+        );
+
+        // 2. Live streaming turn with active SummaryGroup: start with completed Read + short
+        //    streaming Reasoning, then stream more tokens to verify real horizontal leftward
+        //    marquee translation across frames.
+        let scope = "th_wave8_motion";
+        let tid = ThreadId(scope.into());
+        let rid = RunId("run_w8_test".into());
+        let host_id_str = rt.state.selected_host_id.clone();
+        let host = HostId(host_id_str.clone());
+        let turn_key = "run:run_w8_test";
+        let group_key = "group-tool-w8-read-0";
+        let marquee_viewport_key = format!("summary-in-{turn_key}-{group_key}-marquee-viewport");
+        let marquee_track_key = format!("summary-in-{turn_key}-{group_key}-marquee-track");
+
+        rt.update(|s, _| {
+            s.live_mode = true;
+            s.workbench.open = false;
+            s.workbench.diff_file_count = 0;
+            s.terminal_drawer_open = false;
+            s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+            s.appearance.reduce_motion = crate::ui::theme::MotionPref::Off;
+            s.transcript_stick_bottom = false;
+            s.transcript_block_expanded.clear();
+            let events = [
+                (
+                    1,
+                    ThreadEventPayload::MessageUser {
+                        text: "帮我分析一下当前项目".into(),
+                    },
+                ),
+                (
+                    2,
+                    ThreadEventPayload::RunStarted {
+                        agent_id: Some("claude".into()),
+                        instance_id: Some("claude".into()),
+                        model_id: Some("claude-sonnet-4-5".into()),
+                    },
+                ),
+                (
+                    3,
+                    ThreadEventPayload::ToolStarted {
+                        tool_id: "w8-read-0".into(),
+                        tool_name: "Read".into(),
+                        summary: Some("README.md".into()),
+                        input: Some(json!({ "file_path": "README.md" })),
+                        parent_tool_use_id: None,
+                    },
+                ),
+                (
+                    4,
+                    ThreadEventPayload::ToolCompleted {
+                        tool_id: "w8-read-0".into(),
+                        tool_name: "Read".into(),
+                        is_error: false,
+                        output: Some("# Demo".into()),
+                        parent_tool_use_id: None,
+                    },
+                ),
+            ];
+            for (seq, payload) in events {
+                s.store.apply_event_for_host(
+                    &host,
+                    HostEvent::ThreadEvent {
+                        event: ThreadEvent {
+                            seq,
+                            thread_id: tid.clone(),
+                            run_id: Some(rid.clone()),
+                            created_at: "2026-12-01T10:00:00Z".into(),
+                            payload,
+                        },
+                    },
+                );
+            }
+            s.store.apply_event_for_host(
+                &host,
+                HostEvent::ThreadDelta {
+                    thread_id: tid.clone(),
+                    run_id: rid.clone(),
+                    revision: 1,
+                    kind: DeltaKind::Reasoning,
+                    delta: "Let me look at the project".into(),
+                    tool_id: None,
+                },
+            );
+            s.threads.insert(
+                0,
+                crate::state::ThreadDisplay {
+                    id: scope.into(),
+                    project_id: "proj_pigcode".into(),
+                    host_id: host_id_str.clone(),
+                    title: "流式动效测试".into(),
+                    subtitle: "帮我分析一下当前项目".into(),
+                    time_label: "刚刚".into(),
+                    agent_id: "claude".into(),
+                    instance_id: Some("claude".into()),
+                    agent_name: "Claude Code".into(),
+                    worktree_id: None,
+                    worktree_branch: Some("main".into()),
+                    status: ThreadStatus::Running,
+                    pinned: false,
+                    archived: false,
+                    unread: false,
+                    updated_rank: 0,
+                },
+            );
+            s.open_thread(scope);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        assert!(
+            rt.find("model-caption").is_none() && rt.find("meta-room").is_none(),
+            "live thread must NOT render any model caption below user bubbles"
+        );
+        let vp_x = rt
+            .presented(&marquee_viewport_key)
+            .expect("marquee viewport must mount")
+            .0[0];
+        let x_short = rt
+            .presented(&marquee_track_key)
+            .expect("marquee track must mount")
+            .0[0];
+        assert!(
+            (x_short - vp_x).abs() < 2.0,
+            "short streaming reasoning line must sit flush at viewport left (track={x_short}, vp={vp_x})"
+        );
+
+        // Stream a long reasoning continuation (simulating live daemon tokens via poll):
+        rt.update(|s, _| {
+            s.store.apply_event_for_host(
+                &host,
+                HostEvent::ThreadDelta {
+                    thread_id: tid.clone(),
+                    run_id: rid.clone(),
+                    revision: 2,
+                    kind: DeltaKind::Reasoning,
+                    delta: " structure and check what demo5/demo6/demo7 etc contain briefly to characterize the workspace so we give a genuinely useful analysis rather than just saying it is empty.".into(),
+                    tool_id: None,
+                },
+            );
+        });
+        let anim_m1 = rt.frame(1.0 / 60.0);
+        let x_f1 = rt
+            .presented(&marquee_track_key)
+            .expect("marquee track frame 1")
+            .0[0];
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        let x_mid = rt
+            .presented(&marquee_track_key)
+            .expect("marquee track mid-glide")
+            .0[0];
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        let x_end = rt
+            .presented(&marquee_track_key)
+            .expect("marquee track settled")
+            .0[0];
+        eprintln!(
+            "WAVE8 MARQUEE HORIZONTAL GLIDE: vp_x={vp_x:.1} short={x_short:.1} -> f1={x_f1:.1} -> mid={x_mid:.1} -> end={x_end:.1}"
+        );
+        assert!(
+            anim_m1,
+            "streaming marquee must animate leftward when new tokens overflow the viewport"
+        );
+        assert!(
+            x_mid < x_short - 5.0 && x_end < x_mid - 10.0 && x_end < vp_x - 40.0,
+            "marquee text must progressively glide leftward across frames (short={x_short} -> mid={x_mid} -> end={x_end}, vp={vp_x})"
+        );
+
+        // Under `reduce_motion = On`, streaming more text must snap immediately with zero glide.
+        rt.update(|s, _| {
+            s.appearance.reduce_motion = crate::ui::theme::MotionPref::On;
+            s.store.apply_event_for_host(
+                &host,
+                HostEvent::ThreadDelta {
+                    thread_id: tid.clone(),
+                    run_id: rid.clone(),
+                    revision: 3,
+                    kind: DeltaKind::Reasoning,
+                    delta: " Adding even more trailing reasoning text while reduced motion is enabled to verify immediate snap.".into(),
+                    tool_id: None,
+                },
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let x_rm_settled = rt
+            .presented(&marquee_track_key)
+            .expect("marquee track reduced-motion settled")
+            .0[0];
+        let _ = rt.frame(1.0 / 60.0);
+        let x_rm_next = rt
+            .presented(&marquee_track_key)
+            .expect("marquee track reduced-motion next")
+            .0[0];
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let x_rm_later = rt
+            .presented(&marquee_track_key)
+            .expect("marquee track reduced-motion later")
+            .0[0];
+        assert!(
+            x_rm_settled < x_end - 20.0
+                && (x_rm_next - x_rm_settled).abs() < 0.01
+                && (x_rm_later - x_rm_settled).abs() < 0.01,
+            "reduce_motion = On must snap marquee immediately without gliding (end={x_end} -> rm={x_rm_settled} -> next={x_rm_next} -> later={x_rm_later})"
+        );
+
+        // 3. Active tail SummaryGroup preview type-switch vertical roll (`Reasoning` -> `Tool` -> `Reasoning`).
+        rt.update(|s, _| {
+            s.appearance.reduce_motion = crate::ui::theme::MotionPref::Off;
+        });
+        rt.frame(1.0 / 60.0);
+        let (in_rest_rect, in_rest_op) = rt
+            .presented("preview-in")
+            .expect("preview-in must be presented");
+        let rest_y = in_rest_rect[1];
+        assert!(in_rest_op > 0.99);
+
+        // Switch from streaming Reasoning -> Command Tool (`Peek at sibling demo directories`)!
+        rt.update(|s, _| {
+            s.store.apply_event_for_host(
+                &host,
+                HostEvent::ThreadEvent {
+                    event: ThreadEvent {
+                        seq: 5,
+                        thread_id: tid.clone(),
+                        run_id: Some(rid.clone()),
+                        created_at: "2026-12-01T10:00:05Z".into(),
+                        payload: ThreadEventPayload::Reasoning {
+                            text: "Let me look at the project...".into(),
+                            parent_tool_use_id: None,
+                        },
+                    },
+                },
+            );
+            s.store.apply_event_for_host(
+                &host,
+                HostEvent::ThreadEvent {
+                    event: ThreadEvent {
+                        seq: 6,
+                        thread_id: tid.clone(),
+                        run_id: Some(rid.clone()),
+                        created_at: "2026-12-01T10:00:06Z".into(),
+                        payload: ThreadEventPayload::ToolStarted {
+                            tool_id: "w8-cmd-peek".into(),
+                            tool_name: "Bash".into(),
+                            summary: Some("Peek at sibling demo directories".into()),
+                            input: Some(json!({ "command": "ls ../demo5 ../demo6" })),
+                            parent_tool_use_id: None,
+                        },
+                    },
+                },
+            );
+            s.store.apply_event_for_host(
+                &host,
+                HostEvent::ThreadEvent {
+                    event: ThreadEvent {
+                        seq: 7,
+                        thread_id: tid.clone(),
+                        run_id: Some(rid.clone()),
+                        created_at: "2026-12-01T10:00:07Z".into(),
+                        payload: ThreadEventPayload::ToolCompleted {
+                            tool_id: "w8-cmd-peek".into(),
+                            tool_name: "Bash".into(),
+                            is_error: false,
+                            output: Some("demo5\ndemo6".into()),
+                            parent_tool_use_id: None,
+                        },
+                    },
+                },
+            );
+        });
+        let anim_r1 = rt.frame(1.0 / 60.0);
+        let (in_f1_rect, in_f1_op) = rt
+            .presented("preview-in")
+            .expect("preview-in frame 1 of Reasoning -> Command roll");
+        let (out_f1_rect, out_f1_op) = rt
+            .presented("preview-out")
+            .expect("preview-out frame 1 of Reasoning -> Command roll");
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (in_settled_rect, in_settled_op) = rt
+            .presented("preview-in")
+            .expect("preview-in settled after Reasoning -> Command");
+        let (_, out_settled_op) = rt
+            .presented("preview-out")
+            .expect("preview-out settled after Reasoning -> Command");
+        eprintln!(
+            "WAVE8 ROLL (Reasoning->Command): rest_y={rest_y:.1} in_f1=(y={:.1}, op={:.2}) out_f1=(y={:.1}, op={:.2}) settled=(in_y={:.1}, in_op={:.2}, out_op={:.2})",
+            in_f1_rect[1],
+            in_f1_op,
+            out_f1_rect[1],
+            out_f1_op,
+            in_settled_rect[1],
+            in_settled_op,
+            out_settled_op,
+        );
+        assert!(anim_r1, "Reasoning -> Command preview switch must animate");
+        assert!(
+            in_f1_rect[1] > rest_y + 4.0 && in_f1_op < 0.95,
+            "incoming command preview must roll upward from below (rest_y={rest_y}, f1_y={}, op={in_f1_op})",
+            in_f1_rect[1]
+        );
+        assert!(
+            out_f1_rect[1] < rest_y - 0.5 && out_f1_op > 0.05 && out_f1_op < 0.99,
+            "outgoing reasoning preview must roll upward and fade out (rest_y={rest_y}, out_y={}, op={out_f1_op})",
+            out_f1_rect[1]
+        );
+        assert!(
+            (in_settled_rect[1] - rest_y).abs() < 0.5 && in_settled_op > 0.99 && out_settled_op < 0.02,
+            "roll transition must settle cleanly"
+        );
+
+        // Switch BACK from Command -> Reasoning (`So I shouldn't over-ask...`)!
+        rt.update(|s, _| {
+            s.store.apply_event_for_host(
+                &host,
+                HostEvent::ThreadDelta {
+                    thread_id: tid.clone(),
+                    run_id: rid.clone(),
+                    revision: 4,
+                    kind: DeltaKind::Reasoning,
+                    delta: "So I shouldn't over-ask. Let me give a clear analysis.".into(),
+                    tool_id: None,
+                },
+            );
+        });
+        let anim_r2 = rt.frame(1.0 / 60.0);
+        let (in_b1_rect, in_b1_op) = rt
+            .presented("preview-in")
+            .expect("preview-in frame 1 of Command -> Reasoning roll");
+        let (out_b1_rect, out_b1_op) = rt
+            .presented("preview-out")
+            .expect("preview-out frame 1 of Command -> Reasoning roll");
+        eprintln!(
+            "WAVE8 ROLL (Command->Reasoning): rest_y={rest_y:.1} in_f1=(y={:.1}, op={:.2}) out_f1=(y={:.1}, op={:.2})",
+            in_b1_rect[1],
+            in_b1_op,
+            out_b1_rect[1],
+            out_b1_op,
+        );
+        assert!(anim_r2, "Command -> Reasoning preview switch must animate");
+        assert!(
+            in_b1_rect[1] > rest_y + 4.0 && in_b1_op < 0.95,
+            "incoming reasoning preview must roll upward from below on Command -> Reasoning switch"
+        );
+        assert!(
+            out_b1_rect[1] < rest_y - 0.5 && out_b1_op > 0.05 && out_b1_op < 0.99,
+            "outgoing command preview must roll upward and fade out on Command -> Reasoning switch"
+        );
+    }
+
+    #[test]
+    fn m2_wave9_bundled_fonts_widened_marquee_and_opencode_markdown_parity() {
+        use crate::ui::theme::{
+            AccentPreset, AppearanceConfig, BUNDLED_FACE_WEIGHTS, BUNDLED_FONT_FAMILIES,
+            BUNDLED_FONTS, CodeFontChoice, CodeSyntaxPalette, PigcodeTheme, UiFontChoice, hex_rgb,
+        };
+        use rune::{Family, TextStyle};
+        use rune_kit::syntax::Syntax;
+
+        // 1. Bundled OFL fonts (`InterVariable` + `OpenMono` Regular/Bold/Italic) load cleanly and
+        //    shape bilingual Latin + digits + Chinese text across variable weights `440/530/670`
+        //    while preserving explicit Settings font overrides.
+        rune::text::set_face_weights(BUNDLED_FACE_WEIGHTS);
+        assert_eq!(BUNDLED_FONTS.len(), 4);
+        assert!(BUNDLED_FONTS.iter().all(|bytes| bytes.len() > 100_000));
+        let _fonts = rune::text::with_fonts(BUNDLED_FONTS, BUNDLED_FONT_FAMILIES);
+        for (label, style, sample) in [
+            (
+                "InterVariable w440",
+                TextStyle::new(14.0, 440.0).family(Family::Sans).lh(22.4),
+                "InterVariable 440 中文排版测试 123",
+            ),
+            (
+                "InterVariable w670",
+                TextStyle::new(14.0, 670.0).family(Family::Sans).lh(22.4),
+                "Bold 670 粗体标题 456",
+            ),
+            (
+                "OpenMono inline w530",
+                TextStyle::new(14.0, 530.0).family(Family::Mono).lh(22.0),
+                "transcript_markdown_style(696.0) 中文",
+            ),
+            (
+                "OpenMono bold w700",
+                TextStyle::new(13.0, 700.0).family(Family::Mono).lh(20.0),
+                "pub fn main() -> usize",
+            ),
+            (
+                "Explicit PingFang override",
+                TextStyle::new(14.0, 440.0)
+                    .family(UiFontChoice::PingFang.family())
+                    .lh(22.0),
+                "苹方显式字体覆盖测试",
+            ),
+            (
+                "Explicit JetBrains Mono override",
+                TextStyle::new(13.0, 440.0)
+                    .family(CodeFontChoice::JetBrainsMono.family())
+                    .lh(20.0),
+                "let ok = true;",
+            ),
+            (
+                "Explicit SF Mono override",
+                TextStyle::new(13.0, 440.0)
+                    .family(CodeFontChoice::SfMono.family())
+                    .lh(20.0),
+                "cargo test -p pigcode-desktop",
+            ),
+        ] {
+            let (w, h) = rune::text::measure(sample, &[], style, None);
+            assert!(
+                w > 40.0 && h >= style.size,
+                "{label} failed to shape cleanly: ({w}, {h})"
+            );
+        }
+        assert_eq!(UiFontChoice::System.family(), Family::Sans);
+        assert_eq!(CodeFontChoice::System.family(), Family::Mono);
+        assert_eq!(CodeFontChoice::System.slot_family(), "OpenMono");
+        assert_eq!(
+            CodeFontChoice::JetBrainsMono.slot_family(),
+            "JetBrains Mono, OpenMono"
+        );
+        assert_eq!(
+            CodeFontChoice::SfMono.slot_family(),
+            "ui-monospace, OpenMono"
+        );
+
+        // 2. Exact 1:1 `opencode-rune` 13-token syntax palette & calm unhighlighted code ink in
+        //    both Light and Dark modes (plus bold Markdown syntax headings).
+        let light_theme =
+            PigcodeTheme::build_with_appearance(false, AccentPreset::Graphite, &AppearanceConfig::default());
+        let dark_theme =
+            PigcodeTheme::build_with_appearance(true, AccentPreset::Graphite, &AppearanceConfig::default());
+        assert_eq!(light_theme.code_syntax, CodeSyntaxPalette::opencode(false));
+        assert_eq!(dark_theme.code_syntax, CodeSyntaxPalette::opencode(true));
+
+        let light_syn = light_theme.syntax_theme();
+        assert_eq!(light_syn.color(Syntax::Comment), hex_rgb(0x5C, 0x5C, 0x5C));
+        assert_eq!(light_syn.color(Syntax::String), hex_rgb(0x19, 0x8B, 0x43));
+        assert_eq!(light_syn.color(Syntax::Keyword), hex_rgb(0xC8, 0x3D, 0x8B));
+        assert_eq!(light_syn.color(Syntax::Function), hex_rgb(0xC8, 0x3D, 0x8B));
+        assert_eq!(light_syn.color(Syntax::Attribute), hex_rgb(0xD1, 0x64, 0x27));
+        assert_eq!(light_syn.color(Syntax::Type), hex_rgb(0x52, 0x30, 0xC2));
+        assert_eq!(light_syn.color(Syntax::Number), hex_rgb(0x00, 0x7B, 0x80));
+        assert_eq!(light_syn.color(Syntax::Punctuation), hex_rgb(0x6F, 0x6F, 0x6F));
+        assert_eq!(light_syn.color(Syntax::Variable), hex_rgb(0x17, 0x17, 0x17));
+        assert_eq!(light_syn.color(Syntax::Property), hex_rgb(0x17, 0x17, 0x17));
+        assert_eq!(light_syn.color(Syntax::Parameter), hex_rgb(0x6F, 0x6F, 0x6F));
+        assert_eq!(light_syn.color(Syntax::Link), hex_rgb(0x8C, 0x18, 0x96));
+        assert_eq!(light_syn.color(Syntax::Operator), hex_rgb(0x6F, 0x6F, 0x6F));
+        assert_eq!(light_syn.color(Syntax::Regex), hex_rgb(0x6F, 0x6F, 0x6F));
+        assert_eq!(light_syn.color(Syntax::Inserted), hex_rgb(0x19, 0x8B, 0x43));
+        assert_eq!(light_syn.color(Syntax::Deleted), hex_rgb(0xB8, 0x2D, 0x35));
+        assert_eq!(light_syn.weight(Syntax::Heading), Some(700.0));
+
+        let dark_syn = dark_theme.syntax_theme();
+        assert_eq!(dark_syn.color(Syntax::Comment), hex_rgb(0xAE, 0xAE, 0xAE));
+        assert_eq!(dark_syn.color(Syntax::String), hex_rgb(0x96, 0xE3, 0xA6));
+        assert_eq!(dark_syn.color(Syntax::Keyword), hex_rgb(0xF7, 0x99, 0xC6));
+        assert_eq!(dark_syn.color(Syntax::Function), hex_rgb(0xF7, 0x99, 0xC6));
+        assert_eq!(dark_syn.color(Syntax::Attribute), hex_rgb(0xFF, 0xC1, 0xA4));
+        assert_eq!(dark_syn.color(Syntax::Type), hex_rgb(0x9E, 0x99, 0xF7));
+        assert_eq!(dark_syn.color(Syntax::Number), hex_rgb(0x93, 0xE9, 0xF6));
+        assert_eq!(dark_syn.color(Syntax::Punctuation), hex_rgb(0x70, 0x70, 0x70));
+        assert_eq!(dark_syn.color(Syntax::Variable), hex_rgb(0xED, 0xED, 0xED));
+        assert_eq!(dark_syn.color(Syntax::Property), hex_rgb(0xED, 0xED, 0xED));
+        assert_eq!(dark_syn.color(Syntax::Parameter), hex_rgb(0xA0, 0xA0, 0xA0));
+        assert_eq!(dark_syn.color(Syntax::Link), hex_rgb(0xFA, 0xCF, 0xFE));
+        assert_eq!(dark_syn.color(Syntax::Operator), hex_rgb(0x70, 0x70, 0x70));
+        assert_eq!(dark_syn.color(Syntax::Regex), hex_rgb(0xA0, 0xA0, 0xA0));
+        assert_eq!(dark_syn.color(Syntax::Inserted), hex_rgb(0x6B, 0xD5, 0x86));
+        assert_eq!(dark_syn.color(Syntax::Deleted), hex_rgb(0xF1, 0x74, 0x71));
+        assert_eq!(dark_syn.weight(Syntax::Heading), Some(700.0));
+
+        // 3. Widened streaming reasoning marquee fills full remaining row width cleanly in BOTH
+        //    centered (696px) and full-width modes (no 512px artificial cap) with zero right clip.
+        let mut s = DesktopState::default();
+        scene_wave9_marquee_light(&mut s);
+        let centered_budget = crate::ui::transcript::marquee_max_width(&s);
+        assert!(
+            centered_budget > 580.0 && centered_budget <= 620.0,
+            "centered 696px marquee budget must exceed old 512px cap (got {centered_budget})"
+        );
+
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(s, view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        let vp_key = "summary-in-run:run_w8_stream-group-tool-w8-cmd-1-marquee-viewport";
+        let track_key = "summary-in-run:run_w8_stream-group-tool-w8-cmd-1-marquee-track";
+        let verb_key = "summary-in-run:run_w8_stream-group-tool-w8-cmd-1-verb";
+        let (verb_rect, _) = rt
+            .presented(verb_key)
+            .expect("shimmering verb label must mount");
+        assert!(
+            verb_rect[2] >= 50.0,
+            "streaming verb '正在思考' must never shrink or ellipsize beside widened marquee (got {:.1}px)",
+            verb_rect[2]
+        );
+        let (vp_centered, _) = rt
+            .presented(vp_key)
+            .expect("centered wave9 marquee viewport must mount");
+        let (track_centered, _) = rt
+            .presented(track_key)
+            .expect("centered wave9 marquee track must mount");
+        let vp_right_centered = vp_centered[0] + vp_centered[2];
+        let track_right_centered = track_centered[0] + track_centered[2];
+        assert!(
+            vp_centered[2] > 560.0,
+            "centered marquee viewport must widen past old 512px cap (got {:.1}px)",
+            vp_centered[2]
+        );
+        assert!(
+            (track_right_centered - vp_right_centered).abs() < 2.0,
+            "marquee tail must align flush to viewport right without clipping (track_r={track_right_centered:.1}, vp_r={vp_right_centered:.1})"
+        );
+
+        // Toggle `full_width_page = true` and stream a longer continuation (>1100px) so the
+        // marquee expands well past 512px / 696px right up to the full-width trailing chevron!
+        rt.update(|st, _| {
+            st.appearance.full_width_page = true;
+            st.store.apply_event_for_host(
+                &pigcode_protocol::HostId(st.selected_host_id.clone()),
+                pigcode_protocol::HostEvent::ThreadDelta {
+                    thread_id: pigcode_protocol::ThreadId("th_wave8_marquee".into()),
+                    run_id: pigcode_protocol::RunId("run_w8_stream".into()),
+                    revision: 2,
+                    kind: pigcode_protocol::DeltaKind::Reasoning,
+                    delta: " Checking Cargo.toml, workspace crates, mobile app layout, and release scripts so the final summary covers every active package cleanly.".into(),
+                    tool_id: None,
+                },
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        for _ in 0..35 {
+            rt.frame(1.0 / 60.0);
+        }
+        let full_budget = crate::ui::transcript::marquee_max_width(&rt.state);
+        assert!(
+            full_budget > 850.0,
+            "full-width marquee budget must remove the 512px hard ceiling (got {full_budget})"
+        );
+        let (vp_full, _) = rt
+            .presented(vp_key)
+            .expect("full-width wave9 marquee viewport must mount");
+        let (track_full, _) = rt
+            .presented(track_key)
+            .expect("full-width wave9 marquee track must mount");
+        assert!(
+            vp_full[2] > 850.0 && vp_full[2] > vp_centered[2] + 250.0,
+            "full-width marquee viewport ({:.1}) must expand well beyond centered ({:.1}) with zero 512px cap",
+            vp_full[2],
+            vp_centered[2]
+        );
+        assert!(
+            ((track_full[0] + track_full[2]) - (vp_full[0] + vp_full[2])).abs() < 2.0,
+            "full-width marquee tail must align flush to viewport right without clipping"
+        );
+
+        // 4. Rich Wave 9 Markdown showcase renders cleanly in both Light & Dark themes with
+        //    bundled fonts and wrapped table inside the transcript column.
+        for dark in [false, true] {
+            let mut md_state = DesktopState::default();
+            if dark {
+                scene_wave9_markdown_dark(&mut md_state);
+            } else {
+                scene_wave9_markdown_light(&mut md_state);
+            }
+            let mut md_rt = Runtime::new(md_state, view, (1360.0, 860.0), Env::new(dark, 2.0));
+            md_rt.frame(0.0);
+            md_rt.frame(1.0 / 60.0);
+            let (col_rect, _) = md_rt
+                .presented("thread-transcript-column")
+                .expect("thread-transcript-column must render");
+            assert!(
+                col_rect[2] <= crate::ui::transcript::TRANSCRIPT_MAX_W + 2.0,
+                "markdown showcase column must stay within centered reading width (got {:.1})",
+                col_rect[2]
+            );
+            assert!(
+                md_rt
+                    .presented("code-header-turn-answer-run:run_w9_md:0")
+                    .is_some()
+                    && md_rt
+                        .find("code-copy-turn-answer-run:run_w9_md:0")
+                        .is_some(),
+                "syntax-highlighted fenced Rust code header and copy button must render (dark={dark})"
+            );
+        }
+
+        // 5. Verifier #46 regressions:
+        //    (a) Short incremental streaming tokens (< max_viewport_w) must stay pinned at x = 0
+        //        on EVERY frame with zero leftward bounce or spurious fade;
+        //    (b) Standalone streaming `TurnWorkItem::Reasoning` (`render_reasoning_block`) must
+        //        shrink cleanly within `thread-transcript-column` bounds with flush right tail.
+        let mut sa = DesktopState::default();
+        scene_active_thread_light(&mut sa);
+        let sa_scope = "th_wave9_standalone";
+        let sa_tid = pigcode_protocol::ThreadId(sa_scope.into());
+        let sa_rid = pigcode_protocol::RunId("run_w9_standalone".into());
+        let sa_host = pigcode_protocol::HostId(sa.selected_host_id.clone());
+        sa.store.apply_event_for_host(
+            &sa_host,
+            pigcode_protocol::HostEvent::ThreadEvent {
+                event: pigcode_protocol::ThreadEvent {
+                    seq: 1,
+                    thread_id: sa_tid.clone(),
+                    run_id: Some(sa_rid.clone()),
+                    created_at: "2026-12-02T09:10:00Z".into(),
+                    payload: pigcode_protocol::ThreadEventPayload::MessageUser {
+                        text: "检查独立思考流式行".into(),
+                    },
+                },
+            },
+        );
+        sa.store.apply_event_for_host(
+            &sa_host,
+            pigcode_protocol::HostEvent::ThreadEvent {
+                event: pigcode_protocol::ThreadEvent {
+                    seq: 2,
+                    thread_id: sa_tid.clone(),
+                    run_id: Some(sa_rid.clone()),
+                    created_at: "2026-12-02T09:10:00Z".into(),
+                    payload: pigcode_protocol::ThreadEventPayload::RunStarted {
+                        agent_id: Some("claude".into()),
+                        instance_id: Some("claude".into()),
+                        model_id: Some("claude-sonnet-4-5".into()),
+                    },
+                },
+            },
+        );
+        sa.store.apply_event_for_host(
+            &sa_host,
+            pigcode_protocol::HostEvent::ThreadDelta {
+                thread_id: sa_tid.clone(),
+                run_id: sa_rid.clone(),
+                revision: 1,
+                kind: pigcode_protocol::DeltaKind::Reasoning,
+                delta: "Let".into(),
+                tool_id: None,
+            },
+        );
+        sa.live_mode = true;
+        sa.threads.insert(
+            0,
+            crate::state::ThreadDisplay {
+                id: sa_scope.into(),
+                project_id: "proj_pigcode".into(),
+                host_id: sa.selected_host_id.clone(),
+                title: "检查独立思考流式行".into(),
+                subtitle: "检查独立思考流式行".into(),
+                time_label: "刚刚".into(),
+                agent_id: "claude".into(),
+                instance_id: Some("claude".into()),
+                agent_name: "Claude Code".into(),
+                worktree_id: None,
+                worktree_branch: Some("main".into()),
+                status: pigcode_protocol::ThreadStatus::Running,
+                pinned: false,
+                archived: false,
+                unread: false,
+                updated_rank: 0,
+            },
+        );
+        sa.home_view = HomeView::Thread(sa_scope.into());
+        sa.workbench.open = false;
+        sa.terminal_drawer_open = false;
+        sa.transcript_stick_bottom = false;
+
+        let mut sa_rt = Runtime::new(sa, view, (1360.0, 860.0), Env::new(false, 2.0));
+        sa_rt.frame(0.0);
+        sa_rt.frame(1.0 / 60.0);
+
+        let sa_item_key = "stream-reasoning-run:run_w9_standalone";
+        let sa_block_key = crate::ui::transcript::reasoning_block_key(
+            sa_scope,
+            "run:run_w9_standalone",
+            sa_item_key,
+        );
+        let sa_toggle_key = format!("reasoning-toggle-run:run_w9_standalone-{sa_item_key}");
+        let sa_vp_key = format!("reasoning-marquee-{sa_block_key}-viewport");
+        let sa_track_key = format!("reasoning-marquee-{sa_block_key}-track");
+
+        // (a) Short incremental tokens must never bounce leftward (< max_viewport_w).
+        for (rev, chunk) in [
+            (2u64, " me inspect Cargo.toml"),
+            (3u64, " and verify workspace crates cleanly"),
+        ] {
+            sa_rt.update(|st, _| {
+                st.store.apply_event_for_host(
+                    &sa_host,
+                    pigcode_protocol::HostEvent::ThreadDelta {
+                        thread_id: sa_tid.clone(),
+                        run_id: sa_rid.clone(),
+                        revision: rev,
+                        kind: pigcode_protocol::DeltaKind::Reasoning,
+                        delta: chunk.into(),
+                        tool_id: None,
+                    },
+                );
+            });
+            for frame_i in 0..8 {
+                sa_rt.frame(1.0 / 60.0);
+                let (vp_r, _) = sa_rt
+                    .presented(&sa_vp_key)
+                    .expect("standalone short marquee viewport");
+                let (tr_r, _) = sa_rt
+                    .presented(&sa_track_key)
+                    .expect("standalone short marquee track");
+                assert!(
+                    (tr_r[0] - vp_r[0]).abs() < 0.5,
+                    "short streaming token rev={rev} frame={frame_i} must stay pinned at x=0 with zero bounce (track_x={:.2}, vp_x={:.2}, vp_w={:.1})",
+                    tr_r[0],
+                    vp_r[0],
+                    vp_r[2]
+                );
+            }
+        }
+
+        // (b) Overflowing standalone streaming reasoning stays inside `thread-transcript-column`
+        //     with flush right tail alignment (verified at default 13px and larger 16px UI font).
+        sa_rt.update(|st, _| {
+            st.store.apply_event_for_host(
+                &sa_host,
+                pigcode_protocol::HostEvent::ThreadDelta {
+                    thread_id: sa_tid.clone(),
+                    run_id: sa_rid.clone(),
+                    revision: 4,
+                    kind: pigcode_protocol::DeltaKind::Reasoning,
+                    delta: " before summarizing the full crate architecture, bundled OFL InterVariable & OpenMono weight tables, and streaming transcript motion guarantees across Light and Dark modes.".into(),
+                    tool_id: None,
+                },
+            );
+        });
+        for ui_sz in [13u8, 16u8] {
+            sa_rt.update(|st, _| st.appearance.ui_font_size = ui_sz);
+            for _ in 0..35 {
+                sa_rt.frame(1.0 / 60.0);
+            }
+            let (col_r, _) = sa_rt
+                .presented("thread-transcript-column")
+                .expect("standalone transcript column");
+            let (tog_r, _) = sa_rt
+                .presented(&sa_toggle_key)
+                .expect("standalone reasoning toggle");
+            let (vp_r, _) = sa_rt
+                .presented(&sa_vp_key)
+                .expect("standalone overflowing marquee viewport");
+            let (tr_r, _) = sa_rt
+                .presented(&sa_track_key)
+                .expect("standalone overflowing marquee track");
+            assert!(
+                tog_r[0] + tog_r[2] <= col_r[0] + col_r[2] + 1.0,
+                "standalone reasoning toggle must stay within transcript column at ui_sz={ui_sz} (toggle_r={:.1}, col_r={:.1}, toggle_w={:.1})",
+                tog_r[0] + tog_r[2],
+                col_r[0] + col_r[2],
+                tog_r[2]
+            );
+            assert!(
+                ((tr_r[0] + tr_r[2]) - (vp_r[0] + vp_r[2])).abs() < 2.0,
+                "standalone overflowing marquee tail must align flush at ui_sz={ui_sz} (track_r={:.1}, vp_r={:.1})",
+                tr_r[0] + tr_r[2],
+                vp_r[0] + vp_r[2]
+            );
+        }
+    }
+
+    #[test]
+    fn m2_wave10_surface_active_colors_default_collapse_and_thought_markdown() {
+        use crate::ui::theme::{
+            AccentPreset, AppearanceConfig, BUNDLED_FACE_WEIGHTS, BUNDLED_FONT_FAMILIES,
+            BUNDLED_FONTS, PigcodeTheme, hex_rgb,
+        };
+
+        rune::text::set_face_weights(BUNDLED_FACE_WEIGHTS);
+        let _fonts = rune::text::with_fonts(BUNDLED_FONTS, BUNDLED_FONT_FAMILIES);
+
+        // 1. Exact Light & Dark color token parity (`opencode-rune` + unified `surface_active`).
+        let light = PigcodeTheme::build_with_appearance(
+            false,
+            AccentPreset::Graphite,
+            &AppearanceConfig::default(),
+        );
+        let dark = PigcodeTheme::build_with_appearance(
+            true,
+            AccentPreset::Graphite,
+            &AppearanceConfig::default(),
+        );
+
+        assert_eq!(light.cv_user_fill, hex_rgb(0xF2, 0xF2, 0xF2));
+        assert_eq!(light.surface_active, light.cv_user_fill);
+        assert_eq!(light.code_inset_bg, hex_rgb(0xFA, 0xFA, 0xFA));
+        assert_eq!(light.cv_code_block_bg, hex_rgb(0xFC, 0xFC, 0xFC));
+        assert_eq!(light.cv_inline_code, light.text_primary.alpha(0.08));
+        assert_eq!(light.md_link, hex_rgb(0x3B, 0x5C, 0xF6));
+        assert_eq!(light.md_link_hover, hex_rgb(0x0B, 0x34, 0xF4));
+        assert_eq!(light.md_checkbox_checked, hex_rgb(0xD2, 0xD2, 0xD2));
+        assert_eq!(light.md_checkbox_mark, hex_rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(light.md_checkbox_unchecked, hex_rgb(0xF9, 0xF9, 0xF9));
+        assert_eq!(light.md_checkbox_border, hex_rgb(0xD1, 0xD1, 0xD1));
+
+        assert_eq!(dark.cv_user_fill, hex_rgb(0x2E, 0x2E, 0x2E));
+        assert_eq!(dark.surface_active, dark.cv_user_fill);
+        assert_eq!(dark.code_inset_bg, hex_rgb(0x24, 0x24, 0x24));
+        assert_eq!(dark.cv_code_block_bg, hex_rgb(0x15, 0x15, 0x15));
+        assert_eq!(dark.cv_inline_code, dark.text_primary.alpha(0.08));
+        assert_eq!(dark.md_link, hex_rgb(0xA2, 0xBC, 0xFF));
+        assert_eq!(dark.md_link_hover, hex_rgb(0xC3, 0xD4, 0xFD));
+        assert_eq!(dark.md_checkbox_checked, hex_rgb(0x75, 0x75, 0x75));
+        assert_eq!(dark.md_checkbox_mark, hex_rgb(0x3B, 0x3B, 0x3B));
+        assert_eq!(dark.md_checkbox_unchecked, hex_rgb(0x3B, 0x3B, 0x3B));
+        assert_eq!(dark.md_checkbox_border, hex_rgb(0x62, 0x62, 0x62));
+
+        let color_eq = |a: rune::Color, b: rune::Color| {
+            (a.r - b.r).abs() < 1e-3
+                && (a.g - b.g).abs() < 1e-3
+                && (a.b - b.b).abs() < 1e-3
+                && (a.a - b.a).abs() < 1e-3
+        };
+
+        // 2 & 3. Default-collapsed SummaryGroup items (reasoning + error shell + error tool),
+        //        click-to-expand muted Markdown reasoning with inline code chips, AND unified
+        //        opaque `surface_active` across all 4 active chrome pills/rows in Light & Dark!
+        for (is_dark, expected_theme) in [(false, &light), (true, &dark)] {
+            let mut s = DesktopState::default();
+            if is_dark {
+                scene_active_thread_dark(&mut s);
+            } else {
+                scene_active_thread_light(&mut s);
+            }
+            // Do NOT pre-expand inner items so we verify default-collapsed behavior first!
+            configure_wave10_alignment_scene(&mut s, false);
+
+            let mut rt = Runtime::new(s, view, (1360.0, 860.0), Env::new(is_dark, 2.0));
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+
+            // Verify all 4 active chrome pills/rows paint exact `surface_active` (`#F2F2F2`/`#2E2E2E`).
+            let elements = rt.elements();
+            for active_key in [
+                "thread-row-th_wave10_align",
+                "thread-tab-main",
+                "wb-tab-tab:files",
+                "bottom-term-tab-1",
+            ] {
+                let info = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(active_key))
+                    .unwrap_or_else(|| {
+                        panic!("expected active chrome element `{active_key}` (dark={is_dark})")
+                    });
+                assert!(
+                    color_eq(info.fill, expected_theme.surface_active),
+                    "`{active_key}` fill {:?} must equal opaque surface_active {:?} (dark={is_dark})",
+                    info.fill,
+                    expected_theme.surface_active
+                );
+            }
+
+            // Inside expanded SummaryGroup, ALL collapsible items (reasoning + error shell +
+            // error generic tool + ok shell) MUST default-collapse cleanly.
+            let r1_toggle = "group-reasoning-toggle-run:run_w10_align-reasoning-3";
+            let r1_body = "group-reasoning-run:run_w10_align-reasoning-3-body";
+            let r2_toggle = "group-reasoning-toggle-run:run_w10_align-reasoning-6";
+            let r2_body = "group-reasoning-run:run_w10_align-reasoning-6-body";
+            assert!(rt.find(r1_toggle).is_some());
+            assert!(rt.find(r2_toggle).is_some());
+            assert!(
+                rt.presented(r1_body).is_none() && rt.presented(r2_body).is_none(),
+                "inline reasoning inside SummaryGroup must default-collapse (dark={is_dark})"
+            );
+            assert!(
+                rt.presented("tool-inset-w10-shell-ok").is_none()
+                    && rt.presented("tool-inset-w10-shell-err").is_none()
+                    && rt.presented("tool-inset-w10-browser-err").is_none(),
+                "all tool cards inside SummaryGroup (including errors) must default-collapse (dark={is_dark})"
+            );
+
+            // Click Reasoning #2 to expand muted Markdown reasoning (with inline code chips).
+            let (rx, ry) = rt.find(r2_toggle).expect("r2_toggle clickable");
+            rt.pointer_move(rx, ry);
+            rt.pointer_down(rx, ry);
+            rt.pointer_up(rx, ry);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.presented(r2_body).is_some(),
+                "clicking collapsed reasoning row must expand muted Markdown reasoning body"
+            );
+            assert!(
+                rt.presented(r1_body).is_none(),
+                "expanding one reasoning block must not open sibling reasoning blocks"
+            );
+            // Verify muted Markdown rendered child text nodes in `cv_subtle` (not full `text_primary`).
+            let elems_after = rt.elements();
+            let thought_text = elems_after
+                .iter()
+                .find(|e| {
+                    e.text
+                        .as_deref()
+                        .is_some_and(|txt| txt.contains("surface_active") && txt.contains("cv_user_fill"))
+                })
+                .expect("expanded thought Markdown must render reasoning prose & inline code");
+            assert!(
+                thought_text
+                    .text_color
+                    .is_some_and(|c| color_eq(c, expected_theme.cv_subtle)),
+                "expanded thought Markdown text color {:?} must match muted cv_subtle {:?} (dark={is_dark})",
+                thought_text.text_color,
+                expected_theme.cv_subtle
+            );
+
+            // Clicking the failed Shell row expands its unified `#FAFAFA`/`#242424` r=8 card cleanly.
+            let (sx, sy) = rt
+                .find("live-tool-row-w10-shell-err")
+                .expect("failed shell row clickable");
+            rt.pointer_move(sx, sy);
+            rt.pointer_down(sx, sy);
+            rt.pointer_up(sx, sy);
+            rt.frame(1.0 / 60.0);
+            let shell_card = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("tool-inset-w10-shell-err"))
+                .expect("clicking failed shell row must expand its inset card");
+            assert!(
+                color_eq(shell_card.fill, expected_theme.code_inset_bg),
+                "expanded shell card fill {:?} must equal code_inset_bg {:?} (dark={is_dark})",
+                shell_card.fill,
+                expected_theme.code_inset_bg
+            );
+            assert!(
+                (shell_card.radius - 8.0).abs() < 0.1,
+                "expanded shell card radius must be 8.0 (got {})",
+                shell_card.radius
+            );
+        }
+    }
+
+    #[test]
+    fn m2_wave11_instant_sidebar_uniform_font_and_nested_thought_rail() {
+        use crate::state::SidebarGrouping;
+        use crate::ui::theme::{BUNDLED_FACE_WEIGHTS, BUNDLED_FONT_FAMILIES, BUNDLED_FONTS};
+
+        rune::text::set_face_weights(BUNDLED_FACE_WEIGHTS);
+        let _fonts = rune::text::with_fonts(BUNDLED_FONTS, BUNDLED_FONT_FAMILIES);
+
+        // 1. Sidebar compact & full thread rows keep IDENTICAL font size & weight between active
+        //    and inactive (and unread) states, with instant 0ms hover swap (zero ghost overlap).
+        let mut s = DesktopState::default();
+        scene_wave11_polish_light(&mut s);
+        if let Some(inactive) = s.threads.iter_mut().find(|t| t.id == "th_showcase") {
+            inactive.unread = true;
+        }
+        let mut rt = Runtime::new(s, view, (1440.0, 920.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        for grouping in [SidebarGrouping::Project, SidebarGrouping::Updated] {
+            rt.update(|st, tx| {
+                tx.instant();
+                st.sidebar_grouping = grouping;
+            });
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+
+            let elems = rt.elements();
+            let active_title = elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some("thread-title-th_wave10_align"))
+                .expect("active thread title must render");
+            let inactive_title = elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some("thread-title-th_showcase"))
+                .expect("inactive thread title must render");
+            let a_ty = active_title.text_style.as_ref().expect("active title style");
+            let i_ty = inactive_title
+                .text_style
+                .as_ref()
+                .expect("inactive title style");
+            assert!(
+                (a_ty.size - i_ty.size).abs() < 0.01 && (a_ty.weight - i_ty.weight).abs() < 0.01,
+                "active & inactive sidebar thread titles must keep identical font size & weight in {grouping:?} (active={a_ty:?}, inactive={i_ty:?})"
+            );
+
+            // Hovering inactive thread row must swap timestamp -> hover actions INSTANTLY (0ms)
+            // on the very first frame (zero cross-fade overlap).
+            let (hx, hy) = rt
+                .find("thread-row-th_showcase")
+                .expect("inactive thread row hit");
+            rt.pointer_move(hx, hy);
+            rt.frame(1.0 / 60.0);
+            let (_, actions_op) = rt
+                .presented("thread-hover-actions-th_showcase")
+                .expect("hover actions presented");
+            let (_, time_op) = rt
+                .presented("thread-time-th_showcase")
+                .expect("time row presented");
+            assert!(
+                actions_op > 0.99 && time_op < 0.01,
+                "sidebar hover timestamp <-> actions swap must be instant in {grouping:?} (actions_op={actions_op:.3}, time_op={time_op:.3})"
+            );
+            // Move pointer away and verify instant snap back.
+            rt.pointer_move(800.0, 20.0);
+            rt.frame(1.0 / 60.0);
+            let (_, actions_off) = rt
+                .presented("thread-hover-actions-th_showcase")
+                .expect("hover actions off");
+            let (_, time_on) = rt
+                .presented("thread-time-th_showcase")
+                .expect("time row restored");
+            assert!(
+                actions_off < 0.01 && time_on > 0.99,
+                "sidebar hover exit must restore timestamp instantly in {grouping:?} (actions_off={actions_off:.3}, time_on={time_on:.3})"
+            );
+        }
+
+        // 2. Expanded inline group reasoning has 13px (`ty_cv_ui`) header matching sibling tool
+        //    rows, sits inside a 14px second-level nested rail that brightens on hover, and
+        //    collapses cleanly when clicking the nested rail strip.
+        rt.update(|st, tx| {
+            tx.instant();
+            st.sidebar_grouping = SidebarGrouping::Project;
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let root_key = "group-reasoning-run:run_w10_align-reasoning-6";
+        let toggle_key = "group-reasoning-toggle-run:run_w10_align-reasoning-6";
+        let body_key = "group-reasoning-run:run_w10_align-reasoning-6-body";
+        let rail_key = "group-reasoning-run:run_w10_align-reasoning-6-rail";
+        let rail_line_key = "group-reasoning-run:run_w10_align-reasoning-6-rail-line";
+
+        let elems = rt.elements();
+        let toggle_idx = elems
+            .iter()
+            .position(|e| e.key.as_deref() == Some(toggle_key))
+            .expect("inline reasoning toggle");
+        let header_text = elems
+            .iter()
+            .find(|e| e.parent == Some(toggle_idx) && e.text.as_deref() == Some("思考"))
+            .expect("inline reasoning `思考` header text");
+        let header_sz = header_text
+            .text_style
+            .as_ref()
+            .expect("header text style")
+            .size;
+        assert!(
+            (header_sz - 13.0).abs() < 0.1,
+            "inline reasoning header must match 13px ty_cv_ui sibling tool rows (got {header_sz})"
+        );
+
+        let (root_rect, _) = rt.presented(root_key).expect("group reasoning root");
+        let (body_rect, _) = rt.presented(body_key).expect("group reasoning body");
+        let (rail_rect, _) = rt.presented(rail_key).expect("group reasoning nested rail");
+        assert!(
+            ((body_rect[0] - root_rect[0]) - 14.0).abs() < 0.6,
+            "expanded inline group reasoning body must be indented 14px inside second-level nested rail (body_x={:.1}, root_x={:.1})",
+            body_rect[0],
+            root_rect[0]
+        );
+        assert!(
+            (rail_rect[2] - 14.0).abs() < 0.5 && (rail_rect[0] - root_rect[0]).abs() < 0.5,
+            "nested rail hit strip must sit at root left with 14px width (rail={rail_rect:?}, root={root_rect:?})"
+        );
+
+        // Rail line spans the expanded body height, rests at 0.5 opacity, and brightens
+        // instantaneously to 1.0 on hover.
+        let (line_rect, line_rest_op) = rt
+            .presented(rail_line_key)
+            .expect("nested rail line rest");
+        assert!(
+            (line_rect[2] - 1.0).abs() < 0.2 && line_rect[3] > 20.0,
+            "nested rail vertical line must be 1px wide and span the expanded thought height (rect={line_rect:?})"
+        );
+        assert!(
+            (line_rest_op - 0.5).abs() < 0.05,
+            "nested rail line must rest at 0.5 opacity (got {line_rest_op})"
+        );
+        let rail_cx = rail_rect[0] + rail_rect[2] * 0.5;
+        let rail_cy = rail_rect[1] + rail_rect[3] * 0.5;
+        rt.pointer_move(rail_cx, rail_cy);
+        rt.frame(1.0 / 60.0);
+        let (_, line_hover_op) = rt
+            .presented(rail_line_key)
+            .expect("nested rail line hovered");
+        assert!(
+            line_hover_op > 0.95,
+            "nested rail line must brighten instantaneously to 1.0 on hover (got {line_hover_op})"
+        );
+
+        // Clicking the nested rail collapses the thought cleanly.
+        rt.pointer_down(rail_cx, rail_cy);
+        rt.pointer_up(rail_cx, rail_cy);
+        rt.frame(0.0);
+        assert!(
+            !rt.state
+                .is_transcript_block_expanded("th_wave10_align:run:run_w10_align:reasoning:reasoning-6", false),
+            "clicking the second-level nested rail strip must toggle the thought collapsed"
+        );
+        rt.frame(0.35);
+        assert!(
+            rt.presented(body_key).is_none(),
+            "collapsed thought body must finish unmounting after clicking the nested rail strip"
+        );
+    }
+
+    #[test]
+    fn m2_wave12_transcript_scroll_preserved_across_settle_and_refocus() {
+        use crate::ui::theme::MotionPref;
+        use std::sync::atomic::Ordering;
+
+        let scroll_y = |rt: &Runtime<DesktopState>| -> f32 {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("thread-transcript-column"))
+                .expect("transcript column must render")
+                .scrolled[1]
+        };
+
+        let s = DesktopState {
+            home_view: HomeView::Thread("th_showcase".into()),
+            transcript_stick_bottom: true,
+            ..Default::default()
+        };
+        let mut rt = Runtime::new(s, view, (1360.0, 860.0), Env::new(false, 2.0));
+        let dt = 1.0 / 60.0;
+        rt.frame(0.0);
+        rt.frame(dt);
+        rt.frame(dt);
+
+        // 1. Initial mount opens pinned at bottom (`y > 100.0`).
+        let bottom_y = scroll_y(&rt);
+        assert!(
+            bottom_y > 100.0,
+            "initial mount with transcript_stick_bottom=true must open at bottom (got y={bottom_y:.1})"
+        );
+        assert!(
+            rt.state.transcript_follow_bottom
+                && rt.state.transcript_at_bottom_exact.load(Ordering::Relaxed),
+            "initial mount at bottom must track bottom-following as true"
+        );
+
+        // 2. Scroll to top -> verify offset < 1.0 and follow_bottom == false.
+        rt.update(|_, tx| tx.scroll_to_y("thread-transcript-scroll", 0.0));
+        rt.frame(dt);
+        rt.frame(dt);
+        let top_y = scroll_y(&rt);
+        assert!(
+            top_y < 1.0,
+            "scroll_to_y(0.0) must move transcript to top (got y={top_y:.1})"
+        );
+        assert!(
+            !rt.state.transcript_follow_bottom,
+            "scrolling to top must clear transcript_follow_bottom via on_at_bottom_if"
+        );
+        assert!(
+            !rt.state.transcript_at_bottom_exact.load(Ordering::Relaxed),
+            "scrolling to top must clear transcript_at_bottom_exact"
+        );
+
+        // 3. Simulate macOS app-switch / window occlusion + uncover (`settle_all()` + refocus).
+        rt.window_focus(false);
+        rt.frame(dt);
+        rt.settle_all();
+        rt.window_focus(true);
+        rt.frame(dt);
+        rt.frame(dt);
+        let after_refocus_top = scroll_y(&rt);
+        assert!(
+            after_refocus_top < 1.0,
+            "window uncover/settle_all must preserve top scroll position instead of snapping to bottom (got y={after_refocus_top:.1}, bottom={bottom_y:.1})"
+        );
+
+        // 4. Mid-scroll (`y = 120.0`) must also survive `settle_all()` + refocus within 1px.
+        rt.update(|_, tx| tx.scroll_to_y("thread-transcript-scroll", 120.0));
+        rt.frame(dt);
+        rt.frame(dt);
+        assert!(
+            (scroll_y(&rt) - 120.0).abs() < 1.0,
+            "scroll_to_y(120.0) must land near 120.0 (got {:.1})",
+            scroll_y(&rt)
+        );
+        rt.window_focus(false);
+        rt.frame(dt);
+        rt.settle_all();
+        rt.window_focus(true);
+        rt.frame(dt);
+        rt.frame(dt);
+        let after_refocus_mid = scroll_y(&rt);
+        assert!(
+            (after_refocus_mid - 120.0).abs() < 1.0,
+            "window uncover/settle_all must preserve mid-scroll position (expected 120.0, got {after_refocus_mid:.1})"
+        );
+
+        // 5. Clicking `transcript-jump-bottom-btn` returns cleanly to bottom and restores
+        //    bottom-following so subsequent `settle_all()` stays pinned to bottom.
+        let (jx, jy) = rt
+            .find("transcript-jump-bottom-btn")
+            .expect("jump-to-bottom pill must be hit-testable when scrolled up");
+        rt.pointer_move(jx, jy);
+        rt.pointer_down(jx, jy);
+        rt.pointer_up(jx, jy);
+        for _ in 0..60 {
+            rt.frame(dt);
+        }
+        let jumped_y = scroll_y(&rt);
+        assert!(
+            (jumped_y - bottom_y).abs() < 1.5,
+            "clicking jump-to-bottom must return to bottom (got {jumped_y:.1}, expected ~{bottom_y:.1})"
+        );
+        assert!(
+            rt.state.transcript_follow_bottom
+                && rt.state.transcript_at_bottom_exact.load(Ordering::Relaxed),
+            "jumping to bottom must restore transcript_follow_bottom and exact flag"
+        );
+        rt.settle_all();
+        rt.frame(dt);
+        assert!(
+            (scroll_y(&rt) - bottom_y).abs() < 1.5,
+            "settle_all while following bottom must stay cleanly at bottom (got {:.1})",
+            scroll_y(&rt)
+        );
+
+        // 6. Immediate scroll-to-top followed directly by `settle_all()` BEFORE a separate
+        //    `Action::AtBottom` frame drains must STILL keep the viewport at top because
+        //    `on_scroll_offset` updates `transcript_at_bottom_exact` synchronously.
+        rt.update(|_, tx| tx.scroll_to_y("thread-transcript-scroll", 0.0));
+        rt.frame(dt);
+        assert!(
+            !rt.state.transcript_at_bottom_exact.load(Ordering::Relaxed),
+            "on_scroll_offset must clear transcript_at_bottom_exact on the very first scrolled frame"
+        );
+        rt.settle_all();
+        rt.frame(dt);
+        rt.frame(dt);
+        let immediate_settle_y = scroll_y(&rt);
+        assert!(
+            immediate_settle_y < 1.0,
+            "settle_all immediately after scrolling up must not snap back to bottom (got {immediate_settle_y:.1})"
+        );
+
+        // 7. Manual scroll back down to bottom re-engages `transcript_follow_bottom` and stays
+        //    pinned across subsequent `settle_all()`.
+        rt.update(|_, tx| tx.scroll_to_y("thread-transcript-scroll", bottom_y));
+        rt.frame(dt);
+        rt.frame(dt);
+        assert!(
+            rt.state.transcript_follow_bottom
+                && rt.state.transcript_at_bottom_exact.load(Ordering::Relaxed),
+            "scrolling manually back to bottom must re-engage transcript_follow_bottom"
+        );
+        rt.settle_all();
+        rt.frame(dt);
+        assert!(
+            (scroll_y(&rt) - bottom_y).abs() < 1.5,
+            "subsequent settle_all after returning to bottom must stay pinned (got {:.1})",
+            scroll_y(&rt)
+        );
+
+        // 8. Submitting under `reduce_motion = On` while scrolled up resets follow-bottom flags
+        //    and jumps cleanly to bottom.
+        rt.update(|_, tx| tx.scroll_to_y("thread-transcript-scroll", 0.0));
+        rt.frame(dt);
+        rt.frame(dt);
+        assert!(scroll_y(&rt) < 1.0);
+        rt.update(|st, tx| {
+            st.appearance.reduce_motion = MotionPref::On;
+            st.composer.edit.replace_text("减弱动态效果下上滚发送回到底部");
+            st.composer.sync_after_change();
+            st.submit_composer_tx(tx);
+        });
+        rt.frame(dt);
+        rt.frame(dt);
+        assert!(
+            rt.state.transcript_follow_bottom
+                && rt.state.transcript_at_bottom_exact.load(Ordering::Relaxed),
+            "submitting while scrolled up under reduce_motion must re-enable follow-bottom"
+        );
+        assert!(
+            scroll_y(&rt) >= bottom_y - 1.5,
+            "submitting while scrolled up under reduce_motion must scroll to bottom (got {:.1}, prev bottom={bottom_y:.1})",
+            scroll_y(&rt)
+        );
+
+        // 9. Slightly scrolled up (~30px, within 72px threshold so `transcript_at_bottom == true`
+        //    but `transcript_at_bottom_exact == false`) with `reduce_motion = Off`, then submitting:
+        //    must still snap & re-pin to the new bottom so subsequent replies keep auto-scrolling.
+        let before_nudge_bottom = scroll_y(&rt);
+        let nudged_target = (before_nudge_bottom - 30.0).max(10.0);
+        rt.update(|st, tx| {
+            st.appearance.reduce_motion = MotionPref::Off;
+            tx.scroll_to_y("thread-transcript-scroll", nudged_target);
+        });
+        rt.frame(dt);
+        rt.frame(dt);
+        assert!(
+            (scroll_y(&rt) - nudged_target).abs() < 1.5,
+            "nudge scroll must land ~30px above bottom (got {:.1}, expected {nudged_target:.1})",
+            scroll_y(&rt)
+        );
+        assert!(
+            rt.state.transcript_at_bottom.load(Ordering::Relaxed)
+                && !rt.state.transcript_at_bottom_exact.load(Ordering::Relaxed)
+                && !rt.state.transcript_follow_bottom,
+            "30px above bottom must be within 72px pill threshold yet not at exact bottom"
+        );
+        rt.update(|st, tx| {
+            st.composer.edit.replace_text("微调上滚30px后发送仍应吸附底部");
+            st.composer.sync_after_change();
+            st.submit_composer_tx(tx);
+        });
+        for _ in 0..35 {
+            rt.frame(dt);
+        }
+        let after_nudge_submit_y = scroll_y(&rt);
+        assert!(
+            after_nudge_submit_y > before_nudge_bottom + 5.0,
+            "submitting from 30px above bottom must pin to the new grown bottom (got {after_nudge_submit_y:.1}, prev bottom={before_nudge_bottom:.1})"
+        );
+        assert!(
+            rt.state.transcript_follow_bottom
+                && rt.state.transcript_at_bottom_exact.load(Ordering::Relaxed),
+            "submitting from 30px above bottom must re-engage transcript_follow_bottom and exact flag"
+        );
+        rt.settle_all();
+        rt.frame(dt);
+        assert!(
+            (scroll_y(&rt) - after_nudge_submit_y).abs() < 1.5,
+            "re-pinned bottom after nudged submit must stay pinned across settle_all (got {:.1})",
+            scroll_y(&rt)
+        );
+
+        // 10. Switching from scrolled-up `th_showcase` (`y = 0`) to another scrollable thread
+        //     (`th_approve`) via sidebar click (`open_thread_tx` + `tx.instant()`) must open the
+        //     new thread pinned at bottom rather than stuck at the old thread's `y = 0` offset.
+        rt.update(|_, tx| tx.scroll_to_y("thread-transcript-scroll", 0.0));
+        rt.frame(dt);
+        rt.frame(dt);
+        assert!(scroll_y(&rt) < 1.0 && !rt.state.transcript_follow_bottom);
+        let (sx, sy) = rt
+            .find("thread-row-th_approve")
+            .expect("sidebar thread-row-th_approve must be clickable");
+        rt.pointer_move(sx, sy);
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(dt);
+        rt.frame(dt);
+        assert_eq!(rt.state.home_view, HomeView::Thread("th_approve".into()));
+        let switched_y = scroll_y(&rt);
+        assert!(
+            switched_y >= after_nudge_submit_y - 1.5,
+            "switching via sidebar from a scrolled-up thread must open the new thread pinned at bottom (got {switched_y:.1}, expected >= {:.1})",
+            after_nudge_submit_y - 1.5
+        );
+        assert!(
+            rt.state.transcript_follow_bottom
+                && rt.state.transcript_at_bottom_exact.load(Ordering::Relaxed),
+            "sidebar thread switch must keep transcript_follow_bottom and exact flag true"
+        );
+        rt.settle_all();
+        rt.frame(dt);
+        assert!(
+            (scroll_y(&rt) - switched_y).abs() < 1.5,
+            "newly opened thread must stay pinned at bottom across settle_all"
+        );
+
+        // 11. Async `open_thread` without `&mut Tx` (e.g. startup restore in `poll_host_bridge`)
+        //     sets `pending_scroll_transcript_bottom`, and `drain_pending_transcript_scroll`
+        //     pins the newly opened thread to bottom cleanly.
+        rt.update(|_, tx| tx.scroll_to_y("thread-transcript-scroll", 0.0));
+        rt.frame(dt);
+        rt.frame(dt);
+        assert!(scroll_y(&rt) < 1.0);
+        rt.update(|st, _| st.open_thread("th_showcase"));
+        assert!(rt.state.pending_scroll_transcript_bottom);
+        rt.update(|st, tx| {
+            assert!(st.drain_pending_transcript_scroll(tx));
+        });
+        rt.frame(dt);
+        rt.frame(dt);
+        assert!(!rt.state.pending_scroll_transcript_bottom);
+        assert!(
+            scroll_y(&rt) >= after_nudge_submit_y - 1.5
+                && rt.state.transcript_follow_bottom
+                && rt.state.transcript_at_bottom_exact.load(Ordering::Relaxed),
+            "drained pending scroll from open_thread must pin transcript at bottom (got {:.1})",
+            scroll_y(&rt)
+        );
+    }
+
+    #[test]
+    fn m2_wave13_turn_navigator_visibility_fisheye_bookmark_and_jump() {
+        use std::sync::atomic::Ordering;
+
+        let scroll_y = |rt: &Runtime<DesktopState>| -> f32 {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("thread-transcript-column"))
+                .expect("transcript column")
+                .scrolled[1]
+        };
+
+        let mut s = DesktopState {
+            home_view: HomeView::Thread("th_showcase".into()),
+            terminal_drawer_open: false,
+            approval_decision: crate::state::ApprovalDecision::AllowedOnce,
+            transcript_stick_bottom: true,
+            ..Default::default()
+        };
+        s.workbench.open = false;
+        s.composer.messages.push(crate::composer::SentMessage {
+            id: 2,
+            text: "第三个问题：检查导航预览".into(),
+            pills: Vec::new(),
+        });
+        let mut rt = Runtime::new(s, view, (1440.0, 920.0), Env::new(false, 2.0));
+        let dt = 1.0 / 60.0;
+        rt.frame(0.0);
+        rt.frame(dt);
+        rt.frame(dt);
+
+        // 1. Wide stage (`>= 864px`) shows 48px turn navigator rail.
+        let (nav_rect, _) = rt
+            .presented("turn-navigator")
+            .expect("turn navigator must mount when >= 2 user turns and stage >= 640px");
+        assert!(
+            (nav_rect[2] - 48.0).abs() < 0.5,
+            "turn navigator width must be 48px at stage >= 864px (got {:.1})",
+            nav_rect[2]
+        );
+
+        // Narrow stage (`< 640px`, e.g. wide workbench open) hides turn navigator.
+        rt.update(|st, tx| {
+            tx.instant();
+            st.workbench.open = true;
+            st.workbench.width = 560.0;
+        });
+        rt.frame(0.0);
+        rt.frame(dt);
+        rt.frame(0.35);
+        assert!(
+            rt.state.transcript_stage_width < 640.0,
+            "expected narrow stage < 640px (got {:.1})",
+            rt.state.transcript_stage_width
+        );
+        assert!(
+            rt.presented("turn-navigator").is_none(),
+            "turn navigator must hide when transcript stage < 640px"
+        );
+
+        // Re-close workbench -> navigator reappears; hover item 0 -> fisheye staircase + preview card.
+        rt.update(|st, tx| {
+            tx.instant();
+            st.workbench.open = false;
+        });
+        rt.frame(0.0);
+        rt.frame(dt);
+        rt.frame(0.35);
+        let (ix, iy) = rt
+            .find("turn-nav-item-0")
+            .expect("turn-nav-item-0 must be clickable");
+        rt.pointer_move(ix, iy);
+        for _ in 0..20 {
+            rt.frame(dt);
+        }
+        assert_eq!(rt.state.turn_nav_hovered_rail, Some(0));
+        let (bar0, _) = rt.presented("turn-nav-bar-0").expect("bar 0");
+        let (bar1, _) = rt.presented("turn-nav-bar-1").expect("bar 1");
+        let (bar2, _) = rt.presented("turn-nav-bar-2").expect("bar 2");
+        assert!(
+            bar0[2] > bar1[2] && bar1[2] > bar2[2],
+            "fisheye staircase must widen hovered bar 0 > bar 1 > bar 2 (got {:.1}, {:.1}, {:.1})",
+            bar0[2],
+            bar1[2],
+            bar2[2]
+        );
+        assert!(
+            rt.presented("turn-nav-preview-card").is_some(),
+            "hovering tick bar must open scrim-free turn-nav-preview-card"
+        );
+
+        // 2. Travel pointer step-by-step from `turn-nav-item-0` across the 6px visual bridge
+        //    onto `turn-nav-preview-card` and click `turn-nav-bookmark-0` — preview card must stay
+        //    mounted with zero flicker and toggle bookmark cleanly!
+        let (item0_rect, _) = rt
+            .presented("turn-nav-item-0")
+            .expect("turn-nav-item-0 rect");
+        let (card_rect, _) = rt
+            .presented("turn-nav-preview-card")
+            .expect("turn-nav-preview-card rect");
+        let bridge_x = (item0_rect[0] + item0_rect[2] + card_rect[0]) * 0.5;
+        let bridge_y = item0_rect[1] + item0_rect[3] * 0.5;
+        rt.pointer_move(bridge_x, bridge_y);
+        rt.frame(dt);
+        assert!(
+            rt.presented("turn-nav-preview-card").is_some()
+                && rt.state.turn_nav_active_preview == Some(0),
+            "moving pointer across the 6px bridge must keep turn-nav-preview-card mounted without flicker"
+        );
+        let (bx, by) = rt
+            .find("turn-nav-bookmark-0")
+            .expect("bookmark toggle must stay hit-testable after crossing bridge");
+        rt.pointer_move(bx, by);
+        rt.frame(dt);
+        assert!(
+            rt.state.turn_nav_hovered_card && rt.state.turn_nav_close_deadline.is_none(),
+            "hovering bookmark button on preview card must keep turn_nav_hovered_card active"
+        );
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(dt);
+        assert!(
+            rt.state.is_turn_bookmarked("th_showcase", "run:run_sample_1"),
+            "clicking bookmark button after crossing bridge must bookmark Turn 1"
+        );
+
+        // Moving pointer away from both rail and card arms the 140ms leave grace deadline,
+        // and expiring it dismisses the preview card cleanly.
+        rt.pointer_move(800.0, 20.0);
+        rt.frame(dt);
+        assert!(
+            rt.state.turn_nav_close_deadline.is_some(),
+            "leaving both rail and card must arm leave grace deadline"
+        );
+        rt.update(|st, _| {
+            st.turn_nav_close_deadline =
+                Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+            assert!(st.expire_turn_nav_preview_if_needed());
+        });
+        rt.frame(0.0);
+        rt.frame(0.35);
+        assert!(
+            rt.state.turn_nav_active_preview.is_none()
+                && rt.presented("turn-nav-preview-card").is_none(),
+            "expired grace deadline must dismiss turn-nav-preview-card cleanly"
+        );
+
+        // Verify rail-to-transcript clearance at ~672px stage width (workbench open) so even a
+        // hovered 20px tick bar (12..32px) never crowds or overlaps transcript content.
+        rt.update(|st, tx| {
+            tx.instant();
+            st.workbench.open = true;
+            st.workbench.width = 460.0;
+        });
+        rt.frame(0.0);
+        rt.frame(dt);
+        rt.frame(dt);
+        let (rail_r, _) = rt
+            .presented("turn-navigator")
+            .expect("32px turn navigator at ~672px stage");
+        let (col_r, _) = rt
+            .presented("thread-transcript-column")
+            .expect("transcript column at ~672px stage");
+        assert!(
+            col_r[0] >= rail_r[0] + rail_r[2] + 6.0,
+            "transcript column ({:.1}) must clear 32px turn navigator right edge ({:.1}) with breathing room",
+            col_r[0],
+            rail_r[0] + rail_r[2]
+        );
+        rt.update(|st, tx| {
+            tx.instant();
+            st.workbench.open = false;
+        });
+        rt.frame(0.0);
+        rt.frame(0.35);
+
+        // 3. Clicking `turn-nav-item-0` jumps up to Turn 1 without Wave 12 stick_bottom snap-back.
+        let bottom_before_jump = scroll_y(&rt);
+        assert!(bottom_before_jump > 100.0);
+        let (jx, jy) = rt.find("turn-nav-item-0").expect("turn-nav-item-0 jump");
+        rt.pointer_move(jx, jy);
+        rt.pointer_down(jx, jy);
+        rt.pointer_up(jx, jy);
+        for _ in 0..40 {
+            rt.frame(dt);
+        }
+        let jumped_y = scroll_y(&rt);
+        assert!(
+            jumped_y < bottom_before_jump - 80.0,
+            "clicking turn-nav-item-0 must jump up toward Turn 1 (jumped={jumped_y:.1}, bottom={bottom_before_jump:.1})"
+        );
+        assert!(
+            !rt.state.transcript_follow_bottom
+                && !rt.state.transcript_at_bottom_exact.load(Ordering::Relaxed),
+            "turn navigator click jump must clear bottom-following flags"
+        );
+        rt.window_focus(false);
+        rt.frame(dt);
+        rt.settle_all();
+        rt.window_focus(true);
+        rt.frame(dt);
+        rt.frame(dt);
+        assert!(
+            (scroll_y(&rt) - jumped_y).abs() < 2.0,
+            "turn navigator jumped offset must survive settle_all + refocus without snapping back to bottom (got {:.1}, expected ~{jumped_y:.1})",
+            scroll_y(&rt)
+        );
+    }
+
+    #[test]
+    fn m2_wave13_responsive_docked_thread_details_and_narrow_popover() {
+        let mut s = DesktopState {
+            home_view: HomeView::Thread("th_showcase".into()),
+            terminal_drawer_open: false,
+            ..Default::default()
+        };
+        s.workbench.open = false;
+        let mut rt = Runtime::new(s, view, (1440.0, 920.0), Env::new(false, 2.0));
+        let dt = 1.0 / 60.0;
+        rt.frame(0.0);
+        rt.frame(dt);
+
+        // 1. Wide mode (`main_col_width >= 920px`): clicking toggle docks persistently with NO scrim.
+        assert!(
+            rt.state.can_dock_thread_details(),
+            "wide 1440px window with workbench closed must allow docking (main_col_width={:.1})",
+            rt.state.main_col_width
+        );
+        let (tx, ty) = rt
+            .find("thread-details-toggle")
+            .expect("thread-details-toggle");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(dt);
+        assert!(rt.state.thread_details_open);
+        assert!(!rt.state.thread_details_popover_open);
+        assert!(rt.presented("thread-details-docked").is_some());
+        assert!(rt.presented("thread-details-scrim").is_none());
+
+        // Switching threads preserves docked `thread_details_open == true`!
+        rt.update(|st, tx| st.open_thread_tx("th_approve", tx));
+        rt.frame(dt);
+        assert!(
+            rt.state.thread_details_open && rt.presented("thread-details-docked").is_some(),
+            "docked ThreadDetails must persist across thread switches"
+        );
+
+        // 2. Narrow mode (`main_col_width < 920px`, workbench open): docked preference stays true,
+        //    popover starts closed, toggling opens transient popover + scrim without clobbering
+        //    `thread_details_open`.
+        rt.update(|st, tx| {
+            tx.instant();
+            st.workbench.open = true;
+            st.workbench.width = 480.0;
+        });
+        rt.frame(0.0);
+        rt.frame(dt);
+        rt.frame(0.35);
+        assert!(
+            !rt.state.can_dock_thread_details(),
+            "narrow main column < 920px must switch to popover mode (got {:.1})",
+            rt.state.main_col_width
+        );
+        assert!(rt.state.thread_details_open);
+        assert!(!rt.state.thread_details_popover_open);
+        assert!(rt.presented("thread-details-docked").is_none());
+
+        let (nx, ny) = rt
+            .find("thread-details-toggle")
+            .expect("narrow thread-details-toggle");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(dt);
+        assert!(rt.state.thread_details_popover_open);
+        assert!(rt.presented("thread-details-card").is_some());
+        assert!(rt.presented("thread-details-scrim").is_some());
+
+        // Clicking scrim dismisses ONLY the narrow popover and never clobbers `thread_details_open`.
+        rt.pointer_down(400.0, 400.0);
+        rt.pointer_up(400.0, 400.0);
+        rt.frame(dt);
+        assert!(!rt.state.thread_details_popover_open);
+        assert!(
+            rt.state.thread_details_open,
+            "dismissing narrow popover scrim must NOT clobber persisted docked thread_details_open"
+        );
+    }
+
+    #[test]
+    fn m2_wave13_accurate_per_turn_file_summary_and_checkpoint_diff_scope() {
+        let mut s = DesktopState {
+            home_view: HomeView::Thread("th_showcase".into()),
+            approval_decision: crate::state::ApprovalDecision::AllowedOnce,
+            transcript_stick_bottom: false,
+            ..Default::default()
+        };
+        s.workbench.open = true;
+        s.workbench.select_tab("tab:diff");
+        let mut rt = Runtime::new(s, view, (1440.0, 920.0), Env::new(false, 2.0));
+        let dt = 1.0 / 60.0;
+        rt.frame(0.0);
+        rt.frame(dt);
+
+        // 1. Even with dirty workspace diff (`diff_file_count > 0`), read-only Turn 2 hides
+        //    FileSummary while Turn 1 shows its exact edited file card (`+3 -1`).
+        assert!(rt.state.workbench.diff_file_count > 0);
+        assert!(rt.presented("turn-files-run:run_sample_1-head").is_some());
+        assert!(rt.presented("turn-files-run:run_sample_2-head").is_none());
+        let elems = rt.elements();
+        assert!(
+            elems.iter().any(|e| e.text.as_deref() == Some("改了 1 个文件"))
+                && elems.iter().any(|e| e.text.as_deref() == Some("+3"))
+                && elems.iter().any(|e| e.text.as_deref() == Some("-1")),
+            "Turn 1 FileSummary must display accurate per-turn TurnFileChange stats (`改了 1 个文件 +3 -1`)"
+        );
+
+        // 2. Cached `TurnCheckpointDiff` overrides Turn 1 with exact Git diff stats.
+        let patch = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,4 @@\n line1\n-old\n+new1\n+new2\n+new3\n";
+        rt.update(|st, _| {
+            st.turn_checkpoint_diffs.insert(
+                ("cp_sample_1_base".into(), "cp_sample_1_final".into()),
+                crate::state::TurnCheckpointDiff::from_patch(patch),
+            );
+        });
+        rt.frame(dt);
+        let elems = rt.elements();
+        assert!(
+            elems.iter().any(|e| e.text.as_deref() == Some("改了 1 个文件"))
+                && elems.iter().any(|e| e.text.as_deref() == Some("+3"))
+                && elems.iter().any(|e| e.text.as_deref() == Some("-1")),
+            "cached TurnCheckpointDiff must drive Turn 1 FileSummary stats"
+        );
+
+        // A 0-file cached TurnCheckpointDiff hides the FileSummary card completely.
+        rt.update(|st, tx| {
+            tx.instant();
+            st.turn_checkpoint_diffs.insert(
+                ("cp_sample_1_base".into(), "cp_sample_1_final".into()),
+                crate::state::TurnCheckpointDiff::from_patch(""),
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.35);
+        assert!(
+            rt.presented("turn-files-run:run_sample_1-head").is_none(),
+            "0-file cached TurnCheckpointDiff must hide FileSummary card"
+        );
+
+        // 3. Diff tab toolbar scope segmented toggle (`当前会话` / `工作区`).
+        assert_eq!(
+            rt.state.workbench.diff_scope,
+            crate::state::WorkbenchDiffScope::Session
+        );
+        let (wx, wy) = rt
+            .find("wb-diff-scope-workspace")
+            .expect("wb-diff-scope-workspace button");
+        rt.pointer_down(wx, wy);
+        rt.pointer_up(wx, wy);
+        rt.frame(dt);
+        assert_eq!(
+            rt.state.workbench.diff_scope,
+            crate::state::WorkbenchDiffScope::Workspace
+        );
+        let (sx, sy) = rt
+            .find("wb-diff-scope-session")
+            .expect("wb-diff-scope-session button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(dt);
+        assert_eq!(
+            rt.state.workbench.diff_scope,
+            crate::state::WorkbenchDiffScope::Session
+        );
+    }
+
+    #[test]
+    fn m2_wave13_workbench_last_tab_close_and_monochrome_new_tab_home() {
+        // 1. Clean live workbench starts closed with zero pre-seeded tabs.
+        let live_wb = crate::state::WorkbenchState::empty_live();
+        assert!(!live_wb.open && live_wb.tabs.is_empty() && live_wb.active_tab_id.is_none());
+
+        let mut s = DesktopState::default();
+        s.workbench.tabs.clear();
+        s.workbench.active_tab_id = None;
+        s.workbench.open = false;
+        let mut rt = Runtime::new(s, view, (1440.0, 920.0), Env::new(false, 2.0));
+        let dt = 1.0 / 60.0;
+        rt.frame(0.0);
+        rt.frame(dt);
+
+        // 2. Toggling open when tabs are empty spawns `"新标签页"` home launcher.
+        rt.update(|st, _| st.toggle_workbench());
+        rt.frame(dt);
+        assert!(rt.state.workbench.open);
+        assert_eq!(rt.state.workbench.tabs.len(), 1);
+        assert!(matches!(
+            rt.state.workbench.tabs[0].kind,
+            WorkbenchTabKind::NewTab
+        ));
+        assert!(rt.presented("wb-new-tab-home").is_some());
+
+        // Closing `"新标签页"` directly closes panel and does NOT record NewTab in recently_closed.
+        let new_tab_id = rt.state.workbench.tabs[0].id.clone();
+        rt.update(|st, _| st.workbench.close_tab(&new_tab_id));
+        rt.frame(dt);
+        assert!(!rt.state.workbench.open && rt.state.workbench.tabs.is_empty());
+        assert!(rt.state.workbench.recently_closed.is_empty());
+
+        // 3. Re-opening spawns `"新标签页"`; clicking `wb-launch-files` replaces it IN-PLACE.
+        rt.update(|st, tx| {
+            tx.instant();
+            st.toggle_workbench();
+        });
+        rt.frame(0.0);
+        rt.frame(0.35);
+        let (fx, fy) = rt.find("wb-launch-files").expect("wb-launch-files card");
+        rt.pointer_move(fx, fy);
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(dt);
+        assert_eq!(rt.state.workbench.tabs.len(), 1);
+        assert!(matches!(
+            rt.state.workbench.tabs[0].kind,
+            WorkbenchTabKind::Files
+        ));
+
+        // 4. Clicking `+` opens a fresh `"新标签页"`, and launching `"文件"` while `"文件"` is
+        //    already open removes the `"新标签页"` and focuses the existing `"文件"` tab.
+        let (ax, ay) = rt
+            .find("workbench-add-tab-btn")
+            .expect("workbench-add-tab-btn");
+        rt.pointer_move(ax, ay);
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(0.0);
+        rt.frame(0.35);
+        assert_eq!(rt.state.workbench.tabs.len(), 2);
+        assert!(matches!(
+            rt.state.workbench.active_tab().map(|t| &t.kind),
+            Some(WorkbenchTabKind::NewTab)
+        ));
+        let (fx2, fy2) = rt.find("wb-launch-files").expect("wb-launch-files card 2");
+        rt.pointer_move(fx2, fy2);
+        rt.pointer_down(fx2, fy2);
+        rt.pointer_up(fx2, fy2);
+        rt.frame(dt);
+        assert_eq!(
+            rt.state.workbench.tabs.len(),
+            1,
+            "launching an already-open singleton from NewTab must close the NewTab and focus existing"
+        );
+        assert_eq!(rt.state.workbench.active_tab_id.as_deref(), Some("tab:files"));
+
+        // 5. Closing that single `"文件"` tab closes the right panel immediately and records it
+        //    in `recently_closed`.
+        rt.update(|st, _| st.workbench.close_tab("tab:files"));
+        rt.frame(dt);
+        assert!(!rt.state.workbench.open && rt.state.workbench.tabs.is_empty());
+        assert_eq!(rt.state.workbench.recently_closed.len(), 1);
+    }
+
+    #[test]
+    fn m2_wave14_workbench_full_span_drag_maximize_restore_and_explorer_resize() {
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1440.0, 920.0), env);
+        rt.frame(0.0);
+        rt.frame(0.35);
+
+        // 1. Drag workbench splitter left past old 680px cap cleanly inside split mode.
+        let (wx, wy) = rt
+            .find("workbench-splitter-handle")
+            .expect("workbench-splitter-handle");
+        rt.pointer_down(wx, wy);
+        rt.frame(0.0);
+        // WORKBENCH_DEFAULT_W = 420 -> dragging left by 320pt requests 740pt (> 680px!).
+        rt.pointer_move(wx - 320.0, wy);
+        rt.frame(0.0);
+        assert!(
+            !rt.state.workbench.maximized,
+            "740pt on 1440px window should still be in split view"
+        );
+        assert!(
+            rt.state.workbench.width > 720.0,
+            "workbench must stretch past old 680px cap, got {}",
+            rt.state.workbench.width
+        );
+
+        // 2. Continue the SAME drag gesture all the way left into the snap zone -> maximized!
+        let pre_max_w = rt.state.workbench.width;
+        let full_avail = rt.state.workbench_full_avail();
+        rt.pointer_move(wx - (full_avail - 420.0 + 40.0), wy);
+        rt.frame(0.0);
+        assert!(
+            rt.state.workbench.maximized,
+            "dragging into full-span snap zone must snap workbench.maximized = true"
+        );
+        assert!(
+            (rt.state.workbench.width - pre_max_w).abs() < 1.0,
+            "snapping to maximized should preserve pre-maximized split width"
+        );
+
+        // 3. Still in the SAME drag gesture, pull back RIGHT -> exits maximized cleanly!
+        rt.pointer_move(wx - 200.0, wy);
+        rt.frame(0.0);
+        assert!(
+            !rt.state.workbench.maximized,
+            "pulling back right mid-gesture must smoothly exit maximized"
+        );
+        assert!(
+            (rt.state.workbench.width - 620.0).abs() < 4.0,
+            "expected ~620pt after pulling back right, got {}",
+            rt.state.workbench.width
+        );
+        rt.pointer_up(wx - 200.0, wy);
+        rt.frame(0.0);
+
+        // 4. Enter maximized via button -> BOTH sidebar-splitter-handle AND workbench-splitter-handle
+        //    stay mounted and non-overlapping; dragging workbench handle RIGHT restores split view!
+        rt.update(|s, tx| {
+            tx.instant();
+            s.toggle_workbench_maximize();
+        });
+        rt.frame(0.0);
+        rt.frame(0.35);
+        assert!(rt.state.workbench.maximized);
+
+        let (sb_r, _) = rt
+            .presented("sidebar-splitter-handle")
+            .expect("sidebar-splitter-handle when maximized");
+        let (wb_r, _) = rt
+            .presented("workbench-splitter-handle")
+            .expect("workbench-splitter-handle when maximized");
+        assert!(
+            wb_r[0] >= sb_r[0] + sb_r[2] - 0.5,
+            "maximized workbench handle ({wb_r:?}) must not overlap sidebar splitter ({sb_r:?})"
+        );
+
+        let drag_x = wb_r[0] + wb_r[2] * 0.5;
+        let drag_y = wb_r[1] + wb_r[3] * 0.5;
+        rt.pointer_down(drag_x, drag_y);
+        rt.frame(0.0);
+        rt.pointer_move(drag_x + 360.0, drag_y);
+        rt.frame(0.0);
+        rt.pointer_up(drag_x + 360.0, drag_y);
+        rt.frame(0.0);
+        assert!(
+            !rt.state.workbench.maximized,
+            "dragging right from maximized workbench left edge must restore split view"
+        );
+        assert!(
+            rt.state.workbench.width < full_avail - 200.0,
+            "workbench width should shrink cleanly on drag-back, got {}",
+            rt.state.workbench.width
+        );
+
+        // 5. Inner file-explorer splitter resizes `explorer_width` smoothly.
+        rt.update(|s, tx| {
+            tx.instant();
+            s.workbench.active_tab_id = Some("tab:files".into());
+            s.workbench.files.explorer_open = true;
+            s.set_workbench_width(760.0);
+        });
+        rt.frame(0.0);
+        rt.frame(0.35);
+        let before_exp = rt.state.workbench.files.explorer_width;
+        let (ex, ey) = rt
+            .find("wb-files-explorer-splitter")
+            .expect("wb-files-explorer-splitter");
+        rt.pointer_down(ex, ey);
+        rt.frame(0.0);
+        rt.pointer_move(ex + 70.0, ey);
+        rt.frame(0.0);
+        rt.pointer_up(ex + 70.0, ey);
+        rt.frame(0.0);
+        assert!(
+            (rt.state.workbench.files.explorer_width - (before_exp + 70.0)).abs() < 4.0,
+            "expected explorer_width ~{}, got {}",
+            before_exp + 70.0,
+            rt.state.workbench.files.explorer_width
+        );
+
+        // 6. Window shrink / sidebar reopen clamps workbench width cleanly so center >= MAIN_MIN_W.
+        rt.update(|s, _| {
+            s.sidebar_open = false;
+            s.set_workbench_width(960.0);
+            assert!(s.workbench.width > 900.0);
+            s.toggle_sidebar();
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.state.workbench.width <= rt.state.workbench_split_max() + 0.5,
+            "reopening sidebar must re-clamp workbench width to split max"
+        );
+        rt.set_viewport((1020.0, 800.0), 2.0);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(
+            rt.state.workbench.width <= rt.state.workbench_split_max() + 0.5,
+            "shrinking window must re-clamp workbench width"
+        );
+    }
+
+    #[test]
+    fn m2_wave14_files_syntax_markdown_image_csv_selection_wrap_and_find() {
+        use crate::workspace_fs::{FileKind, WorkspaceFilesState};
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // Create an isolated fixture workspace covering Rust, JSON, TOML, Markdown (+ frontmatter),
+        // CSV (RFC-4180 quotes), SVG, and PNG.
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("pigcode_wave14_files_{nonce}"));
+        fs::create_dir_all(root.join("src")).expect("create fixture dir");
+
+        fs::write(
+            root.join("tsconfig.base.json"),
+            "{\n  \"compilerOptions\": {\n    \"strict\": true,\n    \"target\": \"ES2022\"\n  }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/main.rs"),
+            "//! Demo module\n\npub fn greet(name: &str) -> String {\n\tlet greeting = format!(\"hello {name}\");\n\tgreeting\n}\n\npub fn main() {\n\tprintln!(\"{}\", greet(\"pigcode\"));\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("README.md"),
+            "---\ntitle: Pigcode Guide\nowner: desktop\n---\n\n# Architecture\n\n```rust\npub fn run() -> usize { 42 }\n```\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("metrics.csv"),
+            "name,value,note\n\"fps, p99\",60,\"stable \"\"60Hz\"\"\"\nmemory,48,MB\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("logo.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#171717"/></svg>"##,
+        )
+        .unwrap();
+        // Minimal valid 1×1 RGBA PNG.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x50, 0x70, 0x48, 0xF8, 0x0F, 0x00, 0x03, 0x04, 0x01, 0xC0, 0x80, 0x28,
+            0x70, 0xDA, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        fs::write(root.join("pixel.png"), PNG_1X1).unwrap();
+
+        let mut state = DesktopState::default();
+        state.workbench.open = true;
+        state.workbench.width = 760.0;
+        state.workbench.rendered_width = 760.0;
+        state.workbench.active_tab_id = Some("tab:files".into());
+        state.workbench.files = WorkspaceFilesState::from_root(root.clone());
+        state.workbench.files.reveal_dir("src");
+        let diff_patch = "\
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1 +1 @@
+-old
++new
+diff --git a/logo.svg b/logo.svg
+new file mode 100644
+--- /dev/null
++++ b/logo.svg
+@@ -0,0 +1 @@
++<svg/>
+";
+        state.workbench.apply_patch_text(diff_patch, false);
+
+        // 1. Syntax highlights generated for JSON, TOML, and Rust.
+        for (path, expected_label) in [
+            ("tsconfig.base.json", "JSON"),
+            ("Cargo.toml", "TOML"),
+            ("src/main.rs", "Rust"),
+        ] {
+            state.workbench.files.ensure_loaded(path);
+            let f = state.workbench.files.loaded_file(path).expect(path);
+            assert_eq!(f.language_label, expected_label, "language label for {path}");
+            let total_spans: usize = f.line_highlights.iter().map(Vec::len).sum();
+            assert!(
+                total_spans > 0,
+                "expected syntax highlights for {path}, got 0"
+            );
+        }
+
+        // 2. CSV RFC-4180 parsing (quoted commas + escaped quotes).
+        state.workbench.files.ensure_loaded("metrics.csv");
+        let csv = state.workbench.files.loaded_file("metrics.csv").unwrap();
+        assert_eq!(csv.kind, FileKind::Csv);
+        assert_eq!(csv.csv_rows.len(), 3);
+        assert_eq!(csv.csv_rows[1][0], "fps, p99");
+        assert_eq!(csv.csv_rows[1][2], "stable \"60Hz\"");
+
+        // 3. Image & SVG detection + synchronous decode.
+        state.workbench.files.ensure_loaded("logo.svg");
+        state.workbench.files.ensure_loaded("pixel.png");
+        assert_eq!(
+            state.workbench.files.loaded_file("logo.svg").unwrap().kind,
+            FileKind::Svg
+        );
+        assert_eq!(
+            state.workbench.files.loaded_file("pixel.png").unwrap().kind,
+            FileKind::Image
+        );
+        assert!(
+            state.workbench.files.wait_image_loaded("logo.svg").is_some(),
+            "SVG should rasterize cleanly via ImageCache"
+        );
+        assert_eq!(
+            state.workbench.files.wait_image_loaded("pixel.png"),
+            Some([1, 1]),
+            "PNG should decode to 1x1 via ImageCache"
+        );
+
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(state, view, (1440.0, 920.0), env);
+        rt.frame(0.0);
+        rt.frame(0.35);
+
+        // Explorer tree shows Git status badges (`M` for src/main.rs, `A` for logo.svg).
+        assert!(rt.find("tree-git-src/main.rs").is_some());
+        assert!(rt.find("tree-git-logo.svg").is_some());
+
+        // 4. Select `src/main.rs`: code viewer mounts, line selection (L1-L4) + copy + wrap + find work!
+        rt.update(|s, _| s.workbench.files.select_file("src/main.rs"));
+        rt.frame(0.0);
+        rt.frame(0.1);
+        assert!(rt.find("wb-file-viewer-code-src/main.rs").is_some());
+        assert!(rt.find("wb-code-gutter-1").is_some());
+
+        // Select L1, Shift-select L4 -> `L1–L4` badge + exact line slice copy.
+        rt.update(|s, _| {
+            s.workbench.files.click_line_number(1, false);
+            s.workbench.files.click_line_number(4, true);
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.workbench.files.selected_line_badge().as_deref(),
+            Some("L1–L4")
+        );
+        assert!(rt.find("wb-files-line-badge").is_some());
+        let copied = rt
+            .state
+            .workbench
+            .files
+            .copy_text_for_file("src/main.rs")
+            .unwrap();
+        assert_eq!(copied.lines().count(), 4);
+        assert!(copied.contains("pub fn greet"));
+
+        // Clicking line badge clears selection.
+        let (bx, by) = rt.find("wb-files-line-badge").unwrap();
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+        assert!(rt.state.workbench.files.selected_lines.is_none());
+
+        // Word wrap button toggles cleanly.
+        let loaded_rs = rt
+            .state
+            .workbench
+            .files
+            .loaded_file("src/main.rs")
+            .unwrap()
+            .clone();
+        assert!(!rt.state.workbench.files.effective_wrap(&loaded_rs));
+        let (wx, wy) = rt.find("wb-files-wrap-btn").unwrap();
+        rt.pointer_down(wx, wy);
+        rt.pointer_up(wx, wy);
+        rt.frame(0.0);
+        assert!(rt.state.workbench.files.effective_wrap(&loaded_rs));
+
+        // ⌘F opens in-file find bar, computes matches, navigates prev/next, Esc closes it.
+        rt.update(|s, tx| {
+            let handled = ui::handle_global_shortcut(
+                s,
+                &KeyEvent {
+                    key: Key::Command('f'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+                tx,
+            );
+            assert!(handled, "⌘F should be handled while Files tab is active");
+        });
+        rt.frame(0.0);
+        assert!(rt.state.workbench.files.find_open);
+        assert!(rt.find("wb-files-find-bar").is_some());
+        rt.update(|s, _| s.workbench.files.find_query.replace_text("greet"));
+        rt.frame(0.0);
+        let matches = rt.state.workbench.files.find_matches("src/main.rs");
+        assert_eq!(matches.len(), 4, "expected 4 case-insensitive matches for 'greet'");
+        let (nx, ny) = rt.find("wb-files-find-next").unwrap();
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(0.0);
+        assert_eq!(rt.state.workbench.files.find_active_idx, 1);
+        let (px, py) = rt.find("wb-files-find-prev").unwrap();
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert_eq!(rt.state.workbench.files.find_active_idx, 0);
+        rt.update(|s, tx| {
+            assert!(ui::handle_global_shortcut(s, &key(Key::Escape), tx));
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.workbench.files.find_open);
+        // Toolbar find button also toggles find bar directly.
+        let (fbx, fby) = rt.find("wb-files-find-btn").unwrap();
+        rt.pointer_down(fbx, fby);
+        rt.pointer_up(fbx, fby);
+        rt.frame(0.0);
+        assert!(rt.state.workbench.files.find_open);
+        let (fcx, fcy) = rt.find("wb-files-find-close").unwrap();
+        rt.pointer_down(fcx, fcy);
+        rt.pointer_up(fcx, fcy);
+        rt.frame(0.0);
+        assert!(!rt.state.workbench.files.find_open);
+
+        // 5. Markdown preview: frontmatter strip + custom `code_frame` + source toggle.
+        rt.update(|s, _| {
+            s.workbench.files.markdown_preview = true;
+            s.workbench.files.select_file("README.md");
+        });
+        rt.frame(0.0);
+        assert!(rt.find("wb-file-viewer-md-README.md").is_some());
+        assert!(rt.find("wb-file-md-frontmatter").is_some());
+        assert!(rt.find("code-copy-wb-md-body-README.md:0").is_some());
+        assert!(rt.find("code-wrap-wb-md-body-README.md:0").is_some());
+        let (mx, my) = rt.find("wb-files-md-mode").unwrap();
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.0);
+        assert!(rt.find("wb-file-viewer-code-README.md").is_some());
+
+        // 6. CSV table preview + source toggle.
+        rt.update(|s, _| {
+            s.workbench.files.markdown_preview = true;
+            s.workbench.files.select_file("metrics.csv");
+        });
+        rt.frame(0.0);
+        assert!(rt.find("wb-file-viewer-csv-metrics.csv").is_some());
+        assert!(rt.find("wb-csv-table").is_some());
+
+        // 7. Image & SVG preview (`Stage` + `preview-controls`) + SVG source toggle.
+        rt.update(|s, _| {
+            s.workbench.files.markdown_preview = true;
+            s.workbench.files.select_file("logo.svg");
+        });
+        rt.frame(0.0);
+        assert!(rt.find("wb-file-viewer-image-logo.svg").is_some());
+        assert!(rt.find("preview-controls").is_some());
+        let (sx, sy) = rt.find("wb-files-md-mode").unwrap();
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert!(rt.find("wb-file-viewer-code-logo.svg").is_some());
+
+        rt.update(|s, _| s.workbench.files.select_file("pixel.png"));
+        rt.frame(0.0);
+        assert!(rt.find("wb-file-viewer-image-pixel.png").is_some());
+        assert!(rt.find("preview-controls").is_some());
+
+        drop(fs::remove_dir_all(&root));
     }
 }
