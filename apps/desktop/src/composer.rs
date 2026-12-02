@@ -24,7 +24,15 @@ pub struct CandidateItem {
     pub label: String,
     pub insert_text: String,
     pub description: String,
+    pub badge: Option<String>,
     pub kind: TriggerKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadMentionRef {
+    pub id: String,
+    pub title: String,
+    pub project_id: String,
 }
 
 struct StaticCandidate {
@@ -32,6 +40,7 @@ struct StaticCandidate {
     label: &'static str,
     insert_text: &'static str,
     description: &'static str,
+    badge: Option<&'static str>,
     kind: TriggerKind,
 }
 
@@ -42,6 +51,7 @@ impl StaticCandidate {
             label: self.label.to_owned(),
             insert_text: self.insert_text.to_owned(),
             description: self.description.to_owned(),
+            badge: self.badge.map(str::to_owned),
             kind: self.kind,
         }
     }
@@ -53,6 +63,7 @@ const FILE_CANDIDATES: &[StaticCandidate] = &[
         label: "@crates/pigcode-host/src/lib.rs",
         insert_text: "@pigcode-host/lib.rs",
         description: "无界面宿主内核",
+        badge: Some("文件"),
         kind: TriggerKind::Mention,
     },
     StaticCandidate {
@@ -60,6 +71,7 @@ const FILE_CANDIDATES: &[StaticCandidate] = &[
         label: "@crates/pigcode-terminal/src/lib.rs",
         insert_text: "@pigcode-terminal/lib.rs",
         description: "PTY 与 alacritty_terminal 网格引擎",
+        badge: Some("文件"),
         kind: TriggerKind::Mention,
     },
     StaticCandidate {
@@ -67,6 +79,7 @@ const FILE_CANDIDATES: &[StaticCandidate] = &[
         label: "@apps/desktop/src/composer.rs",
         insert_text: "@desktop/composer.rs",
         description: "中文 IME 与 Composer 交互",
+        badge: Some("文件"),
         kind: TriggerKind::Mention,
     },
     StaticCandidate {
@@ -74,6 +87,7 @@ const FILE_CANDIDATES: &[StaticCandidate] = &[
         label: "@apps/desktop/src/terminal_view.rs",
         insert_text: "@desktop/terminal_view.rs",
         description: "Rune GridRow 终端渲染器",
+        badge: Some("文件"),
         kind: TriggerKind::Mention,
     },
     StaticCandidate {
@@ -81,40 +95,82 @@ const FILE_CANDIDATES: &[StaticCandidate] = &[
         label: "@Cargo.toml",
         insert_text: "@Cargo.toml",
         description: "Workspace 根配置与 Rune Patch 锁定",
+        badge: Some("文件"),
         kind: TriggerKind::Mention,
     },
 ];
 
 const COMMAND_CANDIDATES: &[StaticCandidate] = &[
     StaticCandidate {
-        id: "cmd:review",
-        label: "/review",
-        insert_text: "/review ",
-        description: "审阅当前分支代码变更",
-        kind: TriggerKind::Command,
-    },
-    StaticCandidate {
         id: "cmd:plan",
         label: "/plan",
         insert_text: "/plan ",
-        description: "切换计划模式并拆解实现步骤",
+        description: "切换计划模式，或在后方输入任务以计划模式执行",
+        badge: Some("命令"),
         kind: TriggerKind::Command,
     },
     StaticCandidate {
         id: "cmd:checkpoint",
         label: "/checkpoint",
         insert_text: "/checkpoint ",
-        description: "创建或恢复工作区检查点",
+        description: "创建工作区检查点（可附带标签）",
+        badge: Some("命令"),
+        kind: TriggerKind::Command,
+    },
+    StaticCandidate {
+        id: "cmd:diff",
+        label: "/diff",
+        insert_text: "/diff",
+        description: "打开右侧工作台「改动」标签页审查代码变更",
+        badge: Some("命令"),
+        kind: TriggerKind::Command,
+    },
+    StaticCandidate {
+        id: "cmd:files",
+        label: "/files",
+        insert_text: "/files",
+        description: "打开右侧工作台「文件」标签页浏览工作区",
+        badge: Some("命令"),
+        kind: TriggerKind::Command,
+    },
+    StaticCandidate {
+        id: "cmd:terminal",
+        label: "/terminal",
+        insert_text: "/terminal",
+        description: "打开新的嵌入式 PTY 终端标签页",
+        badge: Some("命令"),
+        kind: TriggerKind::Command,
+    },
+    StaticCandidate {
+        id: "cmd:review",
+        label: "/review",
+        insert_text: "/review ",
+        description: "审阅当前会话或分支的代码变更",
+        badge: Some("命令"),
         kind: TriggerKind::Command,
     },
     StaticCandidate {
         id: "cmd:clear",
         label: "/clear",
         insert_text: "/clear",
-        description: "清空当前演示消息记录",
+        description: "开启新会话或清空当前演示消息",
+        badge: Some("命令"),
         kind: TriggerKind::Command,
     },
 ];
+
+/// Parses a built-in leading `/` slash command into `(command_lowercase, trimmed_args)`.
+#[must_use]
+pub fn parse_slash_command(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let cmd = parts.next()?.to_ascii_lowercase();
+    let args = parts.next().map(str::trim).unwrap_or_default().to_owned();
+    Some((cmd, args))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentMessage {
@@ -134,6 +190,8 @@ pub struct ComposerState {
     pub blocked_during_preedit: usize,
     /// Dynamic `@` mention candidates synced from the active workspace's real file index.
     pub workspace_files: Vec<String>,
+    /// Dynamic `@` mention candidates for recent sibling threads in the active project.
+    pub project_threads: Vec<ThreadMentionRef>,
     /// Sticky multiline expansion matching `pigcode-electron/packages/ui-composer/src/composer-layout.ts`:
     /// once content wraps to 2+ lines or contains a newline/pill, stays expanded until emptied.
     pub wrapped: bool,
@@ -159,6 +217,7 @@ impl Default for ComposerState {
             submit_count: 0,
             blocked_during_preedit: 0,
             workspace_files: Vec::new(),
+            project_threads: Vec::new(),
             wrapped: false,
             last_box_width: 580.0,
         }
@@ -287,30 +346,51 @@ impl ComposerState {
         let q = trigger.query.to_lowercase();
         match trigger.kind {
             TriggerKind::Mention => {
-                if !self.workspace_files.is_empty() {
-                    return self
-                        .workspace_files
+                let mut out: Vec<CandidateItem> = if !self.workspace_files.is_empty() {
+                    self.workspace_files
                         .iter()
                         .filter(|p| q.is_empty() || p.to_lowercase().contains(&q))
-                        .take(30)
+                        .take(24)
                         .map(|path| CandidateItem {
                             id: format!("file:{path}"),
                             label: format!("@{path}"),
                             insert_text: format!("@{path}"),
                             description: "工作区文件".into(),
+                            badge: Some("文件".into()),
                             kind: TriggerKind::Mention,
                         })
-                        .collect();
-                }
-                FILE_CANDIDATES
+                        .collect()
+                } else {
+                    FILE_CANDIDATES
+                        .iter()
+                        .filter(|item| {
+                            q.is_empty()
+                                || item.label.to_lowercase().contains(&q)
+                                || item.description.to_lowercase().contains(&q)
+                        })
+                        .map(StaticCandidate::to_item)
+                        .collect()
+                };
+                for th in self
+                    .project_threads
                     .iter()
-                    .filter(|item| {
+                    .filter(|th| {
                         q.is_empty()
-                            || item.label.to_lowercase().contains(&q)
-                            || item.description.to_lowercase().contains(&q)
+                            || th.title.to_lowercase().contains(&q)
+                            || th.id.to_lowercase().contains(&q)
                     })
-                    .map(StaticCandidate::to_item)
-                    .collect()
+                    .take(8)
+                {
+                    out.push(CandidateItem {
+                        id: format!("thread:{}", th.id),
+                        label: format!("@{}", th.title),
+                        insert_text: format!("@{}", th.title),
+                        description: "引用会话".into(),
+                        badge: Some("会话".into()),
+                        kind: TriggerKind::Mention,
+                    });
+                }
+                out
             }
             TriggerKind::Command => COMMAND_CANDIDATES
                 .iter()
@@ -345,38 +425,36 @@ impl ComposerState {
     }
 
     pub fn apply_candidate(&mut self, id: &str) -> bool {
-        let Some(trigger) = self.active_trigger() else {
-            return false;
-        };
-        let candidates = self.filtered_candidates();
-        let Some(item) = candidates.into_iter().find(|c| c.id == id) else {
-            return false;
-        };
+        self.apply_candidate_detail(id).is_some()
+    }
 
-        match item.kind {
+    pub fn apply_candidate_detail(&mut self, id: &str) -> Option<CandidateItem> {
+        let trigger = self.active_trigger()?;
+        let candidates = self.filtered_candidates();
+        let item = candidates.into_iter().find(|c| c.id == id)?;
+
+        let dismiss_at = match item.kind {
             TriggerKind::Mention => {
                 self.edit
                     .replace_with_pill(trigger.range, &item.id, &item.insert_text);
                 self.edit.insert(" ");
                 self.push_log(format!("插入文件引用 Pill：{}", item.insert_text));
+                None
             }
             TriggerKind::Command => {
-                if item.id == "cmd:clear" {
-                    self.messages.clear();
-                    self.edit.clear();
-                    self.push_log("执行命令 /clear：已清空消息列表");
-                } else {
-                    self.edit
-                        .set_selection(trigger.range.start, trigger.range.end);
-                    self.edit.insert(&item.insert_text);
-                    self.push_log(format!("选择命令：{}", item.label));
-                }
+                self.edit
+                    .set_selection(trigger.range.start, trigger.range.end);
+                self.edit.insert(&item.insert_text);
+                self.push_log(format!("选择命令：{}", item.label));
+                // Zero-arg slash commands (no trailing space) would otherwise keep `active_trigger()`
+                // active at `trigger.range.start`, trapping subsequent Enter presses in the popup.
+                (!item.insert_text.ends_with(' ')).then_some(trigger.range.start)
             }
-        }
+        };
         self.popup_active = 0;
-        self.popup_dismissed_at = None;
+        self.popup_dismissed_at = dismiss_at;
         self.sync_wrap_state();
-        true
+        Some(item)
     }
 
     pub fn submit(&mut self) -> bool {

@@ -503,6 +503,14 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.app_menu.submenu = None;
             return true;
         }
+        if state.workbench.files.pending_close_dirty_tab.is_some() {
+            state.workbench.files.pending_close_dirty_tab = None;
+            return true;
+        }
+        if state.workbench.diff_base_picker_open {
+            state.workbench.diff_base_picker_open = false;
+            return true;
+        }
         if state.workbench.open && state.workbench.files.find_open {
             state.workbench.files.close_find();
             return true;
@@ -577,6 +585,17 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             ('n', false) => {
                 state.open_new_thread(tx);
                 return true;
+            }
+            ('s', false) => {
+                if state.nav == PrimaryNav::Home
+                    && state.workbench.open
+                    && state.active_workbench_file_path().is_some_and(|p| {
+                        state.workbench.files.is_editing(&p) || state.workbench.files.is_dirty(&p)
+                    })
+                {
+                    let _ = state.save_active_file_draft();
+                    return true;
+                }
             }
             ('f', false) => {
                 if state.nav == PrimaryNav::Home

@@ -14,24 +14,28 @@
 //! - Live Diff tab (`rune_kit::diff::DiffView` Unified/Split + git refresh) & Checkpoints with
 //!   two-step restore confirmation.
 
-use rune::{Anim, Color, El, Icon, ScrollSpec, Tx, col, el, hairline, icon, row, text};
+#[cfg(all(target_os = "macos", not(test)))]
+use std::process::Command;
+
+use rune::{Anim, Color, El, Icon, ScrollSpec, Transition, Tx, col, el, hairline, icon, row, text};
 use rune_kit::diff::{DiffMode, DiffView};
-use rune_kit::TextInput;
+use rune_kit::{Placement, TextInput, popover, scrim};
 
 use crate::state::{
-    CheckpointItem, CheckpointPhase, DesktopState, WorkbenchDiffScope, WorkbenchTab,
-    WorkbenchTabKind,
+    CheckpointItem, CheckpointPhase, DesktopState, LocalPreviewProbeStatus, WorkbenchDiffScope,
+    WorkbenchTab, WorkbenchTabKind, normalize_checkpoint_label,
 };
 use crate::terminal_view::{TerminalSurfaceKeys, build_terminal_surface_with_keys};
 use crate::ui::file_viewer;
 use crate::ui::icons;
 use crate::ui::theme::PigcodeTheme;
 
-pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<El>) -> El {
+pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let tab_bar = build_workbench_tab_bar(state, t);
-    let content = build_active_tab_content(state, t);
+    let dirty_guard = build_dirty_close_guard(state, t);
+    let content = build_active_tab_content(state, t, layer);
 
-    col()
+    let mut root = col()
         .key("right-workbench")
         .w_full()
         .h_full()
@@ -44,8 +48,84 @@ pub fn build_workbench(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<
             }
         })
         .child(tab_bar)
-        .child(hairline(t.hairline).w_full())
-        .child(content)
+        .child(hairline(t.hairline).w_full());
+    if let Some(guard) = dirty_guard {
+        root = root.child(guard).child(hairline(t.hairline).w_full());
+    }
+    root.child(content)
+}
+
+fn build_dirty_close_guard(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
+    let tab_id = state.workbench.files.pending_close_dirty_tab.as_deref()?;
+    let dirty_path = state.dirty_path_for_workbench_tab(tab_id)?;
+    let title = dirty_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&dirty_path)
+        .to_owned();
+    Some(
+        row()
+            .key("wb-dirty-close-guard")
+            .w_full()
+            .px(12.0)
+            .py(7.0)
+            .gap(8.0)
+            .center_y()
+            .fill(t.field_bg)
+            .transition(Transition::none())
+            .instant_changes()
+            .child(
+                text(format!("「{title}」有未保存修改"))
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(
+                el().key("wb-dirty-save-close")
+                    .role("button")
+                    .h(24.0)
+                    .px(9.0)
+                    .radius(5.0)
+                    .center()
+                    .fill(t.text_primary)
+                    .cursor(t.interactive_cursor())
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .on_press(|s: &mut DesktopState| s.confirm_save_and_close_dirty_tab())
+                    .child(text("保存并关闭").font(t.ty_small).color(t.content_bg)),
+            )
+            .child(
+                el().key("wb-dirty-discard-close")
+                    .role("button")
+                    .h(24.0)
+                    .px(9.0)
+                    .radius(5.0)
+                    .center()
+                    .border(0.5, t.control_border)
+                    .cursor(t.interactive_cursor())
+                    .hover(t.hover)
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .on_press(|s: &mut DesktopState| s.confirm_discard_and_close_dirty_tab())
+                    .child(text("放弃并关闭").font(t.ty_small).color(t.danger)),
+            )
+            .child(
+                el().key("wb-dirty-cancel-close")
+                    .role("button")
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(5.0)
+                    .center()
+                    .cursor(t.interactive_cursor())
+                    .hover(t.hover)
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .on_press(|s: &mut DesktopState| {
+                        s.workbench.files.pending_close_dirty_tab = None;
+                    })
+                    .child(text("取消").font(t.ty_small).color(t.text_secondary)),
+            ),
+    )
 }
 
 fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
@@ -55,7 +135,8 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
 
     for tab in &state.workbench.tabs {
         let active = active_id == Some(tab.id.as_str());
-        tab_list = tab_list.child(build_panel_tab_pill(tab, active, t));
+        let dirty = state.dirty_path_for_workbench_tab(&tab.id).is_some();
+        tab_list = tab_list.child(build_panel_tab_pill(tab, active, dirty, t));
     }
 
     // `workbench-tab-strip` shrinks on overflow and scrolls horizontally, but NEVER grows to
@@ -169,7 +250,7 @@ fn build_workbench_tab_bar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(trailing_controls)
 }
 
-fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, t: &PigcodeTheme) -> El {
+fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, dirty: bool, t: &PigcodeTheme) -> El {
     let glyph = tab_icon(&tab.kind);
     let select_id = tab.id.clone();
     let pin_id = tab.id.clone();
@@ -211,7 +292,7 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, t: &PigcodeTheme) -> E
         })
         .on_double_press(move |s: &mut DesktopState| s.workbench.promote_preview(&pin_id))
         .on_middle_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-            s.workbench.close_tab(&mid_id);
+            s.request_close_workbench_tab(&mid_id);
         })
         .child(icon(glyph, 13.0).color(icon_color))
         .child(
@@ -229,6 +310,16 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, t: &PigcodeTheme) -> E
                 .min_w(0.0),
         );
 
+    if dirty {
+        pill = pill.child(
+            el().key(format!("wb-tab-dirty-{}", tab.id))
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(t.text_primary)
+                .a11y_hidden(),
+        );
+    }
+
     if let Some(badge) = &tab.badge {
         pill = pill.child(text(badge.clone()).font(t.ty_small).color(t.text_muted));
     }
@@ -244,7 +335,7 @@ fn build_panel_tab_pill(tab: &WorkbenchTab, active: bool, t: &PigcodeTheme) -> E
             .hover(t.hover)
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
             .press_motion(Anim::INSTANT, Anim::INSTANT)
-            .on_press(move |s: &mut DesktopState| s.workbench.close_tab(&close_id))
+            .on_press(move |s: &mut DesktopState| s.request_close_workbench_tab(&close_id))
             .child(icon(&icons::CLOSE, 9.5).color(t.text_muted));
         if !active {
             close_btn = close_btn.group_opacity(0.0, 1.0);
@@ -271,7 +362,7 @@ fn tab_icon(kind: &WorkbenchTabKind) -> &'static Icon {
     }
 }
 
-fn build_active_tab_content(state: &DesktopState, t: &PigcodeTheme) -> El {
+fn build_active_tab_content(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let Some(active) = state.workbench.active_tab() else {
         return build_new_tab_home(state, t);
     };
@@ -279,7 +370,7 @@ fn build_active_tab_content(state: &DesktopState, t: &PigcodeTheme) -> El {
     match &active.kind {
         WorkbenchTabKind::NewTab => build_new_tab_home(state, t),
         WorkbenchTabKind::Files => file_viewer::build_files_tab_body(state, t),
-        WorkbenchTabKind::Diff => build_diff_tab_body(state, t),
+        WorkbenchTabKind::Diff => build_diff_tab_body(state, t, layer),
         WorkbenchTabKind::FilePreview(path) => {
             file_viewer::build_standalone_file_tab_body(path, state, t)
         }
@@ -353,6 +444,7 @@ fn submit_new_tab_query(s: &mut DesktopState) {
             closable: true,
             preview: false,
         });
+        s.probe_local_preview_url();
         return;
     }
     s.workbench.files.ensure_search_index();
@@ -447,6 +539,7 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
                         closable: true,
                         preview: false,
                     });
+                    s.probe_local_preview_url();
                 })
                 .child(icon(&icons::GLOBE, 14.0).color(t.text_secondary))
                 .child(
@@ -591,6 +684,7 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
                     closable: true,
                     preview: false,
                 });
+                s.probe_local_preview_url();
             },
         ),
     ];
@@ -750,13 +844,16 @@ fn new_tab_surface_card(
 // Diff Tab
 // ============================================================================
 
-fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
+fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let is_split = state.workbench.diff_state.mode() == DiffMode::Split;
+    let is_wrapped = state.workbench.diff_state.wrap();
     let file_count = state.workbench.diff_file_count;
     let scope = state.workbench.diff_scope;
+    let has_checkpoints = !state.workbench.checkpoints.is_empty();
+    let base_cp_id = state.workbench.diff_base_checkpoint_id.as_deref();
 
     let scope_btn = |key: &'static str, label: &'static str, target: WorkbenchDiffScope| {
-        let active = scope == target;
+        let active = scope == target && base_cp_id.is_none();
         let mut btn = el()
             .key(key)
             .role("button")
@@ -807,19 +904,116 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
             WorkbenchDiffScope::Workspace,
         ));
 
-    let summary_bar = row()
+    let mut summary_bar = row()
         .key("wb-diff-summary")
         .w_full()
         .h(34.0)
-        .px(12.0)
-        .gap(8.0)
+        .px(10.0)
+        .gap(6.0)
         .center_y()
-        .child(scope_toggle)
+        .instant_changes()
+        .child(scope_toggle);
+
+    if has_checkpoints {
+        let picker_open = state.workbench.diff_base_picker_open;
+        let active_label = if let Some(cp_id) = base_cp_id {
+            state
+                .workbench
+                .checkpoints
+                .iter()
+                .find(|c| c.id == cp_id)
+                .map(|c| {
+                    let lbl = normalize_checkpoint_label(c.phase, c.label.as_deref())
+                        .unwrap_or_else(|| c.phase.label().to_owned());
+                    format!("基线：{lbl}")
+                })
+                .unwrap_or_else(|| "基线：检查点".into())
+        } else if scope == WorkbenchDiffScope::Workspace {
+            "工作区 (HEAD)".into()
+        } else {
+            "默认基线".into()
+        };
+        let mut picker_btn = row()
+            .key("wb-diff-base-picker")
+            .role("button")
+            .label("选择 Diff 对比基线")
+            .help("选择 Diff 对比基线")
+            .h(22.0)
+            .max_w(160.0)
+            .px(7.0)
+            .gap(4.0)
+            .center_y()
+            .radius(5.0)
+            .border(0.5, t.control_border)
+            .fill(if picker_open || base_cp_id.is_some() {
+                t.surface_active
+            } else {
+                Color::TRANSPARENT
+            })
+            .cursor(t.interactive_cursor())
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(|s: &mut DesktopState| {
+                s.workbench.diff_base_picker_open = !s.workbench.diff_base_picker_open;
+            })
+            .child(
+                text(active_label)
+                    .font(t.ty_small)
+                    .color(t.text_primary)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(icon(&icons::CHEVRON_DOWN, 10.5).color(t.text_muted));
+        if !picker_open && base_cp_id.is_none() {
+            picker_btn = picker_btn.hover(t.hover);
+        }
+        summary_bar = summary_bar.child(picker_btn);
+
+        if picker_open {
+            mount_diff_baseline_popover(state, t, layer);
+        }
+    }
+
+    let mut wrap_btn = el()
+        .key("wb-diff-wrap-toggle")
+        .role("button")
+        .label(if is_wrapped {
+            "取消 Diff 自动换行"
+        } else {
+            "开启 Diff 自动换行"
+        })
+        .help(if is_wrapped { "取消自动换行" } else { "自动换行" })
+        .size(22.0, 22.0)
+        .radius(5.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .fill(if is_wrapped {
+            t.surface_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| {
+            let next = !s.workbench.diff_state.wrap();
+            s.workbench.diff_state.set_wrap(next);
+        })
+        .child(icon(&icons::WRAP_TEXT, 12.0).color(if is_wrapped {
+            t.text_primary
+        } else {
+            t.text_muted
+        }));
+    if !is_wrapped {
+        wrap_btn = wrap_btn.hover(t.hover);
+    }
+
+    summary_bar = summary_bar
         .child(
             text(format!("{file_count} 文件"))
                 .font(t.ty_caption)
                 .color(t.text_secondary)
                 .grow(1.0)
+                .shrink()
+                .min_w(0.0)
                 .truncate(),
         )
         .child(
@@ -833,6 +1027,39 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .color(t.danger),
         )
         .child(
+            el().key("wb-diff-prev-hunk")
+                .role("button")
+                .label("上一处改动")
+                .help("上一处改动")
+                .size(22.0, 22.0)
+                .radius(5.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                    let _ = s.workbench.diff_state.next_hunk(false, tx);
+                })
+                .child(icon(&icons::ARROW_UP, 11.5).color(t.text_muted)),
+        )
+        .child(
+            el().key("wb-diff-next-hunk")
+                .role("button")
+                .label("下一处改动")
+                .help("下一处改动")
+                .size(22.0, 22.0)
+                .radius(5.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                    let _ = s.workbench.diff_state.next_hunk(true, tx);
+                })
+                .child(icon(&icons::ARROW_DOWN, 11.5).color(t.text_muted)),
+        )
+        .child(wrap_btn)
+        .child(
             el().key("wb-diff-refresh")
                 .role("button")
                 .label("刷新改动")
@@ -842,6 +1069,7 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .center()
                 .cursor(t.interactive_cursor())
                 .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(|s: &mut DesktopState| s.refresh_active_diff())
                 .child(icon(&icons::REFRESH, 12.0).color(t.text_muted)),
         )
@@ -855,6 +1083,7 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .cursor(t.interactive_cursor())
                 .border(0.5, t.control_border)
                 .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(|s: &mut DesktopState| {
                     let next = if s.workbench.diff_state.mode() == DiffMode::Unified {
                         DiffMode::Split
@@ -907,7 +1136,8 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
             |s| &mut s.workbench.diff_state,
         )
         .key("wb-diff-view")
-        .code_font(t.ty_mono)
+        .code_font(t.ty_cv_mono)
+        .syntax_theme(t.syntax_theme())
         .build(state, &diff_kit);
         el().w_full().grow(1.0).shrink().min_h(0.0).child(diff_view)
     };
@@ -921,6 +1151,128 @@ fn build_diff_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(summary_bar)
         .child(hairline(t.hairline).w_full())
         .child(body)
+}
+
+fn mount_diff_baseline_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    let base_cp_id = state.workbench.diff_base_checkpoint_id.as_deref();
+    let scope = state.workbench.diff_scope;
+
+    let option_row = |key: String, title: String, subtitle: Option<String>, selected: bool| {
+        let mut r = row()
+            .key(key)
+            .role("menuitem")
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .cursor(t.interactive_cursor())
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .fill(if selected {
+                t.surface_active
+            } else {
+                Color::TRANSPARENT
+            });
+        if !selected {
+            r = r.hover(t.hover);
+        }
+        let mut col_text = col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(1.0)
+            .child(
+                text(title)
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .truncate(),
+            );
+        if let Some(sub) = subtitle {
+            col_text = col_text.child(text(sub).font(t.ty_small).color(t.text_muted).truncate());
+        }
+        r = r.child(col_text);
+        if selected {
+            r = r.child(icon(&icons::CHECK, 12.0).color(t.text_primary));
+        }
+        r
+    };
+
+    let mut list = col()
+        .w_full()
+        .max_h(260.0)
+        .gap(2.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            option_row(
+                "wb-diff-base-opt-session".into(),
+                "默认（当前会话）".into(),
+                Some("对比当前会话基线到最新改动".into()),
+                base_cp_id.is_none() && scope == WorkbenchDiffScope::Session,
+            )
+            .on_press(|s: &mut DesktopState| {
+                s.select_diff_baseline_checkpoint(None, WorkbenchDiffScope::Session);
+            }),
+        )
+        .child(
+            option_row(
+                "wb-diff-base-opt-workspace".into(),
+                "工作区 (HEAD)".into(),
+                Some("对比 Git HEAD 与当前工作树".into()),
+                base_cp_id.is_none() && scope == WorkbenchDiffScope::Workspace,
+            )
+            .on_press(|s: &mut DesktopState| {
+                s.select_diff_baseline_checkpoint(None, WorkbenchDiffScope::Workspace);
+            }),
+        );
+
+    if !state.workbench.checkpoints.is_empty() {
+        list = list.child(el().py(3.0).child(hairline(t.hairline).w_full()));
+        for cp in &state.workbench.checkpoints {
+            let cp_id = cp.id.clone();
+            let display = normalize_checkpoint_label(cp.phase, cp.label.as_deref())
+                .unwrap_or_else(|| cp.phase.label().to_owned());
+            let title = format!("[{}] {}", cp.phase.label(), display);
+            let selected = base_cp_id == Some(cp.id.as_str());
+            list = list.child(
+                option_row(
+                    format!("wb-diff-base-opt-{}", cp.id),
+                    title,
+                    Some(cp.created_at.clone()),
+                    selected,
+                )
+                .on_press(move |s: &mut DesktopState| {
+                    s.select_diff_baseline_checkpoint(
+                        Some(cp_id.clone()),
+                        WorkbenchDiffScope::Session,
+                    );
+                }),
+            );
+        }
+    }
+
+    let card = col()
+        .key("wb-diff-base-popover")
+        .w(272.0)
+        .padding(6.0)
+        .radius(10.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.control_border)
+        .box_shadow(t.overlay_shadow_key)
+        .child(list);
+
+    layer.push(scrim("wb-diff-base-scrim", |s: &mut DesktopState| {
+        s.workbench.diff_base_picker_open = false;
+    }));
+    layer.push(popover::anchored(
+        &t.kit,
+        card,
+        "wb-diff-base-picker",
+        Placement::BottomStart,
+        6.0,
+    ));
 }
 
 // ============================================================================
@@ -968,54 +1320,343 @@ fn build_terminal_tab_body(seq: usize, state: &DesktopState, t: &PigcodeTheme) -
 // ============================================================================
 
 fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let url = if state.workbench.browser_url_edit.text.trim().is_empty() {
-        "http://localhost:3000"
+    let raw_url = state.workbench.browser_url_edit.text.trim();
+    let display_url = if raw_url.is_empty() {
+        "http://localhost:3000".to_owned()
     } else {
-        state.workbench.browser_url_edit.text.trim()
+        normalize_browser_url(raw_url)
     };
+    let copy_url = display_url.clone();
+    let open_url = display_url.clone();
+    let probe = &state.workbench.browser_probe_snapshot;
+
+    let url_bar = row()
+        .key("wb-browser-toolbar")
+        .w_full()
+        .h(38.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h(26.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .fill(t.field_bg)
+                .border(0.5, t.control_border)
+                .child(icon(&icons::GLOBE, 13.0).color(t.text_muted))
+                .child(
+                    el().grow(1.0).shrink().min_w(0.0).child(
+                        TextInput::new(&state.workbench.browser_url_edit)
+                            .plain()
+                            .label("本地开发预览地址")
+                            .placeholder("http://localhost:3000")
+                            .width(None)
+                            .on_edit(|s: &mut DesktopState| &mut s.workbench.browser_url_edit)
+                            .on_submit(|s: &mut DesktopState, _tx: &mut Tx| {
+                                s.probe_local_preview_url();
+                            })
+                            .build(&t.kit)
+                            .key("wb-browser-url-input"),
+                    ),
+                ),
+        )
+        .child(
+            el().key("wb-browser-probe-btn")
+                .role("button")
+                .label("检测服务状态")
+                .help("检测服务状态")
+                .size(24.0, 24.0)
+                .radius(5.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(|s: &mut DesktopState| s.probe_local_preview_url())
+                .child(icon(&icons::REFRESH, 12.5).color(t.text_secondary)),
+        )
+        .child(
+            el().key("wb-browser-copy-url-btn")
+                .role("button")
+                .label("复制地址")
+                .help("复制地址")
+                .size(24.0, 24.0)
+                .radius(5.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    tx.copy(&copy_url);
+                    s.mark_copied("wb-browser-url", "已复制预览地址");
+                })
+                .child(icon(&icons::COPY, 12.5).color(t.text_secondary)),
+        )
+        .child(
+            row()
+                .key("wb-browser-open-external")
+                .role("button")
+                .label("在系统浏览器中打开")
+                .help("在系统浏览器中打开")
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .border(0.5, t.control_border)
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(move |s: &mut DesktopState| {
+                    if !crate::state_sync::is_safe_preview_url(&open_url) {
+                        s.show_toast("预览地址无效，仅支持 http:// 或 https://");
+                        return;
+                    }
+                    #[cfg(all(target_os = "macos", not(test)))]
+                    {
+                        drop(Command::new("open").arg(&open_url).spawn());
+                    }
+                    s.show_toast("已在系统浏览器打开预览地址");
+                })
+                .child(icon(&icons::EXTERNAL_LINK, 11.5).color(t.text_secondary))
+                .child(
+                    text("浏览器打开")
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .single_line(),
+                ),
+        );
+
+    let mut port_chips = row()
+        .key("wb-browser-port-chips")
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(6.0)
+        .center_y()
+        .scroll_x();
+    for port in [3000u16, 5173, 8080, 4000] {
+        let chip_url = format!("http://localhost:{port}");
+        let active = display_url.trim_end_matches('/') == chip_url;
+        let click_url = chip_url.clone();
+        let mut chip = el()
+            .key(format!("wb-browser-port-{port}"))
+            .role("button")
+            .h(22.0)
+            .px(8.0)
+            .radius(5.0)
+            .center()
+            .border(0.5, t.hairline)
+            .fill(if active {
+                t.surface_active
+            } else {
+                Color::TRANSPARENT
+            })
+            .cursor(t.interactive_cursor())
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(move |s: &mut DesktopState| {
+                s.workbench.browser_url_edit.replace_text(&click_url);
+                s.probe_local_preview_url();
+            })
+            .child(
+                text(format!("localhost:{port}"))
+                    .font(t.ty_small)
+                    .color(if active {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .single_line(),
+            );
+        if !active {
+            chip = chip.hover(t.hover);
+        }
+        port_chips = port_chips.child(chip);
+    }
+
+    let status_card = match probe {
+        LocalPreviewProbeStatus::Online {
+            status_code,
+            latency_ms,
+            title,
+        } => {
+            let code_desc = status_code
+                .map(|c| format!("HTTP {c}"))
+                .unwrap_or_else(|| "TCP 已连通".into());
+            let open_ext_url = display_url.clone();
+            let mut card = col()
+                .key("wb-browser-status-card")
+                .w_full()
+                .max_w(420.0)
+                .padding(16.0)
+                .gap(10.0)
+                .radius(10.0)
+                .border(0.5, t.hairline)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(el().size(7.0, 7.0).radius(3.5).fill(t.success))
+                        .child(
+                            text(format!("监听中 · {code_desc} · {latency_ms}ms"))
+                                .font(t.ty_ui_medium)
+                                .color(t.text_primary),
+                        ),
+                )
+                .child(
+                    text(display_url)
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .truncate(),
+                );
+            if let Some(page_title) = title {
+                card = card.child(
+                    text(page_title.clone())
+                        .font(t.ty_caption)
+                        .color(t.text_secondary)
+                        .wrap(),
+                );
+            }
+            card.child(
+                row().gap(8.0).pt(4.0).child(
+                    row()
+                        .role("button")
+                        .h(28.0)
+                        .px(12.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(t.text_primary)
+                        .cursor(t.interactive_cursor())
+                        .on_press(move |s: &mut DesktopState| {
+                            if !crate::state_sync::is_safe_preview_url(&open_ext_url) {
+                                s.show_toast("预览地址无效，仅支持 http:// 或 https://");
+                                return;
+                            }
+                            #[cfg(all(target_os = "macos", not(test)))]
+                            {
+                                drop(Command::new("open").arg(&open_ext_url).spawn());
+                            }
+                            s.show_toast("已在系统浏览器打开预览地址");
+                        })
+                        .child(icon(&icons::EXTERNAL_LINK, 12.5).color(t.content_bg))
+                        .child(
+                            text("在系统浏览器中打开")
+                                .font(t.ty_caption)
+                                .color(t.content_bg),
+                        ),
+                ),
+            )
+        }
+        LocalPreviewProbeStatus::Checking => col()
+            .key("wb-browser-status-card")
+            .w_full()
+            .max_w(420.0)
+            .padding(16.0)
+            .gap(8.0)
+            .radius(10.0)
+            .border(0.5, t.hairline)
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(&icons::REFRESH, 14.0).color(t.text_muted))
+                    .child(
+                        text("正在检测本地服务…")
+                            .font(t.ty_ui)
+                            .color(t.text_secondary),
+                    ),
+            )
+            .child(text(display_url).font(t.ty_caption).color(t.text_muted)),
+        LocalPreviewProbeStatus::Idle | LocalPreviewProbeStatus::Offline { .. } => {
+            let subtitle = match probe {
+                LocalPreviewProbeStatus::Offline { reason } => reason.clone(),
+                _ => "输入本地开发服务地址按回车检测，或点击上方常用端口快速探测".into(),
+            };
+            col()
+                .key("wb-browser-status-card")
+                .w_full()
+                .max_w(420.0)
+                .padding(16.0)
+                .gap(10.0)
+                .radius(10.0)
+                .border(0.5, t.hairline)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(icon(&icons::GLOBE, 15.0).color(t.text_muted))
+                        .child(
+                            text(if matches!(probe, LocalPreviewProbeStatus::Offline { .. }) {
+                                "未检测到服务监听"
+                            } else {
+                                "本地开发预览"
+                            })
+                            .font(t.ty_ui_medium)
+                            .color(t.text_primary),
+                        ),
+                )
+                .child(
+                    text(subtitle)
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .pt(4.0)
+                        .child(
+                            row()
+                                .key("wb-browser-start-terminal")
+                                .role("button")
+                                .h(28.0)
+                                .px(11.0)
+                                .gap(6.0)
+                                .center_y()
+                                .radius(6.0)
+                                .border(0.5, t.control_border)
+                                .cursor(t.interactive_cursor())
+                                .hover(t.hover)
+                                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                                .on_press(|s: &mut DesktopState| {
+                                    let _ = s.open_new_workbench_terminal();
+                                })
+                                .child(icon(&icons::TERMINAL, 12.5).color(t.text_secondary))
+                                .child(
+                                    text("在终端启动开发服务")
+                                        .font(t.ty_caption)
+                                        .color(t.text_primary),
+                                ),
+                        ),
+                )
+        }
+    };
+
     col()
         .key("wb-browser-pane")
         .w_full()
         .grow(1.0)
-        .padding(14.0)
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .h(28.0)
-                .px(10.0)
-                .gap(8.0)
-                .center_y()
-                .radius(8.0)
-                .fill(t.field_bg)
-                .border(0.5, t.hairline)
-                .child(icon(&icons::GLOBE, 13.0).color(t.text_muted))
-                .child(
-                    text(url.to_owned())
-                        .font(t.ty_caption)
-                        .color(t.text_secondary)
-                        .truncate(),
-                ),
-        )
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(url_bar)
+        .child(hairline(t.hairline).w_full())
+        .child(port_chips)
+        .child(hairline(t.hairline).w_full())
         .child(
             col()
                 .w_full()
                 .grow(1.0)
                 .center()
-                .gap(6.0)
-                .radius(10.0)
-                .border(0.5, t.hairline)
-                .child(icon(&icons::GLOBE, 22.0).color(t.text_muted))
-                .child(
-                    text("本地预览标签页")
-                        .font(t.ty_ui_medium)
-                        .color(t.text_primary),
-                )
-                .child(
-                    text("开发服务启动后可在此直接预览页面")
-                        .font(t.ty_caption)
-                        .color(t.text_muted),
-                ),
+                .px(20.0)
+                .py(24.0)
+                .child(status_card),
         )
 }
 
@@ -1133,6 +1774,7 @@ fn checkpoint_card(cp: &CheckpointItem, confirming: bool, t: &PigcodeTheme) -> E
     );
 
     let cp_id = cp.id.clone();
+    let diff_cp_id = cp.id.clone();
     let confirm_id = cp.id.clone();
     let label_desc = display_label.unwrap_or_else(|| cp.phase.label().to_owned());
 
@@ -1174,20 +1816,42 @@ fn checkpoint_card(cp: &CheckpointItem, confirming: bool, t: &PigcodeTheme) -> E
                     .child(text("确认恢复").font(t.ty_small).color(Color::WHITE)),
             )
     } else {
-        row().w_full().justify_end().child(
-            el().key(format!("cp-restore-{cp_id}"))
-                .role("button")
-                .h(24.0)
-                .px(10.0)
-                .radius(5.0)
-                .center()
-                .border(0.5, t.control_border)
-                .hover(t.hover)
-                .on_press(move |s: &mut DesktopState| {
-                    s.workbench.confirming_checkpoint_id = Some(cp_id.clone());
-                })
-                .child(text("恢复").font(t.ty_small).color(t.text_body)),
-        )
+        row()
+            .w_full()
+            .gap(6.0)
+            .justify_end()
+            .child(
+                el().key(format!("cp-diff-{diff_cp_id}"))
+                    .role("button")
+                    .h(24.0)
+                    .px(10.0)
+                    .radius(5.0)
+                    .center()
+                    .cursor(t.interactive_cursor())
+                    .border(0.5, t.hairline)
+                    .hover(t.hover)
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.open_diff_from_checkpoint(&diff_cp_id);
+                    })
+                    .child(text("查看改动").font(t.ty_small).color(t.text_secondary)),
+            )
+            .child(
+                el().key(format!("cp-restore-{cp_id}"))
+                    .role("button")
+                    .h(24.0)
+                    .px(10.0)
+                    .radius(5.0)
+                    .center()
+                    .cursor(t.interactive_cursor())
+                    .border(0.5, t.control_border)
+                    .hover(t.hover)
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.workbench.confirming_checkpoint_id = Some(cp_id.clone());
+                    })
+                    .child(text("恢复").font(t.ty_small).color(t.text_body)),
+            )
     };
 
     col()

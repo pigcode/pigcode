@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -102,6 +102,13 @@ pub struct LoadedFile {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct FileDraft {
+    pub edit: TextEdit,
+    pub original: String,
+    pub dirty: bool,
+}
+
 pub struct WorkspaceFilesState {
     pub root: PathBuf,
     pub root_name: String,
@@ -119,6 +126,9 @@ pub struct WorkspaceFilesState {
     pub find_open: bool,
     pub find_query: TextEdit,
     pub find_active_idx: usize,
+    pub drafts: HashMap<String, FileDraft>,
+    pub editing_paths: HashSet<String>,
+    pub pending_close_dirty_tab: Option<String>,
     pub file_cache: HashMap<String, LoadedFile>,
     pub image_cache: ImageCache,
     pub image_handles: HashMap<String, Image>,
@@ -161,6 +171,9 @@ impl WorkspaceFilesState {
             find_open: false,
             find_query: TextEdit::new(""),
             find_active_idx: 0,
+            drafts: HashMap::new(),
+            editing_paths: HashSet::new(),
+            pending_close_dirty_tab: None,
             file_cache: HashMap::new(),
             image_cache: Self::new_image_cache(None),
             image_handles: HashMap::new(),
@@ -195,6 +208,9 @@ impl WorkspaceFilesState {
             find_open: false,
             find_query: TextEdit::new(""),
             find_active_idx: 0,
+            drafts: HashMap::new(),
+            editing_paths: HashSet::new(),
+            pending_close_dirty_tab: None,
             file_cache: HashMap::new(),
             image_cache: Self::new_image_cache(None),
             image_handles: HashMap::new(),
@@ -363,6 +379,151 @@ impl WorkspaceFilesState {
 
     pub fn loaded_file(&self, rel_path: &str) -> Option<&LoadedFile> {
         self.file_cache.get(rel_path)
+    }
+
+    /// Whether `rel_path` is a loaded, non-truncated, text-backed file eligible for inline editing.
+    #[must_use]
+    pub fn is_editable_file(&self, rel_path: &str) -> bool {
+        let Some(f) = self.loaded_file(rel_path) else {
+            return false;
+        };
+        f.error.is_none()
+            && !f.truncated
+            && matches!(
+                f.kind,
+                FileKind::Code | FileKind::Markdown | FileKind::Svg | FileKind::Csv | FileKind::Tsv
+            )
+            && (!f.is_binary || f.kind == FileKind::Svg)
+    }
+
+    #[must_use]
+    pub fn is_editing(&self, rel_path: &str) -> bool {
+        self.editing_paths.contains(rel_path)
+    }
+
+    #[must_use]
+    pub fn is_dirty(&self, rel_path: &str) -> bool {
+        self.drafts.get(rel_path).is_some_and(|d| d.dirty)
+    }
+
+    /// Enters inline edit mode for `rel_path`, seeding a `FileDraft` if none exists yet.
+    pub fn start_editing(&mut self, rel_path: &str) -> bool {
+        self.ensure_loaded(rel_path);
+        if !self.is_editable_file(rel_path) {
+            return false;
+        }
+        if !self.drafts.contains_key(rel_path)
+            && let Some(content) = self.loaded_file(rel_path).map(|f| f.content.clone())
+        {
+            let mut edit = TextEdit::new(&content);
+            edit.focused = true;
+            self.drafts.insert(
+                rel_path.to_owned(),
+                FileDraft {
+                    edit,
+                    original: content,
+                    dirty: false,
+                },
+            );
+        }
+        self.editing_paths.insert(rel_path.to_owned());
+        self.find_open = false;
+        true
+    }
+
+    /// Exits inline edit mode for `rel_path` (cleaning up unmodified drafts while keeping dirty ones).
+    pub fn stop_editing(&mut self, rel_path: &str) {
+        self.editing_paths.remove(rel_path);
+        if self.drafts.get(rel_path).is_some_and(|d| !d.dirty) {
+            self.drafts.remove(rel_path);
+        }
+    }
+
+    fn clear_pending_close_if_clean(&mut self, rel_path: &str) {
+        if self.is_dirty(rel_path) {
+            return;
+        }
+        let matches_pending = match self.pending_close_dirty_tab.as_deref() {
+            Some("tab:files") => self.selected_path.as_deref() == Some(rel_path),
+            Some(id) => id.strip_prefix("tab:file:") == Some(rel_path),
+            None => false,
+        };
+        if matches_pending {
+            self.pending_close_dirty_tab = None;
+        }
+    }
+
+    /// Recomputes `dirty` after edits to `draft.edit.text`.
+    pub fn sync_draft_dirty(&mut self, rel_path: &str) {
+        if let Some(draft) = self.drafts.get_mut(rel_path) {
+            draft.dirty = draft.edit.text != draft.original;
+        }
+        self.clear_pending_close_if_clean(rel_path);
+    }
+
+    /// Discards unsaved edits for `rel_path` and exits edit mode.
+    pub fn discard_draft(&mut self, rel_path: &str) {
+        self.drafts.remove(rel_path);
+        self.editing_paths.remove(rel_path);
+        self.clear_pending_close_if_clean(rel_path);
+    }
+
+    /// Validates that `rel_path` resolves strictly inside `self.root` (blocking path traversal
+    /// and live or dangling symlink escapes) and writes the active draft to disk, reloading cached
+    /// syntax spans.
+    pub fn save_draft(&mut self, rel_path: &str) -> Result<String, String> {
+        let Some(new_content) = self.drafts.get(rel_path).map(|d| d.edit.text.clone()) else {
+            return Err("没有可保存的草稿".into());
+        };
+        let rel = Path::new(rel_path);
+        if rel_path.is_empty()
+            || rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            return Err("拒绝写入工作区目录之外的路径".into());
+        }
+        let canon_root = fs::canonicalize(&self.root)
+            .map_err(|e| format!("无法解析工作区根目录：{e}"))?;
+        let target = self.root.join(rel);
+        let parent = target
+            .parent()
+            .ok_or_else(|| "无效的目标文件路径".to_owned())?;
+        let canon_parent =
+            fs::canonicalize(parent).map_err(|e| format!("目标目录不存在或无权访问：{e}"))?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err("拒绝写入工作区目录之外的路径".into());
+        }
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                let canon_target = fs::canonicalize(&target).map_err(|e| {
+                    if meta.file_type().is_symlink() {
+                        "拒绝通过悬空符号链接写入文件".to_owned()
+                    } else {
+                        format!("无法校验目标路径：{e}")
+                    }
+                })?;
+                if !canon_target.starts_with(&canon_root) {
+                    return Err("拒绝通过符号链接写入工作区目录之外".into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("无法校验目标路径：{e}")),
+        }
+
+        fs::write(&target, new_content.as_bytes()).map_err(|e| format!("保存文件失败：{e}"))?;
+
+        if let Some(draft) = self.drafts.get_mut(rel_path) {
+            draft.original = new_content;
+            draft.dirty = false;
+        }
+        self.clear_pending_close_if_clean(rel_path);
+        self.file_cache.remove(rel_path);
+        self.image_handles.remove(rel_path);
+        self.ensure_loaded(rel_path);
+        let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_owned();
+        Ok(file_name)
     }
 
     /// Effective word-wrap mode: user override if set, else wrapped for prose/Markdown/plain text

@@ -1,7 +1,11 @@
 //! Live synchronization and RPC dispatch methods bridging `DesktopState`, `pigcode_client::ClientStore`,
 //! and the embedded/remote `HostBridge`.
 
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use pigcode_client::{HostChannel, ThreadTimeline};
 use pigcode_protocol::pairing::DesktopPairPayload;
@@ -11,8 +15,9 @@ use pigcode_protocol::{
     ProjectId, QuestionAnswer, RunId, ThreadEventPayload, ThreadId, ThreadStatus, WorktreeId,
     WorktreeStatus,
 };
-use rune::{KeyEvent, Tx};
+use rune::{Key, KeyEvent, Tx};
 
+use crate::composer::{ThreadMentionRef, TriggerKind, parse_slash_command};
 use crate::host_bridge::{
     BridgeCommand, BridgeEvent, DesktopUiPrefs, HostBridge, build_agent_configure_payload,
     format_relative_timestamp,
@@ -20,9 +25,10 @@ use crate::host_bridge::{
 use crate::state::{
     ActivePairingState, AgentConfigItem, AgentModelItem, AppearanceFontSizeField,
     AppearanceHexField, CheckpointItem, CheckpointPhase, DesktopState, HomeView, HostUiMeta,
-    OptimisticUserMessage, PrimaryNav, ProjectUiItem, RemoteHostDialog, RemotePairingBanner,
-    SettingsSection, ThreadDisplay, TurnCheckpointDiff, WorkbenchDiffScope, WorkbenchTab,
-    WorkbenchTabKind,
+    LocalPreviewProbeStatus, OptimisticUserMessage, PrimaryNav, ProjectUiItem, RemoteHostDialog,
+    RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask, SettingsSection, ThreadDisplay,
+    TurnCheckpointDiff, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind,
+    schedule_label_for_mins,
 };
 use crate::ui::theme::{
     AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
@@ -100,6 +106,9 @@ impl DesktopState {
         if self.expire_turn_nav_preview_if_needed() {
             changed = true;
         }
+        if self.poll_browser_probe() {
+            changed = true;
+        }
         // Poll pairing.view periodically while a live pairing invitation is visible in Settings.
         if self.live_mode
             && self.nav == PrimaryNav::Settings
@@ -149,6 +158,7 @@ impl DesktopState {
                 self.local_host_id = Some(host_id.clone());
                 self.local_lan_addr = lan_addr;
                 self.local_profile_dir = Some(profile_dir);
+                self.load_scheduled_tasks_from_profile();
                 self.local_host_error = None;
                 self.selected_host_id = host_id.0.clone();
                 if self.settings.active_host_id.is_empty()
@@ -429,6 +439,7 @@ impl DesktopState {
             BridgeEvent::CheckpointDiffLoaded { thread_id, diff } => {
                 if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0) {
                     self.workbench.apply_patch_text(&diff.patch, true);
+                    self.workbench.pending_diff_scroll_awaiting_load = false;
                 }
             }
             BridgeEvent::TurnCheckpointDiffLoaded {
@@ -803,6 +814,7 @@ impl DesktopState {
             let tid = ThreadId(tid.clone());
             self.sync_active_thread_checkpoints(&tid);
         }
+        self.sync_composer_thread_mentions();
     }
 
     fn sync_active_thread_checkpoints(&mut self, thread_id: &ThreadId) {
@@ -930,6 +942,7 @@ impl DesktopState {
             self.selected_branch.clear();
         }
         self.ensure_selected_agent_valid();
+        self.sync_composer_thread_mentions();
         if self.live_mode {
             self.send_bridge(BridgeCommand::WorktreeList {
                 host_id: HostId(proj.host_id),
@@ -1264,16 +1277,182 @@ impl DesktopState {
             self.composer.edit.insert("@");
         }
         self.composer.popup_dismissed_at = None;
+        self.sync_composer_thread_mentions();
         self.composer.sync_after_change();
         tx.focus("composer_input", false);
     }
 
+    /// Syncs recent non-archived threads for the currently selected project into `@` mention candidates.
+    pub fn sync_composer_thread_mentions(&mut self) {
+        let active_project = self
+            .active_thread()
+            .map(|t| t.project_id.clone())
+            .or_else(|| self.selected_project_id.clone());
+        let active_tid = match &self.home_view {
+            HomeView::Thread(id) => Some(id.as_str()),
+            _ => None,
+        };
+        let mut refs: Vec<ThreadMentionRef> = self
+            .threads
+            .iter()
+            .filter(|th| {
+                !th.archived
+                    && active_tid != Some(th.id.as_str())
+                    && active_project
+                        .as_deref()
+                        .is_none_or(|pid| th.project_id == pid)
+            })
+            .map(|th| ThreadMentionRef {
+                id: th.id.clone(),
+                title: th.title.clone(),
+                project_id: th.project_id.clone(),
+            })
+            .collect();
+        if refs.is_empty() {
+            refs = self
+                .threads
+                .iter()
+                .filter(|th| !th.archived && active_tid != Some(th.id.as_str()))
+                .map(|th| ThreadMentionRef {
+                    id: th.id.clone(),
+                    title: th.title.clone(),
+                    project_id: th.project_id.clone(),
+                })
+                .collect();
+        }
+        self.composer.project_threads = refs;
+    }
+
+    /// Executes built-in `/` slash commands locally or rewrites them into a prompt to send:
+    /// - `None`: input is not a built-in slash command (send normally).
+    /// - `Some(None)`: command executed locally & composer cleared (do not dispatch message).
+    /// - `Some(Some(prompt))`: command executed side-effects and rewrote into `prompt` to send.
+    pub fn try_execute_slash_command(&mut self, raw: &str, tx: &mut Tx) -> Option<Option<String>> {
+        let (cmd, args) = parse_slash_command(raw)?;
+        let clear_composer = |s: &mut Self| {
+            s.composer.edit.clear();
+            s.composer.wrapped = false;
+            s.composer.popup_active = 0;
+            s.composer.popup_dismissed_at = None;
+        };
+
+        match cmd.as_str() {
+            "/plan" => {
+                clear_composer(self);
+                if args.is_empty() {
+                    self.selected_plan_mode = !self.selected_plan_mode;
+                    self.show_toast(if self.selected_plan_mode {
+                        "已开启计划模式"
+                    } else {
+                        "已关闭计划模式"
+                    });
+                    Some(None)
+                } else {
+                    self.selected_plan_mode = true;
+                    Some(Some(args))
+                }
+            }
+            "/checkpoint" => {
+                clear_composer(self);
+                let label = (!args.is_empty()).then_some(args);
+                self.create_manual_checkpoint_with_label(label);
+                Some(None)
+            }
+            "/diff" => {
+                clear_composer(self);
+                self.open_diff_for_turn_or_session(None);
+                Some(None)
+            }
+            "/files" => {
+                clear_composer(self);
+                self.workbench.open_or_replace_new_tab(WorkbenchTab {
+                    id: "tab:files".into(),
+                    kind: WorkbenchTabKind::Files,
+                    title: "文件".into(),
+                    badge: None,
+                    closable: true,
+                    preview: false,
+                });
+                Some(None)
+            }
+            "/terminal" => {
+                clear_composer(self);
+                let _ = self.open_new_workbench_terminal();
+                Some(None)
+            }
+            "/review" => {
+                clear_composer(self);
+                if self.workbench.diff_file_count > 0 {
+                    self.open_diff_for_turn_or_session(None);
+                }
+                let prompt = if args.is_empty() {
+                    "请审阅当前工作区与会话中的代码改动，重点指出潜在缺陷、边界问题与测试缺口。".to_owned()
+                } else {
+                    format!("请审阅当前代码改动（重点关注：{args}），指出潜在缺陷、边界问题与测试缺口。")
+                };
+                Some(Some(prompt))
+            }
+            "/clear" => {
+                clear_composer(self);
+                if self.live_mode {
+                    self.open_new_thread(tx);
+                    self.show_toast("已开启新会话");
+                } else {
+                    self.composer.messages.clear();
+                    self.show_toast("已清空当前演示消息");
+                }
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+
+    /// Applies a popup candidate (`@` mention or `/` slash command) and immediately executes
+    /// zero-arg slash commands (those inserted without a trailing space) so keyboard Enter and
+    /// mouse click never leave a completed slash command trapped in an open popup.
+    pub fn choose_composer_candidate_tx(&mut self, id: &str, tx: &mut Tx) -> bool {
+        let Some(item) = self.composer.apply_candidate_detail(id) else {
+            return false;
+        };
+        if item.kind == TriggerKind::Command && !item.insert_text.ends_with(' ') {
+            let raw = self.composer.edit.text.trim().to_owned();
+            if let Some(rewritten) = self.try_execute_slash_command(&raw, tx)
+                && let Some(prompt) = rewritten
+            {
+                self.submit_plain_prompt_tx(prompt, tx);
+            }
+        }
+        true
+    }
+
     /// Handles a key event inside the Composer `TextArea`, automatically routing Enter submission
-    /// to real `thread.create` / `run.start` RPCs in live mode and triggering Rune `Tx::launch`
-    /// composer-to-transcript bubble flights while preserving M0 Gate 1 behavior.
+    /// to real slash commands or `thread.create` / `run.start` RPCs in live mode and triggering
+    /// Rune `Tx::launch` composer-to-transcript bubble flights while preserving M0 Gate 1 behavior.
     pub fn handle_composer_key_tx(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if self.active_thread_offline_host().is_some() {
             return true;
+        }
+        let is_plain_or_mod_enter = !self.composer.is_composing()
+            && ev.key == Key::Enter
+            && !ev.mods.shift
+            && (ev.mods.cmd || ev.mods.ctrl || !ev.mods.alt);
+        if is_plain_or_mod_enter {
+            let candidates = self.composer.filtered_candidates();
+            let popup_open = self.composer.active_trigger().is_some() && !candidates.is_empty();
+            let raw = self.composer.edit.text.trim().to_owned();
+            if let Some(rewritten) = self.try_execute_slash_command(&raw, tx) {
+                if let Some(prompt) = rewritten {
+                    self.submit_plain_prompt_tx(prompt, tx);
+                }
+                return true;
+            }
+            if popup_open && !ev.mods.cmd && !ev.mods.ctrl {
+                let chosen = candidates[self.composer.popup_active.min(candidates.len() - 1)]
+                    .id
+                    .clone();
+                self.choose_composer_candidate_tx(&chosen, tx);
+                return true;
+            }
         }
         let was_new_thread = matches!(self.home_view, HomeView::NewThread);
         let before = self.composer.submit_count;
@@ -1296,6 +1475,24 @@ impl DesktopState {
         handled
     }
 
+    pub(crate) fn submit_plain_prompt_tx(&mut self, prompt: String, tx: &mut Tx) {
+        let was_new_thread = matches!(self.home_view, HomeView::NewThread);
+        self.composer.edit.replace_text(&prompt);
+        if self.composer.submit() {
+            if self.live_mode {
+                self.dispatch_submitted_text(prompt, tx);
+            } else {
+                if was_new_thread {
+                    self.home_view = HomeView::Thread("th_showcase".into());
+                }
+                if let Some(msg) = self.composer.messages.last() {
+                    let row_key = format!("u-local-{}", msg.id);
+                    self.launch_sent_bubble(&row_key, was_new_thread, tx);
+                }
+            }
+        }
+    }
+
     pub(crate) fn submit_composer_live_tx(&mut self, tx: &mut Tx) {
         if let Some(host) = self.active_thread_offline_host() {
             self.show_toast(format!("主机「{}」当前离线，重连后可继续发送", host.name));
@@ -1307,6 +1504,12 @@ impl DesktopState {
         }
         let body = self.composer.edit.text.trim().to_owned();
         if body.is_empty() {
+            return;
+        }
+        if let Some(rewritten) = self.try_execute_slash_command(&body, tx) {
+            if let Some(prompt) = rewritten {
+                self.submit_plain_prompt_tx(prompt, tx);
+            }
             return;
         }
         if self.composer.submit() {
@@ -1649,8 +1852,26 @@ impl DesktopState {
 
     /// Creates a manual zero-pollution workspace checkpoint on the active thread.
     pub fn create_manual_checkpoint(&mut self) {
+        self.create_manual_checkpoint_with_label(None);
+    }
+
+    /// Creates a manual workspace checkpoint with an optional custom label (`/checkpoint [label]`).
+    pub fn create_manual_checkpoint_with_label(&mut self, custom_label: Option<String>) {
+        let label = custom_label
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "手动检查点".into());
         if !self.live_mode {
-            self.show_toast("已创建手动检查点（演示模式）");
+            let seq = self.workbench.checkpoints.len() + 1;
+            self.workbench.checkpoints.insert(
+                0,
+                CheckpointItem {
+                    id: format!("cp_manual_{seq}"),
+                    phase: CheckpointPhase::Manual,
+                    label: Some(label.clone()),
+                    created_at: "刚刚".into(),
+                },
+            );
+            self.show_toast(format!("已创建检查点「{label}」"));
             return;
         }
         let HomeView::Thread(tid) = &self.home_view else {
@@ -1663,7 +1884,7 @@ impl DesktopState {
         self.send_bridge(BridgeCommand::CheckpointCreate {
             host_id: th.host_id,
             thread_id: th.id,
-            label: Some("手动检查点".into()),
+            label: Some(label),
         });
     }
 
@@ -1775,26 +1996,127 @@ impl DesktopState {
 
     /// Switches the workbench `改动` (Diff) tab scope (`当前会话` vs `工作区`) and refreshes it.
     pub fn set_workbench_diff_scope(&mut self, scope: WorkbenchDiffScope) {
-        if self.workbench.diff_scope == scope {
+        if self.workbench.diff_scope == scope && self.workbench.diff_base_checkpoint_id.is_none() {
             return;
         }
         self.workbench.diff_scope = scope;
+        self.workbench.diff_base_checkpoint_id = None;
+        self.workbench.diff_to_checkpoint_id = None;
+        self.workbench.diff_base_picker_open = false;
         self.refresh_active_diff();
+    }
+
+    /// Selects an arbitrary checkpoint baseline (or default session / workspace HEAD) in the Diff toolbar.
+    pub fn select_diff_baseline_checkpoint(
+        &mut self,
+        cp_id: Option<String>,
+        scope: WorkbenchDiffScope,
+    ) {
+        self.workbench.diff_base_picker_open = false;
+        self.workbench.diff_scope = scope;
+        self.workbench.diff_base_checkpoint_id = cp_id;
+        self.workbench.diff_to_checkpoint_id = None;
+        self.refresh_active_diff();
+    }
+
+    /// Opens the Diff tab anchored to `cp_id` as baseline (invoked from `"查看改动"` on a Checkpoint card).
+    pub fn open_diff_from_checkpoint(&mut self, cp_id: &str) {
+        self.select_diff_baseline_checkpoint(Some(cp_id.to_owned()), WorkbenchDiffScope::Session);
+        let badge = (self.workbench.diff_file_count > 0)
+            .then(|| self.workbench.diff_file_count.to_string());
+        self.workbench.open_or_replace_new_tab(WorkbenchTab {
+            id: "tab:diff".into(),
+            kind: WorkbenchTabKind::Diff,
+            title: "改动".into(),
+            badge,
+            closable: true,
+            preview: false,
+        });
+    }
+
+    /// Opens the Diff tab scoped to `turn_pair` (if provided) and jumps straight to `path`.
+    pub fn open_diff_for_file(
+        &mut self,
+        path: &str,
+        turn_pair: Option<(String, String)>,
+        tx: &mut Tx,
+    ) {
+        self.workbench.pending_diff_scroll_path = Some(path.to_owned());
+        self.workbench.pending_diff_scroll_awaiting_load = false;
+        if let Some((ref from_id, ref to_id)) = turn_pair {
+            self.workbench.diff_base_checkpoint_id = Some(from_id.clone());
+            self.workbench.diff_to_checkpoint_id = Some(to_id.clone());
+        } else {
+            self.workbench.diff_base_checkpoint_id = None;
+            self.workbench.diff_to_checkpoint_id = None;
+        }
+        self.open_diff_for_turn_or_session(turn_pair);
+        let _ = self.try_drain_pending_diff_scroll(tx);
+    }
+
+    /// Scrolls the active `DiffView` to `pending_diff_scroll_path` once the target diff is loaded.
+    /// Waits while an async `CheckpointDiff` RPC is in flight (`pending_diff_scroll_awaiting_load`)
+    /// and consumes the pending target once ready so a missing path never fires unexpectedly later.
+    pub fn try_drain_pending_diff_scroll(&mut self, tx: &mut Tx) -> bool {
+        if self.workbench.pending_diff_scroll_awaiting_load {
+            return false;
+        }
+        let Some(target) = self.workbench.pending_diff_scroll_path.take() else {
+            return false;
+        };
+        let norm = target.trim_start_matches("./");
+        let idx = self
+            .workbench
+            .diff_state
+            .file_index(norm)
+            .or_else(|| self.workbench.diff_state.file_index(&target))
+            .or_else(|| {
+                self.workbench.diff_state.files().iter().position(|f| {
+                    let p = f
+                        .new_path
+                        .as_deref()
+                        .or(f.old_path.as_deref())
+                        .unwrap_or_default()
+                        .trim_start_matches("./");
+                    p == norm || p.ends_with(norm) || norm.ends_with(p)
+                })
+            });
+        let Some(file_idx) = idx else {
+            return false;
+        };
+        self.workbench.diff_state.set_collapsed(file_idx, false);
+        self.workbench.diff_state.scroll_to_file(file_idx, tx);
+        true
     }
 
     /// Opens the right workbench `改动` tab, optionally scoped to a specific turn's checkpoint pair.
     pub fn open_diff_for_turn_or_session(&mut self, turn_pair: Option<(String, String)>) {
+        let was_custom_baseline = self.workbench.diff_base_checkpoint_id.is_some()
+            || self.workbench.diff_to_checkpoint_id.is_some();
+        if let Some((ref from_id, ref to_id)) = turn_pair {
+            self.workbench.diff_base_checkpoint_id = Some(from_id.clone());
+            self.workbench.diff_to_checkpoint_id = Some(to_id.clone());
+        } else {
+            self.workbench.diff_base_checkpoint_id = None;
+            self.workbench.diff_to_checkpoint_id = None;
+        }
+        self.workbench.diff_base_picker_open = false;
+
         if let Some(pair) = &turn_pair
             && let Some(cached) = self.turn_checkpoint_diffs.get(pair).cloned()
             && !cached.patch.is_empty()
         {
             self.workbench.diff_scope = WorkbenchDiffScope::Session;
             self.workbench.apply_patch_text(&cached.patch, self.live_mode);
+            self.workbench.pending_diff_scroll_awaiting_load = false;
         } else if self.live_mode
             && let HomeView::Thread(tid) = &self.home_view
             && let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned()
         {
             self.workbench.diff_scope = WorkbenchDiffScope::Session;
+            if self.workbench.pending_diff_scroll_path.is_some() {
+                self.workbench.pending_diff_scroll_awaiting_load = true;
+            }
             if let Some((from_id, to_id)) = turn_pair {
                 self.send_bridge(BridgeCommand::CheckpointDiff {
                     host_id: th.host_id,
@@ -1805,6 +2127,8 @@ impl DesktopState {
             } else {
                 self.refresh_active_diff();
             }
+        } else if was_custom_baseline && turn_pair.is_none() {
+            self.refresh_active_diff();
         }
         let badge = (self.workbench.diff_file_count > 0)
             .then(|| self.workbench.diff_file_count.to_string());
@@ -1818,8 +2142,8 @@ impl DesktopState {
         });
     }
 
-    /// Refreshes the Diff tab (using Host `checkpoint.diff` scoped to `Session` checkpoints or
-    /// `Workspace` HEAD..WORKTREE when viewing a live thread, else local Git).
+    /// Refreshes the Diff tab (using Host `checkpoint.diff` scoped to an explicit checkpoint
+    /// baseline, `Session` checkpoints, or `Workspace` HEAD..WORKTREE in live mode, else local/sample).
     pub fn refresh_active_diff(&mut self) {
         if self.live_mode
             && let HomeView::Thread(tid) = &self.home_view
@@ -1827,10 +2151,23 @@ impl DesktopState {
         {
             let range = self.session_checkpoint_range(&th.id);
             self.workbench.diff_has_session_checkpoints = range.is_some();
-            let (from_checkpoint_id, to_checkpoint_id) = match (self.workbench.diff_scope, range) {
-                (WorkbenchDiffScope::Session, Some((from_cp, to_cp))) => (Some(from_cp), to_cp),
-                _ => (None, None),
-            };
+            let (from_checkpoint_id, to_checkpoint_id) =
+                if let Some(base_id) = self.workbench.diff_base_checkpoint_id.clone() {
+                    (
+                        Some(CheckpointId(base_id)),
+                        self.workbench
+                            .diff_to_checkpoint_id
+                            .clone()
+                            .map(CheckpointId),
+                    )
+                } else {
+                    match (self.workbench.diff_scope, range) {
+                        (WorkbenchDiffScope::Session, Some((from_cp, to_cp))) => {
+                            (Some(from_cp), to_cp)
+                        }
+                        _ => (None, None),
+                    }
+                };
             self.send_bridge(BridgeCommand::CheckpointDiff {
                 host_id: th.host_id,
                 thread_id: th.id,
@@ -1839,7 +2176,325 @@ impl DesktopState {
             });
             return;
         }
+        if let Some(cp_id) = self.workbench.diff_base_checkpoint_id.as_deref() {
+            let patch = if cp_id.contains("manual") {
+                SAMPLE_DIFF_PATCH
+                    .split("diff --git a/Cargo.toml")
+                    .next()
+                    .unwrap_or(SAMPLE_DIFF_PATCH)
+            } else {
+                SAMPLE_DIFF_PATCH
+            };
+            self.workbench.apply_patch_text(patch, false);
+            return;
+        }
         self.workbench.refresh_diff();
+    }
+
+    // ---- Wave 15: File Editing / Save / Dirty Tab Close Guard ----
+
+    #[must_use]
+    pub fn active_workbench_file_path(&self) -> Option<String> {
+        let tab = self.workbench.active_tab()?;
+        match &tab.kind {
+            WorkbenchTabKind::FilePreview(p) => Some(p.clone()),
+            WorkbenchTabKind::Files => self.workbench.files.selected_path.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn save_file_draft(&mut self, rel_path: &str) -> bool {
+        match self.workbench.files.save_draft(rel_path) {
+            Ok(name) => {
+                self.refresh_active_diff();
+                self.show_toast(format!("已保存 {name}"));
+                true
+            }
+            Err(err) => {
+                self.show_toast(err);
+                false
+            }
+        }
+    }
+
+    pub fn save_active_file_draft(&mut self) -> bool {
+        let Some(path) = self.active_workbench_file_path() else {
+            return false;
+        };
+        if !self.workbench.files.is_dirty(&path) {
+            self.show_toast("当前文件无未保存修改");
+            return true;
+        }
+        self.save_file_draft(&path)
+    }
+
+    /// Returns the dirty relative file path owned by `tab_id` (covering both standalone
+    /// `FilePreview(path)` tabs and the `Files` explorer tab's currently selected file).
+    #[must_use]
+    pub fn dirty_path_for_workbench_tab(&self, tab_id: &str) -> Option<String> {
+        let tab = self.workbench.tabs.iter().find(|t| t.id == tab_id)?;
+        match &tab.kind {
+            WorkbenchTabKind::FilePreview(path) => {
+                self.workbench.files.is_dirty(path).then(|| path.clone())
+            }
+            WorkbenchTabKind::Files => self
+                .workbench
+                .files
+                .selected_path
+                .as_deref()
+                .filter(|p| self.workbench.files.is_dirty(p))
+                .map(ToOwned::to_owned),
+            _ => None,
+        }
+    }
+
+    /// Requests closing `tab_id`, pausing with a flat inline confirmation guard when closing a
+    /// dirty `FilePreview(path)` or `Files` tab.
+    pub fn request_close_workbench_tab(&mut self, tab_id: &str) {
+        if self.dirty_path_for_workbench_tab(tab_id).is_some() {
+            self.workbench.files.pending_close_dirty_tab = Some(tab_id.to_owned());
+            return;
+        }
+        if self.workbench.files.pending_close_dirty_tab.as_deref() == Some(tab_id) {
+            self.workbench.files.pending_close_dirty_tab = None;
+        }
+        self.workbench.close_tab(tab_id);
+    }
+
+    pub fn confirm_save_and_close_dirty_tab(&mut self) {
+        let Some(tab_id) = self.workbench.files.pending_close_dirty_tab.clone() else {
+            return;
+        };
+        if let Some(rel) = self.dirty_path_for_workbench_tab(&tab_id)
+            && !self.save_file_draft(&rel)
+        {
+            return;
+        }
+        self.workbench.files.pending_close_dirty_tab = None;
+        self.workbench.close_tab(&tab_id);
+    }
+
+    pub fn confirm_discard_and_close_dirty_tab(&mut self) {
+        let Some(tab_id) = self.workbench.files.pending_close_dirty_tab.take() else {
+            return;
+        };
+        if let Some(rel) = self.dirty_path_for_workbench_tab(&tab_id) {
+            self.workbench.files.discard_draft(&rel);
+        }
+        self.workbench.close_tab(&tab_id);
+    }
+
+    // ---- Wave 15: Non-blocking Local Dev Preview Probe ----
+
+    pub fn probe_local_preview_url(&mut self) {
+        let raw = self.workbench.browser_url_edit.text.trim();
+        let url = if raw.is_empty() {
+            "http://localhost:3000".to_owned()
+        } else if raw.starts_with("http://") || raw.starts_with("https://") {
+            raw.to_owned()
+        } else {
+            format!("http://{raw}")
+        };
+        if let Ok(mut guard) = self.workbench.browser_probe.lock() {
+            *guard = LocalPreviewProbeStatus::Checking;
+        }
+        self.workbench.browser_probe_snapshot = LocalPreviewProbeStatus::Checking;
+
+        let shared = Arc::clone(&self.workbench.browser_probe);
+        let wake = self.wake_cb.clone();
+        std::thread::spawn(move || {
+            let result = probe_url_blocking(&url);
+            if let Ok(mut guard) = shared.lock() {
+                *guard = result;
+            }
+            if let Some(cb) = wake {
+                cb();
+            }
+        });
+    }
+
+    pub fn poll_browser_probe(&mut self) -> bool {
+        let Ok(guard) = self.workbench.browser_probe.lock() else {
+            return false;
+        };
+        if *guard != self.workbench.browser_probe_snapshot {
+            self.workbench.browser_probe_snapshot = guard.clone();
+            return true;
+        }
+        false
+    }
+
+    // ---- Wave 15: Persistent Local Scheduled Tasks (`schedules.json`) ----
+
+    fn schedules_file_path(&self) -> Option<std::path::PathBuf> {
+        self.local_profile_dir
+            .as_ref()
+            .map(|dir| dir.join("schedules.json"))
+    }
+
+    pub fn load_scheduled_tasks_from_profile(&mut self) {
+        let Some(path) = self.schedules_file_path() else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        if let Ok(tasks) = serde_json::from_str::<Vec<ScheduledTask>>(&raw) {
+            self.scheduled_tasks = tasks;
+        }
+    }
+
+    pub fn persist_scheduled_tasks(&self) {
+        let Some(path) = self.schedules_file_path() else {
+            return;
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&self.scheduled_tasks) {
+            drop(std::fs::write(path, json));
+        }
+    }
+
+    pub fn open_new_schedule_form(&mut self) {
+        self.schedule_form.open = true;
+        self.schedule_form.name.clear();
+        self.schedule_form.prompt.clear();
+        self.schedule_form.interval_mins = 60;
+        self.schedule_form.project_id = self
+            .selected_project_id
+            .clone()
+            .or_else(|| self.projects.first().map(|p| p.id.clone()));
+    }
+
+    pub fn cycle_schedule_form_project(&mut self) {
+        if self.projects.is_empty() {
+            return;
+        }
+        let cur = self.schedule_form.project_id.as_deref();
+        let next_idx = cur
+            .and_then(|id| self.projects.iter().position(|p| p.id == id))
+            .map(|i| (i + 1) % self.projects.len())
+            .unwrap_or(0);
+        self.schedule_form.project_id = Some(self.projects[next_idx].id.clone());
+    }
+
+    pub fn save_schedule_from_form(&mut self) -> bool {
+        let name = self.schedule_form.name.text.trim().to_owned();
+        let prompt = self.schedule_form.prompt.text.trim().to_owned();
+        if name.is_empty() || prompt.is_empty() {
+            self.show_toast("请填写任务名称和执行指令");
+            return false;
+        }
+        let project_id = self
+            .schedule_form
+            .project_id
+            .clone()
+            .or_else(|| self.selected_project_id.clone())
+            .or_else(|| self.projects.first().map(|p| p.id.clone()))
+            .unwrap_or_else(|| "default".into());
+        let interval_mins = self.schedule_form.interval_mins.max(5);
+        let now_secs = chrono::Utc::now().timestamp();
+        let id = format!(
+            "sched_{}_{}",
+            now_secs,
+            self.scheduled_tasks.len() + 1
+        );
+        self.scheduled_tasks.insert(
+            0,
+            ScheduledTask {
+                id,
+                name: name.clone(),
+                project_id,
+                prompt,
+                interval_mins,
+                schedule_label: schedule_label_for_mins(interval_mins),
+                enabled: true,
+                last_run_at: None,
+                last_status: None,
+                next_run_epoch_secs: Some(now_secs + i64::from(interval_mins) * 60),
+            },
+        );
+        self.schedule_form.open = false;
+        self.schedule_form.name.clear();
+        self.schedule_form.prompt.clear();
+        self.persist_scheduled_tasks();
+        self.show_toast(format!("已创建定时任务「{name}」"));
+        true
+    }
+
+    pub fn toggle_scheduled_task(&mut self, id: &str) {
+        let now_secs = chrono::Utc::now().timestamp();
+        if let Some(task) = self.scheduled_tasks.iter_mut().find(|t| t.id == id) {
+            task.enabled = !task.enabled;
+            if task.enabled {
+                task.next_run_epoch_secs = Some(now_secs + i64::from(task.interval_mins) * 60);
+            } else {
+                task.next_run_epoch_secs = None;
+            }
+            self.persist_scheduled_tasks();
+        }
+    }
+
+    pub fn delete_scheduled_task(&mut self, id: &str) {
+        let before = self.scheduled_tasks.len();
+        self.scheduled_tasks.retain(|t| t.id != id);
+        if self.scheduled_tasks.len() < before {
+            self.persist_scheduled_tasks();
+            self.show_toast("已删除定时任务");
+        }
+    }
+
+    pub fn run_scheduled_task_now(&mut self, id: &str, tx: &mut Tx) {
+        let Some(idx) = self.scheduled_tasks.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let now_secs = chrono::Utc::now().timestamp();
+        let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+        let (project_id, prompt, name) = {
+            let task = &mut self.scheduled_tasks[idx];
+            task.last_run_at = Some(now_hhmm);
+            task.last_status = Some("已触发".into());
+            if task.enabled {
+                task.next_run_epoch_secs = Some(now_secs + i64::from(task.interval_mins) * 60);
+            }
+            (task.project_id.clone(), task.prompt.clone(), task.name.clone())
+        };
+        self.persist_scheduled_tasks();
+
+        if self.project_by_id(&project_id).is_some() {
+            self.select_project(&project_id);
+        }
+        if self.live_mode {
+            self.home_view = HomeView::NewThread;
+            self.dispatch_submitted_text(prompt, tx);
+        } else {
+            self.home_view = HomeView::Thread("th_showcase".into());
+            self.submit_plain_prompt_tx(prompt, tx);
+            self.show_toast(format!("已运行定时任务「{name}」"));
+        }
+    }
+
+    /// Periodic live-mode scheduler tick (throttled to every 15 seconds) triggering due tasks.
+    pub fn poll_scheduled_tasks(&mut self, tx: &mut Tx) -> bool {
+        if !self.live_mode || self.scheduled_tasks.is_empty() {
+            return false;
+        }
+        if self.last_schedule_check.elapsed() < Duration::from_secs(15) {
+            return false;
+        }
+        self.last_schedule_check = Instant::now();
+        let now_secs = chrono::Utc::now().timestamp();
+        let due_ids: Vec<String> = self
+            .scheduled_tasks
+            .iter()
+            .filter(|t| t.enabled && t.next_run_epoch_secs.is_some_and(|due| now_secs >= due))
+            .map(|t| t.id.clone())
+            .collect();
+        if due_ids.is_empty() {
+            return false;
+        }
+        for id in due_ids {
+            self.run_scheduled_task_now(&id, tx);
+        }
+        true
     }
 
     // ---- Settings RPC actions ----
@@ -2908,4 +3563,156 @@ pub const fn permission_mode_label(mode: PermissionMode) -> &'static str {
         PermissionMode::Auto => "自动",
         PermissionMode::ApprovalRequired => "执行前确认",
     }
+}
+
+/// Validates that a preview URL uses `http://` or `https://` and contains no CRLF, whitespace,
+/// or control characters before passing it to an external opener or raw HTTP request.
+#[must_use]
+pub(crate) fn is_safe_preview_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with('/')
+}
+
+/// Performs a short, bounded TCP + HTTP/1.1 GET probe against a local preview URL.
+pub(crate) fn probe_url_blocking(raw_url: &str) -> LocalPreviewProbeStatus {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return LocalPreviewProbeStatus::Offline {
+            reason: "未填写预览地址".into(),
+        };
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return LocalPreviewProbeStatus::Offline {
+            reason: "预览地址包含非法空白或控制字符".into(),
+        };
+    }
+    let (default_port, rest) = if let Some(s) = trimmed.strip_prefix("https://") {
+        (443u16, s)
+    } else if let Some(s) = trimmed.strip_prefix("http://") {
+        (80u16, s)
+    } else if trimmed.contains("://") {
+        return LocalPreviewProbeStatus::Offline {
+            reason: "仅支持 http:// 或 https:// 协议".into(),
+        };
+    } else {
+        (80u16, trimmed)
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        if let Some(end) = after_bracket.find(']') {
+            let h = &after_bracket[..end];
+            let p = after_bracket[end + 1..]
+                .strip_prefix(':')
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            (h, p)
+        } else {
+            return LocalPreviewProbeStatus::Offline {
+                reason: "IPv6 地址格式无效".into(),
+            };
+        }
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let Ok(p) = p_str.parse::<u16>() else {
+            return LocalPreviewProbeStatus::Offline {
+                reason: "端口号格式无效".into(),
+            };
+        };
+        (h, p)
+    } else {
+        (authority, default_port)
+    };
+    if host.is_empty() {
+        return LocalPreviewProbeStatus::Offline {
+            reason: "主机名为空".into(),
+        };
+    }
+
+    let timeout = Duration::from_millis(600);
+    let Ok(mut addrs) = (host, port).to_socket_addrs() else {
+        return LocalPreviewProbeStatus::Offline {
+            reason: format!("无法解析主机 {host}:{port}"),
+        };
+    };
+    let Some(sock_addr) = addrs.next() else {
+        return LocalPreviewProbeStatus::Offline {
+            reason: format!("未找到 {host}:{port} 可用地址"),
+        };
+    };
+
+    let started = Instant::now();
+    let mut stream = match TcpStream::connect_timeout(&sock_addr, timeout) {
+        Ok(s) => s,
+        Err(err) => {
+            return LocalPreviewProbeStatus::Offline {
+                reason: format!("连接失败（{host}:{port}：{err}）"),
+            };
+        }
+    };
+    drop(stream.set_read_timeout(Some(timeout)));
+    drop(stream.set_write_timeout(Some(timeout)));
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: pigcode-desktop/0.1\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return LocalPreviewProbeStatus::Online {
+            status_code: None,
+            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            title: None,
+        };
+    }
+
+    let mut buf = [0u8; 8192];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total += n,
+        }
+    }
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let response = String::from_utf8_lossy(&buf[..total]);
+    let status_code = response
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok());
+    let title = extract_html_title(&response);
+    LocalPreviewProbeStatus::Online {
+        status_code,
+        latency_ms,
+        title,
+    }
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start_tag = lower.find("<title")?;
+    let after_open = html[start_tag..].find('>')? + start_tag + 1;
+    let end_rel = lower[after_open..].find("</title>")?;
+    let raw = html[after_open..after_open + end_rel].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(collapsed.chars().take(80).collect())
 }

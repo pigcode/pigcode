@@ -12,15 +12,16 @@ use pigcode_protocol::{
     PlanStepStatus, ProjectId, QuestionItem,
 };
 use rune::{
-    Align, Anim, Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, Side, Spring, Transition, Tx,
-    col, el, hairline, icon, row, text,
+    Anim, Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, Spring, Transition, Tx, col, el,
+    hairline, icon, row, text,
 };
 use rune_kit::{
-    Placement, PopupItem, PopupList, TextArea, TextInput, popover, scrim,
+    Placement, PopupItem, PopupList, Switch, TextArea, TextInput, popover, scrim,
 };
 
 use crate::state::{
-    ApprovalDecision, DesktopState, HomeView, SplitterId, TERMINAL_DRAWER_DEFAULT_FRAC,
+    ApprovalDecision, DesktopState, HomeView, SCHEDULE_PRESETS, ScheduledTask, SplitterId,
+    TERMINAL_DRAWER_DEFAULT_FRAC,
 };
 use crate::terminal_view::{TerminalSurfaceKeys, build_terminal_surface_with_keys};
 use crate::ui::icons;
@@ -475,6 +476,298 @@ fn build_schedules_view(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(el().grow(1.0))
         .child(build_main_layout_controls(state, t));
 
+    let count = state.scheduled_tasks.len();
+    let form_open = state.schedule_form.open;
+    let cursor = t.interactive_cursor();
+
+    let header_row = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("定时任务").font(t.ty_heading).color(t.text_primary))
+                .child(
+                    text(if count == 0 {
+                        "按计划在本地自动触发项目 Agent 会话".to_owned()
+                    } else {
+                        format!("共 {count} 个本地定时任务 · 持久化保存在当前配置目录")
+                    })
+                    .font(t.ty_caption)
+                    .color(t.text_muted),
+                ),
+        )
+        .child(
+            row()
+                .key("schedules-new-btn")
+                .role("button")
+                .h(30.0)
+                .px(12.0)
+                .gap(5.0)
+                .center_y()
+                .radius(15.0)
+                .fill(if form_open {
+                    t.surface_active
+                } else {
+                    t.text_primary
+                })
+                .cursor(cursor)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(|s: &mut DesktopState| {
+                    if s.schedule_form.open {
+                        s.schedule_form.open = false;
+                    } else {
+                        s.open_new_schedule_form();
+                    }
+                })
+                .child(
+                    icon(
+                        if form_open { &icons::CLOSE } else { &icons::PLUS },
+                        12.0,
+                    )
+                    .color(if form_open {
+                        t.text_primary
+                    } else {
+                        t.content_bg
+                    }),
+                )
+                .child(
+                    text(if form_open { "收起表单" } else { "新建定时任务" })
+                        .font(t.ty_caption)
+                        .color(if form_open {
+                            t.text_primary
+                        } else {
+                            t.content_bg
+                        }),
+                ),
+        );
+
+    let mut content = col()
+        .w_full()
+        .max_w(720.0)
+        .min_w(0.0)
+        .gap(0.0)
+        .child(el().w_full().pb(16.0).child(header_row))
+        .child(hairline(t.hairline).w_full());
+
+    if form_open {
+        let selected_proj_name = state
+            .schedule_form
+            .project_id
+            .as_deref()
+            .and_then(|pid| state.project_by_id(pid))
+            .map(|p| p.name.clone())
+            .or_else(|| state.projects.first().map(|p| p.name.clone()))
+            .unwrap_or_else(|| "默认项目".into());
+
+        let mut presets = row().gap(6.0).center_y();
+        for &(mins, label) in SCHEDULE_PRESETS {
+            let active = state.schedule_form.interval_mins == mins;
+            let mut pill = el()
+                .key(format!("schedule-preset-{mins}"))
+                .role("button")
+                .h(26.0)
+                .px(10.0)
+                .radius(13.0)
+                .center()
+                .border(0.5, if active { t.control_border } else { t.hairline })
+                .fill(if active {
+                    t.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .cursor(cursor)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(move |s: &mut DesktopState| {
+                    s.schedule_form.interval_mins = mins;
+                })
+                .child(
+                    text(label)
+                        .font(t.ty_small)
+                        .color(if active {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        }),
+                );
+            if !active {
+                pill = pill.hover(t.hover);
+            }
+            presets = presets.child(pill);
+        }
+
+        let form = col()
+            .key("schedules-create-form")
+            .w_full()
+            .py(16.0)
+            .gap(12.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .center_y()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .child(text("任务名称").font(t.ty_small).color(t.text_muted))
+                            .child(
+                                el().w_full()
+                                    .h(32.0)
+                                    .px(10.0)
+                                    .radius(8.0)
+                                    .fill(t.field_bg)
+                                    .border(0.5, t.control_border)
+                                    .center_y()
+                                    .child(
+                                        TextInput::new(&state.schedule_form.name)
+                                            .plain()
+                                            .label("定时任务名称")
+                                            .placeholder("例如：每日 Clippy 与测试巡检")
+                                            .width(None)
+                                            .on_edit(|s: &mut DesktopState| &mut s.schedule_form.name)
+                                            .build(&t.kit)
+                                            .key("schedule_form_name"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .gap(4.0)
+                            .child(text("所属项目").font(t.ty_small).color(t.text_muted))
+                            .child(
+                                row()
+                                    .key("schedule-form-project-btn")
+                                    .role("button")
+                                    .h(32.0)
+                                    .px(10.0)
+                                    .gap(6.0)
+                                    .center_y()
+                                    .radius(8.0)
+                                    .border(0.5, t.control_border)
+                                    .cursor(cursor)
+                                    .hover(t.hover)
+                                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                                    .on_press(|s: &mut DesktopState| {
+                                        s.cycle_schedule_form_project();
+                                    })
+                                    .child(icon(&icons::FOLDER, 13.0).color(t.text_secondary))
+                                    .child(
+                                        text(selected_proj_name)
+                                            .font(t.ty_caption)
+                                            .color(t.text_primary),
+                                    )
+                                    .child(
+                                        icon(&icons::CHEVRON_DOWN, 11.0).color(t.text_muted),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(5.0)
+                    .child(text("执行频率").font(t.ty_small).color(t.text_muted))
+                    .child(presets),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(text("执行指令").font(t.ty_small).color(t.text_muted))
+                    .child(
+                        el().w_full()
+                            .radius(8.0)
+                            .fill(t.field_bg)
+                            .border(0.5, t.control_border)
+                            .child(
+                                TextArea::new(&state.schedule_form.prompt)
+                                    .plain()
+                                    .label("定时任务执行指令")
+                                    .placeholder("输入到达时间后发送给 Agent 的提示词…")
+                                    .width(None)
+                                    .rows(3)
+                                    .on_edit(|s: &mut DesktopState| &mut s.schedule_form.prompt)
+                                    .build(&t.kit)
+                                    .key("schedule_form_prompt"),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_end()
+                    .gap(8.0)
+                    .child(
+                        el().key("schedule-form-cancel")
+                            .role("button")
+                            .h(28.0)
+                            .px(12.0)
+                            .radius(14.0)
+                            .center()
+                            .border(0.5, t.control_border)
+                            .cursor(cursor)
+                            .hover(t.hover)
+                            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                            .on_press(|s: &mut DesktopState| {
+                                s.schedule_form.open = false;
+                            })
+                            .child(text("取消").font(t.ty_caption).color(t.text_secondary)),
+                    )
+                    .child(
+                        el().key("schedule-form-save")
+                            .role("button")
+                            .h(28.0)
+                            .px(14.0)
+                            .radius(14.0)
+                            .center()
+                            .fill(t.text_primary)
+                            .cursor(cursor)
+                            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                            .on_press(|s: &mut DesktopState| {
+                                let _ = s.save_schedule_from_form();
+                            })
+                            .child(text("保存任务").font(t.ty_caption).color(t.content_bg)),
+                    ),
+            );
+
+        content = content.child(form).child(hairline(t.hairline).w_full());
+    }
+
+    if state.scheduled_tasks.is_empty() {
+        content = content.child(
+            col()
+                .w_full()
+                .py(48.0)
+                .center()
+                .gap(8.0)
+                .child(icon(&icons::CLOCK, 22.0).color(t.text_muted))
+                .child(
+                    text("还没有定时任务")
+                        .font(t.ty_ui_medium)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    text("点击右上角「新建定时任务」按固定间隔自动创建并执行项目会话")
+                        .font(t.ty_caption)
+                        .color(t.text_muted),
+                ),
+        );
+    } else {
+        for (idx, task) in state.scheduled_tasks.iter().enumerate() {
+            if idx > 0 {
+                content = content.child(hairline(t.hairline).w_full());
+            }
+            content = content.child(build_schedule_task_row(task, state, t));
+        }
+    }
+
     col()
         .key("home-schedules-view")
         .w_full()
@@ -482,19 +775,138 @@ fn build_schedules_view(state: &DesktopState, t: &PigcodeTheme) -> El {
         .shrink()
         .min_w(0.0)
         .min_h(0.0)
+        .instant_changes()
         .child(top_bar)
         .child(
             col()
                 .w_full()
                 .grow(1.0)
-                .center()
-                .gap(8.0)
-                .child(icon(&icons::CLOCK, 24.0).color(t.text_muted))
-                .child(text("定时任务").font(t.ty_heading).color(t.text_primary))
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .items_center()
+                .px(28.0)
+                .py(20.0)
+                .child(content),
+        )
+}
+
+fn build_schedule_task_row(task: &ScheduledTask, state: &DesktopState, t: &PigcodeTheme) -> El {
+    let cursor = t.interactive_cursor();
+    let project_name = state
+        .project_by_id(&task.project_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| task.project_id.clone());
+    let run_id = task.id.clone();
+    let toggle_id = task.id.clone();
+    let del_id = task.id.clone();
+    let last_info = match (&task.last_run_at, &task.last_status) {
+        (Some(at), Some(st)) => format!("上次运行 {at} · {st}"),
+        (Some(at), None) => format!("上次运行 {at}"),
+        _ => "尚未运行".into(),
+    };
+
+    row()
+        .key(format!("schedule-row-{}", task.id))
+        .w_full()
+        .py(14.0)
+        .gap(14.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
                 .child(
-                    text("按计划在本地或远程主机自动触发 Agent 会话，将在后续 M2 迭代接入")
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(task.name.clone())
+                                .font(t.ty_ui_medium)
+                                .color(if task.enabled {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                })
+                                .truncate(),
+                        )
+                        .child(
+                            el().px(6.0)
+                                .py(1.5)
+                                .radius(4.0)
+                                .fill(t.field_bg)
+                                .child(
+                                    text(project_name)
+                                        .font(t.ty_small)
+                                        .color(t.text_secondary),
+                                ),
+                        )
+                        .child(
+                            text(task.schedule_label.clone())
+                                .font(t.ty_small)
+                                .color(t.text_muted),
+                        ),
+                )
+                .child(
+                    text(task.prompt.clone())
                         .font(t.ty_caption)
-                        .color(t.text_muted),
+                        .color(t.text_secondary)
+                        .truncate(),
+                )
+                .child(text(last_info).font(t.ty_small).color(t.text_muted)),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().key(format!("schedule-run-{}", task.id))
+                        .role("button")
+                        .h(26.0)
+                        .px(10.0)
+                        .radius(13.0)
+                        .center()
+                        .border(0.5, t.control_border)
+                        .cursor(cursor)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                            s.run_scheduled_task_now(&run_id, tx);
+                        })
+                        .child(text("立即运行").font(t.ty_small).color(t.text_primary)),
+                )
+                .child(
+                    Switch::new(task.enabled)
+                        .flat()
+                        .label(format!("启用定时任务 {}", task.name))
+                        .hide_label()
+                        .on_toggle(move |s: &mut DesktopState| {
+                            s.toggle_scheduled_task(&toggle_id);
+                        })
+                        .build(&t.kit)
+                        .key(format!("schedule-toggle-{}", task.id)),
+                )
+                .child(
+                    el().key(format!("schedule-delete-{}", task.id))
+                        .role("button")
+                        .label(format!("删除 {}", task.name))
+                        .help("删除任务")
+                        .size(24.0, 24.0)
+                        .radius(5.0)
+                        .center()
+                        .cursor(cursor)
+                        .hover(t.hover)
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .on_press(move |s: &mut DesktopState| {
+                            s.delete_scheduled_task(&del_id);
+                        })
+                        .child(icon(&icons::CLOSE, 11.5).color(t.text_muted)),
                 ),
         )
 }
@@ -2085,34 +2497,77 @@ fn mount_composer_popup(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
     let trigger = state.composer.active_trigger();
     let candidates = state.composer.filtered_candidates();
     let popup_open = trigger.is_some() && !candidates.is_empty() && !state.composer.is_composing();
+    if !popup_open {
+        return;
+    }
 
     let popup_items: Vec<PopupItem> = candidates
         .iter()
         .map(|item| {
-            PopupItem::new(item.id.clone(), item.label.clone())
-                .description(item.description.clone())
+            let mut pi = PopupItem::new(item.id.clone(), item.label.clone())
+                .description(item.description.clone());
+            if let Some(badge) = &item.badge {
+                pi = pi.trailing(
+                    el().px(5.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .fill(t.field_bg)
+                        .child(text(badge.clone()).font(t.ty_small).color(t.text_muted)),
+                );
+            }
+            pi
         })
         .collect();
 
-    PopupList::<DesktopState>::new("composer_popup", "composer_box")
-        .anchored("composer_box", Side::Top, Align::Start, 6.0)
-        .open(popup_open)
-        .width(380.0)
-        .max_height(200.0)
+    let list_el = PopupList::<DesktopState>::new("composer_popup_list", "composer_box")
+        .width(400.0)
+        .max_height(216.0)
         .items(popup_items)
         .active(Some(state.composer.popup_active))
         .on_active(|s: &mut DesktopState, idx| {
             s.composer.popup_active = idx;
         })
-        .on_choose(|s: &mut DesktopState, id, _tx| {
-            s.composer.apply_candidate(id);
+        .on_choose(|s: &mut DesktopState, id, tx| {
+            s.choose_composer_candidate_tx(id, tx);
         })
         .on_close(|s: &mut DesktopState| {
             if let Some(trig) = s.composer.active_trigger() {
                 s.composer.popup_dismissed_at = Some(trig.range.start);
             }
         })
-        .build(&t.kit, layer);
+        .build_list(&t.kit);
+
+    let footer = row()
+        .key("composer-popup-hint")
+        .w_full()
+        .px(10.0)
+        .py(5.0)
+        .center_y()
+        .child(
+            text("↑↓ 选择 · ↵ 插入 · Esc 关闭")
+                .font(t.ty_small)
+                .color(t.text_muted),
+        );
+
+    let card = col()
+        .key("composer_popup")
+        .w(400.0)
+        .radius(10.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.control_border)
+        .box_shadow(t.overlay_shadow_key)
+        .clip_rounded(10.0)
+        .child(list_el)
+        .child(hairline(t.hairline).w_full())
+        .child(footer);
+
+    layer.push(popover::anchored(
+        &t.kit,
+        card,
+        "composer_box",
+        Placement::TopStart,
+        6.0,
+    ));
 }
 
 /// Custom Project picker popover matching `pigcode/pigcode-electron`'s `composer-project.tsx`:

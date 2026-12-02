@@ -2169,7 +2169,7 @@ fn render_file_summary_card(
     }
 
     let mut card = col()
-        .key(card_key)
+        .key(&card_key)
         .w_full()
         .min_w(0.0)
         .radius(12.0)
@@ -2186,9 +2186,12 @@ fn render_file_summary_card(
             }
             let (name, parent) = split_file_path(path);
             let fp_open = path.clone();
+            let fp_row_diff = path.clone();
+            let fp_review_diff = path.clone();
             let row_pair = turn_cp_pair.clone();
             let review_pair = turn_cp_pair.clone();
             let mut file_btn = row()
+                .key(format!("{card_key}-file-{idx}"))
                 .role("button")
                 .grow(1.0)
                 .shrink()
@@ -2200,8 +2203,8 @@ fn render_file_summary_card(
                 .radius(6.0)
                 .cursor(t.interactive_cursor())
                 .hover(t.hover)
-                .on_press(move |s: &mut DesktopState| {
-                    s.open_diff_for_turn_or_session(row_pair.clone());
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.open_diff_for_file(&fp_row_diff, row_pair.clone(), tx);
                 })
                 .child(icon(&icons::FILE, 15.0).color(t.cv_file_fg))
                 .child(
@@ -2239,6 +2242,7 @@ fn render_file_summary_card(
             }
 
             let review_btn = el()
+                .key(format!("{card_key}-review-{idx}"))
                 .role("button")
                 .h(28.0)
                 .px(8.0)
@@ -2249,8 +2253,8 @@ fn render_file_summary_card(
                 .border(1.0, t.hairline)
                 .hover(t.hover)
                 .press(t.selected)
-                .on_press(move |s: &mut DesktopState| {
-                    s.open_diff_for_turn_or_session(review_pair.clone());
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.open_diff_for_file(&fp_review_diff, review_pair.clone(), tx);
                 })
                 .child(text("审查").font(t.ty_cv_sm).color(t.text_primary));
 

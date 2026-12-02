@@ -347,6 +347,77 @@ pub struct CheckpointItem {
     pub created_at: String,
 }
 
+/// Non-blocking TCP/HTTP status for the Local Dev Preview (`Browser`) tab.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LocalPreviewProbeStatus {
+    #[default]
+    Idle,
+    Checking,
+    Online {
+        status_code: Option<u16>,
+        latency_ms: u64,
+        title: Option<String>,
+    },
+    Offline {
+        reason: String,
+    },
+}
+
+/// Persistent local scheduled task (`schedules.json` inside `profile_dir`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledTask {
+    pub id: String,
+    pub name: String,
+    pub project_id: String,
+    pub prompt: String,
+    pub interval_mins: u32,
+    pub schedule_label: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+    #[serde(default)]
+    pub last_status: Option<String>,
+    #[serde(default)]
+    pub next_run_epoch_secs: Option<i64>,
+}
+
+pub const SCHEDULE_PRESETS: &[(u32, &str)] = &[
+    (30, "每 30 分钟"),
+    (60, "每小时"),
+    (360, "每 6 小时"),
+    (1440, "每天"),
+];
+
+#[must_use]
+pub fn schedule_label_for_mins(interval_mins: u32) -> String {
+    SCHEDULE_PRESETS
+        .iter()
+        .find(|(m, _)| *m == interval_mins)
+        .map(|(_, label)| (*label).to_owned())
+        .unwrap_or_else(|| format!("每 {interval_mins} 分钟"))
+}
+
+pub struct ScheduleDraftForm {
+    pub open: bool,
+    pub name: TextEdit,
+    pub project_id: Option<String>,
+    pub interval_mins: u32,
+    pub prompt: TextEdit,
+}
+
+impl Default for ScheduleDraftForm {
+    fn default() -> Self {
+        Self {
+            open: false,
+            name: TextEdit::new(""),
+            project_id: None,
+            interval_mins: 60,
+            prompt: TextEdit::new(""),
+        }
+    }
+}
+
 pub struct WorkbenchState {
     pub open: bool,
     pub maximized: bool,
@@ -359,11 +430,18 @@ pub struct WorkbenchState {
     pub new_tab_query: TextEdit,
     pub next_new_tab_seq: usize,
     pub browser_url_edit: TextEdit,
+    pub browser_probe: Arc<Mutex<LocalPreviewProbeStatus>>,
+    pub browser_probe_snapshot: LocalPreviewProbeStatus,
     pub files: WorkspaceFilesState,
     pub terminals: HashMap<usize, TerminalViewState>,
     pub diff_state: DiffState,
     pub diff_scope: WorkbenchDiffScope,
     pub diff_has_session_checkpoints: bool,
+    pub diff_base_checkpoint_id: Option<String>,
+    pub diff_to_checkpoint_id: Option<String>,
+    pub diff_base_picker_open: bool,
+    pub pending_diff_scroll_path: Option<String>,
+    pub pending_diff_scroll_awaiting_load: bool,
     pub diff_file_count: usize,
     pub diff_added: usize,
     pub diff_removed: usize,
@@ -437,11 +515,18 @@ impl WorkbenchState {
             new_tab_query: TextEdit::new(""),
             next_new_tab_seq: 1,
             browser_url_edit: TextEdit::new("http://localhost:3000"),
+            browser_probe: Arc::new(Mutex::new(LocalPreviewProbeStatus::Idle)),
+            browser_probe_snapshot: LocalPreviewProbeStatus::Idle,
             files,
             terminals: HashMap::new(),
             diff_state,
             diff_scope: WorkbenchDiffScope::Session,
             diff_has_session_checkpoints: true,
+            diff_base_checkpoint_id: None,
+            diff_to_checkpoint_id: None,
+            diff_base_picker_open: false,
+            pending_diff_scroll_path: None,
+            pending_diff_scroll_awaiting_load: false,
             diff_file_count,
             diff_added,
             diff_removed,
@@ -489,11 +574,18 @@ impl WorkbenchState {
             new_tab_query: TextEdit::new(""),
             next_new_tab_seq: 1,
             browser_url_edit: TextEdit::new("http://localhost:3000"),
+            browser_probe: Arc::new(Mutex::new(LocalPreviewProbeStatus::Idle)),
+            browser_probe_snapshot: LocalPreviewProbeStatus::Idle,
             files: WorkspaceFilesState::empty(),
             terminals: HashMap::new(),
             diff_state,
             diff_scope: WorkbenchDiffScope::Session,
             diff_has_session_checkpoints: false,
+            diff_base_checkpoint_id: None,
+            diff_to_checkpoint_id: None,
+            diff_base_picker_open: false,
+            pending_diff_scroll_path: None,
+            pending_diff_scroll_awaiting_load: false,
             diff_file_count: 0,
             diff_added: 0,
             diff_removed: 0,
@@ -1626,6 +1718,10 @@ pub struct DesktopState {
     pub terminal_drawer_frac: f32,
     pub pty_status: String,
     pub wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    // Local scheduled tasks (`schedules.json`)
+    pub scheduled_tasks: Vec<ScheduledTask>,
+    pub schedule_form: ScheduleDraftForm,
+    pub last_schedule_check: Instant,
     // Settings, command palette & Windows app menu
     pub settings: SettingsState,
     pub palette: CommandPaletteState,
@@ -1940,7 +2036,7 @@ impl Default for DesktopState {
         let mut initial_term = TerminalViewState::default();
         initial_term.cwd_name = workbench.files.root_name.clone();
 
-        Self {
+        let mut state = Self {
             store,
             live_mode: false,
             host_bridge: None,
@@ -2062,12 +2158,42 @@ impl Default for DesktopState {
             terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
             pty_status: "Headless 确定性仿真器".into(),
             wake_cb: None,
+            scheduled_tasks: vec![
+                ScheduledTask {
+                    id: "sched_clippy".into(),
+                    name: "每日工作区静态检查与测试".into(),
+                    project_id: "proj_pigcode".into(),
+                    prompt: "运行 cargo clippy --workspace --all-targets -- -D warnings 与 cargo test，汇总所有告警与回归风险。".into(),
+                    interval_mins: 1440,
+                    schedule_label: "每天".into(),
+                    enabled: true,
+                    last_run_at: Some("09:00".into()),
+                    last_status: Some("已触发".into()),
+                    next_run_epoch_secs: None,
+                },
+                ScheduledTask {
+                    id: "sched_relay".into(),
+                    name: "中继服务延迟与证书巡检".into(),
+                    project_id: "proj_relay".into(),
+                    prompt: "检查 pigcode-relay TLS 证书有效期与慢消费者背压指标，输出简明摘要。".into(),
+                    interval_mins: 360,
+                    schedule_label: "每 6 小时".into(),
+                    enabled: false,
+                    last_run_at: Some("昨天 18:00".into()),
+                    last_status: Some("已暂停".into()),
+                    next_run_epoch_secs: None,
+                },
+            ],
+            schedule_form: ScheduleDraftForm::default(),
+            last_schedule_check: Instant::now(),
             settings,
             palette: CommandPaletteState::default(),
             app_menu: AppMenuState::default(),
             toast_message: None,
             toast_expires_at: None,
-        }
+        };
+        state.sync_composer_thread_mentions();
+        state
     }
 }
 
@@ -2203,6 +2329,9 @@ impl DesktopState {
             terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
             pty_status: "正在启动本机 PTY…".into(),
             wake_cb: None,
+            scheduled_tasks: Vec::new(),
+            schedule_form: ScheduleDraftForm::default(),
+            last_schedule_check: Instant::now(),
             settings,
             palette: CommandPaletteState::default(),
             app_menu: AppMenuState::default(),
@@ -2535,6 +2664,11 @@ impl DesktopState {
         self.workdir_picker_open = false;
         self.branch_picker_open = false;
         self.agent_picker_open = false;
+        self.workbench.diff_base_checkpoint_id = None;
+        self.workbench.diff_to_checkpoint_id = None;
+        self.workbench.diff_base_picker_open = false;
+        self.workbench.pending_diff_scroll_path = None;
+        self.workbench.pending_diff_scroll_awaiting_load = false;
         self.question_draft_selected.clear();
         self.question_draft_custom.clear();
         self.transcript_motion.clear();
@@ -2545,8 +2679,12 @@ impl DesktopState {
         self.pending_scroll_transcript_bottom = self.transcript_stick_bottom;
         if let Some(th) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             th.unread = false;
+            if !self.live_mode {
+                self.selected_project_id = Some(th.project_id.clone());
+            }
         }
         self.on_thread_opened_live(thread_id);
+        self.sync_composer_thread_mentions();
     }
 
     /// Opens `thread_id` and immediately queues an instant scroll-to-bottom pin on `tx` so
@@ -2953,8 +3091,15 @@ impl DesktopState {
             self.submit_composer_live_tx(tx);
             return;
         }
-        let had_content = !self.composer.edit.text.trim().is_empty()
-            || self.composer.edit.pills().next().is_some();
+        let body = self.composer.edit.text.trim().to_owned();
+        if let Some(rewritten) = self.try_execute_slash_command(&body, tx) {
+            if let Some(prompt) = rewritten {
+                self.submit_plain_prompt_tx(prompt, tx);
+            }
+            return;
+        }
+        let had_content =
+            !body.is_empty() || self.composer.edit.pills().next().is_some();
         let was_new_thread = matches!(self.home_view, HomeView::NewThread);
         if self.composer.submit() && had_content {
             if was_new_thread {

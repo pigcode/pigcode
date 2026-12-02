@@ -26,7 +26,8 @@ use rune::{
     Transition, Tx, col, el, hairline, icon, rich, row, text,
 };
 use rune_kit::diff::FileStatus;
-use rune_kit::{Stage, TextInput};
+use rune_kit::syntax::highlight as syntax_highlight;
+use rune_kit::{Stage, TextArea, TextAreaMetrics, TextInput};
 
 use crate::state::{DesktopState, SplitterId};
 use crate::ui::icons;
@@ -278,6 +279,7 @@ fn toolbar_icon_btn(
         .radius(5.0)
         .center()
         .cursor(t.interactive_cursor())
+        .transition(Transition::none())
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .press_motion(Anim::INSTANT, Anim::INSTANT)
         .fill(if active {
@@ -302,7 +304,10 @@ fn build_file_toolbar(
     let files = &state.workbench.files;
     let explorer_open = files.explorer_open;
     let preview_mode = files.markdown_preview;
-    let showing_source = loaded.is_some_and(|f| is_showing_code_source(f, preview_mode));
+    let is_editing = path.is_some_and(|p| files.is_editing(p));
+    let is_dirty = path.is_some_and(|p| files.is_dirty(p));
+    let is_editable = path.is_some_and(|p| files.is_editable_file(p));
+    let showing_source = !is_editing && loaded.is_some_and(|f| is_showing_code_source(f, preview_mode));
 
     let mut bar = row()
         .key("wb-files-toolbar")
@@ -310,7 +315,8 @@ fn build_file_toolbar(
         .h(34.0)
         .px(8.0)
         .gap(4.0)
-        .center_y();
+        .center_y()
+        .instant_changes();
 
     if show_explorer_toggle {
         let toggle = toolbar_icon_btn(
@@ -440,8 +446,8 @@ fn build_file_toolbar(
                 .single_line(),
         );
 
-        // `预览 / 源码` toggle for Markdown, SVG, and CSV/TSV.
-        if file.kind.supports_preview_toggle() && file.error.is_none() {
+        // `预览 / 源码` toggle for Markdown, SVG, and CSV/TSV (hidden while editing raw text).
+        if !is_editing && file.kind.supports_preview_toggle() && file.error.is_none() {
             let preview_icon = match file.kind {
                 FileKind::Csv | FileKind::Tsv => &icons::TABLE,
                 _ => &icons::EYE,
@@ -464,6 +470,7 @@ fn build_file_toolbar(
                     .radius(5.0)
                     .border(0.5, t.control_border)
                     .cursor(t.interactive_cursor())
+                    .transition(Transition::none())
                     .hover(t.hover)
                     .press(t.selected)
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
@@ -489,6 +496,124 @@ fn build_file_toolbar(
                             .single_line(),
                     ),
             );
+        }
+
+        // Inline edit controls (`编辑`/`完成`, plus `保存` & `放弃` when dirty).
+        if is_editable && let Some(rel) = path {
+            let edit_rel = rel.to_owned();
+            let mut edit_btn = row()
+                .key("wb-files-edit-btn")
+                .role("button")
+                .label(if is_editing { "退出编辑" } else { "编辑文件" })
+                .help(if is_editing { "完成编辑" } else { "编辑文件" })
+                .h(24.0)
+                .px(7.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .border(0.5, t.control_border)
+                .fill(if is_editing {
+                    t.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .cursor(t.interactive_cursor())
+                .transition(Transition::none())
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .press_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    if s.workbench.files.is_editing(&edit_rel) {
+                        s.workbench.files.stop_editing(&edit_rel);
+                    } else if s.workbench.files.start_editing(&edit_rel) {
+                        tx.focus_when_shown("wb_file_editor_input", false);
+                    }
+                })
+                .child(
+                    icon(
+                        if is_editing {
+                            &icons::CHECK
+                        } else {
+                            &icons::PENCIL
+                        },
+                        11.5,
+                    )
+                    .color(if is_editing {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    }),
+                )
+                .child(
+                    text(if is_editing { "完成" } else { "编辑" })
+                        .font(t.ty_small)
+                        .color(if is_editing {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        })
+                        .single_line(),
+                );
+            if !is_editing {
+                edit_btn = edit_btn.hover(t.hover).press(t.selected);
+            }
+            bar = bar.child(edit_btn);
+
+            if is_dirty {
+                let save_rel = rel.to_owned();
+                let discard_rel = rel.to_owned();
+                bar = bar
+                    .child(
+                        el().key("wb-files-save-btn")
+                            .role("button")
+                            .label("保存文件")
+                            .help("保存修改 (⌘S)")
+                            .h(24.0)
+                            .px(8.0)
+                            .radius(5.0)
+                            .center()
+                            .fill(t.text_primary)
+                            .cursor(t.interactive_cursor())
+                            .transition(Transition::none())
+                            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                            .press_motion(Anim::INSTANT, Anim::INSTANT)
+                            .on_press(move |s: &mut DesktopState| {
+                                let _ = s.save_file_draft(&save_rel);
+                            })
+                            .child(
+                                text("保存")
+                                    .font(t.ty_small)
+                                    .color(t.content_bg)
+                                    .single_line(),
+                            ),
+                    )
+                    .child(
+                        el().key("wb-files-discard-btn")
+                            .role("button")
+                            .label("放弃修改")
+                            .help("放弃未保存修改")
+                            .h(24.0)
+                            .px(7.0)
+                            .radius(5.0)
+                            .center()
+                            .border(0.5, t.control_border)
+                            .cursor(t.interactive_cursor())
+                            .transition(Transition::none())
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                            .press_motion(Anim::INSTANT, Anim::INSTANT)
+                            .on_press(move |s: &mut DesktopState| {
+                                s.workbench.files.discard_draft(&discard_rel);
+                                s.show_toast("已放弃未保存修改");
+                            })
+                            .child(
+                                text("放弃")
+                                    .font(t.ty_small)
+                                    .color(t.text_secondary)
+                                    .single_line(),
+                            ),
+                    );
+            }
         }
 
         // Source-mode actions: Find (`⌘F`) and Word Wrap (`自动换行`).
@@ -1129,6 +1254,12 @@ fn build_file_viewer(
             .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap());
     }
 
+    if state.workbench.files.is_editing(path)
+        && state.workbench.files.drafts.contains_key(path)
+    {
+        return build_inline_code_editor(path, file, state, t);
+    }
+
     let preview_mode = state.workbench.files.markdown_preview;
     match file.kind {
         FileKind::Image => return build_image_viewer(path, file, state, t),
@@ -1729,4 +1860,82 @@ fn build_code_viewer(
         scroll = scroll.scroll_xy();
     }
     scroll
+}
+
+// ============================================================================
+// Inline Monospace Code Editor (`wb-file-editor-*`)
+// ============================================================================
+
+fn build_inline_code_editor(
+    path: &str,
+    file: &LoadedFile,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let Some(draft) = state.workbench.files.drafts.get(path) else {
+        return build_code_viewer(path, file, effective_workbench_width(state), state, t);
+    };
+
+    let mut mono_kit = t.kit.clone();
+    mono_kit.metrics.text_area = Some(TextAreaMetrics {
+        style: t.ty_cv_mono,
+        padding: 12.0,
+    });
+    mono_kit.c.text_base = if file.language.is_some() {
+        t.code_syntax.parameter
+    } else {
+        t.text_primary
+    };
+
+    let live_spans = if let Some(lang) = file.language.as_deref() {
+        let hl = syntax_highlight(Some(lang), &draft.edit.text);
+        t.syntax_theme().spans(&hl, 0)
+    } else {
+        Vec::new()
+    };
+
+    let edit_path = path.to_owned();
+    let change_path = path.to_owned();
+    let editor = TextArea::new(&draft.edit)
+        .plain()
+        .label(format!("编辑 {path}"))
+        .width(None)
+        .rows(28)
+        .line_home_end(true)
+        .reveal_caret_on_focus(true)
+        .spans(live_spans)
+        .on_edit(move |s: &mut DesktopState| {
+            &mut s
+                .workbench
+                .files
+                .drafts
+                .entry(edit_path.clone())
+                .or_insert_with(|| crate::workspace_fs::FileDraft {
+                    edit: rune::TextEdit::new(""),
+                    original: String::new(),
+                    dirty: false,
+                })
+                .edit
+        })
+        .on_change(move |s: &mut DesktopState, _tx: &mut Tx| {
+            s.workbench.files.sync_draft_dirty(&change_path);
+        })
+        .build(&mono_kit)
+        .key("wb_file_editor_input")
+        .grow(1.0)
+        .w_full();
+
+    col()
+        .key(format!("wb-file-editor-{path}"))
+        .dir(rune::Direction::Ltr)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .fill(t.content_bg)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(editor)
 }

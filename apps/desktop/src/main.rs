@@ -1642,6 +1642,84 @@ fn scene_wave14_files_markdown_dark(s: &mut DesktopState) {
     configure_wave14_files_markdown_scene(s);
 }
 
+fn configure_wave15_file_edit_diff_scene(s: &mut DesktopState) {
+    s.home_view = HomeView::Thread("th_showcase".into());
+    s.sidebar_open = true;
+    s.terminal_drawer_open = false;
+    s.thread_details_open = false;
+    s.thread_details_popover_open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    // Expand Turn 1's FileSummary on the left transcript so file-row + 审查 jump affordance is visible.
+    s.transcript_stick_bottom = false;
+    s.transcript_follow_bottom = false;
+    s.transcript_block_expanded
+        .insert("files:th_showcase:run:run_sample_1".into(), true);
+
+    s.workbench.open = true;
+    s.workbench.maximized = false;
+    s.workbench.width = 760.0;
+    s.workbench.rendered_width = 760.0;
+
+    let rel = "crates/pigcode-protocol/src/lib.rs";
+    s.workbench.files.reveal_dir("crates/pigcode-protocol/src");
+    s.workbench.open_file_preview(rel, true);
+    let tab_id = format!("tab:file:{rel}");
+    s.workbench.select_tab(&tab_id);
+    if s.workbench.files.start_editing(rel) {
+        if let Some(draft) = s.workbench.files.drafts.get_mut(rel) {
+            let mut next = String::from("// Wave 15 inline syntax-highlighted edit draft\n");
+            next.push_str(&draft.original);
+            draft.edit.replace_text(&next);
+            draft.edit.set_caret(next.find('\n').unwrap_or(0));
+            draft.edit.focused = false;
+        }
+        s.workbench.files.sync_draft_dirty(rel);
+        // Surface the flat discard-guard banner so tab dirty dot + discard guard + Save/Discard
+        // toolbar + live syntax editor are all clearly auditable in one clean frame.
+        s.workbench.files.pending_close_dirty_tab = Some(tab_id);
+    }
+}
+
+fn scene_wave15_file_edit_diff_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave15_file_edit_diff_scene(s);
+}
+
+fn scene_wave15_file_edit_diff_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave15_file_edit_diff_scene(s);
+}
+
+fn configure_wave15_schedules_scene(s: &mut DesktopState) {
+    s.nav = crate::state::PrimaryNav::Home;
+    s.home_view = HomeView::Schedules;
+    s.sidebar_open = true;
+    s.workbench.open = false;
+    s.workbench.maximized = false;
+    s.terminal_drawer_open = false;
+    s.thread_details_open = false;
+    s.thread_details_popover_open = false;
+    s.open_new_schedule_form();
+    s.schedule_form.name.replace_text("每周依赖安全审计");
+    s.schedule_form.project_id = Some("proj_pigcode".into());
+    s.schedule_form.interval_mins = 1440;
+    s.schedule_form
+        .prompt
+        .replace_text("检查 Cargo.lock 依赖版本更新与安全通告，整理优先升级清单并给出兼容性风险说明。");
+    s.schedule_form.name.focused = false;
+    s.schedule_form.prompt.focused = false;
+}
+
+fn scene_wave15_schedules_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    configure_wave15_schedules_scene(s);
+}
+
+fn scene_wave15_schedules_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    configure_wave15_schedules_scene(s);
+}
+
 fn main() {
     let is_snap_mode = std::env::args().any(|arg| arg == "--snap");
     rune::text::set_face_weights(ui::theme::BUNDLED_FACE_WEIGHTS);
@@ -1753,11 +1831,23 @@ fn main() {
             "wave14-files-markdown-dark",
             scene_wave14_files_markdown_dark,
         ),
+        (
+            "wave15-file-edit-diff-light",
+            scene_wave15_file_edit_diff_light,
+        ),
+        (
+            "wave15-file-edit-diff-dark",
+            scene_wave15_file_edit_diff_dark,
+        ),
+        ("wave15-schedules-light", scene_wave15_schedules_light),
+        ("wave15-schedules-dark", scene_wave15_schedules_dark),
     ];
     spec.poll = Some(|s: &mut DesktopState, _now, tx| {
         let mut changed = s.poll_runtime();
         changed |= s.sync_runtime_font_families(tx);
         changed |= s.drain_pending_transcript_scroll(tx);
+        changed |= s.try_drain_pending_diff_scroll(tx);
+        changed |= s.poll_scheduled_tasks(tx);
         changed
     });
     spec.on_key = Some(ui::handle_global_shortcut);
@@ -7879,5 +7969,774 @@ new file mode 100644
         assert!(rt.find("preview-controls").is_some());
 
         drop(fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn m2_wave15_file_editing_save_dirty_dot_and_discard_guard() {
+        use crate::workspace_fs::{FileDraft, WorkspaceFilesState};
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("pigcode_wave15_edit_{nonce}"));
+        fs::create_dir_all(root.join("src")).expect("create fixture dir");
+        let file_path = root.join("src/lib.rs");
+        fs::write(&file_path, "pub fn answer() -> usize {\n    41\n}\n").unwrap();
+
+        let mut state = DesktopState::default();
+        state.workbench.open = true;
+        state.workbench.width = 760.0;
+        state.workbench.rendered_width = 760.0;
+        state.workbench.files = WorkspaceFilesState::from_root(root.clone());
+        state.workbench.files.reveal_dir("src");
+        state.workbench.open_file_preview("src/lib.rs", true);
+        let tab_id = "tab:file:src/lib.rs".to_owned();
+        state.workbench.select_tab(&tab_id);
+
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(state, view, (1440.0, 920.0), env);
+        rt.frame(0.0);
+        rt.frame(0.2);
+
+        // 1. Click Edit -> inline syntax-highlighted monospace TextArea mounts.
+        let (ex, ey) = rt.find("wb-files-edit-btn").expect("edit button");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(0.0);
+        assert!(rt.state.workbench.files.is_editing("src/lib.rs"));
+        assert!(rt.find("wb-file-editor-src/lib.rs").is_some());
+        assert!(rt.find("wb-tab-dirty-tab:file:src/lib.rs").is_none());
+
+        // 2. Edit content -> dirty dot + Save/Discard buttons appear.
+        let edited_v1 = "pub fn answer() -> usize {\n    42\n}\n";
+        rt.update(|s, _| {
+            let draft = s.workbench.files.drafts.get_mut("src/lib.rs").unwrap();
+            draft.edit.replace_text(edited_v1);
+            s.workbench.files.sync_draft_dirty("src/lib.rs");
+        });
+        rt.frame(0.0);
+        assert!(rt.state.workbench.files.is_dirty("src/lib.rs"));
+        assert!(rt.find("wb-tab-dirty-tab:file:src/lib.rs").is_some());
+        assert!(rt.find("wb-files-save-btn").is_some());
+        assert!(rt.find("wb-files-discard-btn").is_some());
+
+        // 3. Attempting to close dirty tab raises inline discard guard instead of losing edits.
+        rt.update(|s, _| s.request_close_workbench_tab(&tab_id));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.workbench.files.pending_close_dirty_tab.as_deref(),
+            Some("tab:file:src/lib.rs")
+        );
+        assert!(rt.find("wb-dirty-close-guard").is_some());
+        assert!(rt.find("wb-dirty-save-close").is_some());
+        assert!(rt.find("wb-dirty-discard-close").is_some());
+        assert!(rt.state.workbench.tabs.iter().any(|t| t.id == tab_id));
+
+        // Esc dismisses discard guard cleanly without closing or reverting draft.
+        rt.update(|s, tx| {
+            assert!(ui::handle_global_shortcut(s, &key(Key::Escape), tx));
+        });
+        rt.frame(0.0);
+        assert!(rt.state.workbench.files.pending_close_dirty_tab.is_none());
+        assert!(rt.state.workbench.files.is_dirty("src/lib.rs"));
+
+        // 4. ⌘S saves draft to disk, clears dirty dot, and reloads syntax highlights.
+        rt.update(|s, tx| {
+            let handled = ui::handle_global_shortcut(
+                s,
+                &KeyEvent {
+                    key: Key::Command('s'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                },
+                tx,
+            );
+            assert!(handled, "⌘S must save active dirty file draft");
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.workbench.files.is_dirty("src/lib.rs"));
+        assert!(rt.find("wb-tab-dirty-tab:file:src/lib.rs").is_none());
+        assert_eq!(fs::read_to_string(&file_path).unwrap(), edited_v1);
+        let reloaded = rt
+            .state
+            .workbench
+            .files
+            .loaded_file("src/lib.rs")
+            .unwrap();
+        assert_eq!(reloaded.content, edited_v1);
+        assert!(
+            reloaded.line_highlights.iter().map(Vec::len).sum::<usize>() > 0,
+            "reloaded Rust file should preserve syntax highlight spans"
+        );
+
+        // 5. Saving or discarding while dirty guard is open clears `pending_close_dirty_tab` immediately,
+        // and closing `tab:files` while its selected file is dirty is also guarded!
+        rt.update(|s, _| {
+            let draft = s.workbench.files.drafts.get_mut("src/lib.rs").unwrap();
+            draft.edit.replace_text("discard me");
+            s.workbench.files.sync_draft_dirty("src/lib.rs");
+            s.request_close_workbench_tab(&tab_id);
+        });
+        rt.frame(0.0);
+        rt.frame(0.35);
+        assert!(rt.find("wb-dirty-close-guard").is_some());
+        // Discarding via toolbar button clears `pending_close_dirty_tab` so guard disappears (no stale banner).
+        let (tb_dx, tb_dy) = rt.find("wb-files-discard-btn").expect("toolbar discard btn");
+        rt.pointer_down(tb_dx, tb_dy);
+        rt.pointer_up(tb_dx, tb_dy);
+        rt.frame(0.0);
+        assert!(rt.state.workbench.files.pending_close_dirty_tab.is_none());
+        assert!(rt.find("wb-dirty-close-guard").is_none());
+
+        // Re-edit and verify `wb-dirty-discard-close` removes tab without touching saved disk content.
+        rt.update(|s, _| {
+            assert!(s.workbench.files.start_editing("src/lib.rs"));
+            let draft = s.workbench.files.drafts.get_mut("src/lib.rs").unwrap();
+            draft.edit.replace_text("discard me 2");
+            s.workbench.files.sync_draft_dirty("src/lib.rs");
+            s.request_close_workbench_tab(&tab_id);
+        });
+        rt.frame(0.0);
+        rt.frame(0.35);
+        let (dx, dy) = rt.find("wb-dirty-discard-close").expect("discard close");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        rt.frame(0.2);
+        assert!(!rt.state.workbench.tabs.iter().any(|t| t.id == tab_id));
+        assert!(!rt.state.workbench.files.is_dirty("src/lib.rs"));
+        assert_eq!(fs::read_to_string(&file_path).unwrap(), edited_v1);
+
+        // Guarding `tab:files` close when its selected file is dirty.
+        rt.update(|s, _| {
+            s.workbench.select_tab("tab:files");
+            s.workbench.files.select_file("src/lib.rs");
+            assert!(s.workbench.files.start_editing("src/lib.rs"));
+            let draft = s.workbench.files.drafts.get_mut("src/lib.rs").unwrap();
+            draft.edit.replace_text("files tab dirty edit");
+            s.workbench.files.sync_draft_dirty("src/lib.rs");
+            s.request_close_workbench_tab("tab:files");
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.workbench.files.pending_close_dirty_tab.as_deref(),
+            Some("tab:files")
+        );
+        assert!(rt.find("wb-dirty-close-guard").is_some());
+        rt.update(|s, _| s.confirm_discard_and_close_dirty_tab());
+        assert!(!rt.state.workbench.tabs.iter().any(|t| t.id == "tab:files"));
+        assert!(!rt.state.workbench.files.is_dirty("src/lib.rs"));
+
+        // 6. Path traversal and dangling/external symlink save attempts must all be rejected cleanly.
+        let outside_dir = std::env::temp_dir().join(format!("pigcode_wave15_outside_{nonce}"));
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        let outside_dangling = outside_dir.join("never_create.rs");
+        let outside_existing = outside_dir.join("existing_outside.rs");
+        fs::write(&outside_existing, "untouched").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dangling, root.join("src/dangling_link.rs"))
+                .expect("create dangling symlink");
+            std::os::unix::fs::symlink(&outside_existing, root.join("src/external_link.rs"))
+                .expect("create external symlink");
+        }
+        rt.update(|s, _| {
+            s.workbench.files.drafts.insert(
+                "../escape_wave15.txt".into(),
+                FileDraft {
+                    edit: rune::TextEdit::new("nope"),
+                    original: String::new(),
+                    dirty: true,
+                },
+            );
+            let res = s.workbench.files.save_draft("../escape_wave15.txt");
+            assert!(res.is_err(), "path traversal outside workspace root must fail");
+
+            #[cfg(unix)]
+            {
+                s.workbench.files.drafts.insert(
+                    "src/dangling_link.rs".into(),
+                    FileDraft {
+                        edit: rune::TextEdit::new("pwned"),
+                        original: String::new(),
+                        dirty: true,
+                    },
+                );
+                assert!(
+                    s.workbench.files.save_draft("src/dangling_link.rs").is_err(),
+                    "dangling symlink escaping workspace root must fail closed"
+                );
+                s.workbench.files.drafts.insert(
+                    "src/external_link.rs".into(),
+                    FileDraft {
+                        edit: rune::TextEdit::new("pwned"),
+                        original: String::new(),
+                        dirty: true,
+                    },
+                );
+                assert!(
+                    s.workbench.files.save_draft("src/external_link.rs").is_err(),
+                    "live external symlink escaping workspace root must fail closed"
+                );
+            }
+        });
+        assert!(!outside_dangling.exists());
+        assert_eq!(fs::read_to_string(&outside_existing).unwrap(), "untouched");
+
+        drop(fs::remove_dir_all(&outside_dir));
+        drop(fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn m2_wave15_diff_checkpoint_baseline_picker_and_file_summary_jump() {
+        let mut state = DesktopState {
+            terminal_drawer_open: false,
+            transcript_stick_bottom: false,
+            transcript_follow_bottom: false,
+            ..DesktopState::default()
+        };
+        state.workbench.open = true;
+        state.workbench.width = 620.0;
+        state.workbench.rendered_width = 620.0;
+        state.workbench.select_tab("tab:diff");
+        state
+            .transcript_block_expanded
+            .insert("files:th_showcase:run:run_sample_1".into(), true);
+
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(state, view, (1440.0, 920.0), env);
+        rt.frame(0.0);
+        rt.frame(0.2);
+
+        // 1. Diff toolbar controls: baseline picker, prev/next hunk, wrap toggle.
+        assert!(rt.find("wb-diff-base-picker").is_some());
+        assert!(rt.find("wb-diff-prev-hunk").is_some());
+        assert!(rt.find("wb-diff-next-hunk").is_some());
+        assert!(rt.find("wb-diff-wrap-toggle").is_some());
+
+        let initial_wrap = rt.state.workbench.diff_state.wrap();
+        let (wx, wy) = rt.find("wb-diff-wrap-toggle").unwrap();
+        rt.pointer_down(wx, wy);
+        rt.pointer_up(wx, wy);
+        rt.frame(0.0);
+        assert_ne!(rt.state.workbench.diff_state.wrap(), initial_wrap);
+
+        // Prev / Next hunk buttons run cleanly without panics.
+        let (nx, ny) = rt.find("wb-diff-next-hunk").unwrap();
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(0.0);
+        let (px, py) = rt.find("wb-diff-prev-hunk").unwrap();
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+
+        // 2. Checkpoint baseline dropdown popover opens and selects `cp_manual_1`.
+        let (bx, by) = rt.find("wb-diff-base-picker").unwrap();
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+        assert!(rt.state.workbench.diff_base_picker_open);
+        assert!(rt.find("wb-diff-base-popover").is_some());
+        assert!(rt.find("wb-diff-base-opt-session").is_some());
+        assert!(rt.find("wb-diff-base-opt-workspace").is_some());
+        let (ox, oy) = rt.find("wb-diff-base-opt-cp_manual_1").unwrap();
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(0.0);
+        assert!(!rt.state.workbench.diff_base_picker_open);
+        assert_eq!(
+            rt.state.workbench.diff_base_checkpoint_id.as_deref(),
+            Some("cp_manual_1")
+        );
+
+        // 3. Checkpoints tab "查看改动" button opens Diff with that checkpoint as baseline.
+        rt.update(|s, _| {
+            s.workbench.open_or_replace_new_tab(crate::state::WorkbenchTab {
+                id: "tab:checkpoints".into(),
+                kind: crate::state::WorkbenchTabKind::Checkpoints,
+                title: "检查点".into(),
+                badge: None,
+                closable: true,
+                preview: false,
+            });
+        });
+        rt.frame(0.0);
+        let (cx, cy) = rt.find("cp-diff-cp_base_1").expect("checkpoint diff button");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.workbench.active_tab_id.as_deref(), Some("tab:diff"));
+        assert_eq!(
+            rt.state.workbench.diff_base_checkpoint_id.as_deref(),
+            Some("cp_base_1")
+        );
+
+        // 4. Clicking Turn 1 FileSummary "审查" opens Diff and drains pending target file jump.
+        rt.update(|s, _| {
+            s.workbench.select_tab("tab:files");
+            s.workbench.open = false;
+            s.workbench.rendered_width = 0.0;
+        });
+        rt.frame(0.0);
+        rt.frame(0.4);
+        let (rx, ry) = rt
+            .find("turn-files-run:run_sample_1-review-0")
+            .expect("Turn 1 FileSummary review button");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+        rt.frame(0.1);
+        rt.update(|s, tx| {
+            let _ = s.try_drain_pending_diff_scroll(tx);
+        });
+        rt.frame(0.0);
+        assert!(rt.state.workbench.open);
+        assert_eq!(rt.state.workbench.active_tab_id.as_deref(), Some("tab:diff"));
+        assert!(
+            rt.state.workbench.pending_diff_scroll_path.is_none(),
+            "pending diff scroll path must drain once DiffView matches protocol.rs"
+        );
+
+        // 5. Regression: `open_diff_for_turn_or_session(None)` clears prior checkpoint baseline,
+        // `open_thread` clears baseline & pending jump state, and async `pending_diff_scroll_awaiting_load`
+        // defers draining until ready (while missing paths are consumed instead of staying armed).
+        rt.update(|s, _| {
+            s.workbench.diff_base_checkpoint_id = Some("cp_manual_1".into());
+            s.workbench.diff_to_checkpoint_id = Some("cp_final_1".into());
+            s.open_diff_for_turn_or_session(None);
+        });
+        assert!(rt.state.workbench.diff_base_checkpoint_id.is_none());
+        assert!(rt.state.workbench.diff_to_checkpoint_id.is_none());
+
+        rt.update(|s, tx| {
+            s.workbench.pending_diff_scroll_path = Some("nonexistent/file.rs".into());
+            s.workbench.pending_diff_scroll_awaiting_load = true;
+            assert!(
+                !s.try_drain_pending_diff_scroll(tx),
+                "must wait while async CheckpointDiff is in flight"
+            );
+            assert_eq!(
+                s.workbench.pending_diff_scroll_path.as_deref(),
+                Some("nonexistent/file.rs")
+            );
+            s.workbench.pending_diff_scroll_awaiting_load = false;
+            assert!(!s.try_drain_pending_diff_scroll(tx));
+            assert!(
+                s.workbench.pending_diff_scroll_path.is_none(),
+                "missing file target must be consumed once diff is loaded"
+            );
+        });
+
+        rt.update(|s, _| {
+            s.workbench.diff_base_checkpoint_id = Some("cp_base_1".into());
+            s.workbench.diff_to_checkpoint_id = Some("cp_final_1".into());
+            s.workbench.diff_base_picker_open = true;
+            s.workbench.pending_diff_scroll_path = Some("Cargo.toml".into());
+            s.workbench.pending_diff_scroll_awaiting_load = true;
+            s.open_thread("th_approval");
+        });
+        assert!(rt.state.workbench.diff_base_checkpoint_id.is_none());
+        assert!(rt.state.workbench.diff_to_checkpoint_id.is_none());
+        assert!(!rt.state.workbench.diff_base_picker_open);
+        assert!(rt.state.workbench.pending_diff_scroll_path.is_none());
+        assert!(!rt.state.workbench.pending_diff_scroll_awaiting_load);
+    }
+
+    #[test]
+    fn m2_wave15_composer_real_slash_commands_and_thread_mentions() {
+        let mut state = DesktopState::default();
+        state.workbench.open = false;
+        state.terminal_drawer_open = false;
+
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(state, view, (1440.0, 920.0), env);
+        rt.frame(0.0);
+
+        // 1. `@` mentions list BOTH workspace files (`文件`) and sibling project threads (`会话`),
+        // and popup displays keyboard hint footer.
+        rt.update(|s, _| {
+            s.composer.edit.replace_text("@");
+            s.composer.edit.set_caret(1);
+            s.composer.edit.focused = true;
+            s.composer.sync_after_change();
+        });
+        rt.frame(0.0);
+        let mention_items = rt.state.composer.filtered_candidates();
+        assert!(
+            mention_items
+                .iter()
+                .any(|c| c.badge.as_deref() == Some("文件")),
+            "expected workspace file candidates in `@` popup"
+        );
+        assert!(
+            mention_items
+                .iter()
+                .any(|c| c.id.starts_with("thread:") && c.badge.as_deref() == Some("会话")),
+            "expected sibling thread candidates in `@` popup"
+        );
+        assert!(rt.find("composer_popup").is_some());
+        assert!(rt.find("composer-popup-hint").is_some());
+
+        // 2. `/` popup exposes all 7 real slash commands.
+        rt.update(|s, _| {
+            s.composer.edit.replace_text("/");
+            s.composer.edit.set_caret(1);
+            s.composer.sync_after_change();
+        });
+        rt.frame(0.0);
+        let cmd_labels: Vec<String> = rt
+            .state
+            .composer
+            .filtered_candidates()
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
+        for expected in [
+            "/plan",
+            "/checkpoint",
+            "/diff",
+            "/files",
+            "/terminal",
+            "/review",
+            "/clear",
+        ] {
+            assert!(
+                cmd_labels.iter().any(|lbl| lbl == expected),
+                "missing slash command `{expected}` in {cmd_labels:?}"
+            );
+        }
+
+        // 3. Real slash command executions via `submit_composer_tx`:
+        // `/plan` toggles plan mode without pushing a message.
+        let before_msgs = rt.state.composer.messages.len();
+        assert!(!rt.state.selected_plan_mode);
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/plan");
+            s.submit_composer_tx(tx);
+        });
+        assert!(rt.state.selected_plan_mode);
+        assert_eq!(rt.state.composer.messages.len(), before_msgs);
+
+        // `/plan <prompt>` ensures plan mode is ON and submits `<prompt>`.
+        rt.update(|s, tx| {
+            s.selected_plan_mode = false;
+            s.composer.edit.replace_text("/plan 拆解桌面端发布清单");
+            s.submit_composer_tx(tx);
+        });
+        assert!(rt.state.selected_plan_mode);
+        assert_eq!(
+            rt.state.composer.messages.last().map(|m| m.text.as_str()),
+            Some("拆解桌面端发布清单")
+        );
+
+        // `/diff` opens workbench on Diff tab.
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/diff");
+            s.submit_composer_tx(tx);
+        });
+        assert!(rt.state.workbench.open);
+        assert_eq!(rt.state.workbench.active_tab_id.as_deref(), Some("tab:diff"));
+
+        // `/files` switches workbench to Files tab.
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/files");
+            s.submit_composer_tx(tx);
+        });
+        assert_eq!(
+            rt.state.workbench.active_tab_id.as_deref(),
+            Some("tab:files")
+        );
+
+        // `/terminal` opens a workbench terminal tab.
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/terminal");
+            s.submit_composer_tx(tx);
+        });
+        assert!(
+            rt.state
+                .workbench
+                .tabs
+                .iter()
+                .any(|t| matches!(t.kind, crate::state::WorkbenchTabKind::Terminal(_)))
+        );
+
+        // `/checkpoint <label>` creates a manual checkpoint with custom label.
+        let before_cps = rt.state.workbench.checkpoints.len();
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/checkpoint 里程碑快照");
+            s.submit_composer_tx(tx);
+        });
+        assert_eq!(rt.state.workbench.checkpoints.len(), before_cps + 1);
+        assert_eq!(
+            rt.state.workbench.checkpoints[0].label.as_deref(),
+            Some("里程碑快照")
+        );
+
+        // `/clear` clears showcase composer messages.
+        assert!(!rt.state.composer.messages.is_empty());
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/clear");
+            s.submit_composer_tx(tx);
+        });
+        assert!(rt.state.composer.messages.is_empty());
+
+        // 4. Regression: real `Key::Enter` via `handle_composer_key_tx` must never loop in the
+        // popup for zero-arg commands (both exact `/diff` + Enter and partial `/d` + Enter selection,
+        // plus popup click via `choose_composer_candidate_tx`).
+        rt.update(|s, tx| {
+            s.workbench.open = false;
+            s.workbench.select_tab("tab:files");
+            s.workbench.open = false;
+            s.composer.edit.replace_text("/diff");
+            s.composer.edit.set_caret(5);
+            s.composer.sync_after_change();
+            assert!(
+                s.composer.active_trigger().is_some(),
+                "popup trigger is open before Enter on `/diff`"
+            );
+            assert!(s.handle_composer_key_tx(&key(Key::Enter), tx));
+        });
+        assert!(rt.state.workbench.open);
+        assert_eq!(rt.state.workbench.active_tab_id.as_deref(), Some("tab:diff"));
+        assert!(rt.state.composer.edit.text.is_empty());
+
+        // Partial `/d` + Enter selects `/diff` from popup and executes immediately without looping.
+        rt.update(|s, tx| {
+            s.workbench.select_tab("tab:files");
+            s.workbench.open = false;
+            s.composer.edit.replace_text("/d");
+            s.composer.edit.set_caret(2);
+            s.composer.sync_after_change();
+            let cands = s.composer.filtered_candidates();
+            assert_eq!(cands.first().map(|c| c.id.as_str()), Some("cmd:diff"));
+            assert!(s.handle_composer_key_tx(&key(Key::Enter), tx));
+        });
+        assert!(rt.state.workbench.open);
+        assert_eq!(rt.state.workbench.active_tab_id.as_deref(), Some("tab:diff"));
+        assert!(rt.state.composer.edit.text.is_empty());
+        assert!(rt.state.composer.active_trigger().is_none());
+
+        // Clicking a zero-arg command in the popup executes immediately and dismisses popup.
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/f");
+            s.composer.edit.set_caret(2);
+            s.composer.sync_after_change();
+            assert!(s.choose_composer_candidate_tx("cmd:files", tx));
+        });
+        assert_eq!(
+            rt.state.workbench.active_tab_id.as_deref(),
+            Some("tab:files")
+        );
+        assert!(rt.state.composer.edit.text.is_empty());
+        assert!(rt.state.composer.active_trigger().is_none());
+
+        // Typing bare `/plan` + Enter toggles plan mode immediately even while popup is open.
+        let before_plan = rt.state.selected_plan_mode;
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("/plan");
+            s.composer.edit.set_caret(5);
+            s.composer.sync_after_change();
+            assert!(s.handle_composer_key_tx(&key(Key::Enter), tx));
+        });
+        assert_ne!(rt.state.selected_plan_mode, before_plan);
+        assert!(rt.state.composer.edit.text.is_empty());
+    }
+
+    #[test]
+    fn m2_wave15_schedules_crud_run_now_and_browser_preview_controls() {
+        use crate::state::LocalPreviewProbeStatus;
+        use std::fs;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let profile_dir = std::env::temp_dir().join(format!("pigcode_wave15_profile_{nonce}"));
+        fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+
+        let mut state = DesktopState {
+            local_profile_dir: Some(profile_dir.clone()),
+            home_view: HomeView::Schedules,
+            terminal_drawer_open: false,
+            ..DesktopState::default()
+        };
+        state.workbench.open = false;
+
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(state, view, (1440.0, 920.0), env);
+        rt.frame(0.0);
+
+        // 1. Open inline create form, pick preset `每小时`, save -> persists to schedules.json.
+        let initial_count = rt.state.scheduled_tasks.len();
+        let (nx, ny) = rt.find("schedules-new-btn").expect("new schedule btn");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(0.0);
+        assert!(rt.state.schedule_form.open);
+        assert!(rt.find("schedules-create-form").is_some());
+
+        rt.update(|s, _| {
+            s.schedule_form.name.replace_text("每小时构建巡检");
+            s.schedule_form
+                .prompt
+                .replace_text("运行 cargo check 并报告潜在编译回归");
+        });
+        let (px, py) = rt.find("schedule-preset-60").expect("preset 60");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert_eq!(rt.state.schedule_form.interval_mins, 60);
+
+        let (sx, sy) = rt.find("schedule-form-save").expect("save schedule");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        rt.frame(0.35);
+        assert!(!rt.state.schedule_form.open);
+        assert_eq!(rt.state.scheduled_tasks.len(), initial_count + 1);
+        let created_id = rt.state.scheduled_tasks[0].id.clone();
+        assert_eq!(rt.state.scheduled_tasks[0].schedule_label, "每小时");
+        assert!(profile_dir.join("schedules.json").exists());
+
+        // Roundtrip persistence verification from `schedules.json`.
+        let mut reloaded = DesktopState::new_live();
+        reloaded.local_profile_dir = Some(profile_dir.clone());
+        reloaded.load_scheduled_tasks_from_profile();
+        assert_eq!(reloaded.scheduled_tasks.len(), initial_count + 1);
+        assert_eq!(reloaded.scheduled_tasks[0].name, "每小时构建巡检");
+
+        // 2. Toggle enabled via Switch, Run Now triggers prompt, then Delete removes task.
+        let toggle_key = format!("schedule-toggle-{created_id}");
+        assert!(rt.find(&toggle_key).is_some());
+        rt.update(|s, _| s.toggle_scheduled_task(&created_id));
+        assert!(!rt.state.scheduled_tasks[0].enabled);
+        rt.update(|s, _| s.toggle_scheduled_task(&created_id));
+        assert!(rt.state.scheduled_tasks[0].enabled);
+
+        let run_key = format!("schedule-run-{created_id}");
+        let (rx, ry) = rt.find(&run_key).expect("run now button");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+        assert!(rt.state.scheduled_tasks[0].last_run_at.is_some());
+        assert_eq!(
+            rt.state.scheduled_tasks[0].last_status.as_deref(),
+            Some("已触发")
+        );
+        assert_eq!(
+            rt.state.composer.messages.last().map(|m| m.text.as_str()),
+            Some("运行 cargo check 并报告潜在编译回归")
+        );
+
+        // Return to Schedules view and delete the created task.
+        rt.update(|s, _| s.open_schedules());
+        rt.frame(0.0);
+        let del_key = format!("schedule-delete-{created_id}");
+        let (dx, dy) = rt.find(&del_key).expect("delete button");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.scheduled_tasks.len(), initial_count);
+
+        // 3. Local Dev Preview (`Browser`) tab: URL bar, port chips, Online/Offline cards,
+        // start-terminal button, and real loopback HTTP probe.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
+        let port = listener.local_addr().unwrap().port();
+        let server_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                drop(stream.read(&mut req_buf));
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><head><title>Pigcode Preview</title></head><body>ok</body></html>";
+                drop(stream.write_all(resp.as_bytes()));
+            }
+        });
+        // Browser preview hygiene: reject CRLF/whitespace/non-http schemes before probing or opening.
+        assert!(crate::state_sync::is_safe_preview_url("http://localhost:5173/"));
+        assert!(!crate::state_sync::is_safe_preview_url(
+            "http://127.0.0.1:3000/\r\nX-Injected: 1"
+        ));
+        assert!(!crate::state_sync::is_safe_preview_url("http://localhost:3000/bad path"));
+        assert!(!crate::state_sync::is_safe_preview_url("file:///etc/passwd"));
+        assert!(matches!(
+            crate::state_sync::probe_url_blocking("http://127.0.0.1:3000/\r\nX-Test: 1"),
+            LocalPreviewProbeStatus::Offline { .. }
+        ));
+        assert!(matches!(
+            crate::state_sync::probe_url_blocking("file:///etc/passwd"),
+            LocalPreviewProbeStatus::Offline { .. }
+        ));
+
+        let probe_res = crate::state_sync::probe_url_blocking(&format!("http://127.0.0.1:{port}/"));
+        drop(server_handle.join());
+        assert!(
+            matches!(
+                probe_res,
+                LocalPreviewProbeStatus::Online {
+                    status_code: Some(200),
+                    ref title,
+                    ..
+                } if title.as_deref() == Some("Pigcode Preview")
+            ),
+            "expected Online HTTP 200 + title, got {probe_res:?}"
+        );
+
+        rt.update(|s, _| {
+            s.workbench.open = true;
+            s.workbench.width = 520.0;
+            s.workbench.rendered_width = 520.0;
+            s.workbench.open_or_replace_new_tab(crate::state::WorkbenchTab {
+                id: "tab:browser".into(),
+                kind: crate::state::WorkbenchTabKind::Browser,
+                title: "浏览器".into(),
+                badge: None,
+                closable: true,
+                preview: false,
+            });
+            s.workbench.browser_probe_snapshot = probe_res.clone();
+        });
+        rt.frame(0.0);
+        rt.frame(0.2);
+        assert!(rt.find("wb-browser-pane").is_some());
+        assert!(rt.find("wb-browser-url-input").is_some());
+        assert!(rt.find("wb-browser-probe-btn").is_some());
+        assert!(rt.find("wb-browser-copy-url-btn").is_some());
+        assert!(rt.find("wb-browser-open-external").is_some());
+        assert!(rt.find("wb-browser-port-3000").is_some());
+        assert!(rt.find("wb-browser-port-5173").is_some());
+        assert!(rt.find("wb-browser-port-8080").is_some());
+        assert!(rt.find("wb-browser-port-4000").is_some());
+        assert!(rt.find("wb-browser-status-card").is_some());
+
+        // Offline state surfaces `在终端启动开发服务` button which spawns a workbench terminal tab.
+        rt.update(|s, _| {
+            s.workbench.browser_probe_snapshot = LocalPreviewProbeStatus::Offline {
+                reason: "连接被拒绝".into(),
+            };
+        });
+        rt.frame(0.0);
+        let (tx_x, tx_y) = rt
+            .find("wb-browser-start-terminal")
+            .expect("start dev server terminal button");
+        rt.pointer_down(tx_x, tx_y);
+        rt.pointer_up(tx_x, tx_y);
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .workbench
+                .tabs
+                .iter()
+                .any(|t| matches!(t.kind, crate::state::WorkbenchTabKind::Terminal(_)))
+        );
+
+        drop(fs::remove_dir_all(&profile_dir));
     }
 }
