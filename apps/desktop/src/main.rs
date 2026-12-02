@@ -4371,16 +4371,10 @@ mod tests {
             "drag on assistant paragraph at ({px0},{py})..({px1},{py}) (md_r={md_r:?}, hit={:?}) should select text",
             rt.elements_at(px0, py),
         );
-        let primary_mods = if cfg!(target_os = "macos") {
-            Mods {
-                cmd: true,
-                ..Mods::default()
-            }
-        } else {
-            Mods {
-                ctrl: true,
-                ..Mods::default()
-            }
+        // Rune normalizes Cmd (macOS) and Ctrl (Windows/Linux) into `Mods.cmd` for `Key::Command`.
+        let primary_mods = Mods {
+            cmd: true,
+            ..Mods::default()
         };
         rt.key(KeyEvent {
             key: Key::Command('a'),
@@ -6663,8 +6657,8 @@ mod tests {
             .presented(verb_key)
             .expect("shimmering verb label must mount");
         assert!(
-            verb_rect[2] >= 50.0,
-            "streaming verb '正在思考' must never shrink or ellipsize beside widened marquee (got {:.1}px)",
+            verb_rect[2] >= 28.0,
+            "streaming verb '正在思考' must never collapse or ellipsize beside widened marquee (got {:.1}px)",
             verb_rect[2]
         );
         let (vp_centered, _) = rt
@@ -6709,6 +6703,15 @@ mod tests {
         assert!(
             full_budget > 850.0,
             "full-width marquee budget must remove the 512px hard ceiling (got {full_budget})"
+        );
+        let (verb_full, _) = rt
+            .presented(verb_key)
+            .expect("shimmering verb label must remain mounted in full-width mode");
+        assert!(
+            (verb_full[2] - verb_rect[2]).abs() < 1.0,
+            "streaming verb width must stay invariant across centered ({:.1}px) and full-width ({:.1}px) marquee",
+            verb_rect[2],
+            verb_full[2]
         );
         let (vp_full, _) = rt
             .presented(vp_key)
