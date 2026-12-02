@@ -4152,8 +4152,23 @@ mod tests {
         assert_eq!(rt.state.composer.edit.text, "@");
         assert!(rt.state.composer.active_trigger().is_some());
         assert!(!rt.state.composer.filtered_candidates().is_empty());
+        let (nt_frame_rect, _) = rt
+            .presented("new-thread-composer-frame")
+            .expect("new-thread-composer-frame rect");
+        let (nt_mention_rect, _) = rt
+            .presented("composer_popup")
+            .expect("new-thread @ mention popup rect");
+        assert!(
+            (nt_mention_rect[0] - nt_frame_rect[0]).abs() <= 1.0
+                && (nt_mention_rect[2] - nt_frame_rect[2]).abs() <= 1.0,
+            "new-thread @ popup must align horizontally with composer frame: popup={nt_mention_rect:?}, frame={nt_frame_rect:?}"
+        );
+        assert!(
+            nt_mention_rect[1] + nt_mention_rect[3] <= nt_frame_rect[1] + 0.5,
+            "new-thread @ popup must sit above the outer composer frame without covering triggers"
+        );
 
-        // Clear editor and verify `+` -> 快捷命令 inserts `/` and opens command list.
+        // Clear editor and verify `+` -> 快捷命令 inserts `/` and aligns command popup with composer frame.
         rt.update(|s, _| {
             s.composer.edit.clear();
             s.composer.sync_after_change();
@@ -4166,6 +4181,62 @@ mod tests {
         assert!(!rt.state.composer_attach_menu_open);
         assert_eq!(rt.state.composer.edit.text, "/");
         assert!(rt.state.composer.active_trigger().is_some());
+        let (nt_cmd_rect, _) = rt
+            .presented("composer_popup")
+            .expect("new-thread / command popup rect");
+        assert!(
+            (nt_cmd_rect[0] - nt_frame_rect[0]).abs() <= 1.0
+                && (nt_cmd_rect[2] - nt_frame_rect[2]).abs() <= 1.0,
+            "new-thread / popup must align horizontally with composer frame: popup={nt_cmd_rect:?}, frame={nt_frame_rect:?}"
+        );
+
+        // 1b. Active-thread `@` mention & `/` command popups also match `composer_box` width in
+        //     both centered and full-width modes.
+        rt.update(|s, _| {
+            s.home_view = HomeView::Thread("th_showcase".into());
+            s.workbench.open = false;
+            s.composer.edit.replace_text("@");
+            s.composer.edit.set_caret(1);
+            s.composer.popup_dismissed_at = None;
+            s.composer.sync_after_change();
+        });
+        rt.frame(0.27);
+        rt.frame(0.28);
+        let (box_rect, _) = rt.presented("composer_box").expect("active composer_box rect");
+        let (at_popup_rect, _) = rt
+            .presented("composer_popup")
+            .expect("active @ popup rect");
+        assert!(
+            (at_popup_rect[0] - box_rect[0]).abs() <= 1.0
+                && (at_popup_rect[2] - box_rect[2]).abs() <= 1.0,
+            "active-thread @ popup must align horizontally with composer_box: popup={at_popup_rect:?}, box={box_rect:?}"
+        );
+        rt.update(|s, _| {
+            s.appearance.full_width_page = true;
+            s.composer.edit.replace_text("/");
+            s.composer.edit.set_caret(1);
+            s.composer.popup_dismissed_at = None;
+            s.composer.sync_after_change();
+        });
+        rt.frame(0.29);
+        rt.frame(0.30);
+        let (full_box_rect, _) = rt
+            .presented("composer_box")
+            .expect("full-width composer_box rect");
+        let (full_cmd_rect, _) = rt
+            .presented("composer_popup")
+            .expect("full-width / popup rect");
+        assert!(full_box_rect[2] > 800.0, "expected full-width composer > 800px");
+        assert!(
+            (full_cmd_rect[0] - full_box_rect[0]).abs() <= 1.0
+                && (full_cmd_rect[2] - full_box_rect[2]).abs() <= 1.0,
+            "full-width / popup must align horizontally with composer_box: popup={full_cmd_rect:?}, box={full_box_rect:?}"
+        );
+        rt.update(|s, _| {
+            s.appearance.full_width_page = false;
+            s.composer.edit.clear();
+            s.composer.sync_after_change();
+        });
 
         // 2. Switching to a thread on an offline remote host displays the flat readonly banner
         //    and disables composer submission until reconnect.

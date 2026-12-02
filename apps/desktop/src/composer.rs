@@ -364,6 +364,8 @@ pub struct ComposerState {
     pub wrapped: bool,
     /// Measured inner width of `composer_box` in logical pixels to prevent single-line crowding.
     pub last_box_width: f32,
+    /// Measured width of `new-thread-composer-frame` in logical pixels so `@`/`/` popups align 1:1.
+    pub last_new_thread_frame_width: f32,
 }
 
 impl Default for ComposerState {
@@ -391,6 +393,7 @@ impl Default for ComposerState {
             project_threads: Vec::new(),
             wrapped: false,
             last_box_width: 580.0,
+            last_new_thread_frame_width: 0.0,
         }
     }
 }

@@ -320,7 +320,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         }
     }
 
-    mount_composer_popup(state, t, layer);
+    mount_composer_popup(state, t, "new-thread-composer-frame", layer);
 
     let editor = TextArea::new(&state.composer.edit)
         .plain()
@@ -372,6 +372,11 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .px(2.0)
         .pb(2.0)
         .pt(0.0)
+        .on_layout(|s: &mut DesktopState, rect| {
+            if rect[2] > 120.0 && (s.composer.last_new_thread_frame_width - rect[2]).abs() > 0.25 {
+                s.composer.last_new_thread_frame_width = rect[2];
+            }
+        })
         .child(trigger_strip)
         .child(inner_card);
     if !state.appearance.full_width_page {
@@ -1317,7 +1322,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         // input and expands smoothly (sticky until cleared, or when split-pane width is narrow)
         // into the 2-row card with the editor above and internal action bar (`+`, Agent/Model,
         // Send/Stop) below inside the same `r=20` card.
-        mount_composer_popup(state, t, layer);
+        mount_composer_popup(state, t, "composer_box", layer);
         let drop_hover = state.composer.image_drop_hover;
         let expanded = state.composer.is_expanded(false) || drop_hover;
         let editor = TextArea::new(&state.composer.edit)
@@ -2788,13 +2793,40 @@ fn build_agent_and_send_cluster(state: &DesktopState, t: &PigcodeTheme, layer: &
         .child(action_btn)
 }
 
-fn mount_composer_popup(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+fn mount_composer_popup(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    anchor_key: &'static str,
+    layer: &mut Vec<El>,
+) {
     let trigger = state.composer.active_trigger();
     let candidates = state.composer.filtered_candidates();
     let popup_open = trigger.is_some() && !candidates.is_empty() && !state.composer.is_composing();
     if !popup_open {
         return;
     }
+
+    let popup_w = if anchor_key == "new-thread-composer-frame" {
+        if state.composer.last_new_thread_frame_width > 120.0 {
+            state.composer.last_new_thread_frame_width
+        } else {
+            let avail = (state.main_col_width - 48.0).max(240.0);
+            if state.appearance.full_width_page {
+                avail
+            } else {
+                avail.min(680.0)
+            }
+        }
+    } else if state.composer.last_box_width > 120.0 {
+        state.composer.last_box_width
+    } else {
+        let avail = (state.main_col_width - 48.0).max(240.0);
+        if state.appearance.full_width_page {
+            avail
+        } else {
+            avail.min(TRANSCRIPT_DOCK_W)
+        }
+    };
 
     let popup_items: Vec<PopupItem> = candidates
         .iter()
@@ -2814,8 +2846,8 @@ fn mount_composer_popup(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
         })
         .collect();
 
-    let list_el = PopupList::<DesktopState>::new("composer_popup_list", "composer_box")
-        .width(400.0)
+    let list_el = PopupList::<DesktopState>::new("composer_popup_list", anchor_key)
+        .width(popup_w)
         .max_height(216.0)
         .items(popup_items)
         .active(Some(state.composer.popup_active))
@@ -2846,20 +2878,20 @@ fn mount_composer_popup(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
 
     let card = col()
         .key("composer_popup")
-        .w(400.0)
+        .w(popup_w)
         .radius(10.0)
         .fill(t.elevated_bg)
         .border(0.5, t.control_border)
         .box_shadow(t.overlay_shadow_key)
         .clip_rounded(10.0)
-        .child(list_el)
+        .child(el().w_full().padding(4.0).child(list_el))
         .child(hairline(t.hairline).w_full())
         .child(footer);
 
     layer.push(popover::anchored(
         &t.kit,
         card,
-        "composer_box",
+        anchor_key,
         Placement::TopStart,
         6.0,
     ));
