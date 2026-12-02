@@ -1,0 +1,64 @@
+# cargo-deny policy for pigcode/pigcode (MIT workspace)
+# Run locally with: `cargo deny check`
+
+[graph]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+all-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+version = 2
+ignore = [
+    # Direct dep deferred to M3 date/time migration (`jiff` / `time`).
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; no security vulnerability, migration to jiff/time tracked for M3" },
+    # Transitive unmaintained notices pulled by anomalyco/rune (winit / resvg / zbus 5.x / accesskit_unix).
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained notice via rune/winit/resvg; awaiting upstream rune update" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant 5.x unmaintained notice via rune/zbus 5.x; awaiting upstream zbus 6 migration in rune" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.x unmaintained notice via rune/zbus 5.x; awaiting upstream zbus 6 migration in rune" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.x unmaintained notice via rune/zbus 5.x; awaiting upstream zbus 6 migration in rune" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    # Weak file-level copyleft (compatible with MIT): transitive via rune (`spellbook`, `symphonia-*`, `opuscule`).
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+# Internal workspace crates & pinned anomalyco/rune git deps omit crates.io version bounds.
+wildcards = "allow"
+highlight = "all"
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/anomalyco/rune"]

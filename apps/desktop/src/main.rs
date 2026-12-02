@@ -9927,7 +9927,7 @@ new file mode 100644
             let (w, h) = (200u32, 140u32);
             let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
             let mut seed: u32 = 0x51a7_9f3d;
-            for chunk in rgba.chunks_exact_mut(4) {
+            for chunk in rgba.as_chunks_mut::<4>().0 {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 chunk[0] = (seed >> 24) as u8;
                 chunk[1] = (seed >> 16) as u8;

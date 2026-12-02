@@ -49,7 +49,7 @@ schemars = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-snow = { version = "0.10", default-features = false, features = [
+snow = { version = "0.10.3", default-features = false, features = [
     "default-resolver",
     "use-curve25519",
     "use-chacha20poly1305",
