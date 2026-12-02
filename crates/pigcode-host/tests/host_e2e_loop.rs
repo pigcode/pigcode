@@ -1269,6 +1269,7 @@ async fn full_host_runtime_e2e_pairing_role_isolation_acp_checkpoints_recovery_a
                 permission_mode: PermissionMode::ApprovalRequired,
                 plan_mode: Some(false),
                 text: "QUICK_HELLO".to_owned(),
+                attachment_ids: Vec::new(),
             }),
         )
         .await;
@@ -1308,6 +1309,7 @@ async fn full_host_runtime_e2e_pairing_role_isolation_acp_checkpoints_recovery_a
                 model_id: None,
                 permission_mode: Some(PermissionMode::ApprovalRequired),
                 plan_mode: Some(false),
+                attachment_ids: Vec::new(),
             }),
         )
         .await;
@@ -1486,6 +1488,7 @@ async fn full_host_runtime_e2e_pairing_role_isolation_acp_checkpoints_recovery_a
                 model_id: None,
                 permission_mode: Some(PermissionMode::ApprovalRequired),
                 plan_mode: Some(false),
+                attachment_ids: Vec::new(),
             }),
         )
         .await;

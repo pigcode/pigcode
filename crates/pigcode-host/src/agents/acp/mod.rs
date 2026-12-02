@@ -51,6 +51,7 @@ pub use permissions::{
 pub use session::{
     ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpAuthMethod, AcpInitializeInfo, AcpMetadataCache,
     AcpSession, AcpTimeouts, DEFAULT_CANCEL_TIMEOUT, DEFAULT_CLOSE_TIMEOUT,
+    build_acp_prompt_blocks,
 };
 pub use turn::{
     AcpConfigOption, AcpConfigOptionChoice, AcpModeDescriptor, NormalizedUpdate, TurnNormalizer,
@@ -235,6 +236,10 @@ impl AgentAdapter for AcpAdapter {
             effort_levels: false,
             mcp_http: true,
         }
+    }
+
+    fn handles_images(&self) -> bool {
+        true
     }
 
     fn continuation_key(&self, config: &AgentLaunchConfig) -> String {

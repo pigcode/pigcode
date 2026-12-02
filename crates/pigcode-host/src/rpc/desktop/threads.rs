@@ -1,11 +1,12 @@
 //! Desktop thread listing, draft options, idempotent creation, updates, subscriptions,
 //! and pure `seq`-paginated event timeline RPC handlers.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use pigcode_protocol::domain::{
-    CommandReceipt, HostEvent, ProjectSummary, RunId, ThreadId, ThreadSummary, WorktreeId,
-    WorktreeStatus,
+    AttachmentId, CommandReceipt, HostEvent, MAX_MESSAGE_ATTACHMENTS, ProjectSummary, RunId,
+    ThreadId, ThreadSummary, WorktreeId, WorktreeStatus,
 };
 use pigcode_protocol::methods::{
     self, ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsResult, ThreadEventsParams,
@@ -17,7 +18,7 @@ use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde_json::{Value, json};
 use tracing::debug;
 
-use crate::agents::StartRunRequest;
+use crate::agents::{StartRunRequest, TurnImageAttachment};
 use crate::git::{GitError, discover_external_worktrees, normalize_git_path};
 use crate::rpc::desktop::management::{collect_agent_instances, resolve_agent_instance};
 use crate::rpc::desktop::{
@@ -110,12 +111,13 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
             "worktreeId must not be empty",
         ));
     }
-    if parsed.text.trim().is_empty() {
+    if parsed.text.trim().is_empty() && parsed.attachment_ids.is_empty() {
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
-            "text must not be empty",
+            "text or attachmentIds must not be empty",
         ));
     }
+    validate_attachment_ids(&parsed.attachment_ids)?;
 
     let _cmd_guard = inner.lock_command_id(&parsed.command_id).await;
 
@@ -173,7 +175,7 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
         .is_some_and(|(_, bind_origin)| *bind_origin);
 
     let resolved_agent = resolve_agent_instance(inner, &parsed.instance_id)?;
-    let title = derive_thread_title(&parsed.text);
+    let initial_title = derive_thread_title(&parsed.text, None);
     let plan_mode = parsed.plan_mode.unwrap_or(false);
 
     let created_thread = inner
@@ -184,7 +186,7 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
             project_id: project.id,
             parent_thread_id: None,
             worktree_id: resolved_worktree_id.clone(),
-            title,
+            title: initial_title.clone(),
             default_agent_id: resolved_agent.agent_id.clone(),
             default_instance_id: Some(resolved_agent.instance_id.clone()),
             permission_mode: parsed.permission_mode,
@@ -195,7 +197,72 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
         .await
         .map_err(map_storage_error)?;
 
+    let committed_attachments = if parsed.attachment_ids.is_empty() {
+        Vec::new()
+    } else {
+        match inner
+            .deps
+            .storage
+            .commit_for_thread(parsed.attachment_ids.clone(), created_thread.id.clone())
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => {
+                if let Err(cleanup_err) = inner
+                    .deps
+                    .storage
+                    .delete_thread(created_thread.id.clone())
+                    .await
+                {
+                    debug!(
+                        thread_id = %created_thread.id.0,
+                        error = %cleanup_err,
+                        "failed to roll back newly created thread after attachment commit failure"
+                    );
+                }
+                return Err(map_storage_error(err));
+            }
+        }
+    };
+
+    if parsed.text.trim().is_empty() {
+        let derived_title = derive_thread_title(
+            &parsed.text,
+            committed_attachments
+                .first()
+                .map(|att| att.meta.file_name.as_str()),
+        );
+        if derived_title != initial_title
+            && let Err(err) = inner
+                .deps
+                .storage
+                .update_thread(
+                    created_thread.id.clone(),
+                    ThreadPatch {
+                        title: Some(derived_title),
+                        ..ThreadPatch::default()
+                    },
+                )
+                .await
+        {
+            debug!(
+                thread_id = %created_thread.id.0,
+                error = %err,
+                "best-effort update of pure-image thread title failed"
+            );
+        }
+    }
+
+    let turn_attachments: Vec<TurnImageAttachment> = committed_attachments
+        .into_iter()
+        .map(|att| TurnImageAttachment {
+            meta: att.meta,
+            path: att.path,
+        })
+        .collect();
+
     let mut start_req = StartRunRequest::new(created_thread.id.clone(), parsed.text.clone());
+    start_req.attachments = turn_attachments;
     start_req.agent_id = Some(resolved_agent.agent_id);
     start_req.instance_id = Some(resolved_agent.instance_id);
     start_req.model_id = parsed.model_id.or(resolved_agent.default_model_id);
@@ -206,6 +273,19 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
     let started = match inner.deps.scheduler.start_run(start_req).await {
         Ok(started) => started,
         Err(err) => {
+            if !parsed.attachment_ids.is_empty()
+                && let Err(unbind_err) = inner
+                    .deps
+                    .storage
+                    .unbind_thread_attachments(created_thread.id.clone())
+                    .await
+            {
+                debug!(
+                    thread_id = %created_thread.id.0,
+                    error = %unbind_err,
+                    "failed to unbind attachments back to staging during thread.create rollback"
+                );
+            }
             if let Err(cleanup_err) = inner
                 .deps
                 .storage
@@ -505,12 +585,45 @@ async fn reconstruct_thread_create_replay(
     })
 }
 
-fn derive_thread_title(text: &str) -> String {
+fn validate_attachment_ids(ids: &[AttachmentId]) -> Result<(), RpcError> {
+    if ids.len() > MAX_MESSAGE_ATTACHMENTS {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!(
+                "attachmentIds length {} exceeds maximum {MAX_MESSAGE_ATTACHMENTS}",
+                ids.len()
+            ),
+        ));
+    }
+    let mut seen = HashSet::with_capacity(ids.len());
+    for id in ids {
+        if id.0.trim().is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "attachmentIds entries must not be empty",
+            ));
+        }
+        if !seen.insert(id.0.as_str()) {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                format!("duplicate attachmentId `{}`", id.0),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn derive_thread_title(text: &str, first_attachment_name: Option<&str>) -> String {
     let first_line = text
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .unwrap_or("New Thread");
+        .or_else(|| {
+            first_attachment_name
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or("图片消息");
 
     let mut chars = first_line.chars();
     let truncated: String = chars.by_ref().take(MAX_DERIVED_TITLE_CHARS).collect();

@@ -2,6 +2,7 @@
 //!
 //! All storage entrypoints take an explicit `db_path: &Path` without coupling to `crate::config`.
 
+pub mod attachments;
 pub mod checkpoints;
 pub mod db;
 pub mod events;
@@ -27,6 +28,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
+pub use attachments::{
+    DEFAULT_STAGING_ATTACHMENT_TTL, InspectedImage, ResolvedAttachment, inspect_image_bytes,
+    sanitize_attachment_file_name, validate_storage_name,
+};
 pub use checkpoints::NewCheckpoint;
 pub use db::{
     BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION, DEFAULT_ACTOR_CHANNEL_CAPACITY, DbPragmaInfo,
@@ -102,6 +107,12 @@ pub enum StorageError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
+    #[error("payload too large: {size_bytes} bytes exceeds maximum {max_bytes} bytes")]
+    PayloadTooLarge { size_bytes: usize, max_bytes: usize },
+
     #[error("invalid pagination cursor: {0}")]
     InvalidCursor(String),
 
@@ -120,6 +131,8 @@ impl StorageError {
             Self::NotFound { .. } => ErrorCode::NotFound,
             Self::Conflict { .. } => ErrorCode::Conflict,
             Self::CommandIdConflict { .. } => ErrorCode::CommandIdConflict,
+            Self::Forbidden(_) => ErrorCode::Forbidden,
+            Self::PayloadTooLarge { .. } => ErrorCode::PayloadTooLarge,
             Self::InvalidInput(_) | Self::InvalidCursor(_) => ErrorCode::InvalidParams,
             Self::UnsupportedSchemaVersion { .. }
             | Self::InvalidSchemaVersion { .. }

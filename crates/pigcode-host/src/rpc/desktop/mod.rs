@@ -6,6 +6,7 @@
 //! streams to both local M2 Rune desktop subscribers and connected remote Desktop peers, and
 //! implements [`ReadySessionHandler`] for direct integration into Wave 4b `rpc/mod.rs`.
 
+pub mod attachments;
 pub mod checkpoints;
 pub mod management;
 pub mod projects;
@@ -435,6 +436,12 @@ impl DesktopRpcDispatcher {
             desktop_only::HOST_SET_NAME => management::host_set_name(&self.inner, params),
             desktop_only::AGENT_LIST => management::agent_list(&self.inner).await,
             desktop_only::AGENT_CONFIGURE => management::agent_configure(&self.inner, params).await,
+            desktop_only::ATTACHMENT_UPLOAD => {
+                attachments::attachment_upload(&self.inner, params).await
+            }
+            desktop_only::ATTACHMENT_READ => {
+                attachments::attachment_read(&self.inner, params).await
+            }
 
             unknown => Err(RpcError::new(
                 ErrorCode::MethodNotFound,

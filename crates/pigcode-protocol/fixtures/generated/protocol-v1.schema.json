@@ -240,6 +240,94 @@
       ],
       "type": "object"
     },
+    "AttachmentId": {
+      "description": "Strongly-typed image Attachment identifier.",
+      "type": "string"
+    },
+    "AttachmentReadParams": {
+      "properties": {
+        "attachmentId": {
+          "$ref": "#/$defs/AttachmentId"
+        },
+        "threadId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "attachmentId"
+      ],
+      "type": "object"
+    },
+    "AttachmentReadResult": {
+      "properties": {
+        "attachment": {
+          "$ref": "#/$defs/ImageAttachmentRef"
+        },
+        "dataBase64": {
+          "type": "string"
+        },
+        "mimeType": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "attachment",
+        "dataBase64",
+        "mimeType"
+      ],
+      "type": "object"
+    },
+    "AttachmentUploadParams": {
+      "properties": {
+        "dataBase64": {
+          "type": "string"
+        },
+        "fileName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mimeType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "dataBase64"
+      ],
+      "type": "object"
+    },
+    "AttachmentUploadResult": {
+      "properties": {
+        "attachment": {
+          "$ref": "#/$defs/ImageAttachmentRef"
+        }
+      },
+      "required": [
+        "attachment"
+      ],
+      "type": "object"
+    },
     "CheckpointCreateParams": {
       "properties": {
         "label": {
@@ -1215,6 +1303,48 @@
         "isLocal",
         "name",
         "protocolVersion"
+      ],
+      "type": "object"
+    },
+    "ImageAttachmentRef": {
+      "description": "Lightweight image attachment metadata carried in thread events and RPC responses\n(never exposes host-local filesystem absolute paths).",
+      "properties": {
+        "fileName": {
+          "type": "string"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/AttachmentId"
+        },
+        "mimeType": {
+          "type": "string"
+        },
+        "sizeBytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "fileName",
+        "id",
+        "mimeType",
+        "sizeBytes"
       ],
       "type": "object"
     },
@@ -2732,6 +2862,12 @@
     },
     "RunStartParams": {
       "properties": {
+        "attachmentIds": {
+          "items": {
+            "$ref": "#/$defs/AttachmentId"
+          },
+          "type": "array"
+        },
         "commandId": {
           "$ref": "#/$defs/CommandId"
         },
@@ -2878,6 +3014,12 @@
     },
     "ThreadCreateParams": {
       "properties": {
+        "attachmentIds": {
+          "items": {
+            "$ref": "#/$defs/AttachmentId"
+          },
+          "type": "array"
+        },
         "commandId": {
           "$ref": "#/$defs/CommandId"
         },
@@ -3177,6 +3319,12 @@
         },
         {
           "properties": {
+            "attachments": {
+              "items": {
+                "$ref": "#/$defs/ImageAttachmentRef"
+              },
+              "type": "array"
+            },
             "kind": {
               "const": "message-user",
               "type": "string"
@@ -4119,6 +4267,21 @@
     "approvalPayload": {
       "$ref": "#/$defs/ApprovalPayload"
     },
+    "attachmentId": {
+      "$ref": "#/$defs/AttachmentId"
+    },
+    "attachmentReadParams": {
+      "$ref": "#/$defs/AttachmentReadParams"
+    },
+    "attachmentReadResult": {
+      "$ref": "#/$defs/AttachmentReadResult"
+    },
+    "attachmentUploadParams": {
+      "$ref": "#/$defs/AttachmentUploadParams"
+    },
+    "attachmentUploadResult": {
+      "$ref": "#/$defs/AttachmentUploadResult"
+    },
     "checkpointCreateParams": {
       "$ref": "#/$defs/CheckpointCreateParams"
     },
@@ -4226,6 +4389,9 @@
     },
     "hostSummary": {
       "$ref": "#/$defs/HostSummary"
+    },
+    "imageAttachmentRef": {
+      "$ref": "#/$defs/ImageAttachmentRef"
     },
     "mobilePairPayload": {
       "$ref": "#/$defs/MobilePairPayload"
@@ -4534,6 +4700,11 @@
     "agentModelOption",
     "approvalDecision",
     "approvalPayload",
+    "attachmentId",
+    "attachmentReadParams",
+    "attachmentReadResult",
+    "attachmentUploadParams",
+    "attachmentUploadResult",
     "checkpointCreateParams",
     "checkpointCreateResult",
     "checkpointDiffParams",
@@ -4570,6 +4741,7 @@
     "hostStopParams",
     "hostStopResult",
     "hostSummary",
+    "imageAttachmentRef",
     "mobilePairPayload",
     "noiseMsg0Payload",
     "noiseMsg1Payload",

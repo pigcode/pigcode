@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use pigcode_protocol::methods::RunInterruptResult;
 use pigcode_protocol::{
-    CheckpointId, CheckpointPhase, ErrorCode, HostEvent, HostId, NoticeLevel, PermissionMode,
-    RunId, RunStatus, ThreadEventPayload, ThreadId,
+    CheckpointId, CheckpointPhase, ErrorCode, HostEvent, HostId, ImageAttachmentRef,
+    MAX_MESSAGE_ATTACHMENTS, NoticeLevel, PermissionMode, RunId, RunStatus, ThreadEventPayload,
+    ThreadId,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
@@ -24,7 +25,7 @@ use uuid::Uuid;
 use crate::agents::adapter::{
     AgentAdapter, AgentError, AgentEvent, AgentLaunchConfig, AgentRegistry, BoxFuture,
     CancelController, CancelSignal, CreateSessionRequest, ExecutionPolicySnapshot, RunEventSink,
-    SendTurnRequest, TurnOutcome,
+    SendTurnRequest, TurnImageAttachment, TurnOutcome, format_prompt_with_attachment_fallback,
 };
 use crate::agents::approval::{ApprovalBridge, InteractionStateHook, InteractionWaitState};
 use crate::agents::handoff::{
@@ -156,6 +157,8 @@ pub struct StartRunRequest {
     pub run_id: Option<RunId>,
     pub thread_id: ThreadId,
     pub prompt: String,
+    /// Optional resolved image attachments committed to this thread.
+    pub attachments: Vec<TurnImageAttachment>,
     /// Optional adapter ID override (defaults to `thread.default_agent_id`).
     pub agent_id: Option<String>,
     /// Optional instance ID override (defaults to `thread.default_instance_id`).
@@ -184,6 +187,7 @@ impl StartRunRequest {
             run_id: None,
             thread_id,
             prompt: prompt.into(),
+            attachments: Vec::new(),
             agent_id: None,
             instance_id: None,
             model_id: None,
@@ -241,6 +245,7 @@ struct PreparedRunJob {
     adapter: Arc<dyn AgentAdapter>,
     initial_agent_session_id: String,
     prompt: String,
+    attachments: Vec<TurnImageAttachment>,
     policy: ExecutionPolicySnapshot,
     launch_config: AgentLaunchConfig,
     workspace_path: PathBuf,
@@ -448,10 +453,16 @@ impl RunScheduler {
     /// immediately and either starting it in the concurrency pool or queueing it (up to
     /// `max_queued_runs`) while enforcing strict per-thread serialization.
     pub async fn start_run(&self, request: StartRunRequest) -> Result<StartedRun, SchedulerError> {
-        if request.prompt.trim().is_empty() {
+        if request.prompt.trim().is_empty() && request.attachments.is_empty() {
             return Err(SchedulerError::InvalidRequest(
-                "run prompt must not be empty".to_owned(),
+                "run prompt or attachments must not be empty".to_owned(),
             ));
+        }
+        if request.attachments.len() > MAX_MESSAGE_ATTACHMENTS {
+            return Err(SchedulerError::InvalidRequest(format!(
+                "too many attachments: {} exceeds maximum {MAX_MESSAGE_ATTACHMENTS}",
+                request.attachments.len()
+            )));
         }
 
         let thread = self
@@ -551,6 +562,11 @@ impl RunScheduler {
             })
             .await?;
 
+        let attachment_refs: Vec<ImageAttachmentRef> = request
+            .attachments
+            .iter()
+            .map(|att| att.meta.clone())
+            .collect();
         let user_event = self
             .inner
             .storage
@@ -560,6 +576,7 @@ impl RunScheduler {
                     Some(run_id.clone()),
                     ThreadEventPayload::MessageUser {
                         text: request.prompt.clone(),
+                        attachments: attachment_refs,
                     },
                 )
                 .with_attribution(attribution.clone()),
@@ -604,6 +621,7 @@ impl RunScheduler {
             adapter,
             initial_agent_session_id: session_record.id,
             prompt: request.prompt,
+            attachments: request.attachments,
             policy: policy.clone(),
             launch_config,
             workspace_path,
@@ -1624,6 +1642,16 @@ impl RunScheduler {
                         emitted_assistant_message: Mutex::new(false),
                     });
 
+                    let send_prompt =
+                        if !job.adapter.handles_images() && !job.attachments.is_empty() {
+                            format_prompt_with_attachment_fallback(
+                                &effective_prompt,
+                                &job.attachments,
+                            )
+                        } else {
+                            effective_prompt.clone()
+                        };
+
                     let send_req = SendTurnRequest {
                         session_id: handle.session_id.clone(),
                         host_session_id: current_session.id.clone(),
@@ -1631,7 +1659,8 @@ impl RunScheduler {
                         thread_id: job.thread_id.clone(),
                         run_id: job.run_id.clone(),
                         cwd: job.workspace_path.clone(),
-                        prompt: effective_prompt.clone(),
+                        prompt: send_prompt,
+                        attachments: job.attachments.clone(),
                         policy: job.policy.clone(),
                         mcp_endpoint: mcp_endpoint.clone(),
                         cancel: job.cancel.clone(),

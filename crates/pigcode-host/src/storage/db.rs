@@ -10,6 +10,7 @@ use std::thread;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 use super::StorageError;
 
@@ -24,6 +25,45 @@ pub const BUSY_TIMEOUT_MS: u32 = 5_000;
 
 /// Canonical v1 DDL executed atomically on fresh database initialization.
 pub const SCHEMA_V1_SQL: &str = include_str!("schema.sql");
+
+/// Additive idempotent DDL ensuring existing v1 databases automatically gain the `attachments`
+/// table and indexes without changing `CURRENT_SCHEMA_VERSION`.
+pub const ATTACHMENTS_TABLE_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS attachments (
+    id           TEXT PRIMARY KEY,
+    thread_id    TEXT REFERENCES threads(id) ON DELETE CASCADE,
+    storage_name TEXT NOT NULL,
+    mime_type    TEXT NOT NULL,
+    file_name    TEXT NOT NULL,
+    size_bytes   INTEGER NOT NULL,
+    width        INTEGER,
+    height       INTEGER,
+    sha256       TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_thread ON attachments(thread_id);
+CREATE INDEX IF NOT EXISTS idx_attachments_staging
+    ON attachments(created_at) WHERE thread_id IS NULL;
+"#;
+
+pub(crate) fn is_in_memory_db_path(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|raw| raw == ":memory:" || raw.starts_with("file::memory:"))
+}
+
+fn ensure_attachments_table(conn: &mut Connection) -> Result<(), StorageError> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'attachments'",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(ATTACHMENTS_TABLE_SQL)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
 
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
@@ -127,14 +167,18 @@ fn enforce_sidecar_permissions(_db_path: &Path) {}
 ///    `IMMEDIATE` transaction when `user_version == 0`.
 /// 4. Sets `0o600` permissions on `db_path` (and best-effort on `-wal`/`-shm`) on Unix.
 pub fn open_connection(db_path: &Path) -> Result<Connection, StorageError> {
-    if let Some(parent) = db_path.parent()
+    let in_memory = is_in_memory_db_path(db_path);
+    if !in_memory
+        && let Some(parent) = db_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
 
     // Strict zero-write guard for existing higher-version databases.
-    precheck_existing_schema_version(db_path)?;
+    if !in_memory {
+        precheck_existing_schema_version(db_path)?;
+    }
 
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
@@ -151,7 +195,7 @@ pub fn open_connection(db_path: &Path) -> Result<Connection, StorageError> {
     // Configure connection pragmas outside any transaction.
     conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
     let journal_mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
-    if !journal_mode.eq_ignore_ascii_case("wal") {
+    if !in_memory && !journal_mode.eq_ignore_ascii_case("wal") {
         return Err(StorageError::DataCorruption(format!(
             "failed to enable WAL mode for {}: got journal_mode={journal_mode}",
             db_path.display()
@@ -170,10 +214,15 @@ pub fn open_connection(db_path: &Path) -> Result<Connection, StorageError> {
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         }
         tx.commit()?;
+    } else {
+        // Additive table bootstrap for pre-existing v1 databases without bumping user_version.
+        ensure_attachments_table(&mut conn)?;
     }
 
-    enforce_file_mode_0600(db_path)?;
-    enforce_sidecar_permissions(db_path);
+    if !in_memory {
+        enforce_file_mode_0600(db_path)?;
+        enforce_sidecar_permissions(db_path);
+    }
 
     Ok(conn)
 }
@@ -242,7 +291,9 @@ fn run_actor_loop(mut conn: Connection, db_path: PathBuf, mut rx: mpsc::Receiver
 
     let close_result = conn.close().map_err(|(_conn, err)| StorageError::from(err));
 
-    enforce_sidecar_permissions(&db_path);
+    if !is_in_memory_db_path(&db_path) {
+        enforce_sidecar_permissions(&db_path);
+    }
 
     if let Some(reply) = explicit_shutdown_reply {
         if reply.send(close_result).is_err() {
@@ -262,6 +313,8 @@ fn run_actor_loop(mut conn: Connection, db_path: PathBuf, mut rx: mpsc::Receiver
 
 struct StorageActorInner {
     db_path: PathBuf,
+    attachments_dir: PathBuf,
+    ephemeral_attachments_dir: Option<PathBuf>,
     tx: Mutex<Option<mpsc::Sender<ActorMessage>>>,
     join_handle: Mutex<Option<thread::JoinHandle<()>>>,
     shutdown_started: AtomicBool,
@@ -279,6 +332,16 @@ impl Drop for StorageActorInner {
             warn!(
                 path = %self.db_path.display(),
                 "DB actor thread panicked during drop"
+            );
+        }
+        if let Some(ref temp_dir) = self.ephemeral_attachments_dir
+            && let Err(err) = fs::remove_dir_all(temp_dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            debug!(
+                dir = %temp_dir.display(),
+                error = %err,
+                "best-effort cleanup of ephemeral :memory: attachments dir failed"
             );
         }
     }
@@ -321,6 +384,17 @@ impl StorageHandle {
             ));
         }
         let path_buf = db_path.as_ref().to_path_buf();
+        let (attachments_dir, ephemeral_attachments_dir) = if is_in_memory_db_path(&path_buf) {
+            let dir =
+                std::env::temp_dir().join(format!("pigcode-attachments-{}", Uuid::new_v4().simple()));
+            (dir.clone(), Some(dir))
+        } else {
+            let base = path_buf
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            (base.join("attachments"), None)
+        };
         let conn = open_connection(&path_buf)?;
         let (tx, rx) = mpsc::channel(channel_capacity);
         let thread_path = path_buf.clone();
@@ -331,6 +405,8 @@ impl StorageHandle {
         Ok(Self {
             inner: Arc::new(StorageActorInner {
                 db_path: path_buf,
+                attachments_dir,
+                ephemeral_attachments_dir,
                 tx: Mutex::new(Some(tx)),
                 join_handle: Mutex::new(Some(join_handle)),
                 shutdown_started: AtomicBool::new(false),
@@ -342,6 +418,12 @@ impl StorageHandle {
     #[must_use]
     pub fn db_path(&self) -> &Path {
         &self.inner.db_path
+    }
+
+    /// Returns the directory where binary image attachment blobs are stored atomically.
+    #[must_use]
+    pub fn attachments_dir(&self) -> &Path {
+        &self.inner.attachments_dir
     }
 
     /// Dispatches a synchronous database closure onto the dedicated DB actor thread

@@ -47,6 +47,13 @@ pub(crate) async fn handle_thread_create(
     if parsed.instance_id.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "instanceId must not be empty");
     }
+    if !parsed.attachment_ids.is_empty() {
+        return rpc_err(
+            id,
+            ErrorCode::Forbidden,
+            "image attachments are not supported for mobile clients",
+        );
+    }
     if parsed.text.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "text must not be empty");
     }
@@ -173,6 +180,7 @@ pub(crate) async fn handle_thread_create(
             run_id: None,
             thread_id: created_thread.id.clone(),
             prompt: parsed.text,
+            attachments: Vec::new(),
             agent_id: Some(resolved.agent_id),
             instance_id: Some(resolved.instance_id),
             model_id: parsed.model_id,

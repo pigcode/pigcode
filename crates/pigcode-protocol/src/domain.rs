@@ -7,6 +7,13 @@ use serde_json::Value;
 use crate::rpc::ErrorCode;
 use crate::{DESKTOP_MAX_MESSAGE_BYTES, MOBILE_MAX_MESSAGE_BYTES};
 
+/// Maximum number of image attachments permitted on a single user message.
+pub const MAX_MESSAGE_ATTACHMENTS: usize = 6;
+
+/// Maximum raw image byte size permitted for Desktop attachment uploads (10 MiB; fits comfortably
+/// inside `DESKTOP_MAX_MESSAGE_BYTES = 16_777_216` after base64 expansion).
+pub const DESKTOP_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
 /// Strongly-typed Host identifier (`sha256_hex(raw_32B_pubkey)` for paired hosts, or `"local"`).
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -69,6 +76,28 @@ pub struct CheckpointId(pub String);
 )]
 #[serde(transparent)]
 pub struct CommandId(pub String);
+
+/// Strongly-typed image Attachment identifier.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct AttachmentId(pub String);
+
+/// Lightweight image attachment metadata carried in thread events and RPC responses
+/// (never exposes host-local filesystem absolute paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttachmentRef {
+    pub id: AttachmentId,
+    pub mime_type: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
 
 /// Paired device access role enforcing strict authority separation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -473,6 +502,8 @@ pub enum ThreadEventPayload {
     },
     MessageUser {
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ImageAttachmentRef>,
     },
     MessageAssistant {
         text: String,

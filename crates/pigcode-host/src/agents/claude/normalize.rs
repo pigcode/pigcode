@@ -6,14 +6,20 @@
 
 use std::collections::{HashMap, HashSet};
 
-use pigcode_protocol::{DeltaKind, NoticeLevel, PlanStep, PlanStepStatus};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use pigcode_protocol::{
+    DESKTOP_MAX_IMAGE_BYTES, DeltaKind, NoticeLevel, PlanStep, PlanStepStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tracing::debug;
 
-use crate::agents::adapter::{AgentError, AgentEvent, TurnOutcome};
+use crate::agents::adapter::{
+    AgentError, AgentEvent, DEFAULT_IMAGE_ONLY_PROMPT, TurnImageAttachment, TurnOutcome,
+};
 
 /// Hard per-line byte cap for stdout NDJSON frames (`16 MiB`) preventing unbounded OOM allocation.
 pub const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -78,16 +84,70 @@ where
 }
 
 /// Builds the outbound `stdin` NDJSON payload for sending a user prompt turn (RFC 02 §5.2).
-#[must_use]
-pub fn build_user_message_json(prompt: &str) -> Value {
-    json!({
+///
+/// When `attachments` is empty, preserves the exact plain-string `"content": prompt` form.
+/// When `attachments` is non-empty, reads each attachment file, base64-encodes it, and emits
+/// Anthropic `stream-json` content blocks (`image` blocks followed by a `text` block).
+pub fn build_user_message_json(
+    prompt: &str,
+    attachments: &[TurnImageAttachment],
+) -> Result<Value, AgentError> {
+    if attachments.is_empty() {
+        return Ok(json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": prompt,
+            },
+            "parent_tool_use_id": Value::Null,
+        }));
+    }
+
+    let mut content_blocks = Vec::with_capacity(attachments.len() + 1);
+    for att in attachments {
+        let bytes = std::fs::read(&att.path).map_err(|err| AgentError::Internal {
+            message: format!(
+                "failed to read attachment `{}` ({}): {err}",
+                att.meta.id.0, att.meta.file_name
+            ),
+        })?;
+        if bytes.len() > DESKTOP_MAX_IMAGE_BYTES {
+            return Err(AgentError::InvalidConfig {
+                message: format!(
+                    "attachment `{}` exceeds maximum image size ({DESKTOP_MAX_IMAGE_BYTES} bytes)",
+                    att.meta.id.0
+                ),
+            });
+        }
+        let encoded = BASE64_STANDARD.encode(&bytes);
+        content_blocks.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": att.meta.mime_type,
+                "data": encoded,
+            }
+        }));
+    }
+
+    let effective_prompt = if prompt.trim().is_empty() {
+        DEFAULT_IMAGE_ONLY_PROMPT
+    } else {
+        prompt
+    };
+    content_blocks.push(json!({
+        "type": "text",
+        "text": effective_prompt,
+    }));
+
+    Ok(json!({
         "type": "user",
         "message": {
             "role": "user",
-            "content": prompt,
+            "content": content_blocks,
         },
         "parent_tool_use_id": Value::Null,
-    })
+    }))
 }
 
 /// Top-level inbound Claude Code CLI `stream-json` message envelope.

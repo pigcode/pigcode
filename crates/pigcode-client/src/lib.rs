@@ -16,6 +16,7 @@ use pigcode_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use pigcode_protocol::{AttachmentId, ImageAttachmentRef};
 pub use remote::{
     RemoteClientError, RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,
     RemoteSessionWelcome, current_desktop_platform, notification_to_host_event,
@@ -660,6 +661,7 @@ mod tests {
                     created_at: "2026-12-01T00:00:01Z".into(),
                     payload: ThreadEventPayload::MessageUser {
                         text: "检查 README".into(),
+                        attachments: Vec::new(),
                     },
                 },
             },

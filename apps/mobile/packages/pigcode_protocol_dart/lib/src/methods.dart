@@ -117,6 +117,168 @@ final class AgentListResult {
   String toString() => 'AgentListResult(instances: $instances)';
 }
 
+final class AttachmentReadParams {
+  const AttachmentReadParams({
+    required this.attachmentId,
+    this.threadId,
+  });
+
+  factory AttachmentReadParams.fromJson(Map<String, Object?> json) {
+    return AttachmentReadParams(
+      attachmentId: readJsonString(json, 'attachmentId'),
+      threadId: readOptionalJsonString(json, 'threadId'),
+    );
+  }
+
+  final AttachmentId attachmentId;
+  final ThreadId? threadId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'attachmentId': attachmentId,
+        if (threadId != null) 'threadId': threadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AttachmentReadParams &&
+          attachmentId == other.attachmentId &&
+          threadId == other.threadId);
+
+  @override
+  int get hashCode => Object.hash(
+        attachmentId.hashCode,
+        threadId.hashCode,
+      );
+
+  @override
+  String toString() => 'AttachmentReadParams(attachmentId: $attachmentId, threadId: $threadId)';
+}
+
+final class AttachmentReadResult {
+  const AttachmentReadResult({
+    required this.attachment,
+    required this.dataBase64,
+    required this.mimeType,
+  });
+
+  factory AttachmentReadResult.fromJson(Map<String, Object?> json) {
+    return AttachmentReadResult(
+      attachment: ImageAttachmentRef.fromJson(readJsonObject(json, 'attachment')),
+      dataBase64: readJsonString(json, 'dataBase64'),
+      mimeType: readJsonString(json, 'mimeType'),
+    );
+  }
+
+  final ImageAttachmentRef attachment;
+  final String dataBase64;
+  final String mimeType;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'attachment': attachment.toJson(),
+        'dataBase64': dataBase64,
+        'mimeType': mimeType,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AttachmentReadResult &&
+          attachment == other.attachment &&
+          dataBase64 == other.dataBase64 &&
+          mimeType == other.mimeType);
+
+  @override
+  int get hashCode => Object.hash(
+        attachment.hashCode,
+        dataBase64.hashCode,
+        mimeType.hashCode,
+      );
+
+  @override
+  String toString() => 'AttachmentReadResult(attachment: $attachment, dataBase64: $dataBase64, mimeType: $mimeType)';
+}
+
+final class AttachmentUploadParams {
+  const AttachmentUploadParams({
+    required this.dataBase64,
+    this.fileName,
+    this.mimeType,
+    this.threadId,
+  });
+
+  factory AttachmentUploadParams.fromJson(Map<String, Object?> json) {
+    return AttachmentUploadParams(
+      dataBase64: readJsonString(json, 'dataBase64'),
+      fileName: readOptionalJsonString(json, 'fileName'),
+      mimeType: readOptionalJsonString(json, 'mimeType'),
+      threadId: readOptionalJsonString(json, 'threadId'),
+    );
+  }
+
+  final String dataBase64;
+  final String? fileName;
+  final String? mimeType;
+  final ThreadId? threadId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'dataBase64': dataBase64,
+        if (fileName != null) 'fileName': fileName,
+        if (mimeType != null) 'mimeType': mimeType,
+        if (threadId != null) 'threadId': threadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AttachmentUploadParams &&
+          dataBase64 == other.dataBase64 &&
+          fileName == other.fileName &&
+          mimeType == other.mimeType &&
+          threadId == other.threadId);
+
+  @override
+  int get hashCode => Object.hash(
+        dataBase64.hashCode,
+        fileName.hashCode,
+        mimeType.hashCode,
+        threadId.hashCode,
+      );
+
+  @override
+  String toString() => 'AttachmentUploadParams(dataBase64: $dataBase64, fileName: $fileName, mimeType: $mimeType, threadId: $threadId)';
+}
+
+final class AttachmentUploadResult {
+  const AttachmentUploadResult({
+    required this.attachment,
+  });
+
+  factory AttachmentUploadResult.fromJson(Map<String, Object?> json) {
+    return AttachmentUploadResult(
+      attachment: ImageAttachmentRef.fromJson(readJsonObject(json, 'attachment')),
+    );
+  }
+
+  final ImageAttachmentRef attachment;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'attachment': attachment.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AttachmentUploadResult &&
+          attachment == other.attachment);
+
+  @override
+  int get hashCode => attachment.hashCode;
+
+  @override
+  String toString() => 'AttachmentUploadResult(attachment: $attachment)';
+}
+
 final class CheckpointCreateParams {
   const CheckpointCreateParams({
     this.label,
@@ -1835,6 +1997,7 @@ final class RunRespondApprovalResult {
 
 final class RunStartParams {
   const RunStartParams({
+    this.attachmentIds = const <AttachmentId>[],
     required this.commandId,
     this.instanceId,
     this.modelId,
@@ -1846,6 +2009,7 @@ final class RunStartParams {
 
   factory RunStartParams.fromJson(Map<String, Object?> json) {
     return RunStartParams(
+      attachmentIds: readOptionalJsonList<AttachmentId>(json, 'attachmentIds', (item) => coerceJsonString(item, 'attachmentIds')) ?? const <AttachmentId>[],
       commandId: readJsonString(json, 'commandId'),
       instanceId: readOptionalJsonString(json, 'instanceId'),
       modelId: readOptionalJsonString(json, 'modelId'),
@@ -1856,6 +2020,7 @@ final class RunStartParams {
     );
   }
 
+  final List<AttachmentId> attachmentIds;
   final CommandId commandId;
   final String? instanceId;
   final String? modelId;
@@ -1865,6 +2030,7 @@ final class RunStartParams {
   final ThreadId threadId;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (attachmentIds.isNotEmpty) 'attachmentIds': attachmentIds,
         'commandId': commandId,
         if (instanceId != null) 'instanceId': instanceId,
         if (modelId != null) 'modelId': modelId,
@@ -1878,6 +2044,7 @@ final class RunStartParams {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is RunStartParams &&
+          jsonDeepEquals(attachmentIds, other.attachmentIds) &&
           commandId == other.commandId &&
           instanceId == other.instanceId &&
           modelId == other.modelId &&
@@ -1888,6 +2055,7 @@ final class RunStartParams {
 
   @override
   int get hashCode => Object.hash(
+        jsonDeepHash(attachmentIds),
         commandId.hashCode,
         instanceId.hashCode,
         modelId.hashCode,
@@ -1898,7 +2066,7 @@ final class RunStartParams {
       );
 
   @override
-  String toString() => 'RunStartParams(commandId: $commandId, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, text: $text, threadId: $threadId)';
+  String toString() => 'RunStartParams(attachmentIds: $attachmentIds, commandId: $commandId, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, text: $text, threadId: $threadId)';
 }
 
 final class RunStartResult {
@@ -1977,6 +2145,7 @@ final class ThreadChangedParams {
 
 final class ThreadCreateParams {
   const ThreadCreateParams({
+    this.attachmentIds = const <AttachmentId>[],
     required this.commandId,
     required this.instanceId,
     this.modelId,
@@ -1989,6 +2158,7 @@ final class ThreadCreateParams {
 
   factory ThreadCreateParams.fromJson(Map<String, Object?> json) {
     return ThreadCreateParams(
+      attachmentIds: readOptionalJsonList<AttachmentId>(json, 'attachmentIds', (item) => coerceJsonString(item, 'attachmentIds')) ?? const <AttachmentId>[],
       commandId: readJsonString(json, 'commandId'),
       instanceId: readJsonString(json, 'instanceId'),
       modelId: readOptionalJsonString(json, 'modelId'),
@@ -2000,6 +2170,7 @@ final class ThreadCreateParams {
     );
   }
 
+  final List<AttachmentId> attachmentIds;
   final CommandId commandId;
   final String instanceId;
   final String? modelId;
@@ -2010,6 +2181,7 @@ final class ThreadCreateParams {
   final WorktreeId? worktreeId;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (attachmentIds.isNotEmpty) 'attachmentIds': attachmentIds,
         'commandId': commandId,
         'instanceId': instanceId,
         if (modelId != null) 'modelId': modelId,
@@ -2024,6 +2196,7 @@ final class ThreadCreateParams {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is ThreadCreateParams &&
+          jsonDeepEquals(attachmentIds, other.attachmentIds) &&
           commandId == other.commandId &&
           instanceId == other.instanceId &&
           modelId == other.modelId &&
@@ -2035,6 +2208,7 @@ final class ThreadCreateParams {
 
   @override
   int get hashCode => Object.hash(
+        jsonDeepHash(attachmentIds),
         commandId.hashCode,
         instanceId.hashCode,
         modelId.hashCode,
@@ -2046,7 +2220,7 @@ final class ThreadCreateParams {
       );
 
   @override
-  String toString() => 'ThreadCreateParams(commandId: $commandId, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, projectId: $projectId, text: $text, worktreeId: $worktreeId)';
+  String toString() => 'ThreadCreateParams(attachmentIds: $attachmentIds, commandId: $commandId, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, projectId: $projectId, text: $text, worktreeId: $worktreeId)';
 }
 
 final class ThreadCreateResult {

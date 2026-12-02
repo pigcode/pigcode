@@ -785,6 +785,7 @@ fn make_send_req(
         run_id: RunId("run_test".to_owned()),
         cwd: fixture.workspace_dir.clone(),
         prompt: prompt.to_owned(),
+        attachments: Vec::new(),
         policy,
         mcp_endpoint: None,
         cancel,
@@ -1121,6 +1122,7 @@ async fn minus_32002_session_not_found_triggers_scheduler_handoff_retry() {
             None,
             ThreadEventPayload::MessageUser {
                 text: "Remember the secret token ALPHA-42".to_owned(),
+                attachments: Vec::new(),
             },
         ))
         .await

@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pigcode_protocol::{AgentModelOption, PermissionMode};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use pigcode_protocol::{AgentModelOption, DESKTOP_MAX_IMAGE_BYTES, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -34,8 +36,9 @@ use crate::agents::acp::turn::{
     parse_config_options,
 };
 use crate::agents::adapter::{
-    AgentError, AgentEvent, AgentInteractionHandler, AgentSlashCommand, ExecutionPolicySnapshot,
-    RunEventSink, SendTurnRequest, TurnOutcome,
+    AgentError, AgentEvent, AgentInteractionHandler, AgentSlashCommand, DEFAULT_IMAGE_ONLY_PROMPT,
+    ExecutionPolicySnapshot, RunEventSink, SendTurnRequest, TurnImageAttachment, TurnOutcome,
+    format_prompt_with_attachment_fallback,
 };
 use crate::agents::mcp_bridge::McpBridgeEndpoint;
 use crate::agents::process_tree::DEFAULT_TERMINATE_GRACE;
@@ -957,7 +960,8 @@ impl AcpSession {
         let mut cancel_started = false;
         let mut cancel_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
-        let mut prompt_fut = Box::pin(self.call_prompt_with_auth_retry(&request.prompt));
+        let mut prompt_fut =
+            Box::pin(self.call_prompt_with_auth_retry(&request.prompt, &request.attachments));
 
         loop {
             tokio::select! {
@@ -1156,15 +1160,29 @@ impl AcpSession {
         self.connection.close_gracefully().await;
     }
 
-    async fn call_prompt_with_auth_retry(&self, prompt: &str) -> Result<Value, AgentError> {
+    async fn call_prompt_with_auth_retry(
+        &self,
+        prompt: &str,
+        attachments: &[TurnImageAttachment],
+    ) -> Result<Value, AgentError> {
+        let supports_image = self.init_info.capabilities.prompt_image;
+        let prompt_blocks = if attachments.is_empty() || !supports_image {
+            build_acp_prompt_blocks(prompt, attachments, supports_image)?
+        } else {
+            let prompt_owned = prompt.to_owned();
+            let attachments_owned = attachments.to_vec();
+            tokio::task::spawn_blocking(move || {
+                build_acp_prompt_blocks(&prompt_owned, &attachments_owned, true)
+            })
+            .await
+            .map_err(|err| AgentError::Internal {
+                message: format!("ACP attachment encoding task failed: {err}"),
+            })??
+        };
+
         let params = json!({
             "sessionId": self.native_session_id,
-            "prompt": [
-                {
-                    "type": "text",
-                    "text": prompt,
-                }
-            ]
+            "prompt": prompt_blocks,
         });
 
         match self
@@ -1214,6 +1232,71 @@ impl AcpSession {
             );
         }
     }
+}
+
+/// Builds the ACP `session/prompt` `"prompt"` content block array.
+///
+/// - When `attachments` is empty, emits a single `{"type": "text", "text": prompt}` block.
+/// - When `supports_image` is `true`, reads each attachment from disk, base64-encodes it, and
+///   emits `{"type": "image", "mimeType": ..., "data": ...}` blocks BEFORE the `"text"` block
+///   (using [`DEFAULT_IMAGE_ONLY_PROMPT`] when `prompt.trim().is_empty()`).
+/// - When `supports_image` is `false`, preserves attachment references by appending
+///   `[Attached image: <path> (<file_name>)]` lines to the `"text"` block.
+pub fn build_acp_prompt_blocks(
+    prompt: &str,
+    attachments: &[TurnImageAttachment],
+    supports_image: bool,
+) -> Result<Vec<Value>, AgentError> {
+    if attachments.is_empty() {
+        return Ok(vec![json!({
+            "type": "text",
+            "text": prompt,
+        })]);
+    }
+
+    if !supports_image {
+        let fallback_text = format_prompt_with_attachment_fallback(prompt, attachments);
+        return Ok(vec![json!({
+            "type": "text",
+            "text": fallback_text,
+        })]);
+    }
+
+    let mut blocks = Vec::with_capacity(attachments.len() + 1);
+    for att in attachments {
+        let bytes = std::fs::read(&att.path).map_err(|err| AgentError::Internal {
+            message: format!(
+                "failed to read attachment `{}` ({}): {err}",
+                att.meta.id.0, att.meta.file_name
+            ),
+        })?;
+        if bytes.len() > DESKTOP_MAX_IMAGE_BYTES {
+            return Err(AgentError::InvalidConfig {
+                message: format!(
+                    "attachment `{}` exceeds maximum image size ({DESKTOP_MAX_IMAGE_BYTES} bytes)",
+                    att.meta.id.0
+                ),
+            });
+        }
+        let encoded = BASE64_STANDARD.encode(&bytes);
+        blocks.push(json!({
+            "type": "image",
+            "mimeType": att.meta.mime_type,
+            "data": encoded,
+        }));
+    }
+
+    let effective_prompt = if prompt.trim().is_empty() {
+        DEFAULT_IMAGE_ONLY_PROMPT
+    } else {
+        prompt
+    };
+    blocks.push(json!({
+        "type": "text",
+        "text": effective_prompt,
+    }));
+
+    Ok(blocks)
 }
 
 struct ActiveTurnGuard {

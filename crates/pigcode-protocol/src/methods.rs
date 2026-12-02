@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::{
-    AgentInstanceOption, ApprovalDecision, CheckpointId, CheckpointSummary, CommandId,
-    CommandReceipt, DeltaKind, DeviceId, DeviceRole, DeviceSummary, HostId, PendingRequestView,
-    PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestActionState, RequestId,
-    RunId, RunStatus, RunSummary, ThreadEvent, ThreadId, ThreadSummary, WorktreeId,
-    WorktreeSummary,
+    AgentInstanceOption, ApprovalDecision, AttachmentId, CheckpointId, CheckpointSummary,
+    CommandId, CommandReceipt, DeltaKind, DeviceId, DeviceRole, DeviceSummary, HostId,
+    ImageAttachmentRef, PendingRequestView, PermissionMode, ProjectId, ProjectSummary,
+    QuestionAnswer, RequestActionState, RequestId, RunId, RunStatus, RunSummary, ThreadEvent,
+    ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
 };
 use crate::pairing::HandshakeStage;
 use crate::rpc::ErrorCode;
@@ -67,6 +67,8 @@ pub mod desktop_only {
     pub const HOST_SET_NAME: &str = "host.setName";
     pub const AGENT_LIST: &str = "agent.list";
     pub const AGENT_CONFIGURE: &str = "agent.configure";
+    pub const ATTACHMENT_UPLOAD: &str = "attachment.upload";
+    pub const ATTACHMENT_READ: &str = "attachment.read";
 }
 
 /// Explicit Mobile RPC allowlist. Any Desktop-only method is rejected with [`ErrorCode::Forbidden`].
@@ -112,6 +114,8 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::HOST_SET_NAME,
     desktop_only::AGENT_LIST,
     desktop_only::AGENT_CONFIGURE,
+    desktop_only::ATTACHMENT_UPLOAD,
+    desktop_only::ATTACHMENT_READ,
 ];
 
 /// Extension namespaces reserved in `session.welcome.capabilities` / `extensions` for M2+.
@@ -228,6 +232,8 @@ pub struct ThreadCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_mode: Option<bool>,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<AttachmentId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -322,6 +328,8 @@ pub struct RunStartParams {
     pub permission_mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<AttachmentId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -739,4 +747,38 @@ pub struct AgentConfigureParams {
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfigureResult {
     pub instance: AgentInstanceOption,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentUploadParams {
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentUploadResult {
+    pub attachment: ImageAttachmentRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentReadParams {
+    pub attachment_id: AttachmentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentReadResult {
+    pub attachment: ImageAttachmentRef,
+    pub mime_type: String,
+    pub data_base64: String,
 }

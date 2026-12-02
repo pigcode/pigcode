@@ -175,3 +175,20 @@ CREATE TABLE command_receipts (
     result_json TEXT NOT NULL,
     created_at  TEXT NOT NULL
 );
+
+-- 12. Composer image attachments (staging thread_id IS NULL or bound to a thread)
+CREATE TABLE IF NOT EXISTS attachments (
+    id           TEXT PRIMARY KEY,
+    thread_id    TEXT REFERENCES threads(id) ON DELETE CASCADE,
+    storage_name TEXT NOT NULL,
+    mime_type    TEXT NOT NULL,
+    file_name    TEXT NOT NULL,
+    size_bytes   INTEGER NOT NULL,
+    width        INTEGER,
+    height       INTEGER,
+    sha256       TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_thread ON attachments(thread_id);
+CREATE INDEX IF NOT EXISTS idx_attachments_staging
+    ON attachments(created_at) WHERE thread_id IS NULL;

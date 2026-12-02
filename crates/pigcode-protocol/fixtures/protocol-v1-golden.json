@@ -88,7 +88,9 @@
       "devices.revoke",
       "host.setName",
       "agent.list",
-      "agent.configure"
+      "agent.configure",
+      "attachment.upload",
+      "attachment.read"
     ],
     "admin": [
       "host.status",

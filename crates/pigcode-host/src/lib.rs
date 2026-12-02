@@ -48,7 +48,9 @@ use crate::rpc::{
     RoleRpcDispatcher, RoleRpcError, load_mobile_agent_instances,
 };
 use crate::settings::{SettingsError, SettingsStore};
-use crate::storage::{RecoveryReport, StorageError, StorageHandle};
+use crate::storage::{
+    DEFAULT_STAGING_ATTACHMENT_TTL, RecoveryReport, StorageError, StorageHandle,
+};
 use crate::transport::{
     DeviceStore, DeviceStoreError, LanServerConfig, ReadySessionHandler, RelayConnectOptions,
     RelayTimingConfig, TransportConfig, TransportError, TransportService,
@@ -395,6 +397,19 @@ impl HostRuntime {
                 orphaned_sessions = db_recovery.orphaned_sessions.len(),
                 "Stage-1 DB crash recovery completed"
             );
+        }
+
+        match storage
+            .cleanup_expired_staging(DEFAULT_STAGING_ATTACHMENT_TTL)
+            .await
+        {
+            Ok(0) => {}
+            Ok(cleaned) => {
+                info!(cleaned, "cleaned up expired staging image attachments");
+            }
+            Err(err) => {
+                debug!(error = %err, "best-effort expired staging attachment cleanup failed");
+            }
         }
 
         // Step 6: Execute Stage-2 orphaned Agent process tree sweep strictly AFTER DB recovery.

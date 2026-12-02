@@ -43,9 +43,10 @@ pub const DESKTOP_MAX_MESSAGE_BYTES: usize = 16_777_216;
 
 pub use admin::{AdminError, AdminErrorCode, AdminRequest, AdminResponse, HostLockRecord};
 pub use domain::{
-    AgentInstanceOption, AgentModelOption, ApprovalDecision, ApprovalPayload, CheckpointId,
-    CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt, DeltaKind, DeviceId,
-    DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, NoticeLevel,
+    AgentInstanceOption, AgentModelOption, ApprovalDecision, ApprovalPayload, AttachmentId,
+    CheckpointId, CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt,
+    DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary,
+    HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS, NoticeLevel,
     PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
     ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
     RunId, RunStatus, RunSummary, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
@@ -88,6 +89,69 @@ mod tests {
         assert_eq!(MAX_FRAGMENT_CHUNK_BYTES, 65_510);
         assert_eq!(MOBILE_MAX_MESSAGE_BYTES, 263_168);
         assert_eq!(DESKTOP_MAX_MESSAGE_BYTES, 16_777_216);
+        assert_eq!(MAX_MESSAGE_ATTACHMENTS, 6);
+        assert_eq!(DESKTOP_MAX_IMAGE_BYTES, 10 * 1024 * 1024);
+    }
+
+    #[test]
+    fn image_attachments_roundtrip_and_preserve_backward_compatibility() {
+        // Legacy MessageUser without attachments deserializes cleanly and omits empty attachments on re-encode.
+        let legacy: ThreadEventPayload =
+            serde_json::from_str(r#"{"kind":"message-user","text":"hello"}"#)
+                .expect("decode legacy message-user");
+        assert_eq!(
+            legacy,
+            ThreadEventPayload::MessageUser {
+                text: "hello".into(),
+                attachments: Vec::new(),
+            }
+        );
+        let legacy_json = serde_json::to_string(&legacy).expect("encode legacy");
+        assert!(!legacy_json.contains("attachments"));
+
+        // MessageUser with lightweight metadata attachments roundtrips in camelCase.
+        let att = ImageAttachmentRef {
+            id: AttachmentId("att_1".into()),
+            mime_type: "image/png".into(),
+            file_name: "diagram.png".into(),
+            size_bytes: 1234,
+            width: Some(640),
+            height: Some(480),
+        };
+        let with_att = ThreadEventPayload::MessageUser {
+            text: String::new(),
+            attachments: vec![att.clone()],
+        };
+        let val = serde_json::to_value(&with_att).expect("serialize with attachments");
+        assert_eq!(val["kind"], "message-user");
+        assert_eq!(val["attachments"][0]["id"], "att_1");
+        assert_eq!(val["attachments"][0]["mimeType"], "image/png");
+        assert_eq!(val["attachments"][0]["fileName"], "diagram.png");
+        assert_eq!(val["attachments"][0]["sizeBytes"], 1234);
+        assert_eq!(val["attachments"][0]["width"], 640);
+        assert_eq!(val["attachments"][0]["height"], 480);
+        assert_eq!(
+            serde_json::from_value::<ThreadEventPayload>(val).expect("roundtrip"),
+            with_att
+        );
+
+        // Attachment RPCs are desktop-only (forbidden for Mobile).
+        assert_eq!(
+            authorize_method(DeviceRole::Desktop, methods::desktop_only::ATTACHMENT_UPLOAD),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_method(DeviceRole::Mobile, methods::desktop_only::ATTACHMENT_UPLOAD),
+            Err(ErrorCode::Forbidden)
+        );
+        assert_eq!(
+            authorize_method(DeviceRole::Desktop, methods::desktop_only::ATTACHMENT_READ),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_method(DeviceRole::Mobile, methods::desktop_only::ATTACHMENT_READ),
+            Err(ErrorCode::Forbidden)
+        );
     }
 
     #[test]
@@ -298,6 +362,7 @@ mod tests {
                 "message-user",
                 ThreadEventPayload::MessageUser {
                     text: "hello".into(),
+                    attachments: Vec::new(),
                 },
             ),
             (

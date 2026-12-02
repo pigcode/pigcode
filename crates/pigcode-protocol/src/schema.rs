@@ -18,9 +18,10 @@ use crate::admin::{
     UNIX_SOCK_MAX_PATH_BYTES, admin_methods,
 };
 use crate::domain::{
-    AgentInstanceOption, AgentModelOption, ApprovalDecision, ApprovalPayload, CheckpointId,
-    CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt, DeltaKind, DeviceId,
-    DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, NoticeLevel,
+    AgentInstanceOption, AgentModelOption, ApprovalDecision, ApprovalPayload, AttachmentId,
+    CheckpointId, CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt,
+    DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary,
+    HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS, NoticeLevel,
     PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
     ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
     RunId, RunStatus, RunSummary, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
@@ -28,7 +29,8 @@ use crate::domain::{
 };
 use crate::framing::FRAGMENT_MARKER;
 use crate::methods::{
-    AgentConfigureParams, AgentConfigureResult, AgentListResult, CheckpointCreateParams,
+    AgentConfigureParams, AgentConfigureResult, AgentListResult, AttachmentReadParams,
+    AttachmentReadResult, AttachmentUploadParams, AttachmentUploadResult, CheckpointCreateParams,
     CheckpointCreateResult, CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams,
     CheckpointListResult, CheckpointRestoreParams, CheckpointRestoreResult, CommandReceiptParams,
     CommandReceiptResult, DESKTOP_ONLY_METHODS, DevicesListResult, DevicesRevokeParams,
@@ -174,6 +176,8 @@ struct ProtocolV1Schema {
     worktree_id: WorktreeId,
     checkpoint_id: CheckpointId,
     command_id: CommandId,
+    attachment_id: AttachmentId,
+    image_attachment_ref: ImageAttachmentRef,
     device_role: DeviceRole,
     device_platform: DevicePlatform,
     device_summary: DeviceSummary,
@@ -285,6 +289,10 @@ struct ProtocolV1Schema {
     agent_list_result: AgentListResult,
     agent_configure_params: AgentConfigureParams,
     agent_configure_result: AgentConfigureResult,
+    attachment_upload_params: AttachmentUploadParams,
+    attachment_upload_result: AttachmentUploadResult,
+    attachment_read_params: AttachmentReadParams,
+    attachment_read_result: AttachmentReadResult,
 
     // --- relay.rs ---
     relay_health_response: RelayHealthResponse,
@@ -606,6 +614,8 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "WorktreeId"
         | "CheckpointId"
         | "CommandId"
+        | "AttachmentId"
+        | "ImageAttachmentRef"
         | "DeviceRole"
         | "DevicePlatform"
         | "DeviceSummary"
@@ -711,7 +721,11 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "HostSetNameResult"
         | "AgentListResult"
         | "AgentConfigureParams"
-        | "AgentConfigureResult" => DartModule::Methods,
+        | "AgentConfigureResult"
+        | "AttachmentUploadParams"
+        | "AttachmentUploadResult"
+        | "AttachmentReadParams"
+        | "AttachmentReadResult" => DartModule::Methods,
 
         "RelayHealthResponse"
         | "RelayProbeStatus"
@@ -1828,6 +1842,16 @@ fn render_dart_constants() -> String {
     .unwrap();
     writeln!(
         out,
+        "  static const int maxMessageAttachments = {MAX_MESSAGE_ATTACHMENTS};"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  static const int desktopMaxImageBytes = {DESKTOP_MAX_IMAGE_BYTES};"
+    )
+    .unwrap();
+    writeln!(
+        out,
         "  static const int fragmentMarker = {FRAGMENT_MARKER};"
     )
     .unwrap();
@@ -2108,6 +2132,8 @@ fn render_dart_constants() -> String {
         ("hostSetName", desktop_only::HOST_SET_NAME),
         ("agentList", desktop_only::AGENT_LIST),
         ("agentConfigure", desktop_only::AGENT_CONFIGURE),
+        ("attachmentUpload", desktop_only::ATTACHMENT_UPLOAD),
+        ("attachmentRead", desktop_only::ATTACHMENT_READ),
     ];
     writeln!(
         out,

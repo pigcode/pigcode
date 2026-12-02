@@ -332,6 +332,10 @@ impl AgentAdapter for ClaudeAdapter {
         ALL_PERMISSION_MODES.to_vec()
     }
 
+    fn handles_images(&self) -> bool {
+        true
+    }
+
     fn detect<'a>(
         &'a self,
         config: &'a AgentLaunchConfig,
@@ -550,7 +554,19 @@ impl AgentAdapter for ClaudeAdapter {
                 };
 
                 // Transmit the user turn payload over bidirectional `stream-json` stdin.
-                let user_msg = build_user_message_json(&request.prompt);
+                let user_msg = if request.attachments.is_empty() {
+                    build_user_message_json(&request.prompt, &[])?
+                } else {
+                    let prompt_owned = request.prompt.clone();
+                    let attachments_owned = request.attachments.clone();
+                    tokio::task::spawn_blocking(move || {
+                        build_user_message_json(&prompt_owned, &attachments_owned)
+                    })
+                    .await
+                    .map_err(|err| AgentError::Internal {
+                        message: format!("attachment encoding task failed: {err}"),
+                    })??
+                };
                 if let Err(write_err) = live.stdin.write_json(&user_msg).await {
                     if let Some(dead) = live_guard.take() {
                         let stderr_text = dead.collect_stderr_summary();

@@ -16,6 +16,8 @@ abstract final class ProtocolConstants {
   static const int maxFragmentChunkBytes = 65510;
   static const int mobileMaxMessageBytes = 263168;
   static const int desktopMaxMessageBytes = 16777216;
+  static const int maxMessageAttachments = 6;
+  static const int desktopMaxImageBytes = 10485760;
   static const int fragmentMarker = 0;
   static const String noiseProtocolName = 'Noise_IK_25519_ChaChaPoly_SHA256';
   static const String noiseDefaultPrologue = 'pigcode-v1';
@@ -143,6 +145,8 @@ abstract final class DesktopOnlyRpcMethods {
   static const String hostSetName = 'host.setName';
   static const String agentList = 'agent.list';
   static const String agentConfigure = 'agent.configure';
+  static const String attachmentUpload = 'attachment.upload';
+  static const String attachmentRead = 'attachment.read';
 
   /// Full list of Desktop-only methods.
   static const List<String> all = <String>[
@@ -167,6 +171,8 @@ abstract final class DesktopOnlyRpcMethods {
     'host.setName',
     'agent.list',
     'agent.configure',
+    'attachment.upload',
+    'attachment.read',
   ];
 }
 

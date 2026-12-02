@@ -11,7 +11,8 @@ use std::sync::{Arc, RwLock};
 
 use pigcode_protocol::{
     AgentInstanceOption, AgentModelOption, ApprovalDecision, ApprovalPayload, DeltaKind, ErrorCode,
-    NoticeLevel, PermissionMode, PlanStep, QuestionAnswer, QuestionItem, RunId, ThreadId,
+    ImageAttachmentRef, NoticeLevel, PermissionMode, PlanStep, QuestionAnswer, QuestionItem, RunId,
+    ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -444,6 +445,44 @@ pub trait AgentInteractionHandler: Send + Sync {
     ) -> BoxFuture<'a, Result<QuestionResolution, AgentError>>;
 }
 
+/// Default fallback prompt sent to multimodal agents when the user attaches images without text.
+pub const DEFAULT_IMAGE_ONLY_PROMPT: &str = "请查看附带的图片";
+
+/// Resolved image attachment metadata paired with its host-local file path for adapter delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnImageAttachment {
+    pub meta: ImageAttachmentRef,
+    pub path: PathBuf,
+}
+
+/// Formats a prompt with `[Attached image: <path> (<file_name>)]` fallback annotations for
+/// adapters that do not natively accept multimodal image content blocks.
+#[must_use]
+pub fn format_prompt_with_attachment_fallback(
+    prompt: &str,
+    attachments: &[TurnImageAttachment],
+) -> String {
+    if attachments.is_empty() {
+        return prompt.to_owned();
+    }
+    let notes: Vec<String> = attachments
+        .iter()
+        .map(|att| {
+            format!(
+                "[Attached image: {} ({})]",
+                att.path.display(),
+                att.meta.file_name
+            )
+        })
+        .collect();
+    let suffix = notes.join("\n");
+    if prompt.trim().is_empty() {
+        format!("{DEFAULT_IMAGE_ONLY_PROMPT}\n{suffix}")
+    } else {
+        format!("{prompt}\n\n{suffix}")
+    }
+}
+
 /// Parameters passed to [`AgentAdapter::send`] to execute one turn on a session.
 pub struct SendTurnRequest {
     /// Adapter session handle ID returned by [`AgentAdapter::create_session`].
@@ -457,6 +496,8 @@ pub struct SendTurnRequest {
     pub cwd: PathBuf,
     /// Effective prompt text (either original user prompt or handoff-augmented prompt).
     pub prompt: String,
+    /// Resolved image attachments accompanying this user turn.
+    pub attachments: Vec<TurnImageAttachment>,
     /// Locked execution policy snapshot for this run.
     pub policy: ExecutionPolicySnapshot,
     /// Optional local Streamable HTTP MCP bridge endpoint.
@@ -476,6 +517,7 @@ impl fmt::Debug for SendTurnRequest {
             .field("thread_id", &self.thread_id)
             .field("run_id", &self.run_id)
             .field("cwd", &self.cwd)
+            .field("attachments_count", &self.attachments.len())
             .field("policy", &self.policy)
             .field("has_mcp_endpoint", &self.mcp_endpoint.is_some())
             .field("cancelled", &self.cancel.is_cancelled())

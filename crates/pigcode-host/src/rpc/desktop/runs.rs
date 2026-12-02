@@ -1,7 +1,9 @@
 //! Desktop Agent run execution, interruption, idempotent receipts, and interactive approval /
 //! question resolution RPC handlers.
 
-use pigcode_protocol::domain::{CommandReceipt, RunId, RunStatus};
+use std::collections::HashSet;
+
+use pigcode_protocol::domain::{CommandReceipt, MAX_MESSAGE_ATTACHMENTS, RunId, RunStatus};
 use pigcode_protocol::methods::{
     self, CommandReceiptParams, CommandReceiptResult, RequestDetailsParams, RequestDetailsResult,
     RunAnswerQuestionParams, RunAnswerQuestionResult, RunInterruptParams, RunRespondApprovalParams,
@@ -10,7 +12,7 @@ use pigcode_protocol::methods::{
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde_json::{Value, json};
 
-use crate::agents::StartRunRequest;
+use crate::agents::{StartRunRequest, TurnImageAttachment};
 use crate::rpc::desktop::management::resolve_agent_instance;
 use crate::rpc::desktop::{
     DesktopRpcInner, RpcResult, decode_required_params, encode_result, map_approval_error,
@@ -33,11 +35,35 @@ pub(crate) async fn run_start(inner: &DesktopRpcInner, params: Option<Value>) ->
             "threadId must not be empty",
         ));
     }
-    if parsed.text.trim().is_empty() {
+    if parsed.text.trim().is_empty() && parsed.attachment_ids.is_empty() {
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
-            "text must not be empty",
+            "text or attachmentIds must not be empty",
         ));
+    }
+    if parsed.attachment_ids.len() > MAX_MESSAGE_ATTACHMENTS {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!(
+                "attachmentIds length {} exceeds maximum {MAX_MESSAGE_ATTACHMENTS}",
+                parsed.attachment_ids.len()
+            ),
+        ));
+    }
+    let mut seen_attachments = HashSet::with_capacity(parsed.attachment_ids.len());
+    for att_id in &parsed.attachment_ids {
+        if att_id.0.trim().is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "attachmentIds entries must not be empty",
+            ));
+        }
+        if !seen_attachments.insert(att_id.0.as_str()) {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                format!("duplicate attachmentId `{}`", att_id.0),
+            ));
+        }
     }
 
     let _cmd_guard = inner.lock_command_id(&parsed.command_id).await;
@@ -88,7 +114,26 @@ pub(crate) async fn run_start(inner: &DesktopRpcInner, params: Option<Value>) ->
 
     let resolved_agent = resolve_agent_instance(inner, &target_instance_key)?;
 
+    let committed_attachments = if parsed.attachment_ids.is_empty() {
+        Vec::new()
+    } else {
+        inner
+            .deps
+            .storage
+            .commit_for_thread(parsed.attachment_ids.clone(), thread.id.clone())
+            .await
+            .map_err(map_storage_error)?
+    };
+    let turn_attachments: Vec<TurnImageAttachment> = committed_attachments
+        .into_iter()
+        .map(|att| TurnImageAttachment {
+            meta: att.meta,
+            path: att.path,
+        })
+        .collect();
+
     let mut req = StartRunRequest::new(thread.id, parsed.text);
+    req.attachments = turn_attachments;
     req.agent_id = Some(resolved_agent.agent_id);
     req.instance_id = Some(resolved_agent.instance_id);
     req.model_id = parsed.model_id.or(resolved_agent.default_model_id);

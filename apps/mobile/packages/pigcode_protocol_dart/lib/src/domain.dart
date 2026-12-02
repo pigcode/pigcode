@@ -6,6 +6,9 @@
 import 'json_helpers.dart';
 import 'rpc.dart';
 
+/// Strongly-typed image Attachment identifier.
+typedef AttachmentId = String;
+
 /// Strongly-typed Checkpoint identifier.
 typedef CheckpointId = String;
 
@@ -819,6 +822,70 @@ final class HostSummary {
 
   @override
   String toString() => 'HostSummary(id: $id, isLocal: $isLocal, name: $name, protocolVersion: $protocolVersion)';
+}
+
+/// Lightweight image attachment metadata carried in thread events and RPC responses
+/// (never exposes host-local filesystem absolute paths).
+final class ImageAttachmentRef {
+  const ImageAttachmentRef({
+    required this.fileName,
+    this.height,
+    required this.id,
+    required this.mimeType,
+    required this.sizeBytes,
+    this.width,
+  });
+
+  factory ImageAttachmentRef.fromJson(Map<String, Object?> json) {
+    return ImageAttachmentRef(
+      fileName: readJsonString(json, 'fileName'),
+      height: readOptionalJsonInt(json, 'height'),
+      id: readJsonString(json, 'id'),
+      mimeType: readJsonString(json, 'mimeType'),
+      sizeBytes: readJsonInt(json, 'sizeBytes'),
+      width: readOptionalJsonInt(json, 'width'),
+    );
+  }
+
+  final String fileName;
+  final int? height;
+  final AttachmentId id;
+  final String mimeType;
+  final int sizeBytes;
+  final int? width;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'fileName': fileName,
+        if (height != null) 'height': height,
+        'id': id,
+        'mimeType': mimeType,
+        'sizeBytes': sizeBytes,
+        if (width != null) 'width': width,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ImageAttachmentRef &&
+          fileName == other.fileName &&
+          height == other.height &&
+          id == other.id &&
+          mimeType == other.mimeType &&
+          sizeBytes == other.sizeBytes &&
+          width == other.width);
+
+  @override
+  int get hashCode => Object.hash(
+        fileName.hashCode,
+        height.hashCode,
+        id.hashCode,
+        mimeType.hashCode,
+        sizeBytes.hashCode,
+        width.hashCode,
+      );
+
+  @override
+  String toString() => 'ImageAttachmentRef(fileName: $fileName, height: $height, id: $id, mimeType: $mimeType, sizeBytes: $sizeBytes, width: $width)';
 }
 
 /// View of a pending approval or question request.
@@ -2067,22 +2134,26 @@ final class ThreadEventPayloadRunInterrupted extends ThreadEventPayload {
 
 final class ThreadEventPayloadMessageUser extends ThreadEventPayload {
   const ThreadEventPayloadMessageUser({
+    this.attachments = const <ImageAttachmentRef>[],
     required this.text,
   });
 
   factory ThreadEventPayloadMessageUser.fromJson(Map<String, Object?> json) {
     return ThreadEventPayloadMessageUser(
+      attachments: readOptionalJsonList<ImageAttachmentRef>(json, 'attachments', (item) => ImageAttachmentRef.fromJson(coerceJsonObject(item, 'attachments'))) ?? const <ImageAttachmentRef>[],
       text: readJsonString(json, 'text'),
     );
   }
 
   @override
   String get kind => 'message-user';
+  final List<ImageAttachmentRef> attachments;
   final String text;
 
   @override
   Map<String, Object?> toJson() => <String, Object?>{
         'kind': 'message-user',
+        if (attachments.isNotEmpty) 'attachments': attachments.map((item) => item.toJson()).toList(),
         'text': text,
       };
 
@@ -2090,13 +2161,17 @@ final class ThreadEventPayloadMessageUser extends ThreadEventPayload {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is ThreadEventPayloadMessageUser &&
+          jsonDeepEquals(attachments, other.attachments) &&
           text == other.text);
 
   @override
-  int get hashCode => text.hashCode;
+  int get hashCode => Object.hash(
+        jsonDeepHash(attachments),
+        text.hashCode,
+      );
 
   @override
-  String toString() => 'ThreadEventPayloadMessageUser(text: $text)';
+  String toString() => 'ThreadEventPayloadMessageUser(attachments: $attachments, text: $text)';
 }
 
 final class ThreadEventPayloadMessageAssistant extends ThreadEventPayload {

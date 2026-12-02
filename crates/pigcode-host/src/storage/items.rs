@@ -242,7 +242,21 @@ pub(crate) fn project_event_in_tx(
     let resolved = resolve_attribution_in_tx(tx, event.run_id.as_ref(), attribution)?;
 
     match &event.payload {
-        ThreadEventPayload::MessageUser { text } => {
+        ThreadEventPayload::MessageUser { text, attachments } => {
+            let projected_text = if attachments.is_empty() {
+                text.clone()
+            } else {
+                let tags = attachments
+                    .iter()
+                    .map(|att| format!("[Image: {}]", att.file_name))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if text.trim().is_empty() {
+                    tags
+                } else {
+                    format!("{text}\n{tags}")
+                }
+            };
             let item = ThreadItem {
                 id: format!("item_evt_{}", event.seq),
                 thread_id: event.thread_id.clone(),
@@ -254,7 +268,7 @@ pub(crate) fn project_event_in_tx(
                 agent_session_id: resolved.agent_session_id,
                 parent_tool_use_id: None,
                 status: "completed".to_owned(),
-                text: text.clone(),
+                text: projected_text,
                 payload: payload_value.clone(),
                 updated_seq: event.seq,
             };

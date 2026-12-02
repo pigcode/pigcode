@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use pigcode_protocol::methods::{ThreadEventsResult, ThreadSubscribeResult};
 use pigcode_protocol::{
-    CheckpointId, CheckpointPhase, CheckpointSummary, DeltaKind, NoticeLevel, PendingRequestKind,
-    PendingRequestView, PlanStep, QuestionAnswer, QuestionItem, RequestId, RunId, RunStatus,
-    RunSummary, ThreadEvent, ThreadEventPayload,
+    CheckpointId, CheckpointPhase, CheckpointSummary, DeltaKind, ImageAttachmentRef, NoticeLevel,
+    PendingRequestKind, PendingRequestView, PlanStep, QuestionAnswer, QuestionItem, RequestId,
+    RunId, RunStatus, RunSummary, ThreadEvent, ThreadEventPayload,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -195,6 +195,7 @@ pub struct ProjectedTurn {
     pub ended_at: Option<String>,
     pub user_seq: Option<u64>,
     pub user_text: Option<String>,
+    pub user_attachments: Vec<ImageAttachmentRef>,
     pub work: Vec<TurnWorkItem>,
     pub answer: Option<TurnAnswer>,
     pub notices: Vec<TurnNotice>,
@@ -205,6 +206,12 @@ pub struct ProjectedTurn {
 }
 
 impl ProjectedTurn {
+    /// Returns `true` when this turn carries user text and/or user image attachments.
+    #[must_use]
+    pub fn has_user_message(&self) -> bool {
+        self.user_text.is_some() || !self.user_attachments.is_empty()
+    }
+
     /// Returns `true` when Layer 1 (`work`) must stay expanded and non-toggleable.
     ///
     /// Matches `pigcode-electron`'s `turn-view.tsx`: active, failed, interrupted, or answerless
@@ -297,6 +304,7 @@ pub enum TimelineItem {
     UserMessage {
         seq: u64,
         text: String,
+        attachments: Vec<ImageAttachmentRef>,
     },
     Reasoning {
         text: String,
@@ -607,10 +615,11 @@ impl ThreadTimeline {
 
         for ev in &self.events {
             match &ev.payload {
-                ThreadEventPayload::MessageUser { text } => {
+                ThreadEventPayload::MessageUser { text, attachments } => {
                     out.push(TimelineItem::UserMessage {
                         seq: ev.seq,
                         text: text.clone(),
+                        attachments: attachments.clone(),
                     });
                 }
                 ThreadEventPayload::Reasoning {
@@ -816,7 +825,7 @@ impl ThreadTimeline {
 
         for ev in &self.events {
             match &ev.payload {
-                ThreadEventPayload::MessageUser { text } => {
+                ThreadEventPayload::MessageUser { text, attachments } => {
                     if let Some(prev) = builders.last_mut()
                         && !prev.explicitly_ended
                     {
@@ -835,6 +844,7 @@ impl ThreadTimeline {
                         ev.run_id.clone(),
                         ev.seq,
                         text.clone(),
+                        attachments.clone(),
                         ev.created_at.clone(),
                     ));
                 }
@@ -1893,8 +1903,14 @@ impl TurnBuilder {
         run_id: Option<RunId>,
         user_seq: u64,
         user_text: String,
+        user_attachments: Vec<ImageAttachmentRef>,
         created_at: String,
     ) -> Self {
+        let normalized_text = if user_text.trim().is_empty() && !user_attachments.is_empty() {
+            None
+        } else {
+            Some(user_text)
+        };
         Self {
             turn: ProjectedTurn {
                 key,
@@ -1903,7 +1919,8 @@ impl TurnBuilder {
                 started_at: Some(created_at),
                 ended_at: None,
                 user_seq: Some(user_seq),
-                user_text: Some(user_text),
+                user_text: normalized_text,
+                user_attachments,
                 work: Vec::new(),
                 answer: None,
                 notices: Vec::new(),
@@ -1933,6 +1950,7 @@ impl TurnBuilder {
                 ended_at: None,
                 user_seq: None,
                 user_text: None,
+                user_attachments: Vec::new(),
                 work: Vec::new(),
                 answer: None,
                 notices: Vec::new(),
@@ -2385,7 +2403,7 @@ fn ensure_turn_for_lifecycle(
             let last = &mut builders[idx];
             if last.turn.run_id.is_none()
                 && !last.explicitly_ended
-                && last.turn.user_text.is_some()
+                && last.turn.has_user_message()
                 && last.turn.work.is_empty()
                 && last.turn.answer.is_none()
             {
@@ -2440,7 +2458,7 @@ fn ensure_turn_for_event(
             let last = &mut builders[idx];
             if last.turn.run_id.is_none()
                 && !last.explicitly_ended
-                && last.turn.user_text.is_some()
+                && last.turn.has_user_message()
             {
                 last.turn.run_id = Some(rid.clone());
                 last.turn.key = format!("run:{}", rid.0);
@@ -2524,6 +2542,7 @@ mod tests {
             "2026-12-01T10:00:00Z",
             ThreadEventPayload::MessageUser {
                 text: "请逐项检查并验证工作区".into(),
+                attachments: Vec::new(),
             },
         ));
         tl.apply_event(mk_event(
@@ -2699,6 +2718,7 @@ mod tests {
             "2026-12-01T12:00:00Z",
             ThreadEventPayload::MessageUser {
                 text: "跑完整套 21 条诊断命令".into(),
+                attachments: Vec::new(),
             },
         ));
         tl.apply_event(mk_event(
@@ -2817,6 +2837,7 @@ mod tests {
             "2026-12-01T08:00:00Z",
             ThreadEventPayload::MessageUser {
                 text: "帮我查一下依赖".into(),
+                attachments: Vec::new(),
             },
         ));
         tl.apply_event(mk_event(
@@ -2882,6 +2903,7 @@ mod tests {
             "2026-12-01T09:00:00Z",
             ThreadEventPayload::MessageUser {
                 text: "修改并运行测试".into(),
+                attachments: Vec::new(),
             },
         ));
         tl.apply_event(mk_event(
@@ -3002,6 +3024,7 @@ mod tests {
             "2026-12-01T11:00:00+08:00",
             ThreadEventPayload::MessageUser {
                 text: "执行构建".into(),
+                attachments: Vec::new(),
             },
         ));
         tl.apply_event(mk_event(
@@ -3113,6 +3136,7 @@ mod tests {
             "2026-04-12T10:00:00Z",
             ThreadEventPayload::MessageUser {
                 text: "Edit theme and add helper".into(),
+                attachments: Vec::new(),
             },
         ));
         tl.apply_event(mk_event(
@@ -3315,5 +3339,131 @@ mod tests {
                 &CheckpointId("cp_final_1".into()),
             ))
         );
+    }
+
+    #[test]
+    fn projected_turns_populate_user_attachments_and_bind_pure_image_turns() {
+        use pigcode_protocol::{AttachmentId, ImageAttachmentRef};
+
+        let att1 = ImageAttachmentRef {
+            id: AttachmentId("att_1".into()),
+            mime_type: "image/png".into(),
+            file_name: "wireframe.png".into(),
+            size_bytes: 2048,
+            width: Some(800),
+            height: Some(600),
+        };
+        let att2 = ImageAttachmentRef {
+            id: AttachmentId("att_2".into()),
+            mime_type: "image/webp".into(),
+            file_name: "bug.webp".into(),
+            size_bytes: 4096,
+            width: Some(1024),
+            height: Some(768),
+        };
+
+        let mut tl = ThreadTimeline::default();
+
+        // Turn 1: Pure-image MessageUser with run_id: None followed by RunQueued/RunStarted ->
+        // must pair into ONE turn cleanly with `user_text == None` and `user_attachments == [att1]`.
+        tl.apply_event(mk_event(
+            1,
+            None,
+            "2026-12-02T10:00:00Z",
+            ThreadEventPayload::MessageUser {
+                text: "   ".into(),
+                attachments: vec![att1.clone()],
+            },
+        ));
+        tl.apply_event(mk_event(
+            2,
+            Some("run_img_1"),
+            "2026-12-02T10:00:01Z",
+            ThreadEventPayload::RunQueued {
+                agent_id: Some("claude".into()),
+                instance_id: None,
+                model_id: None,
+            },
+        ));
+        tl.apply_event(mk_event(
+            3,
+            Some("run_img_1"),
+            "2026-12-02T10:00:02Z",
+            ThreadEventPayload::RunStarted {
+                agent_id: Some("claude".into()),
+                instance_id: None,
+                model_id: None,
+            },
+        ));
+        tl.apply_event(mk_event(
+            4,
+            Some("run_img_1"),
+            "2026-12-02T10:00:03Z",
+            ThreadEventPayload::MessageAssistant {
+                text: "已查看线框图".into(),
+                parent_tool_use_id: None,
+            },
+        ));
+        tl.apply_event(mk_event(
+            5,
+            Some("run_img_1"),
+            "2026-12-02T10:00:04Z",
+            ThreadEventPayload::RunCompleted {
+                checkpoint_id: None,
+            },
+        ));
+
+        // Turn 2: Text + image MessageUser with explicit run_id
+        tl.apply_event(mk_event(
+            6,
+            Some("run_img_2"),
+            "2026-12-02T10:01:00Z",
+            ThreadEventPayload::MessageUser {
+                text: "帮我定位这个界面错位".into(),
+                attachments: vec![att2.clone()],
+            },
+        ));
+        tl.apply_event(mk_event(
+            7,
+            Some("run_img_2"),
+            "2026-12-02T10:01:01Z",
+            ThreadEventPayload::RunStarted {
+                agent_id: Some("claude".into()),
+                instance_id: None,
+                model_id: None,
+            },
+        ));
+        tl.apply_event(mk_event(
+            8,
+            Some("run_img_2"),
+            "2026-12-02T10:01:03Z",
+            ThreadEventPayload::RunCompleted {
+                checkpoint_id: None,
+            },
+        ));
+
+        let turns = tl.projected_turns();
+        assert_eq!(turns.len(), 2, "pure-image turn must not split into two turns");
+
+        assert_eq!(turns[0].run_id, Some(RunId("run_img_1".into())));
+        assert_eq!(turns[0].user_seq, Some(1));
+        assert_eq!(turns[0].user_text, None);
+        assert_eq!(turns[0].user_attachments, vec![att1.clone()]);
+        assert!(turns[0].has_user_message());
+        assert_eq!(
+            turns[0].answer.as_ref().map(|a| a.text.as_str()),
+            Some("已查看线框图")
+        );
+
+        assert_eq!(turns[1].run_id, Some(RunId("run_img_2".into())));
+        assert_eq!(turns[1].user_text.as_deref(), Some("帮我定位这个界面错位"));
+        assert_eq!(turns[1].user_attachments, vec![att2.clone()]);
+        assert!(turns[1].has_user_message());
+
+        let items = tl.projected_items();
+        assert!(matches!(
+            &items[0],
+            TimelineItem::UserMessage { seq: 1, attachments, .. } if attachments == &[att1]
+        ));
     }
 }
