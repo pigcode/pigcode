@@ -71,6 +71,7 @@ pub fn build_composer_agent_selector(
             s.host_picker_open = false;
             s.workdir_picker_open = false;
             s.branch_picker_open = false;
+            s.composer_attach_menu_open = false;
             if next {
                 s.model_picker_search.replace_text("");
                 let default_tab = s

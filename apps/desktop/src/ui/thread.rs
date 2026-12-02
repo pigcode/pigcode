@@ -90,8 +90,12 @@ pub fn build_home_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .on_drop_hover(|s: &mut DesktopState, hovering, _tx| {
             s.set_composer_drop_hover(hovering);
         })
-        .on_drop_files(|s: &mut DesktopState, paths, _tx| {
+        .on_drop_files(|s: &mut DesktopState, paths, tx| {
+            let was_expanded = s.composer.is_expanded(false);
             s.attach_dropped_files(paths);
+            if s.composer.is_expanded(false) != was_expanded {
+                tx.focus_when_shown("composer_input", false);
+            }
         })
         .on_layout(|s: &mut DesktopState, rect| {
             if rect[2] > 120.0 {
@@ -169,6 +173,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         s.workdir_picker_open = false;
         s.branch_picker_open = false;
         s.agent_picker_open = false;
+        s.composer_attach_menu_open = false;
     });
     mount_project_popover(state, t, layer);
 
@@ -208,6 +213,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         s.workdir_picker_open = false;
         s.branch_picker_open = false;
         s.agent_picker_open = false;
+        s.composer_attach_menu_open = false;
     });
     mount_host_popover(state, t, layer);
 
@@ -262,6 +268,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             s.host_picker_open = false;
             s.branch_picker_open = false;
             s.agent_picker_open = false;
+            s.composer_attach_menu_open = false;
             if next
                 && let Some(pid) = s.selected_project_id.clone()
                 && s.live_mode
@@ -300,6 +307,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                 s.host_picker_open = false;
                 s.workdir_picker_open = false;
                 s.agent_picker_open = false;
+                s.composer_attach_menu_open = false;
                 if next {
                     s.branch_search_edit.replace_text("");
                     s.refresh_draft_git();
@@ -1345,24 +1353,9 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             .build(&t.kit)
             .key("composer_input");
 
-        let attach_btn = el()
-            .key("composer-attach-btn")
-            .role("button")
-            .label("引用工作区文件")
-            .help("引用工作区文件")
-            .help_above()
-            .size(24.0, 24.0)
-            .radius(12.0)
-            .center()
-            .cursor(t.interactive_cursor())
-            .fill(t.field_bg)
-            .hover(t.selected)
-            .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-                s.trigger_composer_mention(tx);
-            })
-            .child(icon(&icons::PLUS, 13.0).color(t.text_secondary));
+        let attach_btn = build_composer_attach_trigger("composer-attach-btn", state, t);
+        mount_composer_attach_menu(state, t, "composer-attach-btn", layer);
 
-        let image_btn = build_composer_image_picker_btn(t);
         let attach_strip = build_composer_attachments_strip(state, t);
         let right_cluster = build_agent_and_send_cluster(state, t, layer);
         let box_border_w = if drop_hover { 1.0 } else { 0.5 };
@@ -1379,7 +1372,6 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .center_y()
                 .gap(6.0)
                 .child(attach_btn)
-                .child(image_btn)
                 .child(el().grow(1.0))
                 .child(right_cluster);
 
@@ -1431,7 +1423,6 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                     }
                 })
                 .child(attach_btn)
-                .child(image_btn)
                 .child(
                     el().grow(1.0)
                         .shrink()
@@ -2460,34 +2451,188 @@ fn build_bottom_terminal_drawer(state: &DesktopState, t: &PigcodeTheme) -> El {
     drawer
 }
 
-fn build_composer_image_picker_btn(t: &PigcodeTheme) -> El {
-    el().key("composer-image-btn")
+fn build_composer_attach_trigger(key: &'static str, state: &DesktopState, t: &PigcodeTheme) -> El {
+    let open = state.composer_attach_menu_open;
+    let mut btn = el()
+        .key(key)
         .role("button")
-        .label("添加图片（支持粘贴或拖拽）")
-        .help("添加图片（支持粘贴或拖拽）")
+        .label("添加图片、文件或快捷命令")
+        .help("添加内容")
         .help_above()
         .size(24.0, 24.0)
         .radius(12.0)
         .center()
         .cursor(t.interactive_cursor())
-        .fill(t.field_bg)
-        .hover(t.selected)
+        .fill(if open { t.surface_active } else { t.field_bg })
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
-        .on_press_tx(|_s: &mut DesktopState, tx: &mut Tx| {
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(|s: &mut DesktopState| {
+            let next = !s.composer_attach_menu_open;
+            s.composer_attach_menu_open = next;
+            s.project_picker_open = false;
+            s.host_picker_open = false;
+            s.workdir_picker_open = false;
+            s.branch_picker_open = false;
+            s.agent_picker_open = false;
+            s.model_picker_permission_open = false;
+        })
+        .child(icon(&icons::PLUS, 13.0).color(if open {
+            t.text_primary
+        } else {
+            t.text_secondary
+        }));
+    if !open {
+        btn = btn.hover(t.selected);
+    }
+    btn
+}
+
+fn mount_composer_attach_menu(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    anchor_key: &'static str,
+    layer: &mut Vec<El>,
+) {
+    if !state.composer_attach_menu_open {
+        return;
+    }
+
+    let cursor = t.interactive_cursor();
+    let command_enabled = state.composer.edit.text.trim().is_empty();
+
+    let add_image_item = row()
+        .key("composer-attach-image")
+        .role("menuitem")
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .cursor(cursor)
+        .hover(t.hover)
+        .press(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            s.composer_attach_menu_open = false;
             let options = FileDialogOptions {
                 title: "选择图片附件".into(),
                 ..Default::default()
             }
             .filter("图片", &["png", "jpg", "jpeg", "webp", "gif"]);
-            tx.pick_files(options, |s: &mut DesktopState, result, _tx| match result {
+            tx.pick_files(options, |s: &mut DesktopState, result, tx| match result {
                 Ok(Some(handles)) => {
-                    let _ = s.attach_picked_file_handles(handles);
+                    let was_expanded = s.composer.is_expanded(false);
+                    let added = s.attach_picked_file_handles(handles);
+                    if added > 0 && s.composer.is_expanded(false) != was_expanded {
+                        tx.focus_when_shown("composer_input", false);
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => s.show_toast(format!("打开文件选择器失败：{err}")),
             });
         })
-        .child(icon(&icons::FILE_IMAGE, 13.0).color(t.text_secondary))
+        .child(icon(&icons::FILE_IMAGE, 13.5).color(t.text_secondary))
+        .child(
+            text("添加图片")
+                .font(t.ty_ui)
+                .color(t.text_primary)
+                .grow(1.0),
+        )
+        .child(text("⌘V").font(t.ty_small).color(t.text_muted));
+
+    let mention_item = row()
+        .key("composer-attach-mention")
+        .role("menuitem")
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .cursor(cursor)
+        .hover(t.hover)
+        .press(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            s.composer_attach_menu_open = false;
+            s.trigger_composer_mention(tx);
+        })
+        .child(icon(&icons::FILE_TEXT, 13.5).color(t.text_secondary))
+        .child(
+            text("引用文件或会话")
+                .font(t.ty_ui)
+                .color(t.text_primary)
+                .grow(1.0),
+        )
+        .child(text("@").font(t.ty_small).color(t.text_muted));
+
+    let mut command_item = row()
+        .key("composer-attach-command")
+        .role("menuitem")
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .child(icon(&icons::TERMINAL, 13.5).color(if command_enabled {
+            t.text_secondary
+        } else {
+            t.text_muted
+        }))
+        .child(
+            text("快捷命令")
+                .font(t.ty_ui)
+                .color(if command_enabled {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                })
+                .grow(1.0),
+        )
+        .child(text("/").font(t.ty_small).color(t.text_muted));
+
+    if command_enabled {
+        command_item = command_item
+            .cursor(cursor)
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                s.composer_attach_menu_open = false;
+                s.trigger_composer_command(tx);
+            });
+    } else {
+        command_item = command_item.opacity(0.5);
+    }
+
+    let body = col()
+        .key("composer-attach-menu")
+        .w(196.0)
+        .padding(5.0)
+        .gap(2.0)
+        .child(add_image_item)
+        .child(mention_item)
+        .child(command_item);
+
+    layer.push(
+        scrim::<DesktopState>("composer-attach-menu-scrim", |s| {
+            s.composer_attach_menu_open = false;
+        })
+        .fill(Color::TRANSPARENT),
+    );
+    let surface = popover::raised(&t.kit, body, 10.0).on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        anchor_key,
+        Placement::TopStart,
+        6.0,
+    ));
 }
 
 fn build_composer_drop_hint(t: &PigcodeTheme) -> El {
@@ -2582,28 +2727,12 @@ fn build_composer_attachments_strip(state: &DesktopState, t: &PigcodeTheme) -> O
 }
 
 fn build_composer_controls(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+    mount_composer_attach_menu(state, t, "new-composer-attach", layer);
     row()
         .w_full()
         .center_y()
         .gap(6.0)
-        .child(
-            el().key("new-composer-attach")
-                .role("button")
-                .label("引用工作区文件")
-                .help("引用工作区文件")
-                .help_above()
-                .size(24.0, 24.0)
-                .radius(12.0)
-                .center()
-                .cursor(Cursor::Pointer)
-                .fill(t.field_bg)
-                .hover(t.selected)
-                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-                    s.trigger_composer_mention(tx);
-                })
-                .child(icon(&icons::PLUS, 13.0).color(t.text_secondary)),
-        )
-        .child(build_composer_image_picker_btn(t))
+        .child(build_composer_attach_trigger("new-composer-attach", state, t))
         .child(el().grow(1.0))
         .child(build_agent_and_send_cluster(state, t, layer))
 }

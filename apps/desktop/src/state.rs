@@ -1638,6 +1638,7 @@ pub struct DesktopState {
     pub workdir_picker_open: bool,
     pub branch_picker_open: bool,
     pub agent_picker_open: bool,
+    pub composer_attach_menu_open: bool,
     pub model_picker_tab: String,
     pub model_picker_search: TextEdit,
     pub model_picker_permission_open: bool,
@@ -2125,6 +2126,7 @@ impl Default for DesktopState {
             workdir_picker_open: false,
             branch_picker_open: false,
             agent_picker_open: false,
+            composer_attach_menu_open: false,
             model_picker_tab: "claude".into(),
             model_picker_search: TextEdit::new(""),
             model_picker_permission_open: false,
@@ -2307,6 +2309,7 @@ impl DesktopState {
             workdir_picker_open: false,
             branch_picker_open: false,
             agent_picker_open: false,
+            composer_attach_menu_open: false,
             model_picker_tab: String::new(),
             model_picker_search: TextEdit::new(""),
             model_picker_permission_open: false,
@@ -2504,6 +2507,7 @@ impl DesktopState {
         self.workdir_picker_open = false;
         self.branch_picker_open = false;
         self.agent_picker_open = false;
+        self.composer_attach_menu_open = false;
         self.unfocus_all_terminals();
         self.composer.edit.focused = true;
         tx.focus_when_shown("composer_input", false);
@@ -2699,6 +2703,7 @@ impl DesktopState {
         self.workdir_picker_open = false;
         self.branch_picker_open = false;
         self.agent_picker_open = false;
+        self.composer_attach_menu_open = false;
         self.workbench.diff_base_checkpoint_id = None;
         self.workbench.diff_to_checkpoint_id = None;
         self.workbench.diff_base_picker_open = false;

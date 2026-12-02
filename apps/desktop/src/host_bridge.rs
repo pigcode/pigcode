@@ -148,6 +148,7 @@ pub enum BridgeCommand {
         before_seq: u64,
     },
     ThreadCreate {
+        local_send_id: u64,
         host_id: HostId,
         project_id: ProjectId,
         worktree_id: Option<WorktreeId>,
@@ -166,6 +167,7 @@ pub enum BridgeCommand {
         read_seq: Option<u64>,
     },
     RunStart {
+        local_send_id: u64,
         host_id: HostId,
         thread_id: ThreadId,
         text: String,
@@ -408,6 +410,10 @@ pub enum BridgeEvent {
         branch: Option<String>,
         branches: Vec<String>,
         patch_text: String,
+    },
+    SendFailed {
+        local_id: u64,
+        error: String,
     },
     Toast(String),
     Error(String),
@@ -1030,6 +1036,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             }
         }
         BridgeCommand::ThreadCreate {
+            local_send_id,
             host_id,
             project_id,
             worktree_id,
@@ -1043,8 +1050,10 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             let attachment_ids = match upload_images_to_host(ctx, &host_id, None, images).await {
                 Ok(ids) => ids,
                 Err(err) => {
-                    ctx.emitter
-                        .send(BridgeEvent::Error(format!("上传图片失败: {err}")));
+                    ctx.emitter.send(BridgeEvent::SendFailed {
+                        local_id: local_send_id,
+                        error: format!("上传图片失败: {err}"),
+                    });
                     return;
                 }
             };
@@ -1090,9 +1099,10 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         });
                     }
                 }
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("发起新会话失败: {err}"))),
+                Err(err) => ctx.emitter.send(BridgeEvent::SendFailed {
+                    local_id: local_send_id,
+                    error: format!("发起新会话失败: {err}"),
+                }),
             }
         }
         BridgeCommand::ThreadUpdate {
@@ -1120,6 +1130,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             }
         }
         BridgeCommand::RunStart {
+            local_send_id,
             host_id,
             thread_id,
             text,
@@ -1133,8 +1144,10 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 match upload_images_to_host(ctx, &host_id, Some(thread_id.clone()), images).await {
                     Ok(ids) => ids,
                     Err(err) => {
-                        ctx.emitter
-                            .send(BridgeEvent::Error(format!("上传图片失败: {err}")));
+                        ctx.emitter.send(BridgeEvent::SendFailed {
+                            local_id: local_send_id,
+                            error: format!("上传图片失败: {err}"),
+                        });
                         return;
                     }
                 };
@@ -1155,8 +1168,10 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             )
             .await;
             if let Err(err) = res {
-                ctx.emitter
-                    .send(BridgeEvent::Error(format!("发送消息失败: {err}")));
+                ctx.emitter.send(BridgeEvent::SendFailed {
+                    local_id: local_send_id,
+                    error: format!("发送消息失败: {err}"),
+                });
             }
         }
         BridgeCommand::AttachmentRead {

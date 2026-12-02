@@ -2016,6 +2016,7 @@ fn configure_wave16_attachments_scene(s: &mut DesktopState, open_lightbox: bool)
 fn scene_wave16_attachments_composer_bubble_light(s: &mut DesktopState) {
     scene_active_thread_light(s);
     configure_wave16_attachments_scene(s, false);
+    s.composer_attach_menu_open = true;
 }
 
 fn scene_wave16_attachments_composer_bubble_dark(s: &mut DesktopState) {
@@ -4130,17 +4131,41 @@ mod tests {
             rt.pointer_up(x, y);
         };
 
-        // 1. Clicking `+` in New Thread composer inserts `@` and opens the mention candidate list.
+        // 1. Clicking `+` in New Thread composer opens the flat attach menu (image / mention / command)
+        //    with zero duplicate image icon button; choosing mention inserts `@`, choosing command inserts `/`.
         rt.update(|s, _| {
             s.home_view = HomeView::NewThread;
             s.composer.edit.clear();
         });
         rt.frame(0.1);
+        assert!(rt.find("composer-image-btn").is_none());
         tap(&mut rt, "new-composer-attach");
+        rt.frame(0.15);
+        assert!(rt.state.composer_attach_menu_open);
+        assert!(rt.find("composer-attach-menu").is_some());
+        assert!(rt.find("composer-attach-image").is_some());
+        assert!(rt.find("composer-attach-mention").is_some());
+        assert!(rt.find("composer-attach-command").is_some());
+        tap(&mut rt, "composer-attach-mention");
         rt.frame(0.2);
+        assert!(!rt.state.composer_attach_menu_open);
         assert_eq!(rt.state.composer.edit.text, "@");
         assert!(rt.state.composer.active_trigger().is_some());
         assert!(!rt.state.composer.filtered_candidates().is_empty());
+
+        // Clear editor and verify `+` -> 快捷命令 inserts `/` and opens command list.
+        rt.update(|s, _| {
+            s.composer.edit.clear();
+            s.composer.sync_after_change();
+        });
+        rt.frame(0.22);
+        tap(&mut rt, "new-composer-attach");
+        rt.frame(0.24);
+        tap(&mut rt, "composer-attach-command");
+        rt.frame(0.26);
+        assert!(!rt.state.composer_attach_menu_open);
+        assert_eq!(rt.state.composer.edit.text, "/");
+        assert!(rt.state.composer.active_trigger().is_some());
 
         // 2. Switching to a thread on an offline remote host displays the flat readonly banner
         //    and disables composer submission until reconnect.
@@ -9127,9 +9152,73 @@ new file mode 100644
         assert_eq!(rt.state.composer.pending_images[0].height, Some(48));
         assert!(rt.state.composer.has_content());
         assert!(rt.state.composer.is_expanded(false));
+        // Compile-time regression guard: `pigcode-desktop` must keep Rune's `native-file-dialog`
+        // feature enabled so `tx.pick_files` opens a real OS file picker instead of erroring.
+        let _native_dialogs = rune::FileDialogs::native();
+
         assert!(rt.find("composer-attachments-strip").is_some());
-        assert!(rt.find("composer-image-btn").is_some());
+        assert!(
+            rt.find("composer-image-btn").is_none(),
+            "image picker must live inside the `+` menu, never as a duplicate toolbar icon"
+        );
+        assert!(rt.find("composer-attach-btn").is_some());
         assert!(rt.find("composer-send-btn").is_some());
+
+        // 1a. Clicking `+` -> `添加图片` opens a multi-file handle dialog and stages picked images.
+        rt.frame(0.35);
+        let (plus_x, plus_y) = rt.find("composer-attach-btn").expect("composer + button");
+        rt.pointer_down(plus_x, plus_y);
+        rt.pointer_up(plus_x, plus_y);
+        rt.frame(0.5);
+        assert!(rt.state.composer_attach_menu_open);
+        let (pick_x, pick_y) = rt
+            .find("composer-attach-image")
+            .expect("add image menu item");
+        rt.pointer_down(pick_x, pick_y);
+        rt.pointer_up(pick_x, pick_y);
+        rt.frame(0.6);
+        assert!(!rt.state.composer_attach_menu_open);
+        assert_eq!(
+            rt.file_dialog().map(|(k, o)| (k, o.title.as_str())),
+            Some((rune::FileDialogKind::Open, "选择图片附件"))
+        );
+        assert!(rt.file_dialog_multiple());
+        assert!(rt.file_dialog_handles());
+        rt.resolve_file_dialog_handles(Some(vec![rune::FileHandle::from_bytes(
+            "picked-from-plus.png",
+            valid_png.to_vec(),
+        )]))
+        .expect("resolve picked image handle");
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer.pending_images.len(), 2);
+        assert_eq!(
+            rt.state.composer.pending_images[1].file_name,
+            "picked-from-plus.png"
+        );
+        rt.update(|s, _| {
+            let id = s.composer.pending_images[1].local_id;
+            s.remove_composer_image(id);
+        });
+        rt.frame(0.0);
+
+        // 1a-ii. Finder-style paste (`files` + Finder icon `image`) prefers the real image file.
+        let icon_stub = ClipboardImage::from_png(Arc::clone(&valid_png)).expect("icon stub");
+        rt.paste_content(
+            ClipboardContent::new("")
+                .with_files([valid_png_path.clone()])
+                .with_image(icon_stub),
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer.pending_images.len(), 2);
+        assert_eq!(
+            rt.state.composer.pending_images[1].file_name,
+            "dropped-screenshot.png"
+        );
+        rt.update(|s, _| {
+            let id = s.composer.pending_images[1].local_id;
+            s.remove_composer_image(id);
+        });
+        rt.frame(0.0);
 
         // 1b. Unfocused window-root `on_paste_content` also attaches clipboard images seamlessly!
         let (hdr_x, hdr_y) = rt.find("thread-header").expect("thread header");
@@ -9253,6 +9342,38 @@ new file mode 100644
             Some(1)
         );
         assert!(rt.find(&format!("user-bubble-img-local:{only_id}")).is_some());
+
+        // 6. SendFailed rolls back an active-thread optimistic send and restores unsent composer draft + image.
+        rt.update(|s, _| {
+            s.composer.edit.clear();
+            s.composer.pending_images.clear();
+            let draft = s
+                .composer
+                .push_image_bytes("retry.png".into(), Arc::clone(&valid_png))
+                .expect("stage retry image");
+            s.composer.pending_images.clear();
+            s.pending_live_sends.push(crate::state::OptimisticUserMessage {
+                id: 777,
+                thread_id: Some("th_active".into()),
+                text: "失败自动恢复的文案".into(),
+                attachments: vec![draft],
+                baseline_seq: 1,
+                matched_seq: None,
+                created_at_ms: 0,
+            });
+            s.apply_bridge_event(crate::host_bridge::BridgeEvent::SendFailed {
+                local_id: 777,
+                error: "上传图片失败: simulated error".into(),
+            });
+        });
+        assert!(rt.state.pending_live_sends.is_empty());
+        assert_eq!(rt.state.composer.edit.text, "失败自动恢复的文案");
+        assert_eq!(rt.state.composer.pending_images.len(), 1);
+        assert_eq!(rt.state.composer.pending_images[0].file_name, "retry.png");
+        assert_eq!(
+            rt.state.toast_message.as_deref(),
+            Some("上传图片失败: simulated error")
+        );
 
         drop(fs::remove_dir_all(&tmp_dir));
     }

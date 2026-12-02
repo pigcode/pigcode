@@ -640,6 +640,31 @@ impl DesktopState {
                     self.sync_from_store();
                 }
             }
+            BridgeEvent::SendFailed { local_id, error } => {
+                let removed = self
+                    .pending_live_sends
+                    .iter()
+                    .position(|o| o.id == local_id)
+                    .map(|idx| self.pending_live_sends.remove(idx));
+                if matches!(self.home_view, HomeView::PendingThread(id) if id == local_id) {
+                    self.home_view = HomeView::NewThread;
+                }
+                if let Some(opt) = removed
+                    && self.composer.edit.text.is_empty()
+                    && self.composer.pending_images.is_empty()
+                {
+                    if !opt.text.is_empty() {
+                        self.composer.edit.replace_text(&opt.text);
+                        self.composer.edit.set_caret(self.composer.edit.text.len());
+                    }
+                    for draft in opt.attachments {
+                        let _ = self.cache_composer_image_handle(&draft);
+                        self.composer.pending_images.push(draft);
+                    }
+                    self.composer.sync_after_change();
+                }
+                self.show_toast(error);
+            }
             BridgeEvent::Toast(msg) => self.show_toast(msg),
             BridgeEvent::Error(err) => {
                 if let HomeView::PendingThread(local_id) = self.home_view {
@@ -1328,6 +1353,20 @@ impl DesktopState {
         tx.focus("composer_input", false);
     }
 
+    /// Inserts `/` at the start of an empty composer to trigger the slash command popup from `+`.
+    pub fn trigger_composer_command(&mut self, tx: &mut rune::Tx) {
+        if self.active_thread_offline_host().is_some()
+            || !self.composer.edit.text.trim().is_empty()
+        {
+            return;
+        }
+        self.composer.edit.replace_text("/");
+        self.composer.edit.set_caret(1);
+        self.composer.popup_dismissed_at = None;
+        self.composer.sync_after_change();
+        tx.focus("composer_input", false);
+    }
+
     /// Syncs recent non-archived threads for the currently selected project into `@` mention candidates.
     pub fn sync_composer_thread_mentions(&mut self) {
         let active_project = self
@@ -1681,6 +1720,7 @@ impl DesktopState {
                     .clone()
                     .unwrap_or_else(|| "claude".into());
                 self.send_bridge(BridgeCommand::ThreadCreate {
+                    local_send_id: local_id,
                     host_id: HostId(host_id),
                     project_id: ProjectId(project_id),
                     worktree_id: self.selected_worktree_id.clone().map(WorktreeId),
@@ -1724,6 +1764,7 @@ impl DesktopState {
                 let row_key = format!("u-local-{local_id}");
                 self.launch_sent_bubble(&row_key, false, tx);
                 self.send_bridge(BridgeCommand::RunStart {
+                    local_send_id: local_id,
                     host_id: th.host_id,
                     thread_id: th.id,
                     text,
@@ -2737,11 +2778,8 @@ impl DesktopState {
         {
             return false;
         }
-        if let Some(img) = content.image() {
-            let bytes: Arc<[u8]> = Arc::from(img.png());
-            let _ = self.attach_image_bytes("pasted-image.png".into(), bytes);
-            return true;
-        }
+        // Prefer explicit image file URLs first: on macOS Finder `⌘C` on an image file populates
+        // BOTH `files()` (the real image path) AND `image()` (a low-res Finder file icon TIFF).
         if !content.files().is_empty() {
             let image_paths: Vec<PathBuf> = content
                 .files()
@@ -2753,6 +2791,11 @@ impl DesktopState {
                 let _ = self.attach_image_files_from_paths(&image_paths);
                 return true;
             }
+        }
+        if let Some(img) = content.image() {
+            let bytes: Arc<[u8]> = Arc::from(img.png());
+            let _ = self.attach_image_bytes("pasted-image.png".into(), bytes);
+            return true;
         }
         false
     }

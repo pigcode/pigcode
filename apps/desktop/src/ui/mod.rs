@@ -638,6 +638,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             || state.workdir_picker_open
             || state.branch_picker_open
             || state.agent_picker_open
+            || state.composer_attach_menu_open
             || state.settings.appearance_open_menu.is_some()
             || state.settings.add_agent_menu_open
             || state.settings.default_host_menu_open
@@ -647,6 +648,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.workdir_picker_open = false;
             state.branch_picker_open = false;
             state.agent_picker_open = false;
+            state.composer_attach_menu_open = false;
             state.model_picker_permission_open = false;
             state.settings.appearance_open_menu = None;
             state.settings.add_agent_menu_open = false;
