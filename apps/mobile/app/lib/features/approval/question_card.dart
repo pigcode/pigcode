@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
-/// Inline interactive question card supporting single-select, multi-select,
-/// and custom free-text answers for Agent `AskUserQuestion` requests.
+import '../../app/theme.dart';
+
+/// Refined hairline interactive question card anchored cleanly above the
+/// composer for Agent `AskUserQuestion` requests.
 class InlineQuestionCard extends StatefulWidget {
   const InlineQuestionCard({
     super.key,
@@ -115,69 +117,98 @@ class _InlineQuestionCardState extends State<InlineQuestionCard> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final c = PigcodeColors.of(context);
 
-    return Card(
+    return Container(
       key: ValueKey<String>('question-card-${widget.request.id}'),
-      color: scheme.surfaceContainerLowest,
-      shape: RoundedRectangleBorder(
+      decoration: BoxDecoration(
+        color: c.elevated,
         borderRadius: BorderRadius.circular(14),
-        side: BorderSide(color: scheme.primary.withValues(alpha: 0.45)),
+        border: Border.all(color: c.controlBorder, width: 0.5),
       ),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Row(
-              children: <Widget>[
-                Icon(Icons.help_outline, size: 18, color: scheme.primary),
-                const SizedBox(width: 8),
-                Text(
-                  'Agent 提问',
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            for (var i = 0; i < _questions.length; i++) ...<Widget>[
-              if (i > 0) const Divider(height: 24),
-              _buildQuestionBlock(context, _questions[i]),
-            ],
-            const SizedBox(height: 14),
-            if (widget.isSubmitting)
-              const Row(
-                children: <Widget>[
-                  SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                  SizedBox(width: 8),
-                  Text('正在提交回答…'),
-                ],
-              )
-            else
-              Align(
-                alignment: Alignment.centerRight,
-                child: FilledButton(
-                  key: ValueKey<String>('question-submit-${widget.request.id}'),
-                  onPressed: _canSubmit ? _handleSubmit : null,
-                  child: const Text('提交回答'),
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                Icons.help_outline_rounded,
+                size: 16,
+                color: c.textSecondary,
+              ),
+              const SizedBox(width: 7),
+              Text(
+                'Agent 提问',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                  color: c.textPrimary,
                 ),
               ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          for (var i = 0; i < _questions.length; i++) ...<Widget>[
+            if (i > 0) ...<Widget>[
+              const SizedBox(height: 12),
+              const PigcodeHairline(),
+              const SizedBox(height: 12),
+            ],
+            _buildQuestionBlock(context, _questions[i]),
           ],
-        ),
+          const SizedBox(height: 12),
+          if (widget.isSubmitting)
+            Row(
+              children: <Widget>[
+                SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.8,
+                    color: c.textPrimary,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '正在提交回答…',
+                  style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+                ),
+              ],
+            )
+          else
+            Align(
+              alignment: Alignment.centerRight,
+              child: FilledButton(
+                key: ValueKey<String>('question-submit-${widget.request.id}'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: c.primaryBg,
+                  foregroundColor: c.primaryFg,
+                  disabledBackgroundColor: c.selected,
+                  disabledForegroundColor: c.textMuted,
+                  shape: const StadiumBorder(),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 7,
+                  ),
+                  minimumSize: const Size(0, 34),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: _canSubmit ? _handleSubmit : null,
+                child: const Text(
+                  '提交回答',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
 
   Widget _buildQuestionBlock(BuildContext context, QuestionItem item) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final c = PigcodeColors.of(context);
     final selected = _selectedByQuestion[item.id] ?? const <String>{};
     final controller = _controllers[item.id]!;
 
@@ -185,49 +216,39 @@ class _InlineQuestionCardState extends State<InlineQuestionCard> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
         if (item.header != null && item.header!.trim().isNotEmpty) ...<Widget>[
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-            decoration: BoxDecoration(
-              color: scheme.primaryContainer,
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Text(
-              item.header!,
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: scheme.onPrimaryContainer,
-                fontWeight: FontWeight.w600,
-              ),
+          Text(
+            '${item.header!} · ${item.multiSelect ? '可多选' : '单选'}',
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w500,
+              color: c.textMuted,
             ),
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 4),
         ],
         Text(
           item.question,
-          style: theme.textTheme.bodyMedium?.copyWith(
-            fontWeight: FontWeight.w600,
+          style: TextStyle(
+            fontSize: 14,
+            height: 1.4,
+            fontWeight: FontWeight.w500,
+            color: c.textPrimary,
           ),
         ),
         if (item.options.isNotEmpty) ...<Widget>[
           const SizedBox(height: 8),
-          Text(
-            item.multiSelect ? '可多选' : '单选',
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: scheme.onSurfaceVariant,
-            ),
-          ),
-          const SizedBox(height: 6),
-          for (final option in item.options) ...<Widget>[
+          for (var i = 0; i < item.options.length; i++) ...<Widget>[
+            if (i > 0) const SizedBox(height: 6),
             _QuestionOptionTile(
-              option: option,
+              option: item.options[i],
               multiSelect: item.multiSelect,
-              selected: selected.contains(option.label),
+              selected: selected.contains(item.options[i].label),
               enabled: !widget.isSubmitting,
-              onTap: () => _toggleOption(item, option.label),
+              onTap: () => _toggleOption(item, item.options[i].label),
             ),
-            const SizedBox(height: 6),
           ],
         ],
-        const SizedBox(height: 6),
+        const SizedBox(height: 8),
         TextField(
           key: ValueKey<String>('question-input-${item.id}'),
           controller: controller,
@@ -235,8 +256,29 @@ class _InlineQuestionCardState extends State<InlineQuestionCard> {
           minLines: 1,
           maxLines: 3,
           onChanged: (_) => setState(() {}),
+          style: TextStyle(fontSize: 13.5, color: c.textPrimary),
           decoration: InputDecoration(
-            hintText: item.options.isEmpty ? '请输入回答内容…' : '自定义回答或补充说明（可选）',
+            isDense: true,
+            filled: true,
+            fillColor: c.field,
+            hintText: item.options.isEmpty ? '请输入回答内容…' : '补充说明（可选）',
+            hintStyle: TextStyle(fontSize: 13, color: c.textMuted),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: 9,
+            ),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: BorderSide(color: c.hairline, width: 0.5),
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: BorderSide(color: c.hairline, width: 0.5),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: BorderSide(color: c.focusBorder, width: 0.9),
+            ),
           ),
         ),
       ],
@@ -261,43 +303,49 @@ class _QuestionOptionTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final c = PigcodeColors.of(context);
     return InkWell(
       onTap: enabled ? onTap : null,
       borderRadius: BorderRadius.circular(10),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
         decoration: BoxDecoration(
-          color: selected
-              ? scheme.primaryContainer.withValues(alpha: 0.45)
-              : scheme.surfaceContainerLow,
+          color: selected ? c.selected : c.canvas,
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: selected ? scheme.primary : scheme.outlineVariant,
+            color: selected ? c.focusBorder : c.hairline,
+            width: selected ? 0.9 : 0.5,
           ),
         ),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Icon(
-              multiSelect
-                  ? (selected ? Icons.check_box : Icons.check_box_outline_blank)
-                  : (selected
-                        ? Icons.radio_button_checked
-                        : Icons.radio_button_off),
-              size: 20,
-              color: selected ? scheme.primary : scheme.onSurfaceVariant,
+            Padding(
+              padding: const EdgeInsets.only(top: 1),
+              child: Icon(
+                multiSelect
+                    ? (selected
+                          ? Icons.check_box_rounded
+                          : Icons.check_box_outline_blank_rounded)
+                    : (selected
+                          ? Icons.radio_button_checked_rounded
+                          : Icons.radio_button_off_rounded),
+                size: 18,
+                color: selected ? c.primaryBg : c.textMuted,
+              ),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 9),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   Text(
                     option.label,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      height: 1.35,
+                      fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
+                      color: c.textPrimary,
                     ),
                   ),
                   if (option.description != null &&
@@ -305,8 +353,10 @@ class _QuestionOptionTile extends StatelessWidget {
                     const SizedBox(height: 2),
                     Text(
                       option.description!,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.35,
+                        color: c.textMuted,
                       ),
                     ),
                   ],

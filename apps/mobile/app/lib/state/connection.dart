@@ -43,6 +43,7 @@ final class PairingSessionState {
     this.hostName,
     this.relayUrl,
     this.verificationCode,
+    this.expiresAtMs,
     this.errorMessage,
   });
 
@@ -52,6 +53,7 @@ final class PairingSessionState {
   final String? hostName;
   final String? relayUrl;
   final String? verificationCode;
+  final int? expiresAtMs;
   final String? errorMessage;
 
   bool get isBusy =>
@@ -67,6 +69,7 @@ final class PairingSessionState {
     String? relayUrl,
     String? verificationCode,
     bool clearVerificationCode = false,
+    int? expiresAtMs,
     String? errorMessage,
     bool clearErrorMessage = false,
   }) {
@@ -79,6 +82,7 @@ final class PairingSessionState {
       verificationCode: clearVerificationCode
           ? null
           : (verificationCode ?? this.verificationCode),
+      expiresAtMs: expiresAtMs ?? this.expiresAtMs,
       errorMessage: clearErrorMessage
           ? null
           : (errorMessage ?? this.errorMessage),
@@ -412,6 +416,7 @@ final class ConnectionNotifier extends Notifier<HostConnectionState> {
           targetHostId: targetHostId,
           hostName: payload.hostName,
           relayUrl: payload.relayUrl,
+          expiresAtMs: payload.expiresAt,
         ),
         clearErrorMessage: true,
       );

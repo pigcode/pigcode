@@ -4,11 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
+import '../../app/theme.dart';
 import '../../core/formatters.dart';
 import '../../state/providers.dart';
 
-/// Modal bottom sheet to create a new Thread (`thread.create`) with Project,
-/// Agent instance, Model, PermissionMode, PlanMode, and initial prompt.
+/// Flat hairline modal bottom sheet to create a new Thread (`thread.create`)
+/// with Project, Agent instance, Model, PermissionMode, PlanMode, and prompt.
 class NewThreadSheet extends ConsumerStatefulWidget {
   const NewThreadSheet({super.key, this.initialProjectId});
 
@@ -143,6 +144,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final c = PigcodeColors.of(context);
     final sidebar = ref.watch(sidebarProvider);
     final projects = sidebar.activeProjects;
     final options = sidebar.draftOptions;
@@ -166,184 +168,449 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
         _selectedInstanceId != null &&
         _promptController.text.trim().isNotEmpty;
 
-    final theme = Theme.of(context);
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
 
-    return Padding(
-      padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + bottomInset),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Row(
-              children: <Widget>[
-                Text(
-                  '新建会话',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
+    return Container(
+      decoration: BoxDecoration(
+        color: c.elevated,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      child: Padding(
+        padding: EdgeInsets.only(bottom: bottomInset),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              const SizedBox(height: 10),
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: c.controlBorder,
+                    borderRadius: BorderRadius.circular(2),
                   ),
                 ),
-                const Spacer(),
-                IconButton(
-                  tooltip: '关闭',
-                  onPressed: () => Navigator.of(context).pop(),
-                  icon: const Icon(Icons.close),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
+                child: Row(
+                  children: <Widget>[
+                    Text(
+                      '新建会话',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      tooltip: '关闭',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 20,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ],
                 ),
+              ),
+              const PigcodeHairline(),
+              if (sidebar.isLoadingDraftOptions && options == null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 40),
+                  child: Center(
+                    child: SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                )
+              else ...<Widget>[
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      _SheetDropdownRow<ProjectId>(
+                        label: '所属项目',
+                        fieldKey: const ValueKey<String>(
+                          'new-thread-project-dropdown',
+                        ),
+                        value: projects.any((p) => p.id == _selectedProjectId)
+                            ? _selectedProjectId
+                            : null,
+                        items: projects
+                            .map(
+                              (project) => DropdownMenuItem<ProjectId>(
+                                value: project.id,
+                                child: Text(
+                                  project.name,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            )
+                            .toList(growable: false),
+                        onChanged: (value) {
+                          setState(() {
+                            _selectedProjectId = value;
+                          });
+                        },
+                      ),
+                      const PigcodeHairline(),
+                      _SheetDropdownRow<String>(
+                        label: 'Agent 实例',
+                        fieldKey: const ValueKey<String>(
+                          'new-thread-instance-dropdown',
+                        ),
+                        value: instances.any((i) => i.id == _selectedInstanceId)
+                            ? _selectedInstanceId
+                            : null,
+                        items: instances
+                            .map(
+                              (inst) => DropdownMenuItem<String>(
+                                value: inst.id,
+                                child: Text(
+                                  inst.available
+                                      ? inst.displayName
+                                      : '${inst.displayName}（暂不可用）',
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            )
+                            .toList(growable: false),
+                        onChanged: (value) {
+                          if (value == null) {
+                            return;
+                          }
+                          final matched = instances.firstWhere(
+                            (i) => i.id == value,
+                          );
+                          setState(() {
+                            _selectedInstanceId = value;
+                            _syncFieldsForInstance(matched);
+                          });
+                        },
+                      ),
+                      if (models.isNotEmpty) ...<Widget>[
+                        const PigcodeHairline(),
+                        _SheetDropdownRow<String>(
+                          label: '模型',
+                          fieldKey: const ValueKey<String>(
+                            'new-thread-model-dropdown',
+                          ),
+                          value: models.any((m) => m.id == _selectedModelId)
+                              ? _selectedModelId
+                              : null,
+                          items: models
+                              .map(
+                                (model) => DropdownMenuItem<String>(
+                                  value: model.id,
+                                  child: Text(
+                                    model.displayName,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              )
+                              .toList(growable: false),
+                          onChanged: (value) {
+                            setState(() {
+                              _selectedModelId = value;
+                            });
+                          },
+                        ),
+                      ],
+                      const PigcodeHairline(),
+                      _SheetDropdownRow<PermissionMode>(
+                        label: '权限模式',
+                        subtitle: permissionModeDescription(_permissionMode),
+                        fieldKey: const ValueKey<String>(
+                          'new-thread-permission-dropdown',
+                        ),
+                        value: permissionChoices.contains(_permissionMode)
+                            ? _permissionMode
+                            : permissionChoices.first,
+                        items: permissionChoices
+                            .map(
+                              (mode) => DropdownMenuItem<PermissionMode>(
+                                value: mode,
+                                child: Text(permissionModeLabel(mode)),
+                              ),
+                            )
+                            .toList(growable: false),
+                        onChanged: (value) {
+                          if (value != null) {
+                            setState(() {
+                              _permissionMode = value;
+                            });
+                          }
+                        },
+                      ),
+                      const PigcodeHairline(),
+                      _PlanModeFlatRow(
+                        enabled: currentInstance?.supportsPlanMode != false,
+                        value: _planMode,
+                        onChanged: (value) {
+                          setState(() {
+                            _planMode = value;
+                          });
+                        },
+                      ),
+                      const PigcodeHairline(),
+                      const SizedBox(height: 14),
+                      Text(
+                        '首条消息',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        key: const ValueKey<String>('new-thread-prompt-input'),
+                        controller: _promptController,
+                        minLines: 2,
+                        maxLines: 5,
+                        onChanged: (_) => setState(() {}),
+                        style: TextStyle(
+                          fontSize: 15,
+                          height: 1.5,
+                          color: c.textPrimary,
+                        ),
+                        decoration: InputDecoration(
+                          hintText: '描述要交给 Agent 处理的需求或问题…',
+                          hintStyle: TextStyle(
+                            fontSize: 14.5,
+                            color: c.textMuted,
+                          ),
+                          filled: true,
+                          fillColor: c.field,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 12,
+                          ),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide(
+                              color: c.hairline,
+                              width: 0.5,
+                            ),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide(
+                              color: c.hairline,
+                              width: 0.5,
+                            ),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide(
+                              color: c.focusBorder,
+                              width: 0.9,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      SizedBox(
+                        height: 44,
+                        child: FilledButton(
+                          key: const ValueKey<String>(
+                            'new-thread-submit-button',
+                          ),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: c.primaryBg,
+                            foregroundColor: c.primaryFg,
+                            disabledBackgroundColor: c.selected,
+                            disabledForegroundColor: c.textMuted,
+                            shape: const StadiumBorder(),
+                          ),
+                          onPressed: canSubmit ? _submit : null,
+                          child: sidebar.isCreatingThread
+                              ? SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: c.primaryFg,
+                                  ),
+                                )
+                              : const Text(
+                                  '创建并开始运行',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SheetDropdownRow<T> extends StatelessWidget {
+  const _SheetDropdownRow({
+    required this.label,
+    required this.fieldKey,
+    required this.value,
+    required this.items,
+    required this.onChanged,
+    this.subtitle,
+  });
+
+  final String label;
+  final String? subtitle;
+  final Key fieldKey;
+  final T? value;
+  final List<DropdownMenuItem<T>> items;
+  final ValueChanged<T?> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PigcodeColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: <Widget>[
+          Expanded(
+            flex: 4,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                    color: c.textPrimary,
+                  ),
+                ),
+                if (subtitle != null && subtitle!.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle!,
+                    style: TextStyle(fontSize: 11.5, color: c.textMuted),
+                  ),
+                ],
               ],
             ),
-            const SizedBox(height: 12),
-            if (sidebar.isLoadingDraftOptions && options == null)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 24),
-                child: Center(child: CircularProgressIndicator()),
-              )
-            else ...<Widget>[
-              DropdownButtonFormField<ProjectId>(
-                key: const ValueKey<String>('new-thread-project-dropdown'),
-                initialValue: projects.any((p) => p.id == _selectedProjectId)
-                    ? _selectedProjectId
-                    : null,
-                decoration: const InputDecoration(labelText: '所属项目'),
-                items: projects
-                    .map(
-                      (project) => DropdownMenuItem<ProjectId>(
-                        value: project.id,
-                        child: Text(project.name),
-                      ),
-                    )
-                    .toList(growable: false),
-                onChanged: (value) {
-                  setState(() {
-                    _selectedProjectId = value;
-                  });
-                },
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            flex: 5,
+            child: DropdownButtonFormField<T>(
+              key: fieldKey,
+              initialValue: value,
+              isExpanded: true,
+              dropdownColor: c.elevated,
+              icon: Icon(
+                Icons.keyboard_arrow_down_rounded,
+                size: 18,
+                color: c.textMuted,
               ),
-              const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                key: const ValueKey<String>('new-thread-instance-dropdown'),
-                initialValue: instances.any((i) => i.id == _selectedInstanceId)
-                    ? _selectedInstanceId
-                    : null,
-                decoration: const InputDecoration(labelText: 'Agent 实例'),
-                items: instances
-                    .map(
-                      (inst) => DropdownMenuItem<String>(
-                        value: inst.id,
-                        child: Text(
-                          inst.available
-                              ? inst.displayName
-                              : '${inst.displayName}（暂不可用）',
-                        ),
-                      ),
-                    )
-                    .toList(growable: false),
-                onChanged: (value) {
-                  if (value == null) {
-                    return;
-                  }
-                  final matched = instances.firstWhere((i) => i.id == value);
-                  setState(() {
-                    _selectedInstanceId = value;
-                    _syncFieldsForInstance(matched);
-                  });
-                },
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w400,
+                color: c.textPrimary,
               ),
-              if (models.isNotEmpty) ...<Widget>[
-                const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
-                  key: const ValueKey<String>('new-thread-model-dropdown'),
-                  initialValue: models.any((m) => m.id == _selectedModelId)
-                      ? _selectedModelId
-                      : null,
-                  decoration: const InputDecoration(labelText: '模型'),
-                  items: models
-                      .map(
-                        (model) => DropdownMenuItem<String>(
-                          value: model.id,
-                          child: Text(model.displayName),
-                        ),
-                      )
-                      .toList(growable: false),
-                  onChanged: (value) {
-                    setState(() {
-                      _selectedModelId = value;
-                    });
-                  },
+              decoration: InputDecoration(
+                isDense: true,
+                filled: true,
+                fillColor: c.field,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 9,
                 ),
-              ],
-              const SizedBox(height: 12),
-              DropdownButtonFormField<PermissionMode>(
-                key: const ValueKey<String>('new-thread-permission-dropdown'),
-                initialValue: permissionChoices.contains(_permissionMode)
-                    ? _permissionMode
-                    : permissionChoices.first,
-                decoration: InputDecoration(
-                  labelText: '权限模式',
-                  helperText: permissionModeDescription(_permissionMode),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(999),
+                  borderSide: BorderSide(color: c.controlBorder, width: 0.5),
                 ),
-                items: permissionChoices
-                    .map(
-                      (mode) => DropdownMenuItem<PermissionMode>(
-                        value: mode,
-                        child: Text(permissionModeLabel(mode)),
-                      ),
-                    )
-                    .toList(growable: false),
-                onChanged: (value) {
-                  if (value != null) {
-                    setState(() {
-                      _permissionMode = value;
-                    });
-                  }
-                },
-              ),
-              const SizedBox(height: 8),
-              SwitchListTile(
-                key: const ValueKey<String>('new-thread-plan-mode-switch'),
-                contentPadding: EdgeInsets.zero,
-                title: const Text('计划模式'),
-                subtitle: Text(
-                  currentInstance?.supportsPlanMode == false
-                      ? '当前 Agent 实例不支持计划模式'
-                      : '先制定执行计划再由用户确认执行',
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(999),
+                  borderSide: BorderSide(color: c.controlBorder, width: 0.5),
                 ),
-                value: _planMode,
-                onChanged: currentInstance?.supportsPlanMode == false
-                    ? null
-                    : (value) {
-                        setState(() {
-                          _planMode = value;
-                        });
-                      },
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                key: const ValueKey<String>('new-thread-prompt-input'),
-                controller: _promptController,
-                minLines: 2,
-                maxLines: 5,
-                onChanged: (_) => setState(() {}),
-                decoration: const InputDecoration(
-                  labelText: '首条消息',
-                  hintText: '描述要交给 Agent 处理的需求或问题…',
-                  alignLabelWithHint: true,
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(999),
+                  borderSide: BorderSide(color: c.focusBorder, width: 0.9),
                 ),
               ),
-              const SizedBox(height: 16),
-              FilledButton.icon(
-                key: const ValueKey<String>('new-thread-submit-button'),
-                onPressed: canSubmit ? _submit : null,
-                icon: sidebar.isCreatingThread
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.add_comment_outlined),
-                label: const Text('创建并开始运行'),
+              items: items,
+              onChanged: onChanged,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PlanModeFlatRow extends StatelessWidget {
+  const _PlanModeFlatRow({
+    required this.enabled,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final bool enabled;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PigcodeColors.of(context);
+    return InkWell(
+      key: const ValueKey<String>('new-thread-plan-mode-switch'),
+      onTap: enabled ? () => onChanged(!value) : null,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        child: Row(
+          children: <Widget>[
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    '计划模式',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                      color: enabled ? c.textPrimary : c.textMuted,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    enabled ? '先制定执行计划再由用户确认执行' : '当前 Agent 实例不支持计划模式',
+                    style: TextStyle(fontSize: 11.5, color: c.textMuted),
+                  ),
+                ],
               ),
-            ],
+            ),
+            const SizedBox(width: 12),
+            Switch(
+              value: value,
+              onChanged: enabled ? onChanged : null,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
           ],
         ),
       ),

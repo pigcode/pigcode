@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
@@ -9,8 +10,8 @@ import '../../core/formatters.dart';
 import '../../state/providers.dart';
 import 'pairing_page.dart';
 
-/// Host details & settings screen displaying channel state, relay configuration,
-/// revoke/remove actions, and D4 reserved extension slots (terminal & APNs).
+/// Host detail & settings screen built with ChatGPT-style flat hairline
+/// grouped sections (zero nested cards).
 class HostDetailPage extends ConsumerWidget {
   const HostDetailPage({super.key, required this.hostId});
 
@@ -18,47 +19,69 @@ class HostDetailPage extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final c = PigcodeColors.of(context);
+    final scheme = Theme.of(context).colorScheme;
     final profiles = ref.watch(hostProfilesProvider);
     final connection = ref.watch(connectionProvider);
     final host = profiles.findById(hostId);
 
     if (host == null) {
       return Scaffold(
+        backgroundColor: c.canvas,
         appBar: AppBar(title: const Text('主机详情')),
-        body: const Center(child: Text('该主机记录已移除。')),
+        body: Center(
+          child: Text(
+            '该主机记录已移除',
+            style: TextStyle(fontSize: 14, color: c.textMuted),
+          ),
+        ),
       );
     }
 
     final isActive = connection.activeHostId == host.hostId;
     final relayStatus = connection.hostRelayStatuses[host.hostId];
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final relayDotColor = relayHostStatusColor(relayStatus?.state, scheme);
+    final relayHollow = relayHostStatusDotHollow(relayStatus?.state);
 
     return Scaffold(
-      appBar: AppBar(title: Text(host.hostName)),
+      backgroundColor: c.canvas,
+      appBar: AppBar(
+        backgroundColor: c.canvas,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        title: Text(
+          host.hostName,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+      ),
       body: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.only(bottom: 40),
         children: <Widget>[
-          if (host.revoked) ...<Widget>[
-            Card(
-              color: scheme.errorContainer,
-              child: Padding(
+          if (host.revoked)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+              child: Container(
                 padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: c.dangerTint,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: c.dangerBorder, width: 0.5),
+                ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Row(
                       children: <Widget>[
-                        Icon(
-                          Icons.block_outlined,
-                          color: scheme.onErrorContainer,
-                        ),
+                        Icon(Icons.block_outlined, size: 17, color: c.danger),
                         const SizedBox(width: 8),
                         Text(
                           '此设备权限已被主机撤销',
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            color: scheme.onErrorContainer,
+                          style: TextStyle(
+                            fontSize: 14,
                             fontWeight: FontWeight.w600,
+                            color: c.danger,
                           ),
                         ),
                       ],
@@ -66,13 +89,16 @@ class HostDetailPage extends ConsumerWidget {
                     const SizedBox(height: 6),
                     Text(
                       '主机不再信任当前手机端连接。你可以移除该主机记录，或重新扫码配对恢复访问。',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onErrorContainer,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        height: 1.45,
+                        color: c.textPrimary,
                       ),
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 12),
                     Wrap(
                       spacing: 8,
+                      runSpacing: 8,
                       children: <Widget>[
                         FilledButton(
                           onPressed: () {
@@ -97,193 +123,195 @@ class HostDetailPage extends ConsumerWidget {
                 ),
               ),
             ),
-            const SizedBox(height: 16),
-          ],
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Row(
+
+          // Section 1: Connection & Relay
+          PigcodeSectionHeader(
+            title: '连接与中继',
+            trailing: isActive
+                ? ConnectionStatusChip(
+                    badge: connection.badge,
+                    showBorder: false,
+                  )
+                : Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      Text(
-                        '连接状态',
-                        style: theme.textTheme.titleSmall?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
+                      PigcodeStatusDot(
+                        color: relayDotColor,
+                        hollow: relayHollow,
+                        size: 6,
                       ),
-                      const Spacer(),
-                      if (isActive)
-                        ConnectionStatusChip(badge: connection.badge)
-                      else
-                        Text(
-                          relayHostStatusLabel(relayStatus?.state),
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            color: relayHostStatusColor(
-                              relayStatus?.state,
-                              scheme,
-                            ),
-                          ),
-                        ),
+                      const SizedBox(width: 6),
+                      Text(
+                        relayHostStatusLabel(relayStatus?.state),
+                        style: TextStyle(fontSize: 12, color: c.textSecondary),
+                      ),
                     ],
                   ),
-                  const Divider(height: 24),
-                  _MetaRow(label: '主机指纹', value: shortFingerprint(host.hostId)),
-                  _MetaRow(label: '中继地址', value: host.relayUrl),
-                  if (host.deviceId != null)
-                    _MetaRow(
-                      label: '本机设备 ID',
-                      value: shortFingerprint(host.deviceId!),
-                    ),
-                  if (isActive && connection.welcome != null) ...<Widget>[
-                    _MetaRow(
-                      label: '协议版本',
-                      value: 'v${connection.welcome!.version}',
-                    ),
-                    _MetaRow(
-                      label: '主机运行时',
-                      value: connection.welcome!.runtime,
-                    ),
-                  ],
-                  if (host.lanAddresses.isNotEmpty)
-                    _MetaRow(
-                      label: '局域网候选地址',
-                      value: host.lanAddresses.join('\n'),
-                    ),
-                  const SizedBox(height: 14),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: <Widget>[
-                      if (!host.revoked && (!isActive || !connection.isReady))
-                        FilledButton.icon(
-                          onPressed: () {
-                            unawaited(
-                              ref
-                                  .read(connectionProvider.notifier)
-                                  .connectToHost(host.hostId),
-                            );
-                          },
-                          icon: const Icon(Icons.link),
-                          label: const Text('连接主机'),
+          ),
+          _FlatMetaRow(
+            label: '主机指纹',
+            value: shortFingerprint(host.hostId),
+            copyValue: host.hostId,
+          ),
+          const PigcodeHairline(indent: 16, endIndent: 16),
+          _FlatMetaRow(
+            label: '中继地址',
+            subtitle: '仅透传端到端加密帧，不可见明文',
+            value: host.relayUrl,
+          ),
+          if (host.deviceId != null) ...<Widget>[
+            const PigcodeHairline(indent: 16, endIndent: 16),
+            _FlatMetaRow(
+              label: '本机设备 ID',
+              value: shortFingerprint(host.deviceId!),
+              copyValue: host.deviceId,
+            ),
+          ],
+          if (isActive && connection.welcome != null) ...<Widget>[
+            const PigcodeHairline(indent: 16, endIndent: 16),
+            _FlatMetaRow(
+              label: '协议版本',
+              value: 'v${connection.welcome!.version}',
+            ),
+            const PigcodeHairline(indent: 16, endIndent: 16),
+            _FlatMetaRow(label: '主机运行时', value: connection.welcome!.runtime),
+          ],
+          if (host.lanAddresses.isNotEmpty) ...<Widget>[
+            const PigcodeHairline(indent: 16, endIndent: 16),
+            _FlatMetaRow(label: '局域网地址', value: host.lanAddresses.join('\n')),
+          ],
+          const PigcodeHairline(indent: 16, endIndent: 16),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                if (!host.revoked && (!isActive || !connection.isReady))
+                  FilledButton.icon(
+                    onPressed: () {
+                      unawaited(
+                        ref
+                            .read(connectionProvider.notifier)
+                            .connectToHost(host.hostId),
+                      );
+                    },
+                    icon: const Icon(Icons.link_rounded, size: 16),
+                    label: const Text('连接主机'),
+                  ),
+                if (isActive &&
+                    connection.isReady &&
+                    connection.activeChannel == TransportChannel.relay &&
+                    host.lanAddresses.isNotEmpty)
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      final switched = await ref
+                          .read(connectionProvider.notifier)
+                          .tryUpgradeToLan();
+                      if (!context.mounted) {
+                        return;
+                      }
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            switched ? '已无感切换至局域网直连（LAN）' : '当前局域网不可达，保持中继加密连接',
+                          ),
                         ),
-                      if (isActive &&
-                          connection.isReady &&
-                          connection.activeChannel == TransportChannel.relay &&
-                          host.lanAddresses.isNotEmpty)
-                        FilledButton.tonalIcon(
-                          onPressed: () async {
-                            final switched = await ref
-                                .read(connectionProvider.notifier)
-                                .tryUpgradeToLan();
-                            if (!context.mounted) {
-                              return;
-                            }
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  switched
-                                      ? '已无感切换至局域网直连（LAN）'
-                                      : '当前局域网不可达，保持中继加密连接',
-                                ),
-                              ),
-                            );
-                          },
-                          icon: const Icon(Icons.wifi),
-                          label: const Text('尝试局域网直连'),
+                      );
+                    },
+                    icon: const Icon(Icons.wifi_rounded, size: 16),
+                    label: const Text('尝试局域网直连'),
+                  ),
+                if (isActive && connection.isReady)
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      unawaited(
+                        ref.read(connectionProvider.notifier).disconnect(),
+                      );
+                    },
+                    icon: const Icon(Icons.link_off_rounded, size: 16),
+                    label: const Text('断开连接'),
+                  ),
+                OutlinedButton.icon(
+                  key: const ValueKey<String>(
+                    'host-detail-update-relay-button',
+                  ),
+                  onPressed: () {
+                    unawaited(
+                      Navigator.of(context).push<HostProfile>(
+                        MaterialPageRoute<HostProfile>(
+                          builder: (_) => PairingPage(
+                            updateHostId: host.hostId,
+                            updateHostName: host.hostName,
+                          ),
                         ),
-                      if (isActive && connection.isReady)
-                        OutlinedButton.icon(
-                          onPressed: () {
-                            unawaited(
-                              ref
-                                  .read(connectionProvider.notifier)
-                                  .disconnect(),
-                            );
-                          },
-                          icon: const Icon(Icons.link_off),
-                          label: const Text('断开连接'),
-                        ),
-                      OutlinedButton.icon(
-                        key: const ValueKey<String>(
-                          'host-detail-update-relay-button',
-                        ),
-                        onPressed: () {
-                          unawaited(
-                            Navigator.of(context).push<HostProfile>(
-                              MaterialPageRoute<HostProfile>(
-                                builder: (_) => PairingPage(
-                                  updateHostId: host.hostId,
-                                  updateHostName: host.hostName,
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                        icon: const Icon(Icons.sync_alt),
-                        label: const Text('更新中继配置'),
                       ),
-                    ],
+                    );
+                  },
+                  icon: const Icon(Icons.sync_alt_rounded, size: 16),
+                  label: const Text('更新中继配置'),
+                ),
+              ],
+            ),
+          ),
+
+          // Section 2: D4 reserved extension slots
+          const PigcodeSectionHeader(
+            title: '后续能力预留',
+            padding: EdgeInsets.fromLTRB(16, 24, 16, 0),
+          ),
+          const _ReservedSlotRow(
+            icon: Icons.terminal_rounded,
+            title: '远程终端',
+            subtitle: '协议已预留 terminal 扩展命名空间，暂未启用终端桥接。',
+          ),
+          const PigcodeHairline(indent: 16, endIndent: 16),
+          const _ReservedSlotRow(
+            icon: Icons.notifications_none_rounded,
+            title: '离线推送提醒（APNs）',
+            subtitle: '中继协议已预留 push.apns 扩展位，当前仅在线实时提醒。',
+          ),
+          const PigcodeHairline(indent: 16, endIndent: 16),
+
+          // Section 3: Remove host
+          const PigcodeSectionHeader(
+            title: '设备凭据',
+            padding: EdgeInsets.fromLTRB(16, 24, 16, 0),
+          ),
+          InkWell(
+            key: const ValueKey<String>('host-detail-remove-button'),
+            onTap: () => _confirmRemoveHost(context, ref, host),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              child: Row(
+                children: <Widget>[
+                  Icon(Icons.delete_outline_rounded, size: 18, color: c.danger),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          '移除此主机并清理本地凭据',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                            color: c.danger,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '删除本地保存的中继令牌与主机记录，重新连接需再次配对',
+                          style: TextStyle(fontSize: 12, color: c.textMuted),
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
             ),
           ),
-          const SizedBox(height: 16),
-          // D4 reserved extension slots (NO terminal or APNs implementation in M1).
-          Card(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
-                  child: Text(
-                    '后续能力预留（M2+ 扩展位）',
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                ListTile(
-                  leading: Icon(
-                    Icons.terminal_outlined,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                  title: const Text('远程终端'),
-                  subtitle: const Text(
-                    '协议已预留 terminal 扩展命名空间，M1 最小闭环暂不提供终端桥接。',
-                  ),
-                  trailing: const Chip(label: Text('预留')),
-                  enabled: false,
-                ),
-                const Divider(height: 1),
-                ListTile(
-                  leading: Icon(
-                    Icons.notifications_none_outlined,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                  title: const Text('离线推送提醒（APNs）'),
-                  subtitle: const Text(
-                    '中继协议已预留 push.apns 扩展位，M1 暂不启用离线推送，仅在线状态实时提醒。',
-                  ),
-                  trailing: const Chip(label: Text('预留')),
-                  enabled: false,
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 20),
-          OutlinedButton.icon(
-            key: const ValueKey<String>('host-detail-remove-button'),
-            style: OutlinedButton.styleFrom(
-              foregroundColor: scheme.error,
-              side: BorderSide(color: scheme.error.withValues(alpha: 0.5)),
-            ),
-            onPressed: () => _confirmRemoveHost(context, ref, host),
-            icon: const Icon(Icons.delete_outline),
-            label: const Text('移除此主机并清理本地凭据'),
-          ),
+          const PigcodeHairline(indent: 16, endIndent: 16),
         ],
       ),
     );
@@ -294,6 +322,7 @@ class HostDetailPage extends ConsumerWidget {
     WidgetRef ref,
     HostProfile host,
   ) async {
+    final c = PigcodeColors.of(context);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -306,8 +335,8 @@ class HostDetailPage extends ConsumerWidget {
           ),
           FilledButton(
             style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(dialogContext).colorScheme.error,
-              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+              backgroundColor: c.danger,
+              foregroundColor: Colors.white,
             ),
             onPressed: () => Navigator.of(dialogContext).pop(true),
             child: const Text('确认移除'),
@@ -326,35 +355,150 @@ class HostDetailPage extends ConsumerWidget {
   }
 }
 
-class _MetaRow extends StatelessWidget {
-  const _MetaRow({required this.label, required this.value});
+class _FlatMetaRow extends StatelessWidget {
+  const _FlatMetaRow({
+    required this.label,
+    required this.value,
+    this.subtitle,
+    this.copyValue,
+  });
 
   final String label;
+  final String? subtitle;
   final String value;
+  final String? copyValue;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final c = PigcodeColors.of(context);
     return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           SizedBox(
-            width: 96,
-            child: Text(
-              label,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
+            width: 108,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                    color: c.textPrimary,
+                  ),
+                ),
+                if (subtitle != null) ...<Widget>[
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle!,
+                    style: TextStyle(
+                      fontSize: 11,
+                      height: 1.35,
+                      color: c.textMuted,
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
+          const SizedBox(width: 12),
           Expanded(
             child: SelectableText(
               value,
-              style: theme.textTheme.bodySmall?.copyWith(
-                fontFamily: 'monospace',
+              textAlign: TextAlign.right,
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.4,
+                color: c.textSecondary,
               ),
+            ),
+          ),
+          if (copyValue != null) ...<Widget>[
+            const SizedBox(width: 6),
+            InkWell(
+              onTap: () {
+                unawaited(Clipboard.setData(ClipboardData(text: copyValue!)));
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('已复制到剪贴板'),
+                    duration: Duration(seconds: 1),
+                  ),
+                );
+              },
+              borderRadius: BorderRadius.circular(6),
+              child: Padding(
+                padding: const EdgeInsets.all(2),
+                child: Icon(Icons.copy_rounded, size: 14, color: c.textMuted),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ReservedSlotRow extends StatelessWidget {
+  const _ReservedSlotRow({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PigcodeColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Icon(icon, size: 17, color: c.textMuted),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                    color: c.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.4,
+                    color: c.textMuted,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: c.field,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: c.hairline, width: 0.5),
+            ),
+            child: Text(
+              '预留',
+              style: TextStyle(fontSize: 11, color: c.textMuted),
             ),
           ),
         ],

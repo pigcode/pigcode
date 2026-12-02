@@ -312,14 +312,20 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        // Pending question card is anchored in the pending dock above the composer.
+        expect(
+          find.byKey(const ValueKey<String>('thread-pending-dock')),
+          findsOneWidget,
+        );
+
         // Select single-choice option.
         await tester.tap(find.text('LAN 优先'));
         await tester.pumpAndSettle();
 
-        // Scroll down inside the timeline so the second question & submit button are visible above the composer.
+        // Scroll inside the anchored pending dock so the second question & submit button are visible.
         await tester.drag(
-          find.byKey(const ValueKey<String>('thread-timeline-list')),
-          const Offset(0, -300),
+          find.byKey(const ValueKey<String>('thread-pending-dock')),
+          const Offset(0, -260),
         );
         await tester.pumpAndSettle();
 
@@ -335,7 +341,7 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.drag(
-          find.byKey(const ValueKey<String>('thread-timeline-list')),
+          find.byKey(const ValueKey<String>('thread-pending-dock')),
           const Offset(0, -250),
         );
         await tester.pumpAndSettle();

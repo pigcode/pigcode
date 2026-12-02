@@ -1,17 +1,19 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
+import '../../app/theme.dart';
 import '../../core/formatters.dart';
 import '../../state/providers.dart';
 
 enum _PairingInputMode { scan, paste }
 
-/// Five-stage Mobile pairing (or relay update) screen supporting both
-/// `mobile_scanner` QR scanning and manual JSON pasting, followed by a
-/// prominent 6-digit verification code waiting view.
+/// Five-stage Mobile pairing (or relay update) screen featuring a quiet inline
+/// QR / JSON switcher, flat hairline device-name field, and centered tabular
+/// 6-digit verification code waiting view with countdown.
 class PairingPage extends ConsumerStatefulWidget {
   const PairingPage({
     super.key,
@@ -91,8 +93,18 @@ class _PairingPageState extends ConsumerState<PairingPage> {
     }
   }
 
+  Future<void> _pasteFromClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text?.trim();
+    if (text != null && text.isNotEmpty && mounted) {
+      _jsonController.text = text;
+      setState(() {});
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final c = PigcodeColors.of(context);
     final pairing = ref.watch(connectionProvider.select((s) => s.pairing));
     final title = widget.isRelayUpdate
         ? '更新中继配置${widget.updateHostName != null ? ' · ${widget.updateHostName}' : ''}'
@@ -105,13 +117,21 @@ class _PairingPageState extends ConsumerState<PairingPage> {
         }
       },
       child: Scaffold(
-        appBar: AppBar(title: Text(title)),
+        backgroundColor: c.canvas,
+        appBar: AppBar(
+          backgroundColor: c.canvas,
+          surfaceTintColor: Colors.transparent,
+          elevation: 0,
+          scrolledUnderElevation: 0,
+          title: Text(title),
+        ),
         body: SafeArea(
           child: switch (pairing.stage) {
             PairingStageStatus.connecting ||
             PairingStageStatus.awaitingApproval ||
             PairingStageStatus.completing => _VerificationWaitingView(
               pairing: pairing,
+              nowProvider: ref.read(clockProvider),
               onCancel: () {
                 unawaited(_connectionNotifier.cancelPairing());
               },
@@ -124,95 +144,156 @@ class _PairingPageState extends ConsumerState<PairingPage> {
   }
 
   Widget _buildInputView(BuildContext context, PairingSessionState pairing) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final c = PigcodeColors.of(context);
     final scannerBuilder = ref.watch(qrScannerBuilderProvider);
 
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
       children: <Widget>[
         Text(
           widget.isRelayUpdate
               ? '请扫描或粘贴目标主机生成的最新中继配对二维码（手机端配对仅经中继验证可达性）。'
-              : '请在桌面端或无界面主机上发起手机端配对，扫描二维码或粘贴配对 JSON。',
-          style: theme.textTheme.bodyMedium?.copyWith(
-            color: scheme.onSurfaceVariant,
-          ),
+              : '请在桌面端或远程主机上发起手机端配对，扫描二维码或粘贴配对 JSON。',
+          style: TextStyle(fontSize: 13.5, height: 1.5, color: c.textSecondary),
         ),
         const SizedBox(height: 16),
-        SegmentedButton<_PairingInputMode>(
+        PigcodeInlineChoiceBar<_PairingInputMode>(
           key: const ValueKey<String>('pairing-mode-switch'),
-          segments: const <ButtonSegment<_PairingInputMode>>[
-            ButtonSegment<_PairingInputMode>(
-              value: _PairingInputMode.scan,
-              icon: Icon(Icons.qr_code_scanner),
-              label: Text('扫码配对'),
-            ),
-            ButtonSegment<_PairingInputMode>(
-              value: _PairingInputMode.paste,
-              icon: Icon(Icons.content_paste_outlined),
-              label: Text('粘贴配对 JSON'),
-            ),
-          ],
-          selected: <_PairingInputMode>{_mode},
-          onSelectionChanged: (selection) {
+          selected: _mode,
+          options:
+              const <({_PairingInputMode value, String label, IconData? icon})>[
+                (
+                  value: _PairingInputMode.scan,
+                  label: '扫码配对',
+                  icon: Icons.qr_code_scanner_rounded,
+                ),
+                (
+                  value: _PairingInputMode.paste,
+                  label: '粘贴配对 JSON',
+                  icon: Icons.content_paste_outlined,
+                ),
+              ],
+          onChanged: (value) {
             setState(() {
-              _mode = selection.first;
+              _mode = value;
             });
           },
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 18),
+        Text(
+          '本机设备名称',
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w500,
+            color: c.textSecondary,
+          ),
+        ),
+        const SizedBox(height: 6),
         TextField(
           key: const ValueKey<String>('pairing-device-name-field'),
           controller: _deviceNameController,
-          decoration: const InputDecoration(
-            labelText: '本机设备名称',
+          style: TextStyle(fontSize: 14, color: c.textPrimary),
+          decoration: InputDecoration(
             hintText: '将显示在目标主机的已配对设备列表中',
-            prefixIcon: Icon(Icons.smartphone_outlined),
+            hintStyle: TextStyle(fontSize: 13.5, color: c.textMuted),
+            prefixIcon: Icon(
+              Icons.smartphone_outlined,
+              size: 18,
+              color: c.textMuted,
+            ),
           ),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 18),
         if (pairing.stage == PairingStageStatus.failed &&
             pairing.errorMessage != null) ...<Widget>[
           _ErrorBanner(message: pairing.errorMessage!),
           const SizedBox(height: 16),
         ],
         if (_mode == _PairingInputMode.scan) ...<Widget>[
-          SizedBox(
-            height: 300,
+          Container(
+            height: 296,
+            decoration: BoxDecoration(
+              color: c.field,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: c.hairline, width: 0.5),
+            ),
+            clipBehavior: Clip.antiAlias,
             child: scannerBuilder(context, (raw) {
               unawaited(_submitRawPayload(raw));
             }),
           ),
           const SizedBox(height: 12),
           Text(
-            '将目标主机显示的手机端配对二维码置于取景框内，识别后将自动进入 6 位核对码确认步骤。',
+            '将主机显示的手机端配对二维码置于取景框内，识别后自动进入 6 位核对码确认步骤。',
             textAlign: TextAlign.center,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: scheme.onSurfaceVariant,
-            ),
+            style: TextStyle(fontSize: 12.5, height: 1.5, color: c.textMuted),
           ),
         ] else ...<Widget>[
+          Row(
+            children: <Widget>[
+              Text(
+                '配对载荷 JSON（pigcode.mobilePair）',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                  color: c.textSecondary,
+                ),
+              ),
+              const Spacer(),
+              TextButton(
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  minimumSize: const Size(0, 26),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () => unawaited(_pasteFromClipboard()),
+                child: Text(
+                  '粘贴剪贴板',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                    color: c.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
           TextField(
             key: const ValueKey<String>('pairing-json-input'),
             controller: _jsonController,
             minLines: 6,
-            maxLines: 12,
-            style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
-            decoration: const InputDecoration(
-              labelText: '配对载荷 JSON（pigcode.mobilePair）',
+            maxLines: 10,
+            style: TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 12,
+              height: 1.5,
+              color: c.textPrimary,
+            ),
+            decoration: InputDecoration(
+              filled: true,
+              fillColor: c.codeInset,
               hintText: '{"type":"pigcode.mobilePair","version":1,...}',
-              alignLabelWithHint: true,
+              hintStyle: TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 12,
+                color: c.textMuted,
+              ),
             ),
           ),
-          const SizedBox(height: 14),
-          FilledButton.icon(
-            key: const ValueKey<String>('pairing-submit-json-button'),
-            onPressed: () {
-              unawaited(_submitRawPayload(_jsonController.text));
-            },
-            icon: const Icon(Icons.link),
-            label: Text(widget.isRelayUpdate ? '开始更新中继' : '开始配对'),
+          const SizedBox(height: 16),
+          SizedBox(
+            height: 44,
+            child: FilledButton(
+              key: const ValueKey<String>('pairing-submit-json-button'),
+              onPressed: () {
+                unawaited(_submitRawPayload(_jsonController.text));
+              },
+              child: Text(widget.isRelayUpdate ? '开始更新中继' : '开始配对'),
+            ),
           ),
         ],
       ],
@@ -220,20 +301,88 @@ class _PairingPageState extends ConsumerState<PairingPage> {
   }
 }
 
-class _VerificationWaitingView extends StatelessWidget {
+class _VerificationWaitingView extends StatefulWidget {
   const _VerificationWaitingView({
     required this.pairing,
+    required this.nowProvider,
     required this.onCancel,
   });
 
   final PairingSessionState pairing;
+  final DateTime Function() nowProvider;
   final VoidCallback onCancel;
 
   @override
+  State<_VerificationWaitingView> createState() =>
+      _VerificationWaitingViewState();
+}
+
+class _VerificationWaitingViewState extends State<_VerificationWaitingView> {
+  Timer? _countdownTimer;
+  Duration? _remaining;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncCountdown();
+  }
+
+  @override
+  void didUpdateWidget(covariant _VerificationWaitingView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.pairing.expiresAtMs != widget.pairing.expiresAtMs) {
+      _syncCountdown();
+    }
+  }
+
+  @override
+  void dispose() {
+    _countdownTimer?.cancel();
+    super.dispose();
+  }
+
+  void _syncCountdown() {
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    final expiresAtMs = widget.pairing.expiresAtMs;
+    if (expiresAtMs == null) {
+      _remaining = null;
+      return;
+    }
+
+    Duration computeRemaining() {
+      final nowMs = widget.nowProvider().millisecondsSinceEpoch;
+      final diffMs = expiresAtMs - nowMs;
+      return diffMs <= 0 ? Duration.zero : Duration(milliseconds: diffMs);
+    }
+
+    _remaining = computeRemaining();
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) {
+        return;
+      }
+      final next = computeRemaining();
+      setState(() {
+        _remaining = next;
+      });
+      if (next <= Duration.zero) {
+        _countdownTimer?.cancel();
+      }
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final c = PigcodeColors.of(context);
+    final pairing = widget.pairing;
     final code = pairing.verificationCode;
+
+    final String stepLabel = switch (pairing.stage) {
+      PairingStageStatus.connecting => '步骤 1 / 2 · 建立加密连接',
+      PairingStageStatus.awaitingApproval => '步骤 2 / 2 · 核对确认码',
+      PairingStageStatus.completing => '步骤 2 / 2 · 完成会话握手',
+      _ => '正在配对',
+    };
 
     final String headline = switch (pairing.stage) {
       PairingStageStatus.connecting => '正在连接中继并建立加密通道…',
@@ -244,101 +393,149 @@ class _VerificationWaitingView extends StatelessWidget {
 
     return Center(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Card(
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(
-                    code != null ? Icons.verified_user_outlined : Icons.sync,
-                    size: 40,
-                    color: scheme.primary,
+          constraints: const BoxConstraints(maxWidth: 380),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
+                decoration: BoxDecoration(
+                  color: c.field,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: c.hairline, width: 0.5),
+                ),
+                child: Text(
+                  stepLabel,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                    color: c.textSecondary,
                   ),
-                  const SizedBox(height: 14),
-                  Text(
-                    headline,
-                    textAlign: TextAlign.center,
-                    style: theme.textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
+                ),
+              ),
+              const SizedBox(height: 18),
+              Text(
+                headline,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 19,
+                  height: 1.35,
+                  fontWeight: FontWeight.w600,
+                  color: c.textPrimary,
+                ),
+              ),
+              if (pairing.hostName != null) ...<Widget>[
+                const SizedBox(height: 6),
+                Text(
+                  '目标主机 · ${pairing.hostName}',
+                  style: TextStyle(fontSize: 13.5, color: c.textSecondary),
+                ),
+              ],
+              const SizedBox(height: 28),
+              if (code != null) ...<Widget>[
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 20,
+                    vertical: 26,
                   ),
-                  if (pairing.hostName != null) ...<Widget>[
-                    const SizedBox(height: 6),
-                    Text(
-                      '目标主机：${pairing.hostName}',
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: scheme.onSurfaceVariant,
+                  decoration: BoxDecoration(
+                    color: c.codeInset,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: c.controlBorder, width: 0.5),
+                  ),
+                  child: Column(
+                    children: <Widget>[
+                      Text(
+                        '6 位配对核对码',
+                        style: TextStyle(fontSize: 12, color: c.textMuted),
                       ),
-                    ),
-                  ],
-                  const SizedBox(height: 24),
-                  if (code != null) ...<Widget>[
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 20,
-                        vertical: 22,
-                      ),
-                      decoration: BoxDecoration(
-                        color: scheme.primaryContainer.withValues(alpha: 0.45),
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(
-                          color: scheme.primary.withValues(alpha: 0.35),
+                      const SizedBox(height: 10),
+                      SelectableText(
+                        formatVerificationCode(code),
+                        key: const ValueKey<String>(
+                          'pairing-verification-code',
+                        ),
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 36,
+                          height: 1.15,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 6,
+                          fontFeatures: const <FontFeature>[
+                            FontFeature.tabularFigures(),
+                          ],
+                          color: c.textPrimary,
                         ),
                       ),
-                      child: Column(
-                        children: <Widget>[
-                          Text(
-                            '6 位配对核对码',
-                            style: theme.textTheme.labelMedium?.copyWith(
-                              color: scheme.onSurfaceVariant,
+                      if (_remaining != null) ...<Widget>[
+                        const SizedBox(height: 14),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            PigcodeStatusDot(
+                              color: _remaining! <= const Duration(seconds: 30)
+                                  ? c.warning
+                                  : c.success,
+                              size: 5.5,
                             ),
-                          ),
-                          const SizedBox(height: 8),
-                          SelectableText(
-                            formatVerificationCode(code),
-                            key: const ValueKey<String>(
-                              'pairing-verification-code',
+                            const SizedBox(width: 6),
+                            Text(
+                              '有效期剩余 ${formatCountdownDuration(_remaining!)}',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontFeatures: const <FontFeature>[
+                                  FontFeature.tabularFigures(),
+                                ],
+                                color: c.textSecondary,
+                              ),
                             ),
-                            textAlign: TextAlign.center,
-                            style: theme.textTheme.displaySmall?.copyWith(
-                              fontFamily: 'monospace',
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: 4,
-                              color: scheme.primary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      '请确认主机界面显示的核对码与此完全一致，然后在主机端点击确认批准本次配对。核对码由双方本地独立计算，绝不经网络传输。',
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ] else ...<Widget>[
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 16),
-                      child: CircularProgressIndicator(),
-                    ),
-                  ],
-                  const SizedBox(height: 24),
-                  OutlinedButton.icon(
-                    key: const ValueKey<String>('pairing-cancel-button'),
-                    onPressed: onCancel,
-                    icon: const Icon(Icons.close),
-                    label: const Text('取消配对'),
+                          ],
+                        ),
+                      ],
+                    ],
                   ),
-                ],
+                ),
+                const SizedBox(height: 18),
+                Text(
+                  '请确认主机界面显示的 6 位核对码与此完全一致，然后在主机端点击批准本次配对。核对码由双方本地独立计算，绝不经网络传输。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.55,
+                    color: c.textMuted,
+                  ),
+                ),
+              ] else ...<Widget>[
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 28),
+                  child: SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 28),
+              OutlinedButton(
+                key: const ValueKey<String>('pairing-cancel-button'),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(140, 40),
+                ),
+                onPressed: widget.onCancel,
+                child: const Text('取消配对'),
               ),
-            ),
+            ],
           ),
         ),
       ),
@@ -353,24 +550,26 @@ class _ErrorBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final c = PigcodeColors.of(context);
     return Container(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
-        color: scheme.errorContainer,
-        borderRadius: BorderRadius.circular(12),
+        color: c.dangerTint,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: c.dangerBorder, width: 0.5),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Icon(Icons.error_outline, size: 18, color: scheme.onErrorContainer),
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(Icons.error_outline_rounded, size: 16, color: c.danger),
+          ),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
               message,
-              style: Theme.of(
-                context,
-              ).textTheme.bodySmall?.copyWith(color: scheme.onErrorContainer),
+              style: TextStyle(fontSize: 12.5, height: 1.45, color: c.danger),
             ),
           ),
         ],

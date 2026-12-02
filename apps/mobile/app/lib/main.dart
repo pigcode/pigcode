@@ -9,16 +9,18 @@ void main() {
   runApp(const ProviderScope(child: PigcodeMobileApp()));
 }
 
-/// Root Flutter application widget for Pigcode Mobile (M1 minimum closed loop).
+/// Root Flutter application widget for Pigcode Mobile.
 class PigcodeMobileApp extends StatelessWidget {
   const PigcodeMobileApp({
     super.key,
     this.autoBootstrap = true,
     this.initialTab = 0,
+    this.themeMode = ThemeMode.system,
   });
 
   final bool autoBootstrap;
   final int initialTab;
+  final ThemeMode themeMode;
 
   @override
   Widget build(BuildContext context) {
@@ -27,6 +29,7 @@ class PigcodeMobileApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: PigcodeTheme.light(),
       darkTheme: PigcodeTheme.dark(),
+      themeMode: themeMode,
       home: AppShell(autoBootstrap: autoBootstrap, initialTab: initialTab),
     );
   }

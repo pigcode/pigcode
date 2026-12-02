@@ -10,8 +10,8 @@ import '../../state/providers.dart';
 import 'host_detail_page.dart';
 import 'pairing_page.dart';
 
-/// Paired Hosts list displaying live connection / `relay.watch` status dots,
-/// revoked device alerts, quick host switching, and entry to pairing.
+/// Paired Hosts list using Pigcode's ChatGPT-style flat hairline grouping with
+/// crisp online/offline/revoked status indicators and zero nested card clutter.
 class HostListPage extends ConsumerWidget {
   const HostListPage({super.key, this.onHostActivated});
 
@@ -30,68 +30,106 @@ class HostListPage extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final c = PigcodeColors.of(context);
     final profiles = ref.watch(hostProfilesProvider);
     final connection = ref.watch(connectionProvider);
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
 
     return Scaffold(
+      backgroundColor: c.canvas,
       appBar: AppBar(
-        title: const Text('主机'),
-        actions: <Widget>[
-          TextButton.icon(
-            key: const ValueKey<String>('host-list-pair-button'),
-            onPressed: () => _openPairing(context),
-            icon: const Icon(Icons.qr_code_scanner, size: 18),
-            label: const Text('配对主机'),
+        backgroundColor: c.canvas,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        title: Text(
+          '主机',
+          style: TextStyle(
+            fontSize: 17,
+            fontWeight: FontWeight.w600,
+            color: c.textPrimary,
           ),
-          const SizedBox(width: 4),
+        ),
+        actions: <Widget>[
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: OutlinedButton.icon(
+              key: const ValueKey<String>('host-list-pair-button'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: c.textPrimary,
+                side: BorderSide(color: c.controlBorder, width: 0.5),
+                shape: const StadiumBorder(),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 5,
+                ),
+                minimumSize: const Size(0, 30),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              onPressed: () => _openPairing(context),
+              icon: const Icon(Icons.qr_code_scanner_rounded, size: 15),
+              label: const Text(
+                '配对主机',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+              ),
+            ),
+          ),
         ],
       ),
       body: profiles.isLoading && !profiles.initialized
-          ? const Center(child: CircularProgressIndicator())
+          ? Center(
+              child: SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: c.textPrimary,
+                ),
+              ),
+            )
           : ListView(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.only(bottom: 32),
               children: <Widget>[
-                if (connection.revokedNotice != null) ...<Widget>[
-                  _RevokedAlertCard(
-                    notice: connection.revokedNotice!,
-                    onCleanup: () {
-                      unawaited(
+                if (connection.revokedNotice != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+                    child: _RevokedAlertBanner(
+                      notice: connection.revokedNotice!,
+                      onCleanup: () {
+                        unawaited(
+                          ref
+                              .read(connectionProvider.notifier)
+                              .removeHostAndCleanup(
+                                connection.revokedNotice!.hostId,
+                              ),
+                        );
+                      },
+                      onRepair: () => _openPairing(context),
+                      onDismiss: () {
                         ref
                             .read(connectionProvider.notifier)
-                            .removeHostAndCleanup(
-                              connection.revokedNotice!.hostId,
-                            ),
-                      );
-                    },
-                    onRepair: () => _openPairing(context),
-                    onDismiss: () {
-                      ref
-                          .read(connectionProvider.notifier)
-                          .dismissRevokedNotice();
-                    },
+                            .dismissRevokedNotice();
+                      },
+                    ),
                   ),
-                  const SizedBox(height: 16),
-                ],
                 if (profiles.hosts.isEmpty)
                   _EmptyHostsView(onPair: () => _openPairing(context))
                 else ...<Widget>[
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Text(
-                      '已配对主机（${profiles.hosts.length}）',
-                      style: theme.textTheme.labelLarge?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
+                  PigcodeSectionHeader(
+                    title: '已配对主机（${profiles.hosts.length}）',
+                    trailing: Text(
+                      '点按切换连接',
+                      style: TextStyle(fontSize: 11.5, color: c.textMuted),
                     ),
                   ),
-                  for (final host in profiles.hosts) ...<Widget>[
-                    _HostCard(
-                      host: host,
-                      isActive: connection.activeHostId == host.hostId,
+                  for (var i = 0; i < profiles.hosts.length; i++) ...<Widget>[
+                    if (i > 0) const PigcodeHairline(indent: 34, endIndent: 16),
+                    _HostFlatRow(
+                      host: profiles.hosts[i],
+                      isActive:
+                          connection.activeHostId == profiles.hosts[i].hostId,
                       connection: connection,
-                      onSelect: () async {
+                      onSelect: () {
+                        final host = profiles.hosts[i];
                         if (host.revoked) {
                           unawaited(
                             Navigator.of(context).push<void>(
@@ -111,6 +149,7 @@ class HostListPage extends ConsumerWidget {
                         onHostActivated?.call();
                       },
                       onOpenDetail: () {
+                        final host = profiles.hosts[i];
                         unawaited(
                           Navigator.of(context).push<void>(
                             MaterialPageRoute<void>(
@@ -121,8 +160,19 @@ class HostListPage extends ConsumerWidget {
                         );
                       },
                     ),
-                    const SizedBox(height: 10),
                   ],
+                  const PigcodeHairline(indent: 16, endIndent: 16),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                    child: Text(
+                      '手机端仅通过端到端加密通道连接已配对主机，中继只透传加密帧、不可见会话或文件明文。',
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.5,
+                        color: c.textMuted,
+                      ),
+                    ),
+                  ),
                 ],
               ],
             ),
@@ -130,8 +180,8 @@ class HostListPage extends ConsumerWidget {
   }
 }
 
-class _HostCard extends StatelessWidget {
-  const _HostCard({
+class _HostFlatRow extends StatelessWidget {
+  const _HostFlatRow({
     required this.host,
     required this.isActive,
     required this.connection,
@@ -147,57 +197,48 @@ class _HostCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final c = PigcodeColors.of(context);
+    final scheme = Theme.of(context).colorScheme;
     final relayUpdate = connection.hostRelayStatuses[host.hostId];
 
     final Color dotColor;
+    final bool dotHollow;
     final String statusText;
+    final bool isOfflineStyle;
+
     if (host.revoked) {
-      dotColor = scheme.error;
+      dotColor = c.danger;
+      dotHollow = false;
       statusText = '已撤销';
+      isOfflineStyle = true;
     } else if (isActive &&
         connection.linkStatus != SecureLinkStatus.disconnected) {
-      dotColor = switch (connection.badge) {
-        ConnectionBadge.lan => const Color(0xFF16A34A),
-        ConnectionBadge.relay => const Color(0xFF0284C7),
-        ConnectionBadge.connecting => const Color(0xFF2563EB),
-        ConnectionBadge.awaitingApproval => const Color(0xFFD97706),
-        ConnectionBadge.revoked || ConnectionBadge.incompatible => scheme.error,
-        ConnectionBadge.offline => scheme.outline,
-      };
+      dotColor = c.connectionDotColor(connection.badge);
+      dotHollow = c.connectionDotHollow(connection.badge);
       statusText = connection.badge.label;
+      isOfflineStyle = false;
     } else {
       dotColor = relayHostStatusColor(relayUpdate?.state, scheme);
+      dotHollow = relayHostStatusDotHollow(relayUpdate?.state);
       statusText = relayHostStatusLabel(relayUpdate?.state);
+      isOfflineStyle = relayUpdate?.state != RelayHostStatusState.online;
     }
 
-    return Card(
+    final relayHost = Uri.tryParse(host.relayUrl)?.host;
+    final relayLabel = (relayHost != null && relayHost.isNotEmpty)
+        ? relayHost
+        : host.relayUrl;
+
+    return Material(
       key: ValueKey<String>('host-card-${host.hostId}'),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(
-          color: host.revoked
-              ? scheme.error.withValues(alpha: 0.5)
-              : (isActive ? scheme.primary : scheme.outlineVariant),
-          width: isActive ? 1.5 : 1,
-        ),
-      ),
+      color: isActive ? c.selected : Colors.transparent,
       child: InkWell(
         onTap: onSelect,
-        borderRadius: BorderRadius.circular(14),
         child: Padding(
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.fromLTRB(16, 13, 8, 13),
           child: Row(
             children: <Widget>[
-              Container(
-                width: 10,
-                height: 10,
-                decoration: BoxDecoration(
-                  color: dotColor,
-                  shape: BoxShape.circle,
-                ),
-              ),
+              PigcodeStatusDot(color: dotColor, hollow: dotHollow, size: 6),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
@@ -210,32 +251,37 @@ class _HostCard extends StatelessWidget {
                             host.hostName,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w600,
+                            style: TextStyle(
+                              fontSize: 15,
+                              height: 1.35,
+                              fontWeight: isActive
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              color: isOfflineStyle
+                                  ? c.textSecondary
+                                  : c.textPrimary,
                             ),
                           ),
                         ),
                         const SizedBox(width: 8),
-                        if (isActive && !host.revoked)
-                          ConnectionStatusChip(badge: connection.badge)
-                        else
-                          Text(
-                            statusText,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: dotColor,
-                              fontWeight: FontWeight.w600,
-                            ),
+                        Text(
+                          statusText,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                            color: host.revoked
+                                ? c.danger
+                                : (dotHollow ? c.textMuted : dotColor),
                           ),
+                        ),
                       ],
                     ),
-                    const SizedBox(height: 4),
+                    const SizedBox(height: 3),
                     Text(
-                      '指纹 ${shortFingerprint(host.hostId)} · ${Uri.tryParse(host.relayUrl)?.host ?? host.relayUrl}',
+                      '指纹 ${shortFingerprint(host.hostId)} · $relayLabel',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
+                      style: TextStyle(fontSize: 12, color: c.textMuted),
                     ),
                   ],
                 ),
@@ -243,8 +289,13 @@ class _HostCard extends StatelessWidget {
               IconButton(
                 key: ValueKey<String>('host-detail-btn-${host.hostId}'),
                 tooltip: '主机详情',
+                visualDensity: VisualDensity.compact,
                 onPressed: onOpenDetail,
-                icon: const Icon(Icons.chevron_right),
+                icon: Icon(
+                  Icons.chevron_right_rounded,
+                  size: 20,
+                  color: c.textMuted,
+                ),
               ),
             ],
           ),
@@ -254,8 +305,8 @@ class _HostCard extends StatelessWidget {
   }
 }
 
-class _RevokedAlertCard extends StatelessWidget {
-  const _RevokedAlertCard({
+class _RevokedAlertBanner extends StatelessWidget {
+  const _RevokedAlertBanner({
     required this.notice,
     required this.onCleanup,
     required this.onRepair,
@@ -269,73 +320,90 @@ class _RevokedAlertCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return Card(
+    final c = PigcodeColors.of(context);
+    return Container(
       key: const ValueKey<String>('revoked-host-alert'),
-      color: scheme.errorContainer,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(color: scheme.error.withValues(alpha: 0.45)),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: c.dangerTint,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: c.dangerBorder, width: 0.5),
       ),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Row(
-              children: <Widget>[
-                Icon(Icons.gpp_bad_outlined, color: scheme.onErrorContainer),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '设备权限已被撤销',
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      color: scheme.onErrorContainer,
-                      fontWeight: FontWeight.w600,
-                    ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.gpp_bad_outlined, size: 17, color: c.danger),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '设备权限已被撤销',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: c.danger,
                   ),
                 ),
-                IconButton(
-                  tooltip: '关闭提示',
-                  onPressed: onDismiss,
-                  icon: Icon(
-                    Icons.close,
-                    size: 18,
-                    color: scheme.onErrorContainer,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Text(
-              notice.message,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onErrorContainer,
               ),
+              IconButton(
+                tooltip: '关闭提示',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                padding: EdgeInsets.zero,
+                onPressed: onDismiss,
+                icon: Icon(Icons.close_rounded, size: 16, color: c.danger),
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          Text(
+            notice.message,
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.45,
+              color: c.textPrimary,
             ),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: <Widget>[
-                FilledButton(
-                  key: const ValueKey<String>('revoked-cleanup-button'),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: scheme.error,
-                    foregroundColor: scheme.onError,
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              FilledButton(
+                key: const ValueKey<String>('revoked-cleanup-button'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: c.danger,
+                  foregroundColor: Colors.white,
+                  shape: const StadiumBorder(),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 7,
                   ),
-                  onPressed: onCleanup,
-                  child: const Text('清理该主机'),
+                  minimumSize: const Size(0, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
-                OutlinedButton(
-                  onPressed: onRepair,
-                  child: const Text('重新扫码配对'),
+                onPressed: onCleanup,
+                child: const Text('清理该主机', style: TextStyle(fontSize: 12.5)),
+              ),
+              OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: c.textPrimary,
+                  side: BorderSide(color: c.controlBorder, width: 0.5),
+                  shape: const StadiumBorder(),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 7,
+                  ),
+                  minimumSize: const Size(0, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
-              ],
-            ),
-          ],
-        ),
+                onPressed: onRepair,
+                child: const Text('重新扫码配对', style: TextStyle(fontSize: 12.5)),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }
@@ -348,33 +416,36 @@ class _EmptyHostsView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final c = PigcodeColors.of(context);
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 16),
+      padding: const EdgeInsets.symmetric(vertical: 72, horizontal: 32),
       child: Column(
         children: <Widget>[
-          Icon(Icons.devices_other_outlined, size: 52, color: scheme.outline),
-          const SizedBox(height: 16),
+          Icon(Icons.dns_outlined, size: 38, color: c.textMuted),
+          const SizedBox(height: 14),
           Text(
             '尚未配对任何主机',
-            style: theme.textTheme.titleMedium?.copyWith(
-              fontWeight: FontWeight.w600,
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w500,
+              color: c.textPrimary,
             ),
           ),
           const SizedBox(height: 8),
           Text(
-            '在运行 Pigcode 的桌面端或无界面主机上发起手机端配对，通过二维码建立 Noise IK 端到端加密通道。',
+            '在桌面端或远程主机上发起手机端配对，扫描二维码建立 Noise IK 端到端加密通道。',
             textAlign: TextAlign.center,
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: scheme.onSurfaceVariant,
+            style: TextStyle(
+              fontSize: 13.5,
+              height: 1.5,
+              color: c.textSecondary,
             ),
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 22),
           FilledButton.icon(
             key: const ValueKey<String>('empty-hosts-pair-button'),
             onPressed: onPair,
-            icon: const Icon(Icons.qr_code_scanner),
+            icon: const Icon(Icons.qr_code_scanner_rounded, size: 17),
             label: const Text('扫码配对主机'),
           ),
         ],
