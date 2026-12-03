@@ -194,10 +194,13 @@ pub(crate) async fn handle_thread_draft_options(
         catalog.instances
     };
 
-    let mut instances = Vec::with_capacity(configs.len());
-    for cfg in configs {
+    let probe_futs = configs.into_iter().map(|cfg| async move {
         if let Some(adapter) = registry.get(&cfg.agent_id) {
-            let detection = match adapter.detect(&cfg.launch_config).await {
+            let (det_res, models_res) = tokio::join!(
+                adapter.detect(&cfg.launch_config),
+                adapter.list_models(&cfg.launch_config)
+            );
+            let detection = match det_res {
                 Ok(det) => det,
                 Err(err) => {
                     debug!(
@@ -216,7 +219,7 @@ pub(crate) async fn handle_thread_draft_options(
                 }
             };
 
-            let models = match adapter.list_models(&cfg.launch_config).await {
+            let models = match models_res {
                 Ok(list) => list,
                 Err(err) => {
                     debug!(
@@ -241,19 +244,17 @@ pub(crate) async fn handle_thread_draft_options(
                 });
 
             // `build_instance_option` intentionally omits `binary_path`, `auth`, `reason`, and `config_summary`.
-            instances.push(
-                build_instance_option(
-                    adapter.as_ref(),
-                    cfg.id,
-                    cfg.display_name,
-                    &detection,
-                    models,
-                    default_model_id,
-                )
-                .for_role(DeviceRole::Mobile),
-            );
+            build_instance_option(
+                adapter.as_ref(),
+                cfg.id,
+                cfg.display_name,
+                &detection,
+                models,
+                default_model_id,
+            )
+            .for_role(DeviceRole::Mobile)
         } else {
-            instances.push(AgentInstanceOption {
+            AgentInstanceOption {
                 id: cfg.id.clone(),
                 agent_id: cfg.agent_id.clone(),
                 display_name: cfg.display_name.unwrap_or(cfg.agent_id),
@@ -277,9 +278,10 @@ pub(crate) async fn handle_thread_draft_options(
                 supported_permission_modes: Vec::new(),
                 supports_plan_mode: false,
                 config_summary: None,
-            });
+            }
         }
-    }
+    });
+    let instances = futures_util::future::join_all(probe_futs).await;
 
     let default_instance_id = catalog
         .default_instance_id

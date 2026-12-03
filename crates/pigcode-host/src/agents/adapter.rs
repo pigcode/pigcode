@@ -742,6 +742,9 @@ pub trait AgentAdapter: Send + Sync {
         config: &'a AgentLaunchConfig,
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>>;
 
+    /// Invalidates any cached model catalog for `config` (or all cached entries when `None`).
+    fn invalidate_model_cache(&self, _config: Option<&AgentLaunchConfig>) {}
+
     /// Lists slash commands exposed by this adapter.
     fn list_commands<'a>(
         &'a self,

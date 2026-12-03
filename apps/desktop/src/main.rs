@@ -2234,10 +2234,7 @@ fn scene_rfc06_agents_detail_dark(s: &mut DesktopState) {
 
 fn scene_rfc06_agents_accounts_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
-    s.open_settings(SettingsSection::Agents);
-    s.select_agent_pane(crate::state::AgentPaneSelection::AccountPool(
-        pigcode_protocol::AccountFamily::Claude,
-    ));
+    s.open_account_pool(pigcode_protocol::AccountFamily::Claude);
     s.open_api_gateway_create(pigcode_protocol::AccountFamily::Claude);
     s.apply_api_gateway_preset("glm");
     s.settings
@@ -2252,6 +2249,47 @@ fn scene_rfc06_agents_accounts_light(s: &mut DesktopState) {
 fn scene_rfc06_agents_accounts_dark(s: &mut DesktopState) {
     scene_rfc06_agents_accounts_light(s);
     s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_rfc06v2_accounts_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_account_pool(pigcode_protocol::AccountFamily::Claude);
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_rfc06v2_accounts_dark(s: &mut DesktopState) {
+    scene_rfc06v2_accounts_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_rfc06v2_agents_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Agents);
+    s.select_agent_pane(crate::state::AgentPaneSelection::Agent("opencode".into()));
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_rfc06v2_agents_dark(s: &mut DesktopState) {
+    scene_rfc06v2_agents_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_rfc06v2_model_picker_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.select_composer_agent_keep_open("antigravity", Some("gemini-4-neon-high".into()));
+    s.agent_picker_open = true;
+    s.model_picker_tab = "antigravity".into();
+    s.model_picker_permission_open = false;
+}
+
+fn scene_rfc06v2_model_picker_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    s.select_composer_agent_keep_open("antigravity", Some("gemini-4-neon-high".into()));
+    s.agent_picker_open = true;
+    s.model_picker_tab = "antigravity".into();
+    s.model_picker_permission_open = false;
 }
 
 fn scene_rfc06_agents_add_light(s: &mut DesktopState) {
@@ -2477,6 +2515,15 @@ fn main() {
             "rfc06-model-picker-accounts-dark",
             scene_rfc06_model_picker_accounts_dark,
         ),
+        ("rfc06v2-accounts-light", scene_rfc06v2_accounts_light),
+        ("rfc06v2-accounts-dark", scene_rfc06v2_accounts_dark),
+        ("rfc06v2-agents-light", scene_rfc06v2_agents_light),
+        ("rfc06v2-agents-dark", scene_rfc06v2_agents_dark),
+        (
+            "rfc06v2-model-picker-light",
+            scene_rfc06v2_model_picker_light,
+        ),
+        ("rfc06v2-model-picker-dark", scene_rfc06v2_model_picker_dark),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
         let mut changed = s.poll_runtime();
@@ -5438,6 +5485,18 @@ mod tests {
         assert_eq!(
             detect_agent_brand("acp", Some("antigravity"), "Antigravity"),
             Some(AgentBrand::Antigravity)
+        );
+        assert_eq!(
+            detect_agent_brand("acp", Some("agy"), "Antigravity (ACP)"),
+            Some(AgentBrand::Antigravity)
+        );
+        assert_eq!(
+            detect_agent_brand("acp", Some("google-antigravity"), "Google Antigravity"),
+            Some(AgentBrand::Antigravity)
+        );
+        assert_eq!(
+            detect_agent_brand("acp", Some("gemini-cli"), "Gemini CLI"),
+            Some(AgentBrand::Gemini)
         );
         assert_eq!(
             detect_agent_brand("acp", Some("opencode"), "OpenCode"),
@@ -10601,6 +10660,7 @@ new file mode 100644
         // 5. Full-width mode renders cleanly without clipping across MCP/Skills/Agents.
         rt.update(|s, _| s.appearance.full_width_page = true);
         for sec in [
+            SettingsSection::Accounts,
             SettingsSection::Mcp,
             SettingsSection::Skills,
             SettingsSection::Agents,
@@ -11574,15 +11634,18 @@ new file mode 100644
         assert!(open_external_https_url("https://claude.ai/oauth\nfoo").is_err());
         assert!(open_external_https_url("https://").is_err());
 
-        // 3. Master-Detail navigation: Claude Account Pool -> cc-switch presets & OAuth strip.
+        // 3. Dedicated `Settings → 账号` Master-Detail page: Claude/Codex pools, cc-switch & OAuth.
         rt.update(|s, _| {
-            s.open_settings(SettingsSection::Agents);
-            s.select_agent_pane(AgentPaneSelection::AccountPool(AccountFamily::Claude));
+            s.open_account_pool(AccountFamily::Claude);
         });
         rt.frame(0.1);
-        assert!(rt.find("settings-agents-master-detail").is_some());
-        assert!(rt.find("agent-master-pool-claude").is_some());
-        assert!(rt.find("agent-master-pool-codex").is_some());
+        assert_eq!(rt.state.settings.section, SettingsSection::Accounts);
+        assert!(rt.find("settings-nav-Accounts").is_some());
+        assert!(rt.find("settings-nav-Agents").is_some());
+        assert!(rt.find("settings-accounts-master-detail").is_some());
+        assert!(rt.find("accounts-master-claude").is_some());
+        assert!(rt.find("accounts-master-codex").is_some());
+        assert!(rt.find("accounts-goto-agents").is_some());
         assert!(rt.find("account-row-system-default").is_some());
         assert!(rt.find("account-row-acct_claude_glm").is_some());
 
@@ -11675,8 +11738,10 @@ new file mode 100644
         rt.frame(0.35);
         assert!(rt.find("account-oauth-strip").is_none());
 
-        // 4. Agent Detail: account binding, accent color, T3 models (★ / 👁 / custom), enable toggle.
+        // 4. Focused `Settings → Agent`: NO `账号池` in left pane, account binding cross-link,
+        //    accent color, T3 models (★ / 👁 / custom), long-list filter, and empty-model probe CTA.
         rt.update(|s, _| {
+            s.open_settings(SettingsSection::Agents);
             s.select_agent_pane(AgentPaneSelection::Agent("claude-glm".into()));
             s.toggle_favorite_model("claude-glm", "glm-5");
             s.add_agent_custom_model("claude-glm", "glm-5-turbo".into());
@@ -11689,11 +11754,73 @@ new file mode 100644
             );
         });
         rt.frame(0.4);
+        assert!(rt.find("settings-agents-master-detail").is_some());
+        assert!(
+            rt.find("agent-master-pools").is_none(),
+            "Account pools must live in Settings → 账号, not nested in Settings → Agent"
+        );
         assert!(rt.find("agent-account-binding-trigger").is_some());
         assert!(rt.find("agent-manage-account-pool").is_some());
         assert!(rt.find("agent-model-row-glm-5-turbo").is_some());
         assert!(rt.find("agent-model-remove-glm-5-turbo").is_some());
         assert!(rt.state.is_favorite_model("claude-glm", "glm-5"));
+
+        // Clicking `管理账号池 →` jumps directly to `Settings → 账号` focused on Claude.
+        let (mx, my) = rt.find("agent-manage-account-pool").unwrap();
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.42);
+        assert_eq!(rt.state.settings.section, SettingsSection::Accounts);
+        assert_eq!(
+            rt.state.settings.selected_account_family,
+            AccountFamily::Claude
+        );
+
+        // Long model list (> 8 models on OpenCode) displays inline search filter.
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Agents);
+            s.select_agent_pane(AgentPaneSelection::Agent("opencode".into()));
+        });
+        rt.frame(0.43);
+        assert!(rt.find("agent-models-filter-input").is_some());
+        assert!(rt.find("agent-model-row-opencode-go/glm-5.3").is_some());
+        assert!(
+            rt.find("agent-model-row-deepseek/deepseek-v4-pro")
+                .is_some()
+        );
+        rt.update(|s, _| {
+            s.settings
+                .agent_detail
+                .model_filter_edit
+                .replace_text("glm");
+        });
+        rt.frame(0.44);
+        assert!(rt.find("agent-model-row-opencode-go/glm-5.3").is_some());
+        assert!(
+            rt.find("agent-model-row-deepseek/deepseek-v4-pro")
+                .is_none()
+        );
+
+        // Empty model list exposes quiet `探测并获取模型` CTA.
+        rt.update(|s, _| {
+            if let Some(g) = s.settings.agents.iter_mut().find(|a| a.id == "gemini-cli") {
+                g.models.clear();
+            }
+            s.select_agent_pane(AgentPaneSelection::Agent("gemini-cli".into()));
+        });
+        rt.frame(0.445);
+        assert!(rt.find("agent-models-probe-empty").is_some());
+
+        // Command palette exposes `管理 AI 账号`.
+        assert!(
+            crate::ui::command_palette::filtered_entries(&rt.state)
+                .iter()
+                .any(|e| matches!(
+                    e.action,
+                    crate::ui::command_palette::PaletteAction::OpenAccounts
+                )),
+            "command palette must include OpenAccounts action"
+        );
 
         // 5. Model Picker sync: accent dot, bound account label, hidden model excluded, favorites synced.
         rt.update(|s, _| {
@@ -11726,6 +11853,7 @@ new file mode 100644
         });
         rt.frame(0.55);
         assert!(rt.find("add-agent-recommended-group").is_some());
+        assert!(rt.find("recommended-agent-antigravity").is_some());
         assert!(rt.find("settings-acp-registry-group").is_some());
 
         rt.update(|s, _| {
@@ -11750,7 +11878,6 @@ new file mode 100644
     #[test]
     fn rfc06_live_host_account_pool_agent_configure_and_probe_roundtrip() {
         use crate::host_bridge::HostBridge;
-        use crate::state::AgentPaneSelection;
         use pigcode_host::{HostConfig, HostStartOptions};
         use pigcode_protocol::{AccountFamily, AgentAccountBinding};
 
@@ -11793,8 +11920,7 @@ new file mode 100644
 
         // 1. Create an API Gateway account in Claude pool and verify persistence.
         rt.update(|s, _| {
-            s.open_settings(SettingsSection::Agents);
-            s.select_agent_pane(AgentPaneSelection::AccountPool(AccountFamily::Claude));
+            s.open_account_pool(AccountFamily::Claude);
             s.open_api_gateway_create(AccountFamily::Claude);
             s.apply_api_gateway_preset("glm");
             s.settings

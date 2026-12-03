@@ -1,13 +1,13 @@
-//! Redesigned `Settings → Agent` Master-Detail view (RFC 06 §4.2), strictly following
+//! Focused `Settings → Agent` Master-Detail view (RFC 06 §4.2 + v3.1), strictly following
 //! `agents/desktop-settings-style.md`:
 //! - Flat hairline layout on unified `content_bg`, zero outer card boxes or nested bordered cards.
-//! - Left Master pane (`w(236.0)` + `0.5px` vertical hairline): `账号池` (`Claude 账号` / `Codex 账号`),
-//!   scrollable `我的 Agent` concrete instances (zero ghost `ACP Agent`), pinned `+ 添加 Agent` footer.
-//! - Right Detail pane with 3 modes:
-//!   1. `AccountPool(family)` -> delegates to `settings_accounts::build_account_pool_pane`.
-//!   2. `Agent(id)` -> header + `使用账号` dropdown + `外观与标识` (6-color accents) + T3 `模型管理`
-//!      (`★` favorite / `👁` hide / custom models) + unified `启动与环境` + collapsible `高级选项`.
-//!   3. `AddAgent` -> fixed-`ty_caption` tabs (`推荐与官方目录` | `新建实例 / 自定义 ACP`).
+//! - Left Master pane (`w(236.0)` + `0.5px` vertical hairline): scrollable `我的 Agent` concrete
+//!   instances (zero ghost `ACP Agent`) + pinned `+ 添加 Agent` footer.
+//! - Right Detail pane with 2 modes:
+//!   1. `Agent(id)` -> header + `使用账号` dropdown (cross-links to `Settings → 账号`) + `外观与标识`
+//!      (6-color accents) + T3 `模型管理` (`★` favorite / `👁` hide / inline filter / custom models)
+//!      + unified `启动与环境` + collapsible `高级选项`.
+//!   2. `AddAgent` -> fixed-`ty_caption` tabs (`推荐与官方目录` | `新建实例 / 自定义 ACP`).
 
 use pigcode_protocol::{
     AccountFamily, AcpDistributionKind, AcpProbeResult, AcpRegistryEntry, AgentAccountBinding,
@@ -31,9 +31,6 @@ use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let left_pane = build_master_pane(state, t);
     let right_content = match &state.settings.agent_pane_selection {
-        AgentPaneSelection::AccountPool(family) => {
-            super::settings_accounts::build_account_pool_pane(state, *family, t)
-        }
         AgentPaneSelection::Agent(id) => build_agent_detail_pane(state, id, t, layer),
         AgentPaneSelection::AddAgent => build_add_agent_pane(state, t, layer),
     };
@@ -77,11 +74,9 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .gap(3.0)
                 .child(text("Agent").font(t.ty_page_title).color(t.text_primary))
                 .child(
-                    text(
-                        "管理 Claude / Codex 账号池、已安装的 Agent 实例、模型偏好与官方 ACP 目录",
-                    )
-                    .font(t.ty_caption)
-                    .color(t.text_secondary),
+                    text("管理已安装的 Agent 实例、模型偏好、默认账号绑定与官方 ACP 目录")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
                 ),
         )
         .child(pill_secondary_btn(
@@ -114,41 +109,6 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
 fn build_master_pane(state: &DesktopState, t: &PigcodeTheme) -> El {
     let cursor = t.interactive_cursor();
     let sel = &state.settings.agent_pane_selection;
-
-    let claude_pool_row = build_master_pool_row(
-        state,
-        AccountFamily::Claude,
-        "Claude 账号",
-        "claude",
-        "claude",
-        "Claude Code",
-        *sel == AgentPaneSelection::AccountPool(AccountFamily::Claude),
-        t,
-    );
-    let codex_pool_row = build_master_pool_row(
-        state,
-        AccountFamily::Codex,
-        "Codex 账号",
-        "acp",
-        "codex",
-        "Codex",
-        *sel == AgentPaneSelection::AccountPool(AccountFamily::Codex),
-        t,
-    );
-
-    let pools_group = col()
-        .key("agent-master-pools")
-        .w_full()
-        .pt(12.0)
-        .pb(10.0)
-        .gap(2.0)
-        .child(
-            el().px(8.0)
-                .pb(4.0)
-                .child(text("账号池").font(t.ty_small).color(t.text_muted)),
-        )
-        .child(claude_pool_row)
-        .child(codex_pool_row);
 
     let mut agents_scroll = col()
         .key("settings-agents-card")
@@ -233,10 +193,8 @@ fn build_master_pane(state: &DesktopState, t: &PigcodeTheme) -> El {
         .h_full()
         .min_h(0.0)
         .pr(12.0)
-        .child(pools_group)
-        .child(hairline(t.hairline).w_full())
         .child(
-            row().w_full().pt(10.0).px(8.0).pb(2.0).center_y().child(
+            row().w_full().pt(12.0).px(8.0).pb(2.0).center_y().child(
                 text(format!("我的 Agent（{}）", state.settings.agents.len()))
                     .font(t.ty_small)
                     .color(t.text_muted)
@@ -246,98 +204,6 @@ fn build_master_pane(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(agents_scroll)
         .child(hairline(t.hairline).w_full())
         .child(el().w_full().py(10.0).child(instant_interactive(add_btn)))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_master_pool_row(
-    state: &DesktopState,
-    family: AccountFamily,
-    label: &'static str,
-    brand_agent_id: &'static str,
-    brand_inst_id: &'static str,
-    brand_name: &'static str,
-    selected: bool,
-    t: &PigcodeTheme,
-) -> El {
-    let fam_state = state.settings.account_pool.families.get(&family);
-    let saved_count = fam_state.map_or(0, |f| f.accounts.len());
-    let active_summary = fam_state
-        .and_then(|f| {
-            f.active_account_id.as_deref().and_then(|aid| {
-                f.accounts
-                    .iter()
-                    .find(|a| a.id == aid)
-                    .map(|a| a.label.clone())
-            })
-        })
-        .unwrap_or_else(|| "系统默认".into());
-
-    let key = match family {
-        AccountFamily::Claude => "agent-master-pool-claude",
-        AccountFamily::Codex => "agent-master-pool-codex",
-    };
-
-    let mut r = row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .cursor(t.interactive_cursor())
-        .w_full()
-        .min_h(44.0)
-        .px(8.0)
-        .py(6.0)
-        .gap(9.0)
-        .center_y()
-        .radius(8.0)
-        .fill(if selected {
-            t.selected
-        } else {
-            Color::TRANSPARENT
-        })
-        .on_press(move |s: &mut DesktopState| {
-            s.select_agent_pane(AgentPaneSelection::AccountPool(family));
-        })
-        .child(icons::agent_brand_icon(
-            brand_agent_id,
-            Some(brand_inst_id),
-            brand_name,
-            16.0,
-            t,
-        ))
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(label)
-                        .font(if selected { t.ty_ui_medium } else { t.ty_ui })
-                        .color(t.text_primary)
-                        .truncate(),
-                )
-                .child(
-                    text(active_summary)
-                        .font(t.ty_small)
-                        .color(t.text_muted)
-                        .truncate(),
-                ),
-        )
-        .child(
-            el().px(6.0)
-                .py(1.0)
-                .radius(5.0)
-                .fill(if selected { t.content_bg } else { t.field_bg })
-                .child(
-                    text(format!("{}", saved_count + 1))
-                        .font(t.ty_small)
-                        .color(t.text_muted),
-                ),
-        );
-    if !selected {
-        r = r.hover(t.hover).press(t.selected);
-    }
-    instant_interactive(r)
 }
 
 fn build_master_agent_row(
@@ -809,7 +675,7 @@ fn build_agent_account_binding_section(
         "管理账号池 →",
         t.text_secondary,
         t,
-        move |s| s.select_agent_pane(AgentPaneSelection::AccountPool(family)),
+        move |s| s.open_account_pool(family),
     );
 
     col()
@@ -988,15 +854,127 @@ fn build_agent_models_section(
         ));
 
     if agent.models.is_empty() {
+        let probing = state.settings.agent_probing_ids.contains(&agent.id);
+        let iid_probe = agent.id.clone();
+        let probe_btn = if probing {
+            text("探测中…").font(t.ty_caption).color(t.text_muted)
+        } else {
+            pill_secondary_btn(
+                "agent-models-probe-empty",
+                "探测并获取模型",
+                Some(&icons::REFRESH),
+                false,
+                t,
+                move |s| s.probe_agent_instance(&iid_probe),
+            )
+        };
         group = group.child(
-            el().w_full().py(14.0).child(
-                text("尚未发现内置模型，默认将跟随 CLI 默认模型；你也可以在下方添加自定义模型 ID")
-                    .font(t.ty_caption)
-                    .color(t.text_muted),
-            ),
+            row()
+                .key("agent-models-empty-row")
+                .w_full()
+                .py(14.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text("尚未发现内置模型，默认将跟随 CLI 默认模型；你也可以主动探测或添加自定义模型 ID")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(probe_btn),
         );
     } else {
-        for (idx, m) in agent.models.iter().enumerate() {
+        let show_filter = agent.models.len() > 8;
+        let query = if show_filter {
+            state
+                .settings
+                .agent_detail
+                .model_filter_edit
+                .text
+                .trim()
+                .to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        let filtered: Vec<&crate::state::AgentModelItem> = agent
+            .models
+            .iter()
+            .filter(|m| {
+                query.is_empty()
+                    || m.display_name.to_ascii_lowercase().contains(&query)
+                    || m.id.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+
+        if show_filter {
+            let count_hint = if query.is_empty() {
+                format!("共 {} 个模型", agent.models.len())
+            } else {
+                format!("匹配 {} / {} 个", filtered.len(), agent.models.len())
+            };
+            let filter_input = el()
+                .h(32.0)
+                .px(10.0)
+                .radius(16.0)
+                .center_y()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .fill(t.content_bg)
+                .border(0.5, t.control_border)
+                .child(
+                    TextInput::new(&state.settings.agent_detail.model_filter_edit)
+                        .plain()
+                        .label("筛选模型")
+                        .placeholder("筛选模型名称或 ID…")
+                        .leading_icon(&icons::SEARCH)
+                        .text_style(t.ty_caption)
+                        .height(26.0)
+                        .width(None)
+                        .on_edit(|s: &mut DesktopState| {
+                            &mut s.settings.agent_detail.model_filter_edit
+                        })
+                        .build(&t.kit)
+                        .key("agent-models-filter-input"),
+                );
+            let mut filter_bar = row()
+                .key("agent-models-filter-bar")
+                .w_full()
+                .pt(10.0)
+                .pb(6.0)
+                .gap(8.0)
+                .center_y()
+                .child(filter_input)
+                .child(text(count_hint).font(t.ty_small).color(t.text_muted));
+            if !query.is_empty() {
+                filter_bar = filter_bar.child(quiet_text_btn(
+                    "agent-models-filter-clear",
+                    "清除",
+                    t.text_secondary,
+                    t,
+                    |s| s.settings.agent_detail.model_filter_edit.replace_text(""),
+                ));
+            }
+            group = group.child(filter_bar);
+        }
+
+        if filtered.is_empty() {
+            group = group.child(
+                el().key("agent-models-filter-empty")
+                    .w_full()
+                    .py(14.0)
+                    .child(
+                        text("没有找到匹配的模型，请调整关键词或点击清除")
+                            .font(t.ty_caption)
+                            .color(t.text_muted),
+                    ),
+            );
+        }
+
+        for (idx, m) in filtered.into_iter().enumerate() {
             if idx > 0 {
                 group = group.child(hairline(t.hairline).w_full());
             }
@@ -1638,6 +1616,14 @@ fn build_recommended_agents_group(state: &DesktopState, t: &PigcodeTheme) -> El 
             brand_id: "opencode",
             registry_ids: &["opencode", "opencode-acp"],
             preset_id: "opencode-acp",
+        },
+        RecSpec {
+            key: "antigravity",
+            name: "Antigravity (ACP)",
+            desc: "Google Antigravity CLI 原生 ACP 模式（agy acp）",
+            brand_id: "antigravity",
+            registry_ids: &["antigravity-acp", "antigravity", "google-antigravity"],
+            preset_id: "antigravity-acp",
         },
         RecSpec {
             key: "gemini",

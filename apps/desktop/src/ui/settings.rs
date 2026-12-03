@@ -28,8 +28,19 @@ use crate::ui::theme::{
 };
 
 pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    if state.settings.section == SettingsSection::Agents {
-        let page = super::settings_agents::build_agents_section(state, t, layer);
+    if matches!(
+        state.settings.section,
+        SettingsSection::Accounts | SettingsSection::Agents
+    ) {
+        let page = match state.settings.section {
+            SettingsSection::Accounts => {
+                super::settings_accounts::build_accounts_section(state, t, layer)
+            }
+            SettingsSection::Agents => {
+                super::settings_agents::build_agents_section(state, t, layer)
+            }
+            _ => unreachable!(),
+        };
         let mut content_col = col()
             .key("settings-content-column")
             .w_full()
@@ -59,7 +70,7 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         SettingsSection::Appearance => build_appearance_section(state, t, layer),
         SettingsSection::Mobile => build_mobile_section(state, t),
         SettingsSection::RemoteHosts => build_remote_hosts_section(state, t, layer),
-        SettingsSection::Agents => unreachable!(),
+        SettingsSection::Accounts | SettingsSection::Agents => unreachable!(),
         SettingsSection::Mcp => super::settings_mcp::build_mcp_section(state, t, layer),
         SettingsSection::Skills => super::settings_skills::build_skills_section(state, t, layer),
         SettingsSection::Daemon => build_daemon_section(state, t),

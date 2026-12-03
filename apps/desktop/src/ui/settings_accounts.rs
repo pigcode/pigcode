@@ -1,18 +1,23 @@
-//! Right-pane Account Pool view inside `Settings → Agent` (`cc-switch` + Orca inspired,
+//! Dedicated `Settings → 账号` Master-Detail page (`cc-switch` + Orca inspired,
 //! strictly adhering to `agents/desktop-settings-style.md` flat hairline language):
-//! - Header (`Claude 账号池` / `Codex 账号池`) + `+ 登录新账号` & `+ 添加供应商`.
-//! - Active OAuth login inline strip (`打开登录页` / `复制登录链接` / `user_code` / `取消`).
-//! - Inline flat `cc-switch` API Gateway editor with one-click provider preset templates.
-//! - Flat hairline account rows (click any row to hot-swap active default immediately).
+//! - Top page header (`账号`) + subtitle + trailing `刷新` pill button.
+//! - Left Master pane (`w(236.0)` + `0.5px` vertical hairline): `AI 系列` (`Claude 账号` / `Codex 账号`)
+//!   with official brand icon, active account label subtitle, and auth status dot.
+//! - Right Detail pane (independently scrollable):
+//!   - Header (`Claude 账号池` / `Codex 账号池`) + `+ 登录新账号` & `+ 添加供应商`.
+//!   - Active OAuth login inline strip (`打开登录页` / `复制登录链接` / `user_code` / `取消`).
+//!   - Flat hairline account rows (click any row to hot-swap active default immediately).
+//!   - Inline flat `cc-switch` API Gateway editor with one-click provider preset templates.
+//!   - Quiet cross-link footer (`前往 Agent 绑定实例 →`).
 
 use pigcode_protocol::{
     AccountAuthState, AccountFamily, AccountSignInPhase, AccountSignInStatusResult,
     AgentAccountKind, AgentAccountSummary,
 };
-use rune::{Color, El, Tx, col, el, hairline, icon, row, text};
+use rune::{Color, El, ScrollSpec, Tx, col, el, hairline, icon, row, text};
 
 use crate::host_bridge::open_external_https_url;
-use crate::state::DesktopState;
+use crate::state::{DesktopState, SettingsSection};
 use crate::ui::icons;
 use crate::ui::settings::{
     build_inline_choice_pill, instant_interactive, pill_primary_btn, pill_secondary_btn,
@@ -20,6 +25,251 @@ use crate::ui::settings::{
     settings_secure_field_input, status_dot_label,
 };
 use crate::ui::theme::PigcodeTheme;
+
+pub fn build_accounts_section(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<El>) -> El {
+    let selected_family = state.settings.selected_account_family;
+
+    let left_pane = build_accounts_master_pane(state, selected_family, t);
+    let right_content = build_account_pool_pane(state, selected_family, t);
+
+    let agent_link_footer = col()
+        .w_full()
+        .pt(8.0)
+        .child(hairline(t.hairline).w_full())
+        .child(
+            row()
+                .w_full()
+                .py(12.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text("需要为特定 Agent 实例固定绑定某一个账号？")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(quiet_text_btn(
+                    "accounts-goto-agents",
+                    "前往 Agent 绑定实例 →",
+                    t.text_secondary,
+                    t,
+                    |s| s.open_settings(SettingsSection::Agents),
+                )),
+        );
+
+    let right_pane = col()
+        .key("settings-accounts-detail-scroll")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .pl(24.0)
+        .pr(6.0)
+        .pt(14.0)
+        .pb(32.0)
+        .gap(12.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(right_content)
+        .child(agent_link_footer);
+
+    let body = row()
+        .key("settings-accounts-master-detail")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(left_pane)
+        .child(el().w(0.5).h_full().fill(t.hairline).a11y_hidden())
+        .child(right_pane);
+
+    let top_header = row()
+        .w_full()
+        .pb(14.0)
+        .center_y()
+        .gap(12.0)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(text("账号").font(t.ty_page_title).color(t.text_primary))
+                .child(
+                    text(
+                        "管理当前主机上各 AI 系列的 OAuth 登录态与第三方兼容 API 供应商，点击行即可热切换默认账号",
+                    )
+                    .font(t.ty_caption)
+                    .color(t.text_secondary),
+                ),
+        )
+        .child(pill_secondary_btn(
+            "settings-accounts-refresh",
+            "刷新",
+            Some(&icons::REFRESH),
+            false,
+            t,
+            |s| s.refresh_account_pool(),
+        ));
+
+    col()
+        .key("settings-accounts-page")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(top_header)
+        .child(hairline(t.hairline).w_full())
+        .child(body)
+}
+
+fn build_accounts_master_pane(
+    state: &DesktopState,
+    selected_family: AccountFamily,
+    t: &PigcodeTheme,
+) -> El {
+    let claude_row = build_family_master_row(
+        state,
+        AccountFamily::Claude,
+        "Claude 账号",
+        "claude",
+        "claude",
+        "Claude Code",
+        selected_family == AccountFamily::Claude,
+        t,
+    );
+    let codex_row = build_family_master_row(
+        state,
+        AccountFamily::Codex,
+        "Codex 账号",
+        "acp",
+        "codex",
+        "Codex",
+        selected_family == AccountFamily::Codex,
+        t,
+    );
+
+    col()
+        .key("settings-accounts-master-pane")
+        .w(236.0)
+        .h_full()
+        .min_h(0.0)
+        .pr(12.0)
+        .pt(12.0)
+        .gap(2.0)
+        .child(
+            el().px(8.0)
+                .pb(4.0)
+                .child(text("AI 系列").font(t.ty_small).color(t.text_muted)),
+        )
+        .child(claude_row)
+        .child(codex_row)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_family_master_row(
+    state: &DesktopState,
+    family: AccountFamily,
+    label: &'static str,
+    brand_agent_id: &'static str,
+    brand_inst_id: &'static str,
+    brand_name: &'static str,
+    selected: bool,
+    t: &PigcodeTheme,
+) -> El {
+    let fam_state = state.settings.account_pool.families.get(&family);
+    let saved_count = fam_state.map_or(0, |f| f.accounts.len());
+    let active_acct = fam_state.and_then(|f| {
+        f.active_account_id
+            .as_deref()
+            .and_then(|aid| f.accounts.iter().find(|a| a.id == aid))
+    });
+    let active_summary = active_acct
+        .map(|a| a.label.clone())
+        .unwrap_or_else(|| "系统默认".into());
+    let active_auth_state = active_acct
+        .map(|a| a.auth_state)
+        .or_else(|| fam_state.map(|f| f.system_default.auth_state))
+        .unwrap_or(AccountAuthState::Unknown);
+    let (auth_dot, _) = auth_state_indicator(active_auth_state, t);
+
+    let key = match family {
+        AccountFamily::Claude => "accounts-master-claude",
+        AccountFamily::Codex => "accounts-master-codex",
+    };
+
+    let mut r = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .cursor(t.interactive_cursor())
+        .w_full()
+        .min_h(44.0)
+        .px(8.0)
+        .py(6.0)
+        .gap(9.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if selected {
+            t.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(move |s: &mut DesktopState| {
+            s.select_account_family(family);
+        })
+        .child(icons::agent_brand_icon(
+            brand_agent_id,
+            Some(brand_inst_id),
+            brand_name,
+            16.0,
+            t,
+        ))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(label)
+                        .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                        .color(t.text_primary)
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .child(el().size(5.5, 5.5).radius(3.0).fill(auth_dot).a11y_hidden())
+                        .child(
+                            text(active_summary)
+                                .font(t.ty_small)
+                                .color(t.text_muted)
+                                .truncate(),
+                        ),
+                ),
+        )
+        .child(
+            el().px(6.0)
+                .py(1.0)
+                .radius(5.0)
+                .fill(if selected { t.content_bg } else { t.field_bg })
+                .child(
+                    text(format!("{}", 1 + saved_count))
+                        .font(t.ty_small)
+                        .color(t.text_secondary),
+                ),
+        );
+    if !selected {
+        r = r.hover(t.hover).press(t.selected);
+    }
+    instant_interactive(r)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClaudeGatewayPreset {

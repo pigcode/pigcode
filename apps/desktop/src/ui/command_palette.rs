@@ -22,6 +22,7 @@ pub enum PaletteAction {
     OpenDiff,
     ToggleTerminal,
     OpenSettings,
+    OpenAccounts,
     OpenMcp,
     OpenSkills,
     OpenHosts,
@@ -149,6 +150,13 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
                 PaletteAction::ToggleTerminal,
             ),
             (
+                "管理 AI 账号",
+                "管理 Claude / Codex 账号池、OAuth 登录与第三方 API 供应商",
+                "",
+                &icons::USER_ACCOUNT,
+                PaletteAction::OpenAccounts,
+            ),
+            (
                 "打开 Agent 设置",
                 "管理本机与远程主机上的代码 Agent 与模型",
                 if cfg!(target_os = "macos") {
@@ -223,6 +231,7 @@ pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut 
             state.toggle_terminal_drawer();
         }
         PaletteAction::OpenSettings => state.open_settings(SettingsSection::Agents),
+        PaletteAction::OpenAccounts => state.open_settings(SettingsSection::Accounts),
         PaletteAction::OpenMcp => state.open_settings(SettingsSection::Mcp),
         PaletteAction::OpenSkills => state.open_settings(SettingsSection::Skills),
         PaletteAction::OpenHosts => state.open_settings(SettingsSection::RemoteHosts),

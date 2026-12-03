@@ -18,6 +18,7 @@
 pub mod catalog;
 pub mod connection;
 pub mod extensions;
+pub mod model_discovery;
 pub mod permissions;
 pub mod probe;
 pub mod session;
@@ -49,6 +50,12 @@ pub use extensions::{
     AcpExtensionContext, AcpExtensionError, AcpExtensionHandler, AcpExtensionNotificationOutcome,
     AcpExtensionRegistry, AcpExtensionRequestOutcome, AcpExtensionSessionMeta, ThreadEventEmitter,
 };
+pub use model_discovery::{
+    ACP_SESSION_DISCOVERY_INIT_TIMEOUT, ACP_SESSION_DISCOVERY_TOTAL_TIMEOUT,
+    AGY_CLI_MODELS_TIMEOUT, CliModelFastPath, OPENCODE_CLI_MODELS_TIMEOUT, classify_cli_fast_path,
+    compute_launch_model_fingerprint, discover_acp_models, discover_models_via_acp_session,
+    parse_agy_models_output, parse_opencode_models_output,
+};
 pub use permissions::{
     ACP_INTERACTION_PREFIX, AcpMcpBuildOutcome, AcpPermissionOption, AcpPermissionRequest,
     AcpPermissionToolCall, AcpSessionGrants, build_acp_mcp_servers,
@@ -62,7 +69,7 @@ pub use probe::{
 pub use session::{
     ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpAuthMethod, AcpInitializeInfo, AcpMetadataCache,
     AcpSession, AcpTimeouts, DEFAULT_CANCEL_TIMEOUT, DEFAULT_CLOSE_TIMEOUT,
-    build_acp_prompt_blocks,
+    MODEL_CACHE_NEGATIVE_TTL, MODEL_CACHE_POSITIVE_TTL, build_acp_prompt_blocks,
 };
 pub use turn::{
     AcpConfigOption, AcpConfigOptionChoice, AcpModeDescriptor, NormalizedUpdate, TurnNormalizer,
@@ -153,6 +160,12 @@ impl AcpAdapter {
     #[must_use]
     pub fn timeouts(&self) -> &AcpTimeouts {
         &self.config.timeouts
+    }
+
+    /// Returns the shared [`AcpMetadataCache`] used for live model & command caching.
+    #[must_use]
+    pub fn metadata_cache(&self) -> &AcpMetadataCache {
+        &self.metadata_cache
     }
 
     /// Returns the number of currently tracked live ACP sessions.
@@ -319,13 +332,48 @@ impl AgentAdapter for AcpAdapter {
     ) -> BoxFuture<'a, Result<Vec<AgentModelOption>, AgentError>> {
         let key = self.continuation_key(config);
         Box::pin(async move {
-            let cached = self.metadata_cache.models(&key);
-            if !cached.is_empty() {
-                return Ok(cached);
-            }
             let custom = AcpCustomConfig::from_extra(&config.extra)?;
-            Ok(custom.models)
+            let Ok(launch) = resolve_acp_launch(config) else {
+                return Ok(custom.models);
+            };
+            let fingerprint =
+                compute_launch_model_fingerprint(&launch, config.account_fingerprint.as_deref());
+
+            // 1. Fresh cache hit (5m positive / 60s negative, validated against launch+account fp).
+            if let Some(cached) = self.metadata_cache.lookup_fresh_models(&key, &fingerprint) {
+                if !cached.is_empty() {
+                    return Ok(cached);
+                }
+                // Fresh negative cache hit: return static custom.models (if any) without re-probing.
+                return Ok(custom.models);
+            }
+
+            // 2. Explicit static `custom.models` short-circuit when no fresher live cache exists.
+            if !custom.models.is_empty() {
+                return Ok(custom.models);
+            }
+
+            // 3. Live discovery (CLI fast-path for `opencode` / `agy`, or ephemeral ACP session).
+            let discovered = discover_acp_models(&launch, config.profile_dir.as_deref()).await;
+            let ttl = if discovered.is_empty() {
+                MODEL_CACHE_NEGATIVE_TTL
+            } else {
+                MODEL_CACHE_POSITIVE_TTL
+            };
+            self.metadata_cache
+                .store_discovered_models(&key, fingerprint, discovered.clone(), ttl);
+            Ok(discovered)
         })
+    }
+
+    fn invalidate_model_cache(&self, config: Option<&AgentLaunchConfig>) {
+        match config {
+            Some(cfg) => {
+                let key = self.continuation_key(cfg);
+                self.metadata_cache.invalidate_models(&key);
+            }
+            None => self.metadata_cache.invalidate_all(),
+        }
     }
 
     fn list_commands<'a>(
@@ -350,12 +398,22 @@ impl AgentAdapter for AcpAdapter {
         Box::pin(async move {
             let launch = resolve_acp_launch(&request.launch_config)?;
             let continuation_key = self.continuation_key(&request.launch_config);
+            let model_config_fingerprint = compute_launch_model_fingerprint(
+                &launch,
+                request.launch_config.account_fingerprint.as_deref(),
+            );
 
-            if self.metadata_cache.models(&continuation_key).is_empty()
+            if self
+                .metadata_cache
+                .lookup_fresh_models(&continuation_key, &model_config_fingerprint)
+                .is_none()
                 && !launch.static_models.is_empty()
             {
-                self.metadata_cache
-                    .update_models(&continuation_key, launch.static_models.clone());
+                self.metadata_cache.update_models_for_fingerprint(
+                    &continuation_key,
+                    model_config_fingerprint.clone(),
+                    launch.static_models.clone(),
+                );
             }
             if self.metadata_cache.commands(&continuation_key).is_empty()
                 && !launch.static_commands.is_empty()
@@ -410,6 +468,7 @@ impl AgentAdapter for AcpAdapter {
             let session = AcpSession::establish(session::EstablishSessionParams {
                 agent_id: self.id(),
                 continuation_key,
+                model_config_fingerprint,
                 cwd: request.cwd,
                 resume_native_session_id: request.resume_native_session_id,
                 fork_session: request.fork_session,

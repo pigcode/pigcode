@@ -1118,3 +1118,214 @@ exit 0
     scheduler.shutdown().await;
     storage.shutdown().await.expect("shutdown db");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_list_and_mobile_draft_options_discover_models_for_opencode_and_antigravity_presets()
+{
+    let fixture = Rfc06Fixture::new(None).await;
+
+    // Mock `opencode` supporting `opencode models` (2.x plain + MiMo window suffix) and `opencode acp`.
+    let opencode_refresh_marker = fixture._temp_dir.path().join("opencode-v2.marker");
+    let opencode_bin = fixture.bin_dir.join("opencode");
+    write_executable(
+        &opencode_bin,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+  if [ -f "{}" ]; then
+    echo "anthropic/claude-opus-4-6"
+    echo "opencode/big-pickle"
+    exit 0
+  fi
+  echo "anthropic/claude-sonnet-4-5"
+  echo "xiaomi/mimo-v2-flash — window 128k"
+  echo "opencode/big-pickle"
+  exit 0
+fi
+if [ "$1" = "--version" ]; then
+  echo "opencode 2.4.1"
+  exit 0
+fi
+if [ "$1" = "acp" ]; then
+  IFS= read -r line
+  printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"opencode","version":"2.4.1"}},"agentCapabilities":{{"sessionCapabilities":{{"delete":{{}}}}}}}}}}\n'
+  exit 0
+fi
+exit 0
+"#,
+            opencode_refresh_marker.display()
+        ),
+    );
+
+    // Mock `agy` supporting `agy models` (banner + 2-column TSV).
+    let agy_bin = fixture.bin_dir.join("agy");
+    write_executable(
+        &agy_bin,
+        r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+  echo "Fetching available models..."
+  printf "gemini-2.5-pro\tGemini 2.5 Pro\n"
+  printf "claude-sonnet-4-5\tClaude Sonnet 4.5 (Thinking)\n"
+  exit 0
+fi
+if [ "$1" = "--version" ]; then
+  echo "agy 1.5.23"
+  exit 0
+fi
+exit 0
+"#,
+    );
+
+    // 1. Desktop `agent.list` concurrently discovers models & default_model_id for both presets.
+    let listed: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    let oc = listed
+        .instances
+        .iter()
+        .find(|i| i.id == "opencode-acp")
+        .expect("opencode-acp should be auto-discovered");
+    assert_eq!(oc.origin, Some(AgentInstanceOrigin::AutoDiscovered));
+    let oc_ids: Vec<&str> = oc.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        oc_ids,
+        vec![
+            "anthropic/claude-sonnet-4-5",
+            "xiaomi/mimo-v2-flash",
+            "opencode/big-pickle",
+        ]
+    );
+    assert_eq!(
+        oc.default_model_id.as_deref(),
+        Some("anthropic/claude-sonnet-4-5")
+    );
+    assert_eq!(oc.models[1].context_window, Some(128_000));
+
+    let agy = listed
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity-acp")
+        .expect("antigravity-acp should be auto-discovered");
+    assert_eq!(agy.origin, Some(AgentInstanceOrigin::AutoDiscovered));
+    assert_eq!(agy.display_name, "Antigravity (ACP)");
+    let agy_ids: Vec<&str> = agy.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(agy_ids, vec!["gemini-2.5-pro", "claude-sonnet-4-5"]);
+    assert_eq!(agy.models[0].display_name, "Gemini 2.5 Pro");
+    assert_eq!(agy.default_model_id.as_deref(), Some("gemini-2.5-pro"));
+
+    // 2. Verify Mobile instance sync + `thread.draftOptions` also exposes discovered models for
+    //    both auto-discovered presets with zero host binary path leakage.
+    let master_key = MasterKey::from_bytes([0x42; 32]);
+    let isolated_path = OsString::from(fixture.bin_dir.as_os_str());
+    let account_manager = AccountManager::with_scan_roots(
+        fixture.profile_path.clone(),
+        fixture.settings_store.clone(),
+        master_key.clone(),
+        ProcessTreeRegistry::new(&fixture.profile_path),
+        Some(isolated_path.clone()),
+        AccountScanRoots {
+            claude_native_dir: Some(fixture._temp_dir.path().join("empty-claude")),
+            codex_native_dir: Some(fixture._temp_dir.path().join("empty-codex")),
+            claude_cli_override: None,
+            codex_cli_override: None,
+        },
+    );
+    let sync_cfg = InstanceSyncConfig {
+        settings_store: fixture.settings_store.clone(),
+        secret_store: AgentSecretStore::in_profile_dir(&fixture.profile_path, master_key.clone()),
+        capability_secret_store: CapabilitySecretStore::in_profile_dir(
+            &fixture.profile_path,
+            master_key,
+        ),
+        profile_dir: fixture.profile_path.clone(),
+        effective_path: Some(isolated_path),
+        account_manager: Some(account_manager),
+    };
+    let mobile = MobileRpcDispatcher::new(
+        fixture.storage.clone(),
+        fixture.scheduler.clone(),
+        Arc::clone(fixture.transport.device_store()),
+        MobileRpcConfig {
+            runtime_name: "rfc06-mobile-discover".to_owned(),
+            instances: load_mobile_agent_instances(&sync_cfg),
+            ..MobileRpcConfig::default()
+        },
+    );
+    let peer = AuthenticatedPeer {
+        connection_id: Uuid::new_v4(),
+        device_id: DeviceId("mob-discover-1".to_owned()),
+        device_name: "Test Phone".to_owned(),
+        role: DeviceRole::Mobile,
+        platform: DevicePlatform::Ios,
+        channel: TransportChannel::Relay,
+        protocol_version: pigcode_protocol::PROTOCOL_VERSION,
+        capabilities: vec!["status".to_owned()],
+    };
+    let draft_reply = mobile
+        .dispatch(
+            &peer,
+            RpcRequest::new("draft-discover", shared::THREAD_DRAFT_OPTIONS, None),
+        )
+        .await;
+    let draft_raw = serde_json::to_string(&draft_reply).expect("serialize mobile draftOptions");
+    assert!(
+        !draft_raw.contains(&fixture.bin_dir.to_string_lossy().to_string()),
+        "Mobile draftOptions must never leak host bin_dir path: {draft_raw}"
+    );
+    let draft: ThreadDraftOptionsResult = match draft_reply {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("decode draftOptions"),
+        other => panic!("expected Success for mobile draftOptions, got {other:?}"),
+    };
+    let mob_oc = draft
+        .instances
+        .iter()
+        .find(|i| i.id == "opencode-acp")
+        .expect("Mobile draftOptions should include opencode-acp");
+    assert_eq!(mob_oc.models.len(), 3);
+    assert!(mob_oc.config_summary.is_none());
+    let mob_agy = draft
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity-acp")
+        .expect("Mobile draftOptions should include antigravity-acp");
+    assert_eq!(mob_agy.models.len(), 2);
+    assert!(mob_agy.config_summary.is_none());
+
+    // 3. `agent.probe` on `opencode-acp` invalidates cached models and refreshes the cache!
+    fs::write(&opencode_refresh_marker, "1").expect("write refresh marker");
+    let probed: AgentProbeResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_PROBE,
+        Some(
+            serde_json::to_value(AgentProbeParams {
+                instance_id: Some("opencode-acp".to_owned()),
+                agent_id: None,
+                draft_config: None,
+            })
+            .expect("probe params"),
+        ),
+    )
+    .await;
+    assert!(
+        probed.probe.ok,
+        "opencode-acp probe should succeed: {:?}",
+        probed.probe
+    );
+
+    let after_probe: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    let oc_after = after_probe
+        .instances
+        .iter()
+        .find(|i| i.id == "opencode-acp")
+        .expect("opencode-acp after probe");
+    let oc_after_ids: Vec<&str> = oc_after.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        oc_after_ids,
+        vec!["anthropic/claude-opus-4-6", "opencode/big-pickle"],
+        "agent.probe must invalidate stale model cache and refresh live models"
+    );
+
+    mobile.shutdown().await;
+    fixture.shutdown().await;
+}

@@ -194,6 +194,15 @@ pub fn builtin_acp_presets() -> Vec<AcpAgentPreset> {
             live_only_default: false,
         },
         AcpAgentPreset {
+            id: "antigravity-acp".to_owned(),
+            display_name: "Antigravity (ACP)".to_owned(),
+            binary_candidates: vec!["agy".to_owned()],
+            default_args: vec!["acp".to_owned()],
+            auth_method_id: None,
+            api_key_env: None,
+            live_only_default: false,
+        },
+        AcpAgentPreset {
             id: "kiro-acp".to_owned(),
             display_name: "Kiro (ACP)".to_owned(),
             binary_candidates: vec!["kiro-cli".to_owned()],
@@ -213,8 +222,9 @@ pub fn find_acp_preset(id: &str) -> Option<AcpAgentPreset> {
         "claude-acp" | "claude-agent-acp" => "claude-acp",
         "codex-acp" | "codex" => "codex-acp",
         "gemini-acp" | "gemini" => "gemini-acp",
-        "opencode-acp" | "opencode" => "opencode-acp",
+        "opencode-acp" | "opencode" | "opencode-v2" => "opencode-acp",
         "goose-acp" | "goose" => "goose-acp",
+        "antigravity-acp" | "antigravity" | "google-antigravity" | "agy" => "antigravity-acp",
         "kiro-acp" | "kiro" => "kiro-acp",
         other => other,
     };

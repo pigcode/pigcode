@@ -4413,6 +4413,7 @@ impl DesktopState {
             return;
         }
         match section {
+            SettingsSection::Accounts => self.refresh_account_pool(),
             SettingsSection::Mcp => self.refresh_settings_mcp(),
             SettingsSection::Skills => self.refresh_settings_skills(),
             SettingsSection::Agents => {
@@ -5963,24 +5964,31 @@ impl DesktopState {
         });
     }
 
+    /// Switches the active AI provider family inside `Settings → 账号`.
+    pub fn select_account_family(&mut self, family: AccountFamily) {
+        self.settings.account_pool.rename_draft = None;
+        self.settings.account_pool.pending_delete_account_id = None;
+        if self.settings.account_pool.api_gateway_draft.open
+            && self.settings.account_pool.api_gateway_draft.family != family
+        {
+            self.settings.account_pool.api_gateway_draft.open = false;
+            self.settings.account_pool.api_gateway_draft.error = None;
+        }
+        self.settings.selected_account_family = family;
+        if self.live_mode
+            && self.settings.account_pool.families.is_empty()
+            && !self.settings.account_pool.loading
+        {
+            self.refresh_account_pool();
+        }
+    }
+
     /// Switches the active right-pane mode inside Settings -> Agent Master-Detail layout.
     pub fn select_agent_pane(&mut self, selection: AgentPaneSelection) {
         self.settings.agent_binding_menu_open = false;
         self.settings.new_claude_draft.account_menu_open = false;
         self.settings.pending_confirm_delete_agent_id = None;
-        self.settings.account_pool.rename_draft = None;
-        self.settings.account_pool.pending_delete_account_id = None;
         match &selection {
-            AgentPaneSelection::AccountPool(fam) => {
-                if self.settings.account_pool.api_gateway_draft.open
-                    && self.settings.account_pool.api_gateway_draft.family != *fam
-                {
-                    self.settings.account_pool.api_gateway_draft.open = false;
-                }
-                if self.live_mode && self.settings.account_pool.families.is_empty() {
-                    self.refresh_account_pool();
-                }
-            }
             AgentPaneSelection::Agent(id) => {
                 if let Some(pos) = self.settings.agents.iter().position(|a| a.id == *id) {
                     self.settings.selected_agent_idx = pos;
@@ -6038,8 +6046,13 @@ impl DesktopState {
             .unwrap_or_default();
         let live_only = summary.as_ref().is_some_and(|s| s.live_only);
 
-        let keep_advanced = self.settings.agent_detail.instance_id == instance_id
-            && self.settings.agent_detail.advanced_open;
+        let same_agent = self.settings.agent_detail.instance_id == instance_id;
+        let keep_advanced = same_agent && self.settings.agent_detail.advanced_open;
+        let keep_filter = if same_agent {
+            self.settings.agent_detail.model_filter_edit.text.clone()
+        } else {
+            String::new()
+        };
         let mut draft = AgentDetailDraft {
             instance_id: agent.id.clone(),
             display_name_edit: rune::TextEdit::new(&agent.name),
@@ -6052,6 +6065,7 @@ impl DesktopState {
                 || !config_dir.is_empty()
                 || !auth_method.is_empty()
                 || live_only,
+            model_filter_edit: rune::TextEdit::new(&keep_filter),
             ..AgentDetailDraft::default()
         };
         let mut next_id = 1u64;

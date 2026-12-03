@@ -4,7 +4,7 @@
 pub mod desktop;
 pub mod mobile;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
@@ -25,14 +25,17 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::agents::acp::{builtin_acp_presets, find_acp_preset};
 use crate::agents::claude::CLAUDE_ADAPTER_ID;
 use crate::agents::{AgentLaunchConfig, RunScheduler};
-use crate::capabilities::{AccountManager, CapabilitySecretStore};
+use crate::capabilities::accounts::find_executable_in_path;
+use crate::capabilities::{AccountManager, CapabilitySecretStore, extract_installed_registry_info};
 use crate::crypto::AgentSecretStore;
 use crate::rpc::desktop::management::{
-    KEY_AGENT_INSTANCES, StoredAgentInstanceConfig, apply_instance_config_dir_env,
-    filter_default_model_placeholder, infer_account_family, is_builtin_default_claude_id,
-    is_legacy_bare_acp_placeholder,
+    KEY_AGENT_INSTANCES, KEY_DISMISSED_PRESETS, StoredAgentInstanceConfig,
+    apply_instance_config_dir_env, extract_preset_id, filter_default_model_placeholder,
+    infer_account_family, is_builtin_default_claude_id, is_legacy_bare_acp_placeholder,
+    registry_matches_preset, stored_record_from_preset,
 };
 use crate::settings::SettingsStore;
 use crate::transport::{AuthenticatedPeer, BoxFuture, PeerMessageSender, ReadySessionHandler};
@@ -74,29 +77,51 @@ pub struct InstanceSyncConfig {
 /// suitable for [`MobileRpcDispatcher`].
 #[must_use]
 pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstanceConfig> {
-    let stored: Vec<StoredAgentInstanceConfig> = match sync.settings_store.load() {
-        Ok(outcome) => match outcome.document.get_typed(KEY_AGENT_INSTANCES) {
-            Ok(Some(list)) => list,
-            Ok(None) => Vec::new(),
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "failed to decode settings.json[agents.instances] while syncing mobile Agent instances"
-                );
-                Vec::new()
-            }
-        },
+    let (stored, dismissed_presets): (Vec<StoredAgentInstanceConfig>, HashSet<String>) = match sync
+        .settings_store
+        .load()
+    {
+        Ok(outcome) => {
+            let list = match outcome.document.get_typed(KEY_AGENT_INSTANCES) {
+                Ok(Some(list)) => list,
+                Ok(None) => Vec::new(),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "failed to decode settings.json[agents.instances] while syncing mobile Agent instances"
+                    );
+                    Vec::new()
+                }
+            };
+            let dismissed = match outcome
+                .document
+                .get_typed::<Vec<String>>(KEY_DISMISSED_PRESETS)
+            {
+                Ok(Some(items)) => items.into_iter().collect(),
+                Ok(None) => HashSet::new(),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "failed to decode settings.json[agents.dismissedPresets] while syncing mobile Agent instances"
+                    );
+                    HashSet::new()
+                }
+            };
+            (list, dismissed)
+        }
         Err(err) => {
             warn!(
                 error = %err,
                 "failed to load settings.json while syncing mobile Agent instances"
             );
-            Vec::new()
+            (Vec::new(), HashSet::new())
         }
     };
 
     let mut instances = Vec::with_capacity(stored.len().saturating_add(1));
     let mut has_default_claude = false;
+    let mut covered_preset_ids: HashSet<String> = HashSet::new();
+    let mut covered_registry_ids: HashSet<String> = HashSet::new();
 
     for entry in stored {
         // Ignore legacy bare `"acp"` placeholder records lacking a concrete command/preset.
@@ -105,6 +130,15 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
         }
         if is_builtin_default_claude_id(&entry.instance_id) && entry.agent_id == CLAUDE_ADAPTER_ID {
             has_default_claude = true;
+        }
+        if let Some(pid) = extract_preset_id(&entry.extra) {
+            covered_preset_ids.insert(pid);
+        }
+        if find_acp_preset(&entry.instance_id).is_some_and(|p| p.id == entry.instance_id) {
+            covered_preset_ids.insert(entry.instance_id.clone());
+        }
+        if let Some(info) = extract_installed_registry_info(&entry.instance_id, &entry.extra) {
+            covered_registry_ids.insert(info.registry_id);
         }
         if !entry.enabled {
             continue;
@@ -234,6 +268,65 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
                 },
             },
         );
+    }
+
+    // Include auto-discovered local runnable ACP presets (respecting `agents.dismissedPresets` and
+    // deduplicating against stored presets/registry entries) so Mobile `thread.draftOptions` and
+    // `thread.create` receive their live discovered models too.
+    if let Some(mgr) = sync.account_manager.as_ref() {
+        let search_path = sync
+            .effective_path
+            .clone()
+            .or_else(|| std::env::var_os("PATH"));
+        for preset in builtin_acp_presets() {
+            if dismissed_presets.contains(&preset.id)
+                || covered_preset_ids.contains(&preset.id)
+                || covered_registry_ids
+                    .iter()
+                    .any(|reg_id| registry_matches_preset(reg_id, &preset.id))
+            {
+                continue;
+            }
+            let found = preset.binary_candidates.iter().any(|candidate| {
+                find_executable_in_path(candidate, search_path.as_deref()).is_some()
+            });
+            if !found {
+                continue;
+            }
+
+            let transient = stored_record_from_preset(&preset);
+            let family = infer_account_family(
+                &transient.agent_id,
+                &transient.instance_id,
+                &transient.extra,
+            );
+            let mut env = BTreeMap::new();
+            let mut account_fingerprint = None;
+            if let Some(fam) = family
+                && let Ok(ctx) = mgr.resolve_runtime_context(fam, &transient.account_binding)
+            {
+                env.extend(ctx.env);
+                account_fingerprint = Some(ctx.account_fingerprint);
+            }
+
+            instances.push(AgentInstanceConfig {
+                id: transient.instance_id.clone(),
+                agent_id: transient.agent_id,
+                display_name: transient.display_name,
+                default_model_id: None,
+                launch_config: AgentLaunchConfig {
+                    instance_id: Some(transient.instance_id),
+                    binary_path: transient.binary_path,
+                    launch_args: transient.launch_args,
+                    env,
+                    api_key: None,
+                    effective_path: sync.effective_path.clone(),
+                    profile_dir: Some(sync.profile_dir.clone()),
+                    account_fingerprint,
+                    extra: transient.extra,
+                },
+            });
+        }
     }
 
     instances

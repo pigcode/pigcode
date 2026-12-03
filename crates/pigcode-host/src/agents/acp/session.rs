@@ -97,6 +97,12 @@ pub struct AcpAuthMethod {
     pub description: Option<String>,
 }
 
+/// Default positive cache TTL for discovered ACP model lists (`5 min`, RFC 06 v3.1).
+pub const MODEL_CACHE_POSITIVE_TTL: Duration = Duration::from_secs(300);
+
+/// Default negative cache TTL for empty/failed ACP model discovery (`60s`, RFC 06 v3.1).
+pub const MODEL_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(60);
+
 /// Capabilities reported by an ACP Agent in `initialize`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AcpAgentCapabilities {
@@ -104,6 +110,7 @@ pub struct AcpAgentCapabilities {
     pub resume_session: bool,
     pub fork_session: bool,
     pub close_session: bool,
+    pub delete_session: bool,
     pub mcp_http: bool,
     pub mcp_sse: bool,
     pub prompt_image: bool,
@@ -119,15 +126,25 @@ pub struct AcpInitializeInfo {
     pub agent_version: Option<String>,
 }
 
-/// Shared metadata cache updated whenever an ACP session discovers models or slash commands.
+/// Shared metadata cache updated whenever an ACP session or live model discovery resolves models
+/// or slash commands. Enforces launch/account config-fingerprint validation and positive/negative
+/// TTL expiration (5 min for non-empty model lists, 60s for empty/failed probes).
 #[derive(Debug, Clone, Default)]
 pub struct AcpMetadataCache {
     entries: Arc<Mutex<HashMap<String, CachedAgentMetadata>>>,
 }
 
+#[derive(Debug, Clone)]
+struct CachedModelsEntry {
+    models: Vec<AgentModelOption>,
+    config_fingerprint: Option<String>,
+    fetched_at: Instant,
+    ttl: Duration,
+}
+
 #[derive(Debug, Clone, Default)]
 struct CachedAgentMetadata {
-    models: Vec<AgentModelOption>,
+    models_entry: Option<CachedModelsEntry>,
     commands: Vec<AgentSlashCommand>,
 }
 
@@ -138,7 +155,7 @@ impl AcpMetadataCache {
         Self::default()
     }
 
-    /// Updates cached models for `continuation_key`.
+    /// Updates cached models for `continuation_key` from a live ACP session (5-minute positive TTL).
     pub fn update_models(&self, continuation_key: &str, models: Vec<AgentModelOption>) {
         if models.is_empty() {
             return;
@@ -147,7 +164,97 @@ impl AcpMetadataCache {
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.entry(continuation_key.to_owned()).or_default().models = models;
+        let entry = guard.entry(continuation_key.to_owned()).or_default();
+        entry.models_entry = Some(CachedModelsEntry {
+            models,
+            config_fingerprint: None,
+            fetched_at: Instant::now(),
+            ttl: MODEL_CACHE_POSITIVE_TTL,
+        });
+    }
+
+    /// Updates cached models for `continuation_key` scoped to an explicit `config_fingerprint`.
+    pub fn update_models_for_fingerprint(
+        &self,
+        continuation_key: &str,
+        config_fingerprint: String,
+        models: Vec<AgentModelOption>,
+    ) {
+        if models.is_empty() {
+            return;
+        }
+        self.store_discovered_models(
+            continuation_key,
+            config_fingerprint,
+            models,
+            MODEL_CACHE_POSITIVE_TTL,
+        );
+    }
+
+    /// Stores a positive (non-empty) or negative (empty) model discovery result with an explicit
+    /// `config_fingerprint` and `ttl`.
+    pub fn store_discovered_models(
+        &self,
+        continuation_key: &str,
+        config_fingerprint: String,
+        models: Vec<AgentModelOption>,
+        ttl: Duration,
+    ) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(continuation_key.to_owned())
+            .or_default()
+            .models_entry = Some(CachedModelsEntry {
+            models,
+            config_fingerprint: Some(config_fingerprint),
+            fetched_at: Instant::now(),
+            ttl,
+        });
+    }
+
+    /// Looks up cached models for `continuation_key` if the entry is still within its TTL and
+    /// matches `config_fingerprint` exactly. Returns `Some(vec![])` on a fresh negative cache hit.
+    #[must_use]
+    pub fn lookup_fresh_models(
+        &self,
+        continuation_key: &str,
+        config_fingerprint: &str,
+    ) -> Option<Vec<AgentModelOption>> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.get(continuation_key)?.models_entry.as_ref()?;
+        if entry.fetched_at.elapsed() >= entry.ttl {
+            return None;
+        }
+        (entry.config_fingerprint.as_deref() == Some(config_fingerprint))
+            .then(|| entry.models.clone())
+    }
+
+    /// Invalidates cached models for `continuation_key`.
+    pub fn invalidate_models(&self, continuation_key: &str) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get_mut(continuation_key) {
+            entry.models_entry = None;
+        }
+    }
+
+    /// Invalidates cached models across all continuation keys.
+    pub fn invalidate_all(&self) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in guard.values_mut() {
+            entry.models_entry = None;
+        }
     }
 
     /// Updates cached slash commands for `continuation_key`.
@@ -162,7 +269,7 @@ impl AcpMetadataCache {
             .commands = commands;
     }
 
-    /// Returns cached models for `continuation_key`, if any.
+    /// Returns fresh cached models for `continuation_key`, if any.
     #[must_use]
     pub fn models(&self, continuation_key: &str) -> Vec<AgentModelOption> {
         let guard = self
@@ -171,7 +278,9 @@ impl AcpMetadataCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .get(continuation_key)
-            .map(|e| e.models.clone())
+            .and_then(|e| e.models_entry.as_ref())
+            .filter(|m| m.fetched_at.elapsed() < m.ttl)
+            .map(|m| m.models.clone())
             .unwrap_or_default()
     }
 
@@ -209,6 +318,7 @@ struct SessionMutableState {
 
 struct SessionRouter {
     continuation_key: String,
+    model_config_fingerprint: String,
     metadata_cache: AcpMetadataCache,
     extension_registry: Arc<AcpExtensionRegistry>,
     session_meta: Mutex<AcpExtensionSessionMeta>,
@@ -218,12 +328,14 @@ struct SessionRouter {
 impl SessionRouter {
     fn new(
         continuation_key: String,
+        model_config_fingerprint: String,
         metadata_cache: AcpMetadataCache,
         extension_registry: Arc<AcpExtensionRegistry>,
         session_meta: AcpExtensionSessionMeta,
     ) -> Self {
         Self {
             continuation_key,
+            model_config_fingerprint,
             metadata_cache,
             extension_registry,
             session_meta: Mutex::new(session_meta),
@@ -282,8 +394,11 @@ impl SessionRouter {
                 .update_commands(&self.continuation_key, cmds);
         }
         if let Some(mdls) = models {
-            self.metadata_cache
-                .update_models(&self.continuation_key, mdls);
+            self.metadata_cache.update_models_for_fingerprint(
+                &self.continuation_key,
+                self.model_config_fingerprint.clone(),
+                mdls,
+            );
         }
         if config_options.is_some() || current_mode_id.is_some() {
             let mut guard = self
@@ -428,6 +543,7 @@ impl SessionRouter {
 pub struct EstablishSessionParams<'a> {
     pub agent_id: &'a str,
     pub continuation_key: String,
+    pub model_config_fingerprint: String,
     pub cwd: PathBuf,
     pub resume_native_session_id: Option<String>,
     pub fork_session: bool,
@@ -483,6 +599,7 @@ impl AcpSession {
         };
         let router = Arc::new(SessionRouter::new(
             params.continuation_key.clone(),
+            params.model_config_fingerprint.clone(),
             params.metadata_cache.clone(),
             Arc::clone(&params.extension_registry),
             initial_meta,
@@ -799,9 +916,11 @@ impl AcpSession {
             }
         }
         if !discovered_models.is_empty() {
-            params
-                .metadata_cache
-                .update_models(&params.continuation_key, discovered_models);
+            params.metadata_cache.update_models_for_fingerprint(
+                &params.continuation_key,
+                params.model_config_fingerprint,
+                discovered_models,
+            );
         }
 
         router.update_session_meta(
@@ -1751,7 +1870,7 @@ fn remaining_timeout(deadline: Instant, method: &str) -> Result<Duration, AgentE
     Ok(deadline.saturating_duration_since(now))
 }
 
-fn parse_initialize_result(result: &Value) -> AcpInitializeInfo {
+pub(crate) fn parse_initialize_result(result: &Value) -> AcpInitializeInfo {
     let protocol_version = result
         .get("protocolVersion")
         .and_then(Value::as_u64)
@@ -1781,6 +1900,11 @@ fn parse_initialize_result(result: &Value) -> AcpInitializeInfo {
         close_session: has_capability_flag(session_caps.get("close"))
             || caps_val
                 .get("closeSession")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        delete_session: has_capability_flag(session_caps.get("delete"))
+            || caps_val
+                .get("deleteSession")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         mcp_http: mcp_caps

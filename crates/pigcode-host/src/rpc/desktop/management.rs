@@ -1,10 +1,13 @@
 //! Desktop host, relay, pairing, device, and Agent management RPC handlers.
 
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use futures_util::future::join_all;
 use pigcode_protocol::PROTOCOL_VERSION;
 use pigcode_protocol::domain::{
     AccountFamily, AcpProbeCapabilities, AcpProbeResult, AgentAccountBinding, AgentConfigSummary,
@@ -652,6 +655,7 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
     };
 
     let (launch_cfg, acct_ctx) = build_launch_config_with_account(inner, &stored)?;
+    adapter.invalidate_model_cache(Some(&launch_cfg));
     let option =
         build_probed_stored_option_inner(inner, adapter.as_ref(), &stored, &launch_cfg, acct_ctx)
             .await;
@@ -883,6 +887,7 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let is_draft_probe = parsed.draft_config.is_some();
     let (target_agent_id, launch_cfg) = if let Some(draft_val) = parsed.draft_config {
         let Some(draft_map) = draft_val.as_object() else {
             return Err(RpcError::new(
@@ -1100,7 +1105,30 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
     let probe = if target_agent_id == CLAUDE_ADAPTER_ID {
         probe_claude_instance(inner, &launch_cfg).await
     } else {
-        probe_acp_launch(&launch_cfg, None, None).await
+        let acp_adapter = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID);
+        if !is_draft_probe && let Some(ref adapter) = acp_adapter {
+            adapter.invalidate_model_cache(Some(&launch_cfg));
+        }
+        let res = probe_acp_launch(&launch_cfg, None, None).await;
+        if !is_draft_probe
+            && res.ok
+            && let Some(ref adapter) = acp_adapter
+        {
+            if let Err(err) = adapter.list_models(&launch_cfg).await {
+                warn!(
+                    instance_id = ?requested_instance_id,
+                    error = %err,
+                    "ACP model discovery refresh after agent.probe failed"
+                );
+            }
+            if requested_instance_id.is_some() {
+                inner.emit_host_event(HostEvent::CapabilitiesChanged {
+                    kind: CapabilityChangeKind::Agents,
+                    project_id: None,
+                });
+            }
+        }
+        res
     };
 
     encode_result(&AgentProbeResult {
@@ -1361,6 +1389,8 @@ pub(crate) async fn collect_agent_instances(
     let mut covered_preset_ids: HashSet<String> = HashSet::new();
     let mut covered_registry_ids: HashSet<String> = HashSet::new();
     let mut results = Vec::new();
+    let mut pending_probes: Vec<Pin<Box<dyn Future<Output = AgentInstanceOption> + Send + '_>>> =
+        Vec::new();
 
     for entry in stored {
         // Ignore legacy bare `instance_id == "acp"` placeholders without any launch spec.
@@ -1409,15 +1439,10 @@ pub(crate) async fn collect_agent_instances(
                 continue;
             }
         };
-        let option = build_probed_stored_option_inner(
-            inner,
-            adapter.as_ref(),
-            &entry,
-            &launch_cfg,
-            acct_ctx,
-        )
-        .await;
-        results.push(option);
+        pending_probes.push(Box::pin(async move {
+            build_probed_stored_option_inner(inner, adapter.as_ref(), &entry, &launch_cfg, acct_ctx)
+                .await
+        }));
     }
 
     // Synthesize built-in native default slots (NEVER for generic `ACP_ADAPTER_ID`).
@@ -1438,30 +1463,32 @@ pub(crate) async fn collect_agent_instances(
                 )
                 .ok();
             let launch_cfg = default_claude_launch_config(inner, acct_ctx.as_ref());
-            let (mut option, detection) = probe_adapter_option_with_detection(
-                adapter.as_ref(),
-                CLAUDE_ADAPTER_ID.to_owned(),
-                None,
-                None,
-                &launch_cfg,
-            )
-            .await;
-            option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
-            option.customized = false;
-            option.account_family = Some(AccountFamily::Claude);
-            option.account_binding = AgentAccountBinding::FollowActive {};
-            if let Some(ref ctx) = acct_ctx
-                && let Some(ref auth_sum) = ctx.auth_summary
-            {
-                option.auth_summary = Some(auth_sum.clone());
-            }
-            option.config_summary = Some(AgentConfigSummary {
-                resolved_binary_path: detection
-                    .binary_path
-                    .map(|p| p.to_string_lossy().into_owned()),
-                ..AgentConfigSummary::default()
-            });
-            results.push(option);
+            pending_probes.push(Box::pin(async move {
+                let (mut option, detection) = probe_adapter_option_with_detection(
+                    adapter.as_ref(),
+                    CLAUDE_ADAPTER_ID.to_owned(),
+                    None,
+                    None,
+                    &launch_cfg,
+                )
+                .await;
+                option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
+                option.customized = false;
+                option.account_family = Some(AccountFamily::Claude);
+                option.account_binding = AgentAccountBinding::FollowActive {};
+                if let Some(ref ctx) = acct_ctx
+                    && let Some(ref auth_sum) = ctx.auth_summary
+                {
+                    option.auth_summary = Some(auth_sum.clone());
+                }
+                option.config_summary = Some(AgentConfigSummary {
+                    resolved_binary_path: detection
+                        .binary_path
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    ..AgentConfigSummary::default()
+                });
+                option
+            }));
             continue;
         }
 
@@ -1469,25 +1496,28 @@ pub(crate) async fn collect_agent_instances(
             continue;
         }
         let launch_cfg = default_launch_config(inner, adapter.id());
-        let (mut option, detection) = probe_adapter_option_with_detection(
-            adapter.as_ref(),
-            adapter.id().to_owned(),
-            None,
-            None,
-            &launch_cfg,
-        )
-        .await;
-        option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
-        option.config_summary = Some(AgentConfigSummary {
-            resolved_binary_path: detection
-                .binary_path
-                .map(|p| p.to_string_lossy().into_owned()),
-            ..AgentConfigSummary::default()
-        });
-        results.push(option);
+        pending_probes.push(Box::pin(async move {
+            let (mut option, detection) = probe_adapter_option_with_detection(
+                adapter.as_ref(),
+                adapter.id().to_owned(),
+                None,
+                None,
+                &launch_cfg,
+            )
+            .await;
+            option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
+            option.config_summary = Some(AgentConfigSummary {
+                resolved_binary_path: detection
+                    .binary_path
+                    .map(|p| p.to_string_lossy().into_owned()),
+                ..AgentConfigSummary::default()
+            });
+            option
+        }));
     }
 
-    // Auto-discover installed local runnable ACP presets via fast `PATH` binary check
+    // Auto-discover installed local runnable ACP presets via fast `PATH` binary check and
+    // concurrently discover their selectable models via `acp_adapter.list_models(...)`
     // (only when the ACP adapter is registered on this host).
     if let Some(acp_adapter) = registry.get(ACP_ADAPTER_ID) {
         let search_path = inner
@@ -1512,53 +1542,72 @@ pub(crate) async fn collect_agent_instances(
                 continue;
             };
 
+            let transient = stored_record_from_preset(&preset);
+            let (launch_cfg, acct_ctx) = match build_launch_config_with_account(inner, &transient) {
+                Ok(pair) => pair,
+                Err(_) => (default_launch_config(inner, &preset.id), None),
+            };
             let account_family = infer_account_family_for_preset(&preset.id);
-            let auth_summary = account_family.and_then(|fam| {
-                inner
-                    .deps
-                    .account_manager
-                    .resolve_runtime_context(fam, &AgentAccountBinding::FollowActive {})
-                    .ok()
-                    .and_then(|ctx| ctx.auth_summary)
-            });
+            let auth_summary = acct_ctx.and_then(|ctx| ctx.auth_summary);
+            let acp_adapter = std::sync::Arc::clone(&acp_adapter);
 
-            results.push(AgentInstanceOption {
-                id: preset.id.clone(),
-                agent_id: ACP_ADAPTER_ID.to_owned(),
-                display_name: preset.display_name.clone(),
-                available: true,
-                enabled: true,
-                origin: Some(AgentInstanceOrigin::AutoDiscovered),
-                version: None,
-                status_message: Some("已自动发现本机 CLI".to_owned()),
-                auth_summary,
-                accent_color: None,
-                preset_id: Some(preset.id.clone()),
-                registry_id: None,
-                registry_version: None,
-                models: Vec::new(),
-                default_model_id: None,
-                custom_models: Vec::new(),
-                hidden_models: Vec::new(),
-                customized: false,
-                account_family,
-                account_binding: AgentAccountBinding::FollowActive {},
-                supported_permission_modes: acp_adapter.execution_modes(),
-                supports_plan_mode: acp_adapter.features().plan_mode,
-                config_summary: Some(AgentConfigSummary {
-                    command: preset.binary_candidates.first().cloned(),
-                    args: preset.default_args.clone(),
-                    env: BTreeMap::new(),
-                    secret_env_keys: Vec::new(),
-                    auth_method_id: preset.auth_method_id.clone(),
-                    live_only: preset.live_only_default,
-                    config_dir: None,
-                    has_api_key: false,
-                    resolved_binary_path: Some(found_path.to_string_lossy().into_owned()),
-                }),
-            });
+            pending_probes.push(Box::pin(async move {
+                let models = match acp_adapter.list_models(&launch_cfg).await {
+                    Ok(models) => models,
+                    Err(err) => {
+                        warn!(
+                            preset_id = %preset.id,
+                            error = %err,
+                            "auto-discovered ACP preset model discovery failed; returning empty model list"
+                        );
+                        Vec::new()
+                    }
+                };
+                let default_model_id = models
+                    .iter()
+                    .find(|m| !m.id.eq_ignore_ascii_case("default"))
+                    .map(|m| m.id.clone());
+
+                AgentInstanceOption {
+                    id: preset.id.clone(),
+                    agent_id: ACP_ADAPTER_ID.to_owned(),
+                    display_name: preset.display_name.clone(),
+                    available: true,
+                    enabled: true,
+                    origin: Some(AgentInstanceOrigin::AutoDiscovered),
+                    version: None,
+                    status_message: Some("已自动发现本机 CLI".to_owned()),
+                    auth_summary,
+                    accent_color: None,
+                    preset_id: Some(preset.id.clone()),
+                    registry_id: None,
+                    registry_version: None,
+                    models,
+                    default_model_id,
+                    custom_models: Vec::new(),
+                    hidden_models: Vec::new(),
+                    customized: false,
+                    account_family,
+                    account_binding: AgentAccountBinding::FollowActive {},
+                    supported_permission_modes: acp_adapter.execution_modes(),
+                    supports_plan_mode: acp_adapter.features().plan_mode,
+                    config_summary: Some(AgentConfigSummary {
+                        command: preset.binary_candidates.first().cloned(),
+                        args: preset.default_args.clone(),
+                        env: BTreeMap::new(),
+                        secret_env_keys: Vec::new(),
+                        auth_method_id: preset.auth_method_id.clone(),
+                        live_only: preset.live_only_default,
+                        config_dir: None,
+                        has_api_key: false,
+                        resolved_binary_path: Some(found_path.to_string_lossy().into_owned()),
+                    }),
+                }
+            }));
         }
     }
+
+    results.extend(join_all(pending_probes).await);
 
     // Deterministic ordering (RFC 06 §4.1):
     // BuiltinDefault -> enabled & available (by displayName) -> enabled & unavailable -> disabled.
@@ -1890,7 +1939,9 @@ async fn probe_adapter_option_with_detection(
     default_model_id: Option<String>,
     launch_cfg: &AgentLaunchConfig,
 ) -> (AgentInstanceOption, AgentDetection) {
-    let detection = match adapter.detect(launch_cfg).await {
+    let (det_res, models_res) =
+        tokio::join!(adapter.detect(launch_cfg), adapter.list_models(launch_cfg));
+    let detection = match det_res {
         Ok(det) => det,
         Err(err) => AgentDetection {
             available: false,
@@ -1898,7 +1949,7 @@ async fn probe_adapter_option_with_detection(
             ..AgentDetection::default()
         },
     };
-    let models = match adapter.list_models(launch_cfg).await {
+    let models = match models_res {
         Ok(models) => models,
         Err(err) => {
             warn!(
@@ -2110,7 +2161,7 @@ pub(crate) fn apply_instance_config_dir_env(
     }
 }
 
-fn stored_record_from_preset(preset: &AcpAgentPreset) -> StoredAgentInstanceConfig {
+pub(crate) fn stored_record_from_preset(preset: &AcpAgentPreset) -> StoredAgentInstanceConfig {
     let mut extra = Map::new();
     extra.insert("presetId".to_owned(), Value::String(preset.id.clone()));
     if let Some(cmd) = preset.binary_candidates.first() {
@@ -2190,7 +2241,7 @@ pub(crate) fn is_legacy_bare_acp_placeholder(entry: &StoredAgentInstanceConfig) 
         && !has_acp_launch_spec(entry)
 }
 
-fn extract_preset_id(extra: &Value) -> Option<String> {
+pub(crate) fn extract_preset_id(extra: &Value) -> Option<String> {
     extra
         .as_object()
         .and_then(|obj| obj.get("presetId").or_else(|| obj.get("preset")))
@@ -2200,12 +2251,16 @@ fn extract_preset_id(extra: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn registry_matches_preset(registry_id: &str, preset_id: &str) -> bool {
+pub(crate) fn registry_matches_preset(registry_id: &str, preset_id: &str) -> bool {
     let reg = registry_id.trim().to_ascii_lowercase();
     match preset_id {
         "codex-acp" => matches!(reg.as_str(), "codex-acp" | "codex"),
         "claude-acp" => matches!(reg.as_str(), "claude-acp" | "claude-agent-acp" | "claude"),
-        "opencode-acp" => matches!(reg.as_str(), "opencode" | "opencode-acp"),
+        "opencode-acp" => matches!(reg.as_str(), "opencode" | "opencode-acp" | "opencode-v2"),
+        "antigravity-acp" => matches!(
+            reg.as_str(),
+            "antigravity-acp" | "antigravity" | "google-antigravity" | "agy"
+        ),
         "gemini-acp" => matches!(reg.as_str(), "gemini" | "gemini-cli" | "gemini-acp"),
         "goose-acp" => matches!(reg.as_str(), "goose" | "goose-acp"),
         "kiro-acp" => matches!(reg.as_str(), "kiro" | "kiro-cli" | "kiro-acp"),

@@ -1718,7 +1718,7 @@ fn clean_opt(value: Option<String>) -> Option<String> {
 }
 
 /// Checks whether the underlying local CLI corresponding to an official ACP Registry entry
-/// (`codex`, `claude`, `opencode`, `gemini`, `goose`, `kiro-cli`) is already installed on `PATH`.
+/// (`codex`, `claude`, `opencode`, `agy`, `gemini`, `goose`, `kiro-cli`) is already installed on `PATH`.
 fn detect_local_cli_for_registry_entry(
     registry_id: &str,
     effective_path: Option<&std::ffi::OsStr>,
@@ -1727,7 +1727,8 @@ fn detect_local_cli_for_registry_entry(
     let binary_name = match normalized.as_str() {
         "codex-acp" | "codex" => "codex",
         "claude-acp" | "claude-agent-acp" | "claude" => "claude",
-        "opencode" | "opencode-acp" => "opencode",
+        "opencode" | "opencode-acp" | "opencode-v2" => "opencode",
+        "antigravity-acp" | "antigravity" | "google-antigravity" | "agy" => "agy",
         "gemini" | "gemini-cli" | "gemini-acp" => "gemini",
         "goose" | "goose-acp" => "goose",
         "kiro" | "kiro-cli" | "kiro-acp" => "kiro-cli",
@@ -2883,10 +2884,25 @@ mod tests {
         let mock_codex = bin_dir.join("codex");
         fs::write(&mock_codex, "#!/bin/sh\necho codex 0.1.0\n").unwrap();
         fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o755)).unwrap();
+        let mock_agy = bin_dir.join("agy");
+        fs::write(&mock_agy, "#!/bin/sh\necho agy 1.5.23\n").unwrap();
+        fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755)).unwrap();
 
         let eff_path = OsString::from(bin_dir.as_os_str());
         assert!(detect_local_cli_for_registry_entry(
             "codex-acp",
+            Some(&eff_path)
+        ));
+        assert!(detect_local_cli_for_registry_entry(
+            "antigravity-acp",
+            Some(&eff_path)
+        ));
+        assert!(detect_local_cli_for_registry_entry(
+            "google-antigravity",
+            Some(&eff_path)
+        ));
+        assert!(detect_local_cli_for_registry_entry(
+            "antigravity",
             Some(&eff_path)
         ));
         assert!(!detect_local_cli_for_registry_entry(
