@@ -104,6 +104,8 @@ pub enum SkillError {
 /// Configurable user-level external skills roots scanned read-only by [`SkillsManager`].
 #[derive(Debug, Clone, Default)]
 pub struct SkillScanRoots {
+    /// Claude Code config dir (`${CLAUDE_CONFIG_DIR}` or `~/.claude`) for `plugins/installed_plugins.json`.
+    pub claude_config_dir: Option<PathBuf>,
     /// Claude Code user skills dir (`${CLAUDE_CONFIG_DIR}/skills` or `~/.claude/skills`).
     pub claude_skills_dir: Option<PathBuf>,
     /// Codex user skills dir (`${CODEX_HOME}/skills` or `~/.codex/skills`).
@@ -120,10 +122,12 @@ impl SkillScanRoots {
     pub fn from_env() -> Self {
         let home = home_dir();
 
-        let claude_skills_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
             .filter(|v| !v.is_empty())
-            .map(|dir| PathBuf::from(dir).join("skills"))
-            .or_else(|| home.as_ref().map(|h| h.join(".claude").join("skills")));
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".claude")));
+
+        let claude_skills_dir = claude_config_dir.as_ref().map(|dir| dir.join("skills"));
 
         let codex_skills_dir = std::env::var_os("CODEX_HOME")
             .filter(|v| !v.is_empty())
@@ -141,6 +145,7 @@ impl SkillScanRoots {
         let universal_agents_skills_dir = home.as_ref().map(|h| h.join(".agents").join("skills"));
 
         Self {
+            claude_config_dir,
             claude_skills_dir,
             codex_skills_dir,
             opencode_skills_dir,
@@ -198,6 +203,7 @@ pub struct ResolvedTurnSkill {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExternalSkillCli {
     Claude,
+    ClaudePlugin,
     Codex,
     OpenCode,
 }
@@ -206,6 +212,7 @@ impl ExternalSkillCli {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
+            Self::ClaudePlugin => "claude-plugin",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
         }
@@ -228,8 +235,9 @@ impl SkillTier {
             Self::ProjectClaude => 10,
             Self::ManagedGlobal => 20,
             Self::ExternalUser(ExternalSkillCli::Claude) => 30,
-            Self::ExternalUser(ExternalSkillCli::Codex) => 31,
-            Self::ExternalUser(ExternalSkillCli::OpenCode) => 32,
+            Self::ExternalUser(ExternalSkillCli::ClaudePlugin) => 31,
+            Self::ExternalUser(ExternalSkillCli::Codex) => 32,
+            Self::ExternalUser(ExternalSkillCli::OpenCode) => 33,
             Self::UniversalUser => 40,
         }
     }
@@ -241,7 +249,8 @@ impl SkillTier {
     const fn is_claude_native(self) -> bool {
         matches!(
             self,
-            Self::ProjectClaude | Self::ExternalUser(ExternalSkillCli::Claude)
+            Self::ProjectClaude
+                | Self::ExternalUser(ExternalSkillCli::Claude | ExternalSkillCli::ClaudePlugin)
         )
     }
 }
@@ -264,9 +273,14 @@ struct DiscoveredSkillRecord {
     file_count: u32,
     enabled: bool,
     shadowed_by: Option<String>,
+    external_symlink: bool,
 }
 
 impl DiscoveredSkillRecord {
+    const fn is_editable(&self) -> bool {
+        self.tier.is_editable() && !self.external_symlink
+    }
+
     fn scope(&self) -> SkillScope {
         match &self.project_id {
             Some(pid) => SkillScope::Project {
@@ -302,7 +316,7 @@ impl DiscoveredSkillRecord {
             shadowed_by: self.shadowed_by.clone(),
             diagnostic: self.diagnostic.clone(),
             file_count: self.file_count,
-            editable: self.tier.is_editable(),
+            editable: self.is_editable(),
         };
         if redact_paths {
             summary.for_role(DeviceRole::Mobile)
@@ -508,7 +522,7 @@ impl SkillsManager {
             let Some(rec) = records.into_iter().find(|r| r.id == raw_id) else {
                 return Err(SkillError::NotFound(raw_id.to_owned()));
             };
-            if !rec.tier.is_editable() {
+            if !rec.is_editable() {
                 return Err(SkillError::InvalidParams(
                     "external discovered skills are read-only; import them into Pigcode managed storage before editing"
                         .to_owned(),
@@ -695,7 +709,7 @@ impl SkillsManager {
         let Some(rec) = records.into_iter().find(|r| r.id == trimmed) else {
             return Ok(false);
         };
-        if !rec.tier.is_editable() {
+        if !rec.is_editable() {
             return Err(SkillError::InvalidParams(
                 "external discovered skills are read-only; disable them instead of deleting"
                     .to_owned(),
@@ -1159,7 +1173,7 @@ impl SkillsManager {
             &mut records,
         );
 
-        // Tier 4: User External Agent native dirs (Claude -> Codex -> OpenCode)
+        // Tier 4: User External Agent native dirs (Claude -> Claude Plugins -> Codex -> OpenCode)
         if let Some(dir) = self.inner.scan_roots.claude_skills_dir.as_deref() {
             scan_skills_root(
                 dir,
@@ -1170,6 +1184,20 @@ impl SkillsManager {
                 &mut seen_roots,
                 &mut records,
             );
+        }
+        if let Some(claude_dir) = self.inner.scan_roots.claude_config_dir.as_deref() {
+            for (plugin_slug, install_path) in discover_enabled_claude_plugins(claude_dir) {
+                let plugin_skills_dir = install_path.join("skills");
+                scan_skills_root(
+                    &plugin_skills_dir,
+                    SkillTier::ExternalUser(ExternalSkillCli::ClaudePlugin),
+                    None,
+                    &format!("external:claude-plugin:{plugin_slug}:"),
+                    state,
+                    &mut seen_roots,
+                    &mut records,
+                );
+            }
         }
         if let Some(dir) = self.inner.scan_roots.codex_skills_dir.as_deref() {
             scan_skills_root(
@@ -1326,6 +1354,169 @@ fn escape_xml_attr(input: &str) -> String {
 // Five-Tier Multi-Root Scanner & Shadowing
 // ---------------------------------------------------------------------------
 
+/// Discovers enabled Claude Code plugins from `<claude_config_dir>/plugins/installed_plugins.json`
+/// filtered by `<claude_config_dir>/settings.json` (`enabledPlugins`).
+///
+/// Includes a plugin when `enabledPlugins` is absent or `enabledPlugins[key] == true`; skips it
+/// when `enabledPlugins[key]` is explicitly `false`. Returns deterministically sorted
+/// `(sanitized_plugin_slug, install_path)` pairs for existing plugin directories.
+pub(super) fn discover_enabled_claude_plugins(claude_config_dir: &Path) -> Vec<(String, PathBuf)> {
+    let installed_path = claude_config_dir
+        .join("plugins")
+        .join("installed_plugins.json");
+    if !installed_path.is_file() {
+        return Vec::new();
+    }
+    let raw = match fs::read_to_string(&installed_path) {
+        Ok(content) => content,
+        Err(err) => {
+            warn!(
+                path = %installed_path.display(),
+                error = %err,
+                "failed to read Claude installed_plugins.json"
+            );
+            return Vec::new();
+        }
+    };
+    let parsed: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            warn!(
+                path = %installed_path.display(),
+                error = %err,
+                "failed to parse Claude installed_plugins.json"
+            );
+            return Vec::new();
+        }
+    };
+    let Some(plugins_obj) = parsed.get("plugins").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+
+    let enabled_plugins: Option<serde_json::Map<String, Value>> = {
+        let settings_path = claude_config_dir.join("settings.json");
+        fs::read_to_string(&settings_path)
+            .ok()
+            .and_then(|content| serde_json::from_str::<Value>(&content).ok())
+            .and_then(|v| v.get("enabledPlugins").and_then(Value::as_object).cloned())
+    };
+
+    let mut keys: Vec<&String> = plugins_obj.keys().collect();
+    keys.sort();
+
+    let mut seen_install_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_slugs: HashSet<String> = HashSet::new();
+    let mut results = Vec::new();
+
+    for plugin_key in keys {
+        if let Some(enabled_map) = &enabled_plugins
+            && enabled_map
+                .get(plugin_key.as_str())
+                .and_then(Value::as_bool)
+                == Some(false)
+        {
+            continue;
+        }
+
+        let Some(entry_val) = plugins_obj.get(plugin_key.as_str()) else {
+            continue;
+        };
+        let Some(install_path) = select_claude_plugin_install_path(entry_val) else {
+            continue;
+        };
+        let Ok(canon_install) = fs::canonicalize(&install_path) else {
+            continue;
+        };
+        if !canon_install.is_dir() || !seen_install_dirs.insert(canon_install) {
+            continue;
+        }
+
+        let mut slug = sanitize_claude_plugin_id(plugin_key);
+        if !seen_slugs.insert(slug.clone()) {
+            let mut hasher = Sha256::new();
+            hasher.update(plugin_key.as_bytes());
+            let suffix = hex::encode(hasher.finalize());
+            slug = format!("{slug}-{}", &suffix[..6]);
+            seen_slugs.insert(slug.clone());
+        }
+
+        results.push((slug, install_path));
+    }
+
+    results
+}
+
+fn select_claude_plugin_install_path(entry_val: &Value) -> Option<PathBuf> {
+    let candidates: Vec<&serde_json::Map<String, Value>> = if let Some(arr) = entry_val.as_array() {
+        arr.iter().filter_map(Value::as_object).collect()
+    } else if let Some(obj) = entry_val.as_object() {
+        vec![obj]
+    } else {
+        Vec::new()
+    };
+
+    let mut best: Option<(bool, &str, PathBuf)> = None;
+    for obj in candidates {
+        let Some(raw_path) = obj
+            .get("installPath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let path = PathBuf::from(raw_path);
+        if !path.is_dir() {
+            continue;
+        }
+        let is_user_scope = obj
+            .get("scope")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("user"));
+        let timestamp = obj
+            .get("lastUpdated")
+            .or_else(|| obj.get("installedAt"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        let replace = match &best {
+            None => true,
+            Some((best_user, best_ts, _)) => (is_user_scope, timestamp) >= (*best_user, *best_ts),
+        };
+        if replace {
+            best = Some((is_user_scope, timestamp, path));
+        }
+    }
+
+    best.map(|(_, _, path)| path)
+}
+
+fn sanitize_claude_plugin_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(96));
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '_' {
+            out.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 96 {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "plugin".to_owned()
+    } else {
+        out
+    }
+}
+
 fn scan_skills_root(
     root_dir: &Path,
     tier: SkillTier,
@@ -1353,6 +1544,7 @@ fn scan_skills_root(
         &canon_root,
         "",
         0,
+        false,
         tier,
         project_id,
         id_prefix,
@@ -1368,6 +1560,7 @@ fn scan_skills_dir_recursive(
     current_dir: &Path,
     rel_prefix: &str,
     depth: usize,
+    is_external_symlink: bool,
     tier: SkillTier,
     project_id: Option<&ProjectId>,
     id_prefix: &str,
@@ -1393,8 +1586,15 @@ fn scan_skills_dir_recursive(
 
     for (entry_name, entry_path) in entries {
         // Ignore hidden directories, git metadata, and atomic staging temporaries.
+        // Permit `.system` at top level of external skill roots (e.g. `$CODEX_HOME/skills/.system/<name>/SKILL.md`),
+        // while still skipping `.git`, `.DS_Store`, `.tmp-*`, and all other dot-entries.
         if entry_name.starts_with('.') {
-            continue;
+            let allow_system_dir = depth == 0
+                && entry_name == ".system"
+                && matches!(tier, SkillTier::ExternalUser(_) | SkillTier::UniversalUser);
+            if !allow_system_dir {
+                continue;
+            }
         }
 
         let Ok(sym_meta) = fs::symlink_metadata(&entry_path) else {
@@ -1406,24 +1606,35 @@ fn scan_skills_dir_recursive(
             continue;
         }
 
-        // Resolve canonical path and strictly enforce root containment (blocks escaping symlinks).
-        let canon_child = match fs::canonicalize(&entry_path) {
-            Ok(c) if c.starts_with(canon_root) => c,
-            Ok(_) => {
-                warn!(
-                    entry = %entry_name,
-                    "skipping skill directory symlink escaping skills root"
-                );
-                continue;
-            }
-            Err(_) => {
-                warn!(
-                    entry = %entry_name,
-                    "skipping dangling symlink inside skills root"
-                );
-                continue;
-            }
-        };
+        // Resolve canonical path and enforce containment:
+        // - For `ManagedGlobal` and nested entries (`depth > 0`), strictly enforce `c.starts_with(canon_root)`.
+        // - For top-level (`depth == 0`) symlinks inside external/project roots, allow resolving
+        //   to an existing directory outside `canon_root`, then clamp containment to that resolved
+        //   directory (`effective_root = canon_child`) so `SKILL.md` and auxiliary files cannot escape it.
+        let allow_top_level_external_symlink =
+            depth == 0 && is_symlink && tier != SkillTier::ManagedGlobal;
+
+        let (canon_child, effective_root, child_is_external_symlink) =
+            match fs::canonicalize(&entry_path) {
+                Ok(c) if c.starts_with(canon_root) => {
+                    (c, canon_root.to_path_buf(), is_external_symlink)
+                }
+                Ok(c) if allow_top_level_external_symlink && c.is_dir() => (c.clone(), c, true),
+                Ok(_) => {
+                    warn!(
+                        entry = %entry_name,
+                        "skipping skill directory symlink escaping skills root"
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    warn!(
+                        entry = %entry_name,
+                        "skipping dangling symlink inside skills root"
+                    );
+                    continue;
+                }
+            };
 
         if !canon_child.is_dir() || !visited_dirs.insert(canon_child.clone()) {
             continue;
@@ -1439,7 +1650,7 @@ fn scan_skills_dir_recursive(
         if let Ok(md_sym) = fs::symlink_metadata(&skill_md_path) {
             // Treat this directory as a skill bundle (do not recurse into scripts/references).
             let canon_md = match fs::canonicalize(&skill_md_path) {
-                Ok(c) if c.starts_with(canon_root) => c,
+                Ok(c) if c.starts_with(&effective_root) => c,
                 Ok(_) => {
                     warn!(
                         slug = %rel_slug,
@@ -1467,11 +1678,12 @@ fn scan_skills_dir_recursive(
             }
 
             let record = load_discovered_skill_record(
-                canon_root,
+                &effective_root,
                 &canon_child,
                 &canon_md,
                 &rel_slug,
                 &entry_name,
+                child_is_external_symlink,
                 tier,
                 project_id,
                 id_prefix,
@@ -1482,10 +1694,11 @@ fn scan_skills_dir_recursive(
         }
 
         scan_skills_dir_recursive(
-            canon_root,
+            &effective_root,
             &canon_child,
             &rel_slug,
             depth + 1,
+            child_is_external_symlink,
             tier,
             project_id,
             id_prefix,
@@ -1503,6 +1716,7 @@ fn load_discovered_skill_record(
     canon_md: &Path,
     rel_slug: &str,
     dir_basename: &str,
+    external_symlink: bool,
     tier: SkillTier,
     project_id: Option<&ProjectId>,
     id_prefix: &str,
@@ -1573,6 +1787,7 @@ fn load_discovered_skill_record(
         file_count,
         enabled,
         shadowed_by: None,
+        external_symlink,
     }
 }
 
@@ -3482,6 +3697,7 @@ metadata:
         let mgr = test_manager(
             &profile,
             SkillScanRoots {
+                claude_config_dir: None,
                 claude_skills_dir: Some(claude_user.clone()),
                 codex_skills_dir: Some(codex_user.clone()),
                 opencode_skills_dir: Some(opencode_user.clone()),
@@ -4420,5 +4636,314 @@ Body text.
         let detail = mgr.read(&renamed.id, None, None).expect("read renamed");
         assert_eq!(detail.skill.body.trim(), "Body v2");
         assert_eq!(detail.skill.files, vec!["scripts/helper.sh".to_owned()]);
+    }
+
+    #[test]
+    fn codex_dot_system_discovered_while_other_dot_entries_remain_skipped() {
+        let dir = TempDir::new().expect("tempdir");
+        let profile = dir.path().join("profile");
+        let codex_skills = dir.path().join("codex-skills");
+
+        // Codex built-in `.system/<name>/SKILL.md` must be discovered.
+        write_skill(
+            &codex_skills.join(".system"),
+            "skill-creator",
+            "---\nname: skill-creator\ndescription: Create new skills\n---\nCreator body",
+        );
+        // Other hidden dot-entries inside Codex skills must remain ignored.
+        write_skill(
+            &codex_skills.join(".git"),
+            "hidden-git",
+            "---\nname: hidden-git\ndescription: Ignored\n---\nNo",
+        );
+        write_skill(
+            &codex_skills.join(".tmp-staging"),
+            "hidden-tmp",
+            "---\nname: hidden-tmp\ndescription: Ignored\n---\nNo",
+        );
+        fs::write(codex_skills.join(".DS_Store"), b"mac-junk").unwrap();
+
+        // ManagedGlobal `.system` must still remain ignored.
+        let mgr = test_manager(
+            &profile,
+            SkillScanRoots {
+                codex_skills_dir: Some(codex_skills),
+                ..SkillScanRoots::default()
+            },
+        );
+        write_skill(
+            &mgr.global_skills_dir().join(".system"),
+            "managed-dot-system",
+            "---\nname: managed-dot-system\ndescription: Ignored\n---\nNo",
+        );
+
+        let listed = mgr.list(None, None, false).expect("list");
+        let ids: Vec<&str> = listed.skills.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["external:codex:.system/skill-creator"]);
+        assert_eq!(listed.skills[0].name, "skill-creator");
+
+        let detail = mgr
+            .read("external:codex:.system/skill-creator", None, None)
+            .expect("read codex system skill");
+        assert_eq!(detail.skill.body.trim(), "Creator body");
+    }
+
+    #[test]
+    fn claude_installed_plugins_discovery_respects_enabled_plugins_and_shadowing() {
+        let dir = TempDir::new().expect("tempdir");
+        let profile = dir.path().join("profile");
+        let claude_dir = dir.path().join("claude-config");
+        let claude_skills = claude_dir.join("skills");
+        let plugins_dir = claude_dir.join("plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+
+        let enabled_plugin_root = dir.path().join("plugin-superpowers");
+        let disabled_plugin_root = dir.path().join("plugin-disabled");
+        write_skill(
+            &enabled_plugin_root.join("skills"),
+            "brainstorming",
+            "---\nname: brainstorming\ndescription: Plugin brainstorming\n---\nPlugin body",
+        );
+        write_skill(
+            &enabled_plugin_root.join("skills"),
+            "shared-skill",
+            "---\nname: shared-skill\ndescription: From plugin\n---\nPlugin shared",
+        );
+        write_skill(
+            &disabled_plugin_root.join("skills"),
+            "disabled-only",
+            "---\nname: disabled-only\ndescription: Must be skipped\n---\nSkip me",
+        );
+        // Standalone `~/.claude/skills/shared-skill` must outrank plugin skill of the same name.
+        write_skill(
+            &claude_skills,
+            "shared-skill",
+            "---\nname: shared-skill\ndescription: From standalone claude\n---\nStandalone shared",
+        );
+
+        let installed_json = serde_json::json!({
+            "version": 2,
+            "plugins": {
+                "superpowers@claude-plugins-official": [
+                    {
+                        "scope": "user",
+                        "installPath": enabled_plugin_root.to_string_lossy(),
+                        "lastUpdated": "2026-03-01T00:00:00Z"
+                    }
+                ],
+                "old-pack@marketplace": [
+                    {
+                        "scope": "user",
+                        "installPath": disabled_plugin_root.to_string_lossy(),
+                        "lastUpdated": "2026-03-01T00:00:00Z"
+                    }
+                ]
+            }
+        });
+        fs::write(
+            plugins_dir.join("installed_plugins.json"),
+            serde_json::to_string_pretty(&installed_json).unwrap(),
+        )
+        .unwrap();
+
+        let mgr = test_manager(
+            &profile,
+            SkillScanRoots {
+                claude_config_dir: Some(claude_dir.clone()),
+                claude_skills_dir: Some(claude_skills),
+                ..SkillScanRoots::default()
+            },
+        );
+
+        // 1. Without `settings.json` (`enabledPlugins` absent), both plugins are included.
+        let listed_all = mgr.list(None, None, false).expect("list without settings");
+        assert!(
+            listed_all.skills.iter().any(|s| s.id
+                == "external:claude-plugin:superpowers-claude-plugins-official:brainstorming")
+        );
+        assert!(
+            listed_all
+                .skills
+                .iter()
+                .any(|s| s.id == "external:claude-plugin:old-pack-marketplace:disabled-only")
+        );
+
+        // 2. With `enabledPlugins`, `true` is included and explicitly `false` is skipped.
+        let settings_json = serde_json::json!({
+            "enabledPlugins": {
+                "superpowers@claude-plugins-official": true,
+                "old-pack@marketplace": false
+            }
+        });
+        fs::write(
+            claude_dir.join("settings.json"),
+            serde_json::to_string_pretty(&settings_json).unwrap(),
+        )
+        .unwrap();
+
+        let listed = mgr.list(None, None, false).expect("list with settings");
+        let plugin_skill = listed
+            .skills
+            .iter()
+            .find(|s| {
+                s.id == "external:claude-plugin:superpowers-claude-plugins-official:brainstorming"
+            })
+            .expect("enabled plugin skill must be discovered");
+        assert!(matches!(
+            &plugin_skill.source,
+            SkillSource::ExternalUser { cli, path: Some(_) } if cli == "claude-plugin"
+        ));
+        assert!(!plugin_skill.editable);
+        assert!(
+            !listed
+                .skills
+                .iter()
+                .any(|s| s.id == "external:claude-plugin:old-pack-marketplace:disabled-only"),
+            "explicitly disabled plugin must be excluded"
+        );
+
+        // Standalone `~/.claude/skills` wins over Claude plugin skill of the same name.
+        let standalone = listed
+            .skills
+            .iter()
+            .find(|s| s.id == "external:claude:shared-skill")
+            .expect("standalone claude skill");
+        assert_eq!(standalone.shadowed_by, None);
+        let plugin_shared = listed
+            .skills
+            .iter()
+            .find(|s| {
+                s.id == "external:claude-plugin:superpowers-claude-plugins-official:shared-skill"
+            })
+            .expect("plugin shared skill");
+        assert_eq!(
+            plugin_shared.shadowed_by.as_deref(),
+            Some("external:claude:shared-skill")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_top_level_symlinked_skill_is_readable_while_nested_escapes_stay_blocked() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().expect("tempdir");
+        let profile = dir.path().join("profile");
+        let claude_skills = dir.path().join("claude-skills");
+        let project_root = dir.path().join("repo");
+        fs::create_dir_all(&claude_skills).unwrap();
+        fs::create_dir_all(project_root.join(".agents/skills")).unwrap();
+
+        // Legitimate external skill stored outside `~/.claude/skills`, symlinked at top level.
+        let real_skill_dir = dir.path().join("store/my-linked-skill");
+        write_skill(
+            dir.path().join("store").as_path(),
+            "my-linked-skill",
+            "---\nname: linked-skill\ndescription: Top-level symlinked skill\n---\nLinked body",
+        );
+        fs::create_dir_all(real_skill_dir.join("references")).unwrap();
+        fs::write(real_skill_dir.join("references/guide.md"), "Guide text").unwrap();
+
+        // Nested auxiliary symlink escaping `real_skill_dir` must be ignored with a diagnostic.
+        let secret_outside = dir.path().join("secret.txt");
+        fs::write(&secret_outside, "top-secret").unwrap();
+        symlink(
+            &secret_outside,
+            real_skill_dir.join("references/escape.txt"),
+        )
+        .unwrap();
+
+        symlink(&real_skill_dir, claude_skills.join("linked-skill")).unwrap();
+
+        // Top-level symlinked skill whose `SKILL.md` escapes its own resolved dir must be rejected!
+        let bad_skill_dir = dir.path().join("store/bad-md-escape");
+        fs::create_dir_all(&bad_skill_dir).unwrap();
+        symlink(&secret_outside, bad_skill_dir.join("SKILL.md")).unwrap();
+        symlink(&bad_skill_dir, claude_skills.join("bad-md-escape")).unwrap();
+
+        // Top-level symlink inside `.agents/skills` must be discoverable but read-only (`editable: false`).
+        let proj_linked_target = dir.path().join("store/proj-linked");
+        write_skill(
+            dir.path().join("store").as_path(),
+            "proj-linked",
+            "---\nname: proj-linked\ndescription: Project linked skill\n---\nProj linked body",
+        );
+        symlink(
+            &proj_linked_target,
+            project_root.join(".agents/skills/proj-linked"),
+        )
+        .unwrap();
+
+        let mgr = test_manager(
+            &profile,
+            SkillScanRoots {
+                claude_skills_dir: Some(claude_skills),
+                ..SkillScanRoots::default()
+            },
+        );
+        let pid = ProjectId("proj_sym".into());
+
+        let listed = mgr
+            .list(Some(&pid), Some(&project_root), false)
+            .expect("list");
+        assert!(
+            !listed.skills.iter().any(|s| s.slug == "bad-md-escape"),
+            "nested SKILL.md symlink escaping resolved skill dir must be rejected"
+        );
+
+        let linked = listed
+            .skills
+            .iter()
+            .find(|s| s.id == "external:claude:linked-skill")
+            .expect("top-level external symlinked skill must be discovered");
+        assert!(!linked.editable);
+        assert!(
+            linked
+                .diagnostic
+                .as_deref()
+                .is_some_and(|d| d.contains("escaping skill directory")),
+            "escaping auxiliary symlink inside linked skill must be reported and ignored"
+        );
+
+        let detail = mgr
+            .read(
+                "external:claude:linked-skill",
+                Some(&pid),
+                Some(&project_root),
+            )
+            .expect("read linked skill");
+        assert_eq!(detail.skill.body.trim(), "Linked body");
+        assert_eq!(detail.skill.files, vec!["references/guide.md".to_owned()]);
+
+        let resolved = mgr
+            .resolve_for_turn(
+                &[SkillRef {
+                    id: "external:claude:linked-skill".into(),
+                    name: "linked-skill".into(),
+                }],
+                Some(&pid),
+                Some(&project_root),
+            )
+            .expect("resolve linked skill for turn");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].body.trim(), "Linked body");
+
+        // ProjectAgents top-level external symlink is read-only so `delete` cannot mutate outside dir.
+        let proj_linked = listed
+            .skills
+            .iter()
+            .find(|s| s.id == "project-agents:proj_sym:proj-linked")
+            .expect("project top-level symlinked skill discovered");
+        assert!(!proj_linked.editable);
+        assert!(
+            mgr.delete(
+                "project-agents:proj_sym:proj-linked",
+                Some(&pid),
+                Some(&project_root)
+            )
+            .is_err(),
+            "deleting a top-level symlink pointing outside project root must be refused"
+        );
+        assert!(proj_linked_target.join("SKILL.md").is_file());
     }
 }

@@ -11104,4 +11104,150 @@ new file mode 100644
             b.shutdown();
         }
     }
+
+    #[test]
+    fn m3_dogfooding_live_empty_state_settings_sidebar_skill_popup_and_palette() {
+        // 1. DesktopState::new_live() starts with zero sample M3 data (no fake MCP/Skills/Registry/probes).
+        let live = DesktopState::new_live();
+        assert!(live.settings.mcp_servers.is_empty());
+        assert!(live.settings.mcp_discovered_files.is_empty());
+        assert!(live.settings.skills.is_empty());
+        assert!(live.settings.acp_registry_entries.is_empty());
+        assert!(live.settings.agent_probes.is_empty());
+        assert!(live.composer.available_skills.is_empty());
+
+        // 2. open_settings() and bottom-left Settings gear button always expand a collapsed sidebar.
+        let mut rt = Runtime::new(
+            DesktopState::new_live(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+        rt.update(|s, _| {
+            s.sidebar_open = false;
+            s.nav = crate::state::PrimaryNav::Home;
+        });
+        rt.frame(0.0);
+        let (gx, gy) = rt
+            .find("rail-nav-settings")
+            .expect("bottom-left Settings gear");
+        rt.pointer_down(gx, gy);
+        rt.pointer_up(gx, gy);
+        rt.frame(0.1);
+        assert_eq!(rt.state.nav, crate::state::PrimaryNav::Settings);
+        assert!(
+            rt.state.sidebar_open,
+            "clicking Settings gear must expand collapsed sidebar"
+        );
+        assert!(
+            rt.find("settings-nav-Mcp").is_some() && rt.find("settings-nav-Skills").is_some(),
+            "Settings navigation sidebar must show MCP and Skills"
+        );
+
+        // Also verify direct open_settings() re-expands collapsed sidebar.
+        rt.update(|s, _| {
+            s.sidebar_open = false;
+            s.open_settings(SettingsSection::Mcp);
+        });
+        assert!(rt.state.sidebar_open);
+        assert_eq!(rt.state.settings.section, SettingsSection::Mcp);
+
+        // 3. `+` attach menu places `调用 Skill` (`$`) directly under `快捷命令` (`/`),
+        //    and clicking it inserts `$` and mounts the empty-state Skill popup when no skills exist.
+        rt.update(|s, tx| {
+            s.nav = crate::state::PrimaryNav::Home;
+            s.open_new_thread(tx);
+            s.composer.edit.clear();
+            s.composer.available_skills.clear();
+            s.composer_attach_menu_open = true;
+        });
+        rt.frame(0.2);
+        let (_, cmd_y) = rt
+            .find("composer-attach-command")
+            .expect("composer-attach-command");
+        let (sk_x, sk_y) = rt
+            .find("composer-attach-skill")
+            .expect("composer-attach-skill");
+        assert!(
+            sk_y > cmd_y,
+            "调用 Skill item (y={sk_y}) must appear right under 快捷命令 (y={cmd_y})"
+        );
+        rt.pointer_down(sk_x, sk_y);
+        rt.pointer_up(sk_x, sk_y);
+        rt.frame(0.25);
+        assert_eq!(rt.state.composer.edit.text, "$");
+        assert!(
+            rt.find("composer_popup").is_some(),
+            "empty-state `$` trigger must still mount composer_popup"
+        );
+        assert!(rt.find("composer-popup-empty").is_some());
+        assert!(rt.find("composer-popup-open-skills").is_some());
+
+        // Pressing Esc dismisses the empty-state `$` popup cleanly.
+        rt.update(|s, tx| {
+            assert!(s.handle_composer_key_tx(&key(Key::Escape), tx));
+        });
+        rt.frame(0.3);
+        assert!(
+            rt.find("composer_popup").is_none(),
+            "Esc must dismiss empty-state `$` Skill popup"
+        );
+
+        // Typing fullwidth `￥` reopens empty-state popup, and clicking `前往设置 → Skills` navigates there.
+        rt.update(|s, _| {
+            s.composer.popup_dismissed_at = None;
+            s.composer.edit.replace_text("￥");
+            s.composer.edit.set_caret(s.composer.edit.text.len());
+            s.composer.sync_after_change();
+            s.sidebar_open = false;
+        });
+        rt.frame(0.35);
+        let (ox, oy) = rt
+            .find("composer-popup-open-skills")
+            .expect("前往设置 → Skills row");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(0.4);
+        assert_eq!(rt.state.nav, crate::state::PrimaryNav::Settings);
+        assert_eq!(rt.state.settings.section, SettingsSection::Skills);
+        assert!(rt.state.sidebar_open);
+
+        // 4. Command Palette ⌘K exposes MCP & Skills actions.
+        rt.update(|s, tx| {
+            s.nav = crate::state::PrimaryNav::Home;
+            s.open_command_palette(tx);
+            s.palette.query.replace_text("mcp");
+        });
+        let mcp_entries = crate::ui::command_palette::filtered_entries(&rt.state);
+        assert!(
+            mcp_entries.iter().any(|e| e.title == "管理 MCP 服务器"),
+            "⌘K search 'mcp' must return 管理 MCP 服务器"
+        );
+        let mcp_action = mcp_entries
+            .into_iter()
+            .find(|e| e.title == "管理 MCP 服务器")
+            .unwrap()
+            .action;
+        rt.update(|s, tx| crate::ui::command_palette::execute_action(s, mcp_action, tx));
+        assert_eq!(rt.state.nav, crate::state::PrimaryNav::Settings);
+        assert_eq!(rt.state.settings.section, SettingsSection::Mcp);
+
+        rt.update(|s, tx| {
+            s.open_command_palette(tx);
+            s.palette.query.replace_text("skill");
+        });
+        let skill_entries = crate::ui::command_palette::filtered_entries(&rt.state);
+        assert!(
+            skill_entries.iter().any(|e| e.title == "管理 Skills 技能"),
+            "⌘K search 'skill' must return 管理 Skills 技能"
+        );
+        let skill_action = skill_entries
+            .into_iter()
+            .find(|e| e.title == "管理 Skills 技能")
+            .unwrap()
+            .action;
+        rt.update(|s, tx| crate::ui::command_palette::execute_action(s, skill_action, tx));
+        assert_eq!(rt.state.nav, crate::state::PrimaryNav::Settings);
+        assert_eq!(rt.state.settings.section, SettingsSection::Skills);
+    }
 }

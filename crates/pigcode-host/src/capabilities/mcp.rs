@@ -88,6 +88,8 @@ pub enum McpError {
 #[derive(Debug, Clone, Default)]
 pub struct McpScanRoots {
     pub claude_config_path: Option<PathBuf>,
+    /// Claude Code config dir (`${CLAUDE_CONFIG_DIR}` or `~/.claude`) for `plugins/installed_plugins.json`.
+    pub claude_config_dir: Option<PathBuf>,
     pub codex_config_path: Option<PathBuf>,
     pub opencode_config_path: Option<PathBuf>,
     pub cursor_config_path: Option<PathBuf>,
@@ -98,6 +100,11 @@ impl McpScanRoots {
     #[must_use]
     pub fn from_env() -> Self {
         let home = home_dir();
+
+        let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".claude")));
 
         let claude_config_path = std::env::var_os("CLAUDE_CONFIG_DIR")
             .filter(|v| !v.is_empty())
@@ -121,6 +128,7 @@ impl McpScanRoots {
 
         Self {
             claude_config_path,
+            claude_config_dir,
             codex_config_path,
             opencode_config_path,
             cursor_config_path,
@@ -826,11 +834,13 @@ impl McpManager {
             if !enabled {
                 continue;
             }
-            let rank = match rec.source {
-                McpServerSource::ProjectFile { .. } => 2,
-                McpServerSource::ExternalCli { .. } => 4,
-                McpServerSource::Builtin {} | McpServerSource::Managed {} => continue,
-            };
+            if matches!(
+                rec.source,
+                McpServerSource::Builtin {} | McpServerSource::Managed {}
+            ) {
+                continue;
+            }
+            let rank = source_precedence_rank(&rec.source, &rec.scope);
             ranked.push((
                 rank,
                 CompiledMcpServer {
@@ -1060,6 +1070,11 @@ impl McpManager {
             && path.is_file()
         {
             scan_claude_json_file(path, project_id, project_root, &mut records, &mut files);
+        }
+
+        // 2b. Enabled Claude Code plugins `<installPath>/.mcp.json`
+        if let Some(claude_dir) = self.inner.scan_roots.claude_config_dir.as_deref() {
+            scan_claude_plugin_mcp_files(claude_dir, &mut records, &mut files);
         }
 
         // 3. Codex `~/.codex/config.toml`
@@ -1420,14 +1435,19 @@ fn redact_source_paths(source: &mut McpServerSource) {
     }
 }
 
-fn precedence_rank(entry: &McpServerEntry) -> u8 {
-    match (&entry.source, &entry.scope) {
+fn source_precedence_rank(source: &McpServerSource, scope: &McpServerScope) -> u8 {
+    match (source, scope) {
         (McpServerSource::Builtin {}, _) => 0,
         (McpServerSource::Managed {}, McpServerScope::Project { .. }) => 1,
         (McpServerSource::ProjectFile { .. }, _) => 2,
         (McpServerSource::Managed {}, McpServerScope::Global {}) => 3,
+        (McpServerSource::ExternalCli { cli, .. }, _) if cli == "claude-plugin" => 5,
         (McpServerSource::ExternalCli { .. }, _) => 4,
     }
+}
+
+fn precedence_rank(entry: &McpServerEntry) -> u8 {
+    source_precedence_rank(&entry.source, &entry.scope)
 }
 
 fn apply_shadowing(entries: &mut [McpServerEntry]) {
@@ -1634,6 +1654,133 @@ fn scan_claude_json_file(
         server_count: count,
         diagnostic: None,
     });
+}
+
+fn scan_claude_plugin_mcp_files(
+    claude_config_dir: &Path,
+    out_records: &mut Vec<DiscoveredServerRecord>,
+    out_files: &mut Vec<McpDiscoveredFile>,
+) {
+    let plugins = super::skills::discover_enabled_claude_plugins(claude_config_dir);
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+
+    for (plugin_slug, install_path) in plugins {
+        let mcp_path = install_path.join(".mcp.json");
+        if !mcp_path.is_file() {
+            continue;
+        }
+        if let Ok(canon_file) = fs::canonicalize(&mcp_path)
+            && !seen_files.insert(canon_file)
+        {
+            continue;
+        }
+
+        let path_str = mcp_path.to_string_lossy().into_owned();
+        let raw = match fs::read_to_string(&mcp_path) {
+            Ok(content) => content,
+            Err(err) => {
+                out_files.push(McpDiscoveredFile {
+                    source_kind: "claude-plugin".to_owned(),
+                    path: Some(path_str),
+                    server_count: 0,
+                    diagnostic: Some(format!("failed to read file: {err}")),
+                });
+                continue;
+            }
+        };
+
+        let stripped = match strip_jsonc(&raw) {
+            Ok(s) => s,
+            Err(reason) => {
+                out_files.push(McpDiscoveredFile {
+                    source_kind: "claude-plugin".to_owned(),
+                    path: Some(path_str),
+                    server_count: 0,
+                    diagnostic: Some(reason),
+                });
+                continue;
+            }
+        };
+
+        let parsed: Value = match serde_json::from_str(&stripped) {
+            Ok(v) => v,
+            Err(err) => {
+                out_files.push(McpDiscoveredFile {
+                    source_kind: "claude-plugin".to_owned(),
+                    path: Some(path_str),
+                    server_count: 0,
+                    diagnostic: Some(format!("invalid JSON: {err}")),
+                });
+                continue;
+            }
+        };
+
+        let source = McpServerSource::ExternalCli {
+            cli: "claude-plugin".to_owned(),
+            path: Some(path_str.clone()),
+        };
+
+        // Claude Code plugin `.mcp.json` may use either `{"mcpServers": {...}}` or a top-level
+        // `{"<server_name>": {...}}` map.
+        let entries_obj = parsed
+            .get("mcpServers")
+            .and_then(Value::as_object)
+            .or_else(|| parsed.as_object());
+
+        let mut count = 0u32;
+        if let Some(servers_obj) = entries_obj {
+            for (name, val) in servers_obj {
+                if let Some((transport, enabled)) = parse_standard_mcp_server_value(val) {
+                    let expanded = expand_claude_plugin_root(transport, &install_path);
+                    out_records.push(DiscoveredServerRecord {
+                        id: format!("external:claude-plugin:{plugin_slug}:{name}"),
+                        name: name.clone(),
+                        scope: McpServerScope::Global {},
+                        source: source.clone(),
+                        compiled_transport: expanded,
+                        default_enabled: enabled,
+                    });
+                    count += 1;
+                }
+            }
+        }
+
+        out_files.push(McpDiscoveredFile {
+            source_kind: "claude-plugin".to_owned(),
+            path: Some(path_str),
+            server_count: count,
+            diagnostic: None,
+        });
+    }
+}
+
+fn expand_claude_plugin_root(
+    transport: CompiledMcpTransport,
+    install_path: &Path,
+) -> CompiledMcpTransport {
+    let root = install_path.to_string_lossy();
+    let expand = |s: String| s.replace("${CLAUDE_PLUGIN_ROOT}", root.as_ref());
+    match transport {
+        CompiledMcpTransport::Stdio {
+            command,
+            args,
+            cwd,
+            env,
+        } => CompiledMcpTransport::Stdio {
+            command: expand(command),
+            args: args.into_iter().map(expand).collect(),
+            cwd: cwd.map(expand),
+            env: env.into_iter().map(|(k, v)| (k, expand(v))).collect(),
+        },
+        CompiledMcpTransport::Http { url, headers } => CompiledMcpTransport::Http {
+            url: expand(url),
+            headers: headers.into_iter().map(|(k, v)| (k, expand(v))).collect(),
+        },
+        CompiledMcpTransport::Sse { url, headers } => CompiledMcpTransport::Sse {
+            url: expand(url),
+            headers: headers.into_iter().map(|(k, v)| (k, expand(v))).collect(),
+        },
+    }
 }
 
 fn scan_codex_toml_file(
@@ -2577,6 +2724,7 @@ args = ["-y", "codex-mcp"]
             &dir,
             McpScanRoots {
                 claude_config_path: Some(claude_path.clone()),
+                claude_config_dir: None,
                 codex_config_path: Some(codex_path),
                 opencode_config_path: Some(opencode_path),
                 cursor_config_path: Some(cursor_path),
@@ -2897,5 +3045,301 @@ done
         assert_eq!(probe.server_name.as_deref(), Some("mock-stdio"));
         assert_eq!(probe.tools.len(), 1);
         assert_eq!(probe.tools[0].name, "echo_tool");
+    }
+
+    #[test]
+    fn claude_installed_plugins_mcp_discovery_expands_root_and_toggles_non_mutating() {
+        let dir = TempDir::new().expect("tempdir");
+        let claude_dir = dir.path().join("claude-config");
+        let plugins_dir = claude_dir.join("plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+
+        // Plugin 1: `{"mcpServers": {...}}` envelope with `${CLAUDE_PLUGIN_ROOT}` in command/args/cwd/env.
+        let plugin_wrapped = dir.path().join("plugin-context7");
+        fs::create_dir_all(&plugin_wrapped).unwrap();
+        let wrapped_mcp_path = plugin_wrapped.join(".mcp.json");
+        fs::write(
+            &wrapped_mcp_path,
+            r#"{
+              "mcpServers": {
+                "ctx7": {
+                  "command": "${CLAUDE_PLUGIN_ROOT}/bin/ctx7-server",
+                  "args": ["--root", "${CLAUDE_PLUGIN_ROOT}/data"],
+                  "cwd": "${CLAUDE_PLUGIN_ROOT}",
+                  "env": {
+                    "PLUGIN_CACHE": "${CLAUDE_PLUGIN_ROOT}/cache",
+                    "CTX7_API_KEY": "super-secret"
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        // Plugin 2: top-level `{"<server_name>": {...}}` envelope, including a name that collides
+        // with standalone Codex config (scanned after Claude plugins) to verify precedence parity
+        // between `list()` and `compile_for_session()`.
+        let plugin_flat = dir.path().join("plugin-playwright");
+        fs::create_dir_all(&plugin_flat).unwrap();
+        let flat_mcp_path = plugin_flat.join(".mcp.json");
+        let flat_mcp_raw = r#"{
+          "playwright": {
+            "command": "npx",
+            "args": ["@playwright/mcp", "--config", "${CLAUDE_PLUGIN_ROOT}/pw.json"]
+          },
+          "shared-cli": {
+            "command": "${CLAUDE_PLUGIN_ROOT}/bin/plugin-shared"
+          }
+        }"#;
+        fs::write(&flat_mcp_path, flat_mcp_raw).unwrap();
+
+        let codex_path = dir.path().join("codex-config.toml");
+        fs::write(
+            &codex_path,
+            r#"
+[mcp_servers.shared-cli]
+command = "codex-shared-bin"
+args = ["--from-codex"]
+"#,
+        )
+        .unwrap();
+
+        // Plugin 3: explicitly disabled via `settings.json["enabledPlugins"]`.
+        let plugin_disabled = dir.path().join("plugin-disabled");
+        fs::create_dir_all(&plugin_disabled).unwrap();
+        fs::write(
+            plugin_disabled.join(".mcp.json"),
+            r#"{"disabledSrv": {"command": "node", "args": ["disabled.js"]}}"#,
+        )
+        .unwrap();
+
+        let installed_json = json!({
+            "version": 2,
+            "plugins": {
+                "context7@claude-plugins-official": [
+                    {
+                        "scope": "user",
+                        "installPath": plugin_wrapped.to_string_lossy(),
+                        "lastUpdated": "2026-03-01T00:00:00Z"
+                    }
+                ],
+                "playwright@claude-plugins-official": [
+                    {
+                        "scope": "user",
+                        "installPath": plugin_flat.to_string_lossy(),
+                        "lastUpdated": "2026-03-01T00:00:00Z"
+                    }
+                ],
+                "disabled-pack@marketplace": [
+                    {
+                        "scope": "user",
+                        "installPath": plugin_disabled.to_string_lossy(),
+                        "lastUpdated": "2026-03-01T00:00:00Z"
+                    }
+                ]
+            }
+        });
+        fs::write(
+            plugins_dir.join("installed_plugins.json"),
+            serde_json::to_string_pretty(&installed_json).unwrap(),
+        )
+        .unwrap();
+
+        let mgr = test_manager(
+            &dir,
+            McpScanRoots {
+                claude_config_dir: Some(claude_dir.clone()),
+                codex_config_path: Some(codex_path),
+                ..McpScanRoots::default()
+            },
+        );
+
+        // 1. Without `settings.json` (`enabledPlugins` absent), all three plugins are discovered.
+        let listed_all = mgr.list(None, None, false).expect("list without settings");
+        assert!(
+            listed_all
+                .servers
+                .iter()
+                .any(|s| s.id == "external:claude-plugin:disabled-pack-marketplace:disabledSrv")
+        );
+
+        // 2. With `enabledPlugins`, `true` is included and `false` is excluded.
+        fs::write(
+            claude_dir.join("settings.json"),
+            serde_json::to_string_pretty(&json!({
+                "enabledPlugins": {
+                    "context7@claude-plugins-official": true,
+                    "playwright@claude-plugins-official": true,
+                    "disabled-pack@marketplace": false
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let listed = mgr.list(None, None, false).expect("list with settings");
+        assert!(
+            !listed
+                .servers
+                .iter()
+                .any(|s| s.id == "external:claude-plugin:disabled-pack-marketplace:disabledSrv"),
+            "explicitly disabled Claude plugin must be excluded"
+        );
+
+        let wrapped_root_str = plugin_wrapped.to_string_lossy().into_owned();
+        let flat_root_str = plugin_flat.to_string_lossy().into_owned();
+
+        let ctx7 = listed
+            .servers
+            .iter()
+            .find(|s| s.id == "external:claude-plugin:context7-claude-plugins-official:ctx7")
+            .expect("wrapped mcpServers plugin entry must be discovered");
+        assert!(matches!(
+            &ctx7.source,
+            McpServerSource::ExternalCli { cli, path: Some(_) } if cli == "claude-plugin"
+        ));
+        match &ctx7.transport {
+            McpTransport::Stdio {
+                command,
+                args,
+                cwd,
+                env,
+                secret_env_keys,
+            } => {
+                assert_eq!(command, &format!("{wrapped_root_str}/bin/ctx7-server"));
+                assert_eq!(
+                    args,
+                    &vec!["--root".to_owned(), format!("{wrapped_root_str}/data")]
+                );
+                assert_eq!(cwd.as_deref(), Some(wrapped_root_str.as_str()));
+                assert_eq!(
+                    env.get("PLUGIN_CACHE").map(String::as_str),
+                    Some(format!("{wrapped_root_str}/cache").as_str())
+                );
+                assert!(!env.contains_key("CTX7_API_KEY"));
+                assert_eq!(secret_env_keys, &vec!["CTX7_API_KEY".to_owned()]);
+            }
+            other => panic!("expected stdio transport for ctx7, got {other:?}"),
+        }
+
+        let pw = listed
+            .servers
+            .iter()
+            .find(|s| {
+                s.id == "external:claude-plugin:playwright-claude-plugins-official:playwright"
+            })
+            .expect("top-level map plugin entry must be discovered");
+        match &pw.transport {
+            McpTransport::Stdio { command, args, .. } => {
+                assert_eq!(command, "npx");
+                assert_eq!(
+                    args,
+                    &vec![
+                        "@playwright/mcp".to_owned(),
+                        "--config".to_owned(),
+                        format!("{flat_root_str}/pw.json")
+                    ]
+                );
+            }
+            other => panic!("expected stdio transport for playwright, got {other:?}"),
+        }
+
+        // Verify standalone Codex (`shared-cli`) shadows the Claude plugin entry in BOTH `list()`
+        // and `compile_for_session()`, even though Claude plugins are scanned earlier.
+        let plugin_shared = listed
+            .servers
+            .iter()
+            .find(|s| {
+                s.id == "external:claude-plugin:playwright-claude-plugins-official:shared-cli"
+            })
+            .expect("plugin shared-cli entry");
+        assert_eq!(
+            plugin_shared.shadowed_by.as_deref(),
+            Some("external:codex:shared-cli")
+        );
+        let codex_shared = listed
+            .servers
+            .iter()
+            .find(|s| s.id == "external:codex:shared-cli")
+            .expect("codex shared-cli entry");
+        assert_eq!(codex_shared.shadowed_by, None);
+
+        // Verify `compile_for_session` carries expanded `${CLAUDE_PLUGIN_ROOT}` values and picks
+        // the unshadowed standalone Codex entry over the shadowed Claude plugin entry.
+        let (compiled, _fp) = mgr
+            .compile_for_session(None, None, None)
+            .expect("compile_for_session");
+        let compiled_shared = compiled
+            .iter()
+            .find(|s| s.name == "shared-cli")
+            .expect("shared-cli in compiled session");
+        assert_eq!(compiled_shared.id, "external:codex:shared-cli");
+        match &compiled_shared.transport {
+            CompiledMcpTransport::Stdio { command, .. } => {
+                assert_eq!(command, "codex-shared-bin");
+            }
+            other => panic!("expected compiled stdio transport for shared-cli, got {other:?}"),
+        }
+        let compiled_ctx7 = compiled
+            .iter()
+            .find(|s| s.name == "ctx7")
+            .expect("ctx7 in compiled session");
+        match &compiled_ctx7.transport {
+            CompiledMcpTransport::Stdio {
+                command,
+                args,
+                cwd,
+                env,
+            } => {
+                assert_eq!(
+                    command.as_str(),
+                    format!("{wrapped_root_str}/bin/ctx7-server")
+                );
+                assert_eq!(args[1], format!("{wrapped_root_str}/data"));
+                assert_eq!(cwd.as_deref(), Some(wrapped_root_str.as_str()));
+                assert_eq!(
+                    env.get("PLUGIN_CACHE").map(String::as_str),
+                    Some(format!("{wrapped_root_str}/cache").as_str())
+                );
+                assert_eq!(
+                    env.get("CTX7_API_KEY").map(String::as_str),
+                    Some("super-secret")
+                );
+            }
+            other => panic!("expected compiled stdio transport, got {other:?}"),
+        }
+
+        // Non-mutating toggle disables `playwright` in Pigcode without modifying `.mcp.json`.
+        let toggled = mgr
+            .toggle(
+                McpToggleParams {
+                    id: "external:claude-plugin:playwright-claude-plugins-official:playwright"
+                        .into(),
+                    enabled: false,
+                    project_id: None,
+                },
+                None,
+            )
+            .expect("toggle plugin MCP server");
+        assert!(!toggled.enabled);
+        assert_eq!(
+            fs::read_to_string(&flat_mcp_path).unwrap(),
+            flat_mcp_raw,
+            "toggling an external Claude plugin MCP server must never mutate .mcp.json"
+        );
+
+        let (compiled_after, _fp_after) = mgr
+            .compile_for_session(None, None, None)
+            .expect("compile after toggle");
+        assert!(
+            !compiled_after.iter().any(|s| s.name == "playwright"),
+            "disabled plugin MCP server must be omitted from session compilation"
+        );
+
+        // Delete on read-only plugin MCP server must be refused.
+        assert!(
+            mgr.delete("external:claude-plugin:playwright-claude-plugins-official:playwright")
+                .is_err()
+        );
     }
 }

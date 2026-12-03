@@ -2877,7 +2877,19 @@ impl DesktopState {
         let mut settings = SettingsState::sample();
         settings.agents.clear();
         settings.devices.clear();
+        settings.mcp_servers.clear();
+        settings.mcp_discovered_files.clear();
+        settings.mcp_expanded_ids.clear();
+        settings.mcp_project_id = None;
+        settings.skills.clear();
+        settings.skills_project_id = None;
+        settings.acp_registry_entries.clear();
+        settings.acp_registry_host_platform = None;
+        settings.agent_probes.clear();
         settings.active_host_id = "local".into();
+
+        let mut composer = ComposerState::default();
+        composer.available_skills.clear();
 
         let mut initial_term = TerminalViewState::default();
         initial_term.cwd_name = "本机".into();
@@ -2891,7 +2903,7 @@ impl DesktopState {
             local_profile_dir: None,
             local_host_error: None,
             host_colors: HashMap::new(),
-            composer: ComposerState::default(),
+            composer,
             bottom_terminals: vec![BottomTerminalTab {
                 seq: 1,
                 terminal: initial_term,
@@ -3475,6 +3487,7 @@ impl DesktopState {
 
     pub fn open_settings(&mut self, section: SettingsSection) {
         self.nav = PrimaryNav::Settings;
+        self.sidebar_open = true;
         self.settings.section = section;
         self.rail_hovered = None;
         self.sidebar_menu_open = false;

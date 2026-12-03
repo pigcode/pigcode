@@ -662,6 +662,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.settings.skills_project_menu_open = false;
             return true;
         }
+        if let Some(trig) = state.composer.active_trigger() {
+            state.composer.popup_dismissed_at = Some(trig.range.start);
+            return true;
+        }
         return false;
     }
 

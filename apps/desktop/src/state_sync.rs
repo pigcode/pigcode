@@ -1661,6 +1661,19 @@ impl DesktopState {
         tx.focus("composer_input", false);
     }
 
+    pub fn sync_composer_after_change(&mut self) {
+        self.composer.sync_after_change();
+        if self.live_mode
+            && self.composer.available_skills.is_empty()
+            && self
+                .composer
+                .active_trigger()
+                .is_some_and(|t| t.kind == TriggerKind::Skill && t.query.is_empty())
+        {
+            self.refresh_composer_skills();
+        }
+    }
+
     pub fn trigger_composer_skill(&mut self, tx: &mut rune::Tx) {
         if self.active_thread_offline_host().is_some() {
             return;
@@ -1679,6 +1692,9 @@ impl DesktopState {
         }
         self.composer.popup_dismissed_at = None;
         self.composer.sync_after_change();
+        if self.live_mode && self.composer.available_skills.is_empty() {
+            self.refresh_composer_skills();
+        }
         tx.focus("composer_input", false);
     }
 

@@ -869,6 +869,7 @@ fn skill_source_full_label(source: &SkillSource) -> String {
         SkillSource::ProjectClaude { .. } => "项目 .claude".into(),
         SkillSource::ExternalUser { cli, .. } => match cli.to_ascii_lowercase().as_str() {
             "claude" => "Claude".into(),
+            "claude-plugin" => "Claude 插件".into(),
             "codex" => "Codex".into(),
             "opencode" => "OpenCode".into(),
             "cursor" => "Cursor".into(),

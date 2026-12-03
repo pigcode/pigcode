@@ -593,7 +593,9 @@ impl ComposerState {
         let kind = match trigger_ch {
             '@' => TriggerKind::Mention,
             '/' => TriggerKind::Command,
-            '$' => TriggerKind::Skill,
+            // macOS Chinese IME Shift+4 emits fullwidth `￥` (`\u{FFE5}`); treat both `$` and `￥`
+            // as Skill triggers while preserving all boundary and price (`$100`/`￥100`) guards.
+            '$' | '\u{FFE5}' => TriggerKind::Skill,
             _ => return None,
         };
 
@@ -843,7 +845,19 @@ impl ComposerState {
 
         let trigger = self.active_trigger();
         let candidates = self.filtered_candidates();
+        let empty_skill_popup = trigger
+            .as_ref()
+            .is_some_and(|t| t.kind == TriggerKind::Skill)
+            && candidates.is_empty();
         let popup_open = trigger.is_some() && !candidates.is_empty();
+
+        if empty_skill_popup && ev.key == Key::Escape {
+            if let Some(t) = trigger {
+                self.popup_dismissed_at = Some(t.range.start);
+                self.push_log("按 Esc 关闭补全弹窗");
+            }
+            return true;
+        }
 
         if popup_open {
             match ev.key {
@@ -921,6 +935,7 @@ pub fn is_rejected_skill_query(query: &str) -> bool {
         first,
         '(' | '{'
             | '$'
+            | '\u{FFE5}'
             | '?'
             | '!'
             | '#'
@@ -965,6 +980,7 @@ pub fn skill_source_badge(source: &SkillSource) -> String {
         SkillSource::ManagedGlobal {} => "全局".into(),
         SkillSource::ExternalUser { cli, .. } => match cli.to_ascii_lowercase().as_str() {
             "claude" => "Claude".into(),
+            "claude-plugin" => "Claude 插件".into(),
             "codex" => "Codex".into(),
             "opencode" => "OpenCode".into(),
             "cursor" => "Cursor".into(),
@@ -1300,5 +1316,53 @@ mod tests {
         assert!(c.submit());
         assert!(c.pending_skills.is_empty());
         assert_eq!(c.messages.last().unwrap().skill_refs.len(), 1);
+    }
+
+    #[test]
+    fn fullwidth_yen_skill_trigger_guards_and_claude_plugin_badge() {
+        let mut c = ComposerState {
+            available_skills: vec![sample_skill(
+                "sk_plugin",
+                "tdd-workflow",
+                "Plugin TDD workflow",
+                SkillSource::ExternalUser {
+                    cli: "claude-plugin".into(),
+                    path: None,
+                },
+            )],
+            ..Default::default()
+        };
+
+        // macOS Chinese IME Shift+4 (`￥`) triggers at start or after whitespace and ranks cleanly.
+        c.edit.replace_text("￥");
+        let t0 = c
+            .active_trigger()
+            .expect("leading fullwidth ￥ must trigger Skill");
+        assert_eq!(t0.kind, TriggerKind::Skill);
+        assert_eq!(t0.query, "");
+
+        c.edit.replace_text("帮我审查 ￥tdd");
+        let t1 = c
+            .active_trigger()
+            .expect("￥ after whitespace must trigger Skill");
+        assert_eq!(t1.kind, TriggerKind::Skill);
+        assert_eq!(t1.query, "tdd");
+        let cands = c.filtered_candidates();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].badge.as_deref(), Some("Claude 插件"));
+
+        // Selecting a candidate cleanly removes the multi-byte `￥tdd` token.
+        assert!(c.apply_candidate("skill:sk_plugin"));
+        assert_eq!(c.edit.text, "帮我审查 ");
+        assert_eq!(c.pending_skills.len(), 1);
+
+        // Currency (`￥100`), punctuation (`￥￥`, `￥(`), env vars (`￥HOME`), and mid-word must NOT trigger.
+        for false_case in ["￥100", "价格 ￥99", "￥￥", "￥(x)", "￥HOME", "foo￥bar"] {
+            c.edit.replace_text(false_case);
+            assert!(
+                c.active_trigger().is_none(),
+                "{false_case} must not trigger skill popup"
+            );
+        }
     }
 }

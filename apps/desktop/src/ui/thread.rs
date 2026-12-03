@@ -336,7 +336,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .width(None)
         .on_edit(|s: &mut DesktopState| &mut s.composer.edit)
         .on_key(|s: &mut DesktopState, ev, tx| s.handle_composer_key_tx(ev, tx))
-        .on_change(|s: &mut DesktopState, _tx| s.composer.sync_after_change())
+        .on_change(|s: &mut DesktopState, _tx| s.sync_composer_after_change())
         .on_input_paste(|s: &mut DesktopState, content, _tx| s.handle_composer_paste(content))
         .build(&t.kit)
         .key("composer_input");
@@ -1348,7 +1348,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             })
             .on_change(|s: &mut DesktopState, tx| {
                 let was_expanded = s.composer.is_expanded(false);
-                s.composer.sync_after_change();
+                s.sync_composer_after_change();
                 if s.composer.is_expanded(false) != was_expanded {
                     tx.focus_when_shown("composer_input", false);
                 }
@@ -2663,8 +2663,8 @@ fn mount_composer_attach_menu(
         .gap(2.0)
         .child(add_image_item)
         .child(mention_item)
-        .child(skill_item)
-        .child(command_item);
+        .child(command_item)
+        .child(skill_item);
 
     layer.push(
         scrim::<DesktopState>("composer-attach-menu-scrim", |s| {
@@ -2923,8 +2923,13 @@ fn mount_composer_popup(
     layer: &mut Vec<El>,
 ) {
     let trigger = state.composer.active_trigger();
+    let is_skill_trigger = trigger
+        .as_ref()
+        .is_some_and(|tr| tr.kind == crate::composer::TriggerKind::Skill);
     let candidates = state.composer.filtered_candidates();
-    let popup_open = trigger.is_some() && !candidates.is_empty() && !state.composer.is_composing();
+    let popup_open = trigger.is_some()
+        && (!candidates.is_empty() || is_skill_trigger)
+        && !state.composer.is_composing();
     if !popup_open {
         return;
     }
@@ -2951,49 +2956,99 @@ fn mount_composer_popup(
         }
     };
 
-    let popup_items: Vec<PopupItem> = candidates
-        .iter()
-        .map(|item| {
-            let mut pi = PopupItem::new(item.id.clone(), item.label.clone())
-                .description(item.description.clone());
-            if let Some(badge) = &item.badge {
-                pi = pi.trailing(
-                    el().px(5.0)
-                        .py(1.0)
-                        .radius(4.0)
-                        .fill(t.field_bg)
-                        .child(text(badge.clone()).font(t.ty_small).color(t.text_muted)),
-                );
-            }
-            pi
-        })
-        .collect();
-
-    let list_el = PopupList::<DesktopState>::new("composer_popup_list", anchor_key)
-        .width((popup_w - 8.0).max(120.0))
-        .max_height(216.0)
-        .items(popup_items)
-        .active(Some(state.composer.popup_active))
-        .on_active(|s: &mut DesktopState, idx| {
-            s.composer.popup_active = idx;
-        })
-        .on_choose(|s: &mut DesktopState, id, tx| {
-            s.choose_composer_candidate_tx(id, tx);
-        })
-        .on_close(|s: &mut DesktopState| {
-            if let Some(trig) = s.composer.active_trigger() {
-                s.composer.popup_dismissed_at = Some(trig.range.start);
-            }
-        })
-        .build_list(&t.kit);
-
-    let footer_hint = if trigger
-        .as_ref()
-        .is_some_and(|tr| tr.kind == crate::composer::TriggerKind::Skill)
-    {
-        "↑↓ 选择 Skill · ↵ 附加胶囊 · Esc 关闭"
+    let (body_el, footer_hint) = if candidates.is_empty() {
+        let empty_msg = if state.composer.available_skills.is_empty() {
+            "当前项目与主机暂无可用 Skill"
+        } else {
+            "未找到匹配的 Skill"
+        };
+        let empty_body = col()
+            .key("composer-popup-empty")
+            .w_full()
+            .padding(6.0)
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .center_y()
+                    .child(text(empty_msg).font(t.ty_caption).color(t.text_muted)),
+            )
+            .child(
+                row()
+                    .key("composer-popup-open-skills")
+                    .role("button")
+                    .cursor(t.interactive_cursor())
+                    .w_full()
+                    .h(32.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .press_motion(Anim::INSTANT, Anim::INSTANT)
+                    .on_press(|s: &mut DesktopState| {
+                        if let Some(trig) = s.composer.active_trigger() {
+                            s.composer.popup_dismissed_at = Some(trig.range.start);
+                        }
+                        s.open_settings(crate::state::SettingsSection::Skills);
+                    })
+                    .child(icon(&icons::SPARK, 13.5).color(t.text_secondary))
+                    .child(
+                        text("前往设置 → Skills")
+                            .font(t.ty_ui)
+                            .color(t.text_primary)
+                            .grow(1.0),
+                    )
+                    .child(icon(&icons::CHEVRON_RIGHT, 12.5).color(t.text_muted)),
+            );
+        (empty_body, "前往设置管理或导入 Skills · Esc 关闭")
     } else {
-        "↑↓ 选择 · ↵ 插入 · Esc 关闭"
+        let popup_items: Vec<PopupItem> = candidates
+            .iter()
+            .map(|item| {
+                let mut pi = PopupItem::new(item.id.clone(), item.label.clone())
+                    .description(item.description.clone());
+                if let Some(badge) = &item.badge {
+                    pi = pi.trailing(
+                        el().px(5.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(t.field_bg)
+                            .child(text(badge.clone()).font(t.ty_small).color(t.text_muted)),
+                    );
+                }
+                pi
+            })
+            .collect();
+
+        let list_el = PopupList::<DesktopState>::new("composer_popup_list", anchor_key)
+            .width((popup_w - 8.0).max(120.0))
+            .max_height(216.0)
+            .items(popup_items)
+            .active(Some(state.composer.popup_active))
+            .on_active(|s: &mut DesktopState, idx| {
+                s.composer.popup_active = idx;
+            })
+            .on_choose(|s: &mut DesktopState, id, tx| {
+                s.choose_composer_candidate_tx(id, tx);
+            })
+            .on_close(|s: &mut DesktopState| {
+                if let Some(trig) = s.composer.active_trigger() {
+                    s.composer.popup_dismissed_at = Some(trig.range.start);
+                }
+            })
+            .build_list(&t.kit);
+
+        let hint = if is_skill_trigger {
+            "↑↓ 选择 Skill · ↵ 附加胶囊 · Esc 关闭"
+        } else {
+            "↑↓ 选择 · ↵ 插入 · Esc 关闭"
+        };
+        (el().w_full().padding(4.0).child(list_el), hint)
     };
 
     let footer = row()
@@ -3012,7 +3067,7 @@ fn mount_composer_popup(
         .border(0.5, t.control_border)
         .box_shadow(t.overlay_shadow_key)
         .clip_rounded(10.0)
-        .child(el().w_full().padding(4.0).child(list_el))
+        .child(body_el)
         .child(hairline(t.hairline).w_full())
         .child(footer);
 

@@ -1335,6 +1335,7 @@ pub(crate) fn mount_project_picker_popover(
 fn format_cli_name(cli: &str) -> String {
     match cli.to_ascii_lowercase().as_str() {
         "claude" => "Claude Code".into(),
+        "claude-plugin" => "Claude 插件".into(),
         "codex" => "Codex".into(),
         "opencode" => "OpenCode".into(),
         "cursor" => "Cursor".into(),

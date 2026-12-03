@@ -408,8 +408,7 @@ pub fn build_icon_rail(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         &icons::SETTINGS,
         expanded,
         |s: &mut DesktopState| {
-            s.nav = PrimaryNav::Settings;
-            s.rail_hovered = None;
+            s.open_settings(s.settings.section);
         },
     );
 

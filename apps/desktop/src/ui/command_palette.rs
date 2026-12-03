@@ -22,6 +22,8 @@ pub enum PaletteAction {
     OpenDiff,
     ToggleTerminal,
     OpenSettings,
+    OpenMcp,
+    OpenSkills,
     OpenHosts,
 }
 
@@ -158,6 +160,20 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
                 PaletteAction::OpenSettings,
             ),
             (
+                "管理 MCP 服务器",
+                "配置托管、项目级与外部发现的 MCP 工具服务器",
+                "",
+                &icons::PLUG,
+                PaletteAction::OpenMcp,
+            ),
+            (
+                "管理 Skills 技能",
+                "查看、编辑或导入项目与全局 Skills（输入 $ 调用）",
+                "",
+                &icons::SPARK,
+                PaletteAction::OpenSkills,
+            ),
+            (
                 "管理远程主机与配对",
                 "查看在线 / 离线主机或生成手机端配对码",
                 "",
@@ -207,6 +223,8 @@ pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut 
             state.toggle_terminal_drawer();
         }
         PaletteAction::OpenSettings => state.open_settings(SettingsSection::Agents),
+        PaletteAction::OpenMcp => state.open_settings(SettingsSection::Mcp),
+        PaletteAction::OpenSkills => state.open_settings(SettingsSection::Skills),
         PaletteAction::OpenHosts => state.open_settings(SettingsSection::RemoteHosts),
     }
 }
