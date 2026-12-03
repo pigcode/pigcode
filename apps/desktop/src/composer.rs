@@ -5,19 +5,22 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use pigcode_protocol::{DESKTOP_MAX_IMAGE_BYTES, MAX_MESSAGE_ATTACHMENTS};
+use pigcode_protocol::{
+    DESKTOP_MAX_IMAGE_BYTES, MAX_MESSAGE_ATTACHMENTS, SkillRef, SkillSource, SkillSummary,
+};
 use rune::{Key, KeyEvent, TextEdit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerKind {
     Mention,
     Command,
+    Skill,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveTrigger {
     pub kind: TriggerKind,
-    /// Byte range from the trigger char (`@` or `/`) to the current caret.
+    /// Byte range from the trigger char (`@`, `/`, or `$`) to the current caret.
     pub range: Range<usize>,
     pub query: String,
 }
@@ -337,6 +340,7 @@ pub struct SentMessage {
     pub text: String,
     pub pills: Vec<String>,
     pub attachments: Vec<ComposerImageDraft>,
+    pub skill_refs: Vec<SkillRef>,
 }
 
 pub struct ComposerState {
@@ -351,6 +355,10 @@ pub struct ComposerState {
     /// Pending local image attachments staged in the composer preview strip.
     pub pending_images: Vec<ComposerImageDraft>,
     pub next_image_id: u64,
+    /// Pending Skills explicitly attached via `$` trigger chips (sent in `skill_refs`).
+    pub pending_skills: Vec<SkillRef>,
+    /// Available enabled Skills hydrated for the active host/project (`$` trigger candidates).
+    pub available_skills: Vec<SkillSummary>,
     /// Whether the user is actively hovering dragged files over the composer drop target.
     pub image_drop_hover: bool,
     /// Dynamic `@` mention candidates synced from the active workspace's real file index.
@@ -362,7 +370,9 @@ pub struct ComposerState {
     pub wrapped: bool,
     /// Measured inner width of `composer_box` in logical pixels to prevent single-line crowding.
     pub last_box_width: f32,
-    /// Measured width of `new-thread-composer-frame` in logical pixels so `@`/`/` popups align 1:1.
+    /// Whether `last_box_width` reflects an actual laid-out `composer_box` rect (rather than the initial default).
+    pub box_width_measured: bool,
+    /// Measured width of `new-thread-composer-frame` in logical pixels so `@`/`/`/`$` popups align 1:1.
     pub last_new_thread_frame_width: f32,
 }
 
@@ -379,6 +389,7 @@ impl Default for ComposerState {
                 text: "欢迎体验 Pigcode Rust + Rune 门禁 PoC。请在此用中文拼音输入法测试预编辑、选词、回删、@ 引用、/ 命令及 ⇧↵ 换行。".into(),
                 pills: Vec::new(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
             }],
             next_msg_id: 1,
             event_log: vec!["Composer 初始化完成（rich + pill + IME 保护就绪）".into()],
@@ -386,11 +397,14 @@ impl Default for ComposerState {
             blocked_during_preedit: 0,
             pending_images: Vec::new(),
             next_image_id: 1,
+            pending_skills: Vec::new(),
+            available_skills: Vec::new(),
             image_drop_hover: false,
             workspace_files: Vec::new(),
             project_threads: Vec::new(),
             wrapped: false,
             last_box_width: 580.0,
+            box_width_measured: false,
             last_new_thread_frame_width: 0.0,
         }
     }
@@ -457,43 +471,80 @@ impl ComposerState {
         removed
     }
 
-    /// Returns whether the composer has non-empty user text, inline `@` pills, or staged images.
+    /// Appends a Skill chip to the pending skill list (deduplicating by Skill ID).
+    pub fn push_pending_skill(&mut self, skill: SkillRef) -> bool {
+        if self.pending_skills.iter().any(|s| s.id == skill.id) {
+            return false;
+        }
+        self.pending_skills.push(skill);
+        self.wrapped = true;
+        true
+    }
+
+    pub fn remove_pending_skill(&mut self, skill_id: &str) -> bool {
+        let before = self.pending_skills.len();
+        self.pending_skills.retain(|s| s.id != skill_id);
+        let removed = self.pending_skills.len() < before;
+        if removed {
+            self.sync_wrap_state();
+        }
+        removed
+    }
+
+    pub fn pop_last_pending_skill(&mut self) -> Option<SkillRef> {
+        let popped = self.pending_skills.pop();
+        if popped.is_some() {
+            self.sync_wrap_state();
+        }
+        popped
+    }
+
+    /// Returns whether the composer has non-empty user text, inline `@` pills, staged images, or Skills.
     #[must_use]
     pub fn has_content(&self) -> bool {
         !self.edit.text.trim().is_empty()
             || self.edit.pills().next().is_some()
             || !self.pending_images.is_empty()
+            || !self.pending_skills.is_empty()
     }
 
     /// Returns whether the composer card should render in two-row expanded layout (full-width
     /// editor above the bottom action bar) matching `pigcode-electron/packages/ui-composer/src/composer-layout.ts`.
-    /// Stays expanded once wrapped or holding images until emptied, and automatically expands when
+    /// Stays expanded once wrapped or holding images/skills until emptied, and automatically expands when
     /// the center column is too narrow for an uncrowded inline single-line layout.
     #[must_use]
     pub fn is_expanded(&self, tall: bool) -> bool {
         tall || self.wrapped
             || !self.pending_images.is_empty()
+            || !self.pending_skills.is_empty()
             || self.edit.pills().next().is_some()
             || self.edit.text.contains('\n')
             || (self.last_box_width > 0.0 && self.last_box_width < 660.0)
     }
 
-    /// Updates sticky `wrapped` state from current editor text/pills/images (returns `true` if changed).
+    /// Updates sticky `wrapped` state from current editor text/pills/images/skills (returns `true` if changed).
     pub fn sync_wrap_state(&mut self) -> bool {
         let prev = self.wrapped;
         let is_empty = self.edit.text.is_empty()
             && self.edit.pills().next().is_none()
-            && self.pending_images.is_empty();
+            && self.pending_images.is_empty()
+            && self.pending_skills.is_empty();
         if is_empty {
             self.wrapped = false;
         } else if !self.pending_images.is_empty()
+            || !self.pending_skills.is_empty()
             || self.edit.text.contains('\n')
             || self.edit.pills().next().is_some()
         {
             self.wrapped = true;
         } else {
             // Estimate inline text width against the compact editor slot (~box_width - 280px controls).
-            let compact_budget = (self.last_box_width - 280.0).max(120.0);
+            let box_w = if self.last_box_width > 0.0 {
+                self.last_box_width
+            } else {
+                724.0
+            };
+            let compact_budget = (box_w - 280.0).max(120.0);
             let est_w: f32 = self
                 .edit
                 .text
@@ -512,10 +563,12 @@ impl ComposerState {
     pub fn observe_editor_height(&mut self, height: f32, line_height: f32) {
         let is_empty = self.edit.text.is_empty()
             && self.edit.pills().next().is_none()
-            && self.pending_images.is_empty();
+            && self.pending_images.is_empty()
+            && self.pending_skills.is_empty();
         if is_empty {
             self.wrapped = false;
         } else if !self.pending_images.is_empty()
+            || !self.pending_skills.is_empty()
             || (line_height > 0.0 && height > line_height * 1.5)
         {
             self.wrapped = true;
@@ -528,19 +581,32 @@ impl ComposerState {
             return None;
         }
         let prefix = &self.edit.text[..caret];
-        let trigger_pos = prefix.rfind(['@', '/'])?;
-        let trigger_ch = prefix[trigger_pos..].chars().next()?;
+        // Locate the start of the active token after the nearest whitespace or CJK punctuation delimiter.
+        let token_start = prefix
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace() || matches!(ch, '，' | '。' | '：' | '（' | '('))
+            .map(|(idx, ch)| idx + ch.len_utf8())
+            .unwrap_or(0);
+        let token = &prefix[token_start..];
+        let trigger_ch = token.chars().next()?;
+        let kind = match trigger_ch {
+            '@' => TriggerKind::Mention,
+            '/' => TriggerKind::Command,
+            '$' => TriggerKind::Skill,
+            _ => return None,
+        };
 
-        // Require trigger to appear at start of text or after whitespace / CJK punctuation.
-        if trigger_pos > 0 {
-            let prev = prefix[..trigger_pos].chars().next_back()?;
-            if !prev.is_whitespace() && !matches!(prev, '，' | '。' | '：' | '（' | '(') {
+        // RFC 05 §3.3: `$` triggers ONLY at start of input or immediately after whitespace.
+        if kind == TriggerKind::Skill && token_start > 0 {
+            let prev = prefix[..token_start].chars().next_back()?;
+            if !prev.is_whitespace() {
                 return None;
             }
         }
 
         // Do not reopen a trigger the user explicitly dismissed with Escape at the same position.
-        if self.popup_dismissed_at == Some(trigger_pos) {
+        if self.popup_dismissed_at == Some(token_start) {
             return None;
         }
 
@@ -548,25 +614,25 @@ impl ComposerState {
         if self
             .edit
             .pills()
-            .any(|(r, _)| r.start <= trigger_pos && trigger_pos < r.end)
+            .any(|(r, _)| r.start <= token_start && token_start < r.end)
         {
             return None;
         }
 
-        let query = &prefix[trigger_pos + trigger_ch.len_utf8()..];
+        let query = &token[trigger_ch.len_utf8()..];
         if query.chars().any(char::is_whitespace) {
             return None;
         }
 
-        let kind = match trigger_ch {
-            '@' => TriggerKind::Mention,
-            '/' => TriggerKind::Command,
-            _ => return None,
-        };
+        // Anti-false-trigger guards for `$`: never trigger on digits (`$100`), shell punctuation
+        // (`$(cmd)`, `${VAR}`, `$$`, `$?`), or uppercase shell env variables (`$HOME`, `$PATH`).
+        if kind == TriggerKind::Skill && is_rejected_skill_query(query) {
+            return None;
+        }
 
         Some(ActiveTrigger {
             kind,
-            range: trigger_pos..caret,
+            range: token_start..caret,
             query: query.to_owned(),
         })
     }
@@ -633,6 +699,9 @@ impl ComposerState {
                 })
                 .map(StaticCandidate::to_item)
                 .collect(),
+            TriggerKind::Skill => {
+                rank_skill_candidates(&self.available_skills, &self.pending_skills, &trigger.query)
+            }
         }
     }
 
@@ -682,6 +751,24 @@ impl ComposerState {
                 // active at `trigger.range.start`, trapping subsequent Enter presses in the popup.
                 (!item.insert_text.ends_with(' ')).then_some(trigger.range.start)
             }
+            TriggerKind::Skill => {
+                // Remove the `$query` text cleanly and attach a removable Skill chip.
+                self.edit
+                    .set_selection(trigger.range.start, trigger.range.end);
+                self.edit.insert("");
+                let raw_id = item
+                    .id
+                    .strip_prefix("skill:")
+                    .unwrap_or(&item.id)
+                    .to_owned();
+                let name = item.insert_text.clone();
+                self.push_pending_skill(SkillRef {
+                    id: raw_id,
+                    name: name.clone(),
+                });
+                self.push_log(format!("选择 Skill：${name}"));
+                None
+            }
         };
         self.popup_active = 0;
         self.popup_dismissed_at = dismiss_at;
@@ -696,7 +783,7 @@ impl ComposerState {
             return false;
         }
         let trimmed = self.edit.text.trim();
-        if trimmed.is_empty() && self.pending_images.is_empty() {
+        if trimmed.is_empty() && self.pending_images.is_empty() && self.pending_skills.is_empty() {
             return false;
         }
         let pills = self
@@ -705,13 +792,14 @@ impl ComposerState {
             .map(|(_, id)| id.to_owned())
             .collect::<Vec<_>>();
         let body = trimmed.to_owned();
-        if body == "/clear" && self.pending_images.is_empty() {
+        if body == "/clear" && self.pending_images.is_empty() && self.pending_skills.is_empty() {
             self.messages.clear();
             self.edit.clear();
             self.push_log("执行 /clear");
             return true;
         }
         let attachments = std::mem::take(&mut self.pending_images);
+        let skill_refs = std::mem::take(&mut self.pending_skills);
         let id = self.next_msg_id;
         self.next_msg_id = self.next_msg_id.saturating_add(1);
         self.messages.push(SentMessage {
@@ -719,6 +807,7 @@ impl ComposerState {
             text: body.clone(),
             pills: pills.clone(),
             attachments: attachments.clone(),
+            skill_refs: skill_refs.clone(),
         });
         self.submit_count += 1;
         self.edit.clear();
@@ -726,11 +815,12 @@ impl ComposerState {
         self.popup_active = 0;
         self.popup_dismissed_at = None;
         self.push_log(format!(
-            "已发送第 {} 条消息（{} 字符，{} 个引用，{} 张图片）",
+            "已发送第 {} 条消息（{} 字符，{} 个引用，{} 张图片，{} 个技能）",
             self.submit_count,
             body.chars().count(),
             pills.len(),
-            attachments.len()
+            attachments.len(),
+            skill_refs.len(),
         ));
         true
     }
@@ -788,6 +878,16 @@ impl ComposerState {
         }
 
         match ev.key {
+            Key::Backspace
+                if self.edit.text.is_empty()
+                    && !self.pending_skills.is_empty()
+                    && !ev.mods.cmd
+                    && !ev.mods.ctrl
+                    && !ev.mods.alt =>
+            {
+                let _ = self.pop_last_pending_skill();
+                true
+            }
             Key::Enter => {
                 if ev.mods.shift {
                     // Shift+Enter inserts a newline instead of submitting.
@@ -804,5 +904,401 @@ impl ComposerState {
             }
             _ => false,
         }
+    }
+}
+
+/// Returns `true` when the text right after `$` looks like currency (`$100`), shell expansion
+/// (`$(cmd)`, `${VAR}`, `$$`, `$?`), or an all-uppercase shell environment variable (`$HOME`).
+#[must_use]
+pub fn is_rejected_skill_query(query: &str) -> bool {
+    let Some(first) = query.chars().next() else {
+        return false;
+    };
+    if first.is_ascii_digit() {
+        return true;
+    }
+    if matches!(
+        first,
+        '(' | '{'
+            | '$'
+            | '?'
+            | '!'
+            | '#'
+            | '*'
+            | '@'
+            | '\''
+            | '"'
+            | '\\'
+            | '='
+            | '['
+            | ')'
+            | '}'
+            | ']'
+            | '/'
+            | '.'
+            | ','
+            | ':'
+            | ';'
+            | '+'
+            | '~'
+            | '`'
+            | '|'
+            | '&'
+            | '<'
+            | '>'
+    ) {
+        return true;
+    }
+    // Reject classic ALL_UPPERCASE shell environment variables like `$HOME`, `$PATH`, `$API_KEY`.
+    query.len() >= 2
+        && first.is_ascii_uppercase()
+        && query
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Returns a concise Chinese badge label for a Skill's discovery source (RFC 05 §3.3).
+#[must_use]
+pub fn skill_source_badge(source: &SkillSource) -> String {
+    match source {
+        SkillSource::ProjectAgents { .. } | SkillSource::ProjectClaude { .. } => "项目".into(),
+        SkillSource::ManagedGlobal {} => "全局".into(),
+        SkillSource::ExternalUser { cli, .. } => match cli.to_ascii_lowercase().as_str() {
+            "claude" => "Claude".into(),
+            "codex" => "Codex".into(),
+            "opencode" => "OpenCode".into(),
+            "cursor" => "Cursor".into(),
+            other if !other.is_empty() => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                    None => "外部".into(),
+                }
+            }
+            _ => "外部".into(),
+        },
+        SkillSource::UniversalUser { .. } => "通用".into(),
+    }
+}
+
+/// Returns the 5-tier precedence rank of a Skill source (smaller = higher priority).
+#[must_use]
+pub fn skill_source_rank(source: &SkillSource) -> u8 {
+    match source {
+        SkillSource::ProjectAgents { .. } => 0,
+        SkillSource::ProjectClaude { .. } => 1,
+        SkillSource::ManagedGlobal {} => 2,
+        SkillSource::ExternalUser { .. } => 3,
+        SkillSource::UniversalUser { .. } => 4,
+    }
+}
+
+/// Ranks enabled, non-shadowed Skills matching `query` by `name` (exact > prefix > word-boundary >
+/// substring > fuzzy) > `description` > `scope` (RFC 05 §3.3).
+#[must_use]
+pub fn rank_skill_candidates(
+    skills: &[SkillSummary],
+    pending: &[SkillRef],
+    query: &str,
+) -> Vec<CandidateItem> {
+    type SkillRankKey = (u8, usize, u8, usize, String);
+
+    let q = query.trim().to_ascii_lowercase();
+    let mut scored: Vec<(SkillRankKey, CandidateItem)> = Vec::new();
+
+    for skill in skills {
+        if !skill.enabled || skill.shadowed_by.is_some() {
+            continue;
+        }
+        if pending.iter().any(|p| p.id == skill.id) {
+            continue;
+        }
+        let name_lower = skill.name.to_ascii_lowercase();
+        let slug_lower = skill.slug.to_ascii_lowercase();
+        let desc_lower = skill.description.to_ascii_lowercase();
+        let scope_rank = skill_source_rank(&skill.source);
+
+        let match_score = if q.is_empty() || name_lower == q || slug_lower == q {
+            Some((0u8, 0usize))
+        } else if name_lower.starts_with(&q) || slug_lower.starts_with(&q) {
+            Some((1, 0))
+        } else if matches_word_boundary(&name_lower, &q) || matches_word_boundary(&slug_lower, &q) {
+            Some((2, 0))
+        } else if let Some(pos) = name_lower.find(&q).or_else(|| slug_lower.find(&q)) {
+            Some((3, pos))
+        } else if let Some(span) = fuzzy_subsequence_span(&name_lower, &q)
+            .or_else(|| fuzzy_subsequence_span(&slug_lower, &q))
+        {
+            Some((4, span))
+        } else if desc_lower.starts_with(&q) {
+            Some((5, 0))
+        } else if matches_word_boundary(&desc_lower, &q) {
+            Some((6, 0))
+        } else {
+            desc_lower.find(&q).map(|pos| (7, pos))
+        };
+
+        let Some((tier, secondary)) = match_score else {
+            continue;
+        };
+
+        let item = CandidateItem {
+            id: format!("skill:{}", skill.id),
+            label: format!("${}", skill.name),
+            insert_text: skill.name.clone(),
+            description: if skill.description.trim().is_empty() {
+                "Skill 能力指令".into()
+            } else {
+                skill.description.clone()
+            },
+            badge: Some(skill_source_badge(&skill.source)),
+            kind: TriggerKind::Skill,
+        };
+        scored.push((
+            (tier, secondary, scope_rank, name_lower.len(), name_lower),
+            item,
+        ));
+    }
+
+    scored.sort_by(|a, b| a.0.cmp(&b.0));
+    scored.into_iter().take(24).map(|(_, item)| item).collect()
+}
+
+fn matches_word_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let bytes = haystack.as_bytes();
+    for (idx, _) in haystack.match_indices(needle) {
+        if idx == 0 {
+            return true;
+        }
+        let prev = bytes[idx - 1];
+        if matches!(prev, b'-' | b'_' | b' ' | b'/' | b'.') {
+            return true;
+        }
+    }
+    false
+}
+
+fn fuzzy_subsequence_span(haystack: &str, needle: &str) -> Option<usize> {
+    let mut needle_chars = needle.chars();
+    let first = needle_chars.next()?;
+    let mut start = None;
+    let mut current = Some(first);
+    for (idx, ch) in haystack.char_indices() {
+        if Some(ch) == current {
+            if start.is_none() {
+                start = Some(idx);
+            }
+            current = needle_chars.next();
+            if current.is_none() {
+                return start.map(|s| idx.saturating_sub(s));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use pigcode_protocol::{ProjectId, SkillScope, SkillSource, SkillSummary};
+
+    use super::*;
+
+    fn sample_skill(id: &str, name: &str, desc: &str, source: SkillSource) -> SkillSummary {
+        let scope = match &source {
+            SkillSource::ProjectAgents { .. } | SkillSource::ProjectClaude { .. } => {
+                SkillScope::Project {
+                    project_id: ProjectId("proj_1".into()),
+                }
+            }
+            _ => SkillScope::Global {},
+        };
+        let editable = matches!(
+            source,
+            SkillSource::ManagedGlobal {} | SkillSource::ProjectAgents { .. }
+        );
+        SkillSummary {
+            id: id.into(),
+            name: name.into(),
+            slug: name.into(),
+            description: desc.into(),
+            scope,
+            source,
+            enabled: true,
+            shadowed_by: None,
+            diagnostic: None,
+            file_count: 1,
+            editable,
+        }
+    }
+
+    #[test]
+    fn dollar_trigger_boundaries_and_anti_false_triggers() {
+        let mut c = ComposerState {
+            available_skills: vec![sample_skill(
+                "sk_1",
+                "tdd-workflow",
+                "Test-driven development",
+                SkillSource::ManagedGlobal {},
+            )],
+            ..Default::default()
+        };
+
+        // Start of input
+        c.edit.replace_text("$");
+        let trig = c.active_trigger().expect("leading $ must trigger");
+        assert_eq!(trig.kind, TriggerKind::Skill);
+        assert_eq!(trig.query, "");
+
+        // After whitespace
+        c.edit.replace_text("请使用 $tdd");
+        let trig = c.active_trigger().expect("whitespace + $ must trigger");
+        assert_eq!(trig.kind, TriggerKind::Skill);
+        assert_eq!(trig.query, "tdd");
+
+        // Mid-word must NOT trigger
+        c.edit.replace_text("foo$tdd");
+        assert!(c.active_trigger().is_none(), "mid-word $ must not trigger");
+
+        // After CJK punctuation without whitespace must NOT trigger (RFC 05 §3.3)
+        c.edit.replace_text("你好，$tdd");
+        assert!(
+            c.active_trigger().is_none(),
+            "$ after CJK comma without whitespace must not trigger"
+        );
+
+        // Currency digits must NOT trigger
+        for false_case in ["$100", "价格 $50.00", "$0"] {
+            c.edit.replace_text(false_case);
+            assert!(
+                c.active_trigger().is_none(),
+                "{false_case} must not trigger skill popup"
+            );
+        }
+
+        // Shell punctuation must NOT trigger
+        for false_case in ["$(ls -la)", "${HOME}", "$$", "$?", "$!", "echo $(pwd)"] {
+            c.edit.replace_text(false_case);
+            assert!(
+                c.active_trigger().is_none(),
+                "{false_case} must not trigger skill popup"
+            );
+        }
+
+        // Uppercase shell env vars must NOT trigger
+        for false_case in ["$HOME", "$PATH", "check $OPENAI_API_KEY"] {
+            c.edit.replace_text(false_case);
+            assert!(
+                c.active_trigger().is_none(),
+                "{false_case} must not trigger skill popup"
+            );
+        }
+
+        // Slash commands stay 100% pure (never mix Skills)
+        c.edit.replace_text("/tdd");
+        assert_eq!(c.active_trigger().unwrap().kind, TriggerKind::Command);
+        assert!(
+            c.filtered_candidates()
+                .iter()
+                .all(|item| item.kind == TriggerKind::Command)
+        );
+    }
+
+    #[test]
+    fn dollar_skill_ranking_prefers_name_then_description_then_scope() {
+        let skills = vec![
+            sample_skill(
+                "sk_desc",
+                "alpha-helper",
+                "review pull request carefully",
+                SkillSource::ProjectAgents { path: None },
+            ),
+            sample_skill(
+                "sk_global_exact",
+                "review",
+                "Global review skill",
+                SkillSource::ManagedGlobal {},
+            ),
+            sample_skill(
+                "sk_proj_exact",
+                "review",
+                "Project review skill",
+                SkillSource::ProjectAgents { path: None },
+            ),
+            sample_skill(
+                "sk_prefix",
+                "review-pr",
+                "PR reviewer",
+                SkillSource::ProjectAgents { path: None },
+            ),
+            sample_skill(
+                "sk_boundary",
+                "code-review",
+                "Code review checklist",
+                SkillSource::UniversalUser { path: None },
+            ),
+            {
+                let mut disabled = sample_skill(
+                    "sk_off",
+                    "review-disabled",
+                    "Disabled",
+                    SkillSource::ManagedGlobal {},
+                );
+                disabled.enabled = false;
+                disabled
+            },
+            {
+                let mut shadowed = sample_skill(
+                    "sk_shadow",
+                    "review-shadowed",
+                    "Shadowed",
+                    SkillSource::UniversalUser { path: None },
+                );
+                shadowed.shadowed_by = Some("sk_proj_exact".into());
+                shadowed
+            },
+        ];
+
+        let ranked = rank_skill_candidates(&skills, &[], "review");
+        let ids: Vec<&str> = ranked.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "skill:sk_proj_exact",
+                "skill:sk_global_exact",
+                "skill:sk_prefix",
+                "skill:sk_boundary",
+                "skill:sk_desc",
+            ]
+        );
+    }
+
+    #[test]
+    fn selecting_skill_cleans_text_and_attaches_removable_chip() {
+        let mut c = ComposerState {
+            available_skills: vec![sample_skill(
+                "sk_tdd",
+                "tdd-workflow",
+                "Red green refactor",
+                SkillSource::ProjectAgents { path: None },
+            )],
+            ..Default::default()
+        };
+        c.edit.replace_text("帮我写单测 $tdd");
+        assert!(c.apply_candidate("skill:sk_tdd"));
+        assert_eq!(c.edit.text, "帮我写单测 ");
+        assert_eq!(
+            c.pending_skills,
+            vec![SkillRef {
+                id: "sk_tdd".into(),
+                name: "tdd-workflow".into(),
+            }]
+        );
+        // Selecting submits skill_refs and clears pending_skills
+        assert!(c.submit());
+        assert!(c.pending_skills.is_empty());
+        assert_eq!(c.messages.last().unwrap().skill_refs.len(), 1);
     }
 }

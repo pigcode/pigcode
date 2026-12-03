@@ -28,7 +28,8 @@ use pigcode_client::{
     active_summary_item, classify_tool_family, summary_counts, summary_icon_kind,
 };
 use pigcode_protocol::{
-    CheckpointId, CheckpointPhase, NoticeLevel, RunId, ThreadEvent, ThreadEventPayload, ThreadId,
+    CheckpointId, CheckpointPhase, NoticeLevel, RunId, SkillRef, ThreadEvent, ThreadEventPayload,
+    ThreadId,
 };
 use rune::{
     Anim, Color, Easing, El, Icon, Image, LoopSpec, ScrollPos, ScrollSpec, Spring, SurfaceFit,
@@ -177,10 +178,16 @@ struct BubbleImageItem {
     height: Option<u32>,
 }
 
-fn turn_nav_prompt_label(body: &str, attachment_count: usize) -> String {
+fn turn_nav_prompt_label(body: &str, attachment_count: usize, skills: &[SkillRef]) -> String {
     let trimmed = body.trim();
     if !trimmed.is_empty() {
         trimmed.to_owned()
+    } else if !skills.is_empty() {
+        skills
+            .iter()
+            .map(|s| format!("${}", s.name))
+            .collect::<Vec<_>>()
+            .join(" ")
     } else if attachment_count > 0 {
         format!("{attachment_count} 张图片")
     } else {
@@ -797,7 +804,11 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
                 scope: "pending".into(),
                 turn_key: user_key.clone(),
                 user_key: user_key.clone(),
-                user_prompt: turn_nav_prompt_label(&opt.text, opt.attachments.len()),
+                user_prompt: turn_nav_prompt_label(
+                    &opt.text,
+                    opt.attachments.len(),
+                    &opt.skill_refs,
+                ),
                 assistant_preview: "正在回复…".into(),
             });
             column = column.child(render_user_turn(
@@ -805,6 +816,7 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
                 Some(nav_idx),
                 &opt.text,
                 &[],
+                &opt.skill_refs,
                 &bubble_imgs,
                 if idx == 0 { 12.0 } else { 32.0 },
                 format_menu_timestamp_ms(opt.created_at_ms),
@@ -851,7 +863,11 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
                     scope: thread_scope.to_owned(),
                     turn_key: user_key.clone(),
                     user_key: user_key.clone(),
-                    user_prompt: turn_nav_prompt_label(&opt.text, opt.attachments.len()),
+                    user_prompt: turn_nav_prompt_label(
+                        &opt.text,
+                        opt.attachments.len(),
+                        &opt.skill_refs,
+                    ),
                     assistant_preview: if state.is_active_thread_running() {
                         "正在回复…".into()
                     } else {
@@ -863,6 +879,7 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
                     Some(nav_idx),
                     &opt.text,
                     &[],
+                    &opt.skill_refs,
                     &bubble_imgs,
                     if idx == 0 { 12.0 } else { 32.0 },
                     format_menu_timestamp_ms(opt.created_at_ms),
@@ -969,7 +986,7 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
             scope: thread_scope.to_owned(),
             turn_key: user_key.clone(),
             user_key: user_key.clone(),
-            user_prompt: turn_nav_prompt_label(&opt.text, opt.attachments.len()),
+            user_prompt: turn_nav_prompt_label(&opt.text, opt.attachments.len(), &opt.skill_refs),
             assistant_preview: if state.is_active_thread_running() {
                 "正在回复…".into()
             } else {
@@ -981,6 +998,7 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
             Some(nav_idx),
             &opt.text,
             &[],
+            &opt.skill_refs,
             &bubble_imgs,
             pt,
             format_menu_timestamp_ms(opt.created_at_ms),
@@ -1050,7 +1068,7 @@ fn build_sample_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnN
             scope: scope.to_owned(),
             turn_key: user_key.clone(),
             user_key: user_key.clone(),
-            user_prompt: turn_nav_prompt_label(&msg.text, msg.attachments.len()),
+            user_prompt: turn_nav_prompt_label(&msg.text, msg.attachments.len(), &msg.skill_refs),
             assistant_preview: "暂无回复".into(),
         });
         column = column.child(render_user_turn(
@@ -1058,6 +1076,7 @@ fn build_sample_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnN
             Some(nav_idx),
             &msg.text,
             &msg.pills,
+            &msg.skill_refs,
             &bubble_imgs,
             32.0,
             "今天, 10:05".into(),
@@ -1107,6 +1126,7 @@ pub fn sample_showcase_timeline() -> ThreadTimeline {
         ThreadEventPayload::MessageUser {
             text: "检查 README 是否需要更新，并核对协议超时与重试配置".into(),
             attachments: Vec::new(),
+            skill_refs: Vec::new(),
         },
     );
     push(
@@ -1397,6 +1417,7 @@ pub fn build_client() -> Result<Client, ProtocolError> {
         ThreadEventPayload::MessageUser {
             text: "执行全量工作区测试与静态检查，确认没有回归".into(),
             attachments: Vec::new(),
+            skill_refs: Vec::new(),
         },
     );
     push(
@@ -1713,12 +1734,19 @@ fn append_projected_turn(
                     "暂无回复".into()
                 }
             });
+        let skill_refs: &[SkillRef] = if !turn.user_skill_refs.is_empty() {
+            &turn.user_skill_refs
+        } else if let Some(opt) = matched_opt {
+            &opt.skill_refs
+        } else {
+            &[]
+        };
         let nav_idx = nav_items.len();
         nav_items.push(TurnNavItem {
             scope: scope.to_owned(),
             turn_key: turn.key.clone(),
             user_key: user_key.clone(),
-            user_prompt: turn_nav_prompt_label(body, turn.user_attachments.len()),
+            user_prompt: turn_nav_prompt_label(body, turn.user_attachments.len(), skill_refs),
             assistant_preview,
         });
         let pt = if is_first_turn { 12.0 } else { 32.0 };
@@ -1733,6 +1761,7 @@ fn append_projected_turn(
             Some(nav_idx),
             body,
             &[],
+            skill_refs,
             &bubble_imgs,
             pt,
             timestamp_label,
@@ -3293,6 +3322,7 @@ fn render_user_turn(
     nav_idx: Option<usize>,
     body: &str,
     pills: &[String],
+    skill_refs: &[SkillRef],
     images: &[BubbleImageItem],
     pt: f32,
     timestamp_label: String,
@@ -3468,6 +3498,33 @@ fn render_user_turn(
             grid = grid.child(tile);
         }
         bubble = bubble.child(grid);
+    }
+
+    if !skill_refs.is_empty() {
+        let mut skill_row = row()
+            .key(format!("user-bubble-skills-{key}"))
+            .gap(6.0)
+            .flex_wrap();
+        for skill in skill_refs {
+            skill_row = skill_row.child(
+                row()
+                    .key(format!("user-bubble-skill-{key}-{}", skill.id))
+                    .h(22.0)
+                    .px(8.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(11.0)
+                    .fill(t.content_bg.alpha(if t.dark { 0.45 } else { 0.85 }))
+                    .border(0.5, t.hairline)
+                    .child(icon(&icons::SPARK, 11.0).color(t.text_secondary))
+                    .child(
+                        text(format!("${}", skill.name))
+                            .font(t.ty_small)
+                            .color(t.text_primary),
+                    ),
+            );
+        }
+        bubble = bubble.child(skill_row);
     }
 
     if !body.trim().is_empty() {

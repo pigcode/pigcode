@@ -331,7 +331,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     let editor = TextArea::new(&state.composer.edit)
         .plain()
         .label("新会话输入框")
-        .placeholder("想做什么？输入 @ 引用文件，/ 触发快捷命令")
+        .placeholder("想做什么？输入 @ 引用文件，/ 触发快捷命令，$ 调用 Skill")
         .auto_grow(2, 6)
         .width(None)
         .on_edit(|s: &mut DesktopState| &mut s.composer.edit)
@@ -342,6 +342,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .key("composer_input");
 
     let card_footer = build_composer_controls(state, t, layer);
+    let skills_strip = build_composer_skills_strip(state, t);
     let attach_strip = build_composer_attachments_strip(state, t);
     let drop_hover = state.composer.image_drop_hover;
 
@@ -358,6 +359,9 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .gap(8.0);
     if drop_hover {
         inner_card = inner_card.border(1.0, t.focus_border);
+    }
+    if let Some(strip) = skills_strip {
+        inner_card = inner_card.child(strip);
     }
     if let Some(strip) = attach_strip {
         inner_card = inner_card.child(strip);
@@ -1363,6 +1367,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         let attach_btn = build_composer_attach_trigger("composer-attach-btn", state, t);
         mount_composer_attach_menu(state, t, "composer-attach-btn", layer);
 
+        let skills_strip = build_composer_skills_strip(state, t);
         let attach_strip = build_composer_attachments_strip(state, t);
         let right_cluster = build_agent_and_send_cluster(state, t, layer);
         let box_border_w = if drop_hover { 1.0 } else { 0.5 };
@@ -1395,8 +1400,12 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .on_layout(|s: &mut DesktopState, rect| {
                     if rect[2] > 120.0 {
                         s.composer.last_box_width = rect[2];
+                        s.composer.box_width_measured = true;
                     }
                 });
+            if let Some(strip) = skills_strip {
+                card = card.child(strip);
+            }
             if let Some(strip) = attach_strip {
                 card = card.child(strip);
             }
@@ -1427,6 +1436,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .on_layout(|s: &mut DesktopState, rect| {
                     if rect[2] > 120.0 {
                         s.composer.last_box_width = rect[2];
+                        s.composer.box_width_measured = true;
                     }
                 })
                 .child(attach_btn)
@@ -2619,6 +2629,33 @@ fn mount_composer_attach_menu(
         command_item = command_item.opacity(0.5);
     }
 
+    let skill_item = row()
+        .key("composer-attach-skill")
+        .role("menuitem")
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .cursor(cursor)
+        .hover(t.hover)
+        .press(t.selected)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            s.composer_attach_menu_open = false;
+            s.trigger_composer_skill(tx);
+        })
+        .child(icon(&icons::SPARK, 13.5).color(t.text_secondary))
+        .child(
+            text("调用 Skill")
+                .font(t.ty_ui)
+                .color(t.text_primary)
+                .grow(1.0),
+        )
+        .child(text("$").font(t.ty_small).color(t.text_muted));
+
     let body = col()
         .key("composer-attach-menu")
         .w(196.0)
@@ -2626,6 +2663,7 @@ fn mount_composer_attach_menu(
         .gap(2.0)
         .child(add_image_item)
         .child(mention_item)
+        .child(skill_item)
         .child(command_item);
 
     layer.push(
@@ -2661,6 +2699,83 @@ fn build_composer_drop_hint(t: &PigcodeTheme) -> El {
                 .font(t.ty_caption)
                 .color(t.text_secondary),
         )
+}
+
+fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
+    if state.composer.pending_skills.is_empty() {
+        return None;
+    }
+    let cursor = t.interactive_cursor();
+    let mut strip = row()
+        .key("composer-skills-strip")
+        .w_full()
+        .gap(6.0)
+        .py(2.0)
+        .center_y()
+        .flex_wrap()
+        .instant_changes();
+
+    for skill in &state.composer.pending_skills {
+        let skill_id_open = skill.id.clone();
+        let skill_id_remove = skill.id.clone();
+        let tooltip = state
+            .composer
+            .available_skills
+            .iter()
+            .find(|s| s.id == skill.id)
+            .map(|s| s.description.clone())
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| format!("点击查看 Skill「{}」", skill.name));
+
+        let remove_btn = el()
+            .key(format!("composer-skill-remove-{}", skill.id))
+            .role("button")
+            .label(format!("移除 Skill {}", skill.name))
+            .help("移除 Skill")
+            .help_above()
+            .size(16.0, 16.0)
+            .radius(8.0)
+            .center()
+            .cursor(cursor)
+            .hover(t.selected)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(move |s: &mut DesktopState| {
+                let _ = s.composer.remove_pending_skill(&skill_id_remove);
+            })
+            .child(icon(&icons::CLOSE, 9.5).color(t.text_muted));
+
+        let chip = row()
+            .key(format!("composer-skill-chip-{}", skill.id))
+            .role("button")
+            .label(format!("Skill ${}", skill.name))
+            .help(tooltip)
+            .help_above()
+            .h(24.0)
+            .pl(8.0)
+            .pr(4.0)
+            .gap(5.0)
+            .center_y()
+            .radius(12.0)
+            .fill(t.field_bg)
+            .border(0.5, t.hairline)
+            .cursor(cursor)
+            .hover(t.hover)
+            .on_press(move |s: &mut DesktopState| {
+                s.open_settings(crate::state::SettingsSection::Skills);
+                s.open_skill_detail(&skill_id_open);
+            })
+            .child(icon(&icons::SPARK, 11.5).color(t.text_secondary))
+            .child(
+                text(format!("${}", skill.name))
+                    .font(t.ty_caption)
+                    .color(t.text_primary),
+            )
+            .child(remove_btn);
+
+        strip = strip.child(chip);
+    }
+
+    Some(strip)
 }
 
 fn build_composer_attachments_strip(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
@@ -2825,7 +2940,7 @@ fn mount_composer_popup(
                 avail.min(680.0)
             }
         }
-    } else if state.composer.last_box_width > 120.0 {
+    } else if state.composer.box_width_measured && state.composer.last_box_width > 120.0 {
         state.composer.last_box_width
     } else {
         let avail = (state.main_col_width - 48.0).max(240.0);
@@ -2855,7 +2970,7 @@ fn mount_composer_popup(
         .collect();
 
     let list_el = PopupList::<DesktopState>::new("composer_popup_list", anchor_key)
-        .width(popup_w)
+        .width((popup_w - 8.0).max(120.0))
         .max_height(216.0)
         .items(popup_items)
         .active(Some(state.composer.popup_active))
@@ -2872,17 +2987,22 @@ fn mount_composer_popup(
         })
         .build_list(&t.kit);
 
+    let footer_hint = if trigger
+        .as_ref()
+        .is_some_and(|tr| tr.kind == crate::composer::TriggerKind::Skill)
+    {
+        "↑↓ 选择 Skill · ↵ 附加胶囊 · Esc 关闭"
+    } else {
+        "↑↓ 选择 · ↵ 插入 · Esc 关闭"
+    };
+
     let footer = row()
         .key("composer-popup-hint")
         .w_full()
         .px(10.0)
         .py(5.0)
         .center_y()
-        .child(
-            text("↑↓ 选择 · ↵ 插入 · Esc 关闭")
-                .font(t.ty_small)
-                .color(t.text_muted),
-        );
+        .child(text(footer_hint).font(t.ty_small).color(t.text_muted));
 
     let card = col()
         .key("composer_popup")

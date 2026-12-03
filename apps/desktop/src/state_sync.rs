@@ -1,6 +1,7 @@
 //! Live synchronization and RPC dispatch methods bridging `DesktopState`, `pigcode_client::ClientStore`,
 //! and the embedded/remote `HostBridge`.
 
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -8,12 +9,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pigcode_client::{HostChannel, ThreadTimeline};
+use pigcode_protocol::methods::{
+    AcpRegistryInstallParams, AcpRegistryUninstallParams, AgentProbeParams, McpImportParams,
+    McpToggleParams, McpUpsertParams, SkillDeleteParams, SkillImportParams, SkillToggleParams,
+    SkillUpsertParams,
+};
 use pigcode_protocol::pairing::DesktopPairPayload;
 use pigcode_protocol::{
-    AgentInstanceOption, ApprovalDecision as ProtoApprovalDecision, CheckpointId,
-    CheckpointPhase as ProtoCheckpointPhase, DESKTOP_MAX_IMAGE_BYTES, DeviceRole, HostEvent,
-    HostId, PermissionMode, ProjectId, QuestionAnswer, RunId, ThreadEventPayload, ThreadId,
-    ThreadStatus, WorktreeId, WorktreeStatus,
+    AcpAuthMethodSummary, AcpProbeCapabilities, AcpProbeResult, AgentConfigSummary,
+    AgentInstanceOption, ApprovalDecision as ProtoApprovalDecision, CapabilityChangeKind,
+    CheckpointId, CheckpointPhase as ProtoCheckpointPhase, DESKTOP_MAX_IMAGE_BYTES, DeviceRole,
+    HostEvent, HostId, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
+    McpToolSummary, McpTransport, PermissionMode, ProjectId, QuestionAnswer, RunId, SkillDetail,
+    SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEventPayload, ThreadId, ThreadStatus,
+    WorktreeId, WorktreeStatus,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
@@ -26,11 +35,12 @@ use crate::host_bridge::{
 };
 use crate::state::{
     ActivePairingState, AgentConfigItem, AgentModelItem, AppearanceFontSizeField,
-    AppearanceHexField, CheckpointItem, CheckpointPhase, DesktopState, HomeView, HostUiMeta,
-    ImageLightboxState, LocalPreviewProbeStatus, OptimisticUserMessage, PrimaryNav, ProjectUiItem,
-    RemoteHostDialog, RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask, SettingsSection,
-    ThreadDisplay, TurnCheckpointDiff, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind,
-    schedule_label_for_mins,
+    AppearanceHexField, CheckpointItem, CheckpointPhase, CustomAcpDraft, DesktopState, HomeView,
+    HostUiMeta, ImageLightboxState, LocalPreviewProbeStatus, McpEditorDraft, McpImportDraft,
+    McpModal, McpTransportChoice, OptimisticUserMessage, PrimaryNav, ProjectUiItem,
+    RemoteHostDialog, RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow,
+    SettingsSection, SkillEditorDraft, SkillImportDraft, ThreadDisplay, TurnCheckpointDiff,
+    WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind, schedule_label_for_mins,
 };
 use crate::ui::theme::{
     AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
@@ -53,6 +63,8 @@ impl DesktopState {
         self.workbench.clear_for_live_boot();
         self.composer.messages.clear();
         self.composer.submit_count = 0;
+        self.composer.pending_skills.clear();
+        self.composer.available_skills.clear();
         self.selected_project_id = None;
         self.selected_project_name = "未选择项目".into();
         self.selected_host_name = "本机".into();
@@ -74,6 +86,23 @@ impl DesktopState {
         self.copied_feedback_expires_at = None;
         self.home_view = HomeView::NewThread;
         self.settings.agents.clear();
+        self.settings.agent_probes.clear();
+        self.settings.agent_probing_ids.clear();
+        self.settings.acp_registry_entries.clear();
+        self.settings.acp_registry_installing_ids.clear();
+        self.settings.acp_registry_host_platform = None;
+        self.settings.acp_registry_warning = None;
+        self.settings.mcp_servers.clear();
+        self.settings.mcp_discovered_files.clear();
+        self.settings.mcp_expanded_ids.clear();
+        self.settings.mcp_probing_ids.clear();
+        self.settings.mcp_project_id = None;
+        self.settings.mcp_modal = None;
+        self.settings.skills.clear();
+        self.settings.skills_project_id = None;
+        self.settings.skill_editor = SkillEditorDraft::default();
+        self.settings.skill_import = SkillImportDraft::default();
+        self.settings.custom_acp = CustomAcpDraft::default();
         self.settings.devices.clear();
         self.settings.active_pairing = None;
         self.settings.remote_pairing_banner = None;
@@ -216,6 +245,11 @@ impl DesktopState {
                 }
                 self.sync_from_store();
                 self.ensure_initial_selections();
+                self.refresh_composer_skills();
+                if self.nav == PrimaryNav::Settings && self.settings.active_host_id == host_id.0 {
+                    let sec = self.settings.section;
+                    self.refresh_settings_section_data(sec);
+                }
 
                 // Restore last active thread once after local host hydrates if enabled.
                 if !self.restored_initial_thread
@@ -254,10 +288,14 @@ impl DesktopState {
                 let mut should_mark_read = None;
                 let mut should_fetch_attachments = None;
                 let mut newly_added_project = None;
+                let mut cap_changed = None;
                 match &event {
                     HostEvent::ProjectChanged { project, removed } if !removed => {
                         self.expanded_projects.insert(project.id.0.clone());
                         newly_added_project = Some(project.id.0.clone());
+                    }
+                    HostEvent::CapabilitiesChanged { kind, .. } => {
+                        cap_changed = Some(*kind);
                     }
                     HostEvent::ThreadEvent { event: tev } => {
                         let is_active_thread = matches!(
@@ -313,6 +351,30 @@ impl DesktopState {
                     });
                 }
                 self.sync_from_store();
+
+                if let Some(kind) = cap_changed {
+                    match kind {
+                        CapabilityChangeKind::Mcp => {
+                            if self.settings.active_host_id == host_id.0 {
+                                self.refresh_settings_mcp();
+                            }
+                        }
+                        CapabilityChangeKind::Skills => {
+                            self.refresh_composer_skills();
+                            if self.settings.active_host_id == host_id.0 {
+                                self.refresh_settings_skills();
+                            }
+                        }
+                        CapabilityChangeKind::Agents => {
+                            if self.settings.active_host_id == host_id.0 {
+                                self.send_bridge(BridgeCommand::AgentRefresh {
+                                    host_id: host_id.clone(),
+                                });
+                                self.refresh_acp_registry(false);
+                            }
+                        }
+                    }
+                }
 
                 if let Some(pid) = newly_added_project {
                     if self.live_mode {
@@ -515,6 +577,240 @@ impl DesktopState {
                 self.store.set_host_agents(&host_id, instances, None);
                 self.sync_from_store();
                 self.ensure_selected_agent_valid();
+            }
+            BridgeEvent::AgentProbed {
+                host_id,
+                instance_id,
+                is_draft,
+                result,
+            } => {
+                if self.settings.active_host_id == host_id.0 {
+                    if is_draft {
+                        self.settings.custom_acp.probing = false;
+                        match result {
+                            Ok(probe) => {
+                                self.settings.custom_acp.error = None;
+                                self.settings.custom_acp.probe_result = Some(probe);
+                            }
+                            Err(err) => {
+                                self.settings.custom_acp.error = Some(err);
+                            }
+                        }
+                    } else if let Some(iid) = instance_id {
+                        self.settings.agent_probing_ids.remove(&iid);
+                        match result {
+                            Ok(probe) => {
+                                let msg = if probe.ok {
+                                    format!("探测通过（{}ms）", probe.latency_ms)
+                                } else {
+                                    format!(
+                                        "探测失败：{}",
+                                        probe.error.as_deref().unwrap_or("连接异常")
+                                    )
+                                };
+                                self.settings.agent_probes.insert(iid, probe);
+                                self.show_toast(msg);
+                            }
+                            Err(err) => self.show_toast(format!("探测 Agent 失败：{err}")),
+                        }
+                    }
+                }
+            }
+            BridgeEvent::AcpRegistryLoaded { host_id, result } => {
+                if self.settings.active_host_id == host_id.0 {
+                    self.settings.acp_registry_loading = false;
+                    match result {
+                        Ok(res) => {
+                            self.settings.acp_registry_entries = res.entries;
+                            self.settings.acp_registry_host_platform = Some(res.host_platform);
+                            self.settings.acp_registry_from_cache = res.from_cache;
+                            self.settings.acp_registry_warning = res.warning;
+                        }
+                        Err(err) => {
+                            self.settings.acp_registry_warning =
+                                Some(format!("加载 ACP 官方目录失败：{err}"));
+                        }
+                    }
+                }
+            }
+            BridgeEvent::AcpRegistryInstalled {
+                host_id,
+                registry_id,
+                result,
+            } => {
+                self.settings
+                    .acp_registry_installing_ids
+                    .remove(&registry_id);
+                if self.settings.active_host_id == host_id.0 {
+                    match result {
+                        Ok(installed) => {
+                            let name = installed.instance.display_name.clone();
+                            self.settings
+                                .agent_probes
+                                .insert(installed.instance.id.clone(), installed.probe);
+                            self.show_toast(format!("已安装并探测「{name}」"));
+                        }
+                        Err(err) => {
+                            self.show_toast(format!("安装「{registry_id}」失败：{err}"));
+                        }
+                    }
+                }
+            }
+            BridgeEvent::AcpRegistryUninstalled {
+                host_id,
+                instance_id,
+                result,
+            } => {
+                self.settings
+                    .acp_registry_installing_ids
+                    .remove(&instance_id);
+                if self.settings.active_host_id == host_id.0 {
+                    match result {
+                        Ok(()) => {
+                            self.settings.agent_probes.remove(&instance_id);
+                            self.show_toast("已卸载 ACP 目录 Agent");
+                        }
+                        Err(err) => self.show_toast(format!("卸载失败：{err}")),
+                    }
+                }
+            }
+            BridgeEvent::McpListLoaded {
+                host_id,
+                project_id,
+                result,
+            } => {
+                let proj_matches = project_id.as_ref().map(|p| p.0.as_str())
+                    == self.settings.mcp_project_id.as_deref();
+                if self.settings.active_host_id == host_id.0 && proj_matches {
+                    self.settings.mcp_loading = false;
+                    match result {
+                        Ok(res) => {
+                            self.settings.mcp_error = None;
+                            self.settings.mcp_servers = res.servers;
+                            self.settings.mcp_discovered_files = res.discovered_files;
+                        }
+                        Err(err) => {
+                            self.settings.mcp_error = Some(err);
+                        }
+                    }
+                }
+            }
+            BridgeEvent::McpUpserted { host_id, server } => {
+                if self.settings.active_host_id == host_id.0 {
+                    self.settings.mcp_modal = None;
+                    self.settings.mcp_editor = McpEditorDraft::default();
+                    self.settings.mcp_expanded_ids.insert(server.id.clone());
+                    self.show_toast(format!("已保存 MCP 服务器「{}」", server.name));
+                }
+            }
+            BridgeEvent::McpProbed {
+                host_id,
+                id,
+                result,
+            } => {
+                if self.settings.active_host_id == host_id.0 {
+                    self.settings.mcp_probing_ids.remove(&id);
+                    match result {
+                        Ok(probe) => {
+                            let ok = probe.ok;
+                            let tools_len = probe.tools.len();
+                            let latency = probe.latency_ms;
+                            let err_text = probe.error.clone();
+                            if let Some(entry) =
+                                self.settings.mcp_servers.iter_mut().find(|s| s.id == id)
+                            {
+                                entry.last_probe = Some(probe);
+                            }
+                            self.settings.mcp_expanded_ids.insert(id);
+                            if ok {
+                                self.show_toast(format!(
+                                    "探测通过：{tools_len} 个工具 · {latency}ms"
+                                ));
+                            } else {
+                                self.show_toast(format!(
+                                    "探测失败：{}",
+                                    err_text.as_deref().unwrap_or("连接异常")
+                                ));
+                            }
+                        }
+                        Err(err) => self.show_toast(format!("MCP 探测失败：{err}")),
+                    }
+                }
+            }
+            BridgeEvent::McpImported {
+                host_id,
+                imported,
+                skipped,
+            } => {
+                if self.settings.active_host_id == host_id.0 {
+                    self.settings.mcp_modal = None;
+                    self.settings.mcp_import = McpImportDraft::default();
+                    if skipped > 0 {
+                        self.show_toast(format!("已导入 {imported} 个服务器（跳过 {skipped} 个）"));
+                    } else {
+                        self.show_toast(format!("已导入 {imported} 个 MCP 服务器"));
+                    }
+                }
+            }
+            BridgeEvent::SkillListLoaded {
+                host_id,
+                project_id,
+                for_composer,
+                result,
+            } => match result {
+                Ok(res) => {
+                    if for_composer {
+                        let active_host = self.active_composer_host_id();
+                        let active_proj = self.active_composer_project_id();
+                        let proj_matches =
+                            project_id.as_ref().map(|p| p.0.as_str()) == active_proj.as_deref();
+                        if active_host == host_id.0 && proj_matches {
+                            self.composer.available_skills = res.skills.clone();
+                        }
+                    }
+                    if !for_composer && self.settings.active_host_id == host_id.0 {
+                        self.settings.skills_loading = false;
+                        self.settings.skills_error = None;
+                        self.settings.skills = res.skills.clone();
+                        // Also keep composer candidates fresh when looking at the same host/project.
+                        let active_host = self.active_composer_host_id();
+                        let active_proj = self.active_composer_project_id();
+                        let proj_matches =
+                            project_id.as_ref().map(|p| p.0.as_str()) == active_proj.as_deref();
+                        if active_host == host_id.0 && proj_matches {
+                            self.composer.available_skills = res.skills;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if !for_composer && self.settings.active_host_id == host_id.0 {
+                        self.settings.skills_loading = false;
+                        self.settings.skills_error = Some(err);
+                    }
+                }
+            },
+            BridgeEvent::SkillReadLoaded { host_id, result } => {
+                if self.settings.active_host_id == host_id.0 {
+                    match result {
+                        Ok(detail) => self.populate_skill_editor_from_detail(detail),
+                        Err(err) => self.show_toast(format!("读取 Skill 失败：{err}")),
+                    }
+                }
+            }
+            BridgeEvent::SkillSaved { host_id, skill } => {
+                if self.settings.active_host_id == host_id.0 {
+                    self.settings.skill_editor.open = false;
+                    self.settings.skill_editor.error = None;
+                    self.show_toast(format!("已保存 Skill「{}」", skill.name));
+                }
+                self.refresh_composer_skills();
+            }
+            BridgeEvent::SkillImportFolderPicked(path) => {
+                self.settings
+                    .skill_import
+                    .source_path_edit
+                    .replace_text(&path);
+                self.settings.skill_import.error = None;
             }
             BridgeEvent::HostNameUpdated { host_id, host_name } => {
                 if let Some(slot) = self.store.host_slot_mut(&host_id) {
@@ -1014,6 +1310,7 @@ impl DesktopState {
         }
         self.ensure_selected_agent_valid();
         self.sync_composer_thread_mentions();
+        self.refresh_composer_skills();
         if self.live_mode {
             self.send_bridge(BridgeCommand::WorktreeList {
                 host_id: HostId(proj.host_id),
@@ -1183,6 +1480,7 @@ impl DesktopState {
         self.sync_workspace_for_thread(thread_id);
         self.sync_active_thread_checkpoints(&th.id);
         self.ensure_thread_attachments_loaded(&th.id);
+        self.refresh_composer_skills();
         self.send_bridge(BridgeCommand::ThreadOpen {
             host_id: th.host_id,
             thread_id: th.id,
@@ -1363,6 +1661,27 @@ impl DesktopState {
         tx.focus("composer_input", false);
     }
 
+    pub fn trigger_composer_skill(&mut self, tx: &mut rune::Tx) {
+        if self.active_thread_offline_host().is_some() {
+            return;
+        }
+        let caret = self.composer.edit.focus.min(self.composer.edit.text.len());
+        let needs_space = caret > 0
+            && self.composer.edit.text.is_char_boundary(caret)
+            && self.composer.edit.text[..caret]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_whitespace());
+        if needs_space {
+            self.composer.edit.insert(" $");
+        } else {
+            self.composer.edit.insert("$");
+        }
+        self.composer.popup_dismissed_at = None;
+        self.composer.sync_after_change();
+        tx.focus("composer_input", false);
+    }
+
     /// Syncs recent non-archived threads for the currently selected project into `@` mention candidates.
     pub fn sync_composer_thread_mentions(&mut self) {
         let active_project = self
@@ -1525,6 +1844,7 @@ impl DesktopState {
             let popup_open = self.composer.active_trigger().is_some() && !candidates.is_empty();
             let raw = self.composer.edit.text.trim().to_owned();
             if self.composer.pending_images.is_empty()
+                && self.composer.pending_skills.is_empty()
                 && let Some(rewritten) = self.try_execute_slash_command(&raw, tx)
             {
                 if let Some(prompt) = rewritten {
@@ -1546,7 +1866,7 @@ impl DesktopState {
         if self.composer.submit_count > before {
             if self.live_mode {
                 if let Some(msg) = self.composer.messages.last().cloned() {
-                    self.dispatch_submitted_message(msg.text, msg.attachments, tx);
+                    self.dispatch_submitted_message(msg.text, msg.attachments, msg.skill_refs, tx);
                 }
             } else {
                 if was_new_thread {
@@ -1569,7 +1889,7 @@ impl DesktopState {
         self.composer.edit.replace_text(&prompt);
         if self.composer.submit() {
             if self.live_mode {
-                self.dispatch_submitted_message(prompt, Vec::new(), tx);
+                self.dispatch_submitted_message(prompt, Vec::new(), Vec::new(), tx);
             } else {
                 if was_new_thread {
                     self.home_view = HomeView::Thread("th_showcase".into());
@@ -1596,6 +1916,7 @@ impl DesktopState {
         }
         let body = self.composer.edit.text.trim().to_owned();
         if self.composer.pending_images.is_empty()
+            && self.composer.pending_skills.is_empty()
             && let Some(rewritten) = self.try_execute_slash_command(&body, tx)
         {
             if let Some(prompt) = rewritten {
@@ -1606,7 +1927,7 @@ impl DesktopState {
         if self.composer.submit()
             && let Some(msg) = self.composer.messages.last().cloned()
         {
-            self.dispatch_submitted_message(msg.text, msg.attachments, tx);
+            self.dispatch_submitted_message(msg.text, msg.attachments, msg.skill_refs, tx);
         }
     }
 
@@ -1637,7 +1958,7 @@ impl DesktopState {
                     && !claimed.contains(&(tid.to_owned(), ev.seq))
                     && matches!(
                         &ev.payload,
-                        ThreadEventPayload::MessageUser { text, attachments }
+                        ThreadEventPayload::MessageUser { text, attachments, .. }
                             if text.trim() == target_trimmed
                                 && (!target_has_images || !attachments.is_empty())
                     )
@@ -1665,6 +1986,7 @@ impl DesktopState {
         &mut self,
         text: String,
         attachments: Vec<ComposerImageDraft>,
+        skill_refs: Vec<SkillRef>,
         tx: &mut Tx,
     ) {
         self.user_message_menu = None;
@@ -1700,6 +2022,7 @@ impl DesktopState {
                     thread_id: None,
                     text: text.clone(),
                     attachments,
+                    skill_refs: skill_refs.clone(),
                     baseline_seq: 0,
                     matched_seq: None,
                     created_at_ms,
@@ -1729,6 +2052,7 @@ impl DesktopState {
                     plan_mode: self.selected_plan_mode,
                     text,
                     images: upload_images,
+                    skill_refs,
                 });
             }
             HomeView::PendingThread(_) => {
@@ -1756,6 +2080,7 @@ impl DesktopState {
                     thread_id: Some(tid.clone()),
                     text: text.clone(),
                     attachments,
+                    skill_refs: skill_refs.clone(),
                     baseline_seq,
                     matched_seq: None,
                     created_at_ms,
@@ -1772,6 +2097,7 @@ impl DesktopState {
                     permission_mode: Some(self.selected_permission_mode),
                     plan_mode: Some(self.selected_plan_mode),
                     images: upload_images,
+                    skill_refs,
                 });
             }
         }
@@ -2583,7 +2909,7 @@ impl DesktopState {
         }
         if self.live_mode {
             self.home_view = HomeView::NewThread;
-            self.dispatch_submitted_message(prompt, Vec::new(), tx);
+            self.dispatch_submitted_message(prompt, Vec::new(), Vec::new(), tx);
         } else {
             self.home_view = HomeView::Thread("th_showcase".into());
             self.submit_plain_prompt_tx(prompt, tx);
@@ -2944,15 +3270,42 @@ impl DesktopState {
             .filter(|m| m.enabled)
             .map(|m| m.id.clone())
             .collect();
+        let existing_summary = agent.config_summary.clone();
         let bin = self.settings.agent_binary_edit.text.trim().to_owned();
+        let effective_bin = if !bin.is_empty() {
+            Some(bin.as_str())
+        } else {
+            existing_summary
+                .as_ref()
+                .and_then(|s| s.command.as_deref())
+                .filter(|s| !s.trim().is_empty())
+        };
         let key = self.settings.agent_api_key_edit.text.trim().to_owned();
-        let config = build_agent_configure_payload(
-            (!bin.is_empty()).then_some(bin.as_str()),
+        let mut config = build_agent_configure_payload(
+            effective_bin,
             default_model_id.as_deref(),
             (!key.is_empty()).then_some(key.as_str()),
             None,
             &custom_models,
         );
+        if let (Some(summary), Some(obj)) = (existing_summary, config.as_object_mut()) {
+            if !summary.args.is_empty() {
+                obj.insert("launchArgs".into(), serde_json::json!(summary.args));
+            }
+            if !summary.env.is_empty() {
+                obj.insert("env".into(), serde_json::json!(summary.env));
+            }
+            if let Some(auth_id) = summary
+                .auth_method_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                obj.insert("authMethodId".into(), serde_json::json!(auth_id));
+            }
+            if summary.live_only {
+                obj.insert("liveOnly".into(), serde_json::json!(true));
+            }
+        }
         self.settings.agent_api_key_edit.replace_text("");
         let host_id = self.settings_target_host_id();
         self.send_bridge(BridgeCommand::AgentConfigure {
@@ -3749,6 +4102,1540 @@ impl DesktopState {
             self.workbench.open_file_preview(&rel, false);
         }
     }
+
+    // -----------------------------------------------------------------------
+    // M3 Capability Plugins: Settings Host Switch, MCP, Skills, Custom ACP & Registry
+    // -----------------------------------------------------------------------
+
+    /// Returns projects belonging to the currently active Settings host.
+    #[must_use]
+    pub fn settings_host_projects(&self) -> Vec<ProjectUiItem> {
+        let host_id = &self.settings.active_host_id;
+        self.projects
+            .iter()
+            .filter(|p| &p.host_id == host_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Switches the active Settings host, resetting host-scoped capability state and reloading
+    /// MCP, Skills, Agents, and ACP Registry data for the newly selected host.
+    pub fn select_settings_host(&mut self, host_id: String, host_name: String) {
+        self.settings.active_host_id = host_id;
+        self.settings.host_name_edit.replace_text(&host_name);
+        self.settings.active_pairing = None;
+        self.settings.mcp_project_menu_open = false;
+        self.settings.skills_project_menu_open = false;
+        self.settings.mcp_modal = None;
+        self.settings.skill_editor.open = false;
+        self.settings.skill_import.open = false;
+        self.settings.custom_acp.open = false;
+        self.settings.mcp_expanded_ids.clear();
+        self.settings.mcp_probing_ids.clear();
+        self.settings.agent_probes.clear();
+        self.settings.agent_probing_ids.clear();
+        self.settings.acp_registry_installing_ids.clear();
+        let first_proj = self.settings_host_projects().first().map(|p| p.id.clone());
+        self.settings.mcp_project_id = first_proj.clone();
+        self.settings.skills_project_id = first_proj;
+        self.sync_from_store();
+        if self.live_mode {
+            self.settings.mcp_servers.clear();
+            self.settings.mcp_discovered_files.clear();
+            self.settings.skills.clear();
+            self.settings.acp_registry_entries.clear();
+            self.refresh_settings_mcp();
+            self.refresh_settings_skills();
+            self.refresh_acp_registry(false);
+            let target_host = self.settings_target_host_id();
+            self.send_bridge(BridgeCommand::AgentRefresh {
+                host_id: target_host,
+            });
+        }
+    }
+
+    /// Ensures active project defaults exist and loads live data when entering a Settings section.
+    pub fn refresh_settings_section_data(&mut self, section: SettingsSection) {
+        self.ensure_settings_project_defaults();
+        if !self.live_mode {
+            return;
+        }
+        match section {
+            SettingsSection::Mcp => self.refresh_settings_mcp(),
+            SettingsSection::Skills => self.refresh_settings_skills(),
+            SettingsSection::Agents
+                if self.settings.acp_registry_entries.is_empty()
+                    && !self.settings.acp_registry_loading =>
+            {
+                self.refresh_acp_registry(false);
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_settings_project_defaults(&mut self) {
+        let host_projects = self.settings_host_projects();
+        let first_id = host_projects.first().map(|p| p.id.clone());
+        if self
+            .settings
+            .mcp_project_id
+            .as_deref()
+            .is_none_or(|pid| !host_projects.iter().any(|p| p.id == pid))
+        {
+            self.settings.mcp_project_id = first_id.clone();
+        }
+        if self
+            .settings
+            .skills_project_id
+            .as_deref()
+            .is_none_or(|pid| !host_projects.iter().any(|p| p.id == pid))
+        {
+            self.settings.skills_project_id = first_id;
+        }
+    }
+
+    fn active_composer_host_id(&self) -> String {
+        if let Some(th) = self.active_thread() {
+            return th.host_id.clone();
+        }
+        if let Some(pid) = &self.selected_project_id
+            && let Some(p) = self.project_by_id(pid)
+        {
+            return p.host_id.clone();
+        }
+        self.selected_host_id.clone()
+    }
+
+    fn active_composer_project_id(&self) -> Option<String> {
+        if let Some(th) = self.active_thread() {
+            return Some(th.project_id.clone());
+        }
+        self.selected_project_id.clone()
+    }
+
+    // ---- Slice 1: MCP Settings actions ----
+
+    pub fn refresh_settings_mcp(&mut self) {
+        self.ensure_settings_project_defaults();
+        if !self.live_mode {
+            return;
+        }
+        self.settings.mcp_loading = true;
+        let host_id = self.settings_target_host_id();
+        let project_id = self.settings.mcp_project_id.clone().map(ProjectId);
+        self.send_bridge(BridgeCommand::McpList {
+            host_id,
+            project_id,
+        });
+    }
+
+    pub fn select_mcp_project(&mut self, project_id: Option<String>) {
+        self.settings.mcp_project_id = project_id;
+        self.settings.mcp_project_menu_open = false;
+        self.refresh_settings_mcp();
+    }
+
+    pub fn open_mcp_create_modal(&mut self) {
+        self.ensure_settings_project_defaults();
+        let mut draft = McpEditorDraft::default();
+        draft.project_id = self.settings.mcp_project_id.clone();
+        draft.scope_is_project = self.settings.mcp_scope_filter
+            == crate::state::McpScopeFilter::Project
+            && draft.project_id.is_some();
+        self.settings.mcp_editor = draft;
+        self.settings.mcp_modal = Some(McpModal::Editor);
+    }
+
+    pub fn open_mcp_edit_modal(&mut self, id: &str) {
+        let Some(entry) = self
+            .settings
+            .mcp_servers
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let mut draft = McpEditorDraft {
+            editing_id: Some(entry.id.clone()),
+            name_edit: rune::TextEdit::new(&entry.name),
+            enabled: entry.enabled,
+            ..McpEditorDraft::default()
+        };
+        match entry.scope {
+            McpServerScope::Global {} => {
+                draft.scope_is_project = false;
+                draft.project_id = self.settings.mcp_project_id.clone();
+            }
+            McpServerScope::Project { project_id } => {
+                draft.scope_is_project = true;
+                draft.project_id = Some(project_id.0);
+            }
+        }
+        let mut next_id = 1u64;
+        match entry.transport {
+            McpTransport::Stdio {
+                command,
+                args,
+                cwd,
+                env,
+                secret_env_keys,
+            } => {
+                draft.transport = McpTransportChoice::Stdio;
+                draft.command_edit.replace_text(&command);
+                draft.args_edit.replace_text(join_cli_args(&args));
+                if let Some(c) = cwd {
+                    draft.cwd_edit.replace_text(&c);
+                }
+                for (k, v) in env {
+                    draft
+                        .kv_rows
+                        .push(SecretKvRow::new(next_id, &k, &v, false, false));
+                    next_id += 1;
+                }
+                for k in secret_env_keys {
+                    draft.original_secret_keys.push(k.clone());
+                    draft
+                        .kv_rows
+                        .push(SecretKvRow::new(next_id, &k, "", true, true));
+                    next_id += 1;
+                }
+            }
+            McpTransport::Http {
+                url,
+                headers,
+                secret_header_keys,
+            } => {
+                draft.transport = McpTransportChoice::Http;
+                draft.url_edit.replace_text(&url);
+                for (k, v) in headers {
+                    draft
+                        .kv_rows
+                        .push(SecretKvRow::new(next_id, &k, &v, false, false));
+                    next_id += 1;
+                }
+                for k in secret_header_keys {
+                    draft.original_secret_keys.push(k.clone());
+                    draft
+                        .kv_rows
+                        .push(SecretKvRow::new(next_id, &k, "", true, true));
+                    next_id += 1;
+                }
+            }
+            McpTransport::Sse {
+                url,
+                headers,
+                secret_header_keys,
+            } => {
+                draft.transport = McpTransportChoice::Sse;
+                draft.url_edit.replace_text(&url);
+                for (k, v) in headers {
+                    draft
+                        .kv_rows
+                        .push(SecretKvRow::new(next_id, &k, &v, false, false));
+                    next_id += 1;
+                }
+                for k in secret_header_keys {
+                    draft.original_secret_keys.push(k.clone());
+                    draft
+                        .kv_rows
+                        .push(SecretKvRow::new(next_id, &k, "", true, true));
+                    next_id += 1;
+                }
+            }
+        }
+        draft.next_kv_id = next_id;
+        self.settings.mcp_editor = draft;
+        self.settings.mcp_modal = Some(McpModal::Editor);
+    }
+
+    pub fn open_mcp_import_modal(&mut self) {
+        self.ensure_settings_project_defaults();
+        self.settings.mcp_import = McpImportDraft {
+            scope_is_project: false,
+            project_id: self.settings.mcp_project_id.clone(),
+            overwrite: false,
+            json_edit: rune::TextEdit::new(""),
+            error: None,
+        };
+        self.settings.mcp_modal = Some(McpModal::ImportJson);
+    }
+
+    pub fn close_mcp_modal(&mut self) {
+        self.settings.mcp_modal = None;
+        self.settings.mcp_editor.error = None;
+        self.settings.mcp_import.error = None;
+    }
+
+    pub fn add_mcp_kv_row(&mut self) {
+        let id = self.settings.mcp_editor.next_kv_id;
+        self.settings.mcp_editor.next_kv_id = id.saturating_add(1);
+        self.settings
+            .mcp_editor
+            .kv_rows
+            .push(SecretKvRow::new(id, "", "", false, false));
+    }
+
+    pub fn remove_mcp_kv_row(&mut self, row_id: u64) {
+        self.settings.mcp_editor.kv_rows.retain(|r| r.id != row_id);
+    }
+
+    pub fn toggle_mcp_kv_secret(&mut self, row_id: u64) {
+        if let Some(row) = self
+            .settings
+            .mcp_editor
+            .kv_rows
+            .iter_mut()
+            .find(|r| r.id == row_id)
+        {
+            row.is_secret = !row.is_secret;
+        }
+    }
+
+    pub fn toggle_mcp_kv_clear_secret(&mut self, row_id: u64) {
+        if let Some(row) = self
+            .settings
+            .mcp_editor
+            .kv_rows
+            .iter_mut()
+            .find(|r| r.id == row_id)
+        {
+            row.clear_existing_secret = !row.clear_existing_secret;
+            if row.clear_existing_secret {
+                row.value_edit.replace_text("");
+            }
+        }
+    }
+
+    pub fn save_mcp_editor(&mut self, probe_after_save: bool) {
+        let name = self.settings.mcp_editor.name_edit.text.trim().to_owned();
+        if name.is_empty() {
+            self.settings.mcp_editor.error = Some("服务器名称不能为空".into());
+            return;
+        }
+        if name.eq_ignore_ascii_case("pigcode") {
+            self.settings.mcp_editor.error =
+                Some("“pigcode” 为内置保留名称，请换用其他名称".into());
+            return;
+        }
+        let scope = if self.settings.mcp_editor.scope_is_project {
+            let Some(pid) = self
+                .settings
+                .mcp_editor
+                .project_id
+                .clone()
+                .or_else(|| self.settings.mcp_project_id.clone())
+            else {
+                self.settings.mcp_editor.error = Some("请选择要绑定的项目".into());
+                return;
+            };
+            McpServerScope::Project {
+                project_id: ProjectId(pid),
+            }
+        } else {
+            McpServerScope::Global {}
+        };
+
+        let mut plain_map = BTreeMap::new();
+        let mut secret_map = BTreeMap::new();
+        let mut secret_keys = Vec::new();
+        for row in &self.settings.mcp_editor.kv_rows {
+            let key = row.key_edit.text.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let val = row.value_edit.text.trim();
+            if row.is_secret {
+                if !val.is_empty() {
+                    // Typing a new non-empty value always overrides a previous "clear" toggle.
+                    secret_map.insert(key.to_owned(), val.to_owned());
+                    if !secret_keys.iter().any(|k| k == key) {
+                        secret_keys.push(key.to_owned());
+                    }
+                } else if row.clear_existing_secret {
+                    secret_map.insert(key.to_owned(), String::new());
+                } else if row.has_existing_secret && !secret_keys.iter().any(|k| k == key) {
+                    secret_keys.push(key.to_owned());
+                }
+            } else {
+                plain_map.insert(key.to_owned(), val.to_owned());
+            }
+        }
+        // Any previously sealed key that was removed via `×` or renamed must emit `""` so Host
+        // deletes it instead of preserving the old sealed value (unless promoted to plain).
+        for orig_key in &self.settings.mcp_editor.original_secret_keys {
+            if !secret_keys.iter().any(|k| k == orig_key)
+                && !secret_map.contains_key(orig_key)
+                && !plain_map.contains_key(orig_key)
+            {
+                secret_map.insert(orig_key.clone(), String::new());
+            }
+        }
+
+        let (transport, secret_env, secret_headers) = match self.settings.mcp_editor.transport {
+            McpTransportChoice::Stdio => {
+                let command = self.settings.mcp_editor.command_edit.text.trim().to_owned();
+                if command.is_empty() {
+                    self.settings.mcp_editor.error = Some("请填写 Stdio 启动命令".into());
+                    return;
+                }
+                let args = split_cli_args(&self.settings.mcp_editor.args_edit.text);
+                let cwd = {
+                    let c = self.settings.mcp_editor.cwd_edit.text.trim();
+                    (!c.is_empty()).then(|| c.to_owned())
+                };
+                (
+                    McpTransport::Stdio {
+                        command,
+                        args,
+                        cwd,
+                        env: plain_map,
+                        secret_env_keys: secret_keys,
+                    },
+                    secret_map,
+                    BTreeMap::new(),
+                )
+            }
+            McpTransportChoice::Http => {
+                let url = self.settings.mcp_editor.url_edit.text.trim().to_owned();
+                if url.is_empty() {
+                    self.settings.mcp_editor.error = Some("请填写 HTTP 服务 URL".into());
+                    return;
+                }
+                (
+                    McpTransport::Http {
+                        url,
+                        headers: plain_map,
+                        secret_header_keys: secret_keys,
+                    },
+                    BTreeMap::new(),
+                    secret_map,
+                )
+            }
+            McpTransportChoice::Sse => {
+                let url = self.settings.mcp_editor.url_edit.text.trim().to_owned();
+                if url.is_empty() {
+                    self.settings.mcp_editor.error = Some("请填写 SSE 服务 URL".into());
+                    return;
+                }
+                (
+                    McpTransport::Sse {
+                        url,
+                        headers: plain_map,
+                        secret_header_keys: secret_keys,
+                    },
+                    BTreeMap::new(),
+                    secret_map,
+                )
+            }
+        };
+
+        self.settings.mcp_editor.error = None;
+        let editing_id = self.settings.mcp_editor.editing_id.clone();
+        let enabled = self.settings.mcp_editor.enabled;
+
+        if !self.live_mode {
+            let id = editing_id.unwrap_or_else(|| format!("mcp_sample_{name}"));
+            let entry = McpServerEntry {
+                id: id.clone(),
+                name: name.clone(),
+                scope,
+                source: McpServerSource::Managed {},
+                transport,
+                enabled,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: probe_after_save.then(|| McpProbeSummary {
+                    ok: true,
+                    protocol_version: Some("2025-03-26".into()),
+                    server_name: Some(name.clone()),
+                    server_version: Some("1.0.0".into()),
+                    tools: vec![McpToolSummary {
+                        name: "ping".into(),
+                        description: Some("演示探测工具".into()),
+                    }],
+                    latency_ms: 48,
+                    error: None,
+                    probed_at_ms: 1_764_750_000_000,
+                }),
+            };
+            if let Some(slot) = self.settings.mcp_servers.iter_mut().find(|s| s.id == id) {
+                *slot = entry;
+            } else {
+                self.settings.mcp_servers.insert(0, entry);
+            }
+            self.settings.mcp_expanded_ids.insert(id);
+            self.settings.mcp_modal = None;
+            self.show_toast(format!("已保存 MCP 服务器「{name}」"));
+            return;
+        }
+
+        let host_id = self.settings_target_host_id();
+        let list_project_id = self.settings.mcp_project_id.clone().map(ProjectId);
+        if probe_after_save && let Some(ref eid) = editing_id {
+            self.settings.mcp_probing_ids.insert(eid.clone());
+        }
+        self.send_bridge(BridgeCommand::McpUpsert {
+            host_id,
+            params: McpUpsertParams {
+                id: editing_id,
+                name,
+                scope,
+                transport,
+                secret_env,
+                secret_headers,
+                enabled: Some(enabled),
+                agent_allowlist: None,
+            },
+            list_project_id,
+            probe_after_save,
+        });
+    }
+
+    pub fn submit_mcp_import_json(&mut self) {
+        let raw_json = self.settings.mcp_import.json_edit.text.trim().to_owned();
+        if raw_json.is_empty() {
+            self.settings.mcp_import.error =
+                Some("请粘贴标准 mcpServers 或 OpenCode mcp JSON 配置".into());
+            return;
+        }
+        let scope = if self.settings.mcp_import.scope_is_project {
+            let Some(pid) = self
+                .settings
+                .mcp_import
+                .project_id
+                .clone()
+                .or_else(|| self.settings.mcp_project_id.clone())
+            else {
+                self.settings.mcp_import.error = Some("请选择目标项目".into());
+                return;
+            };
+            McpServerScope::Project {
+                project_id: ProjectId(pid),
+            }
+        } else {
+            McpServerScope::Global {}
+        };
+        self.settings.mcp_import.error = None;
+        if !self.live_mode {
+            self.settings.mcp_modal = None;
+            self.show_toast("演示模式下已模拟解析导入 JSON");
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        let list_project_id = self.settings.mcp_project_id.clone().map(ProjectId);
+        self.send_bridge(BridgeCommand::McpImport {
+            host_id,
+            params: McpImportParams {
+                source_id: None,
+                raw_json: Some(raw_json),
+                scope,
+                overwrite: self.settings.mcp_import.overwrite,
+            },
+            list_project_id,
+        });
+    }
+
+    pub fn import_external_mcp_to_managed(&mut self, source_id: &str) {
+        let scope = self
+            .settings
+            .mcp_servers
+            .iter()
+            .find(|s| s.id == source_id)
+            .map(|s| s.scope.clone())
+            .unwrap_or(McpServerScope::Global {});
+        if !self.live_mode {
+            if let Some(mut cloned) = self
+                .settings
+                .mcp_servers
+                .iter()
+                .find(|s| s.id == source_id)
+                .cloned()
+            {
+                cloned.id = format!("mcp_imported_{}", cloned.name);
+                cloned.source = McpServerSource::Managed {};
+                self.settings.mcp_servers.insert(0, cloned);
+            }
+            self.show_toast("已导入为托管 MCP 服务器");
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        let list_project_id = self.settings.mcp_project_id.clone().map(ProjectId);
+        self.send_bridge(BridgeCommand::McpImport {
+            host_id,
+            params: McpImportParams {
+                source_id: Some(source_id.to_owned()),
+                raw_json: None,
+                scope,
+                overwrite: true,
+            },
+            list_project_id,
+        });
+    }
+
+    pub fn toggle_mcp_server(&mut self, id: &str, enabled: bool) {
+        if let Some(s) = self.settings.mcp_servers.iter_mut().find(|s| s.id == id) {
+            s.enabled = enabled;
+        }
+        if !self.live_mode {
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        let project_id = self.settings.mcp_project_id.clone().map(ProjectId);
+        self.send_bridge(BridgeCommand::McpToggle {
+            host_id,
+            params: McpToggleParams {
+                id: id.to_owned(),
+                enabled,
+                project_id: project_id.clone(),
+            },
+            list_project_id: project_id,
+        });
+    }
+
+    pub fn delete_mcp_server(&mut self, id: &str) {
+        if !self.live_mode {
+            self.settings.mcp_servers.retain(|s| s.id != id);
+            self.settings.mcp_expanded_ids.remove(id);
+            self.show_toast("已删除托管 MCP 服务器");
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        let list_project_id = self.settings.mcp_project_id.clone().map(ProjectId);
+        self.send_bridge(BridgeCommand::McpDelete {
+            host_id,
+            id: id.to_owned(),
+            list_project_id,
+        });
+    }
+
+    pub fn probe_mcp_server(&mut self, id: &str) {
+        if !self.live_mode {
+            self.settings.mcp_expanded_ids.insert(id.to_owned());
+            self.show_toast("演示模式下探测通过");
+            return;
+        }
+        self.settings.mcp_probing_ids.insert(id.to_owned());
+        let host_id = self.settings_target_host_id();
+        let project_id = self.settings.mcp_project_id.clone().map(ProjectId);
+        self.send_bridge(BridgeCommand::McpProbe {
+            host_id,
+            id: id.to_owned(),
+            project_id,
+        });
+    }
+
+    // ---- Slice 2: Skills Settings & Composer `$` actions ----
+
+    pub fn refresh_settings_skills(&mut self) {
+        self.ensure_settings_project_defaults();
+        if !self.live_mode {
+            return;
+        }
+        self.settings.skills_loading = true;
+        let host_id = self.settings_target_host_id();
+        let project_id = self.settings.skills_project_id.clone().map(ProjectId);
+        self.send_bridge(BridgeCommand::SkillList {
+            host_id,
+            project_id,
+            for_composer: false,
+        });
+    }
+
+    pub fn refresh_composer_skills(&mut self) {
+        if !self.live_mode {
+            self.composer.available_skills = self.settings.skills.clone();
+            return;
+        }
+        let host_id_str = self.active_composer_host_id();
+        if host_id_str.is_empty() {
+            return;
+        }
+        let project_id = self.active_composer_project_id().map(ProjectId);
+        self.send_bridge(BridgeCommand::SkillList {
+            host_id: HostId(host_id_str),
+            project_id,
+            for_composer: true,
+        });
+    }
+
+    pub fn select_skills_project(&mut self, project_id: Option<String>) {
+        self.settings.skills_project_id = project_id;
+        self.settings.skills_project_menu_open = false;
+        self.refresh_settings_skills();
+    }
+
+    pub fn open_skill_create_editor(&mut self) {
+        self.ensure_settings_project_defaults();
+        let mut draft = SkillEditorDraft {
+            open: true,
+            editable: true,
+            project_id: self.settings.skills_project_id.clone(),
+            scope_is_project: self.settings.skills_filter
+                == crate::state::SkillsFilter::ProjectSkills
+                && self.settings.skills_project_id.is_some(),
+            ..SkillEditorDraft::default()
+        };
+        draft.body_edit.replace_text(
+            "## 执行步骤\n\n1. 先明确变更目标与边界条件。\n2. 优先补充或运行验证测试。\n3. 汇报关键改动与验证结果。\n",
+        );
+        self.settings.skill_editor = draft;
+    }
+
+    pub fn open_skill_detail(&mut self, id: &str) {
+        if !self.live_mode {
+            let Some(summary) = self.settings.skills.iter().find(|s| s.id == id).cloned() else {
+                return;
+            };
+            let detail = SkillDetail {
+                path: match &summary.source {
+                    SkillSource::ProjectAgents { path }
+                    | SkillSource::ProjectClaude { path }
+                    | SkillSource::ExternalUser { path, .. }
+                    | SkillSource::UniversalUser { path } => path.clone(),
+                    SkillSource::ManagedGlobal {} => {
+                        Some(format!("~/.pigcode/skills/{}/SKILL.md", summary.slug))
+                    }
+                },
+                files: if summary.file_count > 1 {
+                    vec![
+                        "SKILL.md".into(),
+                        "references/checklist.md".into(),
+                        "scripts/verify.sh".into(),
+                    ]
+                } else {
+                    vec!["SKILL.md".into()]
+                },
+                body: format!(
+                    "# {}\n\n{}\n\n## 工作规范\n\n- 严格遵循仓库架构边界与测试门禁。\n- 交付前执行 `cargo test` 与 `cargo clippy` 验证。\n",
+                    summary.name, summary.description
+                ),
+                compatibility: None,
+                license: Some("MIT".into()),
+                metadata: BTreeMap::new(),
+                frontmatter: BTreeMap::new(),
+                summary,
+            };
+            self.populate_skill_editor_from_detail(detail);
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        let project_id = self.settings.skills_project_id.clone().map(ProjectId);
+        self.send_bridge(BridgeCommand::SkillRead {
+            host_id,
+            id: id.to_owned(),
+            project_id,
+        });
+    }
+
+    fn populate_skill_editor_from_detail(&mut self, detail: SkillDetail) {
+        let mut draft = SkillEditorDraft {
+            open: true,
+            editing_id: Some(detail.summary.id.clone()),
+            editable: detail.summary.editable,
+            preview_mode: !detail.summary.editable,
+            slug_touched: true,
+            license: detail.license,
+            compatibility: detail.compatibility,
+            metadata: detail.metadata,
+            files: detail.files,
+            path: detail.path,
+            source: Some(detail.summary.source),
+            error: None,
+            ..SkillEditorDraft::default()
+        };
+        match detail.summary.scope {
+            SkillScope::Global {} => {
+                draft.scope_is_project = false;
+                draft.project_id = self.settings.skills_project_id.clone();
+            }
+            SkillScope::Project { project_id } => {
+                draft.scope_is_project = true;
+                draft.project_id = Some(project_id.0);
+            }
+        }
+        draft.name_edit.replace_text(&detail.summary.name);
+        draft.slug_edit.replace_text(&detail.summary.slug);
+        draft.desc_edit.replace_text(&detail.summary.description);
+        draft.body_edit.replace_text(&detail.body);
+        self.settings.skill_editor = draft;
+    }
+
+    pub fn close_skill_editor(&mut self) {
+        self.settings.skill_editor.open = false;
+        self.settings.skill_editor.error = None;
+    }
+
+    pub fn save_skill_editor(&mut self) {
+        if !self.settings.skill_editor.editable {
+            return;
+        }
+        let name = self.settings.skill_editor.name_edit.text.trim().to_owned();
+        if name.is_empty() {
+            self.settings.skill_editor.error = Some("Skill 名称不能为空".into());
+            return;
+        }
+        let raw_slug = self.settings.skill_editor.slug_edit.text.trim();
+        let slug = if raw_slug.is_empty() {
+            derive_skill_slug(&name)
+        } else {
+            raw_slug.to_ascii_lowercase()
+        };
+        if !is_valid_skill_slug(&slug) {
+            self.settings.skill_editor.error =
+                Some("Slug 仅允许小写字母、数字、连字符 (-) 与下划线 (_)".into());
+            return;
+        }
+        let scope = if self.settings.skill_editor.scope_is_project {
+            let Some(pid) = self
+                .settings
+                .skill_editor
+                .project_id
+                .clone()
+                .or_else(|| self.settings.skills_project_id.clone())
+            else {
+                self.settings.skill_editor.error = Some("请选择目标项目".into());
+                return;
+            };
+            SkillScope::Project {
+                project_id: ProjectId(pid),
+            }
+        } else {
+            SkillScope::Global {}
+        };
+        let description = self.settings.skill_editor.desc_edit.text.trim().to_owned();
+        let body = self.settings.skill_editor.body_edit.text.clone();
+        let editing_id = self.settings.skill_editor.editing_id.clone();
+        let license = self.settings.skill_editor.license.clone();
+        let compatibility = self.settings.skill_editor.compatibility.clone();
+        let metadata = self.settings.skill_editor.metadata.clone();
+        self.settings.skill_editor.error = None;
+
+        if !self.live_mode {
+            let id = editing_id.unwrap_or_else(|| format!("managed:{slug}"));
+            let source = match &scope {
+                SkillScope::Global {} => SkillSource::ManagedGlobal {},
+                SkillScope::Project { .. } => SkillSource::ProjectAgents {
+                    path: Some(format!(".agents/skills/{slug}/SKILL.md")),
+                },
+            };
+            let summary = SkillSummary {
+                id: id.clone(),
+                name: name.clone(),
+                slug,
+                description,
+                scope,
+                source,
+                enabled: true,
+                shadowed_by: None,
+                diagnostic: None,
+                file_count: 1,
+                editable: true,
+            };
+            if let Some(slot) = self.settings.skills.iter_mut().find(|s| s.id == id) {
+                *slot = summary;
+            } else {
+                self.settings.skills.insert(0, summary);
+            }
+            self.composer.available_skills = self.settings.skills.clone();
+            self.settings.skill_editor.open = false;
+            self.show_toast(format!("已保存 Skill「{name}」"));
+            return;
+        }
+
+        let host_id = self.settings_target_host_id();
+        let list_project_id = self.settings.skills_project_id.clone().map(ProjectId);
+        self.send_bridge(BridgeCommand::SkillUpsert {
+            host_id,
+            params: SkillUpsertParams {
+                id: editing_id,
+                slug,
+                scope,
+                name,
+                description,
+                body,
+                compatibility,
+                license,
+                metadata,
+            },
+            list_project_id,
+        });
+    }
+
+    pub fn toggle_skill(&mut self, id: &str, enabled: bool) {
+        if let Some(sk) = self.settings.skills.iter_mut().find(|s| s.id == id) {
+            sk.enabled = enabled;
+        }
+        if !self.live_mode {
+            self.composer.available_skills = self.settings.skills.clone();
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        let project_id = self.settings.skills_project_id.clone().map(ProjectId);
+        self.send_bridge(BridgeCommand::SkillToggle {
+            host_id,
+            params: SkillToggleParams {
+                id: id.to_owned(),
+                enabled,
+                project_id: project_id.clone(),
+            },
+            list_project_id: project_id,
+        });
+    }
+
+    pub fn delete_skill(&mut self, id: &str) {
+        if !self.live_mode {
+            self.settings.skills.retain(|s| s.id != id);
+            self.composer.available_skills = self.settings.skills.clone();
+            if self.settings.skill_editor.editing_id.as_deref() == Some(id) {
+                self.settings.skill_editor.open = false;
+            }
+            self.show_toast("已删除托管 Skill");
+            return;
+        }
+        if self.settings.skill_editor.editing_id.as_deref() == Some(id) {
+            self.settings.skill_editor.open = false;
+        }
+        let host_id = self.settings_target_host_id();
+        let project_id = self.settings.skills_project_id.clone().map(ProjectId);
+        self.send_bridge(BridgeCommand::SkillDelete {
+            host_id,
+            params: SkillDeleteParams {
+                id: id.to_owned(),
+                project_id: project_id.clone(),
+            },
+            list_project_id: project_id,
+        });
+    }
+
+    pub fn import_external_skill_to_managed(&mut self, source_skill_id: &str) {
+        if !self.live_mode {
+            if let Some(mut cloned) = self
+                .settings
+                .skills
+                .iter()
+                .find(|s| s.id == source_skill_id)
+                .cloned()
+            {
+                cloned.id = format!("managed-global:{}", cloned.slug);
+                cloned.scope = SkillScope::Global {};
+                cloned.source = SkillSource::ManagedGlobal {};
+                cloned.editable = true;
+                self.settings.skills.insert(0, cloned);
+                self.composer.available_skills = self.settings.skills.clone();
+            }
+            self.settings.skill_editor.open = false;
+            self.show_toast("已导入为全局托管 Skill");
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        let project_id = self.settings.skills_project_id.clone().map(ProjectId);
+        self.send_bridge(BridgeCommand::SkillImport {
+            host_id,
+            params: SkillImportParams {
+                source_path: None,
+                source_skill_id: Some(source_skill_id.to_owned()),
+                project_id: project_id.clone(),
+                target_scope: SkillScope::Global {},
+                overwrite: true,
+            },
+            list_project_id: project_id,
+        });
+    }
+
+    pub fn open_skill_import_modal(&mut self) {
+        self.ensure_settings_project_defaults();
+        self.settings.skill_import = SkillImportDraft {
+            open: true,
+            source_path_edit: rune::TextEdit::new(""),
+            scope_is_project: false,
+            project_id: self.settings.skills_project_id.clone(),
+            overwrite: false,
+            error: None,
+        };
+    }
+
+    pub fn close_skill_import_modal(&mut self) {
+        self.settings.skill_import.open = false;
+        self.settings.skill_import.error = None;
+    }
+
+    pub fn pick_skill_import_folder(&mut self) {
+        if !self.live_mode {
+            self.settings
+                .skill_import
+                .source_path_edit
+                .replace_text("/Users/dev/skills/custom-review");
+            return;
+        }
+        self.send_bridge(BridgeCommand::PickSkillImportFolder);
+    }
+
+    pub fn submit_skill_import_dir(&mut self) {
+        let source_path = self
+            .settings
+            .skill_import
+            .source_path_edit
+            .text
+            .trim()
+            .to_owned();
+        if source_path.is_empty() {
+            self.settings.skill_import.error = Some("请选择或输入包含 SKILL.md 的目录路径".into());
+            return;
+        }
+        let target_scope = if self.settings.skill_import.scope_is_project {
+            let Some(pid) = self
+                .settings
+                .skill_import
+                .project_id
+                .clone()
+                .or_else(|| self.settings.skills_project_id.clone())
+            else {
+                self.settings.skill_import.error = Some("请选择目标项目".into());
+                return;
+            };
+            SkillScope::Project {
+                project_id: ProjectId(pid),
+            }
+        } else {
+            SkillScope::Global {}
+        };
+        self.settings.skill_import.error = None;
+        self.settings.skill_import.open = false;
+        if !self.live_mode {
+            self.show_toast("演示模式下已导入 Skill 目录");
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        let project_id = self.settings.skills_project_id.clone().map(ProjectId);
+        self.send_bridge(BridgeCommand::SkillImport {
+            host_id,
+            params: SkillImportParams {
+                source_path: Some(source_path),
+                source_skill_id: None,
+                project_id: project_id.clone(),
+                target_scope,
+                overwrite: self.settings.skill_import.overwrite,
+            },
+            list_project_id: project_id,
+        });
+    }
+
+    // ---- Slice 3: Custom ACP Lifecycle, Probe & Official ACP Registry actions ----
+
+    pub fn open_custom_acp_create(&mut self) {
+        let mut draft = CustomAcpDraft {
+            open: true,
+            ..CustomAcpDraft::default()
+        };
+        draft
+            .env_rows
+            .push(SecretKvRow::new(1, "", "", false, false));
+        draft.next_env_id = 2;
+        self.settings.custom_acp = draft;
+    }
+
+    pub fn open_custom_acp_edit(&mut self, instance_id: &str) {
+        let Some(agent) = self.settings.agents.iter().find(|a| a.id == instance_id) else {
+            return;
+        };
+        let summary = agent.config_summary.clone();
+        let command = summary
+            .as_ref()
+            .and_then(|s| s.command.clone())
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| agent.binary_path.clone());
+        let args = summary
+            .as_ref()
+            .map(|s| join_cli_args(&s.args))
+            .unwrap_or_default();
+        let auth_method = summary
+            .as_ref()
+            .and_then(|s| s.auth_method_id.clone())
+            .unwrap_or_default();
+        let live_only = summary.as_ref().is_some_and(|s| s.live_only);
+
+        let mut draft = CustomAcpDraft {
+            open: true,
+            editing_instance_id: Some(agent.id.clone()),
+            default_model_id: agent.default_model_id.clone(),
+            display_name_edit: rune::TextEdit::new(&agent.name),
+            command_edit: rune::TextEdit::new(&command),
+            args_edit: rune::TextEdit::new(&args),
+            auth_method_edit: rune::TextEdit::new(&auth_method),
+            live_only,
+            probe_result: self.settings.agent_probes.get(&agent.id).cloned(),
+            ..CustomAcpDraft::default()
+        };
+
+        let mut next_id = 1u64;
+        if let Some(summary) = summary {
+            for (k, v) in summary.env {
+                draft
+                    .env_rows
+                    .push(SecretKvRow::new(next_id, &k, &v, false, false));
+                next_id += 1;
+            }
+            for k in summary.secret_env_keys {
+                draft.original_secret_env_keys.push(k.clone());
+                draft
+                    .env_rows
+                    .push(SecretKvRow::new(next_id, &k, "", true, true));
+                next_id += 1;
+            }
+        }
+        if draft.env_rows.is_empty() {
+            draft
+                .env_rows
+                .push(SecretKvRow::new(next_id, "", "", false, false));
+            next_id += 1;
+        }
+        draft.next_env_id = next_id;
+        self.settings.custom_acp = draft;
+    }
+
+    pub fn close_custom_acp_editor(&mut self) {
+        self.settings.custom_acp.open = false;
+        self.settings.custom_acp.error = None;
+    }
+
+    pub fn add_custom_acp_env_row(&mut self) {
+        let id = self.settings.custom_acp.next_env_id;
+        self.settings.custom_acp.next_env_id = id.saturating_add(1);
+        self.settings
+            .custom_acp
+            .env_rows
+            .push(SecretKvRow::new(id, "", "", false, false));
+    }
+
+    pub fn remove_custom_acp_env_row(&mut self, row_id: u64) {
+        self.settings.custom_acp.env_rows.retain(|r| r.id != row_id);
+    }
+
+    pub fn toggle_custom_acp_env_secret(&mut self, row_id: u64) {
+        if let Some(row) = self
+            .settings
+            .custom_acp
+            .env_rows
+            .iter_mut()
+            .find(|r| r.id == row_id)
+        {
+            row.is_secret = !row.is_secret;
+        }
+    }
+
+    pub fn toggle_custom_acp_env_clear_secret(&mut self, row_id: u64) {
+        if let Some(row) = self
+            .settings
+            .custom_acp
+            .env_rows
+            .iter_mut()
+            .find(|r| r.id == row_id)
+        {
+            row.clear_existing_secret = !row.clear_existing_secret;
+            if row.clear_existing_secret {
+                row.value_edit.replace_text("");
+            }
+        }
+    }
+
+    fn build_custom_acp_config_json(&self) -> Result<serde_json::Value, String> {
+        let command = self.settings.custom_acp.command_edit.text.trim();
+        if command.is_empty() {
+            return Err("请填写 ACP 启动命令（如 npx 或可执行文件绝对路径）".into());
+        }
+        let args = split_cli_args(&self.settings.custom_acp.args_edit.text);
+        let mut env = serde_json::Map::new();
+        let mut secret_env = serde_json::Map::new();
+        let mut kept_secret_keys = HashSet::new();
+        for row in &self.settings.custom_acp.env_rows {
+            let k = row.key_edit.text.trim();
+            if k.is_empty() {
+                continue;
+            }
+            let v = row.value_edit.text.trim();
+            if row.is_secret {
+                if !v.is_empty() {
+                    // Typing a new non-empty value always overrides a prior "clear" toggle.
+                    secret_env.insert(k.to_owned(), serde_json::Value::String(v.to_owned()));
+                    kept_secret_keys.insert(k.to_owned());
+                } else if row.clear_existing_secret {
+                    secret_env.insert(k.to_owned(), serde_json::Value::String(String::new()));
+                } else if row.has_existing_secret {
+                    kept_secret_keys.insert(k.to_owned());
+                }
+            } else {
+                env.insert(k.to_owned(), serde_json::Value::String(v.to_owned()));
+            }
+        }
+        // Any previously sealed `secretEnv` key removed via `×`, renamed, or demoted to plain env
+        // must emit `""` in `secretEnv` so Host removes it from the sealed slot.
+        for orig_key in &self.settings.custom_acp.original_secret_env_keys {
+            if !kept_secret_keys.contains(orig_key) && !secret_env.contains_key(orig_key) {
+                secret_env.insert(orig_key.clone(), serde_json::Value::String(String::new()));
+            }
+        }
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("binaryPath".into(), serde_json::json!(command));
+        if !args.is_empty() {
+            obj.insert("launchArgs".into(), serde_json::json!(args));
+        }
+        if !env.is_empty() {
+            obj.insert("env".into(), serde_json::Value::Object(env));
+        }
+        if !secret_env.is_empty() {
+            obj.insert("secretEnv".into(), serde_json::Value::Object(secret_env));
+        }
+        let auth_method = self.settings.custom_acp.auth_method_edit.text.trim();
+        if !auth_method.is_empty() {
+            obj.insert("authMethodId".into(), serde_json::json!(auth_method));
+        }
+        if self.settings.custom_acp.live_only {
+            obj.insert("liveOnly".into(), serde_json::json!(true));
+        }
+        if let Some(default_model) = self
+            .settings
+            .custom_acp
+            .default_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            obj.insert("defaultModelId".into(), serde_json::json!(default_model));
+        }
+        Ok(serde_json::Value::Object(obj))
+    }
+
+    pub fn probe_custom_acp_draft(&mut self) {
+        let config = match self.build_custom_acp_config_json() {
+            Ok(v) => v,
+            Err(err) => {
+                self.settings.custom_acp.error = Some(err);
+                return;
+            }
+        };
+        self.settings.custom_acp.error = None;
+        if !self.live_mode {
+            let cmd = self.settings.custom_acp.command_edit.text.trim().to_owned();
+            self.settings.custom_acp.probe_result = Some(AcpProbeResult {
+                ok: true,
+                latency_ms: 118,
+                protocol_version: Some("1".into()),
+                agent_name: Some(cmd),
+                agent_version: Some("0.1.0".into()),
+                capabilities: AcpProbeCapabilities {
+                    load_session: true,
+                    resume_session: true,
+                    mcp_http: true,
+                    mcp_sse: false,
+                    image_prompt: true,
+                },
+                auth_methods: vec![AcpAuthMethodSummary {
+                    id: "api-key".into(),
+                    name: "API Key".into(),
+                    description: Some("使用环境变量密钥认证".into()),
+                }],
+                error: None,
+                stderr_tail: None,
+                probed_at_ms: 1_764_750_000_000,
+            });
+            return;
+        }
+        self.settings.custom_acp.probing = true;
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentProbe {
+            host_id,
+            params: AgentProbeParams {
+                instance_id: self.settings.custom_acp.editing_instance_id.clone(),
+                agent_id: Some("acp".into()),
+                draft_config: Some(config),
+            },
+            is_draft: true,
+        });
+    }
+
+    pub fn save_custom_acp_draft(&mut self) {
+        let display_name = self
+            .settings
+            .custom_acp
+            .display_name_edit
+            .text
+            .trim()
+            .to_owned();
+        if display_name.is_empty() {
+            self.settings.custom_acp.error = Some("请填写 Agent 显示名称".into());
+            return;
+        }
+        let config = match self.build_custom_acp_config_json() {
+            Ok(v) => v,
+            Err(err) => {
+                self.settings.custom_acp.error = Some(err);
+                return;
+            }
+        };
+        self.settings.custom_acp.error = None;
+        let instance_id = self.settings.custom_acp.editing_instance_id.clone();
+        if !self.live_mode {
+            let id =
+                instance_id.unwrap_or_else(|| format!("acp-{}", derive_skill_slug(&display_name)));
+            let cmd = self.settings.custom_acp.command_edit.text.trim().to_owned();
+            let args = split_cli_args(&self.settings.custom_acp.args_edit.text);
+            let mut env = BTreeMap::new();
+            let mut secret_env_keys = Vec::new();
+            for row in &self.settings.custom_acp.env_rows {
+                let k = row.key_edit.text.trim();
+                if k.is_empty() {
+                    continue;
+                }
+                let v = row.value_edit.text.trim();
+                if row.is_secret {
+                    if (!v.is_empty() || (row.has_existing_secret && !row.clear_existing_secret))
+                        && !secret_env_keys.iter().any(|existing| existing == k)
+                    {
+                        secret_env_keys.push(k.to_owned());
+                    }
+                } else {
+                    env.insert(k.to_owned(), v.to_owned());
+                }
+            }
+            let auth_method_id = {
+                let a = self.settings.custom_acp.auth_method_edit.text.trim();
+                (!a.is_empty()).then(|| a.to_owned())
+            };
+            let existing = self.settings.agents.iter().find(|a| a.id == id);
+            let default_model_id = self
+                .settings
+                .custom_acp
+                .default_model_id
+                .clone()
+                .or_else(|| existing.and_then(|e| e.default_model_id.clone()));
+            let models = existing.map(|e| e.models.clone()).unwrap_or_default();
+            let item = AgentConfigItem {
+                id: id.clone(),
+                agent_id: "acp".into(),
+                name: display_name.clone(),
+                installed: true,
+                enabled: true,
+                install_hint: None,
+                binary_path: cmd.clone(),
+                config_dir: "~/.pigcode/agents".into(),
+                default_model_id,
+                models,
+                config_summary: Some(AgentConfigSummary {
+                    command: Some(cmd),
+                    args,
+                    env,
+                    secret_env_keys,
+                    auth_method_id,
+                    live_only: self.settings.custom_acp.live_only,
+                }),
+            };
+            if let Some(slot) = self.settings.agents.iter_mut().find(|a| a.id == id) {
+                *slot = item;
+            } else {
+                self.settings.agents.push(item);
+            }
+            if let Some(probe) = self.settings.custom_acp.probe_result.clone() {
+                self.settings.agent_probes.insert(id, probe);
+            }
+            self.settings.custom_acp.open = false;
+            self.show_toast(format!("已保存自定义 ACP「{display_name}」"));
+            return;
+        }
+        self.settings.custom_acp.open = false;
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id,
+            agent_id: "acp".into(),
+            display_name: Some(display_name),
+            config,
+        });
+    }
+
+    pub fn probe_agent_instance(&mut self, instance_id: &str) {
+        if !self.live_mode {
+            self.show_toast(format!("演示模式下「{instance_id}」探测通过"));
+            return;
+        }
+        self.settings
+            .agent_probing_ids
+            .insert(instance_id.to_owned());
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentProbe {
+            host_id,
+            params: AgentProbeParams {
+                instance_id: Some(instance_id.to_owned()),
+                agent_id: None,
+                draft_config: None,
+            },
+            is_draft: false,
+        });
+    }
+
+    pub fn delete_agent_instance(&mut self, instance_id: &str, remove_registry_files: bool) {
+        if matches!(instance_id, "claude" | "claude-default") {
+            self.show_toast("内置默认 Agent 不可删除");
+            return;
+        }
+        if !self.live_mode {
+            self.settings.agents.retain(|a| a.id != instance_id);
+            self.settings.agent_probes.remove(instance_id);
+            if self.settings.selected_agent_idx >= self.settings.agents.len() {
+                self.settings.selected_agent_idx = self.settings.agents.len().saturating_sub(1);
+            }
+            self.show_toast(format!("已删除 Agent「{instance_id}」"));
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentDelete {
+            host_id,
+            instance_id: instance_id.to_owned(),
+            remove_registry_files,
+        });
+    }
+
+    pub fn refresh_acp_registry(&mut self, force_refresh: bool) {
+        if !self.live_mode {
+            self.show_toast("已刷新 ACP 官方目录");
+            return;
+        }
+        self.settings.acp_registry_loading = true;
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AcpRegistryList {
+            host_id,
+            force_refresh,
+        });
+    }
+
+    pub fn install_acp_registry_entry(
+        &mut self,
+        registry_id: &str,
+        display_name: Option<String>,
+        existing_instance_id: Option<String>,
+    ) {
+        if !self.live_mode {
+            if let Some(entry) = self
+                .settings
+                .acp_registry_entries
+                .iter_mut()
+                .find(|e| e.id == registry_id)
+            {
+                entry.installed_instance_id = Some(entry.id.clone());
+                entry.installed_version = Some(entry.version.clone());
+                entry.update_available = false;
+            }
+            self.show_toast(format!("演示模式下已安装「{registry_id}」"));
+            return;
+        }
+        self.settings
+            .acp_registry_installing_ids
+            .insert(registry_id.to_owned());
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AcpRegistryInstall {
+            host_id,
+            params: AcpRegistryInstallParams {
+                registry_id: registry_id.to_owned(),
+                display_name,
+                instance_id: existing_instance_id,
+            },
+        });
+    }
+
+    pub fn uninstall_acp_registry_entry(&mut self, instance_id: &str) {
+        if !self.live_mode {
+            for entry in &mut self.settings.acp_registry_entries {
+                if entry.installed_instance_id.as_deref() == Some(instance_id) {
+                    entry.installed_instance_id = None;
+                    entry.installed_version = None;
+                    entry.update_available = false;
+                }
+            }
+            self.show_toast("演示模式下已卸载 ACP 目录 Agent");
+            return;
+        }
+        self.settings
+            .acp_registry_installing_ids
+            .insert(instance_id.to_owned());
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AcpRegistryUninstall {
+            host_id,
+            params: AcpRegistryUninstallParams {
+                instance_id: instance_id.to_owned(),
+                remove_files: true,
+            },
+        });
+    }
+}
+
+fn split_cli_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else if ch == '\\'
+                && q == '"'
+                && let Some(next) = chars.next()
+            {
+                current.push(next);
+            } else {
+                current.push(ch);
+            }
+        } else if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                args.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+fn join_cli_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.chars().any(char::is_whitespace) {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn derive_skill_slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if matches!(ch, '-' | '_' | ' ' | '/' | '.') && !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
+fn is_valid_skill_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
@@ -3772,6 +5659,11 @@ fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
         "claude" => "~/.claude".into(),
         _ => "由 Host settings.json 管理".into(),
     };
+    let binary_path = opt
+        .config_summary
+        .as_ref()
+        .and_then(|s| s.command.clone())
+        .unwrap_or_default();
     AgentConfigItem {
         id: opt.id.clone(),
         agent_id: opt.agent_id.clone(),
@@ -3779,10 +5671,11 @@ fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
         installed: opt.available,
         enabled: opt.available,
         install_hint,
-        binary_path: opt.id.clone(),
+        binary_path,
         config_dir,
         default_model_id: opt.default_model_id.clone(),
         models,
+        config_summary: opt.config_summary.clone(),
     }
 }
 

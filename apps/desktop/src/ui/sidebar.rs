@@ -1488,10 +1488,7 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
                 let next = (idx + 1) % s.hosts.len();
                 let next_id = s.hosts[next].id.clone();
                 let next_name = s.hosts[next].name.clone();
-                s.settings.active_host_id = next_id;
-                s.settings.host_name_edit.replace_text(&next_name);
-                s.settings.active_pairing = None;
-                s.sync_from_store();
+                s.select_settings_host(next_id, next_name);
             }
         })
         .child(el().size(6.0, 6.0).radius(3.0).fill(host_dot.color(t.dark)))
@@ -1514,7 +1511,7 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
             t,
         )
         .on_press(move |s: &mut DesktopState| {
-            s.settings.section = sec;
+            s.open_settings(sec);
         })
     };
 
@@ -1548,7 +1545,9 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(host_picker)
         .child(el().h(4.0))
         .child(sec_row(SettingsSection::Agents, &icons::BOT))
-        .child(sec_row(SettingsSection::Daemon, &icons::PLUG))
+        .child(sec_row(SettingsSection::Mcp, &icons::PLUG))
+        .child(sec_row(SettingsSection::Skills, &icons::SPARK))
+        .child(sec_row(SettingsSection::Daemon, &icons::GLOBE))
 }
 
 fn flat_nav_row(

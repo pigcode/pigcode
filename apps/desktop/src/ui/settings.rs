@@ -27,22 +27,15 @@ use crate::ui::theme::{
     find_theme_preset, hex_rgb, hsv_to_color, parse_hex_rgb,
 };
 
-const ACP_PRESETS: &[(&str, &str)] = &[
-    ("codex-acp", "Codex (ACP)"),
-    ("gemini-acp", "Gemini CLI (ACP)"),
-    ("opencode-acp", "OpenCode (ACP)"),
-    ("claude-acp", "Claude Code (ACP)"),
-    ("goose-acp", "Goose (ACP)"),
-    ("kiro-acp", "Kiro (ACP)"),
-];
-
 pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let page = match state.settings.section {
         SettingsSection::General => build_general_section(state, t),
         SettingsSection::Appearance => build_appearance_section(state, t, layer),
         SettingsSection::Mobile => build_mobile_section(state, t),
         SettingsSection::RemoteHosts => build_remote_hosts_section(state, t, layer),
-        SettingsSection::Agents => build_agents_section(state, t, layer),
+        SettingsSection::Agents => super::settings_agents::build_agents_section(state, t, layer),
+        SettingsSection::Mcp => super::settings_mcp::build_mcp_section(state, t, layer),
+        SettingsSection::Skills => super::settings_skills::build_skills_section(state, t, layer),
         SettingsSection::Daemon => build_daemon_section(state, t),
     };
 
@@ -72,7 +65,7 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .child(content_col)
 }
 
-fn section_header(
+pub(crate) fn section_header(
     title: &'static str,
     subtitle: &'static str,
     trailing: Option<El>,
@@ -95,7 +88,11 @@ fn section_header(
 }
 
 /// Shared flat section group header: quiet `ty_ui_medium` title (+ optional right control) + `8px` + hairline.
-fn settings_group_header(title: impl Into<String>, trailing: Option<El>, t: &PigcodeTheme) -> El {
+pub(crate) fn settings_group_header(
+    title: impl Into<String>,
+    trailing: Option<El>,
+    t: &PigcodeTheme,
+) -> El {
     col()
         .w_full()
         .child(
@@ -116,7 +113,7 @@ fn settings_group_header(title: impl Into<String>, trailing: Option<El>, t: &Pig
 }
 
 /// Shared ChatGPT-style flat setting row (`min_h=56`, `py=11`, zero horizontal card inset).
-fn settings_flat_row(
+pub(crate) fn settings_flat_row(
     title: impl Into<String>,
     desc: impl Into<String>,
     control: El,
@@ -150,7 +147,7 @@ fn settings_flat_row(
 }
 
 /// Rounded primary capsule button (`h=32`, `r=16`, accent fill).
-fn pill_primary_btn(
+pub(crate) fn pill_primary_btn(
     key: impl Into<String>,
     label: impl Into<String>,
     t: &PigcodeTheme,
@@ -171,7 +168,7 @@ fn pill_primary_btn(
 }
 
 /// Rounded secondary outline capsule button (`h=32`, `r=16`, `0.5px` border, optional leading icon).
-fn pill_secondary_btn(
+pub(crate) fn pill_secondary_btn(
     key: impl Into<String>,
     label: impl Into<String>,
     leading: Option<&'static Icon>,
@@ -204,7 +201,7 @@ fn pill_secondary_btn(
 }
 
 /// Quiet ghost text button (`h=28`, `r=6`, transparent rest, subtle hover).
-fn quiet_text_btn(
+pub(crate) fn quiet_text_btn(
     key: impl Into<String>,
     label: impl Into<String>,
     color: Color,
@@ -227,7 +224,7 @@ fn quiet_text_btn(
 }
 
 /// Clean single-line borderless `TextInput::plain()` wrapped in a hairline rounded field (`h=32`).
-fn settings_field_input(
+pub(crate) fn settings_field_input(
     width: Option<f32>,
     radius: f32,
     edit: &rune::TextEdit,
@@ -263,7 +260,7 @@ fn settings_field_input(
 }
 
 /// Quiet inline status pill (`● <text>`).
-fn status_dot_label(
+pub(crate) fn status_dot_label(
     dot_color: Option<Color>,
     label: impl Into<String>,
     text_color: Color,
@@ -276,432 +273,13 @@ fn status_dot_label(
     r.child(text(label.into()).font(t.ty_caption).color(text_color))
 }
 
-fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    let cursor = t.interactive_cursor();
-    let rescan_btn = pill_secondary_btn(
-        "settings-agents-rescan",
-        "重新扫描",
-        Some(&icons::REFRESH),
-        false,
-        t,
-        |s| s.refresh_settings_agents(),
-    );
-
-    let add_agent_btn = pill_secondary_btn(
-        "settings-add-agent",
-        "添加 ACP Agent",
-        Some(&icons::PLUS),
-        state.settings.add_agent_menu_open,
-        t,
-        |s| {
-            s.settings.add_agent_menu_open = !s.settings.add_agent_menu_open;
-        },
-    );
-
-    if state.settings.add_agent_menu_open {
-        let mut menu_col = col()
-            .key("settings-add-agent-popover")
-            .w(192.0)
-            .padding(6.0)
-            .gap(2.0);
-        for &(preset_id, display_name) in ACP_PRESETS {
-            menu_col = menu_col.child(
-                row()
-                    .key(format!("add-acp-preset-{preset_id}"))
-                    .role("button")
-                    .cursor(cursor)
-                    .w_full()
-                    .h(30.0)
-                    .px(10.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(6.0)
-                    .hover(t.hover)
-                    .press(t.selected)
-                    .on_press(move |s: &mut DesktopState| {
-                        s.add_acp_preset_agent(preset_id, display_name);
-                    })
-                    .child(icons::agent_brand_icon(
-                        "acp",
-                        Some(preset_id),
-                        display_name,
-                        15.0,
-                        t,
-                    ))
-                    .child(
-                        text(display_name)
-                            .font(t.ty_ui)
-                            .color(t.text_primary)
-                            .grow(1.0),
-                    ),
-            );
-        }
-        layer.push(scrim("settings-add-agent-scrim", |s: &mut DesktopState| {
-            s.settings.add_agent_menu_open = false;
-        }));
-        let surface = popover::raised(&t.kit, menu_col, 10.0).on_press(|_: &mut DesktopState| {});
-        layer.push(popover::anchored(
-            &t.kit,
-            surface,
-            "settings-add-agent",
-            Placement::BottomEnd,
-            6.0,
-        ));
-    }
-
-    // Group 1: Flat hairline-separated list of detected/configured agents (no outer box).
-    let mut agents_group = col()
-        .key("settings-agents-card")
-        .w_full()
-        .child(settings_group_header(
-            "已配置 Agent",
-            Some(add_agent_btn),
-            t,
-        ));
-
-    if state.settings.agents.is_empty() {
-        agents_group = agents_group.child(
-            row()
-                .key("settings-agent-empty")
-                .w_full()
-                .py(18.0)
-                .gap(12.0)
-                .center_y()
-                .child(icon(&icons::BOT, 18.0).color(t.text_muted))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(2.0)
-                        .child(
-                            text("正在检测本机 Agent…")
-                                .font(t.ty_ui_medium)
-                                .color(t.text_primary),
-                        )
-                        .child(
-                            text("点击右上角「重新扫描」或右侧「添加 ACP Agent」配置实例")
-                                .font(t.ty_caption)
-                                .color(t.text_muted),
-                        ),
-                ),
-        );
-    } else {
-        let mut list_col = col().key("settings-agent-list").w_full().py(4.0).gap(2.0);
-        for (idx, agent) in state.settings.agents.iter().enumerate() {
-            let selected = state.settings.selected_agent_idx == idx;
-            let status_dot = if agent.installed {
-                t.success
-            } else {
-                t.text_muted.alpha(0.55)
-            };
-            let status_label = if agent.installed {
-                "已检测到"
-            } else {
-                "未安装"
-            };
-
-            let mut row_el = row()
-                .key(format!("settings-agent-row-{}", agent.id))
-                .role("button")
-                .cursor(cursor)
-                .w_full()
-                .min_h(48.0)
-                .px(10.0)
-                .py(8.0)
-                .gap(12.0)
-                .center_y()
-                .radius(8.0)
-                .fill(if selected {
-                    t.selected
-                } else {
-                    Color::TRANSPARENT
-                })
-                .on_press(move |s: &mut DesktopState| {
-                    s.settings.selected_agent_idx = idx;
-                    if let Some(a) = s.settings.agents.get(idx) {
-                        s.settings.agent_binary_edit.replace_text(&a.binary_path);
-                    }
-                })
-                .child(icons::agent_brand_icon(
-                    &agent.agent_id,
-                    Some(&agent.id),
-                    &agent.name,
-                    18.0,
-                    t,
-                ))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(agent.name.clone())
-                                .font(t.ty_ui_medium)
-                                .color(t.text_primary)
-                                .truncate(),
-                        )
-                        .child(status_dot_label(
-                            Some(status_dot),
-                            status_label,
-                            t.text_muted,
-                            t,
-                        )),
-                )
-                .children(agent.default_model_id.as_ref().map(|mid| {
-                    text(mid.clone())
-                        .font(t.ty_caption)
-                        .color(t.text_muted)
-                        .truncate()
-                }))
-                .child(
-                    Switch::new(agent.enabled)
-                        .flat()
-                        .label(format!("启用 {}", agent.name))
-                        .hide_label()
-                        .on_toggle(move |s: &mut DesktopState| {
-                            if let Some(a) = s.settings.agents.get_mut(idx) {
-                                a.enabled = !a.enabled;
-                            }
-                        })
-                        .build(&t.kit),
-                );
-            if !selected {
-                row_el = row_el.hover(t.hover);
-            }
-            list_col = list_col.child(row_el);
-        }
-        agents_group = agents_group.child(list_col);
-    }
-
-    let mut page = col()
-        .w_full()
-        .gap(22.0)
-        .child(section_header(
-            "Agent",
-            "管理当前主机上已安装的代码 Agent、可用模型与加密启动凭据",
-            Some(rescan_btn),
-            t,
-        ))
-        .child(agents_group);
-
-    // Groups 2 & 3: Selected agent models + startup credentials in flat hairline rows.
-    if !state.settings.agents.is_empty() {
-        let agent_idx = state
-            .settings
-            .selected_agent_idx
-            .min(state.settings.agents.len().saturating_sub(1));
-        let agent = &state.settings.agents[agent_idx];
-
-        let status_badge = status_dot_label(
-            Some(if agent.installed {
-                t.success
-            } else {
-                t.text_muted.alpha(0.55)
-            }),
-            if agent.installed {
-                "已检测到"
-            } else {
-                "未安装"
-            },
-            t.text_secondary,
-            t,
-        );
-
-        let mut models_group =
-            col()
-                .key("settings-agent-detail")
-                .w_full()
-                .child(settings_group_header(
-                    format!("{} · 可用模型", agent.name),
-                    Some(status_badge),
-                    t,
-                ));
-
-        if let Some(hint) = &agent.install_hint {
-            models_group = models_group.child(
-                el().w_full()
-                    .mt(10.0)
-                    .mb(4.0)
-                    .px(12.0)
-                    .py(9.0)
-                    .radius(10.0)
-                    .fill(t.field_bg)
-                    .child(
-                        text(hint.clone())
-                            .font(t.ty_caption)
-                            .color(t.text_secondary)
-                            .wrap(),
-                    ),
-            );
-        }
-
-        let mut models_list = col()
-            .key(format!("settings-agent-models-{}", agent.id))
-            .w_full()
-            .max_h(260.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            });
-
-        if agent.models.is_empty() {
-            models_list = models_list.child(
-                el().w_full().py(14.0).child(
-                    text("尚未发现内置模型，可在下方添加自定义模型 ID")
-                        .font(t.ty_caption)
-                        .color(t.text_muted),
-                ),
-            );
-        } else {
-            for (m_idx, m) in agent.models.iter().enumerate() {
-                if m_idx > 0 {
-                    models_list = models_list.child(hairline(t.hairline).w_full());
-                }
-                let mid_for_default = m.id.clone();
-                let mut m_row = row()
-                    .key(format!("agent-{agent_idx}-model-{m_idx}"))
-                    .role("button")
-                    .cursor(cursor)
-                    .w_full()
-                    .min_h(44.0)
-                    .py(8.0)
-                    .gap(10.0)
-                    .center_y()
-                    .radius(6.0)
-                    .on_press(move |s: &mut DesktopState| {
-                        s.set_selected_agent_default_model(&mid_for_default);
-                    })
-                    .child(
-                        text(m.display_name.clone())
-                            .font(if m.is_default {
-                                t.ty_ui_medium
-                            } else {
-                                t.ty_ui
-                            })
-                            .color(t.text_primary)
-                            .grow(1.0),
-                    )
-                    .children(m.is_default.then(|| {
-                        el().px(8.0)
-                            .py(2.0)
-                            .radius(10.0)
-                            .fill(t.field_bg)
-                            .child(text("默认").font(t.ty_small).color(t.text_secondary))
-                    }))
-                    .child(
-                        Switch::new(m.enabled)
-                            .flat()
-                            .label(format!("启用模型 {}", m.id))
-                            .hide_label()
-                            .on_toggle(move |s: &mut DesktopState| {
-                                if let Some(a) = s.settings.agents.get_mut(agent_idx)
-                                    && let Some(model) = a.models.get_mut(m_idx)
-                                {
-                                    model.enabled = !model.enabled;
-                                }
-                            })
-                            .build(&t.kit),
-                    );
-                if !m.is_default {
-                    m_row = m_row.hover(t.hover);
-                }
-                models_list = models_list.child(m_row);
-            }
-        }
-
-        let add_model_control = row()
-            .gap(8.0)
-            .center_y()
-            .child(settings_field_input(
-                Some(220.0),
-                16.0,
-                &state.settings.new_model_edit,
-                "自定义模型 ID",
-                "例如 claude-sonnet-4-6",
-                t,
-                |s| &mut s.settings.new_model_edit,
-            ))
-            .child(pill_primary_btn(
-                "settings-add-model-btn",
-                "添加",
-                t,
-                |s| {
-                    let id = s.settings.new_model_edit.text.trim().to_owned();
-                    if id.is_empty() {
-                        return;
-                    }
-                    s.settings.new_model_edit.replace_text("");
-                    s.save_selected_agent_config(Some(id));
-                },
-            ));
-
-        models_group = models_group
-            .child(models_list)
-            .child(hairline(t.hairline).w_full())
-            .child(settings_flat_row(
-                "添加自定义模型",
-                "点击上方模型行可设为默认，也可手动添加自定义模型 ID",
-                add_model_control,
-                t,
-            ));
-
-        let startup_group = col()
-            .w_full()
-            .child(settings_group_header(
-                "启动与凭据",
-                Some(
-                    text(format!("配置目录：{}", agent.config_dir))
-                        .font(t.ty_small)
-                        .color(t.text_muted),
-                ),
-                t,
-            ))
-            .child(settings_flat_row(
-                "可执行路径",
-                "指定 CLI 可执行文件名或绝对路径，留空则使用默认路径",
-                settings_field_input(
-                    Some(260.0),
-                    10.0,
-                    &state.settings.agent_binary_edit,
-                    "可执行路径",
-                    agent.binary_path.clone(),
-                    t,
-                    |s| &mut s.settings.agent_binary_edit,
-                ),
-                t,
-            ))
-            .child(hairline(t.hairline).w_full())
-            .child(settings_flat_row(
-                "API Key",
-                "可选：使用 local:v1: 本机密钥加密保存，不以明文落盘",
-                settings_field_input(
-                    Some(260.0),
-                    10.0,
-                    &state.settings.agent_api_key_edit,
-                    "API Key",
-                    "粘贴 API Key（可选）",
-                    t,
-                    |s| &mut s.settings.agent_api_key_edit,
-                ),
-                t,
-            ))
-            .child(hairline(t.hairline).w_full())
-            .child(
-                row()
-                    .w_full()
-                    .pt(12.0)
-                    .justify_end()
-                    .child(pill_primary_btn(
-                        "settings-save-agent-btn",
-                        "保存配置",
-                        t,
-                        |s| s.save_selected_agent_config(None),
-                    )),
-            );
-
-        page = page.child(models_group).child(startup_group);
-    }
-
-    page
+/// Quiet metadata pill badge used for transport, scope, source, and capabilities.
+pub(crate) fn quiet_badge(label: impl Into<String>, text_color: Color, t: &PigcodeTheme) -> El {
+    el().px(7.0)
+        .py(2.0)
+        .radius(6.0)
+        .fill(t.field_bg)
+        .child(text(label.into()).font(t.ty_small).color(text_color))
 }
 
 /// ChatGPT-inspired Appearance Studio:
@@ -2072,7 +1650,7 @@ fn build_px_size_input(
 }
 
 /// Quiet ChatGPT-style inline text choice bar (e.g. `[系统] 开启 关闭` or `[颜色] +/-`).
-fn build_inline_choice_pill<T: Copy + PartialEq + 'static>(
+pub(crate) fn build_inline_choice_pill<T: Copy + PartialEq + 'static>(
     key: &'static str,
     options: &[(&'static str, T)],
     current: T,
@@ -2544,7 +2122,7 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
 /// so clicks anywhere inside the modal panel (including blank padding/labels) never fall through to
 /// the scrim, background controls stay inert, Escape dismisses cleanly, and dirty forms ignore
 /// accidental outside clicks.
-fn mount_settings_modal(
+pub(crate) fn mount_settings_modal(
     dialog_key: &'static str,
     width: f32,
     allow_outside_click: bool,
@@ -2571,7 +2149,7 @@ fn mount_settings_modal(
         .role("dialog")
         .w(width)
         .max_w(width)
-        .max_h(680.0)
+        .max_h(760.0)
         .radius(14.0)
         .fill(t.elevated_bg)
         .border(0.5, t.hairline)
@@ -2581,7 +2159,7 @@ fn mount_settings_modal(
         .child(
             col()
                 .w_full()
-                .max_h(680.0)
+                .max_h(760.0)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })

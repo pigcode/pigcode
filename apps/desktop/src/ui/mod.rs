@@ -9,6 +9,9 @@ pub mod file_viewer;
 pub mod icons;
 pub mod model_picker;
 pub mod settings;
+pub mod settings_agents;
+pub mod settings_mcp;
+pub mod settings_skills;
 pub mod shell;
 pub mod sidebar;
 pub mod theme;
@@ -617,6 +620,18 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.close_remote_host_dialog(true);
             return true;
         }
+        if state.settings.mcp_modal.is_some() {
+            state.close_mcp_modal();
+            return true;
+        }
+        if state.settings.skill_import.open {
+            state.close_skill_import_modal();
+            return true;
+        }
+        if state.settings.custom_acp.open {
+            state.close_custom_acp_editor();
+            return true;
+        }
         if state.model_picker_permission_open {
             state.model_picker_permission_open = false;
             return true;
@@ -630,6 +645,8 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             || state.settings.appearance_open_menu.is_some()
             || state.settings.add_agent_menu_open
             || state.settings.default_host_menu_open
+            || state.settings.mcp_project_menu_open
+            || state.settings.skills_project_menu_open
         {
             state.project_picker_open = false;
             state.host_picker_open = false;
@@ -641,6 +658,8 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.settings.appearance_open_menu = None;
             state.settings.add_agent_menu_open = false;
             state.settings.default_host_menu_open = false;
+            state.settings.mcp_project_menu_open = false;
+            state.settings.skills_project_menu_open = false;
             return true;
         }
         return false;

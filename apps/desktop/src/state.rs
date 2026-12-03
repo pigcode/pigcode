@@ -9,7 +9,7 @@
 //! - Settings pages (General, Appearance, Mobile, Remote Hosts, Agent) & `⌘K` command palette.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,9 +19,12 @@ use pigcode_client::ClientStore;
 use pigcode_host::{HostConfig, HostRuntime};
 use pigcode_protocol::methods::{PairingStartResult, PairingViewResult, RelayViewResult};
 use pigcode_protocol::{
-    AgentInstanceOption, AgentModelOption, DeviceSummary, HostEvent, HostId, HostSummary,
-    PROTOCOL_VERSION, PermissionMode, ProjectId, ProjectSummary, ThreadId, ThreadStatus,
-    ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
+    AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
+    AcpRegistryEntry, AgentConfigSummary, AgentInstanceOption, AgentModelOption, DeviceSummary,
+    HostEvent, HostId, HostSummary, McpDiscoveredFile, McpProbeSummary, McpServerEntry,
+    McpServerScope, McpServerSource, McpToolSummary, McpTransport, PROTOCOL_VERSION,
+    PermissionMode, ProjectId, ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary,
+    ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
 };
 use rune::{Anim, Curve, Easing, Image, ImageCache, Ime, Live, PointerPress, Spring, TextEdit, Tx};
 use rune_kit::ImageZoom;
@@ -161,6 +164,8 @@ pub enum SettingsSection {
     RemoteHosts,
     #[default]
     Agents,
+    Mcp,
+    Skills,
     Daemon,
 }
 
@@ -173,7 +178,9 @@ impl SettingsSection {
             Self::Mobile => "手机端",
             Self::RemoteHosts => "远程主机",
             Self::Agents => "Agent",
-            Self::Daemon => "守护进程、中继与识别色",
+            Self::Mcp => "MCP",
+            Self::Skills => "Skills",
+            Self::Daemon => "守护进程与中继",
         }
     }
 }
@@ -935,6 +942,7 @@ pub struct AgentConfigItem {
     pub config_dir: String,
     pub default_model_id: Option<String>,
     pub models: Vec<AgentModelItem>,
+    pub config_summary: Option<AgentConfigSummary>,
 }
 
 /// Active host-side pairing invitation started via `pairing.start`.
@@ -996,6 +1004,239 @@ pub enum RemoteHostDialog {
     ConfirmRemove { host_id: String, host_name: String },
 }
 
+/// Reusable dynamic key-value row with optional secret flag (used by MCP Env/Headers & Custom ACP Env).
+pub struct SecretKvRow {
+    pub id: u64,
+    pub key_edit: TextEdit,
+    pub value_edit: TextEdit,
+    pub is_secret: bool,
+    pub has_existing_secret: bool,
+    pub clear_existing_secret: bool,
+}
+
+impl SecretKvRow {
+    #[must_use]
+    pub fn new(
+        id: u64,
+        key: &str,
+        value: &str,
+        is_secret: bool,
+        has_existing_secret: bool,
+    ) -> Self {
+        Self {
+            id,
+            key_edit: TextEdit::new(key),
+            value_edit: TextEdit::new(value),
+            is_secret,
+            has_existing_secret,
+            clear_existing_secret: false,
+        }
+    }
+}
+
+/// Scope filter strip in Settings -> MCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpScopeFilter {
+    #[default]
+    All,
+    Global,
+    Project,
+}
+
+/// Transport mode selector in the MCP add/edit form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpTransportChoice {
+    #[default]
+    Stdio,
+    Http,
+    Sse,
+}
+
+/// Active flat modal in Settings -> MCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpModal {
+    Editor,
+    ImportJson,
+}
+
+pub struct McpEditorDraft {
+    pub editing_id: Option<String>,
+    pub name_edit: TextEdit,
+    pub scope_is_project: bool,
+    pub project_id: Option<String>,
+    pub transport: McpTransportChoice,
+    pub command_edit: TextEdit,
+    pub args_edit: TextEdit,
+    pub cwd_edit: TextEdit,
+    pub url_edit: TextEdit,
+    pub kv_rows: Vec<SecretKvRow>,
+    /// Sealed secret keys loaded when editing an existing server so `×`-removed or renamed keys
+    /// explicitly send `""` to Host instead of being silently preserved.
+    pub original_secret_keys: Vec<String>,
+    pub next_kv_id: u64,
+    pub enabled: bool,
+    pub error: Option<String>,
+}
+
+impl Default for McpEditorDraft {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            name_edit: TextEdit::new(""),
+            scope_is_project: false,
+            project_id: None,
+            transport: McpTransportChoice::Stdio,
+            command_edit: TextEdit::new(""),
+            args_edit: TextEdit::new(""),
+            cwd_edit: TextEdit::new(""),
+            url_edit: TextEdit::new(""),
+            kv_rows: Vec::new(),
+            original_secret_keys: Vec::new(),
+            next_kv_id: 1,
+            enabled: true,
+            error: None,
+        }
+    }
+}
+
+pub struct McpImportDraft {
+    pub scope_is_project: bool,
+    pub project_id: Option<String>,
+    pub overwrite: bool,
+    pub json_edit: TextEdit,
+    pub error: Option<String>,
+}
+
+impl Default for McpImportDraft {
+    fn default() -> Self {
+        Self {
+            scope_is_project: false,
+            project_id: None,
+            overwrite: false,
+            json_edit: TextEdit::new(""),
+            error: None,
+        }
+    }
+}
+
+/// Filter strip in Settings -> Skills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkillsFilter {
+    #[default]
+    All,
+    GlobalManaged,
+    ProjectSkills,
+    ExternalDiscovered,
+}
+
+pub struct SkillEditorDraft {
+    pub open: bool,
+    pub editing_id: Option<String>,
+    pub editable: bool,
+    pub preview_mode: bool,
+    pub scope_is_project: bool,
+    pub project_id: Option<String>,
+    pub name_edit: TextEdit,
+    pub slug_edit: TextEdit,
+    pub slug_touched: bool,
+    pub desc_edit: TextEdit,
+    pub body_edit: TextEdit,
+    pub license: Option<String>,
+    pub compatibility: Option<String>,
+    pub metadata: BTreeMap<String, String>,
+    pub files: Vec<String>,
+    pub path: Option<String>,
+    pub source: Option<SkillSource>,
+    pub error: Option<String>,
+}
+
+impl Default for SkillEditorDraft {
+    fn default() -> Self {
+        Self {
+            open: false,
+            editing_id: None,
+            editable: true,
+            preview_mode: false,
+            scope_is_project: false,
+            project_id: None,
+            name_edit: TextEdit::new(""),
+            slug_edit: TextEdit::new(""),
+            slug_touched: false,
+            desc_edit: TextEdit::new(""),
+            body_edit: TextEdit::new(""),
+            license: None,
+            compatibility: None,
+            metadata: BTreeMap::new(),
+            files: Vec::new(),
+            path: None,
+            source: None,
+            error: None,
+        }
+    }
+}
+
+pub struct SkillImportDraft {
+    pub open: bool,
+    pub source_path_edit: TextEdit,
+    pub scope_is_project: bool,
+    pub project_id: Option<String>,
+    pub overwrite: bool,
+    pub error: Option<String>,
+}
+
+impl Default for SkillImportDraft {
+    fn default() -> Self {
+        Self {
+            open: false,
+            source_path_edit: TextEdit::new(""),
+            scope_is_project: false,
+            project_id: None,
+            overwrite: false,
+            error: None,
+        }
+    }
+}
+
+pub struct CustomAcpDraft {
+    pub open: bool,
+    pub editing_instance_id: Option<String>,
+    pub default_model_id: Option<String>,
+    pub display_name_edit: TextEdit,
+    pub command_edit: TextEdit,
+    pub args_edit: TextEdit,
+    pub auth_method_edit: TextEdit,
+    pub live_only: bool,
+    pub env_rows: Vec<SecretKvRow>,
+    /// Sealed `secretEnv` keys present when editing an existing ACP instance so removed/renamed
+    /// keys explicitly emit `""` in `secretEnv` patch.
+    pub original_secret_env_keys: Vec<String>,
+    pub next_env_id: u64,
+    pub probing: bool,
+    pub probe_result: Option<AcpProbeResult>,
+    pub error: Option<String>,
+}
+
+impl Default for CustomAcpDraft {
+    fn default() -> Self {
+        Self {
+            open: false,
+            editing_instance_id: None,
+            default_model_id: None,
+            display_name_edit: TextEdit::new(""),
+            command_edit: TextEdit::new(""),
+            args_edit: TextEdit::new(""),
+            auth_method_edit: TextEdit::new(""),
+            live_only: false,
+            env_rows: Vec::new(),
+            original_secret_env_keys: Vec::new(),
+            next_env_id: 1,
+            probing: false,
+            probe_result: None,
+            error: None,
+        }
+    }
+}
+
 pub struct SettingsState {
     pub section: SettingsSection,
     pub search_edit: TextEdit,
@@ -1006,6 +1247,39 @@ pub struct SettingsState {
     pub agent_binary_edit: TextEdit,
     pub agent_api_key_edit: TextEdit,
     pub add_agent_menu_open: bool,
+    pub custom_acp: CustomAcpDraft,
+    pub agent_probes: HashMap<String, AcpProbeResult>,
+    pub agent_probing_ids: HashSet<String>,
+    pub acp_registry_entries: Vec<AcpRegistryEntry>,
+    pub acp_registry_host_platform: Option<String>,
+    pub acp_registry_from_cache: bool,
+    pub acp_registry_warning: Option<String>,
+    pub acp_registry_loading: bool,
+    pub acp_registry_search_edit: TextEdit,
+    pub acp_registry_installing_ids: HashSet<String>,
+    // Slice 1: MCP capability plugin state
+    pub mcp_scope_filter: McpScopeFilter,
+    pub mcp_project_id: Option<String>,
+    pub mcp_project_menu_open: bool,
+    pub mcp_servers: Vec<McpServerEntry>,
+    pub mcp_discovered_files: Vec<McpDiscoveredFile>,
+    pub mcp_expanded_ids: HashSet<String>,
+    pub mcp_probing_ids: HashSet<String>,
+    pub mcp_loading: bool,
+    pub mcp_error: Option<String>,
+    pub mcp_modal: Option<McpModal>,
+    pub mcp_editor: McpEditorDraft,
+    pub mcp_import: McpImportDraft,
+    // Slice 2: Skills capability plugin state
+    pub skills_filter: SkillsFilter,
+    pub skills_project_id: Option<String>,
+    pub skills_project_menu_open: bool,
+    pub skills_search_edit: TextEdit,
+    pub skills: Vec<SkillSummary>,
+    pub skills_loading: bool,
+    pub skills_error: Option<String>,
+    pub skill_editor: SkillEditorDraft,
+    pub skill_import: SkillImportDraft,
     pub host_name_edit: TextEdit,
     pub relay_url_edit: TextEdit,
     pub relay_token_edit: TextEdit,
@@ -1038,6 +1312,306 @@ pub struct SettingsState {
 
 impl SettingsState {
     fn sample() -> Self {
+        let mut sample_probes = HashMap::new();
+        sample_probes.insert(
+            "codex".into(),
+            AcpProbeResult {
+                ok: true,
+                latency_ms: 142,
+                protocol_version: Some("1".into()),
+                agent_name: Some("codex-acp".into()),
+                agent_version: Some("0.9.4".into()),
+                capabilities: AcpProbeCapabilities {
+                    load_session: true,
+                    resume_session: true,
+                    mcp_http: true,
+                    mcp_sse: false,
+                    image_prompt: true,
+                },
+                auth_methods: vec![AcpAuthMethodSummary {
+                    id: "openai-api-key".into(),
+                    name: "OpenAI API Key".into(),
+                    description: Some("使用 OPENAI_API_KEY 环境变量认证".into()),
+                }],
+                error: None,
+                stderr_tail: None,
+                probed_at_ms: 1_764_750_000_000,
+            },
+        );
+        let sample_registry = vec![
+            AcpRegistryEntry {
+                id: "codex-acp".into(),
+                name: "Codex CLI (ACP)".into(),
+                version: "0.9.4".into(),
+                description: "OpenAI Codex 官方 ACP 协议适配，支持多模态与会话恢复".into(),
+                repository: Some("https://github.com/zed-industries/codex-acp".into()),
+                homepage: None,
+                distribution_kind: AcpDistributionKind::Binary,
+                installed_instance_id: Some("codex".into()),
+                installed_version: Some("0.9.3".into()),
+                update_available: true,
+            },
+            AcpRegistryEntry {
+                id: "claude-agent-acp".into(),
+                name: "Claude Agent (ACP)".into(),
+                version: "0.14.2".into(),
+                description: "Anthropic Claude Code 官方 ACP 适配器，支持 HTTP MCP 与工具审批"
+                    .into(),
+                repository: Some("https://github.com/agentclientprotocol/claude-agent-acp".into()),
+                homepage: None,
+                distribution_kind: AcpDistributionKind::Npx,
+                installed_instance_id: None,
+                installed_version: None,
+                update_available: false,
+            },
+            AcpRegistryEntry {
+                id: "gemini-cli".into(),
+                name: "Gemini CLI (ACP)".into(),
+                version: "0.22.0".into(),
+                description: "Google Gemini CLI 原生 ACP 模式，支持大上下文代码库分析".into(),
+                repository: Some("https://github.com/google-gemini/gemini-cli".into()),
+                homepage: None,
+                distribution_kind: AcpDistributionKind::Npx,
+                installed_instance_id: None,
+                installed_version: None,
+                update_available: false,
+            },
+            AcpRegistryEntry {
+                id: "goose-acp".into(),
+                name: "Goose (ACP)".into(),
+                version: "1.3.0".into(),
+                description: "开源本地编码 Agent，支持 Python / uvx 隔离分发".into(),
+                repository: None,
+                homepage: None,
+                distribution_kind: AcpDistributionKind::Uvx,
+                installed_instance_id: None,
+                installed_version: None,
+                update_available: false,
+            },
+        ];
+        let sample_mcp_servers = vec![
+            McpServerEntry {
+                id: "mcp_managed_fs".into(),
+                name: "filesystem".into(),
+                scope: McpServerScope::Global {},
+                source: McpServerSource::Managed {},
+                transport: McpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec![
+                        "-y".into(),
+                        "@modelcontextprotocol/server-filesystem".into(),
+                        "/Users/dev/workspace".into(),
+                    ],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    secret_env_keys: Vec::new(),
+                },
+                enabled: true,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: Some(McpProbeSummary {
+                    ok: true,
+                    protocol_version: Some("2025-03-26".into()),
+                    server_name: Some("secure-filesystem-server".into()),
+                    server_version: Some("0.6.2".into()),
+                    tools: vec![
+                        McpToolSummary {
+                            name: "read_file".into(),
+                            description: Some("读取允许目录下的 UTF-8 文件内容".into()),
+                        },
+                        McpToolSummary {
+                            name: "list_directory".into(),
+                            description: Some("列出目录子项及文件类型".into()),
+                        },
+                        McpToolSummary {
+                            name: "search_files".into(),
+                            description: Some("按通配符递归搜索文件路径".into()),
+                        },
+                    ],
+                    latency_ms: 86,
+                    error: None,
+                    probed_at_ms: 1_764_750_000_000,
+                }),
+            },
+            McpServerEntry {
+                id: "mcp_managed_linear".into(),
+                name: "linear".into(),
+                scope: McpServerScope::Project {
+                    project_id: ProjectId("proj_pigcode".into()),
+                },
+                source: McpServerSource::Managed {},
+                transport: McpTransport::Http {
+                    url: "https://mcp.linear.app/mcp".into(),
+                    headers: BTreeMap::new(),
+                    secret_header_keys: vec!["Authorization".into()],
+                },
+                enabled: true,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: Some(McpProbeSummary {
+                    ok: true,
+                    protocol_version: Some("2025-03-26".into()),
+                    server_name: Some("linear-mcp".into()),
+                    server_version: Some("1.2.0".into()),
+                    tools: vec![
+                        McpToolSummary {
+                            name: "list_issues".into(),
+                            description: Some("检索当前团队的 Linear Issue 列表".into()),
+                        },
+                        McpToolSummary {
+                            name: "update_issue".into(),
+                            description: Some("更新 Issue 状态、负责人与评论".into()),
+                        },
+                    ],
+                    latency_ms: 214,
+                    error: None,
+                    probed_at_ms: 1_764_750_000_000,
+                }),
+            },
+            McpServerEntry {
+                id: "mcp_ext_github".into(),
+                name: "github".into(),
+                scope: McpServerScope::Global {},
+                source: McpServerSource::ExternalCli {
+                    cli: "claude".into(),
+                    path: Some("~/.claude.json".into()),
+                },
+                transport: McpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    secret_env_keys: vec!["GITHUB_PERSONAL_ACCESS_TOKEN".into()],
+                },
+                enabled: true,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: None,
+            },
+            McpServerEntry {
+                id: "mcp_ext_proj_sqlite".into(),
+                name: "sqlite".into(),
+                scope: McpServerScope::Project {
+                    project_id: ProjectId("proj_pigcode".into()),
+                },
+                source: McpServerSource::ProjectFile {
+                    path: Some(".mcp.json".into()),
+                },
+                transport: McpTransport::Stdio {
+                    command: "uvx".into(),
+                    args: vec![
+                        "mcp-server-sqlite".into(),
+                        "--db-path".into(),
+                        "dev.db".into(),
+                    ],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    secret_env_keys: Vec::new(),
+                },
+                enabled: false,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: None,
+            },
+            McpServerEntry {
+                id: "builtin:pigcode".into(),
+                name: "pigcode".into(),
+                scope: McpServerScope::Global {},
+                source: McpServerSource::Builtin {},
+                transport: McpTransport::Http {
+                    url: "http://127.0.0.1:0/mcp".into(),
+                    headers: BTreeMap::new(),
+                    secret_header_keys: Vec::new(),
+                },
+                enabled: true,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: Some(McpProbeSummary {
+                    ok: true,
+                    protocol_version: Some("2025-03-26".into()),
+                    server_name: Some("pigcode-host-bridge".into()),
+                    server_version: Some("0.1.0".into()),
+                    tools: vec![
+                        McpToolSummary {
+                            name: "pigcode_ask_user".into(),
+                            description: Some("向桌面端或手机端发起结构化确认问题".into()),
+                        },
+                        McpToolSummary {
+                            name: "pigcode_checkpoint".into(),
+                            description: Some("在当前会话创建命名检查点".into()),
+                        },
+                    ],
+                    latency_ms: 2,
+                    error: None,
+                    probed_at_ms: 1_764_750_000_000,
+                }),
+            },
+        ];
+        let sample_skills = vec![
+            SkillSummary {
+                id: "project-agents:tdd-workflow".into(),
+                name: "tdd-workflow".into(),
+                slug: "tdd-workflow".into(),
+                description: "严格按红-绿-重构顺序编写 Rust / Flutter 单元测试后再落实现代码"
+                    .into(),
+                scope: SkillScope::Project {
+                    project_id: ProjectId("proj_pigcode".into()),
+                },
+                source: SkillSource::ProjectAgents {
+                    path: Some(".agents/skills/tdd-workflow/SKILL.md".into()),
+                },
+                enabled: true,
+                shadowed_by: None,
+                diagnostic: None,
+                file_count: 3,
+                editable: true,
+            },
+            SkillSummary {
+                id: "managed-global:rust-review".into(),
+                name: "rust-review".into(),
+                slug: "rust-review".into(),
+                description: "系统审查所有权、异步取消安全、unsafe 边界与 clippy 规范".into(),
+                scope: SkillScope::Global {},
+                source: SkillSource::ManagedGlobal {},
+                enabled: true,
+                shadowed_by: None,
+                diagnostic: None,
+                file_count: 2,
+                editable: true,
+            },
+            SkillSummary {
+                id: "external-claude:sql-audit".into(),
+                name: "sql-audit".into(),
+                slug: "sql-audit".into(),
+                description: "核对 SQLite / PostgreSQL 迁移脚本索引、锁表风险与回滚路径".into(),
+                scope: SkillScope::Global {},
+                source: SkillSource::ExternalUser {
+                    cli: "claude".into(),
+                    path: Some("~/.claude/skills/sql-audit/SKILL.md".into()),
+                },
+                enabled: true,
+                shadowed_by: None,
+                diagnostic: None,
+                file_count: 1,
+                editable: false,
+            },
+            SkillSummary {
+                id: "universal:release-notes".into(),
+                name: "release-notes".into(),
+                slug: "release-notes".into(),
+                description: "根据 Git 提交记录整理中文里程碑发布说明与破坏性变更提示".into(),
+                scope: SkillScope::Global {},
+                source: SkillSource::UniversalUser {
+                    path: Some("~/.agents/skills/release-notes/SKILL.md".into()),
+                },
+                enabled: false,
+                shadowed_by: None,
+                diagnostic: None,
+                file_count: 1,
+                editable: false,
+            },
+        ];
+
         Self {
             section: SettingsSection::Agents,
             search_edit: TextEdit::new(""),
@@ -1080,6 +1654,7 @@ impl SettingsState {
                             enabled: true,
                         },
                     ],
+                    config_summary: None,
                 },
                 AgentConfigItem {
                     id: "codex".into(),
@@ -1105,6 +1680,14 @@ impl SettingsState {
                             enabled: true,
                         },
                     ],
+                    config_summary: Some(AgentConfigSummary {
+                        command: Some("codex-acp".into()),
+                        args: Vec::new(),
+                        env: BTreeMap::new(),
+                        secret_env_keys: vec!["OPENAI_API_KEY".into()],
+                        auth_method_id: Some("openai-api-key".into()),
+                        live_only: false,
+                    }),
                 },
                 AgentConfigItem {
                     id: "antigravity".into(),
@@ -1122,6 +1705,14 @@ impl SettingsState {
                         is_default: true,
                         enabled: true,
                     }],
+                    config_summary: Some(AgentConfigSummary {
+                        command: Some("agy".into()),
+                        args: Vec::new(),
+                        env: BTreeMap::new(),
+                        secret_env_keys: Vec::new(),
+                        auth_method_id: None,
+                        live_only: false,
+                    }),
                 },
                 AgentConfigItem {
                     id: "fake".into(),
@@ -1139,12 +1730,56 @@ impl SettingsState {
                         is_default: true,
                         enabled: true,
                     }],
+                    config_summary: Some(AgentConfigSummary {
+                        command: Some("fake-agent".into()),
+                        args: Vec::new(),
+                        env: BTreeMap::new(),
+                        secret_env_keys: Vec::new(),
+                        auth_method_id: None,
+                        live_only: false,
+                    }),
                 },
             ],
             new_model_edit: TextEdit::new(""),
             agent_binary_edit: TextEdit::new(""),
             agent_api_key_edit: TextEdit::new(""),
             add_agent_menu_open: false,
+            custom_acp: CustomAcpDraft::default(),
+            agent_probes: sample_probes,
+            agent_probing_ids: HashSet::new(),
+            acp_registry_entries: sample_registry,
+            acp_registry_host_platform: Some("darwin-aarch64".into()),
+            acp_registry_from_cache: false,
+            acp_registry_warning: None,
+            acp_registry_loading: false,
+            acp_registry_search_edit: TextEdit::new(""),
+            acp_registry_installing_ids: HashSet::new(),
+            mcp_scope_filter: McpScopeFilter::All,
+            mcp_project_id: Some("proj_pigcode".into()),
+            mcp_project_menu_open: false,
+            mcp_servers: sample_mcp_servers,
+            mcp_discovered_files: vec![McpDiscoveredFile {
+                source_kind: "claude".into(),
+                path: Some("~/.claude.json".into()),
+                server_count: 1,
+                diagnostic: None,
+            }],
+            mcp_expanded_ids: HashSet::from(["mcp_managed_fs".into()]),
+            mcp_probing_ids: HashSet::new(),
+            mcp_loading: false,
+            mcp_error: None,
+            mcp_modal: None,
+            mcp_editor: McpEditorDraft::default(),
+            mcp_import: McpImportDraft::default(),
+            skills_filter: SkillsFilter::All,
+            skills_project_id: Some("proj_pigcode".into()),
+            skills_project_menu_open: false,
+            skills_search_edit: TextEdit::new(""),
+            skills: sample_skills,
+            skills_loading: false,
+            skills_error: None,
+            skill_editor: SkillEditorDraft::default(),
+            skill_import: SkillImportDraft::default(),
             host_name_edit: TextEdit::new("MacBook Pro"),
             relay_url_edit: TextEdit::new(""),
             relay_token_edit: TextEdit::new(""),
@@ -1186,6 +1821,7 @@ pub struct OptimisticUserMessage {
     pub thread_id: Option<String>,
     pub text: String,
     pub attachments: Vec<ComposerImageDraft>,
+    pub skill_refs: Vec<SkillRef>,
     pub baseline_seq: u64,
     /// Set once a server-echoed `MessageUser` with `seq > baseline_seq` adopts this bubble's
     /// stable key (`u-local-{id}`) so handoff from optimistic echo to real turn has zero flicker.
@@ -2054,6 +2690,10 @@ impl Default for DesktopState {
         let mut settings = SettingsState::sample();
         let local_id_str = local_summary.id.0.clone();
         settings.active_host_id = local_id_str.clone();
+        let composer = ComposerState {
+            available_skills: settings.skills.clone(),
+            ..Default::default()
+        };
 
         let workbench = WorkbenchState::sample();
         let mut initial_term = TerminalViewState::default();
@@ -2068,7 +2708,7 @@ impl Default for DesktopState {
             local_profile_dir: None,
             local_host_error: None,
             host_colors: HashMap::new(),
-            composer: ComposerState::default(),
+            composer,
             bottom_terminals: vec![BottomTerminalTab {
                 seq: 1,
                 terminal: initial_term,
@@ -2843,6 +3483,7 @@ impl DesktopState {
         if section == SettingsSection::Appearance {
             self.sync_appearance_inputs(self.theme_mode == ThemeMode::Dark);
         }
+        self.refresh_settings_section_data(section);
     }
 
     pub fn open_command_palette(&mut self, tx: &mut Tx) {
@@ -3278,6 +3919,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             default_model_id: Some("claude-sonnet-4-5".into()),
             supported_permission_modes: all_perms.clone(),
             supports_plan_mode: true,
+            config_summary: None,
         },
         AgentInstanceOption {
             id: "codex".into(),
@@ -3299,6 +3941,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             default_model_id: Some("gpt-5.3-codex".into()),
             supported_permission_modes: all_perms.clone(),
             supports_plan_mode: true,
+            config_summary: None,
         },
         AgentInstanceOption {
             id: "antigravity".into(),
@@ -3320,6 +3963,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             default_model_id: Some("gemini-2.5-pro".into()),
             supported_permission_modes: all_perms.clone(),
             supports_plan_mode: true,
+            config_summary: None,
         },
         AgentInstanceOption {
             id: "opencode".into(),
@@ -3341,6 +3985,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             default_model_id: Some("opencode-auto".into()),
             supported_permission_modes: all_perms,
             supports_plan_mode: false,
+            config_summary: None,
         },
     ]
 }

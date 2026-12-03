@@ -363,6 +363,7 @@ fn enrich_model_picker_sample(s: &mut DesktopState) {
             default_model_id: Some("default".into()),
             supported_permission_modes: all_perms,
             supports_plan_mode: false,
+            config_summary: None,
         });
     }
     let host_id = HostId(s.selected_host_id.clone());
@@ -486,6 +487,8 @@ fn configure_wave7_work_shell_scene(s: &mut DesktopState) {
         ThreadEventPayload::MessageUser {
             text: "检查项目离线构建并核对失败命令的单卡输出与退出码".into(),
             attachments: Vec::new(),
+
+            skill_refs: Vec::new(),
         },
     );
     push(
@@ -674,6 +677,8 @@ fn configure_wave7_user_menu_tooltip_scene(s: &mut DesktopState) {
         ThreadEventPayload::MessageUser {
             text: prompt.into(),
             attachments: Vec::new(),
+
+            skill_refs: Vec::new(),
         },
     );
     push(
@@ -806,6 +811,8 @@ fn configure_wave8_streaming_scene(s: &mut DesktopState, show_command_preview: b
         ThreadEventPayload::MessageUser {
             text: "帮我分析一下当前项目".into(),
             attachments: Vec::new(),
+
+            skill_refs: Vec::new(),
         },
     );
     push(
@@ -971,6 +978,8 @@ fn configure_wave8_clean_bubble_scene(s: &mut DesktopState) {
         ThreadEventPayload::MessageUser {
             text: "帮我分析一下当前项目".into(),
             attachments: Vec::new(),
+
+            skill_refs: Vec::new(),
         },
     );
     push(
@@ -1099,6 +1108,8 @@ fn configure_wave9_markdown_scene(s: &mut DesktopState) {
         ThreadEventPayload::MessageUser {
             text: "总结桌面端 Markdown 排版、语法高亮与字体打包方案".into(),
             attachments: Vec::new(),
+
+            skill_refs: Vec::new(),
         },
     );
     push(
@@ -1247,6 +1258,8 @@ fn configure_wave10_alignment_scene(s: &mut DesktopState, expand_showcase_items:
         ThreadEventPayload::MessageUser {
             text: "对齐全端表面色、活动标签填充、折叠思考与 Markdown 样式".into(),
             attachments: Vec::new(),
+
+            skill_refs: Vec::new(),
         },
     );
     push(
@@ -1505,12 +1518,14 @@ fn configure_wave13_nav_docked_scene(s: &mut DesktopState) {
         text: "顺便检查下工作台最后标签页关闭后的面板状态".into(),
         pills: Vec::new(),
         attachments: Vec::new(),
+        skill_refs: Vec::new(),
     });
     s.composer.messages.push(crate::composer::SentMessage {
         id: 3,
         text: "把新标签页启动器的网格间距再收紧一点".into(),
         pills: Vec::new(),
         attachments: Vec::new(),
+        skill_refs: Vec::new(),
     });
     s.bookmarked_turns
         .insert(("th_showcase".into(), "run:run_sample_1".into()));
@@ -1901,6 +1916,8 @@ fn configure_wave16_attachments_scene(s: &mut DesktopState, open_lightbox: bool)
             text: "帮我核对这张桌面工作台布局草图，确认顶部栏与右侧面板的边距是否符合 RFC 04"
                 .into(),
             attachments: vec![att_spec.clone()],
+
+            skill_refs: Vec::new(),
         },
     );
     push(
@@ -1935,6 +1952,8 @@ fn configure_wave16_attachments_scene(s: &mut DesktopState, open_lightbox: bool)
         ThreadEventPayload::MessageUser {
             text: String::new(),
             attachments: vec![att_dark, att_term],
+
+            skill_refs: Vec::new(),
         },
     );
     push(
@@ -2032,6 +2051,193 @@ fn scene_wave16_attachments_composer_bubble_dark(s: &mut DesktopState) {
 fn scene_wave16_attachments_lightbox_dark(s: &mut DesktopState) {
     scene_active_thread_dark(s);
     configure_wave16_attachments_scene(s, true);
+}
+
+fn scene_m3_settings_mcp_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Mcp);
+}
+
+fn scene_m3_settings_mcp_dark(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Dark;
+    s.open_settings(SettingsSection::Mcp);
+}
+
+fn scene_m3_settings_mcp_editor_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Mcp);
+    s.open_mcp_edit_modal("mcp_managed_linear");
+}
+
+fn scene_m3_settings_skills_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Skills);
+}
+
+fn scene_m3_settings_skills_dark(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Dark;
+    s.open_settings(SettingsSection::Skills);
+}
+
+fn scene_m3_settings_skills_editor_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Skills);
+    s.open_skill_detail("project-agents:tdd-workflow");
+}
+
+fn configure_m3_composer_dollar_skills(s: &mut DesktopState, dark: bool) {
+    use pigcode_protocol::{
+        HostEvent, HostId, RunId, SkillRef, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
+    };
+
+    if dark {
+        scene_active_thread_dark(s);
+    } else {
+        scene_active_thread_light(s);
+    }
+
+    let scope = "th_m3_dollar_skills";
+    let tid = ThreadId(scope.into());
+    let host_id_str = s.selected_host_id.clone();
+    let host_id = HostId(host_id_str.clone());
+    let user_prompt = "为 MCP 能力插件编写单元与集成测试，确保密钥不落明文";
+    let mut seq = 0u64;
+    let mut push = |ts: &str, payload: ThreadEventPayload| {
+        seq += 1;
+        s.store.apply_event_for_host(
+            &host_id,
+            HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq,
+                    thread_id: tid.clone(),
+                    run_id: Some(RunId("run_m3_skills".into())),
+                    created_at: ts.into(),
+                    payload,
+                },
+            },
+        );
+    };
+
+    push(
+        "2026-12-03T10:15:00Z",
+        ThreadEventPayload::MessageUser {
+            text: user_prompt.into(),
+            attachments: Vec::new(),
+            skill_refs: vec![
+                SkillRef {
+                    id: "project-agents:tdd-workflow".into(),
+                    name: "tdd-workflow".into(),
+                },
+                SkillRef {
+                    id: "managed-global:rust-review".into(),
+                    name: "rust-review".into(),
+                },
+            ],
+        },
+    );
+    push(
+        "2026-12-03T10:15:00Z",
+        ThreadEventPayload::RunStarted {
+            agent_id: Some("claude".into()),
+            instance_id: Some("claude".into()),
+            model_id: Some("claude-sonnet-4-5".into()),
+        },
+    );
+    push(
+        "2026-12-03T10:15:04Z",
+        ThreadEventPayload::MessageAssistant {
+            text: "已按 `$tdd-workflow` 与 `$rust-review` 规范完成检查与测试覆盖：\n\n- **秘密封装**：所有 `envSecrets` / `headerSecrets` 均以 `local:v1:` 密文落盘，RPC 返回仅暴露键名清单。\n- **作用域合并**：`项目托管 > 全局托管 > 外部发现`，并在配置冲突时输出诊断提示。\n- **验证结果**：`cargo test -p pigcode-desktop` 全部通过，无明文泄漏风险。".into(),
+            parent_tool_use_id: None,
+        },
+    );
+    push(
+        "2026-12-03T10:15:05Z",
+        ThreadEventPayload::RunCompleted {
+            checkpoint_id: None,
+        },
+    );
+
+    s.live_mode = true;
+    s.threads.insert(
+        0,
+        crate::state::ThreadDisplay {
+            id: scope.into(),
+            project_id: "proj_pigcode".into(),
+            host_id: host_id_str,
+            title: "M3 能力插件测试与审计".into(),
+            subtitle: user_prompt.into(),
+            time_label: "刚刚".into(),
+            agent_id: "claude".into(),
+            instance_id: Some("claude".into()),
+            agent_name: "Claude Code".into(),
+            worktree_id: None,
+            worktree_branch: Some("main".into()),
+            status: ThreadStatus::Idle,
+            pinned: false,
+            archived: false,
+            unread: false,
+            updated_rank: 0,
+        },
+    );
+    s.home_view = HomeView::Thread(scope.into());
+    s.workbench.open = false;
+    s.terminal_drawer_open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.transcript_stick_bottom = false;
+
+    s.composer.pending_skills.clear();
+    s.composer.push_pending_skill(SkillRef {
+        id: "project-agents:tdd-workflow".into(),
+        name: "tdd-workflow".into(),
+    });
+    s.composer.edit.replace_text("请顺便检查迁移脚本 $");
+    s.composer.edit.set_caret(s.composer.edit.text.len());
+    s.composer.edit.focused = true;
+    s.composer.sync_after_change();
+}
+
+fn scene_m3_composer_dollar_skills_light(s: &mut DesktopState) {
+    configure_m3_composer_dollar_skills(s, false);
+}
+
+fn scene_m3_composer_dollar_skills_dark(s: &mut DesktopState) {
+    configure_m3_composer_dollar_skills(s, true);
+}
+
+fn scene_m3_settings_agents_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Agents);
+}
+
+fn scene_m3_settings_agents_dark(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Dark;
+    s.open_settings(SettingsSection::Agents);
+}
+
+fn scene_m3_settings_custom_acp_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Agents);
+    s.open_custom_acp_create();
+    s.settings
+        .custom_acp
+        .display_name_edit
+        .replace_text("Codex Internal ACP");
+    s.settings.custom_acp.command_edit.replace_text("npx");
+    s.settings
+        .custom_acp
+        .args_edit
+        .replace_text("-y @zed-industries/codex-acp");
+    s.settings.custom_acp.env_rows = vec![
+        crate::state::SecretKvRow::new(1, "RUST_LOG", "info", false, false),
+        crate::state::SecretKvRow::new(2, "OPENAI_API_KEY", "", true, true),
+    ];
+    s.settings.custom_acp.next_env_id = 3;
+    s.probe_custom_acp_draft();
+}
+
+fn scene_m3_settings_custom_acp_dark(s: &mut DesktopState) {
+    scene_m3_settings_custom_acp_light(s);
+    s.theme_mode = ThemeMode::Dark;
 }
 
 fn main() {
@@ -2163,6 +2369,36 @@ fn main() {
         (
             "wave16-attachments-lightbox-dark",
             scene_wave16_attachments_lightbox_dark,
+        ),
+        ("m3-settings-mcp-light", scene_m3_settings_mcp_light),
+        ("m3-settings-mcp-dark", scene_m3_settings_mcp_dark),
+        (
+            "m3-settings-mcp-editor-light",
+            scene_m3_settings_mcp_editor_light,
+        ),
+        ("m3-settings-skills-light", scene_m3_settings_skills_light),
+        ("m3-settings-skills-dark", scene_m3_settings_skills_dark),
+        (
+            "m3-settings-skills-editor-light",
+            scene_m3_settings_skills_editor_light,
+        ),
+        (
+            "m3-composer-dollar-skills-light",
+            scene_m3_composer_dollar_skills_light,
+        ),
+        (
+            "m3-composer-dollar-skills-dark",
+            scene_m3_composer_dollar_skills_dark,
+        ),
+        ("m3-settings-agents-light", scene_m3_settings_agents_light),
+        ("m3-settings-agents-dark", scene_m3_settings_agents_dark),
+        (
+            "m3-settings-custom-acp-light",
+            scene_m3_settings_custom_acp_light,
+        ),
+        (
+            "m3-settings-custom-acp-dark",
+            scene_m3_settings_custom_acp_dark,
         ),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
@@ -4470,6 +4706,8 @@ mod tests {
                     ThreadEventPayload::MessageUser {
                         text: "第一轮问题".into(),
                         attachments: Vec::new(),
+
+                        skill_refs: Vec::new(),
                     },
                 ),
                 mk(
@@ -4511,6 +4749,8 @@ mod tests {
                     ThreadEventPayload::MessageUser {
                         text: "第二轮问题".into(),
                         attachments: Vec::new(),
+
+                        skill_refs: Vec::new(),
                     },
                 ),
                 mk(
@@ -4621,6 +4861,8 @@ mod tests {
                 ThreadEventPayload::MessageUser {
                     text: "多波次检查并汇报结果".into(),
                     attachments: Vec::new(),
+
+                    skill_refs: Vec::new(),
                 },
             );
             push(
@@ -5583,6 +5825,8 @@ mod tests {
                 ThreadEventPayload::MessageUser {
                     text: "上一轮问题".into(),
                     attachments: Vec::new(),
+
+                    skill_refs: Vec::new(),
                 },
             );
             push_ev(
@@ -5710,6 +5954,8 @@ mod tests {
                 ThreadEventPayload::MessageUser {
                     text: "检查 active thread 飞入动画".into(),
                     attachments: Vec::new(),
+
+                    skill_refs: Vec::new(),
                 },
             );
             push_ev(
@@ -5868,6 +6114,8 @@ mod tests {
                 ThreadEventPayload::MessageUser {
                     text: "帮我分析一下当前项目".into(),
                     attachments: Vec::new(),
+
+                    skill_refs: Vec::new(),
                 },
             );
             push_ev(
@@ -6163,6 +6411,8 @@ mod tests {
                     ThreadEventPayload::MessageUser {
                         text: "帮我分析一下当前项目".into(),
                         attachments: Vec::new(),
+
+                        skill_refs: Vec::new(),
                     },
                 ),
                 (
@@ -6783,6 +7033,8 @@ mod tests {
                     payload: pigcode_protocol::ThreadEventPayload::MessageUser {
                         text: "检查独立思考流式行".into(),
                         attachments: Vec::new(),
+
+                        skill_refs: Vec::new(),
                     },
                 },
             },
@@ -7594,6 +7846,7 @@ mod tests {
             text: "第三个问题：检查导航预览".into(),
             pills: Vec::new(),
             attachments: Vec::new(),
+            skill_refs: Vec::new(),
         });
         let mut rt = Runtime::new(s, view, (1440.0, 920.0), Env::new(false, 2.0));
         let dt = 1.0 / 60.0;
@@ -9537,6 +9790,7 @@ new file mode 100644
                     thread_id: Some("th_active".into()),
                     text: "失败自动恢复的文案".into(),
                     attachments: vec![draft],
+                    skill_refs: Vec::new(),
                     baseline_seq: 1,
                     matched_seq: None,
                     created_at_ms: 0,
@@ -9685,6 +9939,7 @@ new file mode 100644
                     thread_id: Some(thread_id.0.clone()),
                     text: "顺便帮我确认按钮圆角".into(),
                     attachments: Vec::new(),
+                    skill_refs: Vec::new(),
                     baseline_seq: 1000,
                     matched_seq: None,
                     created_at_ms: chrono::Utc::now().timestamp_millis(),
@@ -10147,5 +10402,706 @@ new file mode 100644
         remote_rt.block_on(async {
             restarted_remote.shutdown().await;
         });
+    }
+
+    #[test]
+    fn m3_settings_sidebar_mcp_skills_agents_and_full_width_headless() {
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+        rt.update(|s, _| s.open_settings(SettingsSection::Agents));
+        rt.frame(0.1);
+
+        // 1. Settings sidebar displays MCP and Skills between Agent and 守护进程与中继.
+        assert!(rt.find("settings-nav-Agents").is_some());
+        assert!(rt.find("settings-nav-Mcp").is_some());
+        assert!(rt.find("settings-nav-Skills").is_some());
+        assert!(rt.find("settings-nav-Daemon").is_some());
+        let (_, y_agents) = rt.find("settings-nav-Agents").unwrap();
+        let (_, y_mcp) = rt.find("settings-nav-Mcp").unwrap();
+        let (_, y_skills) = rt.find("settings-nav-Skills").unwrap();
+        let (_, y_daemon) = rt.find("settings-nav-Daemon").unwrap();
+        assert!(y_agents < y_mcp && y_mcp < y_skills && y_skills < y_daemon);
+
+        // 2. Upgraded Agent page: configured agents + Custom ACP modal + live probe + Registry.
+        assert!(rt.find("settings-agents-card").is_some());
+        assert!(rt.find("settings-add-custom-acp").is_some());
+        assert!(rt.find("settings-acp-registry-group").is_some());
+        assert!(
+            rt.find("agent-delete-claude").is_none(),
+            "builtin claude must not have delete"
+        );
+        assert!(
+            rt.find("agent-delete-codex").is_some(),
+            "non-builtin ACP must have delete"
+        );
+
+        rt.update(|s, _| {
+            s.open_custom_acp_create();
+            s.settings
+                .custom_acp
+                .display_name_edit
+                .replace_text("My Probe ACP");
+            s.settings
+                .custom_acp
+                .command_edit
+                .replace_text("my-acp-bin");
+            s.probe_custom_acp_draft();
+        });
+        rt.frame(0.1);
+        assert!(rt.find("settings-custom-acp-modal").is_some());
+        assert!(rt.find("agent-probe-result-draft").is_some());
+        rt.update(|s, _| s.save_custom_acp_draft());
+        rt.frame(0.1);
+        assert!(rt.find("settings-custom-acp-modal").is_none());
+        assert!(
+            rt.state
+                .settings
+                .agents
+                .iter()
+                .any(|a| a.name == "My Probe ACP")
+        );
+
+        // 3. Navigate to Settings -> MCP via sidebar click.
+        let (mx, my) = rt.find("settings-nav-Mcp").unwrap();
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.1);
+        assert_eq!(rt.state.settings.section, SettingsSection::Mcp);
+        assert!(rt.find("settings-mcp-managed-group").is_some());
+        assert!(rt.find("settings-mcp-external-group").is_some());
+        assert!(rt.find("settings-mcp-builtin-group").is_some());
+        // Reserved name validation + save in MCP editor modal.
+        rt.update(|s, _| {
+            s.open_mcp_create_modal();
+            s.settings.mcp_editor.name_edit.replace_text("pigcode");
+            s.settings.mcp_editor.command_edit.replace_text("echo");
+            s.save_mcp_editor(false);
+        });
+        assert!(rt.state.settings.mcp_editor.error.is_some());
+        rt.update(|s, _| {
+            s.settings.mcp_editor.name_edit.replace_text("custom-tools");
+            s.save_mcp_editor(true);
+        });
+        rt.frame(0.1);
+        assert!(rt.state.settings.mcp_modal.is_none());
+        assert!(
+            rt.state
+                .settings
+                .mcp_servers
+                .iter()
+                .any(|m| m.name == "custom-tools")
+        );
+
+        // 4. Navigate to Settings -> Skills, test filter, editor, and Markdown preview.
+        let (sx, sy) = rt.find("settings-nav-Skills").unwrap();
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.1);
+        assert_eq!(rt.state.settings.section, SettingsSection::Skills);
+        assert!(rt.find("settings-skills-list").is_some());
+        rt.update(|s, _| s.open_skill_detail("project-agents:tdd-workflow"));
+        rt.frame(0.1);
+        assert!(rt.find("settings-skills-editor-view").is_some());
+        assert!(rt.find("skill-auxiliary-files").is_some());
+        rt.update(|s, _| s.settings.skill_editor.preview_mode = true);
+        rt.frame(0.1);
+        assert!(rt.find("skill-markdown-preview").is_some());
+        rt.update(|s, _| s.close_skill_editor());
+
+        // 5. Full-width mode renders cleanly without clipping across MCP/Skills/Agents.
+        rt.update(|s, _| s.appearance.full_width_page = true);
+        for sec in [
+            SettingsSection::Mcp,
+            SettingsSection::Skills,
+            SettingsSection::Agents,
+        ] {
+            rt.update(|s, _| s.open_settings(sec));
+            rt.frame(0.1);
+            assert!(rt.find("settings-content-column").is_some());
+        }
+
+        // 6. Switching host in settings sidebar updates active_host_id & resets modal state.
+        let prev_host = rt.state.settings.active_host_id.clone();
+        let (hx, hy) = rt.find("settings-host-picker").unwrap();
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(0.1);
+        assert_ne!(rt.state.settings.active_host_id, prev_host);
+    }
+
+    #[test]
+    fn m3_composer_dollar_skill_trigger_alignment_chips_and_user_bubble() {
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+        rt.update(|s, _| {
+            s.workbench.open = false;
+            s.terminal_drawer_open = false;
+            s.home_view = HomeView::Thread("th_showcase".into());
+        });
+        rt.frame(0.35);
+
+        // False triggers ($100, $HOME, $(ls)) MUST NOT open the popup.
+        for bad in ["$100", "$HOME", "$(ls)", "price$50"] {
+            rt.update(|s, _| {
+                s.composer.edit.replace_text(bad);
+                s.composer.edit.set_caret(s.composer.edit.text.len());
+                s.composer.sync_after_change();
+            });
+            rt.frame(0.1);
+            assert!(
+                rt.find("composer_popup").is_none(),
+                "{bad} must never open skill popup"
+            );
+        }
+
+        // Pure `/` slash commands NEVER include Skills.
+        rt.update(|s, _| {
+            s.composer.edit.replace_text("/");
+            s.composer.edit.set_caret(1);
+            s.composer.sync_after_change();
+        });
+        rt.frame(0.1);
+        assert!(
+            rt.state
+                .composer
+                .filtered_candidates()
+                .iter()
+                .all(|c| c.kind == crate::composer::TriggerKind::Command)
+        );
+
+        // Typing `$tdd` after whitespace opens popup aligned to `composer_box` width.
+        rt.update(|s, _| {
+            s.composer.edit.replace_text("帮我写单测 $tdd");
+            s.composer.edit.set_caret(s.composer.edit.text.len());
+            s.composer.sync_after_change();
+        });
+        rt.frame(0.1);
+        assert!(rt.find("composer_popup").is_some());
+        let (box_rect, _) = rt.presented("composer_box").expect("composer_box rect");
+        let (pop_rect, _) = rt.presented("composer_popup").expect("composer_popup rect");
+        assert!(
+            (box_rect[2] - pop_rect[2]).abs() <= 2.0,
+            "skill popup width ({}) must pixel-align with composer_box width ({})",
+            pop_rect[2],
+            box_rect[2]
+        );
+
+        // Choosing `$tdd-workflow` removes `$tdd` from text and mounts removable chip.
+        rt.update(|s, tx| {
+            assert!(s.choose_composer_candidate_tx("skill:project-agents:tdd-workflow", tx));
+        });
+        rt.frame(0.35);
+        assert_eq!(rt.state.composer.edit.text, "帮我写单测 ");
+        assert!(rt.find("composer-skills-strip").is_some());
+        assert!(
+            rt.find("composer-skill-chip-project-agents:tdd-workflow")
+                .is_some()
+        );
+
+        // Submitting renders persisted Skill capsule inside the user message bubble.
+        rt.update(|s, tx| s.submit_composer_tx(tx));
+        rt.frame(0.35);
+        assert!(rt.state.composer.pending_skills.is_empty());
+        let last_id = rt.state.composer.messages.last().unwrap().id;
+        assert!(
+            rt.find(&format!("user-bubble-skills-u-local-{last_id}"))
+                .is_some(),
+            "user message bubble must render Skill capsule"
+        );
+    }
+
+    #[test]
+    fn m3_live_host_mcp_skills_and_skill_refs_roundtrip() {
+        use std::sync::Arc;
+
+        use pigcode_host::{HostConfig, HostStartOptions};
+        use tempfile::TempDir;
+
+        let profile = TempDir::new().expect("profile tempdir");
+        let project_dir = TempDir::new().expect("project tempdir");
+        let mut cfg = HostConfig::local_default();
+        cfg.profile_dir = profile.path().to_path_buf();
+        cfg.runtime = "desktop-m3-test".into();
+        cfg.display_name = "M3 Test Host".into();
+        let mut opts = HostStartOptions::new(cfg);
+        opts.lan_config_override = Some(None);
+        opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
+
+        let mut rt = Runtime::new(
+            DesktopState::new_live(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+        let bridge = crate::host_bridge::HostBridge::start_with_options(opts, Arc::new(|| {}));
+        rt.update(|s, _| s.attach_host_bridge(bridge));
+
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.local_host_id.is_some() && !s.hosts.is_empty()
+            }),
+            "local host must hydrate"
+        );
+
+        let local_hid = rt.state.local_host_id.clone().unwrap();
+        rt.update(|s, _| {
+            s.send_bridge(crate::host_bridge::BridgeCommand::ProjectAdd {
+                host_id: local_hid.clone(),
+                root_path: project_dir.path().to_string_lossy().into_owned(),
+                name: Some("m3-proj".into()),
+            });
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.projects.iter().any(|p| p.name == "m3-proj")
+            }),
+            "project must be added"
+        );
+
+        // 1. Live MCP upsert -> list -> toggle -> delete through HostRuntime.
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Mcp);
+            s.open_mcp_create_modal();
+            s.settings.mcp_editor.name_edit.replace_text("demo-mcp");
+            s.settings.mcp_editor.command_edit.replace_text("echo");
+            s.settings.mcp_editor.args_edit.replace_text("hello");
+            s.save_mcp_editor(false);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings.mcp_servers.iter().any(|m| m.name == "demo-mcp")
+            }),
+            "mcp.upsert + mcp.list must round-trip via HostRuntime"
+        );
+        let mcp_id = rt
+            .state
+            .settings
+            .mcp_servers
+            .iter()
+            .find(|m| m.name == "demo-mcp")
+            .unwrap()
+            .id
+            .clone();
+        rt.update(|s, _| s.delete_mcp_server(&mcp_id));
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                !s.settings.mcp_servers.iter().any(|m| m.id == mcp_id)
+            }),
+            "mcp.delete must remove managed server"
+        );
+
+        // 2. Live Skill upsert -> list -> composer `$` -> thread.create with skill_refs -> MessageUser bubble!
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Skills);
+            s.open_skill_create_editor();
+            s.settings.skill_editor.name_edit.replace_text("tdd-live");
+            s.settings.skill_editor.slug_edit.replace_text("tdd-live");
+            s.settings
+                .skill_editor
+                .desc_edit
+                .replace_text("Live host TDD skill");
+            s.settings
+                .skill_editor
+                .body_edit
+                .replace_text("Write failing test first, then make it pass.");
+            s.save_skill_editor();
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings.skills.iter().any(|sk| sk.slug == "tdd-live")
+                    && s.composer
+                        .available_skills
+                        .iter()
+                        .any(|sk| sk.slug == "tdd-live")
+            }),
+            "skill.upsert must hydrate both Settings -> Skills and composer `$` candidates"
+        );
+
+        let skill_id = rt
+            .state
+            .composer
+            .available_skills
+            .iter()
+            .find(|sk| sk.slug == "tdd-live")
+            .unwrap()
+            .id
+            .clone();
+        let proj_id = rt.state.projects[0].id.clone();
+
+        rt.update(|s, tx| {
+            s.open_new_thread(tx);
+            s.select_project(&proj_id);
+            s.select_composer_agent("mock-e2e", Some("mock-v1".into()));
+            s.composer.edit.replace_text("请帮我补单测 $tdd");
+            s.composer.edit.set_caret(s.composer.edit.text.len());
+            assert!(s.choose_composer_candidate_tx(&format!("skill:{skill_id}"), tx));
+            s.submit_composer_tx(tx);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.active_timeline().is_some_and(|tl| {
+                    tl.projected_turns()
+                        .iter()
+                        .any(|t| t.user_skill_refs.iter().any(|sr| sr.name == "tdd-live"))
+                })
+            }),
+            "thread.create with skill_refs must persist into MessageUser.skill_refs"
+        );
+        rt.frame(0.35);
+        assert!(
+            rt.find("user-bubble-skills-u-local-1").is_some(),
+            "persisted MessageUser.skill_refs must render Skill capsule in user bubble"
+        );
+
+        if let Some(mut b) = rt.state.host_bridge.take() {
+            b.shutdown();
+        }
+    }
+
+    #[test]
+    fn m3_live_host_edit_preserves_secrets_frontmatter_and_custom_acp_config() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use pigcode_host::{HostConfig, HostStartOptions};
+        use pigcode_protocol::methods::SkillUpsertParams;
+        use pigcode_protocol::{McpTransport, SkillScope};
+        use tempfile::TempDir;
+
+        let profile = TempDir::new().expect("profile tempdir");
+        let mut cfg = HostConfig::local_default();
+        cfg.profile_dir = profile.path().to_path_buf();
+        cfg.runtime = "desktop-m3-edit-test".into();
+        cfg.display_name = "M3 Edit Host".into();
+        let mut opts = HostStartOptions::new(cfg);
+        opts.lan_config_override = Some(None);
+        opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
+
+        let mut rt = Runtime::new(
+            DesktopState::new_live(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+        let bridge = crate::host_bridge::HostBridge::start_with_options(opts, Arc::new(|| {}));
+        rt.update(|s, _| s.attach_host_bridge(bridge));
+
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.local_host_id.is_some() && !s.hosts.is_empty()
+            }),
+            "local host must hydrate"
+        );
+        let local_hid = rt.state.local_host_id.clone().unwrap();
+
+        // 1. MCP Editor: `×`-removal of an existing sealed secret deletes it on Host, while
+        //    typing a non-empty value overrides a previous `clear_existing_secret` toggle.
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Mcp);
+            s.open_mcp_create_modal();
+            s.settings.mcp_editor.name_edit.replace_text("secret-mcp");
+            s.settings.mcp_editor.command_edit.replace_text("echo");
+            s.settings.mcp_editor.kv_rows = vec![
+                crate::state::SecretKvRow::new(1, "LOG_LEVEL", "info", false, false),
+                crate::state::SecretKvRow::new(2, "API_KEY", "sk-initial", true, false),
+                crate::state::SecretKvRow::new(3, "DROP_SECRET", "sk-drop", true, false),
+            ];
+            s.settings.mcp_editor.next_kv_id = 4;
+            s.save_mcp_editor(false);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings.mcp_servers.iter().any(|m| {
+                    m.name == "secret-mcp"
+                        && matches!(
+                            &m.transport,
+                            McpTransport::Stdio { secret_env_keys, .. }
+                                if secret_env_keys.iter().any(|k| k == "API_KEY")
+                                    && secret_env_keys.iter().any(|k| k == "DROP_SECRET")
+                        )
+                })
+            }),
+            "initial MCP server with two sealed keys must hydrate"
+        );
+        let mcp_id = rt
+            .state
+            .settings
+            .mcp_servers
+            .iter()
+            .find(|m| m.name == "secret-mcp")
+            .unwrap()
+            .id
+            .clone();
+
+        rt.update(|s, _| {
+            s.open_mcp_edit_modal(&mcp_id);
+            let drop_row_id = s
+                .settings
+                .mcp_editor
+                .kv_rows
+                .iter()
+                .find(|r| r.key_edit.text == "DROP_SECRET")
+                .expect("DROP_SECRET row")
+                .id;
+            let api_row_id = s
+                .settings
+                .mcp_editor
+                .kv_rows
+                .iter()
+                .find(|r| r.key_edit.text == "API_KEY")
+                .expect("API_KEY row")
+                .id;
+            // Remove DROP_SECRET via `×`.
+            s.remove_mcp_kv_row(drop_row_id);
+            // Toggle clear on API_KEY, then type a new non-empty value (must override clear).
+            s.toggle_mcp_kv_clear_secret(api_row_id);
+            s.settings
+                .mcp_editor
+                .kv_rows
+                .iter_mut()
+                .find(|r| r.id == api_row_id)
+                .unwrap()
+                .value_edit
+                .replace_text("sk-rotated");
+            s.save_mcp_editor(false);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings.mcp_servers.iter().any(|m| {
+                    m.id == mcp_id
+                        && matches!(
+                            &m.transport,
+                            McpTransport::Stdio {
+                                env,
+                                secret_env_keys,
+                                ..
+                            } if env.get("LOG_LEVEL").map(String::as_str) == Some("info")
+                                && secret_env_keys == &vec!["API_KEY".to_owned()]
+                        )
+                })
+            }),
+            "removed sealed MCP secret must be deleted on Host while newly typed value overrides clear"
+        );
+
+        // 2. Skill Editor: preserves license, compatibility, and metadata frontmatter across edit.
+        let mut meta = BTreeMap::new();
+        meta.insert("owner".into(), "platform".into());
+        meta.insert("tier".into(), "core".into());
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Skills);
+            s.send_bridge(crate::host_bridge::BridgeCommand::SkillUpsert {
+                host_id: local_hid.clone(),
+                params: SkillUpsertParams {
+                    id: None,
+                    slug: "meta-skill".into(),
+                    scope: SkillScope::Global {},
+                    name: "meta-skill".into(),
+                    description: "Original description".into(),
+                    body: "Initial body".into(),
+                    compatibility: Some("claude-code, codex".into()),
+                    license: Some("MIT".into()),
+                    metadata: meta.clone(),
+                },
+                list_project_id: None,
+            });
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings.skills.iter().any(|sk| sk.slug == "meta-skill")
+            }),
+            "skill with frontmatter must appear in list"
+        );
+        let skill_id = rt
+            .state
+            .settings
+            .skills
+            .iter()
+            .find(|sk| sk.slug == "meta-skill")
+            .unwrap()
+            .id
+            .clone();
+
+        rt.update(|s, _| s.open_skill_detail(&skill_id));
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings.skill_editor.open
+                    && s.settings.skill_editor.editing_id.as_deref() == Some(skill_id.as_str())
+            }),
+            "skill.read must populate skill editor"
+        );
+        assert_eq!(
+            rt.state.settings.skill_editor.license.as_deref(),
+            Some("MIT")
+        );
+        assert_eq!(
+            rt.state.settings.skill_editor.compatibility.as_deref(),
+            Some("claude-code, codex")
+        );
+        assert_eq!(rt.state.settings.skill_editor.metadata, meta);
+
+        rt.update(|s, _| {
+            s.settings
+                .skill_editor
+                .desc_edit
+                .replace_text("Updated description");
+            s.settings
+                .skill_editor
+                .body_edit
+                .replace_text("Updated body");
+            s.save_skill_editor();
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                !s.settings.skill_editor.open
+                    && s.settings
+                        .skills
+                        .iter()
+                        .any(|sk| sk.id == skill_id && sk.description == "Updated description")
+            }),
+            "skill.upsert must persist updated description"
+        );
+        rt.update(|s, _| s.open_skill_detail(&skill_id));
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings.skill_editor.open
+                    && s.settings.skill_editor.body_edit.text.trim() == "Updated body"
+            }),
+            "re-reading edited skill must succeed"
+        );
+        assert_eq!(
+            rt.state.settings.skill_editor.license.as_deref(),
+            Some("MIT"),
+            "license frontmatter must survive edit"
+        );
+        assert_eq!(
+            rt.state.settings.skill_editor.compatibility.as_deref(),
+            Some("claude-code, codex"),
+            "compatibility frontmatter must survive edit"
+        );
+        assert_eq!(
+            rt.state.settings.skill_editor.metadata, meta,
+            "metadata frontmatter must survive edit"
+        );
+
+        // 3. Custom ACP Edit: populates from `config_summary`, preserves command/args/env/authMethodId/
+        //    liveOnly/defaultModelId/untouched secretEnv, and deletes `×`-removed sealed secretEnv.
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Agents);
+            s.open_custom_acp_create();
+            s.settings.custom_acp.default_model_id = Some("custom-v2".into());
+            s.settings
+                .custom_acp
+                .display_name_edit
+                .replace_text("Custom Echo ACP");
+            s.settings.custom_acp.command_edit.replace_text("/bin/echo");
+            s.settings
+                .custom_acp
+                .args_edit
+                .replace_text("--flag \"hello world\"");
+            s.settings
+                .custom_acp
+                .auth_method_edit
+                .replace_text("api-key");
+            s.settings.custom_acp.live_only = true;
+            s.settings.custom_acp.env_rows = vec![
+                crate::state::SecretKvRow::new(1, "RUST_LOG", "debug", false, false),
+                crate::state::SecretKvRow::new(2, "TOKEN_KEEP", "secret-a", true, false),
+                crate::state::SecretKvRow::new(3, "TOKEN_REMOVE", "secret-b", true, false),
+            ];
+            s.settings.custom_acp.next_env_id = 4;
+            s.save_custom_acp_draft();
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings
+                    .agents
+                    .iter()
+                    .any(|a| a.name == "Custom Echo ACP" && a.config_summary.is_some())
+            }),
+            "custom ACP agent must hydrate with config_summary from Host"
+        );
+        let acp_inst_id = rt
+            .state
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.name == "Custom Echo ACP")
+            .unwrap()
+            .id
+            .clone();
+
+        // Open edit modal and verify every field hydrated faithfully (never blank or opt.id).
+        rt.update(|s, _| s.open_custom_acp_edit(&acp_inst_id));
+        assert_eq!(rt.state.settings.custom_acp.command_edit.text, "/bin/echo");
+        assert_eq!(
+            rt.state.settings.custom_acp.args_edit.text,
+            "--flag \"hello world\""
+        );
+        assert_eq!(
+            rt.state.settings.custom_acp.auth_method_edit.text,
+            "api-key"
+        );
+        assert!(rt.state.settings.custom_acp.live_only);
+        assert_eq!(
+            rt.state.settings.custom_acp.default_model_id.as_deref(),
+            Some("custom-v2")
+        );
+        assert!(rt.state.settings.custom_acp.env_rows.iter().any(|r| {
+            r.key_edit.text == "RUST_LOG" && r.value_edit.text == "debug" && !r.is_secret
+        }));
+        assert!(rt.state.settings.custom_acp.env_rows.iter().any(|r| {
+            r.key_edit.text == "TOKEN_KEEP"
+                && r.value_edit.text.is_empty()
+                && r.is_secret
+                && r.has_existing_secret
+        }));
+
+        // Delete TOKEN_REMOVE via `×`, keep TOKEN_KEEP blank (preserve), rename display name, save.
+        rt.update(|s, _| {
+            let remove_row_id = s
+                .settings
+                .custom_acp
+                .env_rows
+                .iter()
+                .find(|r| r.key_edit.text == "TOKEN_REMOVE")
+                .expect("TOKEN_REMOVE row")
+                .id;
+            s.remove_custom_acp_env_row(remove_row_id);
+            s.settings
+                .custom_acp
+                .display_name_edit
+                .replace_text("Custom Echo ACP v2");
+            s.save_custom_acp_draft();
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings.agents.iter().any(|a| {
+                    a.id == acp_inst_id
+                        && a.name == "Custom Echo ACP v2"
+                        && a.config_summary.as_ref().is_some_and(|cfg| {
+                            cfg.command.as_deref() == Some("/bin/echo")
+                                && cfg.args == vec!["--flag".to_owned(), "hello world".to_owned()]
+                                && cfg.env.get("RUST_LOG").map(String::as_str) == Some("debug")
+                                && cfg.secret_env_keys == vec!["TOKEN_KEEP".to_owned()]
+                                && cfg.auth_method_id.as_deref() == Some("api-key")
+                                && cfg.live_only
+                        })
+                        && a.default_model_id.as_deref() == Some("custom-v2")
+                })
+            }),
+            "custom ACP edit must preserve command/args/env/authMethodId/liveOnly/defaultModelId/TOKEN_KEEP and delete TOKEN_REMOVE"
+        );
+
+        if let Some(mut b) = rt.state.host_bridge.take() {
+            b.shutdown();
+        }
     }
 }

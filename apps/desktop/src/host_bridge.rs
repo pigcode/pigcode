@@ -18,28 +18,36 @@ use pigcode_host::rpc::RoleRpcDispatcher;
 use pigcode_host::settings::SettingsStore;
 use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
 use pigcode_protocol::methods::{
-    AgentConfigureParams, AgentConfigureResult, AgentListResult, AttachmentReadParams,
+    AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
+    AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
+    AgentConfigureParams, AgentConfigureResult, AgentDeleteParams, AgentDeleteResult,
+    AgentListResult, AgentProbeParams, AgentProbeResult, AttachmentReadParams,
     AttachmentReadResult, AttachmentUploadParams, AttachmentUploadResult, CheckpointCreateParams,
     CheckpointCreateResult, CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams,
     CheckpointListResult, CheckpointRestoreParams, CheckpointRestoreResult, DevicesListResult,
-    DevicesRevokeParams, HostSetNameParams, HostSetNameResult, HostStatusResult,
-    PairingCancelParams, PairingConfirmParams, PairingConfirmResult, PairingStartParams,
-    PairingStartResult, PairingViewResult, ProjectAddParams, ProjectAddResult, ProjectListResult,
-    ProjectRemoveParams, RelayClearResult, RelayTestAndSaveParams, RelayTestAndSaveResult,
-    RelayViewResult, RunAnswerQuestionParams, RunInterruptParams, RunRespondApprovalParams,
-    RunStartParams, RunStartResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult, ThreadListParams,
-    ThreadListResult, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams,
-    WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
-    desktop_only, shared,
+    DevicesRevokeParams, HostSetNameParams, HostSetNameResult, HostStatusResult, McpDeleteParams,
+    McpDeleteResult, McpImportParams, McpImportResult, McpListParams, McpListResult,
+    McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult, McpUpsertParams,
+    McpUpsertResult, PairingCancelParams, PairingConfirmParams, PairingConfirmResult,
+    PairingStartParams, PairingStartResult, PairingViewResult, ProjectAddParams, ProjectAddResult,
+    ProjectListResult, ProjectRemoveParams, RelayClearResult, RelayTestAndSaveParams,
+    RelayTestAndSaveResult, RelayViewResult, RunAnswerQuestionParams, RunInterruptParams,
+    RunRespondApprovalParams, RunStartParams, RunStartResult, SkillDeleteParams, SkillDeleteResult,
+    SkillImportParams, SkillImportResult, SkillListParams, SkillListResult, SkillReadParams,
+    SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsResult, ThreadEventsParams,
+    ThreadEventsResult, ThreadListParams, ThreadListResult, ThreadSubscribeParams,
+    ThreadSubscribeResult, ThreadUpdateParams, WorktreeCreateParams, WorktreeCreateResult,
+    WorktreeListParams, WorktreeListResult, desktop_only, shared,
 };
 use pigcode_protocol::noise::{StaticKeypair, StaticPrivateKey};
 use pigcode_protocol::pairing::{DesktopPairPayload, TransportChannel};
 use pigcode_protocol::rpc::{RpcMessage, RpcRequest};
 use pigcode_protocol::{
-    AgentInstanceOption, ApprovalDecision, AttachmentId, CheckpointId, CheckpointSummary,
-    CommandId, DeviceId, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary,
-    PROTOCOL_VERSION, PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId,
+    AcpProbeResult, AgentInstanceOption, ApprovalDecision, AttachmentId, CheckpointId,
+    CheckpointSummary, CommandId, DeviceId, DeviceRole, DeviceSummary, HostEvent, HostId,
+    HostSummary, McpProbeSummary, McpServerEntry, PROTOCOL_VERSION, PermissionMode, ProjectId,
+    ProjectSummary, QuestionAnswer, RequestId, RunId, SkillDetail, SkillRef, SkillSummary,
     ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
 };
 use serde::{Deserialize, Serialize};
@@ -158,6 +166,7 @@ pub enum BridgeCommand {
         plan_mode: bool,
         text: String,
         images: Vec<UploadImagePayload>,
+        skill_refs: Vec<SkillRef>,
     },
     ThreadUpdate {
         host_id: HostId,
@@ -176,6 +185,7 @@ pub enum BridgeCommand {
         permission_mode: Option<PermissionMode>,
         plan_mode: Option<bool>,
         images: Vec<UploadImagePayload>,
+        skill_refs: Vec<SkillRef>,
     },
     AttachmentRead {
         host_id: HostId,
@@ -234,6 +244,89 @@ pub enum BridgeCommand {
         display_name: Option<String>,
         config: Value,
     },
+    AgentDelete {
+        host_id: HostId,
+        instance_id: String,
+        remove_registry_files: bool,
+    },
+    AgentProbe {
+        host_id: HostId,
+        params: AgentProbeParams,
+        is_draft: bool,
+    },
+    AcpRegistryList {
+        host_id: HostId,
+        force_refresh: bool,
+    },
+    AcpRegistryInstall {
+        host_id: HostId,
+        params: AcpRegistryInstallParams,
+    },
+    AcpRegistryUninstall {
+        host_id: HostId,
+        params: AcpRegistryUninstallParams,
+    },
+    McpList {
+        host_id: HostId,
+        project_id: Option<ProjectId>,
+    },
+    McpUpsert {
+        host_id: HostId,
+        params: McpUpsertParams,
+        list_project_id: Option<ProjectId>,
+        probe_after_save: bool,
+    },
+    McpToggle {
+        host_id: HostId,
+        params: McpToggleParams,
+        list_project_id: Option<ProjectId>,
+    },
+    McpDelete {
+        host_id: HostId,
+        id: String,
+        list_project_id: Option<ProjectId>,
+    },
+    McpProbe {
+        host_id: HostId,
+        id: String,
+        project_id: Option<ProjectId>,
+    },
+    McpImport {
+        host_id: HostId,
+        params: McpImportParams,
+        list_project_id: Option<ProjectId>,
+    },
+    SkillList {
+        host_id: HostId,
+        project_id: Option<ProjectId>,
+        for_composer: bool,
+    },
+    SkillRead {
+        host_id: HostId,
+        id: String,
+        project_id: Option<ProjectId>,
+    },
+    SkillUpsert {
+        host_id: HostId,
+        params: SkillUpsertParams,
+        list_project_id: Option<ProjectId>,
+    },
+    SkillToggle {
+        host_id: HostId,
+        params: SkillToggleParams,
+        list_project_id: Option<ProjectId>,
+    },
+    SkillDelete {
+        host_id: HostId,
+        params: SkillDeleteParams,
+        list_project_id: Option<ProjectId>,
+    },
+    SkillImport {
+        host_id: HostId,
+        params: SkillImportParams,
+        list_project_id: Option<ProjectId>,
+    },
+    PickSkillImportFolder,
     HostSetName {
         host_id: HostId,
         host_name: String,
@@ -371,6 +464,60 @@ pub enum BridgeEvent {
         host_id: HostId,
         instances: Vec<AgentInstanceOption>,
     },
+    AgentProbed {
+        host_id: HostId,
+        instance_id: Option<String>,
+        is_draft: bool,
+        result: Result<AcpProbeResult, String>,
+    },
+    AcpRegistryLoaded {
+        host_id: HostId,
+        result: Result<AcpRegistryListResult, String>,
+    },
+    AcpRegistryInstalled {
+        host_id: HostId,
+        registry_id: String,
+        result: Result<AcpRegistryInstallResult, String>,
+    },
+    AcpRegistryUninstalled {
+        host_id: HostId,
+        instance_id: String,
+        result: Result<(), String>,
+    },
+    McpListLoaded {
+        host_id: HostId,
+        project_id: Option<ProjectId>,
+        result: Result<McpListResult, String>,
+    },
+    McpUpserted {
+        host_id: HostId,
+        server: McpServerEntry,
+    },
+    McpProbed {
+        host_id: HostId,
+        id: String,
+        result: Result<McpProbeSummary, String>,
+    },
+    McpImported {
+        host_id: HostId,
+        imported: usize,
+        skipped: usize,
+    },
+    SkillListLoaded {
+        host_id: HostId,
+        project_id: Option<ProjectId>,
+        for_composer: bool,
+        result: Result<SkillListResult, String>,
+    },
+    SkillReadLoaded {
+        host_id: HostId,
+        result: Result<SkillDetail, String>,
+    },
+    SkillSaved {
+        host_id: HostId,
+        skill: SkillSummary,
+    },
+    SkillImportFolderPicked(String),
     HostNameUpdated {
         host_id: HostId,
         host_name: String,
@@ -458,6 +605,7 @@ impl HostBridge {
 
         let worker = std::thread::Builder::new()
             .name("pigcode-host-bridge".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
@@ -472,7 +620,7 @@ impl HostBridge {
                         return;
                     }
                 };
-                rt.block_on(run_bridge_actor(options, cmd_rx, emitter));
+                rt.block_on(Box::pin(run_bridge_actor(options, cmd_rx, emitter)));
             })
             .ok();
 
@@ -698,7 +846,7 @@ async fn run_bridge_actor(
                 if matches!(cmd, BridgeCommand::Shutdown) {
                     break;
                 }
-                handle_command(&mut ctx, cmd).await;
+                Box::pin(handle_command(&mut ctx, cmd)).await;
             }
             maybe_internal = internal_rx.recv() => {
                 let Some(msg) = maybe_internal else {
@@ -1046,6 +1194,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             plan_mode,
             text,
             images,
+            skill_refs,
         } => {
             let attachment_ids = match upload_images_to_host(ctx, &host_id, None, images).await {
                 Ok(ids) => ids,
@@ -1071,6 +1220,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     plan_mode: Some(plan_mode),
                     text,
                     attachment_ids,
+                    skill_refs,
                 }),
             )
             .await;
@@ -1139,6 +1289,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             permission_mode,
             plan_mode,
             images,
+            skill_refs,
         } => {
             let attachment_ids =
                 match upload_images_to_host(ctx, &host_id, Some(thread_id.clone()), images).await {
@@ -1164,6 +1315,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     permission_mode,
                     plan_mode,
                     attachment_ids,
+                    skill_refs,
                 }),
             )
             .await;
@@ -1463,6 +1615,620 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .emitter
                     .send(BridgeEvent::Error(format!("配置 Agent 失败: {err}"))),
             }
+        }
+        BridgeCommand::AgentDelete {
+            host_id,
+            instance_id,
+            remove_registry_files,
+        } => {
+            let res: Result<AgentDeleteResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::AGENT_DELETE,
+                Some(&AgentDeleteParams {
+                    instance_id: instance_id.clone(),
+                    remove_registry_files,
+                }),
+            )
+            .await;
+            match res {
+                Ok(_) => {
+                    ctx.emitter
+                        .send(BridgeEvent::Toast(format!("已删除 Agent「{instance_id}」")));
+                    if let Ok(list) = dispatch_typed::<Value, AgentListResult>(
+                        ctx,
+                        &host_id,
+                        desktop_only::AGENT_LIST,
+                        None,
+                    )
+                    .await
+                    {
+                        ctx.emitter.send(BridgeEvent::AgentsUpdated {
+                            host_id: host_id.clone(),
+                            instances: list.instances,
+                        });
+                    }
+                    if let Ok(target) = resolve_rpc_target(ctx, &host_id) {
+                        let emitter = ctx.emitter.clone();
+                        let hid = host_id.clone();
+                        drop(tokio::spawn(async move {
+                            let reg = target
+                                .call_typed::<_, AcpRegistryListResult>(
+                                    desktop_only::ACP_REGISTRY_LIST,
+                                    Some(&AcpRegistryListParams {
+                                        force_refresh: false,
+                                    }),
+                                )
+                                .await;
+                            if reg.is_ok() {
+                                emitter.send(BridgeEvent::AcpRegistryLoaded {
+                                    host_id: hid,
+                                    result: reg,
+                                });
+                            }
+                        }));
+                    }
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("删除 Agent 失败: {err}"))),
+            }
+        }
+        BridgeCommand::AgentProbe {
+            host_id,
+            params,
+            is_draft,
+        } => {
+            let instance_id = params.instance_id.clone();
+            match resolve_rpc_target(ctx, &host_id) {
+                Ok(target) => {
+                    let emitter = ctx.emitter.clone();
+                    drop(tokio::spawn(async move {
+                        let res = target
+                            .call_typed::<_, AgentProbeResult>(
+                                desktop_only::AGENT_PROBE,
+                                Some(&params),
+                            )
+                            .await
+                            .map(|r| r.probe);
+                        emitter.send(BridgeEvent::AgentProbed {
+                            host_id,
+                            instance_id,
+                            is_draft,
+                            result: res,
+                        });
+                    }));
+                }
+                Err(err) => ctx.emitter.send(BridgeEvent::AgentProbed {
+                    host_id,
+                    instance_id,
+                    is_draft,
+                    result: Err(err),
+                }),
+            }
+        }
+        BridgeCommand::AcpRegistryList {
+            host_id,
+            force_refresh,
+        } => match resolve_rpc_target(ctx, &host_id) {
+            Ok(target) => {
+                let emitter = ctx.emitter.clone();
+                drop(tokio::spawn(async move {
+                    let result = target
+                        .call_typed::<_, AcpRegistryListResult>(
+                            desktop_only::ACP_REGISTRY_LIST,
+                            Some(&AcpRegistryListParams { force_refresh }),
+                        )
+                        .await;
+                    emitter.send(BridgeEvent::AcpRegistryLoaded { host_id, result });
+                }));
+            }
+            Err(err) => ctx.emitter.send(BridgeEvent::AcpRegistryLoaded {
+                host_id,
+                result: Err(err),
+            }),
+        },
+        BridgeCommand::AcpRegistryInstall { host_id, params } => {
+            let registry_id = params.registry_id.clone();
+            match resolve_rpc_target(ctx, &host_id) {
+                Ok(target) => {
+                    let emitter = ctx.emitter.clone();
+                    drop(tokio::spawn(async move {
+                        let result = match &target {
+                            RpcTarget::Local(_) => {
+                                target
+                                    .call_typed::<_, AcpRegistryInstallResult>(
+                                        desktop_only::ACP_REGISTRY_INSTALL,
+                                        Some(&params),
+                                    )
+                                    .await
+                            }
+                            RpcTarget::Remote(remote) => remote
+                                .acp_registry_install(&params)
+                                .await
+                                .map_err(|e| e.to_string()),
+                        };
+                        let ok = result.is_ok();
+                        emitter.send(BridgeEvent::AcpRegistryInstalled {
+                            host_id: host_id.clone(),
+                            registry_id,
+                            result,
+                        });
+                        if ok {
+                            if let Ok(list) = target
+                                .call_typed::<Value, AgentListResult>(
+                                    desktop_only::AGENT_LIST,
+                                    None,
+                                )
+                                .await
+                            {
+                                emitter.send(BridgeEvent::AgentsUpdated {
+                                    host_id: host_id.clone(),
+                                    instances: list.instances,
+                                });
+                            }
+                            let reg = target
+                                .call_typed::<_, AcpRegistryListResult>(
+                                    desktop_only::ACP_REGISTRY_LIST,
+                                    Some(&AcpRegistryListParams {
+                                        force_refresh: false,
+                                    }),
+                                )
+                                .await;
+                            if reg.is_ok() {
+                                emitter.send(BridgeEvent::AcpRegistryLoaded {
+                                    host_id,
+                                    result: reg,
+                                });
+                            }
+                        }
+                    }));
+                }
+                Err(err) => ctx.emitter.send(BridgeEvent::AcpRegistryInstalled {
+                    host_id,
+                    registry_id,
+                    result: Err(err),
+                }),
+            }
+        }
+        BridgeCommand::AcpRegistryUninstall { host_id, params } => {
+            let instance_id = params.instance_id.clone();
+            match resolve_rpc_target(ctx, &host_id) {
+                Ok(target) => {
+                    let emitter = ctx.emitter.clone();
+                    drop(tokio::spawn(async move {
+                        let result = target
+                            .call_typed::<_, AcpRegistryUninstallResult>(
+                                desktop_only::ACP_REGISTRY_UNINSTALL,
+                                Some(&params),
+                            )
+                            .await
+                            .map(|_| ());
+                        let ok = result.is_ok();
+                        emitter.send(BridgeEvent::AcpRegistryUninstalled {
+                            host_id: host_id.clone(),
+                            instance_id,
+                            result,
+                        });
+                        if ok {
+                            if let Ok(list) = target
+                                .call_typed::<Value, AgentListResult>(
+                                    desktop_only::AGENT_LIST,
+                                    None,
+                                )
+                                .await
+                            {
+                                emitter.send(BridgeEvent::AgentsUpdated {
+                                    host_id: host_id.clone(),
+                                    instances: list.instances,
+                                });
+                            }
+                            let reg = target
+                                .call_typed::<_, AcpRegistryListResult>(
+                                    desktop_only::ACP_REGISTRY_LIST,
+                                    Some(&AcpRegistryListParams {
+                                        force_refresh: false,
+                                    }),
+                                )
+                                .await;
+                            if reg.is_ok() {
+                                emitter.send(BridgeEvent::AcpRegistryLoaded {
+                                    host_id,
+                                    result: reg,
+                                });
+                            }
+                        }
+                    }));
+                }
+                Err(err) => ctx.emitter.send(BridgeEvent::AcpRegistryUninstalled {
+                    host_id,
+                    instance_id,
+                    result: Err(err),
+                }),
+            }
+        }
+        BridgeCommand::McpList {
+            host_id,
+            project_id,
+        } => {
+            let result: Result<McpListResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                shared::MCP_LIST,
+                Some(&McpListParams {
+                    project_id: project_id.clone(),
+                }),
+            )
+            .await;
+            ctx.emitter.send(BridgeEvent::McpListLoaded {
+                host_id,
+                project_id,
+                result,
+            });
+        }
+        BridgeCommand::McpUpsert {
+            host_id,
+            params,
+            list_project_id,
+            probe_after_save,
+        } => {
+            let res: Result<McpUpsertResult, String> =
+                dispatch_typed(ctx, &host_id, desktop_only::MCP_UPSERT, Some(&params)).await;
+            match res {
+                Ok(saved) => {
+                    let saved_id = saved.server.id.clone();
+                    ctx.emitter.send(BridgeEvent::McpUpserted {
+                        host_id: host_id.clone(),
+                        server: saved.server,
+                    });
+                    let list = dispatch_typed::<_, McpListResult>(
+                        ctx,
+                        &host_id,
+                        shared::MCP_LIST,
+                        Some(&McpListParams {
+                            project_id: list_project_id.clone(),
+                        }),
+                    )
+                    .await;
+                    ctx.emitter.send(BridgeEvent::McpListLoaded {
+                        host_id: host_id.clone(),
+                        project_id: list_project_id.clone(),
+                        result: list,
+                    });
+                    if probe_after_save && let Ok(target) = resolve_rpc_target(ctx, &host_id) {
+                        let emitter = ctx.emitter.clone();
+                        let pid = list_project_id;
+                        drop(tokio::spawn(async move {
+                            let probe = target
+                                .call_typed::<_, McpProbeResult>(
+                                    desktop_only::MCP_PROBE,
+                                    Some(&McpProbeParams {
+                                        id: saved_id.clone(),
+                                        project_id: pid,
+                                    }),
+                                )
+                                .await
+                                .map(|r| r.probe);
+                            emitter.send(BridgeEvent::McpProbed {
+                                host_id,
+                                id: saved_id,
+                                result: probe,
+                            });
+                        }));
+                    }
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("保存 MCP 服务器失败: {err}"))),
+            }
+        }
+        BridgeCommand::McpToggle {
+            host_id,
+            params,
+            list_project_id,
+        } => {
+            let res: Result<McpToggleResult, String> =
+                dispatch_typed(ctx, &host_id, desktop_only::MCP_TOGGLE, Some(&params)).await;
+            match res {
+                Ok(_) => {
+                    let list = dispatch_typed::<_, McpListResult>(
+                        ctx,
+                        &host_id,
+                        shared::MCP_LIST,
+                        Some(&McpListParams {
+                            project_id: list_project_id.clone(),
+                        }),
+                    )
+                    .await;
+                    ctx.emitter.send(BridgeEvent::McpListLoaded {
+                        host_id,
+                        project_id: list_project_id,
+                        result: list,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("切换 MCP 状态失败: {err}"))),
+            }
+        }
+        BridgeCommand::McpDelete {
+            host_id,
+            id,
+            list_project_id,
+        } => {
+            let res: Result<McpDeleteResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                desktop_only::MCP_DELETE,
+                Some(&McpDeleteParams { id }),
+            )
+            .await;
+            match res {
+                Ok(_) => {
+                    ctx.emitter
+                        .send(BridgeEvent::Toast("已删除托管 MCP 服务器".into()));
+                    let list = dispatch_typed::<_, McpListResult>(
+                        ctx,
+                        &host_id,
+                        shared::MCP_LIST,
+                        Some(&McpListParams {
+                            project_id: list_project_id.clone(),
+                        }),
+                    )
+                    .await;
+                    ctx.emitter.send(BridgeEvent::McpListLoaded {
+                        host_id,
+                        project_id: list_project_id,
+                        result: list,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("删除 MCP 服务器失败: {err}"))),
+            }
+        }
+        BridgeCommand::McpProbe {
+            host_id,
+            id,
+            project_id,
+        } => match resolve_rpc_target(ctx, &host_id) {
+            Ok(target) => {
+                let emitter = ctx.emitter.clone();
+                drop(tokio::spawn(async move {
+                    let result = target
+                        .call_typed::<_, McpProbeResult>(
+                            desktop_only::MCP_PROBE,
+                            Some(&McpProbeParams {
+                                id: id.clone(),
+                                project_id,
+                            }),
+                        )
+                        .await
+                        .map(|r| r.probe);
+                    emitter.send(BridgeEvent::McpProbed {
+                        host_id,
+                        id,
+                        result,
+                    });
+                }));
+            }
+            Err(err) => ctx.emitter.send(BridgeEvent::McpProbed {
+                host_id,
+                id,
+                result: Err(err),
+            }),
+        },
+        BridgeCommand::McpImport {
+            host_id,
+            params,
+            list_project_id,
+        } => {
+            let res: Result<McpImportResult, String> =
+                dispatch_typed(ctx, &host_id, desktop_only::MCP_IMPORT, Some(&params)).await;
+            match res {
+                Ok(imp) => {
+                    ctx.emitter.send(BridgeEvent::McpImported {
+                        host_id: host_id.clone(),
+                        imported: imp.imported.len(),
+                        skipped: imp.skipped.len(),
+                    });
+                    let list = dispatch_typed::<_, McpListResult>(
+                        ctx,
+                        &host_id,
+                        shared::MCP_LIST,
+                        Some(&McpListParams {
+                            project_id: list_project_id.clone(),
+                        }),
+                    )
+                    .await;
+                    ctx.emitter.send(BridgeEvent::McpListLoaded {
+                        host_id,
+                        project_id: list_project_id,
+                        result: list,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("导入 MCP 配置失败: {err}"))),
+            }
+        }
+        BridgeCommand::SkillList {
+            host_id,
+            project_id,
+            for_composer,
+        } => {
+            let result: Result<SkillListResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                shared::SKILL_LIST,
+                Some(&SkillListParams {
+                    project_id: project_id.clone(),
+                }),
+            )
+            .await;
+            ctx.emitter.send(BridgeEvent::SkillListLoaded {
+                host_id,
+                project_id,
+                for_composer,
+                result,
+            });
+        }
+        BridgeCommand::SkillRead {
+            host_id,
+            id,
+            project_id,
+        } => {
+            let result: Result<SkillDetail, String> = dispatch_typed::<_, SkillReadResult>(
+                ctx,
+                &host_id,
+                desktop_only::SKILL_READ,
+                Some(&SkillReadParams { id, project_id }),
+            )
+            .await
+            .map(|r| r.skill);
+            ctx.emitter
+                .send(BridgeEvent::SkillReadLoaded { host_id, result });
+        }
+        BridgeCommand::SkillUpsert {
+            host_id,
+            params,
+            list_project_id,
+        } => {
+            let res: Result<SkillUpsertResult, String> =
+                dispatch_typed(ctx, &host_id, desktop_only::SKILL_UPSERT, Some(&params)).await;
+            match res {
+                Ok(saved) => {
+                    ctx.emitter.send(BridgeEvent::SkillSaved {
+                        host_id: host_id.clone(),
+                        skill: saved.skill,
+                    });
+                    let list = dispatch_typed::<_, SkillListResult>(
+                        ctx,
+                        &host_id,
+                        shared::SKILL_LIST,
+                        Some(&SkillListParams {
+                            project_id: list_project_id.clone(),
+                        }),
+                    )
+                    .await;
+                    ctx.emitter.send(BridgeEvent::SkillListLoaded {
+                        host_id,
+                        project_id: list_project_id,
+                        for_composer: false,
+                        result: list,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("保存 Skill 失败: {err}"))),
+            }
+        }
+        BridgeCommand::SkillToggle {
+            host_id,
+            params,
+            list_project_id,
+        } => {
+            let res: Result<SkillToggleResult, String> =
+                dispatch_typed(ctx, &host_id, desktop_only::SKILL_TOGGLE, Some(&params)).await;
+            match res {
+                Ok(_) => {
+                    let list = dispatch_typed::<_, SkillListResult>(
+                        ctx,
+                        &host_id,
+                        shared::SKILL_LIST,
+                        Some(&SkillListParams {
+                            project_id: list_project_id.clone(),
+                        }),
+                    )
+                    .await;
+                    ctx.emitter.send(BridgeEvent::SkillListLoaded {
+                        host_id,
+                        project_id: list_project_id,
+                        for_composer: false,
+                        result: list,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("切换 Skill 状态失败: {err}"))),
+            }
+        }
+        BridgeCommand::SkillDelete {
+            host_id,
+            params,
+            list_project_id,
+        } => {
+            let res: Result<SkillDeleteResult, String> =
+                dispatch_typed(ctx, &host_id, desktop_only::SKILL_DELETE, Some(&params)).await;
+            match res {
+                Ok(_) => {
+                    ctx.emitter
+                        .send(BridgeEvent::Toast("已删除托管 Skill".into()));
+                    let list = dispatch_typed::<_, SkillListResult>(
+                        ctx,
+                        &host_id,
+                        shared::SKILL_LIST,
+                        Some(&SkillListParams {
+                            project_id: list_project_id.clone(),
+                        }),
+                    )
+                    .await;
+                    ctx.emitter.send(BridgeEvent::SkillListLoaded {
+                        host_id,
+                        project_id: list_project_id,
+                        for_composer: false,
+                        result: list,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("删除 Skill 失败: {err}"))),
+            }
+        }
+        BridgeCommand::SkillImport {
+            host_id,
+            params,
+            list_project_id,
+        } => {
+            let res: Result<SkillImportResult, String> =
+                dispatch_typed(ctx, &host_id, desktop_only::SKILL_IMPORT, Some(&params)).await;
+            match res {
+                Ok(imp) => {
+                    ctx.emitter.send(BridgeEvent::Toast(format!(
+                        "已导入 Skill「{}」",
+                        imp.skill.name
+                    )));
+                    let list = dispatch_typed::<_, SkillListResult>(
+                        ctx,
+                        &host_id,
+                        shared::SKILL_LIST,
+                        Some(&SkillListParams {
+                            project_id: list_project_id.clone(),
+                        }),
+                    )
+                    .await;
+                    ctx.emitter.send(BridgeEvent::SkillListLoaded {
+                        host_id,
+                        project_id: list_project_id,
+                        for_composer: false,
+                        result: list,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("导入 Skill 失败: {err}"))),
+            }
+        }
+        BridgeCommand::PickSkillImportFolder => {
+            let emitter = ctx.emitter.clone();
+            drop(tokio::task::spawn_blocking(move || {
+                if let Some(path) = pick_native_folder_with_prompt("选择要导入的 Skill 文件夹")
+                {
+                    emitter.send(BridgeEvent::SkillImportFolderPicked(
+                        path.to_string_lossy().into_owned(),
+                    ));
+                }
+            }));
         }
         BridgeCommand::HostSetName { host_id, host_name } => {
             let res: Result<HostSetNameResult, String> = dispatch_typed(
@@ -1882,36 +2648,67 @@ async fn upload_images_to_host(
     Ok(ids)
 }
 
+#[derive(Clone)]
+enum RpcTarget {
+    Local(Arc<RoleRpcDispatcher>),
+    Remote(RemoteRpcSession),
+}
+
+impl RpcTarget {
+    async fn call_typed<P: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Option<&P>,
+    ) -> Result<R, String> {
+        let params_val = match params {
+            Some(p) => Some(serde_json::to_value(p).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        match self {
+            Self::Local(rpc) => {
+                let req = RpcRequest::new(
+                    format!("local-{}", Uuid::new_v4().simple()),
+                    method.to_owned(),
+                    params_val,
+                );
+                match rpc.dispatch_local(req).await {
+                    RpcMessage::Success(ok) => {
+                        serde_json::from_value(ok.result).map_err(|e| e.to_string())
+                    }
+                    RpcMessage::Failure(fail) => Err(fail.error.message),
+                    _ => Err("unexpected JSON-RPC reply".into()),
+                }
+            }
+            Self::Remote(remote) => {
+                let raw = remote
+                    .call_raw(method, params_val)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(raw).map_err(|e| e.to_string())
+            }
+        }
+    }
+}
+
+fn resolve_rpc_target(ctx: &BridgeContext, host_id: &HostId) -> Result<RpcTarget, String> {
+    if host_id == &ctx.local_host_id {
+        Ok(RpcTarget::Local(ctx.local_rpc.clone()))
+    } else if let Some(remote) = ctx.remote_sessions.get(host_id) {
+        Ok(RpcTarget::Remote(remote.clone()))
+    } else {
+        Err("远程主机当前离线（仅只读缓存可用）".into())
+    }
+}
+
 async fn dispatch_typed<P: Serialize, R: serde::de::DeserializeOwned>(
     ctx: &BridgeContext,
     host_id: &HostId,
     method: &str,
     params: Option<&P>,
 ) -> Result<R, String> {
-    let params_val = match params {
-        Some(p) => Some(serde_json::to_value(p).map_err(|e| e.to_string())?),
-        None => None,
-    };
-    if host_id == &ctx.local_host_id {
-        let req = RpcRequest::new(
-            format!("local-{}", Uuid::new_v4().simple()),
-            method.to_owned(),
-            params_val,
-        );
-        match ctx.local_rpc.dispatch_local(req).await {
-            RpcMessage::Success(ok) => serde_json::from_value(ok.result).map_err(|e| e.to_string()),
-            RpcMessage::Failure(fail) => Err(fail.error.message),
-            _ => Err("unexpected JSON-RPC reply".into()),
-        }
-    } else if let Some(remote) = ctx.remote_sessions.get(host_id) {
-        let raw = remote
-            .call_raw(method, params_val)
-            .await
-            .map_err(|e| e.to_string())?;
-        serde_json::from_value(raw).map_err(|e| e.to_string())
-    } else {
-        Err("远程主机当前离线（仅只读缓存可用）".into())
-    }
+    resolve_rpc_target(ctx, host_id)?
+        .call_typed(method, params)
+        .await
 }
 
 async fn local_call<P: Serialize, R: serde::de::DeserializeOwned>(
@@ -2257,15 +3054,16 @@ fn write_offline_snapshot(profile_dir: &Path, snap: &OfflineSnapshot) {
 
 /// Opens a native OS folder selection dialog without blocking the Rune UI thread.
 fn pick_native_folder() -> Option<PathBuf> {
+    pick_native_folder_with_prompt("选择要添加到 Pigcode 的项目文件夹")
+}
+
+fn pick_native_folder_with_prompt(prompt: &str) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
+        let escaped = prompt.replace('"', "\\\"");
+        let script = format!(r#"POSIX path of (choose folder with prompt "{escaped}")"#);
         let out = std::process::Command::new("osascript")
-            .args([
-                "-e",
-                "tell current application to activate",
-                "-e",
-                r#"POSIX path of (choose folder with prompt "选择要添加到 Pigcode 的项目文件夹")"#,
-            ])
+            .args(["-e", "tell current application to activate", "-e", &script])
             .output()
             .ok()?;
         if !out.status.success() {
@@ -2280,8 +3078,9 @@ fn pick_native_folder() -> Option<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
+        let title_arg = format!("--title={prompt}");
         if let Ok(out) = std::process::Command::new("zenity")
-            .args(["--file-selection", "--directory", "--title=选择项目文件夹"])
+            .args(["--file-selection", "--directory", &title_arg])
             .output()
             && out.status.success()
         {
@@ -2304,6 +3103,7 @@ fn pick_native_folder() -> Option<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = prompt;
         let script = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }";
         let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", script])
