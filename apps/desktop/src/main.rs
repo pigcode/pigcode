@@ -2350,6 +2350,29 @@ fn scene_wizard_step4_auth_agy_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
 }
 
+fn scene_version_control_update_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Agents);
+    s.select_agent_instance("claude");
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_version_control_update_dark(s: &mut DesktopState) {
+    scene_version_control_update_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_version_control_picker_light(s: &mut DesktopState) {
+    scene_version_control_update_light(s);
+    s.settings.agent_version_picker_open = true;
+}
+
+fn scene_version_control_picker_dark(s: &mut DesktopState) {
+    scene_version_control_picker_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
 fn scene_rfc06v2_agents_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::Agents);
@@ -2726,6 +2749,22 @@ fn main() {
         (
             "wizard-step4-auth-agy-dark",
             scene_wizard_step4_auth_agy_dark,
+        ),
+        (
+            "version-control-update-light",
+            scene_version_control_update_light,
+        ),
+        (
+            "version-control-update-dark",
+            scene_version_control_update_dark,
+        ),
+        (
+            "version-control-picker-light",
+            scene_version_control_picker_light,
+        ),
+        (
+            "version-control-picker-dark",
+            scene_version_control_picker_dark,
         ),
         ("rfc06-agents-add-light", scene_rfc06_agents_add_light),
         ("rfc06-agents-add-dark", scene_rfc06_agents_add_dark),
@@ -12449,6 +12488,7 @@ new file mode 100644
             supports_plan_mode: true,
             customized: false,
             config_summary: None,
+            version_info: None,
         };
 
         let make_hydration = |hid: &str, name: &str, is_local: bool, summary: &str| {
@@ -12929,6 +12969,7 @@ new file mode 100644
             default_model_id: None,
             models: vec![],
             config_summary: None,
+            version_info: None,
         };
         s.settings.agents = vec![
             base_item("claude", ""),
@@ -13575,5 +13616,379 @@ new file mode 100644
             live.settings.pending_select_agent_id.as_deref(),
             Some("goose")
         );
+    }
+
+    #[test]
+    fn agent_version_control_dedup_batch_picker_and_bridge_events_headless() {
+        use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+        use pigcode_protocol::methods::{AgentVersionCheckResult, AgentVersionUpdateResult};
+        use pigcode_protocol::{AgentInstallMethod, AgentVersionInfo, AgentVersionStatus};
+        use std::collections::BTreeMap;
+
+        // 1. Sample/demo mode: `claude` and `claude-glm` share `/usr/local/bin/claude` +
+        //    `@anthropic-ai/claude-code`, so deduplicated batch update MUST count them as `1`!
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1440.0, 920.0),
+            Env::new(false, 2.0),
+        );
+        rt.update(|s, _| scene_version_control_update_light(s));
+        rt.frame(0.05);
+
+        assert_eq!(
+            rt.state.dedup_updatable_agent_ids(),
+            vec!["claude".to_owned()],
+            "two Claude instances sharing one binary must deduplicate to 1 updateable runtime"
+        );
+        assert!(rt.find("settings-agents-update-all").is_some());
+        assert!(rt.find("settings-agents-check-updates").is_some());
+        assert!(rt.find("settings-agent-version-claude").is_some());
+        assert!(rt.find("agent-version-update-btn").is_some());
+        assert!(rt.find("agent-version-picker-trigger").is_some());
+        assert!(rt.find("agent-version-target-input").is_some());
+        assert!(rt.find("agent-version-switch-btn").is_some());
+
+        // 2. Opening the `选择版本` dropdown popover lists recent releases; picking `2.1.328`
+        //    populates `agent_version_target_input` and closes the popover cleanly.
+        let (px, py) = rt
+            .find("agent-version-picker-trigger")
+            .expect("version picker trigger");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.1);
+        assert!(rt.state.settings.agent_version_picker_open);
+        assert!(rt.find("agent-version-picker-popover").is_some());
+        assert!(rt.find("agent-version-opt-2.1.335").is_some());
+        assert!(rt.find("agent-version-opt-2.1.328").is_some());
+
+        let (ox, oy) = rt
+            .find("agent-version-opt-2.1.328")
+            .expect("version option 2.1.328");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(0.1);
+        assert!(!rt.state.settings.agent_version_picker_open);
+        assert_eq!(rt.state.settings.agent_version_target_input.text, "2.1.328");
+
+        // 3. Clicking `切换` updates BOTH `claude` and sibling `claude-glm` to `2.1.328` and
+        //    mounts the inline feedback notice strip.
+        let (sx, sy) = rt.find("agent-version-switch-btn").expect("switch button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.1);
+        for id in ["claude", "claude-glm"] {
+            let item = rt
+                .state
+                .settings
+                .agents
+                .iter()
+                .find(|a| a.id == id)
+                .expect("claude sibling");
+            assert_eq!(item.version.as_deref(), Some("2.1.328"));
+            assert_eq!(
+                item.version_info.as_ref().map(|v| v.status),
+                Some(AgentVersionStatus::UpdateAvailable)
+            );
+        }
+        assert!(rt.find("agent-version-notice-strip").is_some());
+
+        // 4. Clicking `全部更新（1）` updates both siblings to `2.1.335` (`Current`), removing the
+        //    `全部更新` button once 0 runtimes remain outdated.
+        let (ux, uy) = rt
+            .find("settings-agents-update-all")
+            .expect("batch update button");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(0.1);
+        assert!(rt.state.dedup_updatable_agent_ids().is_empty());
+        assert!(rt.find("settings-agents-update-all").is_none());
+        assert_eq!(
+            rt.state
+                .settings
+                .agents
+                .iter()
+                .find(|a| a.id == "claude-glm")
+                .and_then(|a| a.version.as_deref()),
+            Some("2.1.335")
+        );
+
+        // 5. Live mode bridge integration: store persistence across sync_from_store(), passive
+        //    first-open check & error retry, AgentVersionsChecked, deduplicated batch update,
+        //    busy submit guard, AgentVersionUpdated (Ok & Err), popover resets, and host-switch.
+        let (bridge, mut cmd_rx) = HostBridge::mock_channel();
+        let mut live = DesktopState::new_live();
+        live.attach_host_bridge(bridge);
+        live.store = DesktopState::default().store;
+        let local_host_id = live
+            .store
+            .host_slots()
+            .find(|slot| slot.summary.is_local)
+            .expect("sample store local host")
+            .summary
+            .id
+            .clone();
+        live.local_host_id = Some(local_host_id.clone());
+        live.settings.active_host_id = local_host_id.0.clone();
+        live.sync_from_store();
+
+        // Single-instance check MUST NOT mark host as passively checked.
+        live.check_agent_versions(Some("claude"), true);
+        let mut saw_single_check = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(
+                cmd,
+                BridgeCommand::AgentVersionCheck {
+                    instance_id: Some(ref iid),
+                    force_refresh: true,
+                    ..
+                } if iid == "claude"
+            ) {
+                saw_single_check = true;
+            }
+        }
+        assert!(saw_single_check);
+        assert!(
+            !live
+                .settings
+                .agent_version_checked_hosts
+                .contains(&local_host_id.0),
+            "single-instance check must not suppress passive full-host check"
+        );
+        live.settings.agent_version_checking_ids.clear();
+
+        // Opening Settings -> Agents triggers passive check (force_refresh: false).
+        live.open_settings(SettingsSection::Agents);
+        let mut saw_passive_check = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(
+                cmd,
+                BridgeCommand::AgentVersionCheck {
+                    instance_id: None,
+                    force_refresh: false,
+                    ..
+                }
+            ) {
+                saw_passive_check = true;
+            }
+        }
+        assert!(
+            saw_passive_check,
+            "first open of Agents settings must trigger passive non-forced version check"
+        );
+        assert!(live.settings.agent_version_checking);
+
+        // If the passive full-host check fails (e.g. transient offline), host is unmarked so
+        // re-opening Settings -> Agents retries cleanly.
+        live.apply_bridge_event(BridgeEvent::AgentVersionsChecked {
+            host_id: local_host_id.clone(),
+            instance_id: None,
+            result: Err("host offline".into()),
+        });
+        assert!(!live.settings.agent_version_checking);
+        assert!(
+            !live
+                .settings
+                .agent_version_checked_hosts
+                .contains(&local_host_id.0),
+            "failed passive check must unmark host so re-opening retries"
+        );
+        live.open_settings(SettingsSection::Agents);
+        let mut saw_retry_check = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(
+                cmd,
+                BridgeCommand::AgentVersionCheck {
+                    instance_id: None,
+                    force_refresh: false,
+                    ..
+                }
+            ) {
+                saw_retry_check = true;
+            }
+        }
+        assert!(saw_retry_check, "re-opening Agents after error must retry");
+
+        // Hydrate AgentVersionsChecked for both Claude siblings and verify sync_from_store()
+        // preserves version_info & available_versions (persisted into self.store).
+        let outdated_info = AgentVersionInfo {
+            current_version: Some("2.1.330".into()),
+            latest_version: Some("2.1.335".into()),
+            status: AgentVersionStatus::UpdateAvailable,
+            install_method: AgentInstallMethod::BunGlobal,
+            install_method_label: Some("Bun 全局".into()),
+            package_name: Some("@anthropic-ai/claude-code".into()),
+            can_update: true,
+            supports_version_pinning: true,
+            available_versions: vec!["2.1.335".into(), "2.1.330".into()],
+            update_command: Some("bun add -g @anthropic-ai/claude-code@latest".into()),
+            checked_at_ms: Some(1000),
+            message: None,
+        };
+        let mut versions = BTreeMap::new();
+        versions.insert("claude".into(), outdated_info.clone());
+        versions.insert("claude-glm".into(), outdated_info);
+        live.apply_bridge_event(BridgeEvent::AgentVersionsChecked {
+            host_id: local_host_id.clone(),
+            instance_id: None,
+            result: Ok(AgentVersionCheckResult {
+                versions,
+                checked_at_ms: 1000,
+            }),
+        });
+        assert!(!live.settings.agent_version_checking);
+        live.sync_from_store();
+        assert_eq!(
+            live.dedup_updatable_agent_ids(),
+            vec!["claude".to_owned()],
+            "sync_from_store() must preserve checked version_info"
+        );
+        assert_eq!(
+            live.settings
+                .agents
+                .iter()
+                .find(|a| a.id == "claude")
+                .and_then(|a| a.version_info.as_ref())
+                .map(|v| v.available_versions.len()),
+            Some(2)
+        );
+
+        // Re-opening Settings -> Agents on the same host does NOT re-trigger passive check.
+        live.open_settings(SettingsSection::Agents);
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            assert!(
+                !matches!(cmd, BridgeCommand::AgentVersionCheck { .. }),
+                "passive check must run only once per host after success"
+            );
+        }
+
+        // Batch update dispatches ONE AgentVersionUpdate command for both shared Claude instances.
+        live.update_all_outdated_agents();
+        assert!(live.settings.agent_version_batch_updating);
+        let mut update_cmds = 0usize;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(
+                cmd,
+                BridgeCommand::AgentVersionUpdate {
+                    ref instance_id,
+                    target_version: None,
+                    ..
+                } if instance_id == "claude"
+            ) {
+                update_cmds += 1;
+            }
+        }
+        assert_eq!(update_cmds, 1);
+        let glm = live
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == "claude-glm")
+            .expect("claude-glm");
+        assert!(
+            live.is_agent_version_updating(glm),
+            "sibling sharing runtime must report updating state"
+        );
+
+        // Clicking `切换中…` with empty target input while updating must NOT flash an error notice.
+        live.settings.agent_version_target_input.replace_text("");
+        live.submit_agent_version_target("claude");
+        assert!(
+            !live.settings.agent_version_notices.contains_key("claude"),
+            "busy submit_agent_version_target must be a silent no-op"
+        );
+
+        // AgentVersionUpdated(Ok) updates both siblings in settings & store (survives sync_from_store()).
+        let updated_info = AgentVersionInfo {
+            current_version: Some("2.1.335".into()),
+            latest_version: Some("2.1.335".into()),
+            status: AgentVersionStatus::Current,
+            install_method: AgentInstallMethod::BunGlobal,
+            install_method_label: Some("Bun 全局".into()),
+            package_name: Some("@anthropic-ai/claude-code".into()),
+            can_update: true,
+            supports_version_pinning: true,
+            available_versions: vec!["2.1.335".into(), "2.1.330".into()],
+            update_command: Some("bun add -g @anthropic-ai/claude-code@latest".into()),
+            checked_at_ms: Some(2000),
+            message: None,
+        };
+        live.apply_bridge_event(BridgeEvent::AgentVersionUpdated {
+            host_id: local_host_id.clone(),
+            instance_id: "claude".into(),
+            target_version: None,
+            result: Ok(Box::new(AgentVersionUpdateResult {
+                instance_id: "claude".into(),
+                previous_version: Some("2.1.330".into()),
+                current_version: Some("2.1.335".into()),
+                updated: true,
+                message: "已从 v2.1.330 更新至 v2.1.335".into(),
+                version_info: updated_info,
+            })),
+        });
+        assert!(!live.settings.agent_version_batch_updating);
+        assert!(live.settings.agent_version_updating_ids.is_empty());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BridgeCommand::AgentRefresh { .. })
+        ));
+        live.sync_from_store();
+        assert_eq!(
+            live.settings
+                .agents
+                .iter()
+                .find(|a| a.id == "claude-glm")
+                .and_then(|a| a.version.as_deref()),
+            Some("2.1.335"),
+            "updated sibling version must persist across sync_from_store()"
+        );
+        assert!(live.dedup_updatable_agent_ids().is_empty());
+
+        // Switching sections or opening the Add/Duplicate wizard resets agent_version_picker_open.
+        live.settings.agent_version_picker_open = true;
+        live.open_settings(SettingsSection::General);
+        assert!(!live.settings.agent_version_picker_open);
+        live.open_settings(SettingsSection::Agents);
+        live.settings.agent_version_picker_open = true;
+        live.open_add_agent_wizard();
+        assert!(!live.settings.agent_version_picker_open);
+        live.close_add_agent_wizard();
+        live.settings.agent_version_picker_open = true;
+        live.start_multi_instance_from_agent("claude");
+        assert!(!live.settings.agent_version_picker_open);
+        live.close_add_agent_wizard();
+
+        // AgentVersionUpdated(Err) records error notice cleanly and clears updating flag.
+        live.update_agent_version("claude", Some("9.9.9".into()));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BridgeCommand::AgentVersionUpdate {
+                ref instance_id,
+                target_version: Some(ref ver),
+                ..
+            }) if instance_id == "claude" && ver == "9.9.9"
+        ));
+        live.apply_bridge_event(BridgeEvent::AgentVersionUpdated {
+            host_id: local_host_id,
+            instance_id: "claude".into(),
+            target_version: Some("9.9.9".into()),
+            result: Err("version 9.9.9 not found".into()),
+        });
+        assert!(live.settings.agent_version_updating_ids.is_empty());
+        assert_eq!(
+            live.settings.agent_version_notices.get("claude"),
+            Some(&(true, "version 9.9.9 not found".to_owned()))
+        );
+
+        // Host switch resets transient version UI state cleanly.
+        live.settings.agent_version_picker_open = true;
+        live.settings
+            .agent_version_target_input
+            .replace_text("2.1.330");
+        live.select_settings_host("host_remote".into(), "Remote".into());
+        assert!(!live.settings.agent_version_picker_open);
+        assert!(live.settings.agent_version_target_input.text.is_empty());
+        assert!(live.settings.agent_version_notices.is_empty());
+        assert!(live.settings.agent_version_updating_ids.is_empty());
     }
 }

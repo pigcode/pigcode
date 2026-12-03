@@ -41,8 +41,9 @@ use crate::agents::{
     SweepReport, sweep_orphaned_processes_with_grace,
 };
 use crate::capabilities::{
-    AcpRegistryManager, CapabilitySecretStore, InstanceAuthManager, InstanceScanRoots, McpManager,
-    McpScanRoots, SkillScanRoots, SkillsManager, cleanup_stale_runtime_files,
+    AcpRegistryManager, AgentVersionEndpoints, AgentVersionManager, CapabilitySecretStore,
+    InstanceAuthManager, InstanceScanRoots, McpManager, McpScanRoots, SkillScanRoots,
+    SkillsManager, cleanup_stale_runtime_files,
 };
 use crate::config::{AdminSocketEndpoint, ConfigError};
 use crate::crypto::{AgentSecretStore, CryptoError, MasterKey};
@@ -152,6 +153,8 @@ pub struct HostStartOptions {
     pub acp_registry_url_override: Option<String>,
     /// Optional explicit per-instance native CLI scan roots override (for isolated integration tests).
     pub instance_scan_roots_override: Option<InstanceScanRoots>,
+    /// Optional explicit upstream endpoints override for Agent version checks (for offline tests).
+    pub agent_version_endpoints_override: Option<AgentVersionEndpoints>,
 }
 
 impl fmt::Debug for HostStartOptions {
@@ -188,6 +191,7 @@ impl HostStartOptions {
             skill_scan_roots_override: None,
             acp_registry_url_override: None,
             instance_scan_roots_override: None,
+            agent_version_endpoints_override: None,
         }
     }
 }
@@ -595,6 +599,13 @@ impl HostRuntime {
                 desktop_deps.process_tree.clone(),
                 desktop_deps.effective_path.clone(),
                 instance_roots,
+            );
+        }
+        if let Some(version_endpoints) = options.agent_version_endpoints_override {
+            desktop_deps.agent_versions = AgentVersionManager::with_endpoints(
+                desktop_deps.effective_path.clone(),
+                desktop_deps.process_tree.clone(),
+                version_endpoints,
             );
         }
         let instance_auth_for_sync = desktop_deps.instance_auth.clone();

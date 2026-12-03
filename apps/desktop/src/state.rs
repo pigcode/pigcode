@@ -21,11 +21,12 @@ use pigcode_protocol::methods::{PairingStartResult, PairingViewResult, RelayView
 use pigcode_protocol::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
-    AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, DeviceSummary, HostEvent, HostId,
-    HostSummary, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
-    McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, PROTOCOL_VERSION,
-    PermissionMode, ProjectId, ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary,
-    ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
+    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
+    AgentVersionInfo, AgentVersionStatus, DeviceSummary, HostEvent, HostId, HostSummary,
+    McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
+    McpToolSummary, McpTransport, ModelEffortOption, PROTOCOL_VERSION, PermissionMode, ProjectId,
+    ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadId, ThreadStatus,
+    ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
 };
 use rune::{Anim, Curve, Easing, Image, ImageCache, Ime, Live, PointerPress, Spring, TextEdit, Tx};
 use rune_kit::ImageZoom;
@@ -1000,6 +1001,7 @@ pub struct AgentConfigItem {
     pub default_model_id: Option<String>,
     pub models: Vec<AgentModelItem>,
     pub config_summary: Option<AgentConfigSummary>,
+    pub version_info: Option<AgentVersionInfo>,
 }
 
 /// Active step inside the T3 Code step-by-step `添加 Agent` modal wizard.
@@ -1825,6 +1827,15 @@ pub struct SettingsState {
     pub acp_registry_loading: bool,
     pub acp_registry_search_edit: TextEdit,
     pub acp_registry_installing_ids: HashSet<String>,
+    // Per-Agent version control, install-method & targeted version pinning state
+    pub agent_version_checking: bool,
+    pub agent_version_checking_ids: HashSet<String>,
+    pub agent_version_updating_ids: HashSet<String>,
+    pub agent_version_batch_updating: bool,
+    pub agent_version_checked_hosts: HashSet<String>,
+    pub agent_version_notices: HashMap<String, (bool, String)>,
+    pub agent_version_picker_open: bool,
+    pub agent_version_target_input: TextEdit,
     // Slice 1: MCP capability plugin state
     pub mcp_scope_filter: McpScopeFilter,
     pub mcp_project_id: Option<String>,
@@ -2250,6 +2261,75 @@ impl SettingsState {
             },
         ];
 
+        let claude_sample_version = AgentVersionInfo {
+            current_version: Some("2.1.330".into()),
+            latest_version: Some("2.1.335".into()),
+            status: AgentVersionStatus::UpdateAvailable,
+            install_method: AgentInstallMethod::BunGlobal,
+            install_method_label: Some("Bun 全局".into()),
+            package_name: Some("@anthropic-ai/claude-code".into()),
+            can_update: true,
+            supports_version_pinning: true,
+            available_versions: vec![
+                "2.1.335".into(),
+                "2.1.334".into(),
+                "2.1.332".into(),
+                "2.1.330".into(),
+                "2.1.328".into(),
+                "2.1.320".into(),
+            ],
+            update_command: Some("bun add -g @anthropic-ai/claude-code@latest".into()),
+            checked_at_ms: Some(1_764_800_000_000),
+            message: None,
+        };
+        let codex_sample_version = AgentVersionInfo {
+            current_version: Some("0.9.4".into()),
+            latest_version: Some("0.9.4".into()),
+            status: AgentVersionStatus::Current,
+            install_method: AgentInstallMethod::AcpRegistry,
+            install_method_label: Some("官方 ACP 目录".into()),
+            package_name: Some("codex-acp".into()),
+            can_update: true,
+            supports_version_pinning: false,
+            available_versions: Vec::new(),
+            update_command: None,
+            checked_at_ms: Some(1_764_800_000_000),
+            message: None,
+        };
+        let antigravity_sample_version = AgentVersionInfo {
+            current_version: Some("1.5.23".into()),
+            latest_version: Some("1.5.23".into()),
+            status: AgentVersionStatus::Current,
+            install_method: AgentInstallMethod::Native,
+            install_method_label: Some("Antigravity 官方安装".into()),
+            package_name: None,
+            can_update: true,
+            supports_version_pinning: false,
+            available_versions: Vec::new(),
+            update_command: Some("agy update".into()),
+            checked_at_ms: Some(1_764_800_000_000),
+            message: None,
+        };
+        let opencode_sample_version = AgentVersionInfo {
+            current_version: Some("2.4.4".into()),
+            latest_version: Some("2.4.4".into()),
+            status: AgentVersionStatus::Current,
+            install_method: AgentInstallMethod::Native,
+            install_method_label: Some("OpenCode 官方安装".into()),
+            package_name: None,
+            can_update: true,
+            supports_version_pinning: true,
+            available_versions: vec![
+                "2.4.4".into(),
+                "2.4.3".into(),
+                "2.4.1".into(),
+                "2.4.0".into(),
+            ],
+            update_command: Some("opencode upgrade".into()),
+            checked_at_ms: Some(1_764_800_000_000),
+            message: None,
+        };
+
         let sample_agents = vec![
             AgentConfigItem {
                 id: "claude".into(),
@@ -2258,7 +2338,7 @@ impl SettingsState {
                 installed: true,
                 enabled: true,
                 origin: Some(AgentInstanceOrigin::BuiltinDefault),
-                version: Some("2.1.76".into()),
+                version: Some("2.1.330".into()),
                 status_message: Some("就绪".into()),
                 auth_state: Some(AgentAuthState::Authenticated),
                 auth_summary: Some("已登录 · dev@pigcode.dev (Max)".into()),
@@ -2326,6 +2406,7 @@ impl SettingsState {
                     live_only: false,
                     resolved_binary_path: Some("/usr/local/bin/claude".into()),
                 }),
+                version_info: Some(claude_sample_version.clone()),
             },
             AgentConfigItem {
                 id: "claude-glm".into(),
@@ -2334,7 +2415,7 @@ impl SettingsState {
                 installed: true,
                 enabled: true,
                 origin: Some(AgentInstanceOrigin::Custom),
-                version: Some("2.1.76".into()),
+                version: Some("2.1.330".into()),
                 status_message: Some("就绪".into()),
                 auth_state: Some(AgentAuthState::Configured),
                 auth_summary: Some("API 网关 · 智谱".into()),
@@ -2405,6 +2486,7 @@ impl SettingsState {
                     live_only: false,
                     resolved_binary_path: Some("/usr/local/bin/claude".into()),
                 }),
+                version_info: Some(claude_sample_version),
             },
             AgentConfigItem {
                 id: "codex".into(),
@@ -2473,6 +2555,7 @@ impl SettingsState {
                         "~/.pigcode/acp-registry/codex-acp/codex-acp".into(),
                     ),
                 }),
+                version_info: Some(codex_sample_version),
             },
             AgentConfigItem {
                 id: "antigravity".into(),
@@ -2599,6 +2682,7 @@ impl SettingsState {
                     live_only: false,
                     resolved_binary_path: Some("/usr/local/bin/agy".into()),
                 }),
+                version_info: Some(antigravity_sample_version),
             },
             AgentConfigItem {
                 id: "opencode".into(),
@@ -2607,7 +2691,7 @@ impl SettingsState {
                 installed: true,
                 enabled: true,
                 origin: Some(AgentInstanceOrigin::AutoDiscovered),
-                version: Some("2.4.1".into()),
+                version: Some("2.4.4".into()),
                 status_message: Some("已自动发现本机 CLI".into()),
                 auth_state: Some(AgentAuthState::Configured),
                 auth_summary: None,
@@ -2745,6 +2829,7 @@ impl SettingsState {
                     live_only: false,
                     resolved_binary_path: Some("/opt/homebrew/bin/opencode".into()),
                 }),
+                version_info: Some(opencode_sample_version.clone()),
             },
             AgentConfigItem {
                 id: "opencode-company".into(),
@@ -2753,7 +2838,7 @@ impl SettingsState {
                 installed: true,
                 enabled: true,
                 origin: Some(AgentInstanceOrigin::Custom),
-                version: Some("2.4.1".into()),
+                version: Some("2.4.4".into()),
                 status_message: Some("独立配置目录".into()),
                 auth_state: Some(AgentAuthState::Configured),
                 auth_summary: None,
@@ -2821,6 +2906,7 @@ impl SettingsState {
                     live_only: false,
                     resolved_binary_path: Some("/opt/homebrew/bin/opencode".into()),
                 }),
+                version_info: Some(opencode_sample_version),
             },
         ];
 
@@ -2865,6 +2951,14 @@ impl SettingsState {
             acp_registry_loading: false,
             acp_registry_search_edit: TextEdit::new(""),
             acp_registry_installing_ids: HashSet::new(),
+            agent_version_checking: false,
+            agent_version_checking_ids: HashSet::new(),
+            agent_version_updating_ids: HashSet::new(),
+            agent_version_batch_updating: false,
+            agent_version_checked_hosts: HashSet::new(),
+            agent_version_notices: HashMap::new(),
+            agent_version_picker_open: false,
+            agent_version_target_input: TextEdit::new(""),
             mcp_scope_filter: McpScopeFilter::All,
             mcp_project_id: Some("proj_pigcode".into()),
             mcp_project_menu_open: false,
@@ -4013,6 +4107,14 @@ impl DesktopState {
         settings.acp_registry_entries.clear();
         settings.acp_registry_host_platform = None;
         settings.agent_probes.clear();
+        settings.agent_version_checking = false;
+        settings.agent_version_checking_ids.clear();
+        settings.agent_version_updating_ids.clear();
+        settings.agent_version_batch_updating = false;
+        settings.agent_version_checked_hosts.clear();
+        settings.agent_version_notices.clear();
+        settings.agent_version_picker_open = false;
+        settings.agent_version_target_input = TextEdit::new("");
         settings.active_host_id = "local".into();
 
         let mut composer = ComposerState::default();
@@ -4618,6 +4720,7 @@ impl DesktopState {
         self.nav = PrimaryNav::Settings;
         self.sidebar_open = true;
         self.settings.section = section;
+        self.settings.agent_version_picker_open = false;
         self.rail_hovered = None;
         self.sidebar_menu_open = false;
         self.sidebar_context_menu = None;
@@ -5046,7 +5149,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             available: true,
             enabled: true,
             origin: Some(AgentInstanceOrigin::BuiltinDefault),
-            version: Some("2.1.76".into()),
+            version: Some("2.1.330".into()),
             status_message: Some("就绪".into()),
             auth_state: Some(AgentAuthState::Authenticated),
             auth_summary: Some("已登录 · dev@pigcode.dev (Max)".into()),
@@ -5086,6 +5189,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             supports_plan_mode: true,
             customized: false,
             config_summary: None,
+            version_info: None,
         },
         AgentInstanceOption {
             id: "claude-glm".into(),
@@ -5094,7 +5198,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             available: true,
             enabled: true,
             origin: Some(AgentInstanceOrigin::Custom),
-            version: Some("2.1.76".into()),
+            version: Some("2.1.330".into()),
             status_message: Some("就绪".into()),
             auth_state: Some(AgentAuthState::Configured),
             auth_summary: Some("API 网关 · 智谱".into()),
@@ -5134,6 +5238,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             supports_plan_mode: true,
             customized: true,
             config_summary: None,
+            version_info: None,
         },
         AgentInstanceOption {
             id: "codex".into(),
@@ -5175,6 +5280,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             supports_plan_mode: true,
             customized: true,
             config_summary: None,
+            version_info: None,
         },
         AgentInstanceOption {
             id: "antigravity".into(),
@@ -5258,6 +5364,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             supports_plan_mode: true,
             customized: false,
             config_summary: None,
+            version_info: None,
         },
         AgentInstanceOption {
             id: "opencode".into(),
@@ -5266,7 +5373,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             available: true,
             enabled: true,
             origin: Some(AgentInstanceOrigin::AutoDiscovered),
-            version: Some("2.4.1".into()),
+            version: Some("2.4.4".into()),
             status_message: Some("已自动发现本机 CLI".into()),
             auth_state: Some(AgentAuthState::Configured),
             auth_summary: None,
@@ -5355,6 +5462,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             supports_plan_mode: false,
             customized: false,
             config_summary: None,
+            version_info: None,
         },
         AgentInstanceOption {
             id: "opencode-company".into(),
@@ -5363,7 +5471,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             available: true,
             enabled: true,
             origin: Some(AgentInstanceOrigin::Custom),
-            version: Some("2.4.1".into()),
+            version: Some("2.4.4".into()),
             status_message: Some("独立配置目录".into()),
             auth_state: Some(AgentAuthState::Configured),
             auth_summary: None,
@@ -5403,6 +5511,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             supports_plan_mode: false,
             customized: true,
             config_summary: None,
+            version_info: None,
         },
     ]
 }

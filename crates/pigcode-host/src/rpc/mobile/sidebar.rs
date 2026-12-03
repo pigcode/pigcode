@@ -279,6 +279,7 @@ pub(crate) async fn handle_thread_draft_options(
                 supported_permission_modes: Vec::new(),
                 supports_plan_mode: false,
                 config_summary: None,
+                version_info: None,
             }
         }
     });

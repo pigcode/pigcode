@@ -825,6 +825,7 @@ pub fn build_instance_option(
         supported_permission_modes: adapter.execution_modes(),
         supports_plan_mode: adapter.features().plan_mode,
         config_summary: None,
+        version_info: None,
     }
 }
 

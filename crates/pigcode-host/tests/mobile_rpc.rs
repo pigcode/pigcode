@@ -414,8 +414,8 @@ async fn recv_notification_timeout(
 async fn all_21_desktop_only_methods_hard_rejected_with_forbidden() {
     assert_eq!(
         DESKTOP_ONLY_METHODS.len(),
-        43,
-        "protocol must define exactly 43 desktop-only methods"
+        45,
+        "protocol must define exactly 45 desktop-only methods"
     );
 
     let env = MobileTestEnv::new(simple_echo_adapter(), None, None).await;

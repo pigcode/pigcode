@@ -120,6 +120,40 @@ enum AgentAuthState {
   String toJson() => wireValue;
 }
 
+/// Detected installation channel for an Agent CLI binary on the Host.
+enum AgentInstallMethod {
+  native('native'),
+  bunGlobal('bun-global'),
+  npmGlobal('npm-global'),
+  pnpmGlobal('pnpm-global'),
+  yarnGlobal('yarn-global'),
+  homebrewFormula('homebrew-formula'),
+  homebrewCask('homebrew-cask'),
+  acpRegistry('acp-registry'),
+  mise('mise'),
+  nix('nix'),
+  manual('manual'),
+  unknown('unknown');
+
+  const AgentInstallMethod(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static AgentInstallMethod fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Origin category of a configured or discovered Agent instance.
 enum AgentInstanceOrigin {
   builtinDefault('builtin-default'),
@@ -134,6 +168,31 @@ enum AgentInstanceOrigin {
 
   /// Parses a wire value, degrading unknown values to [unknown].
   static AgentInstanceOrigin fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Comparison status between an Agent's local binary version and upstream latest version.
+enum AgentVersionStatus {
+  current('current'),
+  updateAvailable('update-available'),
+  unknown('unknown');
+
+  const AgentVersionStatus(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static AgentVersionStatus fromJson(Object? raw) {
     if (raw is String) {
       for (final value in values) {
         if (value.wireValue == raw) {
@@ -1004,6 +1063,7 @@ final class AgentInstanceOption {
     this.supportedPermissionModes = const <PermissionMode>[],
     this.supportsPlanMode = false,
     this.version,
+    this.versionInfo,
   });
 
   factory AgentInstanceOption.fromJson(Map<String, Object?> json) {
@@ -1032,6 +1092,7 @@ final class AgentInstanceOption {
       supportedPermissionModes: readOptionalJsonList<PermissionMode>(json, 'supportedPermissionModes', PermissionMode.fromJson) ?? const <PermissionMode>[],
       supportsPlanMode: readOptionalJsonBool(json, 'supportsPlanMode') ?? false,
       version: readOptionalJsonString(json, 'version'),
+      versionInfo: readOptionalJsonModel(json, 'versionInfo', AgentVersionInfo.fromJson),
     );
   }
 
@@ -1059,6 +1120,7 @@ final class AgentInstanceOption {
   final List<PermissionMode> supportedPermissionModes;
   final bool supportsPlanMode;
   final String? version;
+  final AgentVersionInfo? versionInfo;
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (accentColor != null) 'accentColor': accentColor,
@@ -1085,6 +1147,7 @@ final class AgentInstanceOption {
         'supportedPermissionModes': supportedPermissionModes.map((item) => item.toJson()).toList(),
         'supportsPlanMode': supportsPlanMode,
         if (version != null) 'version': version,
+        if (versionInfo case final value?) 'versionInfo': value.toJson(),
       };
 
   @override
@@ -1114,7 +1177,8 @@ final class AgentInstanceOption {
           statusMessage == other.statusMessage &&
           jsonDeepEquals(supportedPermissionModes, other.supportedPermissionModes) &&
           supportsPlanMode == other.supportsPlanMode &&
-          version == other.version);
+          version == other.version &&
+          versionInfo == other.versionInfo);
 
   @override
   int get hashCode => Object.hashAll(<Object?>[
@@ -1142,10 +1206,11 @@ final class AgentInstanceOption {
         jsonDeepHash(supportedPermissionModes),
         supportsPlanMode.hashCode,
         version.hashCode,
+        versionInfo.hashCode,
       ]);
 
   @override
-  String toString() => 'AgentInstanceOption(accentColor: $accentColor, agentId: $agentId, authState: $authState, authSummary: $authSummary, available: $available, canSignIn: $canSignIn, canSignOut: $canSignOut, configSummary: $configSummary, customModels: $customModels, customized: $customized, defaultModelId: $defaultModelId, displayName: $displayName, enabled: $enabled, hiddenModels: $hiddenModels, id: $id, models: $models, origin: $origin, presetId: $presetId, registryId: $registryId, registryVersion: $registryVersion, statusMessage: $statusMessage, supportedPermissionModes: $supportedPermissionModes, supportsPlanMode: $supportsPlanMode, version: $version)';
+  String toString() => 'AgentInstanceOption(accentColor: $accentColor, agentId: $agentId, authState: $authState, authSummary: $authSummary, available: $available, canSignIn: $canSignIn, canSignOut: $canSignOut, configSummary: $configSummary, customModels: $customModels, customized: $customized, defaultModelId: $defaultModelId, displayName: $displayName, enabled: $enabled, hiddenModels: $hiddenModels, id: $id, models: $models, origin: $origin, presetId: $presetId, registryId: $registryId, registryVersion: $registryVersion, statusMessage: $statusMessage, supportedPermissionModes: $supportedPermissionModes, supportsPlanMode: $supportsPlanMode, version: $version, versionInfo: $versionInfo)';
 }
 
 /// Model option offered by a configured agent instance.
@@ -1203,6 +1268,106 @@ final class AgentModelOption {
 
   @override
   String toString() => 'AgentModelOption(contextWindow: $contextWindow, defaultEffort: $defaultEffort, displayName: $displayName, efforts: $efforts, id: $id)';
+}
+
+/// Desktop-only version control, install-method, and upgrade capability metadata attached to an
+/// `AgentInstanceOption` or returned from `agent.versionCheck` / `agent.versionUpdate`.
+final class AgentVersionInfo {
+  const AgentVersionInfo({
+    this.availableVersions = const <String>[],
+    this.canUpdate = false,
+    this.checkedAtMs,
+    this.currentVersion,
+    required this.installMethod,
+    this.installMethodLabel,
+    this.latestVersion,
+    this.message,
+    this.packageName,
+    required this.status,
+    this.supportsVersionPinning = false,
+    this.updateCommand,
+  });
+
+  factory AgentVersionInfo.fromJson(Map<String, Object?> json) {
+    return AgentVersionInfo(
+      availableVersions: readOptionalJsonList<String>(json, 'availableVersions', (item) => coerceJsonString(item, 'availableVersions')) ?? const <String>[],
+      canUpdate: readOptionalJsonBool(json, 'canUpdate') ?? false,
+      checkedAtMs: readOptionalJsonInt(json, 'checkedAtMs'),
+      currentVersion: readOptionalJsonString(json, 'currentVersion'),
+      installMethod: AgentInstallMethod.fromJson(readJsonString(json, 'installMethod')),
+      installMethodLabel: readOptionalJsonString(json, 'installMethodLabel'),
+      latestVersion: readOptionalJsonString(json, 'latestVersion'),
+      message: readOptionalJsonString(json, 'message'),
+      packageName: readOptionalJsonString(json, 'packageName'),
+      status: AgentVersionStatus.fromJson(readJsonString(json, 'status')),
+      supportsVersionPinning: readOptionalJsonBool(json, 'supportsVersionPinning') ?? false,
+      updateCommand: readOptionalJsonString(json, 'updateCommand'),
+    );
+  }
+
+  final List<String> availableVersions;
+  final bool canUpdate;
+  final int? checkedAtMs;
+  final String? currentVersion;
+  final AgentInstallMethod installMethod;
+  final String? installMethodLabel;
+  final String? latestVersion;
+  final String? message;
+  final String? packageName;
+  final AgentVersionStatus status;
+  final bool supportsVersionPinning;
+  final String? updateCommand;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (availableVersions.isNotEmpty) 'availableVersions': availableVersions,
+        'canUpdate': canUpdate,
+        if (checkedAtMs != null) 'checkedAtMs': checkedAtMs,
+        if (currentVersion != null) 'currentVersion': currentVersion,
+        'installMethod': installMethod.toJson(),
+        if (installMethodLabel != null) 'installMethodLabel': installMethodLabel,
+        if (latestVersion != null) 'latestVersion': latestVersion,
+        if (message != null) 'message': message,
+        if (packageName != null) 'packageName': packageName,
+        'status': status.toJson(),
+        'supportsVersionPinning': supportsVersionPinning,
+        if (updateCommand != null) 'updateCommand': updateCommand,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentVersionInfo &&
+          jsonDeepEquals(availableVersions, other.availableVersions) &&
+          canUpdate == other.canUpdate &&
+          checkedAtMs == other.checkedAtMs &&
+          currentVersion == other.currentVersion &&
+          installMethod == other.installMethod &&
+          installMethodLabel == other.installMethodLabel &&
+          latestVersion == other.latestVersion &&
+          message == other.message &&
+          packageName == other.packageName &&
+          status == other.status &&
+          supportsVersionPinning == other.supportsVersionPinning &&
+          updateCommand == other.updateCommand);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(availableVersions),
+        canUpdate.hashCode,
+        checkedAtMs.hashCode,
+        currentVersion.hashCode,
+        installMethod.hashCode,
+        installMethodLabel.hashCode,
+        latestVersion.hashCode,
+        message.hashCode,
+        packageName.hashCode,
+        status.hashCode,
+        supportsVersionPinning.hashCode,
+        updateCommand.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentVersionInfo(availableVersions: $availableVersions, canUpdate: $canUpdate, checkedAtMs: $checkedAtMs, currentVersion: $currentVersion, installMethod: $installMethod, installMethodLabel: $installMethodLabel, latestVersion: $latestVersion, message: $message, packageName: $packageName, status: $status, supportsVersionPinning: $supportsVersionPinning, updateCommand: $updateCommand)';
 }
 
 /// Tool approval details presented to the user.

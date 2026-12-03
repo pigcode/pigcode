@@ -765,6 +765,182 @@ final class AgentProbeResult {
   String toString() => 'AgentProbeResult(instanceId: $instanceId, probe: $probe)';
 }
 
+final class AgentVersionCheckParams {
+  const AgentVersionCheckParams({
+    this.forceRefresh = false,
+    this.instanceId,
+  });
+
+  factory AgentVersionCheckParams.fromJson(Map<String, Object?> json) {
+    return AgentVersionCheckParams(
+      forceRefresh: readOptionalJsonBool(json, 'forceRefresh') ?? false,
+      instanceId: readOptionalJsonString(json, 'instanceId'),
+    );
+  }
+
+  final bool forceRefresh;
+  final String? instanceId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'forceRefresh': forceRefresh,
+        if (instanceId != null) 'instanceId': instanceId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentVersionCheckParams &&
+          forceRefresh == other.forceRefresh &&
+          instanceId == other.instanceId);
+
+  @override
+  int get hashCode => Object.hash(
+        forceRefresh.hashCode,
+        instanceId.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentVersionCheckParams(forceRefresh: $forceRefresh, instanceId: $instanceId)';
+}
+
+final class AgentVersionCheckResult {
+  const AgentVersionCheckResult({
+    required this.checkedAtMs,
+    required this.versions,
+  });
+
+  factory AgentVersionCheckResult.fromJson(Map<String, Object?> json) {
+    return AgentVersionCheckResult(
+      checkedAtMs: readJsonInt(json, 'checkedAtMs'),
+      versions: readRequiredJsonAny(json, 'versions'),
+    );
+  }
+
+  final int checkedAtMs;
+  final Object? versions;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'checkedAtMs': checkedAtMs,
+        'versions': versions,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentVersionCheckResult &&
+          checkedAtMs == other.checkedAtMs &&
+          jsonDeepEquals(versions, other.versions));
+
+  @override
+  int get hashCode => Object.hash(
+        checkedAtMs.hashCode,
+        jsonDeepHash(versions),
+      );
+
+  @override
+  String toString() => 'AgentVersionCheckResult(checkedAtMs: $checkedAtMs, versions: $versions)';
+}
+
+final class AgentVersionUpdateParams {
+  const AgentVersionUpdateParams({
+    required this.instanceId,
+    this.targetVersion,
+  });
+
+  factory AgentVersionUpdateParams.fromJson(Map<String, Object?> json) {
+    return AgentVersionUpdateParams(
+      instanceId: readJsonString(json, 'instanceId'),
+      targetVersion: readOptionalJsonString(json, 'targetVersion'),
+    );
+  }
+
+  final String instanceId;
+  final String? targetVersion;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'instanceId': instanceId,
+        if (targetVersion != null) 'targetVersion': targetVersion,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentVersionUpdateParams &&
+          instanceId == other.instanceId &&
+          targetVersion == other.targetVersion);
+
+  @override
+  int get hashCode => Object.hash(
+        instanceId.hashCode,
+        targetVersion.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentVersionUpdateParams(instanceId: $instanceId, targetVersion: $targetVersion)';
+}
+
+final class AgentVersionUpdateResult {
+  const AgentVersionUpdateResult({
+    this.currentVersion,
+    required this.instanceId,
+    required this.message,
+    this.previousVersion,
+    required this.updated,
+    required this.versionInfo,
+  });
+
+  factory AgentVersionUpdateResult.fromJson(Map<String, Object?> json) {
+    return AgentVersionUpdateResult(
+      currentVersion: readOptionalJsonString(json, 'currentVersion'),
+      instanceId: readJsonString(json, 'instanceId'),
+      message: readJsonString(json, 'message'),
+      previousVersion: readOptionalJsonString(json, 'previousVersion'),
+      updated: readJsonBool(json, 'updated'),
+      versionInfo: AgentVersionInfo.fromJson(readJsonObject(json, 'versionInfo')),
+    );
+  }
+
+  final String? currentVersion;
+  final String instanceId;
+  final String message;
+  final String? previousVersion;
+  final bool updated;
+  final AgentVersionInfo versionInfo;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (currentVersion != null) 'currentVersion': currentVersion,
+        'instanceId': instanceId,
+        'message': message,
+        if (previousVersion != null) 'previousVersion': previousVersion,
+        'updated': updated,
+        'versionInfo': versionInfo.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentVersionUpdateResult &&
+          currentVersion == other.currentVersion &&
+          instanceId == other.instanceId &&
+          message == other.message &&
+          previousVersion == other.previousVersion &&
+          updated == other.updated &&
+          versionInfo == other.versionInfo);
+
+  @override
+  int get hashCode => Object.hash(
+        currentVersion.hashCode,
+        instanceId.hashCode,
+        message.hashCode,
+        previousVersion.hashCode,
+        updated.hashCode,
+        versionInfo.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentVersionUpdateResult(currentVersion: $currentVersion, instanceId: $instanceId, message: $message, previousVersion: $previousVersion, updated: $updated, versionInfo: $versionInfo)';
+}
+
 final class AttachmentReadParams {
   const AttachmentReadParams({
     required this.attachmentId,

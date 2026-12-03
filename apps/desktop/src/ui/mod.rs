@@ -632,6 +632,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.close_add_agent_wizard();
             return true;
         }
+        if state.settings.agent_version_picker_open {
+            state.settings.agent_version_picker_open = false;
+            return true;
+        }
         if state.settings.custom_acp.open {
             state.close_custom_acp_editor();
             return true;

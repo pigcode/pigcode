@@ -8,9 +8,9 @@ use serde_json::Value;
 
 use crate::domain::{
     AcpProbeResult, AcpRegistryEntry, AgentAuthState, AgentAuthStatusResult, AgentInstanceOption,
-    ApprovalDecision, AttachmentId, CapabilityChangeKind, CheckpointId, CheckpointSummary,
-    CommandId, CommandReceipt, DeltaKind, DeviceId, DeviceRole, DeviceSummary, HostId,
-    ImageAttachmentRef, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
+    AgentVersionInfo, ApprovalDecision, AttachmentId, CapabilityChangeKind, CheckpointId,
+    CheckpointSummary, CommandId, CommandReceipt, DeltaKind, DeviceId, DeviceRole, DeviceSummary,
+    HostId, ImageAttachmentRef, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
     McpTransport, PendingRequestView, PermissionMode, ProjectId, ProjectSummary, QuestionAnswer,
     RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope,
     SkillSummary, ThreadEvent, ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
@@ -96,6 +96,8 @@ pub mod desktop_only {
     pub const AGENT_AUTH_RESPOND: &str = "agent.authRespond";
     pub const AGENT_AUTH_CANCEL: &str = "agent.authCancel";
     pub const AGENT_AUTH_LOGOUT: &str = "agent.authLogout";
+    pub const AGENT_VERSION_CHECK: &str = "agent.versionCheck";
+    pub const AGENT_VERSION_UPDATE: &str = "agent.versionUpdate";
 }
 
 /// Explicit Mobile RPC allowlist. Any Desktop-only method is rejected with [`ErrorCode::Forbidden`].
@@ -165,6 +167,8 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::AGENT_AUTH_RESPOND,
     desktop_only::AGENT_AUTH_CANCEL,
     desktop_only::AGENT_AUTH_LOGOUT,
+    desktop_only::AGENT_VERSION_CHECK,
+    desktop_only::AGENT_VERSION_UPDATE,
 ];
 
 /// Extension namespaces reserved in `session.welcome.capabilities` / `extensions` for M2+.
@@ -1206,3 +1210,40 @@ pub struct AgentAuthLogoutResult {
 
 /// Alias ensuring [`AgentAuthStatusResult`] is also reachable from `methods`.
 pub type AgentAuthStartResult = AgentAuthStatusResult;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentVersionCheckParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub force_refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentVersionCheckResult {
+    pub versions: BTreeMap<String, AgentVersionInfo>,
+    pub checked_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentVersionUpdateParams {
+    pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentVersionUpdateResult {
+    pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<String>,
+    pub updated: bool,
+    pub message: String,
+    pub version_info: AgentVersionInfo,
+}

@@ -695,6 +695,24 @@
       ],
       "type": "object"
     },
+    "AgentInstallMethod": {
+      "description": "Detected installation channel for an Agent CLI binary on the Host.",
+      "enum": [
+        "native",
+        "bun-global",
+        "npm-global",
+        "pnpm-global",
+        "yarn-global",
+        "homebrew-formula",
+        "homebrew-cask",
+        "acp-registry",
+        "mise",
+        "nix",
+        "manual",
+        "unknown"
+      ],
+      "type": "string"
+    },
     "AgentInstanceOption": {
       "description": "Configured agent instance offered in thread draft options and agent management.",
       "properties": {
@@ -830,6 +848,17 @@
             "string",
             "null"
           ]
+        },
+        "versionInfo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentVersionInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Desktop-only version control and install-method metadata (never populated for Mobile role)."
         }
       },
       "required": [
@@ -947,6 +976,174 @@
       },
       "required": [
         "probe"
+      ],
+      "type": "object"
+    },
+    "AgentVersionCheckParams": {
+      "properties": {
+        "forceRefresh": {
+          "default": false,
+          "type": "boolean"
+        },
+        "instanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AgentVersionCheckResult": {
+      "properties": {
+        "checkedAtMs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "versions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/AgentVersionInfo"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "checkedAtMs",
+        "versions"
+      ],
+      "type": "object"
+    },
+    "AgentVersionInfo": {
+      "description": "Desktop-only version control, install-method, and upgrade capability metadata attached to an\n[`AgentInstanceOption`] or returned from `agent.versionCheck` / `agent.versionUpdate`.",
+      "properties": {
+        "availableVersions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "canUpdate": {
+          "default": false,
+          "type": "boolean"
+        },
+        "checkedAtMs": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "currentVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "installMethod": {
+          "$ref": "#/$defs/AgentInstallMethod"
+        },
+        "installMethodLabel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "latestVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "packageName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/AgentVersionStatus"
+        },
+        "supportsVersionPinning": {
+          "default": false,
+          "type": "boolean"
+        },
+        "updateCommand": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "installMethod",
+        "status"
+      ],
+      "type": "object"
+    },
+    "AgentVersionStatus": {
+      "description": "Comparison status between an Agent's local binary version and upstream latest version.",
+      "enum": [
+        "current",
+        "update-available",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "AgentVersionUpdateParams": {
+      "properties": {
+        "instanceId": {
+          "type": "string"
+        },
+        "targetVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "instanceId"
+      ],
+      "type": "object"
+    },
+    "AgentVersionUpdateResult": {
+      "properties": {
+        "currentVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instanceId": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "previousVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated": {
+          "type": "boolean"
+        },
+        "versionInfo": {
+          "$ref": "#/$defs/AgentVersionInfo"
+        }
+      },
+      "required": [
+        "instanceId",
+        "message",
+        "updated",
+        "versionInfo"
       ],
       "type": "object"
     },
@@ -6284,6 +6481,9 @@
     "agentDeleteResult": {
       "$ref": "#/$defs/AgentDeleteResult"
     },
+    "agentInstallMethod": {
+      "$ref": "#/$defs/AgentInstallMethod"
+    },
     "agentInstanceOption": {
       "$ref": "#/$defs/AgentInstanceOption"
     },
@@ -6301,6 +6501,24 @@
     },
     "agentProbeResult": {
       "$ref": "#/$defs/AgentProbeResult"
+    },
+    "agentVersionCheckParams": {
+      "$ref": "#/$defs/AgentVersionCheckParams"
+    },
+    "agentVersionCheckResult": {
+      "$ref": "#/$defs/AgentVersionCheckResult"
+    },
+    "agentVersionInfo": {
+      "$ref": "#/$defs/AgentVersionInfo"
+    },
+    "agentVersionStatus": {
+      "$ref": "#/$defs/AgentVersionStatus"
+    },
+    "agentVersionUpdateParams": {
+      "$ref": "#/$defs/AgentVersionUpdateParams"
+    },
+    "agentVersionUpdateResult": {
+      "$ref": "#/$defs/AgentVersionUpdateResult"
     },
     "approvalDecision": {
       "$ref": "#/$defs/ApprovalDecision"
@@ -6877,12 +7095,19 @@
     "agentConfigureResult",
     "agentDeleteParams",
     "agentDeleteResult",
+    "agentInstallMethod",
     "agentInstanceOption",
     "agentInstanceOrigin",
     "agentListResult",
     "agentModelOption",
     "agentProbeParams",
     "agentProbeResult",
+    "agentVersionCheckParams",
+    "agentVersionCheckResult",
+    "agentVersionInfo",
+    "agentVersionStatus",
+    "agentVersionUpdateParams",
+    "agentVersionUpdateResult",
     "approvalDecision",
     "approvalPayload",
     "attachmentId",

@@ -20,17 +20,18 @@ use crate::admin::{
 use crate::domain::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
-    AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, ApprovalDecision, ApprovalPayload,
-    AttachmentId, CapabilityChangeKind, CheckpointId, CheckpointPhase, CheckpointSummary,
-    CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform,
-    DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef,
-    MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
-    McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, NoticeLevel,
-    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
-    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
-    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
-    ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId,
-    WorktreeStatus, WorktreeSummary,
+    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
+    AgentVersionInfo, AgentVersionStatus, ApprovalDecision, ApprovalPayload, AttachmentId,
+    CapabilityChangeKind, CheckpointId, CheckpointPhase, CheckpointSummary, CommandId,
+    CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole,
+    DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS,
+    McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
+    McpToolSummary, McpTransport, ModelEffortOption, NoticeLevel, PendingRequestKind,
+    PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId, ProjectSummary,
+    QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId, RunId, RunStatus,
+    RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent,
+    ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
+    WorktreeSummary,
 };
 use crate::framing::FRAGMENT_MARKER;
 use crate::methods::{
@@ -39,7 +40,8 @@ use crate::methods::{
     AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
     AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentConfigureParams,
     AgentConfigureResult, AgentDeleteParams, AgentDeleteResult, AgentListResult, AgentProbeParams,
-    AgentProbeResult, AttachmentReadParams, AttachmentReadResult, AttachmentUploadParams,
+    AgentProbeResult, AgentVersionCheckParams, AgentVersionCheckResult, AgentVersionUpdateParams,
+    AgentVersionUpdateResult, AttachmentReadParams, AttachmentReadResult, AttachmentUploadParams,
     AttachmentUploadResult, CapabilitiesChangedParams, CheckpointCreateParams,
     CheckpointCreateResult, CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams,
     CheckpointListResult, CheckpointRestoreParams, CheckpointRestoreResult, CommandReceiptParams,
@@ -224,6 +226,9 @@ struct ProtocolV1Schema {
     agent_auth_state: AgentAuthState,
     agent_auth_phase: AgentAuthPhase,
     agent_auth_status_result: AgentAuthStatusResult,
+    agent_install_method: AgentInstallMethod,
+    agent_version_status: AgentVersionStatus,
+    agent_version_info: AgentVersionInfo,
     agent_config_summary: AgentConfigSummary,
     agent_instance_option: AgentInstanceOption,
     worktree_summary: WorktreeSummary,
@@ -373,6 +378,10 @@ struct ProtocolV1Schema {
     agent_auth_cancel_result: AgentAuthCancelResult,
     agent_auth_logout_params: AgentAuthLogoutParams,
     agent_auth_logout_result: AgentAuthLogoutResult,
+    agent_version_check_params: AgentVersionCheckParams,
+    agent_version_check_result: AgentVersionCheckResult,
+    agent_version_update_params: AgentVersionUpdateParams,
+    agent_version_update_result: AgentVersionUpdateResult,
 
     // --- relay.rs ---
     relay_health_response: RelayHealthResponse,
@@ -728,6 +737,9 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "AgentAuthState"
         | "AgentAuthPhase"
         | "AgentAuthStatusResult"
+        | "AgentInstallMethod"
+        | "AgentVersionStatus"
+        | "AgentVersionInfo"
         | "AgentConfigSummary"
         | "AgentInstanceOption"
         | "WorktreeSummary"
@@ -871,7 +883,11 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "AgentAuthCancelParams"
         | "AgentAuthCancelResult"
         | "AgentAuthLogoutParams"
-        | "AgentAuthLogoutResult" => DartModule::Methods,
+        | "AgentAuthLogoutResult"
+        | "AgentVersionCheckParams"
+        | "AgentVersionCheckResult"
+        | "AgentVersionUpdateParams"
+        | "AgentVersionUpdateResult" => DartModule::Methods,
 
         "RelayHealthResponse"
         | "RelayProbeStatus"
@@ -2303,6 +2319,8 @@ fn render_dart_constants() -> String {
         ("agentAuthRespond", desktop_only::AGENT_AUTH_RESPOND),
         ("agentAuthCancel", desktop_only::AGENT_AUTH_CANCEL),
         ("agentAuthLogout", desktop_only::AGENT_AUTH_LOGOUT),
+        ("agentVersionCheck", desktop_only::AGENT_VERSION_CHECK),
+        ("agentVersionUpdate", desktop_only::AGENT_VERSION_UPDATE),
     ];
     writeln!(
         out,

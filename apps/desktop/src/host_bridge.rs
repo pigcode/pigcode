@@ -11,8 +11,8 @@ use std::thread::JoinHandle;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use pigcode_client::{
-    HostChannel, HostSlot, OfflineSnapshot, RemoteHostCredentials, RemotePairingUpdate,
-    RemoteRpcSession,
+    CapabilityRpcExt, HostChannel, HostSlot, OfflineSnapshot, RemoteHostCredentials,
+    RemotePairingUpdate, RemoteRpcSession,
 };
 use pigcode_host::crypto::MasterKey;
 use pigcode_host::rpc::RoleRpcDispatcher;
@@ -24,7 +24,8 @@ use pigcode_protocol::methods::{
     AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
     AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentConfigureParams,
     AgentConfigureResult, AgentDeleteParams, AgentDeleteResult, AgentListResult, AgentProbeParams,
-    AgentProbeResult, AttachmentReadParams, AttachmentReadResult, AttachmentUploadParams,
+    AgentProbeResult, AgentVersionCheckParams, AgentVersionCheckResult, AgentVersionUpdateParams,
+    AgentVersionUpdateResult, AttachmentReadParams, AttachmentReadResult, AttachmentUploadParams,
     AttachmentUploadResult, CheckpointCreateParams, CheckpointCreateResult, CheckpointDiffParams,
     CheckpointDiffResult, CheckpointListParams, CheckpointListResult, CheckpointRestoreParams,
     CheckpointRestoreResult, DevicesListResult, DevicesRevokeParams, HostSetNameParams,
@@ -280,6 +281,16 @@ pub enum BridgeCommand {
         host_id: HostId,
         instance_id: String,
     },
+    AgentVersionCheck {
+        host_id: HostId,
+        instance_id: Option<String>,
+        force_refresh: bool,
+    },
+    AgentVersionUpdate {
+        host_id: HostId,
+        instance_id: String,
+        target_version: Option<String>,
+    },
     AcpRegistryList {
         host_id: HostId,
         force_refresh: bool,
@@ -518,6 +529,17 @@ pub enum BridgeEvent {
         host_id: HostId,
         instance_id: String,
         result: Result<AgentAuthLogoutResult, String>,
+    },
+    AgentVersionsChecked {
+        host_id: HostId,
+        instance_id: Option<String>,
+        result: Result<AgentVersionCheckResult, String>,
+    },
+    AgentVersionUpdated {
+        host_id: HostId,
+        instance_id: String,
+        target_version: Option<String>,
+        result: Result<Box<AgentVersionUpdateResult>, String>,
     },
     AcpRegistryLoaded {
         host_id: HostId,
@@ -1921,6 +1943,86 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             }
             Err(err) => ctx.emitter.send(BridgeEvent::AcpRegistryLoaded {
                 host_id,
+                result: Err(err),
+            }),
+        },
+        BridgeCommand::AgentVersionCheck {
+            host_id,
+            instance_id,
+            force_refresh,
+        } => match resolve_rpc_target(ctx, &host_id) {
+            Ok(target) => {
+                let emitter = ctx.emitter.clone();
+                let params = AgentVersionCheckParams {
+                    instance_id: instance_id.clone(),
+                    force_refresh,
+                };
+                drop(tokio::spawn(async move {
+                    let result = match &target {
+                        RpcTarget::Local(_) => {
+                            target
+                                .call_typed::<_, AgentVersionCheckResult>(
+                                    desktop_only::AGENT_VERSION_CHECK,
+                                    Some(&params),
+                                )
+                                .await
+                        }
+                        RpcTarget::Remote(remote) => remote
+                            .agent_version_check(&params)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    };
+                    emitter.send(BridgeEvent::AgentVersionsChecked {
+                        host_id,
+                        instance_id,
+                        result,
+                    });
+                }));
+            }
+            Err(err) => ctx.emitter.send(BridgeEvent::AgentVersionsChecked {
+                host_id,
+                instance_id,
+                result: Err(err),
+            }),
+        },
+        BridgeCommand::AgentVersionUpdate {
+            host_id,
+            instance_id,
+            target_version,
+        } => match resolve_rpc_target(ctx, &host_id) {
+            Ok(target) => {
+                let emitter = ctx.emitter.clone();
+                let params = AgentVersionUpdateParams {
+                    instance_id: instance_id.clone(),
+                    target_version: target_version.clone(),
+                };
+                drop(tokio::spawn(async move {
+                    let result = match &target {
+                        RpcTarget::Local(_) => {
+                            target
+                                .call_typed::<_, AgentVersionUpdateResult>(
+                                    desktop_only::AGENT_VERSION_UPDATE,
+                                    Some(&params),
+                                )
+                                .await
+                        }
+                        RpcTarget::Remote(remote) => remote
+                            .agent_version_update(&params)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    };
+                    emitter.send(BridgeEvent::AgentVersionUpdated {
+                        host_id,
+                        instance_id,
+                        target_version,
+                        result: result.map(Box::new),
+                    });
+                }));
+            }
+            Err(err) => ctx.emitter.send(BridgeEvent::AgentVersionUpdated {
+                host_id,
+                instance_id,
+                target_version,
                 result: Err(err),
             }),
         },

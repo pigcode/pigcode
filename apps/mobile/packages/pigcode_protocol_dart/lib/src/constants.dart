@@ -175,6 +175,8 @@ abstract final class DesktopOnlyRpcMethods {
   static const String agentAuthRespond = 'agent.authRespond';
   static const String agentAuthCancel = 'agent.authCancel';
   static const String agentAuthLogout = 'agent.authLogout';
+  static const String agentVersionCheck = 'agent.versionCheck';
+  static const String agentVersionUpdate = 'agent.versionUpdate';
 
   /// Full list of Desktop-only methods.
   static const List<String> all = <String>[
@@ -221,6 +223,8 @@ abstract final class DesktopOnlyRpcMethods {
     'agent.authRespond',
     'agent.authCancel',
     'agent.authLogout',
+    'agent.versionCheck',
+    'agent.versionUpdate',
   ];
 }
 

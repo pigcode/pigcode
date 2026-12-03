@@ -681,6 +681,62 @@ pub struct AgentAuthStatusResult {
     pub auth_summary: Option<String>,
 }
 
+/// Detected installation channel for an Agent CLI binary on the Host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentInstallMethod {
+    Native,
+    BunGlobal,
+    NpmGlobal,
+    PnpmGlobal,
+    YarnGlobal,
+    HomebrewFormula,
+    HomebrewCask,
+    AcpRegistry,
+    Mise,
+    Nix,
+    Manual,
+    Unknown,
+}
+
+/// Comparison status between an Agent's local binary version and upstream latest version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentVersionStatus {
+    Current,
+    UpdateAvailable,
+    Unknown,
+}
+
+/// Desktop-only version control, install-method, and upgrade capability metadata attached to an
+/// [`AgentInstanceOption`] or returned from `agent.versionCheck` / `agent.versionUpdate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentVersionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    pub status: AgentVersionStatus,
+    pub install_method: AgentInstallMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_method_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
+    #[serde(default)]
+    pub can_update: bool,
+    #[serde(default)]
+    pub supports_version_pinning: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_versions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 /// Desktop-only sanitized Agent launch configuration summary returned on [`AgentInstanceOption`]
 /// (never includes plaintext secrets; omitted for [`DeviceRole::Mobile`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -769,17 +825,21 @@ pub struct AgentInstanceOption {
     /// Desktop-only sanitized launch configuration summary (never populated for Mobile role).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_summary: Option<AgentConfigSummary>,
+    /// Desktop-only version control and install-method metadata (never populated for Mobile role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_info: Option<AgentVersionInfo>,
 }
 
 impl AgentInstanceOption {
     /// Projects this agent instance option for `role`, stripping host filesystem paths and
-    /// environment metadata (`config_summary`) and sanitizing host paths inside `status_message`
-    /// for [`DeviceRole::Mobile`].
+    /// environment metadata (`config_summary`, `version_info`) and sanitizing host paths inside
+    /// `status_message` for [`DeviceRole::Mobile`].
     #[must_use]
     pub fn for_role(&self, role: DeviceRole) -> Self {
         let mut cloned = self.clone();
         if role == DeviceRole::Mobile {
             cloned.config_summary = None;
+            cloned.version_info = None;
             cloned.status_message = cloned
                 .status_message
                 .as_deref()

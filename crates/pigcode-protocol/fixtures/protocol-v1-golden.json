@@ -113,7 +113,9 @@
       "agent.authStatus",
       "agent.authRespond",
       "agent.authCancel",
-      "agent.authLogout"
+      "agent.authLogout",
+      "agent.versionCheck",
+      "agent.versionUpdate"
     ],
     "admin": [
       "host.status",

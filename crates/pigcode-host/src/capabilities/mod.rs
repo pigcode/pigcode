@@ -3,6 +3,7 @@
 //! managers.
 
 pub mod acp_registry;
+pub mod agent_versions;
 pub mod instance_auth;
 pub mod mcp;
 pub mod skills;
@@ -40,6 +41,14 @@ use crate::transport::ensure_rustls_ring_provider;
 pub use acp_registry::{
     AcpRegistryError, AcpRegistryManager, InstalledRegistryAgent, InstalledRegistryInfo,
     extract_installed_registry_info,
+};
+pub use agent_versions::{
+    AgentInstallDetectInput, AgentVersionEndpoints, AgentVersionError, AgentVersionManager,
+    DEFAULT_ANTIGRAVITY_MANIFEST_BASE_URL, DEFAULT_CLAUDE_RELEASES_URL, DEFAULT_NPM_REGISTRY_URL,
+    DEFAULT_VERSION_CACHE_TTL, DetectedInstallMethod, MAX_AVAILABLE_VERSIONS, PlannedUpdateCommand,
+    UpstreamVersionSource, compare_semver, compute_version_status,
+    current_antigravity_manifest_platform, detect_agent_install_method, parse_npm_packument,
+    parse_semver, validate_target_version,
 };
 pub use instance_auth::{
     ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_OAUTH_TOKEN_FILE, ANTIGRAVITY_SSH_CONNECTION_TRICK,

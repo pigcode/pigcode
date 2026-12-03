@@ -603,7 +603,8 @@ impl RoleRpcDispatcher {
             | desktop_only::ACP_REGISTRY_UNINSTALL
             | desktop_only::AGENT_AUTH_START
             | desktop_only::AGENT_AUTH_RESPOND
-            | desktop_only::AGENT_AUTH_LOGOUT => {
+            | desktop_only::AGENT_AUTH_LOGOUT
+            | desktop_only::AGENT_VERSION_UPDATE => {
                 self.sync_mobile_instances();
             }
             desktop_only::HOST_SET_NAME => {

@@ -10,10 +10,10 @@
 
 use pigcode_protocol::{
     AcpDistributionKind, AcpProbeResult, AcpRegistryEntry, AgentAuthPhase, AgentAuthState,
-    AgentInstanceOrigin,
+    AgentInstanceOrigin, AgentVersionStatus,
 };
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, el, hairline, icon, row, text};
-use rune_kit::{Switch, TextInput};
+use rune_kit::{Placement, Switch, TextInput, popover, scrim};
 
 use crate::host_bridge::open_external_https_url;
 use crate::state::{
@@ -66,7 +66,7 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .or_else(|| state.settings.agents.first().map(|a| a.id.as_str()));
 
     let right_content = match selected_id {
-        Some(id) => build_agent_detail_pane(state, id, t),
+        Some(id) => build_agent_detail_pane(state, id, t, layer),
         None => col()
             .key("settings-agent-detail-empty")
             .w_full()
@@ -123,6 +123,49 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .child(el().w(0.5).h_full().fill(t.hairline).a11y_hidden())
         .child(right_pane);
 
+    let updatable_count = state.dedup_updatable_agent_ids().len();
+    let mut header_btns = row().gap(8.0).center_y();
+    if state.settings.agent_version_batch_updating {
+        header_btns = header_btns.child(pill_primary_btn(
+            "settings-agents-update-all",
+            "正在更新…",
+            t,
+            |s| s.update_all_outdated_agents(),
+        ));
+    } else if updatable_count > 0 {
+        header_btns = header_btns.child(pill_primary_btn(
+            "settings-agents-update-all",
+            format!("全部更新（{updatable_count}）"),
+            t,
+            |s| s.update_all_outdated_agents(),
+        ));
+    }
+    header_btns = header_btns
+        .child(pill_secondary_btn(
+            "settings-agents-check-updates",
+            if state.settings.agent_version_checking {
+                "检查中…"
+            } else {
+                "检查更新"
+            },
+            None,
+            false,
+            t,
+            |s| {
+                s.check_agent_versions(None, true);
+            },
+        ))
+        .child(pill_secondary_btn(
+            "settings-agents-rescan",
+            "重新扫描",
+            Some(&icons::REFRESH),
+            false,
+            t,
+            |s| {
+                s.refresh_settings_agents();
+            },
+        ));
+
     let top_header = row()
         .w_full()
         .pb(14.0)
@@ -136,21 +179,14 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .gap(3.0)
                 .child(text("Agent").font(t.ty_page_title).color(t.text_primary))
                 .child(
-                    text("管理已安装的 Agent 实例、独立登录凭证、模型偏好与官方 ACP 目录")
-                        .font(t.ty_caption)
-                        .color(t.text_secondary),
+                    text(
+                        "管理已安装的 Agent 实例、独立登录凭证、版本更新、模型偏好与官方 ACP 目录",
+                    )
+                    .font(t.ty_caption)
+                    .color(t.text_secondary),
                 ),
         )
-        .child(pill_secondary_btn(
-            "settings-agents-rescan",
-            "重新扫描",
-            Some(&icons::REFRESH),
-            false,
-            t,
-            |s| {
-                s.refresh_settings_agents();
-            },
-        ));
+        .child(header_btns);
 
     col()
         .key("settings-agents-page")
@@ -265,10 +301,23 @@ fn build_master_agent_row(
     t: &PigcodeTheme,
 ) -> El {
     let probing = state.settings.agent_probing_ids.contains(&agent.id);
+    let updating_ver = state.is_agent_version_updating(agent);
+    let update_available = agent
+        .version_info
+        .as_ref()
+        .is_some_and(|vi| vi.status == AgentVersionStatus::UpdateAvailable);
     let probe = state.settings.agent_probes.get(&agent.id);
+    let formatted_ver = agent
+        .version_info
+        .as_ref()
+        .and_then(|vi| vi.current_version.as_deref())
+        .or(agent.version.as_deref())
+        .and_then(format_display_version);
 
     let (status_dot, status_text) = if !agent.enabled {
         (t.text_muted.alpha(0.45), "已停用".to_owned())
+    } else if updating_ver {
+        (t.warning, "正在更新版本…".to_owned())
     } else if probing {
         (t.warning, "正在探测…".to_owned())
     } else if matches!(
@@ -278,17 +327,24 @@ fn build_master_agent_row(
         (t.warning, "未登录".to_owned())
     } else if let Some(p) = probe {
         if p.ok {
-            (t.success, format!("就绪 · {}ms", p.latency_ms))
+            if update_available {
+                let label = formatted_ver
+                    .map(|v| format!("就绪 · {v} · 可更新"))
+                    .unwrap_or_else(|| "就绪 · 可更新".to_owned());
+                (t.success, label)
+            } else {
+                (t.success, format!("就绪 · {}ms", p.latency_ms))
+            }
         } else {
             (t.danger, "探测失败".to_owned())
         }
     } else if agent.installed {
-        let suffix = agent
-            .version
-            .as_deref()
-            .and_then(format_display_version)
-            .map(|v| format!("就绪 · {v}"))
-            .unwrap_or_else(|| "就绪".to_owned());
+        let suffix = match (formatted_ver, update_available) {
+            (Some(v), true) => format!("就绪 · {v} · 可更新"),
+            (None, true) => "就绪 · 可更新".to_owned(),
+            (Some(v), false) => format!("就绪 · {v}"),
+            (None, false) => "就绪".to_owned(),
+        };
         (t.success, suffix)
     } else {
         (t.text_muted.alpha(0.55), "未安装".to_owned())
@@ -392,7 +448,12 @@ fn build_master_agent_row(
 // Right Pane Mode 2: Selected Agent Instance Detail
 // ---------------------------------------------------------------------------
 
-fn build_agent_detail_pane(state: &DesktopState, instance_id: &str, t: &PigcodeTheme) -> El {
+fn build_agent_detail_pane(
+    state: &DesktopState,
+    instance_id: &str,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
     let Some(agent) = state.settings.agents.iter().find(|a| a.id == instance_id) else {
         return col()
             .key("settings-agent-detail-empty")
@@ -630,10 +691,13 @@ fn build_agent_detail_pane(state: &DesktopState, instance_id: &str, t: &PigcodeT
     // Section 2: Appearance & Identity (display name + 6-color accent dots)
     page = page.child(build_agent_identity_section(state, agent, t, cursor));
 
-    // Section 3: T3-style Model Management (default, ★ favorite, 👁 hide, custom ×, inline add)
+    // Section 3: Version Control, Updates & Targeted Pinning/Rollback (`版本与更新`)
+    page = page.child(build_agent_version_section(state, agent, t, cursor, layer));
+
+    // Section 4: T3-style Model Management (default, ★ favorite, 👁 hide, custom ×, inline add)
     page = page.child(build_agent_models_section(state, agent, t, cursor));
 
-    // Section 4: Unified Launch & Environment + collapsible Advanced Options
+    // Section 5: Unified Launch & Environment + collapsible Advanced Options
     page = page.child(build_agent_launch_section(state, agent, probe, t, cursor));
 
     page
@@ -1707,6 +1771,438 @@ fn build_agent_identity_section(
             dots,
             t,
         ))
+}
+
+fn build_agent_version_section(
+    state: &DesktopState,
+    agent: &AgentConfigItem,
+    t: &PigcodeTheme,
+    cursor: rune::Cursor,
+    layer: &mut Vec<El>,
+) -> El {
+    let vi = agent.version_info.as_ref();
+    let checking = state.settings.agent_version_checking
+        || state
+            .settings
+            .agent_version_checking_ids
+            .contains(&agent.id);
+    let updating = state.is_agent_version_updating(agent);
+
+    let status = vi.map_or(AgentVersionStatus::Unknown, |v| v.status);
+    let can_update = vi.is_some_and(|v| v.can_update);
+    let supports_pinning = agent.installed && vi.is_some_and(|v| v.supports_version_pinning);
+    let update_command = vi
+        .and_then(|v| v.update_command.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let cur_raw = vi
+        .and_then(|v| v.current_version.as_deref())
+        .or(agent.version.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let latest_raw = vi
+        .and_then(|v| v.latest_version.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cur_ver = cur_raw.and_then(format_display_version);
+    let latest_ver = latest_raw.and_then(format_display_version);
+
+    let install_label = vi
+        .and_then(|v| v.install_method_label.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pkg_name = vi
+        .and_then(|v| v.package_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let source_part = match (install_label, pkg_name) {
+        (Some(label), Some(pkg)) => Some(format!("{label}（{pkg}）")),
+        (Some(label), None) => Some(label.to_owned()),
+        (None, Some(pkg)) => Some(pkg.to_owned()),
+        (None, None) => None,
+    };
+
+    let version_desc = if !agent.installed {
+        "尚未检测到本机可执行文件，请先完成安装后检查版本".to_owned()
+    } else {
+        match status {
+            AgentVersionStatus::UpdateAvailable => {
+                let mut parts: Vec<String> = Vec::new();
+                match (&cur_ver, &latest_ver) {
+                    (Some(cur), Some(lat)) => parts.push(format!("{cur} → 最新 {lat}")),
+                    (None, Some(lat)) => parts.push(format!("最新 {lat}")),
+                    (Some(cur), None) => parts.push(format!("{cur}（可更新）")),
+                    (None, None) => parts.push("有可用更新".to_owned()),
+                }
+                if let Some(src) = &source_part {
+                    parts.push(src.clone());
+                }
+                parts.join(" · ")
+            }
+            AgentVersionStatus::Current => {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(cur) = &cur_ver {
+                    parts.push(cur.clone());
+                }
+                if let Some(src) = &source_part {
+                    parts.push(src.clone());
+                }
+                parts.push("已是最新".to_owned());
+                parts.join(" · ")
+            }
+            AgentVersionStatus::Unknown => {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(cur) = &cur_ver {
+                    parts.push(cur.clone());
+                }
+                if let Some(src) = &source_part {
+                    parts.push(src.clone());
+                }
+                let tail = vi
+                    .and_then(|v| v.message.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("点击右侧检查远程版本");
+                parts.push(tail.to_owned());
+                parts.join(" · ")
+            }
+        }
+    };
+
+    let iid_hdr_check = agent.id.clone();
+    let header_action = if agent.installed {
+        Some(quiet_text_btn(
+            "agent-version-check-btn",
+            if checking {
+                "检查中…"
+            } else {
+                "检查更新"
+            },
+            t.text_secondary,
+            t,
+            move |s| s.check_agent_versions(Some(&iid_hdr_check), true),
+        ))
+    } else {
+        None
+    };
+
+    let row1_control = if !agent.installed {
+        text("未安装").font(t.ty_caption).color(t.text_muted)
+    } else if updating {
+        text("更新中…").font(t.ty_caption).color(t.text_muted)
+    } else if status == AgentVersionStatus::UpdateAvailable && can_update {
+        let iid_upd = agent.id.clone();
+        let label = latest_ver
+            .as_deref()
+            .map(|v| format!("更新到 {v}"))
+            .unwrap_or_else(|| "立即更新".to_owned());
+        pill_primary_btn("agent-version-update-btn", label, t, move |s| {
+            s.update_agent_version(&iid_upd, None);
+        })
+    } else if status == AgentVersionStatus::UpdateAvailable
+        && !can_update
+        && let Some(cmd) = update_command
+    {
+        let copy_cmd = cmd.to_owned();
+        instant_interactive(
+            row()
+                .key("agent-version-copy-cmd-btn")
+                .role("button")
+                .cursor(cursor)
+                .h(30.0)
+                .px(12.0)
+                .gap(6.0)
+                .center_y()
+                .radius(15.0)
+                .fill(t.content_bg)
+                .border(0.5, t.control_border)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    tx.copy(&copy_cmd);
+                    s.show_toast("已复制更新命令");
+                })
+                .child(icon(&icons::COPY, 12.0).color(t.text_secondary))
+                .child(
+                    text("复制更新命令")
+                        .font(t.ty_caption)
+                        .color(t.text_primary),
+                ),
+        )
+    } else if status == AgentVersionStatus::Current {
+        text("已是最新").font(t.ty_caption).color(t.text_muted)
+    } else {
+        let iid_chk = agent.id.clone();
+        pill_secondary_btn(
+            "agent-version-check-row-btn",
+            if checking {
+                "检查中…"
+            } else {
+                "检查更新"
+            },
+            None,
+            false,
+            t,
+            move |s| s.check_agent_versions(Some(&iid_chk), true),
+        )
+    };
+
+    let mut group = col()
+        .key(format!("settings-agent-version-{}", agent.id))
+        .w_full()
+        .child(settings_group_header("版本与更新", header_action, t))
+        .child(settings_flat_row("当前版本", version_desc, row1_control, t));
+
+    if supports_pinning {
+        let available_versions: &[String] =
+            vi.map(|v| v.available_versions.as_slice()).unwrap_or(&[]);
+        let typed_raw = state.settings.agent_version_target_input.text.trim();
+        let typed_clean = typed_raw.trim_start_matches(['v', 'V']);
+        let trigger_label = if !typed_clean.is_empty() {
+            format_display_version(typed_clean).unwrap_or_else(|| typed_raw.to_owned())
+        } else {
+            "选择版本".to_owned()
+        };
+
+        let mut controls = row().gap(8.0).center_y();
+        if !available_versions.is_empty() {
+            let picker_open =
+                state.settings.agent_version_picker_open && !state.settings.add_agent_wizard.open;
+            let mut trigger = row()
+                .key("agent-version-picker-trigger")
+                .role("button")
+                .label("选择历史版本")
+                .cursor(cursor)
+                .h(32.0)
+                .px(11.0)
+                .gap(6.0)
+                .center_y()
+                .radius(16.0)
+                .fill(if picker_open {
+                    t.selected
+                } else {
+                    t.content_bg
+                })
+                .border(0.5, t.control_border)
+                .on_press(|s: &mut DesktopState| {
+                    s.settings.agent_version_picker_open = !s.settings.agent_version_picker_open;
+                })
+                .child(text(trigger_label).font(t.ty_caption).color(t.text_primary))
+                .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_muted));
+            if !picker_open {
+                trigger = trigger.hover(t.hover).press(t.selected);
+            }
+            controls = controls.child(instant_interactive(trigger));
+
+            if picker_open {
+                let mut menu_col = col()
+                    .key("agent-version-picker-popover")
+                    .w(212.0)
+                    .max_h(260.0)
+                    .px(4.0)
+                    .py(4.0)
+                    .gap(2.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    });
+                let cur_norm = cur_raw.map(|s| s.trim_start_matches(['v', 'V']));
+                let latest_norm = latest_raw.map(|s| s.trim_start_matches(['v', 'V']));
+                for ver in available_versions {
+                    let ver_norm = ver.trim().trim_start_matches(['v', 'V']);
+                    let formatted = format_display_version(ver_norm).unwrap_or_else(|| ver.clone());
+                    let is_latest = latest_norm == Some(ver_norm);
+                    let is_current = cur_norm == Some(ver_norm);
+                    let is_picked = !typed_clean.is_empty() && typed_clean == ver_norm;
+                    let selected = is_picked || (typed_clean.is_empty() && is_current);
+                    let item_label = if is_latest {
+                        format!("{formatted}（最新）")
+                    } else {
+                        formatted
+                    };
+                    let ver_pick = ver_norm.to_owned();
+                    let mut item = row()
+                        .key(format!("agent-version-opt-{ver_norm}"))
+                        .role("button")
+                        .cursor(cursor)
+                        .w_full()
+                        .h(30.0)
+                        .px(9.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(if selected {
+                            t.selected
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .on_press(move |s: &mut DesktopState| {
+                            s.pick_agent_version_target(&ver_pick)
+                        })
+                        .child(
+                            text(item_label)
+                                .font(t.ty_ui)
+                                .color(t.text_primary)
+                                .truncate()
+                                .grow(1.0),
+                        );
+                    if is_current {
+                        item = item.child(text("当前").font(t.ty_small).color(t.text_muted));
+                    } else if is_picked {
+                        item = item.child(icon(&icons::CHECK, 12.0).color(t.text_primary));
+                    }
+                    if !selected {
+                        item = item.hover(t.hover).press(t.selected);
+                    }
+                    menu_col = menu_col.child(instant_interactive(item));
+                }
+                layer.push(scrim(
+                    "agent-version-picker-scrim",
+                    |s: &mut DesktopState| {
+                        s.settings.agent_version_picker_open = false;
+                    },
+                ));
+                let surface =
+                    popover::raised(&t.kit, menu_col, 10.0).on_press(|_: &mut DesktopState| {});
+                layer.push(popover::anchored(
+                    &t.kit,
+                    surface,
+                    "agent-version-picker-trigger",
+                    Placement::BottomEnd,
+                    6.0,
+                ));
+            }
+        }
+
+        let iid_sub = agent.id.clone();
+        let iid_btn = agent.id.clone();
+        let target_input = el()
+            .w(116.0)
+            .h(32.0)
+            .px(10.0)
+            .radius(8.0)
+            .center_y()
+            .fill(t.content_bg)
+            .border(0.5, t.control_border)
+            .child(
+                TextInput::new(&state.settings.agent_version_target_input)
+                    .plain()
+                    .label("目标版本号")
+                    .placeholder("如 2.1.330")
+                    .text_style(t.ty_caption)
+                    .height(26.0)
+                    .width(None)
+                    .on_edit(|s: &mut DesktopState| &mut s.settings.agent_version_target_input)
+                    .on_submit(move |s: &mut DesktopState, _tx: &mut Tx| {
+                        s.submit_agent_version_target(&iid_sub)
+                    })
+                    .build(&t.kit)
+                    .key("agent-version-target-input"),
+            );
+        let switch_btn = pill_secondary_btn(
+            "agent-version-switch-btn",
+            if updating { "切换中…" } else { "切换" },
+            None,
+            false,
+            t,
+            move |s| s.submit_agent_version_target(&iid_btn),
+        );
+        controls = controls.child(target_input).child(switch_btn);
+
+        group = group
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
+                "切换指定版本",
+                "升级或回滚到指定历史版本；共享同一可执行文件的多开实例将同步切换",
+                controls,
+                t,
+            ));
+    }
+
+    if agent.installed
+        && !can_update
+        && let Some(cmd) = update_command
+    {
+        let copy_cmd = cmd.to_owned();
+        group = group.child(hairline(t.hairline).w_full()).child(
+            row()
+                .key("agent-version-manual-cmd-row")
+                .w_full()
+                .min_h(52.0)
+                .py(10.0)
+                .gap(14.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text("手动更新命令")
+                                .font(t.ty_ui_medium)
+                                .color(t.text_primary),
+                        )
+                        .child(
+                            text(cmd.to_owned())
+                                .font(t.ty_mono)
+                                .color(t.text_secondary)
+                                .selectable(true)
+                                .wrap(),
+                        ),
+                )
+                .child(instant_interactive(
+                    row()
+                        .key("agent-version-manual-copy-btn")
+                        .role("button")
+                        .cursor(cursor)
+                        .h(28.0)
+                        .px(11.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(14.0)
+                        .fill(t.content_bg)
+                        .border(0.5, t.control_border)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                            tx.copy(&copy_cmd);
+                            s.show_toast("已复制更新命令");
+                        })
+                        .child(icon(&icons::COPY, 12.0).color(t.text_secondary))
+                        .child(text("复制").font(t.ty_caption).color(t.text_primary)),
+                )),
+        );
+    }
+
+    if let Some((is_err, msg)) = state.settings.agent_version_notices.get(&agent.id) {
+        let iid_dismiss = agent.id.clone();
+        let dot_color = if *is_err { t.danger } else { t.success };
+        let text_color = if *is_err { t.danger } else { t.text_secondary };
+        group = group.child(hairline(t.hairline).w_full()).child(
+            row()
+                .key("agent-version-notice-strip")
+                .w_full()
+                .py(9.0)
+                .gap(12.0)
+                .center_y()
+                .child(el().grow(1.0).shrink().min_w(0.0).child(status_dot_label(
+                    Some(dot_color),
+                    msg.clone(),
+                    text_color,
+                    t,
+                )))
+                .child(quiet_text_btn(
+                    "agent-version-notice-dismiss",
+                    "关闭",
+                    t.text_muted,
+                    t,
+                    move |s| s.dismiss_agent_version_notice(&iid_dismiss),
+                )),
+        );
+    }
+
+    group
 }
 
 fn build_agent_models_section(

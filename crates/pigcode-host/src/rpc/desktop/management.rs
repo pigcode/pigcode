@@ -11,15 +11,18 @@ use chrono::Utc;
 use futures_util::future::join_all;
 use pigcode_protocol::PROTOCOL_VERSION;
 use pigcode_protocol::domain::{
-    AcpProbeCapabilities, AcpProbeResult, AgentAuthPhase, AgentConfigSummary, AgentInstanceOption,
-    AgentInstanceOrigin, AgentModelOption, CapabilityChangeKind, HostEvent,
+    AcpProbeCapabilities, AcpProbeResult, AgentAuthPhase, AgentConfigSummary, AgentInstallMethod,
+    AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, AgentVersionStatus,
+    CapabilityChangeKind, HostEvent,
 };
 use pigcode_protocol::methods::{
     AgentAuthCancelParams, AgentAuthLogoutParams, AgentAuthRespondParams, AgentAuthStartParams,
     AgentAuthStatusParams, AgentConfigureParams, AgentConfigureResult, AgentDeleteParams,
-    AgentDeleteResult, AgentListResult, AgentProbeParams, AgentProbeResult, DevicesRevokeParams,
-    HostSetNameParams, HostStatusResult, PairingCancelParams, PairingConfirmParams,
-    PairingStartParams, RelayAcknowledgeParams, RelayAcknowledgeResult, RelayTestAndSaveParams,
+    AgentDeleteResult, AgentListResult, AgentProbeParams, AgentProbeResult,
+    AgentVersionCheckParams, AgentVersionCheckResult, AgentVersionUpdateParams,
+    AgentVersionUpdateResult, DevicesRevokeParams, HostSetNameParams, HostStatusResult,
+    PairingCancelParams, PairingConfirmParams, PairingStartParams, RelayAcknowledgeParams,
+    RelayAcknowledgeResult, RelayTestAndSaveParams,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde::{Deserialize, Serialize};
@@ -36,10 +39,11 @@ use crate::agents::claude::models::probe_claude_initialize;
 use crate::agents::{AgentAdapter, AgentDetection, AgentLaunchConfig, build_instance_option};
 use crate::capabilities::instance_auth::find_executable_in_path;
 use crate::capabilities::{
-    InstalledRegistryAgent, InstalledRegistryInfo, InstanceAuthStartTarget,
-    InstanceLaunchAuthInput, InstanceLogoutTarget, InstanceProviderKind,
-    ResolvedInstanceLaunchAuth, detect_instance_provider, expand_tilde_path,
-    extract_installed_registry_info, remove_managed_instance_dir_safely,
+    AgentInstallDetectInput, AgentVersionError, AgentVersionManager, InstalledRegistryAgent,
+    InstalledRegistryInfo, InstanceAuthStartTarget, InstanceLaunchAuthInput, InstanceLogoutTarget,
+    InstanceProviderKind, ResolvedInstanceLaunchAuth, compare_semver, detect_agent_install_method,
+    detect_instance_provider, expand_tilde_path, extract_installed_registry_info,
+    remove_managed_instance_dir_safely, validate_target_version,
 };
 use crate::rpc::desktop::{
     CallContext, DesktopRpcInner, RpcResult, decode_optional_params, decode_required_params,
@@ -1255,6 +1259,270 @@ pub(crate) async fn agent_auth_logout(inner: &DesktopRpcInner, params: Option<Va
     encode_result(&result)
 }
 
+fn map_agent_version_error(err: AgentVersionError) -> RpcError {
+    let code = match &err {
+        AgentVersionError::InvalidParams(_) => ErrorCode::InvalidParams,
+        AgentVersionError::NotFound(_) => ErrorCode::NotFound,
+        AgentVersionError::Unavailable(_) => ErrorCode::AgentUnavailable,
+        AgentVersionError::UpdateFailed(_) => ErrorCode::InternalError,
+    };
+    RpcError::new(code, err.to_string())
+}
+
+fn detect_input_from_option<'a>(
+    opt: &'a AgentInstanceOption,
+    binary_buf: &'a mut Option<PathBuf>,
+) -> AgentInstallDetectInput<'a> {
+    *binary_buf = opt
+        .config_summary
+        .as_ref()
+        .and_then(|c| c.resolved_binary_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    AgentInstallDetectInput {
+        instance_id: &opt.id,
+        agent_id: &opt.agent_id,
+        preset_id: opt.preset_id.as_deref(),
+        origin: opt.origin,
+        registry_id: opt.registry_id.as_deref(),
+        binary_path: binary_buf.as_deref(),
+        current_version: opt.version.as_deref().or(opt.registry_version.as_deref()),
+    }
+}
+
+fn attach_cached_version_info(inner: &DesktopRpcInner, opt: &mut AgentInstanceOption) {
+    let mut binary_buf = None;
+    let input = detect_input_from_option(opt, &mut binary_buf);
+    opt.version_info = Some(inner.deps.agent_versions.build_cached_version_info(&input));
+}
+
+/// `agent.versionCheck` — checks upstream latest versions and available release lists for one
+/// or all Agent instances (using a deduplicated 1h TTL cache unless `forceRefresh: true`).
+pub(crate) async fn agent_version_check(
+    inner: &DesktopRpcInner,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: AgentVersionCheckParams = decode_optional_params(params)?;
+    let requested_id = parsed
+        .instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let all_instances = collect_agent_instances(inner).await?;
+    let target_options: Vec<AgentInstanceOption> = if let Some(ref wanted) = requested_id {
+        let Some(found) = all_instances.into_iter().find(|opt| opt.id == *wanted) else {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                format!("agent instance `{wanted}` not found"),
+            ));
+        };
+        vec![found]
+    } else {
+        all_instances
+    };
+
+    let mut binary_bufs: Vec<Option<PathBuf>> = vec![None; target_options.len()];
+    let inputs: Vec<AgentInstallDetectInput<'_>> = target_options
+        .iter()
+        .zip(binary_bufs.iter_mut())
+        .map(|(opt, buf)| detect_input_from_option(opt, buf))
+        .collect();
+
+    let (versions, checked_at_ms) = inner
+        .deps
+        .agent_versions
+        .check_versions(&inputs, &inner.deps.acp_registry, parsed.force_refresh)
+        .await;
+
+    encode_result(&AgentVersionCheckResult {
+        versions,
+        checked_at_ms,
+    })
+}
+
+/// `agent.versionUpdate` — upgrades or pins/rolls back an Agent instance's CLI binary (serialized
+/// per shared runtime lock key), refreshes model/version caches, and broadcasts
+/// `CapabilityChangeKind::Agents`.
+pub(crate) async fn agent_version_update(
+    inner: &DesktopRpcInner,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: AgentVersionUpdateParams = decode_required_params(params)?;
+    let instance_id = parsed.instance_id.trim().to_owned();
+    if instance_id.is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "instanceId must not be empty",
+        ));
+    }
+    let validated_target = parsed
+        .target_version
+        .as_deref()
+        .map(validate_target_version)
+        .transpose()
+        .map_err(map_agent_version_error)?;
+
+    let all_instances = collect_agent_instances(inner).await?;
+    let Some(target_opt) = all_instances.into_iter().find(|opt| opt.id == instance_id) else {
+        return Err(RpcError::new(
+            ErrorCode::NotFound,
+            format!("agent instance `{instance_id}` not found"),
+        ));
+    };
+
+    let previous_version = target_opt
+        .version
+        .clone()
+        .or_else(|| target_opt.registry_version.clone());
+
+    let detected = {
+        let mut binary_buf = None;
+        let input = detect_input_from_option(&target_opt, &mut binary_buf);
+        detect_agent_install_method(&input)
+    };
+
+    let cli_plan = if detected.install_method == AgentInstallMethod::AcpRegistry {
+        if validated_target.is_some() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                format!(
+                    "安装方式「{}」不支持指定版本切换或回滚",
+                    detected.install_method_label
+                ),
+            ));
+        }
+        None
+    } else {
+        Some(
+            AgentVersionManager::plan_cli_update_command(&detected, validated_target.as_deref())
+                .map_err(map_agent_version_error)?,
+        )
+    };
+
+    // Serialize updates per underlying binary/package lock key so multi-instances never race.
+    let _runtime_lock = inner
+        .deps
+        .agent_versions
+        .acquire_update_lock(&detected.lock_key)
+        .await;
+
+    if detected.install_method == AgentInstallMethod::AcpRegistry {
+        let registry_id = detected
+            .registry_id
+            .as_deref()
+            .ok_or_else(|| RpcError::new(ErrorCode::InternalError, "missing ACP registry ID"))?;
+        let _refreshed = inner.deps.acp_registry.list(true, &[]).await;
+        let installed = inner
+            .deps
+            .acp_registry
+            .install(registry_id)
+            .await
+            .map_err(super::capabilities::map_acp_registry_error)?;
+        let _upserted = upsert_registry_installed_instance(
+            inner,
+            &installed,
+            Some(instance_id.clone()),
+            Some(target_opt.display_name.clone()),
+        )?;
+    } else if let Some(ref plan) = cli_plan {
+        inner
+            .deps
+            .agent_versions
+            .run_cli_update_command(&instance_id, plan)
+            .await
+            .map_err(map_agent_version_error)?;
+    }
+
+    // Invalidate model caches so newly added/changed models are discovered on next probe.
+    let registry = inner.deps.scheduler.registry();
+    if let Some(adapter) = registry.get(&target_opt.agent_id) {
+        adapter.invalidate_model_cache(None);
+    }
+    if target_opt.agent_id != ACP_ADAPTER_ID
+        && let Some(acp_adapter) = registry.get(ACP_ADAPTER_ID)
+    {
+        acp_adapter.invalidate_model_cache(None);
+    }
+    inner.deps.agent_versions.invalidate_cache_for(&detected);
+
+    // Re-probe actual binary version and refresh upstream cache entry.
+    let refreshed_opt = collect_agent_instances(inner)
+        .await?
+        .into_iter()
+        .find(|opt| opt.id == instance_id)
+        .unwrap_or(target_opt);
+    let current_version = refreshed_opt
+        .version
+        .clone()
+        .or_else(|| refreshed_opt.registry_version.clone());
+
+    let mut fresh_bin_buf = None;
+    let fresh_input = detect_input_from_option(&refreshed_opt, &mut fresh_bin_buf);
+    let (mut checked_map, _) = inner
+        .deps
+        .agent_versions
+        .check_versions(&[fresh_input], &inner.deps.acp_registry, true)
+        .await;
+    let version_info = checked_map.remove(&instance_id).unwrap_or_else(|| {
+        let mut fallback_buf = None;
+        let fallback_input = detect_input_from_option(&refreshed_opt, &mut fallback_buf);
+        inner
+            .deps
+            .agent_versions
+            .build_cached_version_info(&fallback_input)
+    });
+
+    inner.emit_host_event(HostEvent::CapabilitiesChanged {
+        kind: CapabilityChangeKind::Agents,
+        project_id: None,
+    });
+
+    let updated = previous_version != current_version;
+    let message = match (
+        updated,
+        validated_target.as_deref(),
+        current_version.as_deref(),
+    ) {
+        (true, Some(_), Some(cur)) => format!("已切换至 v{cur}"),
+        (true, Some(target), None) => format!("已切换至 v{target}"),
+        (true, None, Some(cur)) => format!("已更新至 v{cur}"),
+        (true, None, None) => "已完成更新".to_owned(),
+        (false, Some(target), Some(cur)) => {
+            if compare_semver(cur, target) == Some(std::cmp::Ordering::Equal) {
+                format!("当前已是目标版本 v{cur}")
+            } else {
+                format!("更新命令已执行，但当前版本仍为 v{cur}（目标 v{target}）")
+            }
+        }
+        (false, Some(target), None) => {
+            format!("更新命令已执行，但未能确认版本已切换至 v{target}")
+        }
+        (false, None, Some(cur)) => {
+            if version_info.status == AgentVersionStatus::UpdateAvailable {
+                match version_info.latest_version.as_deref() {
+                    Some(lat) => format!("更新命令已执行，但当前版本仍为 v{cur}（最新 v{lat}）"),
+                    None => format!("更新命令已执行，但当前版本仍为 v{cur}"),
+                }
+            } else {
+                format!("当前已是最新版本 v{cur}")
+            }
+        }
+        (false, None, None) => "已完成更新检查".to_owned(),
+    };
+
+    encode_result(&AgentVersionUpdateResult {
+        instance_id,
+        previous_version,
+        current_version,
+        updated,
+        message,
+        version_info,
+    })
+}
+
 /// `agent.probe` — executes a live probe against BOTH Claude Code and ACP instances (either saved
 /// `instanceId` or unsaved `draftConfig`) carrying effective Account Pool & instance env (RFC 06 §3.3).
 pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
@@ -2054,12 +2322,18 @@ pub(crate) async fn collect_agent_instances(
                         has_api_key: false,
                         resolved_binary_path: Some(found_path.to_string_lossy().into_owned()),
                     }),
+                    version_info: None,
                 }
             }));
         }
     }
 
     results.extend(join_all(pending_probes).await);
+
+    // Attach synchronous local install-method + cached upstream version info (NEVER blocks on network!).
+    for opt in &mut results {
+        attach_cached_version_info(inner, opt);
+    }
 
     // Deterministic ordering (RFC 06 §4.1):
     // BuiltinDefault -> enabled & available (by displayName) -> enabled & unavailable -> disabled.
@@ -2353,6 +2627,7 @@ async fn build_probed_stored_option_inner(
             .map(|p| p.to_string_lossy().into_owned()),
         refined_inspection.as_ref(),
     );
+    attach_cached_version_info(inner, &mut option);
     option
 }
 

@@ -13,13 +13,14 @@ use pigcode_protocol::methods::{
     AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
     AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
     AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentDeleteParams,
-    AgentDeleteResult, AgentProbeParams, AgentProbeResult, McpDeleteParams, McpDeleteResult,
-    McpImportParams, McpImportResult, McpListParams, McpListResult, McpProbeParams, McpProbeResult,
-    McpToggleParams, McpToggleResult, McpUpsertParams, McpUpsertResult, PairingViewResult,
-    RelayViewResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams, SkillImportResult,
-    SkillListParams, SkillListResult, SkillReadParams, SkillReadResult, SkillToggleParams,
-    SkillToggleResult, SkillUpsertParams, SkillUpsertResult, ThreadEventsResult,
-    ThreadSubscribeResult, desktop_only, shared,
+    AgentDeleteResult, AgentProbeParams, AgentProbeResult, AgentVersionCheckParams,
+    AgentVersionCheckResult, AgentVersionUpdateParams, AgentVersionUpdateResult, McpDeleteParams,
+    McpDeleteResult, McpImportParams, McpImportResult, McpListParams, McpListResult,
+    McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult, McpUpsertParams,
+    McpUpsertResult, PairingViewResult, RelayViewResult, SkillDeleteParams, SkillDeleteResult,
+    SkillImportParams, SkillImportResult, SkillListParams, SkillListResult, SkillReadParams,
+    SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
+    ThreadEventsResult, ThreadSubscribeResult, desktop_only, shared,
 };
 use pigcode_protocol::{
     AgentInstanceOption, CheckpointSummary, DeviceSummary, HostEvent, HostId, HostSummary,
@@ -33,10 +34,10 @@ use serde_json::Value;
 pub use pigcode_protocol::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
-    AgentInstanceOrigin, AgentModelOption, AttachmentId, CapabilityChangeKind, ImageAttachmentRef,
-    McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
-    McpToolSummary, McpTransport, ModelEffortOption, SkillDetail, SkillRef, SkillScope,
-    SkillSource, SkillSummary,
+    AgentInstallMethod, AgentInstanceOrigin, AgentModelOption, AgentVersionInfo,
+    AgentVersionStatus, AttachmentId, CapabilityChangeKind, ImageAttachmentRef, McpDiscoveredFile,
+    McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
+    ModelEffortOption, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
 };
 pub use remote::{
     RemoteClientError, RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,
@@ -77,8 +78,11 @@ impl HostRpcCaller for RemoteRpcSession {
         params: Option<Value>,
     ) -> ClientRpcFuture<'a, Result<Value, Self::Error>> {
         Box::pin(async move {
-            if method == desktop_only::ACP_REGISTRY_INSTALL {
-                self.call_raw_with_timeout(method, params, std::time::Duration::from_secs(180))
+            if matches!(
+                method,
+                desktop_only::ACP_REGISTRY_INSTALL | desktop_only::AGENT_VERSION_UPDATE
+            ) {
+                self.call_raw_with_timeout(method, params, std::time::Duration::from_secs(200))
                     .await
             } else {
                 self.call_raw(method, params).await
@@ -257,6 +261,20 @@ pub trait CapabilityRpcExt: HostRpcCaller {
         params: &'a AgentAuthLogoutParams,
     ) -> ClientRpcFuture<'a, Result<AgentAuthLogoutResult, Self::Error>> {
         self.call_capability_typed(desktop_only::AGENT_AUTH_LOGOUT, params)
+    }
+
+    fn agent_version_check<'a>(
+        &'a self,
+        params: &'a AgentVersionCheckParams,
+    ) -> ClientRpcFuture<'a, Result<AgentVersionCheckResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::AGENT_VERSION_CHECK, params)
+    }
+
+    fn agent_version_update<'a>(
+        &'a self,
+        params: &'a AgentVersionUpdateParams,
+    ) -> ClientRpcFuture<'a, Result<AgentVersionUpdateResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::AGENT_VERSION_UPDATE, params)
     }
 }
 
@@ -1162,6 +1180,44 @@ mod tests {
                             "authState": "unauthenticated",
                             "authSummary": "未登录 · 请点击使用 Google 登录"
                         }),
+                        desktop_only::AGENT_VERSION_CHECK => json!({
+                            "versions": {
+                                "claude": {
+                                    "currentVersion": "2.1.0",
+                                    "latestVersion": "2.2.0",
+                                    "status": "update-available",
+                                    "installMethod": "npm-global",
+                                    "installMethodLabel": "npm 全局",
+                                    "packageName": "@anthropic-ai/claude-code",
+                                    "canUpdate": true,
+                                    "supportsVersionPinning": true,
+                                    "availableVersions": ["2.2.0", "2.1.0"],
+                                    "updateCommand": "npm install -g @anthropic-ai/claude-code@latest",
+                                    "checkedAtMs": 1700000000000i64
+                                }
+                            },
+                            "checkedAtMs": 1700000000000i64
+                        }),
+                        desktop_only::AGENT_VERSION_UPDATE => json!({
+                            "instanceId": "claude",
+                            "previousVersion": "2.1.0",
+                            "currentVersion": "2.2.0",
+                            "updated": true,
+                            "message": "已更新至 v2.2.0",
+                            "versionInfo": {
+                                "currentVersion": "2.2.0",
+                                "latestVersion": "2.2.0",
+                                "status": "current",
+                                "installMethod": "npm-global",
+                                "installMethodLabel": "npm 全局",
+                                "packageName": "@anthropic-ai/claude-code",
+                                "canUpdate": true,
+                                "supportsVersionPinning": true,
+                                "availableVersions": ["2.2.0", "2.1.0"],
+                                "updateCommand": "npm install -g @anthropic-ai/claude-code@latest",
+                                "checkedAtMs": 1700000001000i64
+                            }
+                        }),
                         other => panic!("unexpected RPC method: {other}"),
                     };
                     Ok(resp)
@@ -1220,6 +1276,34 @@ mod tests {
         assert!(logged_out.logged_out);
         assert_eq!(logged_out.auth_state, AgentAuthState::Unauthenticated);
 
+        let checked = caller
+            .agent_version_check(&AgentVersionCheckParams {
+                instance_id: Some("claude".into()),
+                force_refresh: true,
+            })
+            .await
+            .expect("agent_version_check");
+        assert_eq!(
+            checked.versions["claude"].status,
+            AgentVersionStatus::UpdateAvailable
+        );
+        assert_eq!(
+            checked.versions["claude"].install_method,
+            AgentInstallMethod::NpmGlobal
+        );
+
+        let updated = caller
+            .agent_version_update(&AgentVersionUpdateParams {
+                instance_id: "claude".into(),
+                target_version: Some("2.2.0".into()),
+            })
+            .await
+            .expect("agent_version_update");
+        assert!(updated.updated);
+        assert_eq!(updated.previous_version.as_deref(), Some("2.1.0"));
+        assert_eq!(updated.current_version.as_deref(), Some("2.2.0"));
+        assert_eq!(updated.version_info.status, AgentVersionStatus::Current);
+
         let methods: Vec<String> = caller
             .calls
             .lock()
@@ -1235,6 +1319,8 @@ mod tests {
                 desktop_only::AGENT_AUTH_RESPOND,
                 desktop_only::AGENT_AUTH_CANCEL,
                 desktop_only::AGENT_AUTH_LOGOUT,
+                desktop_only::AGENT_VERSION_CHECK,
+                desktop_only::AGENT_VERSION_UPDATE,
             ]
         );
     }

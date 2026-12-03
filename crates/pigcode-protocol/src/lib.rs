@@ -45,17 +45,18 @@ pub use admin::{AdminError, AdminErrorCode, AdminRequest, AdminResponse, HostLoc
 pub use domain::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
-    AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, ApprovalDecision, ApprovalPayload,
-    AttachmentId, CapabilityChangeKind, CheckpointId, CheckpointPhase, CheckpointSummary,
-    CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform,
-    DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef,
-    MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
-    McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, NoticeLevel,
-    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
-    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
-    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
-    ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId,
-    WorktreeStatus, WorktreeSummary, sanitize_host_paths_for_mobile,
+    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
+    AgentVersionInfo, AgentVersionStatus, ApprovalDecision, ApprovalPayload, AttachmentId,
+    CapabilityChangeKind, CheckpointId, CheckpointPhase, CheckpointSummary, CommandId,
+    CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole,
+    DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS,
+    McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
+    McpToolSummary, McpTransport, ModelEffortOption, NoticeLevel, PendingRequestKind,
+    PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId, ProjectSummary,
+    QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId, RunId, RunStatus,
+    RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent,
+    ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
+    WorktreeSummary, sanitize_host_paths_for_mobile,
 };
 pub use framing::{FrameReassembler, FramingError, encode_frames, encode_frames_for_role};
 pub use methods::{authorize_method, is_method_allowed};
@@ -442,6 +443,8 @@ mod tests {
             methods::desktop_only::AGENT_AUTH_RESPOND,
             methods::desktop_only::AGENT_AUTH_CANCEL,
             methods::desktop_only::AGENT_AUTH_LOGOUT,
+            methods::desktop_only::AGENT_VERSION_CHECK,
+            methods::desktop_only::AGENT_VERSION_UPDATE,
         ] {
             assert_eq!(authorize_method(DeviceRole::Desktop, method), Ok(()));
             assert_eq!(
@@ -1004,11 +1007,28 @@ mod tests {
                 has_api_key: true,
                 resolved_binary_path: Some("/usr/local/bin/my-acp".to_owned()),
             }),
+            version_info: Some(AgentVersionInfo {
+                current_version: Some("2.1.0".to_owned()),
+                latest_version: Some("2.2.0".to_owned()),
+                status: AgentVersionStatus::UpdateAvailable,
+                install_method: AgentInstallMethod::NpmGlobal,
+                install_method_label: Some("npm 全局".to_owned()),
+                package_name: Some("@anthropic-ai/claude-code".to_owned()),
+                can_update: true,
+                supports_version_pinning: true,
+                available_versions: vec!["2.2.0".to_owned(), "2.1.0".to_owned()],
+                update_command: Some("npm install -g @anthropic-ai/claude-code@latest".to_owned()),
+                checked_at_ms: Some(1_700_000_000_000),
+                message: None,
+            }),
         };
 
         let desktop_json = serde_json::to_string(&opt.for_role(DeviceRole::Desktop))
             .expect("serialize desktop AgentInstanceOption");
         assert!(desktop_json.contains("\"configSummary\""));
+        assert!(desktop_json.contains("\"versionInfo\""));
+        assert!(desktop_json.contains("\"installMethod\":\"npm-global\""));
+        assert!(desktop_json.contains("\"status\":\"update-available\""));
         assert!(desktop_json.contains("\"secretEnvKeys\":[\"OPENAI_API_KEY\"]"));
         assert!(desktop_json.contains("\"authState\":\"authenticated\""));
         assert!(desktop_json.contains("\"canSignIn\":true"));
@@ -1024,6 +1044,7 @@ mod tests {
 
         let mobile_opt = opt.for_role(DeviceRole::Mobile);
         assert!(mobile_opt.config_summary.is_none());
+        assert!(mobile_opt.version_info.is_none());
         let mobile_status = mobile_opt
             .status_message
             .as_deref()
@@ -1036,6 +1057,7 @@ mod tests {
 
         let mobile_json = serde_json::to_string(&mobile_opt).expect("serialize mobile option");
         assert!(!mobile_json.contains("configSummary"));
+        assert!(!mobile_json.contains("versionInfo"));
         assert!(!mobile_json.contains("/usr/local/bin/my-acp"));
         assert!(!mobile_json.contains("OPENAI_API_KEY"));
 

@@ -39,7 +39,8 @@ use uuid::Uuid;
 
 use crate::agents::{ApprovalError, ProcessTreeRegistry, RunScheduler, SchedulerError};
 use crate::capabilities::{
-    AcpRegistryManager, CapabilitySecretStore, InstanceAuthManager, McpManager, SkillsManager,
+    AcpRegistryManager, AgentVersionManager, CapabilitySecretStore, InstanceAuthManager,
+    McpManager, SkillsManager,
 };
 use crate::config::HostConfig;
 use crate::crypto::{AgentSecretStore, MasterKey};
@@ -66,6 +67,7 @@ pub struct DesktopRpcDeps {
     pub mcp_manager: McpManager,
     pub skills_manager: SkillsManager,
     pub acp_registry: AcpRegistryManager,
+    pub agent_versions: AgentVersionManager,
     pub instance_auth: InstanceAuthManager,
     pub process_tree: ProcessTreeRegistry,
     pub git_cli: GitCli,
@@ -106,6 +108,7 @@ impl DesktopRpcDeps {
         let capability_secret_store =
             CapabilitySecretStore::in_profile_dir(&host_config.profile_dir, master_key.clone());
         let process_tree = ProcessTreeRegistry::new(&host_config.profile_dir);
+        let agent_versions = AgentVersionManager::new(effective_path.clone(), process_tree.clone());
         let instance_auth = InstanceAuthManager::new(
             &host_config.profile_dir,
             process_tree.clone(),
@@ -122,6 +125,7 @@ impl DesktopRpcDeps {
             mcp_manager,
             skills_manager,
             acp_registry,
+            agent_versions,
             instance_auth,
             process_tree,
             git_cli,
@@ -517,6 +521,12 @@ impl DesktopRpcDispatcher {
             }
             desktop_only::AGENT_AUTH_LOGOUT => {
                 management::agent_auth_logout(&self.inner, params).await
+            }
+            desktop_only::AGENT_VERSION_CHECK => {
+                management::agent_version_check(&self.inner, params).await
+            }
+            desktop_only::AGENT_VERSION_UPDATE => {
+                management::agent_version_update(&self.inner, params).await
             }
 
             unknown => Err(RpcError::new(

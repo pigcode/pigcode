@@ -17,13 +17,13 @@ use pigcode_protocol::methods::{
 use pigcode_protocol::pairing::DesktopPairPayload;
 use pigcode_protocol::{
     AcpAuthMethodSummary, AcpProbeCapabilities, AcpProbeResult, AgentAuthPhase, AgentAuthState,
-    AgentConfigSummary, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
-    ApprovalDecision as ProtoApprovalDecision, CapabilityChangeKind, CheckpointId,
-    CheckpointPhase as ProtoCheckpointPhase, DESKTOP_MAX_IMAGE_BYTES, DeviceRole, HostEvent,
-    HostId, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource, McpToolSummary,
-    McpTransport, PermissionMode, ProjectId, QuestionAnswer, RunId, SkillDetail, SkillRef,
-    SkillScope, SkillSource, SkillSummary, ThreadEventPayload, ThreadId, ThreadStatus, WorktreeId,
-    WorktreeStatus,
+    AgentConfigSummary, AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin,
+    AgentModelOption, AgentVersionStatus, ApprovalDecision as ProtoApprovalDecision,
+    CapabilityChangeKind, CheckpointId, CheckpointPhase as ProtoCheckpointPhase,
+    DESKTOP_MAX_IMAGE_BYTES, DeviceRole, HostEvent, HostId, McpProbeSummary, McpServerEntry,
+    McpServerScope, McpServerSource, McpToolSummary, McpTransport, PermissionMode, ProjectId,
+    QuestionAnswer, RunId, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
+    ThreadEventPayload, ThreadId, ThreadStatus, WorktreeId, WorktreeStatus,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
@@ -921,6 +921,200 @@ impl DesktopState {
                                 self.show_toast(msg);
                             }
                             Err(err) => self.show_toast(format!("探测 Agent 失败：{err}")),
+                        }
+                    }
+                }
+            }
+            BridgeEvent::AgentVersionsChecked {
+                host_id,
+                instance_id,
+                result,
+            } => {
+                match &result {
+                    Ok(res) => {
+                        if let Some(slot) = self.store.host_slot_mut(&host_id) {
+                            for (id, info) in &res.versions {
+                                if let Some(opt) = slot.agents.iter_mut().find(|a| a.id == *id) {
+                                    if let Some(cur) = info
+                                        .current_version
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        opt.version = Some(cur.to_owned());
+                                    }
+                                    opt.version_info = Some(info.clone());
+                                }
+                            }
+                        }
+                    }
+                    Err(_) if instance_id.is_none() => {
+                        self.settings.agent_version_checked_hosts.remove(&host_id.0);
+                    }
+                    Err(_) => {}
+                }
+                if self.settings.active_host_id == host_id.0 {
+                    if let Some(iid) = &instance_id {
+                        self.settings.agent_version_checking_ids.remove(iid);
+                    } else {
+                        self.settings.agent_version_checking = false;
+                    }
+                    match result {
+                        Ok(res) => {
+                            let mut updatable = 0usize;
+                            for (id, info) in res.versions {
+                                if info.status == AgentVersionStatus::UpdateAvailable
+                                    && info.can_update
+                                {
+                                    updatable += 1;
+                                }
+                                if let Some(agent) =
+                                    self.settings.agents.iter_mut().find(|a| a.id == id)
+                                {
+                                    if let Some(cur) = info
+                                        .current_version
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        agent.version = Some(cur.to_owned());
+                                    }
+                                    agent.version_info = Some(info);
+                                }
+                            }
+                            if let Some(iid) = instance_id {
+                                let msg = self
+                                    .settings
+                                    .agents
+                                    .iter()
+                                    .find(|a| a.id == iid)
+                                    .and_then(|a| a.version_info.as_ref())
+                                    .map(|vi| match vi.status {
+                                        AgentVersionStatus::UpdateAvailable => {
+                                            if let Some(latest) = vi.latest_version.as_deref() {
+                                                format!(
+                                                    "发现新版本 v{}",
+                                                    latest.trim_start_matches(['v', 'V'])
+                                                )
+                                            } else {
+                                                "发现可用更新".into()
+                                            }
+                                        }
+                                        AgentVersionStatus::Current => "当前已是最新版本".into(),
+                                        AgentVersionStatus::Unknown => vi
+                                            .message
+                                            .clone()
+                                            .unwrap_or_else(|| "未能获取远程版本信息".into()),
+                                    })
+                                    .unwrap_or_else(|| "已完成版本检查".into());
+                                self.settings
+                                    .agent_version_notices
+                                    .insert(iid, (false, msg.clone()));
+                                self.show_toast(msg);
+                            } else if updatable > 0 {
+                                let dedup_count = self.dedup_updatable_agent_ids().len();
+                                if dedup_count > 0 {
+                                    self.show_toast(format!(
+                                        "发现 {dedup_count} 个可更新的 Agent 运行时"
+                                    ));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(iid) = instance_id {
+                                self.settings
+                                    .agent_version_notices
+                                    .insert(iid, (true, err.clone()));
+                            }
+                            self.show_toast(format!("检查版本失败：{err}"));
+                        }
+                    }
+                }
+            }
+            BridgeEvent::AgentVersionUpdated {
+                host_id,
+                instance_id,
+                target_version,
+                result,
+            } => {
+                if let Ok(res) = &result
+                    && let Some(slot) = self.store.host_slot_mut(&host_id)
+                {
+                    let store_shared_key = slot
+                        .agents
+                        .iter()
+                        .find(|a| a.id == instance_id)
+                        .map(agent_option_runtime_key);
+                    let next_ver = res
+                        .current_version
+                        .as_deref()
+                        .or(res.version_info.current_version.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    for opt in &mut slot.agents {
+                        let same_runtime = opt.id == instance_id
+                            || store_shared_key
+                                .as_deref()
+                                .is_some_and(|k| agent_option_runtime_key(opt) == k);
+                        if same_runtime {
+                            if let Some(ver) = next_ver {
+                                opt.version = Some(ver.to_owned());
+                            }
+                            opt.version_info = Some(res.version_info.clone());
+                        }
+                    }
+                }
+                if self.settings.active_host_id == host_id.0 {
+                    self.settings
+                        .agent_version_updating_ids
+                        .remove(&instance_id);
+                    if self.settings.agent_version_updating_ids.is_empty() {
+                        self.settings.agent_version_batch_updating = false;
+                    }
+                    match result {
+                        Ok(res) => {
+                            let res = *res;
+                            let shared_key = self
+                                .settings
+                                .agents
+                                .iter()
+                                .find(|a| a.id == instance_id)
+                                .map(agent_version_runtime_key);
+                            let next_ver = res
+                                .current_version
+                                .clone()
+                                .or_else(|| res.version_info.current_version.clone());
+                            for agent in &mut self.settings.agents {
+                                let same_runtime = agent.id == instance_id
+                                    || shared_key
+                                        .as_deref()
+                                        .is_some_and(|k| agent_version_runtime_key(agent) == k);
+                                if same_runtime {
+                                    if let Some(ver) =
+                                        next_ver.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                                    {
+                                        agent.version = Some(ver.to_owned());
+                                    }
+                                    agent.version_info = Some(res.version_info.clone());
+                                }
+                            }
+                            if target_version.is_some()
+                                && self.settings.selected_agent_id.as_deref()
+                                    == Some(instance_id.as_str())
+                            {
+                                self.settings.agent_version_target_input.replace_text("");
+                            }
+                            self.settings
+                                .agent_version_notices
+                                .insert(instance_id, (false, res.message.clone()));
+                            self.show_toast(res.message);
+                            self.refresh_settings_agents();
+                        }
+                        Err(err) => {
+                            self.settings
+                                .agent_version_notices
+                                .insert(instance_id, (true, err.clone()));
+                            self.show_toast(format!("更新版本失败：{err}"));
                         }
                     }
                 }
@@ -4672,6 +4866,13 @@ impl DesktopState {
         self.settings.agent_probes.clear();
         self.settings.agent_probing_ids.clear();
         self.settings.acp_registry_installing_ids.clear();
+        self.settings.agent_version_checking = false;
+        self.settings.agent_version_checking_ids.clear();
+        self.settings.agent_version_updating_ids.clear();
+        self.settings.agent_version_batch_updating = false;
+        self.settings.agent_version_notices.clear();
+        self.settings.agent_version_picker_open = false;
+        self.settings.agent_version_target_input.replace_text("");
         let first_proj = self.settings_host_projects().first().map(|p| p.id.clone());
         self.settings.mcp_project_id = first_proj.clone();
         self.settings.skills_project_id = first_proj;
@@ -4695,6 +4896,16 @@ impl DesktopState {
             self.send_bridge(BridgeCommand::AgentRefresh {
                 host_id: target_host,
             });
+            if self.settings.section == SettingsSection::Agents {
+                let host_key = self.settings.active_host_id.clone();
+                if !self
+                    .settings
+                    .agent_version_checked_hosts
+                    .contains(&host_key)
+                {
+                    self.check_agent_versions(None, false);
+                }
+            }
         }
     }
 
@@ -4707,11 +4918,20 @@ impl DesktopState {
         match section {
             SettingsSection::Mcp => self.refresh_settings_mcp(),
             SettingsSection::Skills => self.refresh_settings_skills(),
-            SettingsSection::Agents
+            SettingsSection::Agents => {
                 if self.settings.acp_registry_entries.is_empty()
-                    && !self.settings.acp_registry_loading =>
-            {
-                self.refresh_acp_registry(false);
+                    && !self.settings.acp_registry_loading
+                {
+                    self.refresh_acp_registry(false);
+                }
+                let host_key = self.settings.active_host_id.clone();
+                if !self
+                    .settings
+                    .agent_version_checked_hosts
+                    .contains(&host_key)
+                {
+                    self.check_agent_versions(None, false);
+                }
             }
             _ => {}
         }
@@ -6087,6 +6307,7 @@ impl DesktopState {
                     live_only: self.settings.custom_acp.live_only,
                     resolved_binary_path: None,
                 }),
+                version_info: existing.and_then(|e| e.version_info.clone()),
             };
             if let Some(slot) = self.settings.agents.iter_mut().find(|a| a.id == id) {
                 *slot = item;
@@ -6243,6 +6464,8 @@ impl DesktopState {
     /// Selects an Agent instance inside the Settings -> Agent Master-Detail pane.
     pub fn select_agent_instance(&mut self, instance_id: &str) {
         self.settings.pending_confirm_delete_agent_id = None;
+        self.settings.agent_version_picker_open = false;
+        self.settings.agent_version_target_input.replace_text("");
         if self.settings.pending_auto_auth_instance_id.as_deref() != Some(instance_id) {
             self.settings.pending_auto_auth_instance_id = None;
         }
@@ -6258,9 +6481,270 @@ impl DesktopState {
         self.sync_agent_detail_from_item(instance_id, true);
     }
 
+    // ---- Per-Agent Version Control, Batch Update & Targeted Version Switching ----
+
+    /// Returns deduplicated representative instance IDs for all updateable Agent runtimes
+    /// (sibling multi-instances sharing a binary/package count once).
+    #[must_use]
+    pub fn dedup_updatable_agent_ids(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for agent in &self.settings.agents {
+            let can_update = agent.installed
+                && agent.version_info.as_ref().is_some_and(|vi| {
+                    vi.status == AgentVersionStatus::UpdateAvailable && vi.can_update
+                });
+            if !can_update {
+                continue;
+            }
+            let key = agent_version_runtime_key(agent);
+            if seen.insert(key) {
+                out.push(agent.id.clone());
+            }
+        }
+        out
+    }
+
+    /// Returns `true` when this instance or any sibling sharing the same binary runtime is updating.
+    #[must_use]
+    pub fn is_agent_version_updating(&self, agent: &AgentConfigItem) -> bool {
+        if self.settings.agent_version_updating_ids.contains(&agent.id) {
+            return true;
+        }
+        if self.settings.agent_version_updating_ids.is_empty() {
+            return false;
+        }
+        let key = agent_version_runtime_key(agent);
+        self.settings.agents.iter().any(|other| {
+            self.settings.agent_version_updating_ids.contains(&other.id)
+                && agent_version_runtime_key(other) == key
+        })
+    }
+
+    /// Checks remote upstream versions for one Agent instance or all instances on the active Host.
+    pub fn check_agent_versions(&mut self, instance_id: Option<&str>, force_refresh: bool) {
+        if instance_id.is_none() {
+            self.settings
+                .agent_version_checked_hosts
+                .insert(self.settings.active_host_id.clone());
+        }
+        if !self.live_mode {
+            if let Some(iid) = instance_id {
+                let msg = self
+                    .settings
+                    .agents
+                    .iter()
+                    .find(|a| a.id == iid)
+                    .and_then(|a| a.version_info.as_ref())
+                    .map(|vi| match vi.status {
+                        AgentVersionStatus::UpdateAvailable => {
+                            if let Some(latest) = vi.latest_version.as_deref() {
+                                format!("发现新版本 v{}", latest.trim_start_matches(['v', 'V']))
+                            } else {
+                                "发现可用更新".into()
+                            }
+                        }
+                        AgentVersionStatus::Current => "当前已是最新版本".into(),
+                        AgentVersionStatus::Unknown => "未能获取远程版本信息".into(),
+                    })
+                    .unwrap_or_else(|| "已完成版本检查".into());
+                self.settings
+                    .agent_version_notices
+                    .insert(iid.to_owned(), (false, msg.clone()));
+                self.show_toast(msg);
+            } else {
+                let count = self.dedup_updatable_agent_ids().len();
+                if count > 0 {
+                    self.show_toast(format!("已检查更新：发现 {count} 个可更新的 Agent 运行时"));
+                } else {
+                    self.show_toast("已检查更新：全部 Agent 均已是最新版本");
+                }
+            }
+            return;
+        }
+        if let Some(iid) = instance_id {
+            if self.settings.agent_version_checking_ids.contains(iid) {
+                return;
+            }
+            self.settings
+                .agent_version_checking_ids
+                .insert(iid.to_owned());
+        } else {
+            if self.settings.agent_version_checking {
+                return;
+            }
+            self.settings.agent_version_checking = true;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentVersionCheck {
+            host_id,
+            instance_id: instance_id.map(ToOwned::to_owned),
+            force_refresh,
+        });
+    }
+
+    /// Updates an Agent instance to latest (`target_version: None`) or switches/rolls back to a
+    /// pinned semver release (`target_version: Some(ver)`).
+    pub fn update_agent_version(&mut self, instance_id: &str, target_version: Option<String>) {
+        self.settings.agent_version_picker_open = false;
+        let normalized_target = target_version.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed
+                .strip_prefix(['v', 'V'])
+                .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            {
+                Some(trimmed[1..].to_owned())
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
+
+        let already_updating = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == instance_id)
+            .is_some_and(|a| self.is_agent_version_updating(a));
+        if already_updating {
+            return;
+        }
+        self.settings.agent_version_notices.remove(instance_id);
+
+        if !self.live_mode {
+            let Some(agent_snapshot) = self
+                .settings
+                .agents
+                .iter()
+                .find(|a| a.id == instance_id)
+                .cloned()
+            else {
+                return;
+            };
+            let shared_key = agent_version_runtime_key(&agent_snapshot);
+            let target = normalized_target.clone().or_else(|| {
+                agent_snapshot
+                    .version_info
+                    .as_ref()
+                    .and_then(|vi| vi.latest_version.clone())
+            });
+            let Some(next_ver) = target else {
+                let msg = "暂无可切换的目标版本".to_owned();
+                self.settings
+                    .agent_version_notices
+                    .insert(instance_id.to_owned(), (true, msg.clone()));
+                self.show_toast(msg);
+                return;
+            };
+            for agent in &mut self.settings.agents {
+                if agent.id == instance_id || agent_version_runtime_key(agent) == shared_key {
+                    agent.version = Some(next_ver.clone());
+                    if let Some(vi) = &mut agent.version_info {
+                        vi.current_version = Some(next_ver.clone());
+                        let is_latest = vi
+                            .latest_version
+                            .as_deref()
+                            .is_none_or(|latest| latest == next_ver);
+                        vi.status = if is_latest {
+                            AgentVersionStatus::Current
+                        } else {
+                            AgentVersionStatus::UpdateAvailable
+                        };
+                    }
+                }
+            }
+            if normalized_target.is_some() {
+                self.settings.agent_version_target_input.replace_text("");
+            }
+            let msg = format!("已切换至 v{next_ver}");
+            self.settings
+                .agent_version_notices
+                .insert(instance_id.to_owned(), (false, msg.clone()));
+            self.show_toast(msg);
+            return;
+        }
+
+        self.settings
+            .agent_version_updating_ids
+            .insert(instance_id.to_owned());
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentVersionUpdate {
+            host_id,
+            instance_id: instance_id.to_owned(),
+            target_version: normalized_target,
+        });
+    }
+
+    /// Submits the version typed or picked into `agent_version_target_input`.
+    pub fn submit_agent_version_target(&mut self, instance_id: &str) {
+        let already_updating = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == instance_id)
+            .is_some_and(|a| self.is_agent_version_updating(a));
+        if already_updating {
+            return;
+        }
+        let raw = self
+            .settings
+            .agent_version_target_input
+            .text
+            .trim()
+            .to_owned();
+        if raw.is_empty() {
+            let msg = "请输入要切换的版本号，例如 2.1.330".to_owned();
+            self.settings
+                .agent_version_notices
+                .insert(instance_id.to_owned(), (true, msg.clone()));
+            self.show_toast(msg);
+            return;
+        }
+        self.update_agent_version(instance_id, Some(raw));
+    }
+
+    /// Fills the target version input from the `切换指定版本` dropdown menu and closes the popover.
+    pub fn pick_agent_version_target(&mut self, version: &str) {
+        self.settings
+            .agent_version_target_input
+            .replace_text(version.trim_start_matches(['v', 'V']));
+        self.settings.agent_version_picker_open = false;
+    }
+
+    /// Dismisses the inline version-control notice strip for `instance_id`.
+    pub fn dismiss_agent_version_notice(&mut self, instance_id: &str) {
+        self.settings.agent_version_notices.remove(instance_id);
+    }
+
+    /// Updates all deduplicated outdated Agent runtimes on the active Host.
+    pub fn update_all_outdated_agents(&mut self) {
+        if self.settings.agent_version_batch_updating {
+            return;
+        }
+        let targets = self.dedup_updatable_agent_ids();
+        if targets.is_empty() {
+            self.show_toast("当前所有 Agent 均已是最新版本");
+            return;
+        }
+        if !self.live_mode {
+            let total = targets.len();
+            for id in targets {
+                self.update_agent_version(&id, None);
+            }
+            self.show_toast(format!("已更新 {total} 个 Agent 运行时至最新版本"));
+            return;
+        }
+        self.settings.agent_version_batch_updating = true;
+        for id in targets {
+            self.update_agent_version(&id, None);
+        }
+    }
+
     /// Opens the T3 Code step-by-step `添加 Agent` modal wizard at Step 1 (`选择类型`).
     pub fn open_add_agent_wizard(&mut self) {
         self.settings.pending_confirm_delete_agent_id = None;
+        self.settings.agent_version_picker_open = false;
         self.settings.new_instance_draft = NewInstanceDraft {
             accent_color: self.pick_unused_accent_color(),
             ..NewInstanceDraft::default()
@@ -8394,6 +8878,7 @@ impl DesktopState {
     /// at Step 2 (`命名与标识`) pre-filled with the matching provider, non-colliding display name,
     /// silent unique slug, and an unused accent color.
     pub fn start_multi_instance_from_agent(&mut self, source_instance_id: &str) {
+        self.settings.agent_version_picker_open = false;
         let provider = self
             .settings
             .agents
@@ -8841,6 +9326,7 @@ impl DesktopState {
                     live_only: false,
                     resolved_binary_path: resolved_bin,
                 }),
+                version_info: None,
             };
             self.settings.agents.push(item);
             self.settings.new_instance_draft = NewInstanceDraft::default();
@@ -9001,6 +9487,7 @@ fn config_item_to_agent_option(item: &AgentConfigItem) -> AgentInstanceOption {
         supports_plan_mode: item.agent_id == "claude" || item.id.contains("codex"),
         customized: item.customized,
         config_summary: item.config_summary.clone(),
+        version_info: item.version_info.clone(),
     }
 }
 
@@ -9173,7 +9660,85 @@ fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
         default_model_id: default_id.map(ToOwned::to_owned),
         models,
         config_summary: opt.config_summary.clone(),
+        version_info: opt.version_info.clone(),
     }
+}
+
+/// Canonical deduplication key identifying the underlying CLI runtime shared across multi-instances.
+pub(crate) fn agent_version_runtime_key(agent: &AgentConfigItem) -> String {
+    if matches!(agent.origin, Some(AgentInstanceOrigin::Registry))
+        || agent.registry_id.is_some()
+        || agent
+            .version_info
+            .as_ref()
+            .is_some_and(|v| v.install_method == AgentInstallMethod::AcpRegistry)
+    {
+        return format!(
+            "registry:{}",
+            agent.registry_id.as_deref().unwrap_or(&agent.id)
+        );
+    }
+    if let Some(bin) = agent
+        .resolved_binary_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("bin:{bin}");
+    }
+    if let Some(vi) = &agent.version_info
+        && let Some(pkg) = vi
+            .package_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return format!("pkg:{:?}:{pkg}", vi.install_method);
+    }
+    if !agent.binary_path.trim().is_empty() {
+        return format!("cmd:{}", agent.binary_path.trim());
+    }
+    format!("id:{}", agent.id)
+}
+
+fn agent_option_runtime_key(opt: &AgentInstanceOption) -> String {
+    if matches!(opt.origin, Some(AgentInstanceOrigin::Registry))
+        || opt.registry_id.is_some()
+        || opt
+            .version_info
+            .as_ref()
+            .is_some_and(|v| v.install_method == AgentInstallMethod::AcpRegistry)
+    {
+        return format!("registry:{}", opt.registry_id.as_deref().unwrap_or(&opt.id));
+    }
+    if let Some(bin) = opt
+        .config_summary
+        .as_ref()
+        .and_then(|s| s.resolved_binary_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("bin:{bin}");
+    }
+    if let Some(vi) = &opt.version_info
+        && let Some(pkg) = vi
+            .package_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return format!("pkg:{:?}:{pkg}", vi.install_method);
+    }
+    if let Some(cmd) = opt
+        .config_summary
+        .as_ref()
+        .and_then(|s| s.command.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("cmd:{cmd}");
+    }
+    format!("id:{}", opt.id)
 }
 
 fn format_agent_chip_label(inst: &AgentInstanceOption, model_id: Option<&str>) -> String {
