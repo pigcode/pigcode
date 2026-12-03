@@ -598,6 +598,179 @@ pub struct AgentModelOption {
     pub context_window: Option<u32>,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+const fn is_true(v: &bool) -> bool {
+    *v
+}
+
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_follow_active(binding: &AgentAccountBinding) -> bool {
+    matches!(binding, AgentAccountBinding::FollowActive {})
+}
+
+/// Origin category of a configured or discovered Agent instance (RFC 06 §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentInstanceOrigin {
+    /// Built-in native default slot (e.g. `claude`); cannot be deleted, supports reset to default.
+    BuiltinDefault,
+    /// Local runnable preset CLI auto-discovered from `PATH` (e.g. `opencode`, `gemini`).
+    AutoDiscovered,
+    /// Managed instance installed from the official ACP Registry.
+    Registry,
+    /// User-created additional instance (extra Claude instance or custom ACP).
+    Custom,
+}
+
+/// AI provider family managed by the Host Account Pool (RFC 06 §3.2).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccountFamily {
+    Claude,
+    Codex,
+}
+
+/// Binding mode linking an Agent instance to its provider Account Pool (RFC 06 §3.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "mode",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum AgentAccountBinding {
+    /// Follow the currently active default account for the instance's provider family (hot-swap).
+    FollowActive {},
+    /// Pin this instance to a specific managed account ID for parallel multi-instance usage.
+    Pinned { account_id: String },
+}
+
+impl Default for AgentAccountBinding {
+    fn default() -> Self {
+        Self::FollowActive {}
+    }
+}
+
+/// Authentication mechanism used by a managed Host Account Pool entry (RFC 06 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentAccountKind {
+    /// Isolated home OAuth login (`<profileDir>/accounts/<family>/<id>/home`).
+    IsolatedOauth,
+    /// API Key or compatible gateway (`baseUrl` + `local:v1:` sealed key + optional model overrides).
+    ApiGateway,
+}
+
+/// Observed authentication state of a system default or managed account (RFC 06 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccountAuthState {
+    Authenticated,
+    Unauthenticated,
+    NeedsReauth,
+    Configured,
+    Unknown,
+}
+
+/// Read-only status summary of the Host's native user CLI login (`~/.claude` / `~/.codex`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemDefaultAccountSummary {
+    pub family: AccountFamily,
+    pub available: bool,
+    pub auth_state: AccountAuthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Desktop-only display hint for the native CLI directory (e.g. `~/.claude`, `~/.codex`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir_hint: Option<String>,
+}
+
+/// Sanitized metadata for a single Host-managed account in the Account Pool (never includes raw keys).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAccountSummary {
+    pub id: String,
+    pub family: AccountFamily,
+    pub kind: AgentAccountKind,
+    pub label: String,
+    pub auth_state: AccountAuthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_env_var: Option<String>,
+    #[serde(default)]
+    pub has_api_key: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_overrides: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
+/// Complete Account Pool snapshot for a single provider family.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountFamilyState {
+    pub family: AccountFamily,
+    /// `None` means the native System Default (`~/.claude` / `~/.codex`) is currently active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_account_id: Option<String>,
+    pub system_default: SystemDefaultAccountSummary,
+    #[serde(default)]
+    pub accounts: Vec<AgentAccountSummary>,
+}
+
+/// Lifecycle phase of an asynchronous Host CLI OAuth login session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccountSignInPhase {
+    Starting,
+    AwaitingBrowser,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// Progress and completion payload for `account.signInStart` and `account.signInStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSignInStatusResult {
+    pub login_session_id: String,
+    pub family: AccountFamily,
+    pub account_id: String,
+    pub phase: AccountSignInPhase,
+    /// Validated `https://` OAuth authorization URL captured from CLI output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    /// Optional device authorization code (e.g. Codex `--device-auth` flow).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AgentAccountSummary>,
+}
+
 /// Desktop-only sanitized Agent launch configuration summary returned on [`AgentInstanceOption`]
 /// (never includes plaintext secrets; omitted for [`DeviceRole::Mobile`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -615,6 +788,15 @@ pub struct AgentConfigSummary {
     pub auth_method_id: Option<String>,
     #[serde(default)]
     pub live_only: bool,
+    /// Advanced manual configuration directory override (effective when set explicitly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+    /// Whether a legacy single-slot API key secret exists on this instance.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_api_key: bool,
+    /// Resolved absolute executable path detected by the Host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_binary_path: Option<String>,
 }
 
 /// Configured agent instance offered in thread draft options and agent management.
@@ -625,10 +807,38 @@ pub struct AgentInstanceOption {
     pub agent_id: String,
     pub display_name: String,
     pub available: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<AgentInstanceOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_version: Option<String>,
     #[serde(default)]
     pub models: Vec<AgentModelOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub customized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_family: Option<AccountFamily>,
+    #[serde(default, skip_serializing_if = "is_follow_active")]
+    pub account_binding: AgentAccountBinding,
     #[serde(default)]
     pub supported_permission_modes: Vec<PermissionMode>,
     #[serde(default)]
@@ -640,15 +850,144 @@ pub struct AgentInstanceOption {
 
 impl AgentInstanceOption {
     /// Projects this agent instance option for `role`, stripping host filesystem paths and
-    /// environment metadata (`config_summary`) for [`DeviceRole::Mobile`].
+    /// environment metadata (`config_summary`) and sanitizing host paths inside `status_message`
+    /// for [`DeviceRole::Mobile`].
     #[must_use]
     pub fn for_role(&self, role: DeviceRole) -> Self {
         let mut cloned = self.clone();
         if role == DeviceRole::Mobile {
             cloned.config_summary = None;
+            cloned.status_message = cloned
+                .status_message
+                .as_deref()
+                .map(sanitize_host_paths_for_mobile);
         }
         cloned
     }
+}
+
+/// Replaces host filesystem path tokens inside human-readable diagnostic messages with
+/// `[host path]` before sending them to [`DeviceRole::Mobile`] clients, while preserving
+/// `http://`/`https://` URLs, slash-commands (`/login`), and ordinary prose.
+#[must_use]
+pub fn sanitize_host_paths_for_mobile(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        // Preserve http:// and https:// URLs verbatim.
+        if input[i..].starts_with("https://") || input[i..].starts_with("http://") {
+            let start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                let ch = input[i..].chars().next().unwrap();
+                if matches!(ch, '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';') {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            out.push_str(&input[start..i]);
+            continue;
+        }
+
+        let prev_is_boundary = if i == 0 {
+            true
+        } else {
+            let prev = input[..i].chars().next_back().unwrap();
+            prev.is_whitespace()
+                || matches!(
+                    prev,
+                    '"' | '\'' | '`' | '(' | '[' | '{' | '=' | ':' | ',' | ';' | '：' | '（'
+                )
+        };
+
+        if prev_is_boundary {
+            // 1. Windows absolute path: `C:\...` or `C:/...`
+            if i + 2 < len
+                && bytes[i].is_ascii_alphabetic()
+                && bytes[i + 1] == b':'
+                && matches!(bytes[i + 2], b'\\' | b'/')
+            {
+                i = consume_path_token(input, i);
+                out.push_str("[host path]");
+                continue;
+            }
+            // 2. Tilde home path: `~/...` or `~\...`
+            if i + 1 < len && bytes[i] == b'~' && matches!(bytes[i + 1], b'/' | b'\\') {
+                i = consume_path_token(input, i);
+                out.push_str("[host path]");
+                continue;
+            }
+            // 3. Unix absolute path: `/segment/...` or known FS root `/usr`, `/Users`, etc.
+            if bytes[i] == b'/' && i + 1 < len {
+                let next = bytes[i + 1];
+                if next.is_ascii_alphanumeric() || matches!(next, b'.' | b'_' | b'-') {
+                    let end = consume_path_token(input, i);
+                    let token = &input[i..end];
+                    let has_nested_slash = token[1..].contains('/');
+                    let known_root = matches!(
+                        token.split('/').nth(1),
+                        Some(
+                            "bin"
+                                | "sbin"
+                                | "usr"
+                                | "opt"
+                                | "var"
+                                | "tmp"
+                                | "etc"
+                                | "home"
+                                | "root"
+                                | "Users"
+                                | "Applications"
+                                | "Library"
+                                | "System"
+                                | "Volumes"
+                                | "private"
+                                | "nix"
+                        )
+                    );
+                    if has_nested_slash || known_root {
+                        i = end;
+                        out.push_str("[host path]");
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn consume_path_token(input: &str, start: usize) -> usize {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    while i < len {
+        let ch = input[i..].chars().next().unwrap();
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';' | '，' | '。' | '）'
+            )
+        {
+            break;
+        }
+        // Stop before trailing punctuation like `: ` (e.g. `path/to/bin: exit 1`).
+        if ch == ':' && i > start + 1 {
+            let next_i = i + 1;
+            if next_i >= len || bytes[next_i].is_ascii_whitespace() {
+                break;
+            }
+        }
+        i += ch.len_utf8();
+    }
+    i
 }
 
 /// Session workspace Git worktree summary.
@@ -1040,6 +1379,9 @@ pub struct AcpRegistryEntry {
     pub installed_version: Option<String>,
     #[serde(default)]
     pub update_available: bool,
+    /// True when the underlying local CLI (e.g. `codex` for `codex-acp`) is detected on `PATH`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_cli_detected: bool,
 }
 
 /// Real-time host notification stream reduced by `pigcode-client`.

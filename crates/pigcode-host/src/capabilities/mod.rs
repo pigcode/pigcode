@@ -2,6 +2,7 @@
 //! runtime config files, HTTP/HTTPS client helper, JSONC parser, and MCP / Skills / ACP Registry
 //! managers.
 
+pub mod accounts;
 pub mod acp_registry;
 pub mod mcp;
 pub mod skills;
@@ -36,6 +37,10 @@ use crate::config::{
 use crate::crypto::{CryptoError, MasterKey};
 use crate::transport::ensure_rustls_ring_provider;
 
+pub use accounts::{
+    AccountChangedCallback, AccountError, AccountManager, AccountScanRoots, KEY_AGENT_ACCOUNTS,
+    ResolvedAccountContext,
+};
 pub use acp_registry::{
     AcpRegistryError, AcpRegistryManager, InstalledRegistryAgent, InstalledRegistryInfo,
     extract_installed_registry_info,

@@ -187,6 +187,7 @@ pub(crate) async fn handle_thread_draft_options(
         registry
             .list()
             .into_iter()
+            .filter(|adapter| adapter.id() != crate::agents::acp::ACP_ADAPTER_ID)
             .map(|adapter| AgentInstanceConfig::new(adapter.id(), adapter.id()))
             .collect()
     } else {
@@ -231,7 +232,13 @@ pub(crate) async fn handle_thread_draft_options(
             let default_model_id = cfg
                 .default_model_id
                 .clone()
-                .or_else(|| models.first().map(|m| m.id.clone()));
+                .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("default"))
+                .or_else(|| {
+                    models
+                        .iter()
+                        .find(|m| !m.id.eq_ignore_ascii_case("default"))
+                        .map(|m| m.id.clone())
+                });
 
             // `build_instance_option` intentionally omits `binary_path`, `auth`, `reason`, and `config_summary`.
             instances.push(
@@ -251,8 +258,22 @@ pub(crate) async fn handle_thread_draft_options(
                 agent_id: cfg.agent_id.clone(),
                 display_name: cfg.display_name.unwrap_or(cfg.agent_id),
                 available: false,
+                enabled: true,
+                origin: None,
+                version: None,
+                status_message: None,
+                auth_summary: None,
+                accent_color: None,
+                preset_id: None,
+                registry_id: None,
+                registry_version: None,
                 models: Vec::new(),
                 default_model_id: cfg.default_model_id,
+                custom_models: Vec::new(),
+                hidden_models: Vec::new(),
+                customized: false,
+                account_family: None,
+                account_binding: pigcode_protocol::AgentAccountBinding::FollowActive {},
                 supported_permission_modes: Vec::new(),
                 supports_plan_mode: false,
                 config_summary: None,

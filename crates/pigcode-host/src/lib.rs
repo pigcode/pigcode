@@ -41,8 +41,8 @@ use crate::agents::{
     SweepReport, sweep_orphaned_processes_with_grace,
 };
 use crate::capabilities::{
-    AcpRegistryManager, CapabilitySecretStore, McpManager, McpScanRoots, SkillScanRoots,
-    SkillsManager, cleanup_stale_runtime_files,
+    AccountManager, AccountScanRoots, AcpRegistryManager, CapabilitySecretStore, McpManager,
+    McpScanRoots, SkillScanRoots, SkillsManager, cleanup_stale_runtime_files,
 };
 use crate::config::{AdminSocketEndpoint, ConfigError};
 use crate::crypto::{AgentSecretStore, CryptoError, MasterKey};
@@ -150,6 +150,8 @@ pub struct HostStartOptions {
     pub skill_scan_roots_override: Option<SkillScanRoots>,
     /// Optional explicit ACP Registry catalog URL override (for mirrors and integration tests).
     pub acp_registry_url_override: Option<String>,
+    /// Optional explicit Account Pool native CLI roots override (for isolated integration tests).
+    pub account_scan_roots_override: Option<AccountScanRoots>,
 }
 
 impl fmt::Debug for HostStartOptions {
@@ -185,6 +187,7 @@ impl HostStartOptions {
             mcp_scan_roots_override: None,
             skill_scan_roots_override: None,
             acp_registry_url_override: None,
+            account_scan_roots_override: None,
         }
     }
 }
@@ -586,6 +589,17 @@ impl HostRuntime {
             master_key.clone(),
         );
         desktop_deps.acp_registry = acp_registry.clone();
+        if let Some(account_roots) = options.account_scan_roots_override {
+            desktop_deps.account_manager = AccountManager::with_scan_roots(
+                &config.profile_dir,
+                settings_store.clone(),
+                master_key.clone(),
+                desktop_deps.process_tree.clone(),
+                desktop_deps.effective_path.clone(),
+                account_roots,
+            );
+        }
+        let account_manager_for_sync = desktop_deps.account_manager.clone();
         let desktop_rpc = DesktopRpcDispatcher::new(desktop_deps);
 
         let instance_sync = InstanceSyncConfig {
@@ -597,6 +611,7 @@ impl HostRuntime {
             ),
             profile_dir: config.profile_dir.clone(),
             effective_path: Some(config.effective_path()),
+            account_manager: Some(account_manager_for_sync),
         };
         let initial_instances = load_mobile_agent_instances(&instance_sync);
         let mobile_cfg = MobileRpcConfig {

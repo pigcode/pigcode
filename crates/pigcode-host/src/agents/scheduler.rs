@@ -1750,11 +1750,20 @@ impl RunScheduler {
             (None, String::new())
         };
 
-        let capabilities_fingerprint = if claude_skills_fp.is_empty() {
-            mcp_fingerprint
-        } else {
-            format!("{mcp_fingerprint}|skills:{claude_skills_fp}")
-        };
+        let mut fp_parts = Vec::with_capacity(3);
+        fp_parts.push(mcp_fingerprint);
+        if !claude_skills_fp.is_empty() {
+            fp_parts.push(format!("skills:{claude_skills_fp}"));
+        }
+        if let Some(acct_fp) = job
+            .launch_config
+            .account_fingerprint
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            fp_parts.push(format!("acct:{acct_fp}"));
+        }
+        let capabilities_fingerprint = fp_parts.join("|");
 
         loop {
             if job.cancel.is_cancelled() {

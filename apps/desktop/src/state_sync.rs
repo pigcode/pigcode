@@ -10,19 +10,23 @@ use std::time::{Duration, Instant};
 
 use pigcode_client::{HostChannel, ThreadTimeline};
 use pigcode_protocol::methods::{
+    AccountRenameParams, AccountSignInStartParams, AccountUpsertApiGatewayParams,
     AcpRegistryInstallParams, AcpRegistryUninstallParams, AgentProbeParams, McpImportParams,
     McpToggleParams, McpUpsertParams, SkillDeleteParams, SkillImportParams, SkillToggleParams,
     SkillUpsertParams,
 };
 use pigcode_protocol::pairing::DesktopPairPayload;
 use pigcode_protocol::{
-    AcpAuthMethodSummary, AcpProbeCapabilities, AcpProbeResult, AgentConfigSummary,
-    AgentInstanceOption, ApprovalDecision as ProtoApprovalDecision, CapabilityChangeKind,
-    CheckpointId, CheckpointPhase as ProtoCheckpointPhase, DESKTOP_MAX_IMAGE_BYTES, DeviceRole,
-    HostEvent, HostId, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
-    McpToolSummary, McpTransport, PermissionMode, ProjectId, QuestionAnswer, RunId, SkillDetail,
-    SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEventPayload, ThreadId, ThreadStatus,
-    WorktreeId, WorktreeStatus,
+    AccountAuthState, AccountFamily, AccountFamilyState, AccountSignInPhase,
+    AccountSignInStatusResult, AcpAuthMethodSummary, AcpProbeCapabilities, AcpProbeResult,
+    AgentAccountBinding, AgentAccountKind, AgentAccountSummary, AgentConfigSummary,
+    AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
+    ApprovalDecision as ProtoApprovalDecision, CapabilityChangeKind, CheckpointId,
+    CheckpointPhase as ProtoCheckpointPhase, DESKTOP_MAX_IMAGE_BYTES, DeviceRole, HostEvent,
+    HostId, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource, McpToolSummary,
+    McpTransport, PermissionMode, ProjectId, QuestionAnswer, RunId, SkillDetail, SkillRef,
+    SkillScope, SkillSource, SkillSummary, SystemDefaultAccountSummary, ThreadEventPayload,
+    ThreadId, ThreadStatus, WorktreeId, WorktreeStatus,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
@@ -34,13 +38,15 @@ use crate::host_bridge::{
     build_agent_configure_payload, format_relative_timestamp,
 };
 use crate::state::{
-    ActivePairingState, AgentConfigItem, AgentModelItem, AppearanceFontSizeField,
+    AccountPoolUiState, ActivePairingState, AddAgentTab, AgentConfigItem, AgentDetailDraft,
+    AgentModelItem, AgentPaneSelection, ApiGatewayDraft, AppearanceFontSizeField,
     AppearanceHexField, CheckpointItem, CheckpointPhase, CustomAcpDraft, DesktopState, HomeView,
     HostUiMeta, ImageLightboxState, LocalPreviewProbeStatus, McpEditorDraft, McpImportDraft,
-    McpModal, McpTransportChoice, OptimisticUserMessage, PrimaryNav, ProjectUiItem,
-    RemoteHostDialog, RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow,
-    SettingsSection, SkillEditorDraft, SkillImportDraft, ThreadDisplay, TurnCheckpointDiff,
-    WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind, schedule_label_for_mins,
+    McpModal, McpTransportChoice, NewClaudeInstanceDraft, NewInstanceKind, OptimisticUserMessage,
+    PrimaryNav, ProjectUiItem, RemoteHostDialog, RemotePairingBanner, RenameAccountDraft,
+    SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow, SettingsSection, SkillEditorDraft,
+    SkillImportDraft, ThreadDisplay, TurnCheckpointDiff, WorkbenchDiffScope, WorkbenchTab,
+    WorkbenchTabKind, schedule_label_for_mins,
 };
 use crate::ui::theme::{
     AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
@@ -86,6 +92,15 @@ impl DesktopState {
         self.copied_feedback_expires_at = None;
         self.home_view = HomeView::NewThread;
         self.settings.agents.clear();
+        self.host_account_families.clear();
+        self.settings.account_pool = AccountPoolUiState::default();
+        self.settings.agent_detail = AgentDetailDraft::default();
+        self.settings.agent_pane_selection = AgentPaneSelection::Agent("claude".into());
+        self.settings.agent_binding_menu_open = false;
+        self.settings.new_claude_draft = NewClaudeInstanceDraft::default();
+        self.settings.pending_select_agent_id = None;
+        self.settings.pending_probe_agent_id = None;
+        self.settings.pending_confirm_delete_agent_id = None;
         self.settings.agent_probes.clear();
         self.settings.agent_probing_ids.clear();
         self.settings.acp_registry_entries.clear();
@@ -240,6 +255,7 @@ impl DesktopState {
                     slot.pairing_view = payload.pairing_view;
                     slot.devices = payload.devices;
                 }
+                self.apply_account_families_for_host(&host_id.0, payload.account_families);
                 if self.settings.active_host_id == host_id.0 {
                     self.settings.host_name_edit.replace_text(&host_name);
                 }
@@ -368,10 +384,14 @@ impl DesktopState {
                             }
                         }
                         CapabilityChangeKind::Agents => {
+                            self.send_bridge(BridgeCommand::AgentRefresh {
+                                host_id: host_id.clone(),
+                            });
+                            self.send_bridge(BridgeCommand::AccountList {
+                                host_id: host_id.clone(),
+                                family: None,
+                            });
                             if self.settings.active_host_id == host_id.0 {
-                                self.send_bridge(BridgeCommand::AgentRefresh {
-                                    host_id: host_id.clone(),
-                                });
                                 self.refresh_acp_registry(false);
                             }
                         }
@@ -579,6 +599,148 @@ impl DesktopState {
                 self.store.set_host_agents(&host_id, instances, None);
                 self.sync_from_store();
                 self.ensure_selected_agent_valid();
+                if self.settings.active_host_id == host_id.0
+                    && let Some(probe_id) = self.settings.pending_probe_agent_id.take()
+                    && self.settings.agents.iter().any(|a| a.id == probe_id)
+                {
+                    self.probe_agent_instance(&probe_id);
+                }
+            }
+            BridgeEvent::AgentConfigured {
+                host_id,
+                instance,
+                select_after_save,
+            } => {
+                let inst = *instance;
+                let inst_id = inst.id.clone();
+                if let Some(slot) = self.store.host_slot_mut(&host_id) {
+                    if let Some(existing) = slot.agents.iter_mut().find(|a| a.id == inst_id) {
+                        *existing = inst;
+                    } else {
+                        slot.agents.push(inst);
+                    }
+                }
+                if self.settings.active_host_id == host_id.0 && select_after_save {
+                    self.settings.pending_select_agent_id = Some(inst_id);
+                }
+                self.sync_from_store();
+                self.ensure_selected_agent_valid();
+            }
+            BridgeEvent::AccountListLoaded { host_id, result } => match result {
+                Ok(families) => {
+                    self.apply_account_families_for_host(&host_id.0, families);
+                    if self.settings.active_host_id == host_id.0 {
+                        self.settings.account_pool.loading = false;
+                        self.settings.account_pool.error = None;
+                    }
+                }
+                Err(err) => {
+                    if self.settings.active_host_id == host_id.0 {
+                        self.settings.account_pool.loading = false;
+                        self.settings.account_pool.error = Some(format!("加载账号池失败：{err}"));
+                    }
+                }
+            },
+            BridgeEvent::AccountFamilyUpdated {
+                host_id,
+                family_state,
+                toast,
+            } => {
+                let family_state = *family_state;
+                let fam = family_state.family;
+                self.host_account_families
+                    .entry(host_id.0.clone())
+                    .or_default()
+                    .insert(fam, family_state.clone());
+                if self.settings.active_host_id == host_id.0 {
+                    self.settings
+                        .account_pool
+                        .families
+                        .insert(fam, family_state);
+                    self.settings.account_pool.error = None;
+                    if self.settings.account_pool.api_gateway_draft.open
+                        && self.settings.account_pool.api_gateway_draft.family == fam
+                    {
+                        self.settings.account_pool.api_gateway_draft.open = false;
+                        self.settings.account_pool.api_gateway_draft.error = None;
+                    }
+                    self.settings.account_pool.pending_delete_account_id = None;
+                    if let Some(msg) = toast {
+                        self.show_toast(msg);
+                    }
+                }
+            }
+            BridgeEvent::AccountSignInUpdated { host_id, result } => {
+                if self.settings.active_host_id == host_id.0 {
+                    match result {
+                        Ok(status) => {
+                            let status = *status;
+                            let phase = status.phase;
+                            let msg_opt = status.message.clone();
+                            let acct_label = status.account.as_ref().map(|a| a.label.clone());
+                            match phase {
+                                AccountSignInPhase::Succeeded => {
+                                    self.settings.account_pool.active_login = None;
+                                    let label = acct_label.unwrap_or_else(|| "新账号".into());
+                                    self.show_toast(format!("已登录并启用账号「{label}」"));
+                                }
+                                AccountSignInPhase::Failed => {
+                                    self.settings.account_pool.active_login = Some(status);
+                                    self.show_toast(format!(
+                                        "账号登录失败：{}",
+                                        msg_opt.as_deref().unwrap_or("请检查 CLI 与网络连接")
+                                    ));
+                                }
+                                AccountSignInPhase::Cancelled => {
+                                    self.settings.account_pool.active_login = None;
+                                }
+                                AccountSignInPhase::Starting
+                                | AccountSignInPhase::AwaitingBrowser => {
+                                    self.settings.account_pool.active_login = Some(status);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.settings.account_pool.error =
+                                Some(format!("启动或查询登录状态失败：{err}"));
+                            self.show_toast(format!("账号登录失败：{err}"));
+                        }
+                    }
+                }
+            }
+            BridgeEvent::AccountSignInCancelled {
+                host_id,
+                login_session_id,
+                cancelled,
+            } => {
+                if cancelled
+                    && self.settings.active_host_id == host_id.0
+                    && self
+                        .settings
+                        .account_pool
+                        .active_login
+                        .as_ref()
+                        .is_some_and(|l| l.login_session_id == login_session_id)
+                {
+                    self.settings.account_pool.active_login = None;
+                }
+            }
+            BridgeEvent::AccountRenamed { host_id, account } => {
+                let account = *account;
+                if let Some(host_fams) = self.host_account_families.get_mut(&host_id.0)
+                    && let Some(fam) = host_fams.get_mut(&account.family)
+                    && let Some(slot) = fam.accounts.iter_mut().find(|a| a.id == account.id)
+                {
+                    *slot = account.clone();
+                }
+                if self.settings.active_host_id == host_id.0 {
+                    if let Some(fam) = self.settings.account_pool.families.get_mut(&account.family)
+                        && let Some(slot) = fam.accounts.iter_mut().find(|a| a.id == account.id)
+                    {
+                        *slot = account;
+                    }
+                    self.settings.account_pool.rename_draft = None;
+                }
             }
             BridgeEvent::AgentProbed {
                 host_id,
@@ -646,11 +808,15 @@ impl DesktopState {
                 if self.settings.active_host_id == host_id.0 {
                     match result {
                         Ok(installed) => {
+                            let installed = *installed;
+                            let new_id = installed.instance.id.clone();
                             let name = installed.instance.display_name.clone();
                             self.settings
                                 .agent_probes
-                                .insert(installed.instance.id.clone(), installed.probe);
-                            self.show_toast(format!("已安装并探测「{name}」"));
+                                .insert(new_id.clone(), installed.probe);
+                            self.settings.pending_select_agent_id = Some(new_id.clone());
+                            self.settings.pending_probe_agent_id = Some(new_id);
+                            self.show_toast(format!("已安装「{name}」，正在刷新探测…"));
                         }
                         Err(err) => {
                             self.show_toast(format!("安装「{registry_id}」失败：{err}"));
@@ -1055,6 +1221,13 @@ impl DesktopState {
             self.settings
                 .host_name_edit
                 .replace_text(&self.hosts[0].name);
+            if self.live_mode {
+                self.settings.account_pool.families = self
+                    .host_account_families
+                    .get(&self.settings.active_host_id)
+                    .cloned()
+                    .unwrap_or_default();
+            }
         }
 
         // 2. Projects (local host projects first, then remote projects by name).
@@ -1157,28 +1330,61 @@ impl DesktopState {
         // 4. Sync Settings (agents, devices, relay view) for `settings.active_host_id`.
         let settings_hid = HostId(self.settings.active_host_id.clone());
         if let Some(slot) = self.store.host_slot(&settings_hid).cloned() {
-            let prev_selected_id = self
-                .settings
-                .agents
-                .get(self.settings.selected_agent_idx)
-                .map(|a| a.id.clone());
+            let prev_selected_id = match &self.settings.agent_pane_selection {
+                AgentPaneSelection::Agent(id) => Some(id.clone()),
+                _ => self
+                    .settings
+                    .agents
+                    .get(self.settings.selected_agent_idx)
+                    .map(|a| a.id.clone()),
+            };
             self.settings.agents = slot
                 .agents
                 .iter()
                 .map(agent_option_to_config_item)
                 .collect();
-            let chosen_idx = prev_selected_id
+
+            let pending_id = self
+                .settings
+                .pending_select_agent_id
                 .as_deref()
-                .and_then(|id| self.settings.agents.iter().position(|a| a.id == id))
-                .or_else(|| {
-                    slot.default_instance_id
-                        .as_deref()
-                        .and_then(|id| self.settings.agents.iter().position(|a| a.id == id))
-                })
-                .or_else(|| self.settings.agents.iter().position(|a| a.installed))
-                .unwrap_or(0);
-            self.settings.selected_agent_idx =
-                chosen_idx.min(self.settings.agents.len().saturating_sub(1));
+                .filter(|id| self.settings.agents.iter().any(|a| a.id == *id))
+                .map(ToOwned::to_owned);
+            if let Some(target_id) = pending_id {
+                self.settings.pending_select_agent_id = None;
+                self.settings.agent_pane_selection = AgentPaneSelection::Agent(target_id.clone());
+                if let Some(pos) = self.settings.agents.iter().position(|a| a.id == target_id) {
+                    self.settings.selected_agent_idx = pos;
+                }
+                self.sync_agent_detail_from_item(&target_id, true);
+            } else {
+                let chosen_idx = prev_selected_id
+                    .as_deref()
+                    .and_then(|id| self.settings.agents.iter().position(|a| a.id == id))
+                    .or_else(|| {
+                        slot.default_instance_id
+                            .as_deref()
+                            .and_then(|id| self.settings.agents.iter().position(|a| a.id == id))
+                    })
+                    .or_else(|| self.settings.agents.iter().position(|a| a.installed))
+                    .unwrap_or(0);
+                self.settings.selected_agent_idx =
+                    chosen_idx.min(self.settings.agents.len().saturating_sub(1));
+
+                if let AgentPaneSelection::Agent(cur_id) = &self.settings.agent_pane_selection {
+                    if self.settings.agents.iter().any(|a| &a.id == cur_id) {
+                        let cid = cur_id.clone();
+                        self.sync_agent_detail_from_item(&cid, false);
+                    } else if let Some(first) =
+                        self.settings.agents.get(self.settings.selected_agent_idx)
+                    {
+                        let fid = first.id.clone();
+                        self.settings.agent_pane_selection = AgentPaneSelection::Agent(fid.clone());
+                        self.sync_agent_detail_from_item(&fid, true);
+                    }
+                }
+            }
+
             if let Some(sel) = self.settings.agents.get(self.settings.selected_agent_idx)
                 && self.settings.agent_binary_edit.text.is_empty()
             {
@@ -1285,24 +1491,36 @@ impl DesktopState {
         let chosen = self
             .selected_instance_id
             .as_deref()
-            .and_then(|id| slot.agents.iter().find(|a| a.id == id))
+            .and_then(|id| slot.agents.iter().find(|a| a.id == id && a.enabled))
             .or_else(|| {
                 slot.default_instance_id
                     .as_deref()
-                    .and_then(|id| slot.agents.iter().find(|a| a.id == id))
+                    .and_then(|id| slot.agents.iter().find(|a| a.id == id && a.enabled))
             })
-            .or_else(|| slot.agents.iter().find(|a| a.available))
+            .or_else(|| slot.agents.iter().find(|a| a.enabled && a.available))
+            .or_else(|| slot.agents.iter().find(|a| a.enabled))
             .or_else(|| slot.agents.first())
             .cloned();
 
         if let Some(inst) = chosen {
+            let is_visible_model = |mid: &str| !inst.hidden_models.iter().any(|h| h == mid);
             let model_id = self
                 .selected_model_id
                 .as_deref()
-                .filter(|mid| inst.models.iter().any(|m| m.id == *mid))
+                .filter(|mid| is_visible_model(mid) && inst.models.iter().any(|m| m.id == *mid))
                 .map(ToOwned::to_owned)
-                .or_else(|| inst.default_model_id.clone())
-                .or_else(|| inst.models.first().map(|m| m.id.clone()));
+                .or_else(|| {
+                    inst.default_model_id
+                        .as_deref()
+                        .filter(|mid| is_visible_model(mid))
+                        .map(ToOwned::to_owned)
+                })
+                .or_else(|| {
+                    inst.models
+                        .iter()
+                        .find(|m| is_visible_model(&m.id))
+                        .map(|m| m.id.clone())
+                });
             self.selected_instance_id = Some(inst.id.clone());
             self.selected_model_id = model_id.clone();
             self.selected_agent_label = format_agent_chip_label(&inst, model_id.as_deref());
@@ -1601,6 +1819,54 @@ impl DesktopState {
             .map_or(&[], |s| s.agents.as_slice())
     }
 
+    /// Returns only enabled (`enabled == true`) Agent instances for the Model Picker and Composer
+    /// selection rail (RFC 06 §4.2).
+    #[must_use]
+    pub fn enabled_composer_agent_options(&self) -> Vec<AgentInstanceOption> {
+        self.composer_agent_options()
+            .iter()
+            .filter(|a| a.enabled)
+            .cloned()
+            .collect()
+    }
+
+    /// Resolves a concise active/bound account label for `inst` on the active Composer host when
+    /// a non-system-default account is in effect (returns `None` when using System Default or when
+    /// no account family applies). Reads strictly from the Composer host's isolated Account Pool
+    /// cache so switching hosts in Settings never bleeds into the Composer / Model Picker.
+    #[must_use]
+    pub fn resolve_effective_account_label(&self, inst: &AgentInstanceOption) -> Option<String> {
+        let family = inst.account_family?;
+        let composer_hid = self.active_composer_host_id();
+        let host_families = self
+            .host_account_families
+            .get(&composer_hid)
+            .or_else(|| (!self.live_mode).then_some(&self.settings.account_pool.families));
+        match &inst.account_binding {
+            AgentAccountBinding::Pinned { account_id } => {
+                if let Some(fam) = host_families.and_then(|fams| fams.get(&family))
+                    && let Some(acct) = fam.accounts.iter().find(|a| a.id == *account_id)
+                {
+                    return Some(acct.label.clone());
+                }
+                inst.auth_summary
+                    .as_deref()
+                    .and_then(|s| s.split(" · ").last())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains("系统默认"))
+                    .map(ToOwned::to_owned)
+            }
+            AgentAccountBinding::FollowActive {} => {
+                let fam = host_families?.get(&family)?;
+                let active_id = fam.active_account_id.as_deref()?;
+                fam.accounts
+                    .iter()
+                    .find(|a| a.id == active_id)
+                    .map(|a| a.label.clone())
+            }
+        }
+    }
+
     /// Selects an Agent instance (and optional model) in the Composer and closes the picker.
     #[allow(dead_code)]
     pub fn select_composer_agent(&mut self, instance_id: &str, model_id: Option<String>) {
@@ -1635,7 +1901,8 @@ impl DesktopState {
         let opts = self.composer_agent_options();
         self.selected_instance_id
             .as_deref()
-            .and_then(|id| opts.iter().find(|a| a.id == id))
+            .and_then(|id| opts.iter().find(|a| a.id == id && a.enabled))
+            .or_else(|| opts.iter().find(|a| a.enabled))
             .or_else(|| opts.first())
     }
 
@@ -3290,105 +3557,9 @@ impl DesktopState {
             agent_id: "acp".into(),
             display_name: Some(display_name.to_owned()),
             config,
+            silent: false,
+            select_after_save: true,
         });
-    }
-
-    pub fn save_selected_agent_config(&mut self, add_custom_model: Option<String>) {
-        let Some(agent) = self
-            .settings
-            .agents
-            .get_mut(self.settings.selected_agent_idx)
-        else {
-            return;
-        };
-        if let Some(model_id) = add_custom_model {
-            let trimmed = model_id.trim().to_owned();
-            if !trimmed.is_empty() && !agent.models.iter().any(|m| m.id == trimmed) {
-                agent.models.push(AgentModelItem {
-                    id: trimmed.clone(),
-                    display_name: trimmed,
-                    is_default: false,
-                    enabled: true,
-                });
-            }
-        }
-        if !self.live_mode {
-            return;
-        }
-        let instance_id = Some(agent.id.clone());
-        let agent_id = agent.agent_id.clone();
-        let display_name = Some(agent.name.clone());
-        let default_model_id = agent
-            .models
-            .iter()
-            .find(|m| m.is_default)
-            .map(|m| m.id.clone())
-            .or_else(|| agent.default_model_id.clone());
-        let custom_models: Vec<String> = agent
-            .models
-            .iter()
-            .filter(|m| m.enabled)
-            .map(|m| m.id.clone())
-            .collect();
-        let existing_summary = agent.config_summary.clone();
-        let bin = self.settings.agent_binary_edit.text.trim().to_owned();
-        let effective_bin = if !bin.is_empty() {
-            Some(bin.as_str())
-        } else {
-            existing_summary
-                .as_ref()
-                .and_then(|s| s.command.as_deref())
-                .filter(|s| !s.trim().is_empty())
-        };
-        let key = self.settings.agent_api_key_edit.text.trim().to_owned();
-        let mut config = build_agent_configure_payload(
-            effective_bin,
-            default_model_id.as_deref(),
-            (!key.is_empty()).then_some(key.as_str()),
-            None,
-            &custom_models,
-        );
-        if let (Some(summary), Some(obj)) = (existing_summary, config.as_object_mut()) {
-            if !summary.args.is_empty() {
-                obj.insert("launchArgs".into(), serde_json::json!(summary.args));
-            }
-            if !summary.env.is_empty() {
-                obj.insert("env".into(), serde_json::json!(summary.env));
-            }
-            if let Some(auth_id) = summary
-                .auth_method_id
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
-                obj.insert("authMethodId".into(), serde_json::json!(auth_id));
-            }
-            if summary.live_only {
-                obj.insert("liveOnly".into(), serde_json::json!(true));
-            }
-        }
-        self.settings.agent_api_key_edit.replace_text("");
-        let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::AgentConfigure {
-            host_id,
-            instance_id,
-            agent_id,
-            display_name,
-            config,
-        });
-    }
-
-    pub fn set_selected_agent_default_model(&mut self, model_id: &str) {
-        if let Some(agent) = self
-            .settings
-            .agents
-            .get_mut(self.settings.selected_agent_idx)
-        {
-            for m in &mut agent.models {
-                m.is_default = m.id == model_id;
-            }
-            agent.default_model_id = Some(model_id.to_owned());
-        }
-        self.save_selected_agent_config(None);
     }
 
     pub fn save_host_name(&mut self) {
@@ -3677,6 +3848,8 @@ impl DesktopState {
             .iter()
             .map(|(k, v)| (k.clone(), format!("{v:?}")))
             .collect();
+        let mut favorite_models: Vec<String> = self.favorite_models.iter().cloned().collect();
+        favorite_models.sort();
         self.send_bridge(BridgeCommand::SaveUiPrefs(Box::new(DesktopUiPrefs {
             theme_mode: Some(format!("{:?}", self.theme_mode)),
             accent: Some(format!("{:?}", self.accent)),
@@ -3687,6 +3860,7 @@ impl DesktopState {
             host_colors,
             appearance: Some(self.appearance.clone()),
             thread_details_open: Some(self.thread_details_open),
+            favorite_models,
         })));
     }
 
@@ -3720,6 +3894,9 @@ impl DesktopState {
         }
         if let Some(details_open) = prefs.thread_details_open {
             self.thread_details_open = details_open;
+        }
+        if !prefs.favorite_models.is_empty() {
+            self.favorite_models = prefs.favorite_models.into_iter().collect();
         }
         let mut migrated_defaults = false;
         if let Some(mut appearance) = prefs.appearance {
@@ -4204,13 +4381,28 @@ impl DesktopState {
             self.settings.mcp_discovered_files.clear();
             self.settings.skills.clear();
             self.settings.acp_registry_entries.clear();
+            self.settings.account_pool = AccountPoolUiState::default();
+            self.settings.account_pool.families = self
+                .host_account_families
+                .get(&self.settings.active_host_id)
+                .cloned()
+                .unwrap_or_default();
+            self.settings.agent_detail = AgentDetailDraft::default();
+            self.settings.agent_binding_menu_open = false;
+            self.settings.pending_confirm_delete_agent_id = None;
             self.refresh_settings_mcp();
             self.refresh_settings_skills();
             self.refresh_acp_registry(false);
+            self.refresh_account_pool();
             let target_host = self.settings_target_host_id();
             self.send_bridge(BridgeCommand::AgentRefresh {
                 host_id: target_host,
             });
+        } else if let Some(cached) = self
+            .host_account_families
+            .get(&self.settings.active_host_id)
+        {
+            self.settings.account_pool.families = cached.clone();
         }
     }
 
@@ -4223,11 +4415,17 @@ impl DesktopState {
         match section {
             SettingsSection::Mcp => self.refresh_settings_mcp(),
             SettingsSection::Skills => self.refresh_settings_skills(),
-            SettingsSection::Agents
+            SettingsSection::Agents => {
                 if self.settings.acp_registry_entries.is_empty()
-                    && !self.settings.acp_registry_loading =>
-            {
-                self.refresh_acp_registry(false);
+                    && !self.settings.acp_registry_loading
+                {
+                    self.refresh_acp_registry(false);
+                }
+                if self.settings.account_pool.families.is_empty()
+                    && !self.settings.account_pool.loading
+                {
+                    self.refresh_account_pool();
+                }
             }
             _ => {}
         }
@@ -5260,8 +5458,12 @@ impl DesktopState {
             .push(SecretKvRow::new(1, "", "", false, false));
         draft.next_env_id = 2;
         self.settings.custom_acp = draft;
+        self.settings.agent_pane_selection = AgentPaneSelection::AddAgent;
+        self.settings.add_agent_tab = AddAgentTab::NewOrCustom;
+        self.settings.new_instance_kind = NewInstanceKind::CustomAcp;
     }
 
+    #[cfg(test)]
     pub fn open_custom_acp_edit(&mut self, instance_id: &str) {
         let Some(agent) = self.settings.agents.iter().find(|a| a.id == instance_id) else {
             return;
@@ -5544,6 +5746,27 @@ impl DesktopState {
                 name: display_name.clone(),
                 installed: true,
                 enabled: true,
+                origin: Some(AgentInstanceOrigin::Custom),
+                version: None,
+                status_message: Some("自定义 ACP".into()),
+                auth_summary: None,
+                accent_color: existing.and_then(|e| e.accent_color.clone()),
+                preset_id: existing.and_then(|e| e.preset_id.clone()),
+                registry_id: existing.and_then(|e| e.registry_id.clone()),
+                registry_version: existing.and_then(|e| e.registry_version.clone()),
+                custom_models: existing
+                    .map(|e| e.custom_models.clone())
+                    .unwrap_or_default(),
+                hidden_models: existing
+                    .map(|e| e.hidden_models.clone())
+                    .unwrap_or_default(),
+                customized: true,
+                account_family: existing.and_then(|e| e.account_family),
+                account_binding: existing
+                    .map(|e| e.account_binding.clone())
+                    .unwrap_or_default(),
+                resolved_binary_path: existing.and_then(|e| e.resolved_binary_path.clone()),
+                has_api_key: false,
                 install_hint: None,
                 binary_path: cmd.clone(),
                 config_dir: "~/.pigcode/agents".into(),
@@ -5552,10 +5775,13 @@ impl DesktopState {
                 config_summary: Some(AgentConfigSummary {
                     command: Some(cmd),
                     args,
+                    config_dir: None,
                     env,
                     secret_env_keys,
+                    has_api_key: false,
                     auth_method_id,
                     live_only: self.settings.custom_acp.live_only,
+                    resolved_binary_path: None,
                 }),
             };
             if let Some(slot) = self.settings.agents.iter_mut().find(|a| a.id == id) {
@@ -5564,9 +5790,11 @@ impl DesktopState {
                 self.settings.agents.push(item);
             }
             if let Some(probe) = self.settings.custom_acp.probe_result.clone() {
-                self.settings.agent_probes.insert(id, probe);
+                self.settings.agent_probes.insert(id.clone(), probe);
             }
             self.settings.custom_acp.open = false;
+            self.sync_sample_agent_to_store(&id);
+            self.select_agent_pane(AgentPaneSelection::Agent(id));
             self.show_toast(format!("已保存自定义 ACP「{display_name}」"));
             return;
         }
@@ -5578,11 +5806,42 @@ impl DesktopState {
             agent_id: "acp".into(),
             display_name: Some(display_name),
             config,
+            silent: false,
+            select_after_save: true,
         });
     }
 
     pub fn probe_agent_instance(&mut self, instance_id: &str) {
         if !self.live_mode {
+            let agent = self.settings.agents.iter().find(|a| a.id == instance_id);
+            let is_claude = agent.is_some_and(|a| a.agent_id == "claude");
+            let name = agent.map_or_else(|| instance_id.to_owned(), |a| a.name.clone());
+            let version = agent.and_then(|a| a.version.clone());
+            self.settings.agent_probes.insert(
+                instance_id.to_owned(),
+                AcpProbeResult {
+                    ok: true,
+                    latency_ms: if is_claude { 96 } else { 134 },
+                    protocol_version: Some(if is_claude {
+                        "claude-stream-json".into()
+                    } else {
+                        "1".into()
+                    }),
+                    agent_name: Some(name),
+                    agent_version: version,
+                    capabilities: AcpProbeCapabilities {
+                        load_session: true,
+                        resume_session: true,
+                        mcp_http: true,
+                        mcp_sse: is_claude,
+                        image_prompt: true,
+                    },
+                    auth_methods: Vec::new(),
+                    error: None,
+                    stderr_tail: None,
+                    probed_at_ms: 1_764_750_000_000,
+                },
+            );
             self.show_toast(format!("演示模式下「{instance_id}」探测通过"));
             return;
         }
@@ -5598,28 +5857,6 @@ impl DesktopState {
                 draft_config: None,
             },
             is_draft: false,
-        });
-    }
-
-    pub fn delete_agent_instance(&mut self, instance_id: &str, remove_registry_files: bool) {
-        if matches!(instance_id, "claude" | "claude-default") {
-            self.show_toast("内置默认 Agent 不可删除");
-            return;
-        }
-        if !self.live_mode {
-            self.settings.agents.retain(|a| a.id != instance_id);
-            self.settings.agent_probes.remove(instance_id);
-            if self.settings.selected_agent_idx >= self.settings.agents.len() {
-                self.settings.selected_agent_idx = self.settings.agents.len().saturating_sub(1);
-            }
-            self.show_toast(format!("已删除 Agent「{instance_id}」"));
-            return;
-        }
-        let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::AgentDelete {
-            host_id,
-            instance_id: instance_id.to_owned(),
-            remove_registry_files,
         });
     }
 
@@ -5694,6 +5931,1623 @@ impl DesktopState {
             },
         });
     }
+
+    // ---- RFC 06: Account Pool & Master-Detail Agent Management actions ----
+
+    /// Updates the per-host Account Pool cache for `host_id` and mirrors it into the Settings
+    /// Account Pool view when `host_id` is the currently active Settings host.
+    pub fn apply_account_families_for_host(
+        &mut self,
+        host_id: &str,
+        families: Vec<AccountFamilyState>,
+    ) {
+        let mut map = BTreeMap::new();
+        for fam in families {
+            map.insert(fam.family, fam);
+        }
+        if self.settings.active_host_id == host_id {
+            self.settings.account_pool.families = map.clone();
+        }
+        self.host_account_families.insert(host_id.to_owned(), map);
+    }
+
+    pub fn refresh_account_pool(&mut self) {
+        if !self.live_mode {
+            return;
+        }
+        self.settings.account_pool.loading = true;
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AccountList {
+            host_id,
+            family: None,
+        });
+    }
+
+    /// Switches the active right-pane mode inside Settings -> Agent Master-Detail layout.
+    pub fn select_agent_pane(&mut self, selection: AgentPaneSelection) {
+        self.settings.agent_binding_menu_open = false;
+        self.settings.new_claude_draft.account_menu_open = false;
+        self.settings.pending_confirm_delete_agent_id = None;
+        self.settings.account_pool.rename_draft = None;
+        self.settings.account_pool.pending_delete_account_id = None;
+        match &selection {
+            AgentPaneSelection::AccountPool(fam) => {
+                if self.settings.account_pool.api_gateway_draft.open
+                    && self.settings.account_pool.api_gateway_draft.family != *fam
+                {
+                    self.settings.account_pool.api_gateway_draft.open = false;
+                }
+                if self.live_mode && self.settings.account_pool.families.is_empty() {
+                    self.refresh_account_pool();
+                }
+            }
+            AgentPaneSelection::Agent(id) => {
+                if let Some(pos) = self.settings.agents.iter().position(|a| a.id == *id) {
+                    self.settings.selected_agent_idx = pos;
+                }
+                self.sync_agent_detail_from_item(id, true);
+            }
+            AgentPaneSelection::AddAgent => {
+                if self.live_mode
+                    && self.settings.acp_registry_entries.is_empty()
+                    && !self.settings.acp_registry_loading
+                {
+                    self.refresh_acp_registry(false);
+                }
+            }
+        }
+        self.settings.agent_pane_selection = selection;
+    }
+
+    /// Populates `settings.agent_detail` losslessly from the selected `AgentConfigItem`.
+    /// When `force == false`, skips overwriting if the draft already belongs to `instance_id` and
+    /// currently has unsaved user edits.
+    pub fn sync_agent_detail_from_item(&mut self, instance_id: &str, force: bool) {
+        if !force
+            && self.settings.agent_detail.instance_id == instance_id
+            && self.is_agent_detail_dirty()
+        {
+            return;
+        }
+        let Some(agent) = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == instance_id)
+            .cloned()
+        else {
+            return;
+        };
+        let summary = agent.config_summary.clone();
+        let command = summary
+            .as_ref()
+            .and_then(|s| s.command.clone())
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| agent.binary_path.clone());
+        let args = summary
+            .as_ref()
+            .map(|s| join_cli_args(&s.args))
+            .unwrap_or_default();
+        let config_dir = summary
+            .as_ref()
+            .and_then(|s| s.config_dir.clone())
+            .unwrap_or_default();
+        let auth_method = summary
+            .as_ref()
+            .and_then(|s| s.auth_method_id.clone())
+            .unwrap_or_default();
+        let live_only = summary.as_ref().is_some_and(|s| s.live_only);
+
+        let keep_advanced = self.settings.agent_detail.instance_id == instance_id
+            && self.settings.agent_detail.advanced_open;
+        let mut draft = AgentDetailDraft {
+            instance_id: agent.id.clone(),
+            display_name_edit: rune::TextEdit::new(&agent.name),
+            command_edit: rune::TextEdit::new(&command),
+            args_edit: rune::TextEdit::new(&args),
+            config_dir_edit: rune::TextEdit::new(&config_dir),
+            auth_method_edit: rune::TextEdit::new(&auth_method),
+            live_only,
+            advanced_open: keep_advanced
+                || !config_dir.is_empty()
+                || !auth_method.is_empty()
+                || live_only,
+            ..AgentDetailDraft::default()
+        };
+        let mut next_id = 1u64;
+        if let Some(summary) = summary {
+            for (k, v) in summary.env {
+                draft
+                    .env_rows
+                    .push(SecretKvRow::new(next_id, &k, &v, false, false));
+                next_id += 1;
+            }
+            for k in summary.secret_env_keys {
+                draft.original_secret_env_keys.push(k.clone());
+                draft
+                    .env_rows
+                    .push(SecretKvRow::new(next_id, &k, "", true, true));
+                next_id += 1;
+            }
+        }
+        if draft.env_rows.is_empty() {
+            draft
+                .env_rows
+                .push(SecretKvRow::new(next_id, "", "", false, false));
+            next_id += 1;
+        }
+        draft.next_env_id = next_id;
+        self.settings.agent_detail = draft;
+    }
+
+    /// Returns whether `settings.agent_detail` differs from the persisted `AgentConfigItem`.
+    #[must_use]
+    pub fn is_agent_detail_dirty(&self) -> bool {
+        let draft = &self.settings.agent_detail;
+        let Some(agent) = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == draft.instance_id)
+        else {
+            return false;
+        };
+        let summary = agent.config_summary.as_ref();
+        let orig_cmd = summary
+            .and_then(|s| s.command.as_deref())
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or(agent.binary_path.as_str());
+        let orig_args = summary.map(|s| join_cli_args(&s.args)).unwrap_or_default();
+        let orig_cfg_dir = summary.and_then(|s| s.config_dir.as_deref()).unwrap_or("");
+        let orig_auth = summary
+            .and_then(|s| s.auth_method_id.as_deref())
+            .unwrap_or("");
+        let orig_live_only = summary.is_some_and(|s| s.live_only);
+
+        if draft.display_name_edit.text.trim() != agent.name.trim()
+            || draft.command_edit.text.trim() != orig_cmd.trim()
+            || draft.args_edit.text.trim() != orig_args.trim()
+            || draft.config_dir_edit.text.trim() != orig_cfg_dir.trim()
+            || draft.auth_method_edit.text.trim() != orig_auth.trim()
+            || draft.live_only != orig_live_only
+        {
+            return true;
+        }
+
+        let mut plain_env = BTreeMap::new();
+        let mut kept_secrets = Vec::new();
+        for row in &draft.env_rows {
+            let k = row.key_edit.text.trim();
+            if k.is_empty() {
+                continue;
+            }
+            let v = row.value_edit.text.trim();
+            if row.is_secret {
+                if !v.is_empty() || row.clear_existing_secret {
+                    return true;
+                }
+                if row.has_existing_secret {
+                    kept_secrets.push(k.to_owned());
+                }
+            } else {
+                plain_env.insert(k.to_owned(), v.to_owned());
+            }
+        }
+        let orig_env = summary.map(|s| &s.env);
+        if orig_env.map_or(!plain_env.is_empty(), |e| *e != plain_env) {
+            return true;
+        }
+        kept_secrets.sort();
+        kept_secrets.dedup();
+        let mut orig_secrets = draft.original_secret_env_keys.clone();
+        orig_secrets.sort();
+        orig_secrets.dedup();
+        kept_secrets != orig_secrets
+    }
+
+    pub fn add_agent_detail_env_row(&mut self) {
+        let id = self.settings.agent_detail.next_env_id;
+        self.settings.agent_detail.next_env_id = id.saturating_add(1);
+        self.settings
+            .agent_detail
+            .env_rows
+            .push(SecretKvRow::new(id, "", "", false, false));
+    }
+
+    pub fn remove_agent_detail_env_row(&mut self, row_id: u64) {
+        self.settings
+            .agent_detail
+            .env_rows
+            .retain(|r| r.id != row_id);
+    }
+
+    pub fn toggle_agent_detail_env_secret(&mut self, row_id: u64) {
+        if let Some(row) = self
+            .settings
+            .agent_detail
+            .env_rows
+            .iter_mut()
+            .find(|r| r.id == row_id)
+        {
+            row.is_secret = !row.is_secret;
+        }
+    }
+
+    pub fn toggle_agent_detail_env_clear_secret(&mut self, row_id: u64) {
+        if let Some(row) = self
+            .settings
+            .agent_detail
+            .env_rows
+            .iter_mut()
+            .find(|r| r.id == row_id)
+        {
+            row.clear_existing_secret = !row.clear_existing_secret;
+            if row.clear_existing_secret {
+                row.value_edit.replace_text("");
+            }
+        }
+    }
+
+    /// Saves display name + launch command/args/configDir/env/secretEnv/ACP advanced options
+    /// losslessly via `agent.configure`.
+    pub fn save_agent_launch_config(&mut self) {
+        let instance_id = self.settings.agent_detail.instance_id.clone();
+        let Some(agent) = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == instance_id)
+            .cloned()
+        else {
+            return;
+        };
+        let display_name = self
+            .settings
+            .agent_detail
+            .display_name_edit
+            .text
+            .trim()
+            .to_owned();
+        if display_name.is_empty() {
+            self.settings.agent_detail.error = Some("显示名称不能为空".into());
+            return;
+        }
+        let command = self
+            .settings
+            .agent_detail
+            .command_edit
+            .text
+            .trim()
+            .to_owned();
+        if agent.agent_id == "acp" && command.is_empty() {
+            self.settings.agent_detail.error = Some("ACP Agent 启动命令不能为空".into());
+            return;
+        }
+        let args = split_cli_args(&self.settings.agent_detail.args_edit.text);
+        let config_dir = self
+            .settings
+            .agent_detail
+            .config_dir_edit
+            .text
+            .trim()
+            .to_owned();
+        let auth_method = self
+            .settings
+            .agent_detail
+            .auth_method_edit
+            .text
+            .trim()
+            .to_owned();
+        let live_only = self.settings.agent_detail.live_only;
+
+        let mut env_map = BTreeMap::new();
+        let mut secret_env_patch = serde_json::Map::new();
+        let mut kept_secret_keys = HashSet::new();
+        for row in &self.settings.agent_detail.env_rows {
+            let k = row.key_edit.text.trim();
+            if k.is_empty() {
+                continue;
+            }
+            let v = row.value_edit.text.trim();
+            if row.is_secret {
+                if !v.is_empty() {
+                    secret_env_patch.insert(k.to_owned(), serde_json::Value::String(v.to_owned()));
+                    kept_secret_keys.insert(k.to_owned());
+                } else if row.clear_existing_secret {
+                    secret_env_patch.insert(k.to_owned(), serde_json::Value::Null);
+                } else if row.has_existing_secret {
+                    kept_secret_keys.insert(k.to_owned());
+                }
+            } else {
+                env_map.insert(k.to_owned(), v.to_owned());
+            }
+        }
+        for orig_key in &self.settings.agent_detail.original_secret_env_keys {
+            if !kept_secret_keys.contains(orig_key) && !secret_env_patch.contains_key(orig_key) {
+                secret_env_patch.insert(orig_key.clone(), serde_json::Value::Null);
+            }
+        }
+
+        self.settings.agent_detail.error = None;
+
+        if !self.live_mode {
+            let mut next_secret_keys: Vec<String> = kept_secret_keys.into_iter().collect();
+            next_secret_keys.sort();
+            if let Some(slot) = self
+                .settings
+                .agents
+                .iter_mut()
+                .find(|a| a.id == instance_id)
+            {
+                slot.name = display_name.clone();
+                slot.binary_path = command.clone();
+                slot.customized = true;
+                if !config_dir.is_empty() {
+                    slot.config_dir = config_dir.clone();
+                }
+                slot.config_summary = Some(AgentConfigSummary {
+                    command: (!command.is_empty()).then_some(command),
+                    args,
+                    config_dir: (!config_dir.is_empty()).then_some(config_dir),
+                    env: env_map,
+                    secret_env_keys: next_secret_keys,
+                    has_api_key: slot.has_api_key,
+                    auth_method_id: (!auth_method.is_empty()).then_some(auth_method),
+                    live_only,
+                    resolved_binary_path: slot.resolved_binary_path.clone(),
+                });
+            }
+            self.sync_sample_agent_to_store(&instance_id);
+            self.sync_agent_detail_from_item(&instance_id, true);
+            self.show_toast(format!("已保存 Agent「{display_name}」配置"));
+            return;
+        }
+
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("displayName".into(), serde_json::json!(display_name));
+        cfg.insert(
+            "binaryPath".into(),
+            if command.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(command)
+            },
+        );
+        cfg.insert("launchArgs".into(), serde_json::json!(args));
+        cfg.insert(
+            "configDir".into(),
+            if config_dir.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(config_dir)
+            },
+        );
+        cfg.insert("env".into(), serde_json::json!(env_map));
+        if !secret_env_patch.is_empty() {
+            cfg.insert(
+                "secretEnv".into(),
+                serde_json::Value::Object(secret_env_patch),
+            );
+        }
+        if agent.agent_id == "acp" {
+            cfg.insert(
+                "authMethodId".into(),
+                if auth_method.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(auth_method)
+                },
+            );
+            cfg.insert("liveOnly".into(), serde_json::json!(live_only));
+        }
+
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(instance_id),
+            agent_id: agent.agent_id,
+            display_name: Some(display_name),
+            config: serde_json::Value::Object(cfg),
+            silent: false,
+            select_after_save: false,
+        });
+    }
+
+    /// Immediately persists `enabled` toggle via partial `agent.configure` patch.
+    pub fn toggle_agent_enabled(&mut self, instance_id: &str) {
+        let Some((agent_id, next_enabled)) = self
+            .settings
+            .agents
+            .iter_mut()
+            .find(|a| a.id == instance_id)
+            .map(|a| {
+                a.enabled = !a.enabled;
+                a.customized = true;
+                (a.agent_id.clone(), a.enabled)
+            })
+        else {
+            return;
+        };
+        if !self.live_mode {
+            self.sync_sample_agent_to_store(instance_id);
+            self.ensure_selected_agent_valid();
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(instance_id.to_owned()),
+            agent_id,
+            display_name: None,
+            config: serde_json::json!({ "enabled": next_enabled }),
+            silent: true,
+            select_after_save: false,
+        });
+    }
+
+    /// Immediately persists `accountBinding` via partial `agent.configure` patch.
+    pub fn set_agent_account_binding(&mut self, instance_id: &str, binding: AgentAccountBinding) {
+        self.settings.agent_binding_menu_open = false;
+        let Some((agent_id, family)) = self
+            .settings
+            .agents
+            .iter_mut()
+            .find(|a| a.id == instance_id)
+            .map(|a| {
+                a.account_binding = binding.clone();
+                a.customized = true;
+                (a.agent_id.clone(), a.account_family)
+            })
+        else {
+            return;
+        };
+        if !self.live_mode {
+            let summary =
+                family.and_then(|fam| self.describe_account_binding_summary(fam, &binding));
+            if let Some(a) = self
+                .settings
+                .agents
+                .iter_mut()
+                .find(|a| a.id == instance_id)
+            {
+                a.auth_summary = summary;
+            }
+            self.sync_sample_agent_to_store(instance_id);
+            self.show_toast("已更新 Agent 账号绑定");
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(instance_id.to_owned()),
+            agent_id,
+            display_name: None,
+            config: serde_json::json!({ "accountBinding": binding }),
+            silent: false,
+            select_after_save: false,
+        });
+    }
+
+    /// Immediately persists `accentColor` (`Some("#RRGGBB")` or `None` to clear).
+    pub fn set_agent_accent_color(&mut self, instance_id: &str, color: Option<String>) {
+        let normalized = color.map(|c| c.to_ascii_uppercase());
+        let Some(agent_id) = self
+            .settings
+            .agents
+            .iter_mut()
+            .find(|a| a.id == instance_id)
+            .map(|a| {
+                a.accent_color = normalized.clone();
+                a.customized = true;
+                a.agent_id.clone()
+            })
+        else {
+            return;
+        };
+        if !self.live_mode {
+            self.sync_sample_agent_to_store(instance_id);
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        let val = match normalized {
+            Some(hex) => serde_json::Value::String(hex),
+            None => serde_json::Value::Null,
+        };
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(instance_id.to_owned()),
+            agent_id,
+            display_name: None,
+            config: serde_json::json!({ "accentColor": val }),
+            silent: true,
+            select_after_save: false,
+        });
+    }
+
+    /// Immediately persists `defaultModelId` via partial `agent.configure` patch (never writing literal `"default"`).
+    pub fn set_agent_default_model(&mut self, instance_id: &str, model_id: Option<String>) {
+        let cleaned = model_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
+        let Some(agent_id) = self
+            .settings
+            .agents
+            .iter_mut()
+            .find(|a| a.id == instance_id)
+            .map(|a| {
+                a.default_model_id = cleaned.clone();
+                for m in &mut a.models {
+                    m.is_default = cleaned.as_deref() == Some(m.id.as_str());
+                }
+                a.customized = true;
+                a.agent_id.clone()
+            })
+        else {
+            return;
+        };
+        if !self.live_mode {
+            self.sync_sample_agent_to_store(instance_id);
+            self.ensure_selected_agent_valid();
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        let val = match cleaned {
+            Some(mid) => serde_json::Value::String(mid),
+            None => serde_json::Value::Null,
+        };
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(instance_id.to_owned()),
+            agent_id,
+            display_name: None,
+            config: serde_json::json!({ "defaultModelId": val }),
+            silent: true,
+            select_after_save: false,
+        });
+    }
+
+    /// Immediately toggles a model ID in `hiddenModels` and syncs to Model Picker.
+    pub fn toggle_agent_hidden_model(&mut self, instance_id: &str, model_id: &str) {
+        let Some((agent_id, hidden_models)) = self
+            .settings
+            .agents
+            .iter_mut()
+            .find(|a| a.id == instance_id)
+            .map(|a| {
+                if let Some(pos) = a.hidden_models.iter().position(|h| h == model_id) {
+                    a.hidden_models.remove(pos);
+                } else {
+                    a.hidden_models.push(model_id.to_owned());
+                }
+                for m in &mut a.models {
+                    m.enabled = !a.hidden_models.iter().any(|h| h == &m.id);
+                }
+                a.customized = true;
+                (a.agent_id.clone(), a.hidden_models.clone())
+            })
+        else {
+            return;
+        };
+        if !self.live_mode {
+            self.sync_sample_agent_to_store(instance_id);
+            self.ensure_selected_agent_valid();
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(instance_id.to_owned()),
+            agent_id,
+            display_name: None,
+            config: serde_json::json!({ "hiddenModels": hidden_models }),
+            silent: true,
+            select_after_save: false,
+        });
+    }
+
+    /// Immediately adds a custom model ID to `customModels` on `instance_id`.
+    pub fn add_agent_custom_model(&mut self, instance_id: &str, raw_model_id: String) {
+        let model_id = raw_model_id.trim().to_owned();
+        if model_id.is_empty() || model_id.eq_ignore_ascii_case("default") {
+            self.show_toast("请输入有效的模型 ID");
+            return;
+        }
+        let Some((agent_id, custom_models)) = self
+            .settings
+            .agents
+            .iter_mut()
+            .find(|a| a.id == instance_id)
+            .map(|a| {
+                if !a.custom_models.iter().any(|m| m == &model_id) {
+                    a.custom_models.push(model_id.clone());
+                }
+                if !a.models.iter().any(|m| m.id == model_id) {
+                    a.models.push(AgentModelItem {
+                        id: model_id.clone(),
+                        display_name: model_id.clone(),
+                        is_default: false,
+                        enabled: true,
+                        is_custom: true,
+                        context_window: None,
+                    });
+                }
+                a.customized = true;
+                (a.agent_id.clone(), a.custom_models.clone())
+            })
+        else {
+            return;
+        };
+        self.settings.agent_detail.new_model_edit.replace_text("");
+        if !self.live_mode {
+            self.sync_sample_agent_to_store(instance_id);
+            self.show_toast(format!("已添加自定义模型「{model_id}」"));
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(instance_id.to_owned()),
+            agent_id,
+            display_name: None,
+            config: serde_json::json!({ "customModels": custom_models }),
+            silent: false,
+            select_after_save: false,
+        });
+    }
+
+    /// Immediately removes a user-added custom model ID from `customModels` on `instance_id`.
+    pub fn remove_agent_custom_model(&mut self, instance_id: &str, model_id: &str) {
+        let Some((agent_id, custom_models, hidden_models, reset_default)) = self
+            .settings
+            .agents
+            .iter_mut()
+            .find(|a| a.id == instance_id)
+            .map(|a| {
+                a.custom_models.retain(|m| m != model_id);
+                a.hidden_models.retain(|m| m != model_id);
+                a.models.retain(|m| !(m.id == model_id && m.is_custom));
+                let reset_default = a.default_model_id.as_deref() == Some(model_id);
+                if reset_default {
+                    a.default_model_id = None;
+                    for m in &mut a.models {
+                        m.is_default = false;
+                    }
+                }
+                a.customized = true;
+                (
+                    a.agent_id.clone(),
+                    a.custom_models.clone(),
+                    a.hidden_models.clone(),
+                    reset_default,
+                )
+            })
+        else {
+            return;
+        };
+        if !self.live_mode {
+            self.sync_sample_agent_to_store(instance_id);
+            self.ensure_selected_agent_valid();
+            return;
+        }
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("customModels".into(), serde_json::json!(custom_models));
+        cfg.insert("hiddenModels".into(), serde_json::json!(hidden_models));
+        if reset_default {
+            cfg.insert("defaultModelId".into(), serde_json::Value::Null);
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(instance_id.to_owned()),
+            agent_id,
+            display_name: None,
+            config: serde_json::Value::Object(cfg),
+            silent: true,
+            select_after_save: false,
+        });
+    }
+
+    /// Resets a customized built-in `claude` instance back to clean defaults, or deletes/uninstalls
+    /// any non-builtin instance via `agent.delete`.
+    pub fn reset_or_delete_agent(&mut self, instance_id: &str, remove_registry_files: bool) {
+        self.settings.pending_confirm_delete_agent_id = None;
+        let is_builtin = matches!(instance_id, "claude" | "claude-default");
+        if is_builtin {
+            let customized = self
+                .settings
+                .agents
+                .iter()
+                .find(|a| a.id == instance_id)
+                .is_some_and(|a| a.customized);
+            if !customized {
+                self.show_toast("内置默认 Claude 已处于默认配置");
+                return;
+            }
+        }
+        if !self.live_mode {
+            if is_builtin {
+                if let Some(a) = self
+                    .settings
+                    .agents
+                    .iter_mut()
+                    .find(|a| a.id == instance_id)
+                {
+                    a.name = "Claude Code".into();
+                    a.enabled = true;
+                    a.accent_color = None;
+                    a.account_binding = AgentAccountBinding::FollowActive {};
+                    a.custom_models.clear();
+                    a.hidden_models.clear();
+                    a.models.retain(|m| !m.is_custom);
+                    for m in &mut a.models {
+                        m.enabled = true;
+                    }
+                    a.customized = false;
+                }
+                self.sync_sample_agent_to_store(instance_id);
+                self.sync_agent_detail_from_item(instance_id, true);
+                self.show_toast("已恢复内置 Claude 默认配置");
+            } else {
+                self.settings.agents.retain(|a| a.id != instance_id);
+                self.settings.agent_probes.remove(instance_id);
+                let host_id = HostId(self.settings.active_host_id.clone());
+                if let Some(slot) = self.store.host_slot_mut(&host_id) {
+                    slot.agents.retain(|a| a.id != instance_id);
+                }
+                if let Some(first) = self.settings.agents.first().map(|a| a.id.clone()) {
+                    self.select_agent_pane(AgentPaneSelection::Agent(first));
+                } else {
+                    self.select_agent_pane(AgentPaneSelection::AddAgent);
+                }
+                self.ensure_selected_agent_valid();
+                self.show_toast(if remove_registry_files {
+                    format!("已卸载 Agent「{instance_id}」")
+                } else {
+                    format!("已删除 Agent「{instance_id}」")
+                });
+            }
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentDelete {
+            host_id,
+            instance_id: instance_id.to_owned(),
+            remove_registry_files,
+        });
+    }
+
+    // ---- Account Pool interactive actions ----
+
+    pub fn select_account(&mut self, family: AccountFamily, account_id: Option<String>) {
+        self.settings.account_pool.pending_delete_account_id = None;
+        if !self.live_mode {
+            let label = if let Some(fam) = self.settings.account_pool.families.get_mut(&family) {
+                fam.active_account_id = account_id.clone();
+                account_id
+                    .as_deref()
+                    .and_then(|aid| {
+                        fam.accounts
+                            .iter()
+                            .find(|a| a.id == aid)
+                            .map(|a| a.label.clone())
+                    })
+                    .unwrap_or_else(|| "系统默认".into())
+            } else {
+                "系统默认".into()
+            };
+            self.host_account_families.insert(
+                self.settings.active_host_id.clone(),
+                self.settings.account_pool.families.clone(),
+            );
+            self.refresh_sample_agents_account_summaries(family);
+            self.show_toast(format!("已切换默认账号为「{label}」"));
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AccountSelect {
+            host_id,
+            family,
+            account_id,
+        });
+    }
+
+    pub fn start_account_sign_in(
+        &mut self,
+        family: AccountFamily,
+        account_id: Option<String>,
+        label: Option<String>,
+    ) {
+        self.settings.account_pool.error = None;
+        if !self.live_mode {
+            let demo_url = match family {
+                AccountFamily::Claude => "https://claude.ai/oauth/authorize?client_id=pigcode-demo",
+                AccountFamily::Codex => {
+                    "https://auth.openai.com/oauth/authorize?client_id=pigcode-demo"
+                }
+            };
+            self.settings.account_pool.active_login = Some(AccountSignInStatusResult {
+                login_session_id: format!("demo-login-{}", account_family_slug(family)),
+                family,
+                account_id: account_id
+                    .unwrap_or_else(|| format!("acct-{}-new", account_family_slug(family))),
+                phase: AccountSignInPhase::AwaitingBrowser,
+                auth_url: Some(demo_url.into()),
+                user_code: Some("PIGC-8421".into()),
+                message: Some("请在浏览器中完成授权，授权完成后会自动同步回账号池".into()),
+                account: None,
+            });
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AccountSignInStart {
+            host_id,
+            params: AccountSignInStartParams {
+                family,
+                account_id,
+                label,
+            },
+        });
+    }
+
+    pub fn cancel_account_sign_in(&mut self) {
+        let Some(active) = self.settings.account_pool.active_login.clone() else {
+            return;
+        };
+        if !matches!(
+            active.phase,
+            AccountSignInPhase::Starting | AccountSignInPhase::AwaitingBrowser
+        ) {
+            self.settings.account_pool.active_login = None;
+            return;
+        }
+        if !self.live_mode {
+            self.settings.account_pool.active_login = None;
+            self.show_toast("已取消登录");
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AccountSignInCancel {
+            host_id,
+            login_session_id: active.login_session_id,
+        });
+    }
+
+    pub fn poll_account_sign_in_status_now(&mut self) {
+        let Some(active) = self.settings.account_pool.active_login.clone() else {
+            return;
+        };
+        if !self.live_mode {
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AccountSignInStatus {
+            host_id,
+            login_session_id: active.login_session_id,
+        });
+    }
+
+    pub fn open_api_gateway_create(&mut self, family: AccountFamily) {
+        let mut draft = ApiGatewayDraft {
+            open: true,
+            family,
+            editing_account_id: None,
+            has_existing_api_key: false,
+            ..ApiGatewayDraft::default()
+        };
+        let default_preset = match family {
+            AccountFamily::Claude => "glm",
+            AccountFamily::Codex => "openai",
+        };
+        apply_gateway_preset_to_draft(&mut draft, default_preset);
+        self.settings.account_pool.api_gateway_draft = draft;
+    }
+
+    pub fn open_api_gateway_edit(&mut self, family: AccountFamily, account_id: &str) {
+        let Some(acct) = self
+            .settings
+            .account_pool
+            .families
+            .get(&family)
+            .and_then(|f| f.accounts.iter().find(|a| a.id == account_id))
+            .cloned()
+        else {
+            return;
+        };
+        let sonnet = acct
+            .model_overrides
+            .get("ANTHROPIC_DEFAULT_SONNET_MODEL")
+            .cloned()
+            .unwrap_or_default();
+        let opus = acct
+            .model_overrides
+            .get("ANTHROPIC_DEFAULT_OPUS_MODEL")
+            .cloned()
+            .unwrap_or_default();
+        let haiku = acct
+            .model_overrides
+            .get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+            .cloned()
+            .unwrap_or_default();
+        let has_overrides = !sonnet.is_empty() || !opus.is_empty() || !haiku.is_empty();
+        let default_env = match family {
+            AccountFamily::Claude => "ANTHROPIC_AUTH_TOKEN",
+            AccountFamily::Codex => "OPENAI_API_KEY",
+        };
+        self.settings.account_pool.api_gateway_draft = ApiGatewayDraft {
+            open: true,
+            family,
+            editing_account_id: Some(acct.id),
+            has_existing_api_key: acct.has_api_key,
+            provider_preset: acct.provider_preset.unwrap_or_else(|| "custom".into()),
+            label_edit: rune::TextEdit::new(&acct.label),
+            base_url_edit: rune::TextEdit::new(acct.base_url.as_deref().unwrap_or("")),
+            api_key_edit: rune::TextEdit::new(""),
+            auth_env_var_edit: rune::TextEdit::new(
+                acct.auth_env_var.as_deref().unwrap_or(default_env),
+            ),
+            sonnet_model_edit: rune::TextEdit::new(&sonnet),
+            opus_model_edit: rune::TextEdit::new(&opus),
+            haiku_model_edit: rune::TextEdit::new(&haiku),
+            advanced_models_open: has_overrides,
+            error: None,
+        };
+    }
+
+    pub fn close_api_gateway_editor(&mut self) {
+        self.settings.account_pool.api_gateway_draft.open = false;
+        self.settings.account_pool.api_gateway_draft.error = None;
+    }
+
+    pub fn apply_api_gateway_preset(&mut self, preset_id: &str) {
+        apply_gateway_preset_to_draft(&mut self.settings.account_pool.api_gateway_draft, preset_id);
+    }
+
+    pub fn save_api_gateway_account(&mut self) {
+        let draft = &self.settings.account_pool.api_gateway_draft;
+        let family = draft.family;
+        let editing_id = draft.editing_account_id.clone();
+        let label = draft.label_edit.text.trim().to_owned();
+        let base_url = draft.base_url_edit.text.trim().to_owned();
+        let api_key_raw = draft.api_key_edit.text.trim().to_owned();
+        let auth_env_var = draft.auth_env_var_edit.text.trim().to_owned();
+        let preset = draft.provider_preset.clone();
+        let has_existing_key = draft.has_existing_api_key;
+
+        if label.is_empty() {
+            self.settings.account_pool.api_gateway_draft.error = Some("请填写供应商名称".into());
+            return;
+        }
+        if base_url.is_empty()
+            || (!base_url.starts_with("https://") && !base_url.starts_with("http://"))
+        {
+            self.settings.account_pool.api_gateway_draft.error =
+                Some("请填写有效的 Base URL（以 https:// 开头）".into());
+            return;
+        }
+        if editing_id.is_none() && api_key_raw.is_empty() {
+            self.settings.account_pool.api_gateway_draft.error = Some("请填写 API Key".into());
+            return;
+        }
+        if editing_id.is_some() && !has_existing_key && api_key_raw.is_empty() {
+            self.settings.account_pool.api_gateway_draft.error = Some("请填写 API Key".into());
+            return;
+        }
+
+        let mut model_overrides = BTreeMap::new();
+        if family == AccountFamily::Claude {
+            let sonnet = draft.sonnet_model_edit.text.trim();
+            let opus = draft.opus_model_edit.text.trim();
+            let haiku = draft.haiku_model_edit.text.trim();
+            if !sonnet.is_empty() {
+                model_overrides.insert("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), sonnet.to_owned());
+            }
+            if !opus.is_empty() {
+                model_overrides.insert("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), opus.to_owned());
+            }
+            if !haiku.is_empty() {
+                model_overrides.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), haiku.to_owned());
+            }
+        }
+
+        let api_key = (!api_key_raw.is_empty()).then_some(api_key_raw);
+        let auth_env_var_opt = (!auth_env_var.is_empty()).then_some(auth_env_var);
+        let preset_opt = (!preset.is_empty() && preset != "custom").then_some(preset);
+        self.settings.account_pool.api_gateway_draft.error = None;
+
+        if !self.live_mode {
+            let id = editing_id.clone().unwrap_or_else(|| {
+                format!(
+                    "acct-{}-{}",
+                    account_family_slug(family),
+                    derive_skill_slug(&label)
+                )
+            });
+            let acct = AgentAccountSummary {
+                id: id.clone(),
+                family,
+                kind: AgentAccountKind::ApiGateway,
+                label: label.clone(),
+                auth_state: AccountAuthState::Configured,
+                email: None,
+                plan: None,
+                provider_preset: preset_opt,
+                base_url: Some(base_url),
+                auth_env_var: auth_env_var_opt,
+                has_api_key: api_key.is_some() || has_existing_key,
+                model_overrides,
+                detail: Some("API 兼容供应商".into()),
+                created_at_ms: 1_764_750_000_000,
+                updated_at_ms: Some(1_764_750_000_000),
+            };
+            let entry = self
+                .settings
+                .account_pool
+                .families
+                .entry(family)
+                .or_insert_with(|| empty_account_family_state(family));
+            if let Some(slot) = entry.accounts.iter_mut().find(|a| a.id == id) {
+                *slot = acct;
+            } else {
+                entry.accounts.push(acct);
+            }
+            self.settings.account_pool.api_gateway_draft.open = false;
+            self.settings
+                .account_pool
+                .api_gateway_draft
+                .api_key_edit
+                .replace_text("");
+            self.host_account_families.insert(
+                self.settings.active_host_id.clone(),
+                self.settings.account_pool.families.clone(),
+            );
+            self.refresh_sample_agents_account_summaries(family);
+            self.show_toast(format!("已保存 API 供应商「{label}」"));
+            return;
+        }
+
+        let host_id = self.settings_target_host_id();
+        self.settings
+            .account_pool
+            .api_gateway_draft
+            .api_key_edit
+            .replace_text("");
+        self.send_bridge(BridgeCommand::AccountUpsertApiGateway {
+            host_id,
+            params: Box::new(AccountUpsertApiGatewayParams {
+                family,
+                account_id: editing_id,
+                label,
+                provider_preset: preset_opt,
+                base_url: Some(base_url),
+                api_key,
+                auth_env_var: auth_env_var_opt,
+                model_overrides,
+            }),
+        });
+    }
+
+    pub fn start_rename_account(&mut self, account_id: &str, current_label: &str) {
+        self.settings.account_pool.pending_delete_account_id = None;
+        self.settings.account_pool.rename_draft = Some(RenameAccountDraft {
+            account_id: account_id.to_owned(),
+            label_edit: rune::TextEdit::new(current_label),
+        });
+    }
+
+    pub fn cancel_rename_account(&mut self) {
+        self.settings.account_pool.rename_draft = None;
+    }
+
+    pub fn submit_rename_account(&mut self) {
+        let Some(draft) = self.settings.account_pool.rename_draft.as_ref() else {
+            return;
+        };
+        let account_id = draft.account_id.clone();
+        let label = draft.label_edit.text.trim().to_owned();
+        if label.is_empty() {
+            self.show_toast("账号名称不能为空");
+            return;
+        }
+        if !self.live_mode {
+            for fam in self.settings.account_pool.families.values_mut() {
+                if let Some(acct) = fam.accounts.iter_mut().find(|a| a.id == account_id) {
+                    acct.label = label.clone();
+                }
+            }
+            self.host_account_families.insert(
+                self.settings.active_host_id.clone(),
+                self.settings.account_pool.families.clone(),
+            );
+            self.settings.account_pool.rename_draft = None;
+            self.show_toast(format!("已重命名为「{label}」"));
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AccountRename {
+            host_id,
+            params: AccountRenameParams { account_id, label },
+        });
+    }
+
+    pub fn delete_account(&mut self, account_id: &str) {
+        self.settings.account_pool.pending_delete_account_id = None;
+        if !self.live_mode {
+            let mut affected_family = None;
+            for (fam_key, fam) in &mut self.settings.account_pool.families {
+                let before = fam.accounts.len();
+                fam.accounts.retain(|a| a.id != account_id);
+                if fam.accounts.len() < before {
+                    affected_family = Some(*fam_key);
+                    if fam.active_account_id.as_deref() == Some(account_id) {
+                        fam.active_account_id = None;
+                    }
+                }
+            }
+            for agent in &mut self.settings.agents {
+                if matches!(
+                    &agent.account_binding,
+                    AgentAccountBinding::Pinned { account_id: aid } if aid == account_id
+                ) {
+                    agent.account_binding = AgentAccountBinding::FollowActive {};
+                }
+            }
+            self.host_account_families.insert(
+                self.settings.active_host_id.clone(),
+                self.settings.account_pool.families.clone(),
+            );
+            if let Some(fam) = affected_family {
+                self.refresh_sample_agents_account_summaries(fam);
+            }
+            self.show_toast("已删除账号");
+            return;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AccountDelete {
+            host_id,
+            account_id: account_id.to_owned(),
+        });
+    }
+
+    // ---- `+ 添加 Agent` -> New Claude Code Instance actions ----
+
+    pub fn add_new_claude_env_row(&mut self) {
+        let id = self.settings.new_claude_draft.next_env_id;
+        self.settings.new_claude_draft.next_env_id = id.saturating_add(1);
+        self.settings
+            .new_claude_draft
+            .env_rows
+            .push(SecretKvRow::new(id, "", "", false, false));
+    }
+
+    pub fn remove_new_claude_env_row(&mut self, row_id: u64) {
+        self.settings
+            .new_claude_draft
+            .env_rows
+            .retain(|r| r.id != row_id);
+    }
+
+    pub fn toggle_new_claude_env_secret(&mut self, row_id: u64) {
+        if let Some(row) = self
+            .settings
+            .new_claude_draft
+            .env_rows
+            .iter_mut()
+            .find(|r| r.id == row_id)
+        {
+            row.is_secret = !row.is_secret;
+        }
+    }
+
+    pub fn save_new_claude_instance(&mut self) {
+        let display_name = self
+            .settings
+            .new_claude_draft
+            .display_name_edit
+            .text
+            .trim()
+            .to_owned();
+        if display_name.is_empty() {
+            self.settings.new_claude_draft.error =
+                Some("请填写实例显示名称（如 Claude · GLM）".into());
+            return;
+        }
+        let binary_path = self
+            .settings
+            .new_claude_draft
+            .binary_path_edit
+            .text
+            .trim()
+            .to_owned();
+        let config_dir = self
+            .settings
+            .new_claude_draft
+            .config_dir_edit
+            .text
+            .trim()
+            .to_owned();
+        let args = split_cli_args(&self.settings.new_claude_draft.args_edit.text);
+        let accent_color = self.settings.new_claude_draft.accent_color.clone();
+        let account_binding = self.settings.new_claude_draft.account_binding.clone();
+
+        let mut env_map = BTreeMap::new();
+        let mut secret_env_map = serde_json::Map::new();
+        let mut secret_keys = Vec::new();
+        for row in &self.settings.new_claude_draft.env_rows {
+            let k = row.key_edit.text.trim();
+            if k.is_empty() {
+                continue;
+            }
+            let v = row.value_edit.text.trim();
+            if row.is_secret {
+                if !v.is_empty() {
+                    secret_env_map.insert(k.to_owned(), serde_json::Value::String(v.to_owned()));
+                    secret_keys.push(k.to_owned());
+                }
+            } else {
+                env_map.insert(k.to_owned(), v.to_owned());
+            }
+        }
+        self.settings.new_claude_draft.error = None;
+
+        if !self.live_mode {
+            let slug = derive_skill_slug(&display_name);
+            let id = format!(
+                "claude-{}",
+                if slug.is_empty() {
+                    format!("{}", self.settings.agents.len() + 1)
+                } else {
+                    slug
+                }
+            );
+            let auth_summary =
+                self.describe_account_binding_summary(AccountFamily::Claude, &account_binding);
+            let item = AgentConfigItem {
+                id: id.clone(),
+                agent_id: "claude".into(),
+                name: display_name.clone(),
+                installed: true,
+                enabled: true,
+                origin: Some(AgentInstanceOrigin::Custom),
+                version: Some("2.1.76".into()),
+                status_message: Some("就绪".into()),
+                auth_summary,
+                accent_color,
+                preset_id: None,
+                registry_id: None,
+                registry_version: None,
+                custom_models: Vec::new(),
+                hidden_models: Vec::new(),
+                customized: true,
+                account_family: Some(AccountFamily::Claude),
+                account_binding,
+                resolved_binary_path: Some("/usr/local/bin/claude".into()),
+                has_api_key: false,
+                install_hint: None,
+                binary_path: binary_path.clone(),
+                config_dir: if config_dir.is_empty() {
+                    "~/.claude".into()
+                } else {
+                    config_dir.clone()
+                },
+                default_model_id: Some("claude-sonnet-4-5".into()),
+                models: vec![
+                    AgentModelItem {
+                        id: "claude-sonnet-4-5".into(),
+                        display_name: "Claude Sonnet 4.5".into(),
+                        is_default: true,
+                        enabled: true,
+                        is_custom: false,
+                        context_window: Some(200),
+                    },
+                    AgentModelItem {
+                        id: "claude-opus-4-1".into(),
+                        display_name: "Claude Opus 4.1".into(),
+                        is_default: false,
+                        enabled: true,
+                        is_custom: false,
+                        context_window: Some(200),
+                    },
+                ],
+                config_summary: Some(AgentConfigSummary {
+                    command: (!binary_path.is_empty()).then_some(binary_path),
+                    args,
+                    config_dir: (!config_dir.is_empty()).then_some(config_dir),
+                    env: env_map,
+                    secret_env_keys: secret_keys,
+                    has_api_key: false,
+                    auth_method_id: None,
+                    live_only: false,
+                    resolved_binary_path: Some("/usr/local/bin/claude".into()),
+                }),
+            };
+            self.settings.agents.push(item);
+            self.settings.new_claude_draft = NewClaudeInstanceDraft::default();
+            self.sync_sample_agent_to_store(&id);
+            self.select_agent_pane(AgentPaneSelection::Agent(id));
+            self.show_toast(format!("已创建实例「{display_name}」"));
+            return;
+        }
+
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("displayName".into(), serde_json::json!(display_name));
+        cfg.insert("enabled".into(), serde_json::json!(true));
+        cfg.insert("accountBinding".into(), serde_json::json!(account_binding));
+        if let Some(color) = accent_color {
+            cfg.insert("accentColor".into(), serde_json::json!(color));
+        }
+        if !binary_path.is_empty() {
+            cfg.insert("binaryPath".into(), serde_json::json!(binary_path));
+        }
+        if !config_dir.is_empty() {
+            cfg.insert("configDir".into(), serde_json::json!(config_dir));
+        }
+        if !args.is_empty() {
+            cfg.insert("launchArgs".into(), serde_json::json!(args));
+        }
+        if !env_map.is_empty() {
+            cfg.insert("env".into(), serde_json::json!(env_map));
+        }
+        if !secret_env_map.is_empty() {
+            cfg.insert(
+                "secretEnv".into(),
+                serde_json::Value::Object(secret_env_map),
+            );
+        }
+        self.settings.new_claude_draft = NewClaudeInstanceDraft::default();
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: None,
+            agent_id: "claude".into(),
+            display_name: Some(display_name),
+            config: serde_json::Value::Object(cfg),
+            silent: false,
+            select_after_save: true,
+        });
+    }
+
+    fn describe_account_binding_summary(
+        &self,
+        family: AccountFamily,
+        binding: &AgentAccountBinding,
+    ) -> Option<String> {
+        let fam = self.settings.account_pool.families.get(&family)?;
+        match binding {
+            AgentAccountBinding::Pinned { account_id } => {
+                fam.accounts.iter().find(|a| a.id == *account_id).map(|a| {
+                    let kind = match a.kind {
+                        AgentAccountKind::IsolatedOauth => "隔离登录",
+                        AgentAccountKind::ApiGateway => "API 供应商",
+                    };
+                    format!("{kind} · {}", a.label)
+                })
+            }
+            AgentAccountBinding::FollowActive {} => {
+                if let Some(active_id) = fam.active_account_id.as_deref()
+                    && let Some(acct) = fam.accounts.iter().find(|a| a.id == active_id)
+                {
+                    let kind = match acct.kind {
+                        AgentAccountKind::IsolatedOauth => "隔离登录",
+                        AgentAccountKind::ApiGateway => "API 供应商",
+                    };
+                    Some(format!("{kind} · {}", acct.label))
+                } else {
+                    let detail = fam.system_default.email.as_deref().unwrap_or("本机配置");
+                    Some(format!("系统默认 · {detail}"))
+                }
+            }
+        }
+    }
+
+    fn refresh_sample_agents_account_summaries(&mut self, family: AccountFamily) {
+        let updates: Vec<(String, Option<String>)> = self
+            .settings
+            .agents
+            .iter()
+            .filter(|a| a.account_family == Some(family))
+            .map(|a| {
+                (
+                    a.id.clone(),
+                    self.describe_account_binding_summary(family, &a.account_binding),
+                )
+            })
+            .collect();
+        for (id, summary) in updates {
+            if let Some(a) = self.settings.agents.iter_mut().find(|a| a.id == id) {
+                a.auth_summary = summary;
+            }
+            self.sync_sample_agent_to_store(&id);
+        }
+    }
+
+    /// Mirrors sample/demo mode Settings Agent mutations into `self.store` so the Composer Model
+    /// Picker stays 100% live-synced in headless tests and showcase snapshots.
+    fn sync_sample_agent_to_store(&mut self, instance_id: &str) {
+        if self.live_mode {
+            return;
+        }
+        let Some(cfg) = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == instance_id)
+            .cloned()
+        else {
+            return;
+        };
+        let opt = config_item_to_agent_option(&cfg);
+        let host_id = HostId(self.selected_host_id.clone());
+        if let Some(slot) = self.store.host_slot_mut(&host_id) {
+            if let Some(existing) = slot.agents.iter_mut().find(|a| a.id == instance_id) {
+                *existing = opt;
+            } else {
+                slot.agents.push(opt);
+            }
+        }
+    }
+}
+
+pub(crate) const fn account_family_slug(family: AccountFamily) -> &'static str {
+    match family {
+        AccountFamily::Claude => "claude",
+        AccountFamily::Codex => "codex",
+    }
+}
+
+fn empty_account_family_state(family: AccountFamily) -> AccountFamilyState {
+    let hint = match family {
+        AccountFamily::Claude => "~/.claude",
+        AccountFamily::Codex => "~/.codex",
+    };
+    AccountFamilyState {
+        family,
+        active_account_id: None,
+        system_default: SystemDefaultAccountSummary {
+            family,
+            available: false,
+            auth_state: AccountAuthState::Unknown,
+            email: None,
+            plan: None,
+            detail: None,
+            config_dir_hint: Some(hint.into()),
+        },
+        accounts: Vec::new(),
+    }
+}
+
+fn apply_gateway_preset_to_draft(draft: &mut ApiGatewayDraft, preset_id: &str) {
+    draft.provider_preset = preset_id.to_owned();
+    draft.error = None;
+    match (draft.family, preset_id) {
+        (AccountFamily::Claude, "glm") => {
+            if draft.editing_account_id.is_none() || draft.label_edit.text.trim().is_empty() {
+                draft.label_edit.replace_text("GLM Coding");
+            }
+            draft
+                .base_url_edit
+                .replace_text("https://open.bigmodel.cn/api/anthropic");
+            draft.auth_env_var_edit.replace_text("ANTHROPIC_AUTH_TOKEN");
+            draft.sonnet_model_edit.replace_text("glm-5");
+            draft.opus_model_edit.replace_text("glm-5");
+            draft.haiku_model_edit.replace_text("glm-4.5-air");
+            draft.advanced_models_open = true;
+        }
+        (AccountFamily::Claude, "minimax") => {
+            if draft.editing_account_id.is_none() || draft.label_edit.text.trim().is_empty() {
+                draft.label_edit.replace_text("MiniMax");
+            }
+            draft
+                .base_url_edit
+                .replace_text("https://api.minimaxi.com/anthropic");
+            draft.auth_env_var_edit.replace_text("ANTHROPIC_AUTH_TOKEN");
+            draft.sonnet_model_edit.replace_text("MiniMax-M2.5");
+            draft.opus_model_edit.replace_text("MiniMax-M2.5");
+            draft.haiku_model_edit.replace_text("MiniMax-M2.5");
+            draft.advanced_models_open = true;
+        }
+        (AccountFamily::Claude, "openrouter") => {
+            if draft.editing_account_id.is_none() || draft.label_edit.text.trim().is_empty() {
+                draft.label_edit.replace_text("OpenRouter");
+            }
+            draft
+                .base_url_edit
+                .replace_text("https://openrouter.ai/api");
+            draft.auth_env_var_edit.replace_text("ANTHROPIC_AUTH_TOKEN");
+            draft
+                .sonnet_model_edit
+                .replace_text("anthropic/claude-sonnet-4");
+            draft
+                .opus_model_edit
+                .replace_text("anthropic/claude-opus-4");
+            draft
+                .haiku_model_edit
+                .replace_text("anthropic/claude-haiku-4.5");
+            draft.advanced_models_open = true;
+        }
+        (AccountFamily::Claude, "anthropic") => {
+            if draft.editing_account_id.is_none() || draft.label_edit.text.trim().is_empty() {
+                draft.label_edit.replace_text("Anthropic API");
+            }
+            draft
+                .base_url_edit
+                .replace_text("https://api.anthropic.com");
+            draft.auth_env_var_edit.replace_text("ANTHROPIC_API_KEY");
+            draft.sonnet_model_edit.replace_text("");
+            draft.opus_model_edit.replace_text("");
+            draft.haiku_model_edit.replace_text("");
+            draft.advanced_models_open = false;
+        }
+        (AccountFamily::Claude, _) => {
+            if draft.editing_account_id.is_none() {
+                draft.label_edit.replace_text("");
+                draft.base_url_edit.replace_text("");
+            }
+            draft.auth_env_var_edit.replace_text("ANTHROPIC_AUTH_TOKEN");
+            draft.sonnet_model_edit.replace_text("");
+            draft.opus_model_edit.replace_text("");
+            draft.haiku_model_edit.replace_text("");
+        }
+        (AccountFamily::Codex, "openai") => {
+            if draft.editing_account_id.is_none() || draft.label_edit.text.trim().is_empty() {
+                draft.label_edit.replace_text("OpenAI API");
+            }
+            draft
+                .base_url_edit
+                .replace_text("https://api.openai.com/v1");
+            draft.auth_env_var_edit.replace_text("OPENAI_API_KEY");
+            draft.advanced_models_open = false;
+        }
+        (AccountFamily::Codex, _) => {
+            if draft.editing_account_id.is_none() {
+                draft.label_edit.replace_text("");
+                draft.base_url_edit.replace_text("");
+            }
+            draft.auth_env_var_edit.replace_text("OPENAI_API_KEY");
+            draft.advanced_models_open = false;
+        }
+    }
+}
+
+fn config_item_to_agent_option(item: &AgentConfigItem) -> AgentInstanceOption {
+    let all_perms = vec![
+        PermissionMode::FullAccess,
+        PermissionMode::AutoAcceptEdits,
+        PermissionMode::ApprovalRequired,
+        PermissionMode::Auto,
+    ];
+    AgentInstanceOption {
+        id: item.id.clone(),
+        agent_id: item.agent_id.clone(),
+        display_name: item.name.clone(),
+        available: item.installed,
+        enabled: item.enabled,
+        origin: item.origin,
+        version: item.version.clone(),
+        status_message: item.status_message.clone(),
+        auth_summary: item.auth_summary.clone(),
+        accent_color: item.accent_color.clone(),
+        preset_id: item.preset_id.clone(),
+        registry_id: item.registry_id.clone(),
+        registry_version: item.registry_version.clone(),
+        models: item
+            .models
+            .iter()
+            .map(|m| AgentModelOption {
+                id: m.id.clone(),
+                display_name: m.display_name.clone(),
+                context_window: m.context_window,
+            })
+            .collect(),
+        default_model_id: item.default_model_id.clone(),
+        custom_models: item.custom_models.clone(),
+        hidden_models: item.hidden_models.clone(),
+        supported_permission_modes: all_perms,
+        supports_plan_mode: item.agent_id == "claude" || item.id.contains("codex"),
+        customized: item.customized,
+        account_family: item.account_family,
+        account_binding: item.account_binding.clone(),
+        config_summary: item.config_summary.clone(),
+    }
 }
 
 fn split_cli_args(raw: &str) -> Vec<String> {
@@ -5766,41 +7620,81 @@ fn is_valid_skill_slug(slug: &str) -> bool {
 }
 
 fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
-    let default_id = opt.default_model_id.as_deref();
+    let default_id = opt
+        .default_model_id
+        .as_deref()
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
     let models = opt
         .models
         .iter()
-        .map(|m| AgentModelItem {
-            id: m.id.clone(),
-            display_name: m.display_name.clone(),
-            is_default: default_id == Some(m.id.as_str()),
-            enabled: true,
+        .filter(|m| !m.id.eq_ignore_ascii_case("default"))
+        .map(|m| {
+            let hidden = opt.hidden_models.iter().any(|h| h == &m.id);
+            let is_custom = opt.custom_models.iter().any(|c| c == &m.id);
+            AgentModelItem {
+                id: m.id.clone(),
+                display_name: m.display_name.clone(),
+                is_default: default_id == Some(m.id.as_str()),
+                enabled: !hidden,
+                is_custom,
+                context_window: m.context_window,
+            }
         })
         .collect();
-    let install_hint = (!opt.available).then(|| match opt.agent_id.as_str() {
-        "claude" => "未检测到 claude CLI：安装 Claude Code 并运行 claude auth login 登录".into(),
-        "acp" => "未检测到对应的 ACP 可执行文件：可在下方填写二进制路径或选择预设".into(),
-        _ => "未检测到该 Agent 可执行文件".into(),
+    let install_hint = (!opt.available).then(|| {
+        opt.status_message
+            .clone()
+            .unwrap_or_else(|| match opt.agent_id.as_str() {
+                "claude" => {
+                    "未检测到 claude CLI：安装 Claude Code 并在左侧 Claude 账号池登录".into()
+                }
+                "acp" => "未检测到对应的 ACP 可执行文件：可在下方填写二进制路径或从目录安装".into(),
+                _ => "未检测到该 Agent 可执行文件".into(),
+            })
     });
-    let config_dir = match opt.agent_id.as_str() {
-        "claude" => "~/.claude".into(),
-        _ => "由 Host settings.json 管理".into(),
-    };
+    let config_dir = opt
+        .config_summary
+        .as_ref()
+        .and_then(|s| s.config_dir.clone())
+        .unwrap_or_else(|| match opt.agent_id.as_str() {
+            "claude" => "~/.claude".into(),
+            _ => "由 Host settings.json 管理".into(),
+        });
     let binary_path = opt
         .config_summary
         .as_ref()
         .and_then(|s| s.command.clone())
         .unwrap_or_default();
+    let resolved_binary_path = opt
+        .config_summary
+        .as_ref()
+        .and_then(|s| s.resolved_binary_path.clone());
+    let has_api_key = opt.config_summary.as_ref().is_some_and(|s| s.has_api_key);
     AgentConfigItem {
         id: opt.id.clone(),
         agent_id: opt.agent_id.clone(),
         name: opt.display_name.clone(),
         installed: opt.available,
-        enabled: opt.available,
+        enabled: opt.enabled,
+        origin: opt.origin,
+        version: opt.version.clone(),
+        status_message: opt.status_message.clone(),
+        auth_summary: opt.auth_summary.clone(),
+        accent_color: opt.accent_color.clone(),
+        preset_id: opt.preset_id.clone(),
+        registry_id: opt.registry_id.clone(),
+        registry_version: opt.registry_version.clone(),
+        custom_models: opt.custom_models.clone(),
+        hidden_models: opt.hidden_models.clone(),
+        customized: opt.customized,
+        account_family: opt.account_family,
+        account_binding: opt.account_binding.clone(),
+        resolved_binary_path,
+        has_api_key,
         install_hint,
         binary_path,
         config_dir,
-        default_model_id: opt.default_model_id.clone(),
+        default_model_id: default_id.map(ToOwned::to_owned),
         models,
         config_summary: opt.config_summary.clone(),
     }

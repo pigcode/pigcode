@@ -7,13 +7,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::{
-    AcpProbeResult, AcpRegistryEntry, AgentInstanceOption, ApprovalDecision, AttachmentId,
-    CapabilityChangeKind, CheckpointId, CheckpointSummary, CommandId, CommandReceipt, DeltaKind,
-    DeviceId, DeviceRole, DeviceSummary, HostId, ImageAttachmentRef, McpDiscoveredFile,
-    McpProbeSummary, McpServerEntry, McpServerScope, McpTransport, PendingRequestView,
-    PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestActionState, RequestId,
-    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSummary, ThreadEvent,
-    ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
+    AccountFamily, AccountFamilyState, AccountSignInStatusResult, AcpProbeResult, AcpRegistryEntry,
+    AgentAccountSummary, AgentInstanceOption, ApprovalDecision, AttachmentId, CapabilityChangeKind,
+    CheckpointId, CheckpointSummary, CommandId, CommandReceipt, DeltaKind, DeviceId, DeviceRole,
+    DeviceSummary, HostId, ImageAttachmentRef, McpDiscoveredFile, McpProbeSummary, McpServerEntry,
+    McpServerScope, McpTransport, PendingRequestView, PermissionMode, ProjectId, ProjectSummary,
+    QuestionAnswer, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
+    SkillRef, SkillScope, SkillSummary, ThreadEvent, ThreadId, ThreadSummary, WorktreeId,
+    WorktreeSummary,
 };
 use crate::pairing::HandshakeStage;
 use crate::rpc::ErrorCode;
@@ -91,6 +92,14 @@ pub mod desktop_only {
     pub const ACP_REGISTRY_LIST: &str = "acp.registry.list";
     pub const ACP_REGISTRY_INSTALL: &str = "acp.registry.install";
     pub const ACP_REGISTRY_UNINSTALL: &str = "acp.registry.uninstall";
+    pub const ACCOUNT_LIST: &str = "account.list";
+    pub const ACCOUNT_SELECT: &str = "account.select";
+    pub const ACCOUNT_SIGN_IN_START: &str = "account.signInStart";
+    pub const ACCOUNT_SIGN_IN_STATUS: &str = "account.signInStatus";
+    pub const ACCOUNT_SIGN_IN_CANCEL: &str = "account.signInCancel";
+    pub const ACCOUNT_UPSERT_API_GATEWAY: &str = "account.upsertApiGateway";
+    pub const ACCOUNT_RENAME: &str = "account.rename";
+    pub const ACCOUNT_DELETE: &str = "account.delete";
 }
 
 /// Explicit Mobile RPC allowlist. Any Desktop-only method is rejected with [`ErrorCode::Forbidden`].
@@ -155,6 +164,14 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::ACP_REGISTRY_LIST,
     desktop_only::ACP_REGISTRY_INSTALL,
     desktop_only::ACP_REGISTRY_UNINSTALL,
+    desktop_only::ACCOUNT_LIST,
+    desktop_only::ACCOUNT_SELECT,
+    desktop_only::ACCOUNT_SIGN_IN_START,
+    desktop_only::ACCOUNT_SIGN_IN_STATUS,
+    desktop_only::ACCOUNT_SIGN_IN_CANCEL,
+    desktop_only::ACCOUNT_UPSERT_API_GATEWAY,
+    desktop_only::ACCOUNT_RENAME,
+    desktop_only::ACCOUNT_DELETE,
 ];
 
 /// Extension namespaces reserved in `session.welcome.capabilities` / `extensions` for M2+.
@@ -1137,3 +1154,118 @@ pub struct AcpRegistryUninstallResult {
     pub uninstalled: bool,
     pub removed_files: bool,
 }
+
+// ---------------------------------------------------------------------------
+// RFC 06: AI Provider Account Pool Payloads (Desktop-only)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<AccountFamily>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountListResult {
+    pub families: Vec<AccountFamilyState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSelectParams {
+    pub family: AccountFamily,
+    /// `None` switches back to the native System Default (`~/.claude` / `~/.codex`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSelectResult {
+    pub family_state: AccountFamilyState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSignInStartParams {
+    pub family: AccountFamily,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSignInStatusParams {
+    pub login_session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSignInCancelParams {
+    pub login_session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSignInCancelResult {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUpsertApiGatewayParams {
+    pub family: AccountFamily,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_env_var: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_overrides: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUpsertApiGatewayResult {
+    pub account: AgentAccountSummary,
+    pub family_state: AccountFamilyState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountRenameParams {
+    pub account_id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountRenameResult {
+    pub account: AgentAccountSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountDeleteParams {
+    pub account_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountDeleteResult {
+    pub deleted: bool,
+    pub family_state: AccountFamilyState,
+}
+
+/// Alias ensuring `AccountSignInStatusResult` is also reachable from `methods`.
+pub type AccountSignInStartResult = AccountSignInStatusResult;

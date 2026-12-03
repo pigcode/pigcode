@@ -1,5 +1,351 @@
 {
   "$defs": {
+    "AccountAuthState": {
+      "description": "Observed authentication state of a system default or managed account (RFC 06 §3.2).",
+      "enum": [
+        "authenticated",
+        "unauthenticated",
+        "needs-reauth",
+        "configured",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "AccountDeleteParams": {
+      "properties": {
+        "accountId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "accountId"
+      ],
+      "type": "object"
+    },
+    "AccountDeleteResult": {
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        },
+        "familyState": {
+          "$ref": "#/$defs/AccountFamilyState"
+        }
+      },
+      "required": [
+        "deleted",
+        "familyState"
+      ],
+      "type": "object"
+    },
+    "AccountFamily": {
+      "description": "AI provider family managed by the Host Account Pool (RFC 06 §3.2).",
+      "enum": [
+        "claude",
+        "codex"
+      ],
+      "type": "string"
+    },
+    "AccountFamilyState": {
+      "description": "Complete Account Pool snapshot for a single provider family.",
+      "properties": {
+        "accounts": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/AgentAccountSummary"
+          },
+          "type": "array"
+        },
+        "activeAccountId": {
+          "description": "`None` means the native System Default (`~/.claude` / `~/.codex`) is currently active.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "family": {
+          "$ref": "#/$defs/AccountFamily"
+        },
+        "systemDefault": {
+          "$ref": "#/$defs/SystemDefaultAccountSummary"
+        }
+      },
+      "required": [
+        "family",
+        "systemDefault"
+      ],
+      "type": "object"
+    },
+    "AccountListParams": {
+      "properties": {
+        "family": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountFamily"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AccountListResult": {
+      "properties": {
+        "families": {
+          "items": {
+            "$ref": "#/$defs/AccountFamilyState"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "families"
+      ],
+      "type": "object"
+    },
+    "AccountRenameParams": {
+      "properties": {
+        "accountId": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "accountId",
+        "label"
+      ],
+      "type": "object"
+    },
+    "AccountRenameResult": {
+      "properties": {
+        "account": {
+          "$ref": "#/$defs/AgentAccountSummary"
+        }
+      },
+      "required": [
+        "account"
+      ],
+      "type": "object"
+    },
+    "AccountSelectParams": {
+      "properties": {
+        "accountId": {
+          "description": "`None` switches back to the native System Default (`~/.claude` / `~/.codex`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "family": {
+          "$ref": "#/$defs/AccountFamily"
+        }
+      },
+      "required": [
+        "family"
+      ],
+      "type": "object"
+    },
+    "AccountSelectResult": {
+      "properties": {
+        "familyState": {
+          "$ref": "#/$defs/AccountFamilyState"
+        }
+      },
+      "required": [
+        "familyState"
+      ],
+      "type": "object"
+    },
+    "AccountSignInCancelParams": {
+      "properties": {
+        "loginSessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "loginSessionId"
+      ],
+      "type": "object"
+    },
+    "AccountSignInCancelResult": {
+      "properties": {
+        "cancelled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cancelled"
+      ],
+      "type": "object"
+    },
+    "AccountSignInPhase": {
+      "description": "Lifecycle phase of an asynchronous Host CLI OAuth login session.",
+      "enum": [
+        "starting",
+        "awaiting-browser",
+        "succeeded",
+        "failed",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "AccountSignInStartParams": {
+      "properties": {
+        "accountId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "family": {
+          "$ref": "#/$defs/AccountFamily"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "family"
+      ],
+      "type": "object"
+    },
+    "AccountSignInStatusParams": {
+      "properties": {
+        "loginSessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "loginSessionId"
+      ],
+      "type": "object"
+    },
+    "AccountSignInStatusResult": {
+      "description": "Progress and completion payload for `account.signInStart` and `account.signInStatus`.",
+      "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentAccountSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accountId": {
+          "type": "string"
+        },
+        "authUrl": {
+          "description": "Validated `https://` OAuth authorization URL captured from CLI output.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "family": {
+          "$ref": "#/$defs/AccountFamily"
+        },
+        "loginSessionId": {
+          "type": "string"
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "$ref": "#/$defs/AccountSignInPhase"
+        },
+        "userCode": {
+          "description": "Optional device authorization code (e.g. Codex `--device-auth` flow).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "accountId",
+        "family",
+        "loginSessionId",
+        "phase"
+      ],
+      "type": "object"
+    },
+    "AccountUpsertApiGatewayParams": {
+      "properties": {
+        "accountId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "apiKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "authEnvVar": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "baseUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "family": {
+          "$ref": "#/$defs/AccountFamily"
+        },
+        "label": {
+          "type": "string"
+        },
+        "modelOverrides": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "providerPreset": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "family",
+        "label"
+      ],
+      "type": "object"
+    },
+    "AccountUpsertApiGatewayResult": {
+      "properties": {
+        "account": {
+          "$ref": "#/$defs/AgentAccountSummary"
+        },
+        "familyState": {
+          "$ref": "#/$defs/AccountFamilyState"
+        }
+      },
+      "required": [
+        "account",
+        "familyState"
+      ],
+      "type": "object"
+    },
     "AcpAuthMethodSummary": {
       "description": "Authentication method advertised by an ACP Agent during the `initialize` handshake.",
       "properties": {
@@ -156,6 +502,10 @@
             "string",
             "null"
           ]
+        },
+        "localCliDetected": {
+          "description": "True when the underlying local CLI (e.g. `codex` for `codex-acp`) is detected on `PATH`.",
+          "type": "boolean"
         },
         "name": {
           "type": "string"
@@ -367,6 +717,142 @@
       ],
       "type": "object"
     },
+    "AgentAccountBinding": {
+      "description": "Binding mode linking an Agent instance to its provider Account Pool (RFC 06 §3.1).",
+      "oneOf": [
+        {
+          "description": "Follow the currently active default account for the instance's provider family (hot-swap).",
+          "properties": {
+            "mode": {
+              "const": "follow-active",
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Pin this instance to a specific managed account ID for parallel multi-instance usage.",
+          "properties": {
+            "accountId": {
+              "type": "string"
+            },
+            "mode": {
+              "const": "pinned",
+              "type": "string"
+            }
+          },
+          "required": [
+            "accountId",
+            "mode"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AgentAccountKind": {
+      "description": "Authentication mechanism used by a managed Host Account Pool entry (RFC 06 §3.2).",
+      "oneOf": [
+        {
+          "const": "isolated-oauth",
+          "description": "Isolated home OAuth login (`<profileDir>/accounts/<family>/<id>/home`).",
+          "type": "string"
+        },
+        {
+          "const": "api-gateway",
+          "description": "API Key or compatible gateway (`baseUrl` + `local:v1:` sealed key + optional model overrides).",
+          "type": "string"
+        }
+      ]
+    },
+    "AgentAccountSummary": {
+      "description": "Sanitized metadata for a single Host-managed account in the Account Pool (never includes raw keys).",
+      "properties": {
+        "authEnvVar": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "authState": {
+          "$ref": "#/$defs/AccountAuthState"
+        },
+        "baseUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "createdAtMs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "email": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "family": {
+          "$ref": "#/$defs/AccountFamily"
+        },
+        "hasApiKey": {
+          "default": false,
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/AgentAccountKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "modelOverrides": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "plan": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "providerPreset": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updatedAtMs": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "authState",
+        "createdAtMs",
+        "family",
+        "id",
+        "kind",
+        "label"
+      ],
+      "type": "object"
+    },
     "AgentConfigSummary": {
       "description": "Desktop-only sanitized Agent launch configuration summary returned on [`AgentInstanceOption`]\n(never includes plaintext secrets; omitted for [`DeviceRole::Mobile`]).",
       "properties": {
@@ -388,15 +874,33 @@
             "null"
           ]
         },
+        "configDir": {
+          "description": "Advanced manual configuration directory override (effective when set explicitly).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "env": {
           "additionalProperties": {
             "type": "string"
           },
           "type": "object"
         },
+        "hasApiKey": {
+          "description": "Whether a legacy single-slot API key secret exists on this instance.",
+          "type": "boolean"
+        },
         "liveOnly": {
           "default": false,
           "type": "boolean"
+        },
+        "resolvedBinaryPath": {
+          "description": "Resolved absolute executable path detected by the Host.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "secretEnvKeys": {
           "items": {
@@ -476,8 +980,33 @@
     "AgentInstanceOption": {
       "description": "Configured agent instance offered in thread draft options and agent management.",
       "properties": {
+        "accentColor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "accountBinding": {
+          "$ref": "#/$defs/AgentAccountBinding"
+        },
+        "accountFamily": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountFamily"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "agentId": {
           "type": "string"
+        },
+        "authSummary": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "available": {
           "type": "boolean"
@@ -493,6 +1022,15 @@
           ],
           "description": "Desktop-only sanitized launch configuration summary (never populated for Mobile role)."
         },
+        "customModels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "customized": {
+          "type": "boolean"
+        },
         "defaultModelId": {
           "type": [
             "string",
@@ -501,6 +1039,15 @@
         },
         "displayName": {
           "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "hiddenModels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "id": {
           "type": "string"
@@ -512,6 +1059,40 @@
           },
           "type": "array"
         },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentInstanceOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "presetId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "registryId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "registryVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "statusMessage": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "supportedPermissionModes": {
           "default": [],
           "items": {
@@ -522,6 +1103,12 @@
         "supportsPlanMode": {
           "default": false,
           "type": "boolean"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -531,6 +1118,31 @@
         "id"
       ],
       "type": "object"
+    },
+    "AgentInstanceOrigin": {
+      "description": "Origin category of a configured or discovered Agent instance (RFC 06 §3.1).",
+      "oneOf": [
+        {
+          "const": "builtin-default",
+          "description": "Built-in native default slot (e.g. `claude`); cannot be deleted, supports reset to default.",
+          "type": "string"
+        },
+        {
+          "const": "auto-discovered",
+          "description": "Local runnable preset CLI auto-discovered from `PATH` (e.g. `opencode`, `gemini`).",
+          "type": "string"
+        },
+        {
+          "const": "registry",
+          "description": "Managed instance installed from the official ACP Registry.",
+          "type": "string"
+        },
+        {
+          "const": "custom",
+          "description": "User-created additional instance (extra Claude instance or custom ACP).",
+          "type": "string"
+        }
+      ]
     },
     "AgentListResult": {
       "properties": {
@@ -4576,6 +5188,51 @@
       ],
       "type": "object"
     },
+    "SystemDefaultAccountSummary": {
+      "description": "Read-only status summary of the Host's native user CLI login (`~/.claude` / `~/.codex`).",
+      "properties": {
+        "authState": {
+          "$ref": "#/$defs/AccountAuthState"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "configDirHint": {
+          "description": "Desktop-only display hint for the native CLI directory (e.g. `~/.claude`, `~/.codex`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "email": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "family": {
+          "$ref": "#/$defs/AccountFamily"
+        },
+        "plan": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "authState",
+        "available",
+        "family"
+      ],
+      "type": "object"
+    },
     "ThreadChangedParams": {
       "properties": {
         "thread": {
@@ -5821,6 +6478,63 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "Canonical Pigcode v1 protocol JSON Schema (Draft 2020-12, forward-compatible).",
   "properties": {
+    "accountAuthState": {
+      "$ref": "#/$defs/AccountAuthState"
+    },
+    "accountDeleteParams": {
+      "$ref": "#/$defs/AccountDeleteParams"
+    },
+    "accountDeleteResult": {
+      "$ref": "#/$defs/AccountDeleteResult"
+    },
+    "accountFamily": {
+      "$ref": "#/$defs/AccountFamily"
+    },
+    "accountFamilyState": {
+      "$ref": "#/$defs/AccountFamilyState"
+    },
+    "accountListParams": {
+      "$ref": "#/$defs/AccountListParams"
+    },
+    "accountListResult": {
+      "$ref": "#/$defs/AccountListResult"
+    },
+    "accountRenameParams": {
+      "$ref": "#/$defs/AccountRenameParams"
+    },
+    "accountRenameResult": {
+      "$ref": "#/$defs/AccountRenameResult"
+    },
+    "accountSelectParams": {
+      "$ref": "#/$defs/AccountSelectParams"
+    },
+    "accountSelectResult": {
+      "$ref": "#/$defs/AccountSelectResult"
+    },
+    "accountSignInCancelParams": {
+      "$ref": "#/$defs/AccountSignInCancelParams"
+    },
+    "accountSignInCancelResult": {
+      "$ref": "#/$defs/AccountSignInCancelResult"
+    },
+    "accountSignInPhase": {
+      "$ref": "#/$defs/AccountSignInPhase"
+    },
+    "accountSignInStartParams": {
+      "$ref": "#/$defs/AccountSignInStartParams"
+    },
+    "accountSignInStatusParams": {
+      "$ref": "#/$defs/AccountSignInStatusParams"
+    },
+    "accountSignInStatusResult": {
+      "$ref": "#/$defs/AccountSignInStatusResult"
+    },
+    "accountUpsertApiGatewayParams": {
+      "$ref": "#/$defs/AccountUpsertApiGatewayParams"
+    },
+    "accountUpsertApiGatewayResult": {
+      "$ref": "#/$defs/AccountUpsertApiGatewayResult"
+    },
     "acpAuthMethodSummary": {
       "$ref": "#/$defs/AcpAuthMethodSummary"
     },
@@ -5866,6 +6580,15 @@
     "adminResponse": {
       "$ref": "#/$defs/AdminResponse"
     },
+    "agentAccountBinding": {
+      "$ref": "#/$defs/AgentAccountBinding"
+    },
+    "agentAccountKind": {
+      "$ref": "#/$defs/AgentAccountKind"
+    },
+    "agentAccountSummary": {
+      "$ref": "#/$defs/AgentAccountSummary"
+    },
     "agentConfigSummary": {
       "$ref": "#/$defs/AgentConfigSummary"
     },
@@ -5883,6 +6606,9 @@
     },
     "agentInstanceOption": {
       "$ref": "#/$defs/AgentInstanceOption"
+    },
+    "agentInstanceOrigin": {
+      "$ref": "#/$defs/AgentInstanceOrigin"
     },
     "agentListResult": {
       "$ref": "#/$defs/AgentListResult"
@@ -6343,6 +7069,9 @@
     "skillUpsertResult": {
       "$ref": "#/$defs/SkillUpsertResult"
     },
+    "systemDefaultAccountSummary": {
+      "$ref": "#/$defs/SystemDefaultAccountSummary"
+    },
     "threadChangedParams": {
       "$ref": "#/$defs/ThreadChangedParams"
     },
@@ -6438,6 +7167,25 @@
     }
   },
   "required": [
+    "accountAuthState",
+    "accountDeleteParams",
+    "accountDeleteResult",
+    "accountFamily",
+    "accountFamilyState",
+    "accountListParams",
+    "accountListResult",
+    "accountRenameParams",
+    "accountRenameResult",
+    "accountSelectParams",
+    "accountSelectResult",
+    "accountSignInCancelParams",
+    "accountSignInCancelResult",
+    "accountSignInPhase",
+    "accountSignInStartParams",
+    "accountSignInStatusParams",
+    "accountSignInStatusResult",
+    "accountUpsertApiGatewayParams",
+    "accountUpsertApiGatewayResult",
     "acpAuthMethodSummary",
     "acpDistributionKind",
     "acpProbeCapabilities",
@@ -6453,12 +7201,16 @@
     "adminErrorCode",
     "adminRequest",
     "adminResponse",
+    "agentAccountBinding",
+    "agentAccountKind",
+    "agentAccountSummary",
     "agentConfigSummary",
     "agentConfigureParams",
     "agentConfigureResult",
     "agentDeleteParams",
     "agentDeleteResult",
     "agentInstanceOption",
+    "agentInstanceOrigin",
     "agentListResult",
     "agentModelOption",
     "agentProbeParams",
@@ -6612,6 +7364,7 @@
     "skillToggleResult",
     "skillUpsertParams",
     "skillUpsertResult",
+    "systemDefaultAccountSummary",
     "threadChangedParams",
     "threadCreateParams",
     "threadCreateResult",

@@ -470,8 +470,10 @@ struct CapturedRun {
     api_key: Option<String>,
     stdin_messages: Vec<Value>,
     mcp_config_jsons: Vec<Value>,
+    #[cfg(unix)]
     mcp_config_modes: Vec<String>,
     settings_jsons: Vec<Value>,
+    #[cfg(unix)]
     settings_modes: Vec<String>,
 }
 
@@ -482,8 +484,10 @@ fn read_capture(path: &Path) -> CapturedRun {
     let mut api_key = None;
     let mut stdin_messages = Vec::new();
     let mut mcp_config_jsons = Vec::new();
+    #[cfg(unix)]
     let mut mcp_config_modes = Vec::new();
     let mut settings_jsons = Vec::new();
+    #[cfg(unix)]
     let mut settings_modes = Vec::new();
 
     for line in raw.lines() {
@@ -499,12 +503,18 @@ fn read_capture(path: &Path) -> CapturedRun {
             let parsed: Value = serde_json::from_str(rest).expect("parse captured MCP_CONFIG JSON");
             mcp_config_jsons.push(parsed);
         } else if let Some(rest) = line.strip_prefix("MCP_CONFIG_MODE:") {
+            #[cfg(unix)]
             mcp_config_modes.push(rest.to_owned());
+            #[cfg(not(unix))]
+            let _ = rest;
         } else if let Some(rest) = line.strip_prefix("SETTINGS_JSON:") {
             let parsed: Value = serde_json::from_str(rest).expect("parse captured SETTINGS JSON");
             settings_jsons.push(parsed);
         } else if let Some(rest) = line.strip_prefix("SETTINGS_MODE:") {
+            #[cfg(unix)]
             settings_modes.push(rest.to_owned());
+            #[cfg(not(unix))]
+            let _ = rest;
         } else if let Some(rest) = line.strip_prefix("STDIN:")
             && !rest.trim().is_empty()
         {
@@ -519,8 +529,10 @@ fn read_capture(path: &Path) -> CapturedRun {
         api_key,
         stdin_messages,
         mcp_config_jsons,
+        #[cfg(unix)]
         mcp_config_modes,
         settings_jsons,
+        #[cfg(unix)]
         settings_modes,
     }
 }

@@ -43,18 +43,20 @@ pub const DESKTOP_MAX_MESSAGE_BYTES: usize = 16_777_216;
 
 pub use admin::{AdminError, AdminErrorCode, AdminRequest, AdminResponse, HostLockRecord};
 pub use domain::{
-    AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
-    AcpRegistryEntry, AgentConfigSummary, AgentInstanceOption, AgentModelOption, ApprovalDecision,
-    ApprovalPayload, AttachmentId, CapabilityChangeKind, CheckpointId, CheckpointPhase,
-    CheckpointSummary, CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId,
-    DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef,
-    MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
-    McpServerSource, McpToolSummary, McpTransport, NoticeLevel, PendingRequestKind,
-    PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId, ProjectSummary,
-    QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId, RunId, RunStatus,
-    RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent,
-    ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
-    WorktreeSummary,
+    AccountAuthState, AccountFamily, AccountFamilyState, AccountSignInPhase,
+    AccountSignInStatusResult, AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities,
+    AcpProbeResult, AcpRegistryEntry, AgentAccountBinding, AgentAccountKind, AgentAccountSummary,
+    AgentConfigSummary, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
+    ApprovalDecision, ApprovalPayload, AttachmentId, CapabilityChangeKind, CheckpointId,
+    CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES,
+    DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary,
+    ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile, McpProbeSummary,
+    McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport, NoticeLevel,
+    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
+    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
+    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
+    SystemDefaultAccountSummary, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
+    ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary, sanitize_host_paths_for_mobile,
 };
 pub use framing::{FrameReassembler, FramingError, encode_frames, encode_frames_for_role};
 pub use methods::{authorize_method, is_method_allowed};
@@ -330,9 +332,11 @@ mod tests {
             installed_instance_id: Some("codex-acp".into()),
             installed_version: Some("0.4.0".into()),
             update_available: true,
+            local_cli_detected: true,
         };
         let encoded_entry = serde_json::to_value(&entry).expect("encode AcpRegistryEntry");
         assert_eq!(encoded_entry["distributionKind"], "binary");
+        assert_eq!(encoded_entry["localCliDetected"], true);
         assert_eq!(
             serde_json::from_value::<AcpRegistryEntry>(encoded_entry)
                 .expect("decode AcpRegistryEntry"),
@@ -354,6 +358,14 @@ mod tests {
             methods::desktop_only::ACP_REGISTRY_LIST,
             methods::desktop_only::ACP_REGISTRY_INSTALL,
             methods::desktop_only::ACP_REGISTRY_UNINSTALL,
+            methods::desktop_only::ACCOUNT_LIST,
+            methods::desktop_only::ACCOUNT_SELECT,
+            methods::desktop_only::ACCOUNT_SIGN_IN_START,
+            methods::desktop_only::ACCOUNT_SIGN_IN_STATUS,
+            methods::desktop_only::ACCOUNT_SIGN_IN_CANCEL,
+            methods::desktop_only::ACCOUNT_UPSERT_API_GATEWAY,
+            methods::desktop_only::ACCOUNT_RENAME,
+            methods::desktop_only::ACCOUNT_DELETE,
         ] {
             assert_eq!(authorize_method(DeviceRole::Desktop, method), Ok(()));
             assert_eq!(
@@ -880,8 +892,27 @@ mod tests {
             agent_id: "acp".to_owned(),
             display_name: "Custom ACP".to_owned(),
             available: true,
+            enabled: true,
+            origin: Some(AgentInstanceOrigin::Custom),
+            version: Some("2.1.0".to_owned()),
+            status_message: Some(
+                "Binary missing at /Users/dev/.local/bin/my-acp or C:\\Users\\dev\\bin\\acp.exe (see https://docs.example.com/setup or run /login)"
+                    .to_owned(),
+            ),
+            auth_summary: Some("已登录 · Claude Max".to_owned()),
+            accent_color: Some("#2563EB".to_owned()),
+            preset_id: None,
+            registry_id: None,
+            registry_version: None,
             models: Vec::new(),
             default_model_id: None,
+            custom_models: vec!["glm-5.2".to_owned()],
+            hidden_models: vec!["claude-3-5-haiku".to_owned()],
+            customized: true,
+            account_family: Some(AccountFamily::Claude),
+            account_binding: AgentAccountBinding::Pinned {
+                account_id: "acct_work".to_owned(),
+            },
             supported_permission_modes: vec![PermissionMode::FullAccess],
             supports_plan_mode: true,
             config_summary: Some(AgentConfigSummary {
@@ -891,6 +922,9 @@ mod tests {
                 secret_env_keys: vec!["OPENAI_API_KEY".to_owned()],
                 auth_method_id: Some("api-key".to_owned()),
                 live_only: true,
+                config_dir: Some("/Users/dev/.claude-custom".to_owned()),
+                has_api_key: true,
+                resolved_binary_path: Some("/usr/local/bin/my-acp".to_owned()),
             }),
         };
 
@@ -898,15 +932,105 @@ mod tests {
             .expect("serialize desktop AgentInstanceOption");
         assert!(desktop_json.contains("\"configSummary\""));
         assert!(desktop_json.contains("\"secretEnvKeys\":[\"OPENAI_API_KEY\"]"));
+        assert!(
+            desktop_json
+                .contains("\"accountBinding\":{\"mode\":\"pinned\",\"accountId\":\"acct_work\"}")
+        );
         let decoded: AgentInstanceOption =
             serde_json::from_str(&desktop_json).expect("decode AgentInstanceOption");
         assert_eq!(decoded, opt);
 
         let mobile_opt = opt.for_role(DeviceRole::Mobile);
         assert!(mobile_opt.config_summary.is_none());
+        let mobile_status = mobile_opt
+            .status_message
+            .as_deref()
+            .expect("status message kept after redaction");
+        assert!(!mobile_status.contains("/Users/dev"));
+        assert!(!mobile_status.contains("C:\\Users\\dev"));
+        assert!(mobile_status.contains("[host path]"));
+        assert!(mobile_status.contains("https://docs.example.com/setup"));
+        assert!(mobile_status.contains("/login"));
+
         let mobile_json = serde_json::to_string(&mobile_opt).expect("serialize mobile option");
         assert!(!mobile_json.contains("configSummary"));
         assert!(!mobile_json.contains("/usr/local/bin/my-acp"));
         assert!(!mobile_json.contains("OPENAI_API_KEY"));
+
+        // Backwards compatibility: older JSON without RFC 06 fields defaults cleanly.
+        let legacy: AgentInstanceOption = serde_json::from_value(serde_json::json!({
+            "id": "claude",
+            "agentId": "claude",
+            "displayName": "Claude Code",
+            "available": true
+        }))
+        .expect("decode legacy AgentInstanceOption");
+        assert!(legacy.enabled);
+        assert_eq!(legacy.account_binding, AgentAccountBinding::FollowActive {});
+        assert!(legacy.custom_models.is_empty());
+        assert!(!legacy.customized);
+    }
+
+    #[test]
+    fn account_pool_models_and_rpc_payloads_roundtrip() {
+        let family_state = AccountFamilyState {
+            family: AccountFamily::Claude,
+            active_account_id: Some("acct_glm".into()),
+            system_default: SystemDefaultAccountSummary {
+                family: AccountFamily::Claude,
+                available: true,
+                auth_state: AccountAuthState::Authenticated,
+                email: Some("dev@example.com".into()),
+                plan: Some("max".into()),
+                detail: Some("已登录".into()),
+                config_dir_hint: Some("~/.claude".into()),
+            },
+            accounts: vec![AgentAccountSummary {
+                id: "acct_glm".into(),
+                family: AccountFamily::Claude,
+                kind: AgentAccountKind::ApiGateway,
+                label: "GLM Coding".into(),
+                auth_state: AccountAuthState::Configured,
+                email: None,
+                plan: None,
+                provider_preset: Some("glm".into()),
+                base_url: Some("https://api.z.ai/api/anthropic".into()),
+                auth_env_var: Some("ANTHROPIC_AUTH_TOKEN".into()),
+                has_api_key: true,
+                model_overrides: std::collections::BTreeMap::from([(
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL".into(),
+                    "glm-5.2".into(),
+                )]),
+                detail: None,
+                created_at_ms: 1_760_000_000_000,
+                updated_at_ms: Some(1_760_000_100_000),
+            }],
+        };
+
+        let encoded = serde_json::to_value(&family_state).expect("encode AccountFamilyState");
+        assert_eq!(encoded["family"], "claude");
+        assert_eq!(encoded["accounts"][0]["kind"], "api-gateway");
+        assert_eq!(encoded["accounts"][0]["providerPreset"], "glm");
+        let decoded: AccountFamilyState =
+            serde_json::from_value(encoded).expect("decode AccountFamilyState");
+        assert_eq!(decoded, family_state);
+
+        let sign_in = AccountSignInStatusResult {
+            login_session_id: "login_1".into(),
+            family: AccountFamily::Codex,
+            account_id: "acct_codex_1".into(),
+            phase: AccountSignInPhase::AwaitingBrowser,
+            auth_url: Some("https://auth.openai.com/authorize?foo=bar".into()),
+            user_code: Some("ABCD-1234".into()),
+            message: Some("等待浏览器授权".into()),
+            account: None,
+        };
+        let sign_in_val = serde_json::to_value(&sign_in).expect("encode AccountSignInStatusResult");
+        assert_eq!(sign_in_val["phase"], "awaiting-browser");
+        assert_eq!(
+            serde_json::from_value::<AccountSignInStatusResult>(sign_in_val)
+                .expect("decode AccountSignInStatusResult"),
+            sign_in
+        );
     }
 }

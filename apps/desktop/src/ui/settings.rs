@@ -28,12 +28,38 @@ use crate::ui::theme::{
 };
 
 pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+    if state.settings.section == SettingsSection::Agents {
+        let page = super::settings_agents::build_agents_section(state, t, layer);
+        let mut content_col = col()
+            .key("settings-content-column")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(page);
+        if !state.appearance.full_width_page {
+            content_col = content_col.max_w(920.0);
+        }
+        return col()
+            .key("settings-main-scroll")
+            .grow(1.0)
+            .shrink()
+            .min_w(340.0)
+            .h_full()
+            .min_h(0.0)
+            .fill(t.content_bg)
+            .px(28.0)
+            .pt(20.0)
+            .items_center()
+            .child(content_col);
+    }
+
     let page = match state.settings.section {
         SettingsSection::General => build_general_section(state, t),
         SettingsSection::Appearance => build_appearance_section(state, t, layer),
         SettingsSection::Mobile => build_mobile_section(state, t),
         SettingsSection::RemoteHosts => build_remote_hosts_section(state, t, layer),
-        SettingsSection::Agents => super::settings_agents::build_agents_section(state, t, layer),
+        SettingsSection::Agents => unreachable!(),
         SettingsSection::Mcp => super::settings_mcp::build_mcp_section(state, t, layer),
         SettingsSection::Skills => super::settings_skills::build_skills_section(state, t, layer),
         SettingsSection::Daemon => build_daemon_section(state, t),
@@ -249,15 +275,44 @@ pub(crate) fn settings_field_input(
     t: &PigcodeTheme,
     on_edit: impl Fn(&mut DesktopState) -> &mut rune::TextEdit + 'static,
 ) -> El {
-    let input = TextInput::new(edit)
+    settings_field_input_inner(width, radius, edit, label, placeholder, false, t, on_edit)
+}
+
+/// Masked single-line `TextInput::plain().secure()` for API keys & secret tokens (`h=32`).
+pub(crate) fn settings_secure_field_input(
+    width: Option<f32>,
+    radius: f32,
+    edit: &rune::TextEdit,
+    label: &'static str,
+    placeholder: impl Into<String>,
+    t: &PigcodeTheme,
+    on_edit: impl Fn(&mut DesktopState) -> &mut rune::TextEdit + 'static,
+) -> El {
+    settings_field_input_inner(width, radius, edit, label, placeholder, true, t, on_edit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_field_input_inner(
+    width: Option<f32>,
+    radius: f32,
+    edit: &rune::TextEdit,
+    label: &'static str,
+    placeholder: impl Into<String>,
+    secure: bool,
+    t: &PigcodeTheme,
+    on_edit: impl Fn(&mut DesktopState) -> &mut rune::TextEdit + 'static,
+) -> El {
+    let mut builder = TextInput::new(edit)
         .plain()
         .label(label)
         .placeholder(placeholder)
         .text_style(t.ty_caption)
         .height(26.0)
-        .width(None)
-        .on_edit(on_edit)
-        .build(&t.kit);
+        .width(None);
+    if secure {
+        builder = builder.secure();
+    }
+    let input = builder.on_edit(on_edit).build(&t.kit);
 
     let mut wrap = el()
         .h(32.0)

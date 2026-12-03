@@ -462,6 +462,10 @@ impl AcpRegistryManager {
                 let update_available = installed_version
                     .as_deref()
                     .is_some_and(|ver| ver != agent.version);
+                let local_cli_detected = detect_local_cli_for_registry_entry(
+                    &agent.id,
+                    self.inner.effective_path.as_deref(),
+                );
 
                 AcpRegistryEntry {
                     id: agent.id,
@@ -474,6 +478,7 @@ impl AcpRegistryManager {
                     installed_instance_id,
                     installed_version,
                     update_available,
+                    local_cli_detected,
                 }
             })
             .collect();
@@ -1712,6 +1717,33 @@ fn clean_opt(value: Option<String>) -> Option<String> {
     value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
+/// Checks whether the underlying local CLI corresponding to an official ACP Registry entry
+/// (`codex`, `claude`, `opencode`, `gemini`, `goose`, `kiro-cli`) is already installed on `PATH`.
+fn detect_local_cli_for_registry_entry(
+    registry_id: &str,
+    effective_path: Option<&std::ffi::OsStr>,
+) -> bool {
+    let normalized = registry_id.trim().to_ascii_lowercase();
+    let binary_name = match normalized.as_str() {
+        "codex-acp" | "codex" => "codex",
+        "claude-acp" | "claude-agent-acp" | "claude" => "claude",
+        "opencode" | "opencode-acp" => "opencode",
+        "gemini" | "gemini-cli" | "gemini-acp" => "gemini",
+        "goose" | "goose-acp" => "goose",
+        "kiro" | "kiro-cli" | "kiro-acp" => "kiro-cli",
+        _ => return false,
+    };
+    let owned_fallback;
+    let search_path = match effective_path {
+        Some(p) if !p.is_empty() => Some(p),
+        _ => {
+            owned_fallback = std::env::var_os("PATH");
+            owned_fallback.as_deref()
+        }
+    };
+    crate::capabilities::accounts::find_executable_in_path(binary_name, search_path).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2838,5 +2870,32 @@ mod tests {
         assert!(zip_inst.command.exists());
 
         server_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_local_cli_marks_codex_and_opencode_when_present_in_effective_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let mock_codex = bin_dir.join("codex");
+        fs::write(&mock_codex, "#!/bin/sh\necho codex 0.1.0\n").unwrap();
+        fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let eff_path = OsString::from(bin_dir.as_os_str());
+        assert!(detect_local_cli_for_registry_entry(
+            "codex-acp",
+            Some(&eff_path)
+        ));
+        assert!(!detect_local_cli_for_registry_entry(
+            "opencode",
+            Some(&eff_path)
+        ));
+        assert!(!detect_local_cli_for_registry_entry(
+            "unknown-agent",
+            Some(&eff_path)
+        ));
     }
 }

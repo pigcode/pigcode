@@ -70,7 +70,8 @@ pub(crate) async fn thread_draft_options(inner: &DesktopRpcInner) -> RpcResult {
     let instances = collect_agent_instances(inner).await?;
     let default_instance_id = instances
         .iter()
-        .find(|inst| inst.available)
+        .find(|inst| inst.enabled && inst.available)
+        .or_else(|| instances.iter().find(|inst| inst.enabled))
         .or_else(|| instances.first())
         .map(|inst| inst.id.clone());
 
@@ -175,6 +176,15 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
         .is_some_and(|(_, bind_origin)| *bind_origin);
 
     let resolved_agent = resolve_agent_instance(inner, &parsed.instance_id)?;
+    if !resolved_agent.enabled {
+        return Err(RpcError::new(
+            ErrorCode::AgentUnavailable,
+            format!(
+                "agent instance `{}` is disabled; enable it in Settings -> Agent before starting a new thread",
+                resolved_agent.instance_id
+            ),
+        ));
+    }
     let initial_title = derive_thread_title(&parsed.text, None);
     let plan_mode = parsed.plan_mode.unwrap_or(false);
 

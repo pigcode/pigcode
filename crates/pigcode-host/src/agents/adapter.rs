@@ -169,6 +169,9 @@ pub struct AgentLaunchConfig {
     /// Profile directory path used for tracking live child processes in `agent-processes.json`.
     #[serde(skip)]
     pub profile_dir: Option<PathBuf>,
+    /// Deterministic fingerprint of the effective Account Pool account for hot-swap restarts.
+    #[serde(skip)]
+    pub account_fingerprint: Option<String>,
     /// Adapter-specific configuration payload (e.g. custom ACP command definition).
     #[serde(default)]
     pub extra: Value,
@@ -785,16 +788,59 @@ pub fn build_instance_option(
     models: Vec<AgentModelOption>,
     default_model_id: Option<String>,
 ) -> AgentInstanceOption {
+    let auth_summary = detection.auth.as_ref().map(format_detection_auth_summary);
+    let filtered_default_model = default_model_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
+
     AgentInstanceOption {
         id: instance_id.into(),
         agent_id: adapter.id().to_owned(),
         display_name: display_name.unwrap_or_else(|| adapter.display_name().to_owned()),
         available: detection.available,
+        enabled: true,
+        origin: None,
+        version: detection.version.clone(),
+        status_message: detection.reason.clone(),
+        auth_summary,
+        accent_color: None,
+        preset_id: None,
+        registry_id: None,
+        registry_version: None,
         models,
-        default_model_id,
+        default_model_id: filtered_default_model,
+        custom_models: Vec::new(),
+        hidden_models: Vec::new(),
+        customized: false,
+        account_family: None,
+        account_binding: pigcode_protocol::AgentAccountBinding::FollowActive {},
         supported_permission_modes: adapter.execution_modes(),
         supports_plan_mode: adapter.features().plan_mode,
         config_summary: None,
+    }
+}
+
+/// Formats an [`AgentAuthStatus`] into a concise human-readable summary string.
+#[must_use]
+pub fn format_detection_auth_summary(auth: &AgentAuthStatus) -> String {
+    if !auth.logged_in {
+        return "未登录".to_owned();
+    }
+    match auth.auth_method.as_deref() {
+        Some("api_gateway") => "API 中转".to_owned(),
+        Some("api_key") => "API Key".to_owned(),
+        _ => {
+            let plan = auth
+                .subscription_type
+                .as_deref()
+                .or(auth.auth_method.as_deref());
+            match (plan, auth.email.as_deref()) {
+                (Some(p), Some(e)) => format!("已登录 · {p} · {e}"),
+                (Some(p), None) => format!("已登录 · {p}"),
+                (None, Some(e)) => format!("已登录 · {e}"),
+                (None, None) => "已登录".to_owned(),
+            }
+        }
     }
 }
 

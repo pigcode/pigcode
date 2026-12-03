@@ -1420,7 +1420,7 @@ async fn cross_host_noise_ik_m3_mcp_skills_acp_registry_and_mobile_isolation_e2e
         other => panic!("expected Success for mobile skill.list, got {other:?}"),
     }
 
-    // All 15 Desktop-only M3 capability RPCs MUST be rejected with FORBIDDEN on Mobile role!
+    // All 23 Desktop-only capability & account RPCs MUST be rejected with FORBIDDEN on Mobile role!
     let forbidden_methods = [
         desktop_only::MCP_UPSERT,
         desktop_only::MCP_TOGGLE,
@@ -1437,6 +1437,14 @@ async fn cross_host_noise_ik_m3_mcp_skills_acp_registry_and_mobile_isolation_e2e
         desktop_only::ACP_REGISTRY_LIST,
         desktop_only::ACP_REGISTRY_INSTALL,
         desktop_only::ACP_REGISTRY_UNINSTALL,
+        desktop_only::ACCOUNT_LIST,
+        desktop_only::ACCOUNT_SELECT,
+        desktop_only::ACCOUNT_SIGN_IN_START,
+        desktop_only::ACCOUNT_SIGN_IN_STATUS,
+        desktop_only::ACCOUNT_SIGN_IN_CANCEL,
+        desktop_only::ACCOUNT_UPSERT_API_GATEWAY,
+        desktop_only::ACCOUNT_RENAME,
+        desktop_only::ACCOUNT_DELETE,
     ];
     for method in forbidden_methods {
         match mobile.call_raw(method, Some(json!({}))).await {

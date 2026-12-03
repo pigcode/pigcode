@@ -19,12 +19,15 @@ use pigcode_client::ClientStore;
 use pigcode_host::{HostConfig, HostRuntime};
 use pigcode_protocol::methods::{PairingStartResult, PairingViewResult, RelayViewResult};
 use pigcode_protocol::{
+    AccountAuthState, AccountFamily, AccountFamilyState, AccountSignInStatusResult,
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
-    AcpRegistryEntry, AgentConfigSummary, AgentInstanceOption, AgentModelOption, DeviceSummary,
+    AcpRegistryEntry, AgentAccountBinding, AgentAccountKind, AgentAccountSummary,
+    AgentConfigSummary, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, DeviceSummary,
     HostEvent, HostId, HostSummary, McpDiscoveredFile, McpProbeSummary, McpServerEntry,
     McpServerScope, McpServerSource, McpToolSummary, McpTransport, PROTOCOL_VERSION,
     PermissionMode, ProjectId, ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary,
-    ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
+    SystemDefaultAccountSummary, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
+    WorktreeSummary,
 };
 use rune::{Anim, Curve, Easing, Image, ImageCache, Ime, Live, PointerPress, Spring, TextEdit, Tx};
 use rune_kit::ImageZoom;
@@ -921,15 +924,28 @@ pub struct AppMenuState {
     pub submenu: Option<AppSubmenu>,
 }
 
-/// Agent configuration item inside Settings -> Agent.
+/// Curated 6-color Agent instance accent palette (RFC 06 §4.2).
+pub const AGENT_ACCENT_PALETTE: &[(&str, &str)] = &[
+    ("#2563EB", "蓝"),
+    ("#16A34A", "绿"),
+    ("#EA580C", "橙"),
+    ("#DC2626", "红"),
+    ("#7C3AED", "紫"),
+    ("#0891B2", "青"),
+];
+
+/// Agent model row inside Settings -> Agent -> 模型管理.
 #[derive(Debug, Clone)]
 pub struct AgentModelItem {
     pub id: String,
     pub display_name: String,
     pub is_default: bool,
     pub enabled: bool,
+    pub is_custom: bool,
+    pub context_window: Option<u32>,
 }
 
+/// Concrete Agent instance item inside Settings -> Agent (RFC 06).
 #[derive(Debug, Clone)]
 pub struct AgentConfigItem {
     pub id: String,
@@ -937,12 +953,198 @@ pub struct AgentConfigItem {
     pub name: String,
     pub installed: bool,
     pub enabled: bool,
+    pub origin: Option<AgentInstanceOrigin>,
+    pub version: Option<String>,
+    pub status_message: Option<String>,
+    pub auth_summary: Option<String>,
+    pub accent_color: Option<String>,
+    pub preset_id: Option<String>,
+    pub registry_id: Option<String>,
+    pub registry_version: Option<String>,
+    pub custom_models: Vec<String>,
+    pub hidden_models: Vec<String>,
+    pub customized: bool,
+    pub account_family: Option<AccountFamily>,
+    pub account_binding: AgentAccountBinding,
+    pub resolved_binary_path: Option<String>,
+    pub has_api_key: bool,
     pub install_hint: Option<String>,
     pub binary_path: String,
     pub config_dir: String,
     pub default_model_id: Option<String>,
     pub models: Vec<AgentModelItem>,
     pub config_summary: Option<AgentConfigSummary>,
+}
+
+/// Active right-pane mode inside Settings -> Agent Master-Detail layout (RFC 06 §4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentPaneSelection {
+    AccountPool(AccountFamily),
+    Agent(String),
+    AddAgent,
+}
+
+impl Default for AgentPaneSelection {
+    fn default() -> Self {
+        Self::Agent("claude".into())
+    }
+}
+
+/// Top tab inside `+ 添加 Agent` view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddAgentTab {
+    #[default]
+    RecommendedAndRegistry,
+    NewOrCustom,
+}
+
+/// Sub-selector inside `+ 添加 Agent -> 新建实例 / 自定义 ACP`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NewInstanceKind {
+    #[default]
+    ClaudeInstance,
+    CustomAcp,
+}
+
+/// Inline `cc-switch`-inspired API Gateway editor draft inside an Account Pool view.
+pub struct ApiGatewayDraft {
+    pub open: bool,
+    pub family: AccountFamily,
+    pub editing_account_id: Option<String>,
+    pub has_existing_api_key: bool,
+    pub provider_preset: String,
+    pub label_edit: TextEdit,
+    pub base_url_edit: TextEdit,
+    pub api_key_edit: TextEdit,
+    pub auth_env_var_edit: TextEdit,
+    pub sonnet_model_edit: TextEdit,
+    pub opus_model_edit: TextEdit,
+    pub haiku_model_edit: TextEdit,
+    pub advanced_models_open: bool,
+    pub error: Option<String>,
+}
+
+impl Default for ApiGatewayDraft {
+    fn default() -> Self {
+        Self {
+            open: false,
+            family: AccountFamily::Claude,
+            editing_account_id: None,
+            has_existing_api_key: false,
+            provider_preset: "glm".into(),
+            label_edit: TextEdit::new(""),
+            base_url_edit: TextEdit::new(""),
+            api_key_edit: TextEdit::new(""),
+            auth_env_var_edit: TextEdit::new("ANTHROPIC_AUTH_TOKEN"),
+            sonnet_model_edit: TextEdit::new(""),
+            opus_model_edit: TextEdit::new(""),
+            haiku_model_edit: TextEdit::new(""),
+            advanced_models_open: false,
+            error: None,
+        }
+    }
+}
+
+/// Inline rename state for an existing account row in an Account Pool.
+pub struct RenameAccountDraft {
+    pub account_id: String,
+    pub label_edit: TextEdit,
+}
+
+/// UI state for the Claude & Codex AI Provider Account Pools (RFC 06 §4.2).
+pub struct AccountPoolUiState {
+    pub families: BTreeMap<AccountFamily, AccountFamilyState>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub active_login: Option<AccountSignInStatusResult>,
+    pub api_gateway_draft: ApiGatewayDraft,
+    pub rename_draft: Option<RenameAccountDraft>,
+    /// Non-panicking scratch target for queued IME/focus callbacks if `rename_draft` is closed mid-edit.
+    pub rename_scratch_edit: TextEdit,
+    pub pending_delete_account_id: Option<String>,
+}
+
+impl Default for AccountPoolUiState {
+    fn default() -> Self {
+        Self {
+            families: BTreeMap::new(),
+            loading: false,
+            error: None,
+            active_login: None,
+            api_gateway_draft: ApiGatewayDraft::default(),
+            rename_draft: None,
+            rename_scratch_edit: TextEdit::new(""),
+            pending_delete_account_id: None,
+        }
+    }
+}
+
+/// Inline editable detail draft for the currently selected Agent instance (launch, env & naming).
+pub struct AgentDetailDraft {
+    pub instance_id: String,
+    pub display_name_edit: TextEdit,
+    pub command_edit: TextEdit,
+    pub args_edit: TextEdit,
+    pub config_dir_edit: TextEdit,
+    pub auth_method_edit: TextEdit,
+    pub live_only: bool,
+    pub env_rows: Vec<SecretKvRow>,
+    pub original_secret_env_keys: Vec<String>,
+    pub next_env_id: u64,
+    pub advanced_open: bool,
+    pub new_model_edit: TextEdit,
+    pub error: Option<String>,
+}
+
+impl Default for AgentDetailDraft {
+    fn default() -> Self {
+        Self {
+            instance_id: String::new(),
+            display_name_edit: TextEdit::new(""),
+            command_edit: TextEdit::new(""),
+            args_edit: TextEdit::new(""),
+            config_dir_edit: TextEdit::new(""),
+            auth_method_edit: TextEdit::new(""),
+            live_only: false,
+            env_rows: Vec::new(),
+            original_secret_env_keys: Vec::new(),
+            next_env_id: 1,
+            advanced_open: false,
+            new_model_edit: TextEdit::new(""),
+            error: None,
+        }
+    }
+}
+
+/// Draft form for creating a new multi-instance Claude Code profile in `+ 添加 Agent`.
+pub struct NewClaudeInstanceDraft {
+    pub display_name_edit: TextEdit,
+    pub account_binding: AgentAccountBinding,
+    pub account_menu_open: bool,
+    pub accent_color: Option<String>,
+    pub binary_path_edit: TextEdit,
+    pub config_dir_edit: TextEdit,
+    pub args_edit: TextEdit,
+    pub env_rows: Vec<SecretKvRow>,
+    pub next_env_id: u64,
+    pub error: Option<String>,
+}
+
+impl Default for NewClaudeInstanceDraft {
+    fn default() -> Self {
+        Self {
+            display_name_edit: TextEdit::new(""),
+            account_binding: AgentAccountBinding::FollowActive {},
+            account_menu_open: false,
+            accent_color: Some("#2563EB".into()),
+            binary_path_edit: TextEdit::new(""),
+            config_dir_edit: TextEdit::new(""),
+            args_edit: TextEdit::new(""),
+            env_rows: vec![SecretKvRow::new(1, "", "", false, false)],
+            next_env_id: 2,
+            error: None,
+        }
+    }
 }
 
 /// Active host-side pairing invitation started via `pairing.start`.
@@ -1242,10 +1444,18 @@ pub struct SettingsState {
     pub search_edit: TextEdit,
     pub active_host_id: String,
     pub selected_agent_idx: usize,
+    pub agent_pane_selection: AgentPaneSelection,
+    pub account_pool: AccountPoolUiState,
+    pub agent_detail: AgentDetailDraft,
+    pub agent_binding_menu_open: bool,
+    pub add_agent_tab: AddAgentTab,
+    pub new_instance_kind: NewInstanceKind,
+    pub new_claude_draft: NewClaudeInstanceDraft,
+    pub pending_select_agent_id: Option<String>,
+    pub pending_probe_agent_id: Option<String>,
+    pub pending_confirm_delete_agent_id: Option<String>,
     pub agents: Vec<AgentConfigItem>,
-    pub new_model_edit: TextEdit,
     pub agent_binary_edit: TextEdit,
-    pub agent_api_key_edit: TextEdit,
     pub add_agent_menu_open: bool,
     pub custom_acp: CustomAcpDraft,
     pub agent_probes: HashMap<String, AcpProbeResult>,
@@ -1350,6 +1560,7 @@ impl SettingsState {
                 installed_instance_id: Some("codex".into()),
                 installed_version: Some("0.9.3".into()),
                 update_available: true,
+                local_cli_detected: true,
             },
             AcpRegistryEntry {
                 id: "claude-agent-acp".into(),
@@ -1363,6 +1574,7 @@ impl SettingsState {
                 installed_instance_id: None,
                 installed_version: None,
                 update_available: false,
+                local_cli_detected: false,
             },
             AcpRegistryEntry {
                 id: "gemini-cli".into(),
@@ -1375,6 +1587,7 @@ impl SettingsState {
                 installed_instance_id: None,
                 installed_version: None,
                 update_available: false,
+                local_cli_detected: false,
             },
             AcpRegistryEntry {
                 id: "goose-acp".into(),
@@ -1387,6 +1600,7 @@ impl SettingsState {
                 installed_instance_id: None,
                 installed_version: None,
                 update_available: false,
+                local_cli_detected: false,
             },
         ];
         let sample_mcp_servers = vec![
@@ -1678,137 +1892,427 @@ impl SettingsState {
             },
         ];
 
+        let mut sample_account_families = BTreeMap::new();
+        sample_account_families.insert(
+            AccountFamily::Claude,
+            AccountFamilyState {
+                family: AccountFamily::Claude,
+                active_account_id: None,
+                system_default: SystemDefaultAccountSummary {
+                    family: AccountFamily::Claude,
+                    available: true,
+                    auth_state: AccountAuthState::Authenticated,
+                    email: Some("dev@pigcode.dev".into()),
+                    plan: Some("Max".into()),
+                    detail: Some("沿用本机 ~/.claude 登录态".into()),
+                    config_dir_hint: Some("~/.claude".into()),
+                },
+                accounts: vec![
+                    AgentAccountSummary {
+                        id: "acct_claude_work".into(),
+                        family: AccountFamily::Claude,
+                        kind: AgentAccountKind::IsolatedOauth,
+                        label: "公司账号".into(),
+                        auth_state: AccountAuthState::Authenticated,
+                        email: Some("work@acme.io".into()),
+                        plan: Some("Team".into()),
+                        provider_preset: None,
+                        base_url: None,
+                        auth_env_var: None,
+                        has_api_key: false,
+                        model_overrides: BTreeMap::new(),
+                        detail: Some("独立隔离配置目录".into()),
+                        created_at_ms: 1_764_700_000_000,
+                        updated_at_ms: Some(1_764_740_000_000),
+                    },
+                    AgentAccountSummary {
+                        id: "acct_claude_glm".into(),
+                        family: AccountFamily::Claude,
+                        kind: AgentAccountKind::ApiGateway,
+                        label: "GLM-5.2".into(),
+                        auth_state: AccountAuthState::Configured,
+                        email: None,
+                        plan: None,
+                        provider_preset: Some("glm".into()),
+                        base_url: Some("https://open.bigmodel.cn/api/anthropic".into()),
+                        auth_env_var: Some("ANTHROPIC_AUTH_TOKEN".into()),
+                        has_api_key: true,
+                        model_overrides: BTreeMap::from([
+                            ("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), "glm-5".into()),
+                            ("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), "glm-5".into()),
+                            ("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), "glm-4.5-air".into()),
+                        ]),
+                        detail: Some("GLM Coding Plan 兼容端点".into()),
+                        created_at_ms: 1_764_710_000_000,
+                        updated_at_ms: Some(1_764_750_000_000),
+                    },
+                ],
+            },
+        );
+        sample_account_families.insert(
+            AccountFamily::Codex,
+            AccountFamilyState {
+                family: AccountFamily::Codex,
+                active_account_id: None,
+                system_default: SystemDefaultAccountSummary {
+                    family: AccountFamily::Codex,
+                    available: true,
+                    auth_state: AccountAuthState::Authenticated,
+                    email: Some("dev@pigcode.dev".into()),
+                    plan: Some("Plus".into()),
+                    detail: Some("沿用本机 ~/.codex 登录态".into()),
+                    config_dir_hint: Some("~/.codex".into()),
+                },
+                accounts: vec![AgentAccountSummary {
+                    id: "acct_codex_openai".into(),
+                    family: AccountFamily::Codex,
+                    kind: AgentAccountKind::ApiGateway,
+                    label: "OpenAI API Key".into(),
+                    auth_state: AccountAuthState::Configured,
+                    email: None,
+                    plan: None,
+                    provider_preset: Some("openai".into()),
+                    base_url: Some("https://api.openai.com/v1".into()),
+                    auth_env_var: Some("OPENAI_API_KEY".into()),
+                    has_api_key: true,
+                    model_overrides: BTreeMap::new(),
+                    detail: Some("独立 API Key 计费".into()),
+                    created_at_ms: 1_764_720_000_000,
+                    updated_at_ms: Some(1_764_750_000_000),
+                }],
+            },
+        );
+        let sample_account_pool = AccountPoolUiState {
+            families: sample_account_families,
+            ..AccountPoolUiState::default()
+        };
+
+        let sample_agents = vec![
+            AgentConfigItem {
+                id: "claude".into(),
+                agent_id: "claude".into(),
+                name: "Claude Code".into(),
+                installed: true,
+                enabled: true,
+                origin: Some(AgentInstanceOrigin::BuiltinDefault),
+                version: Some("2.1.76".into()),
+                status_message: Some("就绪".into()),
+                auth_summary: Some("系统默认 · dev@pigcode.dev (Max)".into()),
+                accent_color: None,
+                preset_id: None,
+                registry_id: None,
+                registry_version: None,
+                custom_models: Vec::new(),
+                hidden_models: Vec::new(),
+                customized: false,
+                account_family: Some(AccountFamily::Claude),
+                account_binding: AgentAccountBinding::FollowActive {},
+                resolved_binary_path: Some("/usr/local/bin/claude".into()),
+                has_api_key: false,
+                install_hint: None,
+                binary_path: String::new(),
+                config_dir: "~/.claude".into(),
+                default_model_id: Some("claude-sonnet-4-5".into()),
+                models: vec![
+                    AgentModelItem {
+                        id: "claude-sonnet-4-5".into(),
+                        display_name: "Claude Sonnet 4.5".into(),
+                        is_default: true,
+                        enabled: true,
+                        is_custom: false,
+                        context_window: Some(200),
+                    },
+                    AgentModelItem {
+                        id: "claude-opus-4-1".into(),
+                        display_name: "Claude Opus 4.1".into(),
+                        is_default: false,
+                        enabled: true,
+                        is_custom: false,
+                        context_window: Some(200),
+                    },
+                    AgentModelItem {
+                        id: "claude-haiku-3-5".into(),
+                        display_name: "Claude Haiku 3.5".into(),
+                        is_default: false,
+                        enabled: true,
+                        is_custom: false,
+                        context_window: Some(200),
+                    },
+                ],
+                config_summary: Some(AgentConfigSummary {
+                    command: None,
+                    args: Vec::new(),
+                    config_dir: None,
+                    env: BTreeMap::new(),
+                    secret_env_keys: Vec::new(),
+                    has_api_key: false,
+                    auth_method_id: None,
+                    live_only: false,
+                    resolved_binary_path: Some("/usr/local/bin/claude".into()),
+                }),
+            },
+            AgentConfigItem {
+                id: "claude-glm".into(),
+                agent_id: "claude".into(),
+                name: "Claude · GLM".into(),
+                installed: true,
+                enabled: true,
+                origin: Some(AgentInstanceOrigin::Custom),
+                version: Some("2.1.76".into()),
+                status_message: Some("就绪".into()),
+                auth_summary: Some("API 供应商 · GLM-5.2".into()),
+                accent_color: Some("#2563EB".into()),
+                preset_id: None,
+                registry_id: None,
+                registry_version: None,
+                custom_models: vec!["glm-5".into()],
+                hidden_models: vec!["claude-haiku-3-5".into()],
+                customized: true,
+                account_family: Some(AccountFamily::Claude),
+                account_binding: AgentAccountBinding::Pinned {
+                    account_id: "acct_claude_glm".into(),
+                },
+                resolved_binary_path: Some("/usr/local/bin/claude".into()),
+                has_api_key: false,
+                install_hint: None,
+                binary_path: String::new(),
+                config_dir: "~/.claude".into(),
+                default_model_id: Some("glm-5".into()),
+                models: vec![
+                    AgentModelItem {
+                        id: "glm-5".into(),
+                        display_name: "glm-5".into(),
+                        is_default: true,
+                        enabled: true,
+                        is_custom: true,
+                        context_window: None,
+                    },
+                    AgentModelItem {
+                        id: "claude-sonnet-4-5".into(),
+                        display_name: "Claude Sonnet 4.5".into(),
+                        is_default: false,
+                        enabled: true,
+                        is_custom: false,
+                        context_window: Some(200),
+                    },
+                    AgentModelItem {
+                        id: "claude-haiku-3-5".into(),
+                        display_name: "Claude Haiku 3.5".into(),
+                        is_default: false,
+                        enabled: false,
+                        is_custom: false,
+                        context_window: Some(200),
+                    },
+                ],
+                config_summary: Some(AgentConfigSummary {
+                    command: None,
+                    args: Vec::new(),
+                    config_dir: None,
+                    env: BTreeMap::new(),
+                    secret_env_keys: Vec::new(),
+                    has_api_key: false,
+                    auth_method_id: None,
+                    live_only: false,
+                    resolved_binary_path: Some("/usr/local/bin/claude".into()),
+                }),
+            },
+            AgentConfigItem {
+                id: "codex".into(),
+                agent_id: "acp".into(),
+                name: "Codex".into(),
+                installed: true,
+                enabled: true,
+                origin: Some(AgentInstanceOrigin::Registry),
+                version: Some("0.9.4".into()),
+                status_message: Some("握手就绪".into()),
+                auth_summary: Some("系统默认 · dev@pigcode.dev (Plus)".into()),
+                accent_color: Some("#16A34A".into()),
+                preset_id: Some("codex-acp".into()),
+                registry_id: Some("codex-acp".into()),
+                registry_version: Some("0.9.3".into()),
+                custom_models: Vec::new(),
+                hidden_models: Vec::new(),
+                customized: true,
+                account_family: Some(AccountFamily::Codex),
+                account_binding: AgentAccountBinding::FollowActive {},
+                resolved_binary_path: Some("~/.pigcode/acp-registry/codex-acp/codex-acp".into()),
+                has_api_key: false,
+                install_hint: None,
+                binary_path: "codex-acp".into(),
+                config_dir: "~/.codex".into(),
+                default_model_id: Some("gpt-5.3-codex".into()),
+                models: vec![
+                    AgentModelItem {
+                        id: "gpt-5.3-codex".into(),
+                        display_name: "GPT-5.3 Codex".into(),
+                        is_default: true,
+                        enabled: true,
+                        is_custom: false,
+                        context_window: Some(256),
+                    },
+                    AgentModelItem {
+                        id: "o4-mini".into(),
+                        display_name: "o4-mini".into(),
+                        is_default: false,
+                        enabled: true,
+                        is_custom: false,
+                        context_window: Some(200),
+                    },
+                ],
+                config_summary: Some(AgentConfigSummary {
+                    command: Some("codex-acp".into()),
+                    args: Vec::new(),
+                    config_dir: None,
+                    env: BTreeMap::new(),
+                    secret_env_keys: vec!["OPENAI_API_KEY".into()],
+                    has_api_key: false,
+                    auth_method_id: Some("openai-api-key".into()),
+                    live_only: false,
+                    resolved_binary_path: Some(
+                        "~/.pigcode/acp-registry/codex-acp/codex-acp".into(),
+                    ),
+                }),
+            },
+            AgentConfigItem {
+                id: "antigravity".into(),
+                agent_id: "acp".into(),
+                name: "Antigravity".into(),
+                installed: true,
+                enabled: true,
+                origin: Some(AgentInstanceOrigin::AutoDiscovered),
+                version: None,
+                status_message: Some("已自动发现本机 CLI".into()),
+                auth_summary: None,
+                accent_color: None,
+                preset_id: None,
+                registry_id: None,
+                registry_version: None,
+                custom_models: Vec::new(),
+                hidden_models: Vec::new(),
+                customized: false,
+                account_family: None,
+                account_binding: AgentAccountBinding::FollowActive {},
+                resolved_binary_path: Some("/usr/local/bin/agy".into()),
+                has_api_key: false,
+                install_hint: None,
+                binary_path: "agy".into(),
+                config_dir: "~/.gemini/antigravity".into(),
+                default_model_id: Some("gemini-2.5-pro".into()),
+                models: vec![
+                    AgentModelItem {
+                        id: "gemini-2.5-pro".into(),
+                        display_name: "Gemini 2.5 Pro".into(),
+                        is_default: true,
+                        enabled: true,
+                        is_custom: false,
+                        context_window: Some(1000),
+                    },
+                    AgentModelItem {
+                        id: "gemini-2.5-flash".into(),
+                        display_name: "Gemini 2.5 Flash".into(),
+                        is_default: false,
+                        enabled: true,
+                        is_custom: false,
+                        context_window: Some(1000),
+                    },
+                ],
+                config_summary: Some(AgentConfigSummary {
+                    command: Some("agy".into()),
+                    args: Vec::new(),
+                    config_dir: None,
+                    env: BTreeMap::new(),
+                    secret_env_keys: Vec::new(),
+                    has_api_key: false,
+                    auth_method_id: None,
+                    live_only: false,
+                    resolved_binary_path: Some("/usr/local/bin/agy".into()),
+                }),
+            },
+            AgentConfigItem {
+                id: "opencode".into(),
+                agent_id: "acp".into(),
+                name: "OpenCode".into(),
+                installed: true,
+                enabled: true,
+                origin: Some(AgentInstanceOrigin::AutoDiscovered),
+                version: Some("0.4.12".into()),
+                status_message: Some("已自动发现本机 CLI".into()),
+                auth_summary: None,
+                accent_color: None,
+                preset_id: Some("opencode-acp".into()),
+                registry_id: None,
+                registry_version: None,
+                custom_models: Vec::new(),
+                hidden_models: Vec::new(),
+                customized: false,
+                account_family: None,
+                account_binding: AgentAccountBinding::FollowActive {},
+                resolved_binary_path: Some("/opt/homebrew/bin/opencode".into()),
+                has_api_key: false,
+                install_hint: None,
+                binary_path: "opencode".into(),
+                config_dir: "~/.config/opencode".into(),
+                default_model_id: Some("opencode-auto".into()),
+                models: vec![
+                    AgentModelItem {
+                        id: "opencode-auto".into(),
+                        display_name: "Auto".into(),
+                        is_default: true,
+                        enabled: true,
+                        is_custom: false,
+                        context_window: Some(200),
+                    },
+                    AgentModelItem {
+                        id: "opencode-sonnet".into(),
+                        display_name: "Claude Sonnet".into(),
+                        is_default: false,
+                        enabled: true,
+                        is_custom: false,
+                        context_window: Some(200),
+                    },
+                ],
+                config_summary: Some(AgentConfigSummary {
+                    command: Some("opencode".into()),
+                    args: vec!["acp".into()],
+                    config_dir: None,
+                    env: BTreeMap::new(),
+                    secret_env_keys: Vec::new(),
+                    has_api_key: false,
+                    auth_method_id: None,
+                    live_only: false,
+                    resolved_binary_path: Some("/opt/homebrew/bin/opencode".into()),
+                }),
+            },
+        ];
+
+        let mut detail_draft = AgentDetailDraft::default();
+        if let Some(first) = sample_agents.first() {
+            detail_draft.instance_id = first.id.clone();
+            detail_draft.display_name_edit = TextEdit::new(&first.name);
+            detail_draft.command_edit = TextEdit::new(&first.binary_path);
+            detail_draft
+                .env_rows
+                .push(SecretKvRow::new(1, "", "", false, false));
+            detail_draft.next_env_id = 2;
+        }
+
         Self {
             section: SettingsSection::Agents,
             search_edit: TextEdit::new(""),
             active_host_id: "host_local".into(),
             selected_agent_idx: 0,
-            agents: vec![
-                AgentConfigItem {
-                    id: "claude".into(),
-                    agent_id: "claude".into(),
-                    name: "Claude Code".into(),
-                    installed: false,
-                    enabled: false,
-                    install_hint: Some("先安装 Claude Code，再运行 claude auth login 登录".into()),
-                    binary_path: "claude".into(),
-                    config_dir: "~/.claude".into(),
-                    default_model_id: Some("Default".into()),
-                    models: vec![
-                        AgentModelItem {
-                            id: "Default".into(),
-                            display_name: "Default".into(),
-                            is_default: true,
-                            enabled: true,
-                        },
-                        AgentModelItem {
-                            id: "Opus".into(),
-                            display_name: "Opus".into(),
-                            is_default: false,
-                            enabled: true,
-                        },
-                        AgentModelItem {
-                            id: "Sonnet".into(),
-                            display_name: "Sonnet".into(),
-                            is_default: false,
-                            enabled: true,
-                        },
-                        AgentModelItem {
-                            id: "Haiku".into(),
-                            display_name: "Haiku".into(),
-                            is_default: false,
-                            enabled: true,
-                        },
-                    ],
-                    config_summary: None,
-                },
-                AgentConfigItem {
-                    id: "codex".into(),
-                    agent_id: "acp".into(),
-                    name: "Codex".into(),
-                    installed: true,
-                    enabled: true,
-                    install_hint: None,
-                    binary_path: "codex-acp".into(),
-                    config_dir: "~/.codex".into(),
-                    default_model_id: Some("gpt-5.3-codex".into()),
-                    models: vec![
-                        AgentModelItem {
-                            id: "gpt-5.3-codex".into(),
-                            display_name: "gpt-5.3-codex".into(),
-                            is_default: true,
-                            enabled: true,
-                        },
-                        AgentModelItem {
-                            id: "o4-mini".into(),
-                            display_name: "o4-mini".into(),
-                            is_default: false,
-                            enabled: true,
-                        },
-                    ],
-                    config_summary: Some(AgentConfigSummary {
-                        command: Some("codex-acp".into()),
-                        args: Vec::new(),
-                        env: BTreeMap::new(),
-                        secret_env_keys: vec!["OPENAI_API_KEY".into()],
-                        auth_method_id: Some("openai-api-key".into()),
-                        live_only: false,
-                    }),
-                },
-                AgentConfigItem {
-                    id: "antigravity".into(),
-                    agent_id: "acp".into(),
-                    name: "Antigravity".into(),
-                    installed: true,
-                    enabled: true,
-                    install_hint: None,
-                    binary_path: "agy".into(),
-                    config_dir: "~/.gemini/antigravity".into(),
-                    default_model_id: Some("Default".into()),
-                    models: vec![AgentModelItem {
-                        id: "Default".into(),
-                        display_name: "Default".into(),
-                        is_default: true,
-                        enabled: true,
-                    }],
-                    config_summary: Some(AgentConfigSummary {
-                        command: Some("agy".into()),
-                        args: Vec::new(),
-                        env: BTreeMap::new(),
-                        secret_env_keys: Vec::new(),
-                        auth_method_id: None,
-                        live_only: false,
-                    }),
-                },
-                AgentConfigItem {
-                    id: "fake".into(),
-                    agent_id: "acp".into(),
-                    name: "Fake Agent".into(),
-                    installed: true,
-                    enabled: false,
-                    install_hint: None,
-                    binary_path: "fake-agent".into(),
-                    config_dir: "~/.pigcode/fake".into(),
-                    default_model_id: Some("Fake Sage".into()),
-                    models: vec![AgentModelItem {
-                        id: "Fake Sage".into(),
-                        display_name: "Fake Sage".into(),
-                        is_default: true,
-                        enabled: true,
-                    }],
-                    config_summary: Some(AgentConfigSummary {
-                        command: Some("fake-agent".into()),
-                        args: Vec::new(),
-                        env: BTreeMap::new(),
-                        secret_env_keys: Vec::new(),
-                        auth_method_id: None,
-                        live_only: false,
-                    }),
-                },
-            ],
-            new_model_edit: TextEdit::new(""),
+            agent_pane_selection: AgentPaneSelection::Agent("claude".into()),
+            account_pool: sample_account_pool,
+            agent_detail: detail_draft,
+            agent_binding_menu_open: false,
+            add_agent_tab: AddAgentTab::RecommendedAndRegistry,
+            new_instance_kind: NewInstanceKind::ClaudeInstance,
+            new_claude_draft: NewClaudeInstanceDraft::default(),
+            pending_select_agent_id: None,
+            pending_probe_agent_id: None,
+            pending_confirm_delete_agent_id: None,
+            agents: sample_agents,
             agent_binary_edit: TextEdit::new(""),
-            agent_api_key_edit: TextEdit::new(""),
             add_agent_menu_open: false,
             custom_acp: CustomAcpDraft::default(),
             agent_probes: sample_probes,
@@ -2271,6 +2775,9 @@ pub struct DesktopState {
     pub local_profile_dir: Option<PathBuf>,
     pub local_host_error: Option<String>,
     pub host_colors: HashMap<String, HostDotColor>,
+    /// Per-host hydrated Account Pool states (`host_id -> family -> state`), preventing cross-host
+    /// bleed between Settings host selection and active Composer / Model Picker host context.
+    pub host_account_families: HashMap<String, BTreeMap<AccountFamily, AccountFamilyState>>,
     pub composer: ComposerState,
     // Bottom terminal drawer multi-tab state (matching legacy `terminal-drawer.tsx`)
     pub bottom_terminals: Vec<BottomTerminalTab>,
@@ -2775,6 +3282,7 @@ impl Default for DesktopState {
             local_profile_dir: None,
             local_host_error: None,
             host_colors: HashMap::new(),
+            host_account_families: HashMap::new(),
             composer,
             bottom_terminals: vec![BottomTerminalTab {
                 seq: 1,
@@ -2931,6 +3439,10 @@ impl Default for DesktopState {
             toast_message: None,
             toast_expires_at: None,
         };
+        state.host_account_families.insert(
+            state.selected_host_id.clone(),
+            state.settings.account_pool.families.clone(),
+        );
         state.sync_composer_thread_mentions();
         state
     }
@@ -2943,6 +3455,14 @@ impl DesktopState {
     pub fn new_live() -> Self {
         let mut settings = SettingsState::sample();
         settings.agents.clear();
+        settings.account_pool = AccountPoolUiState::default();
+        settings.agent_detail = AgentDetailDraft::default();
+        settings.agent_pane_selection = AgentPaneSelection::AddAgent;
+        settings.agent_binding_menu_open = false;
+        settings.new_claude_draft = NewClaudeInstanceDraft::default();
+        settings.pending_select_agent_id = None;
+        settings.pending_probe_agent_id = None;
+        settings.pending_confirm_delete_agent_id = None;
         settings.devices.clear();
         settings.mcp_servers.clear();
         settings.mcp_discovered_files.clear();
@@ -2971,6 +3491,7 @@ impl DesktopState {
             local_profile_dir: None,
             local_host_error: None,
             host_colors: HashMap::new(),
+            host_account_families: HashMap::new(),
             composer,
             bottom_terminals: vec![BottomTerminalTab {
                 seq: 1,
@@ -3960,6 +4481,7 @@ impl DesktopState {
         if !self.favorite_models.remove(&key) {
             self.favorite_models.insert(key);
         }
+        self.persist_ui_prefs();
     }
 
     #[must_use]
@@ -3982,6 +4504,15 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             agent_id: "claude".into(),
             display_name: "Claude Code".into(),
             available: true,
+            enabled: true,
+            origin: Some(AgentInstanceOrigin::BuiltinDefault),
+            version: Some("2.1.76".into()),
+            status_message: Some("就绪".into()),
+            auth_summary: Some("系统默认 · dev@pigcode.dev (Max)".into()),
+            accent_color: None,
+            preset_id: None,
+            registry_id: None,
+            registry_version: None,
             models: vec![
                 AgentModelOption {
                     id: "claude-sonnet-4-5".into(),
@@ -4000,8 +4531,56 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
                 },
             ],
             default_model_id: Some("claude-sonnet-4-5".into()),
+            custom_models: Vec::new(),
+            hidden_models: Vec::new(),
             supported_permission_modes: all_perms.clone(),
             supports_plan_mode: true,
+            customized: false,
+            account_family: Some(AccountFamily::Claude),
+            account_binding: AgentAccountBinding::FollowActive {},
+            config_summary: None,
+        },
+        AgentInstanceOption {
+            id: "claude-glm".into(),
+            agent_id: "claude".into(),
+            display_name: "Claude · GLM".into(),
+            available: true,
+            enabled: true,
+            origin: Some(AgentInstanceOrigin::Custom),
+            version: Some("2.1.76".into()),
+            status_message: Some("就绪".into()),
+            auth_summary: Some("API 供应商 · GLM-5.2".into()),
+            accent_color: Some("#2563EB".into()),
+            preset_id: None,
+            registry_id: None,
+            registry_version: None,
+            models: vec![
+                AgentModelOption {
+                    id: "glm-5".into(),
+                    display_name: "glm-5".into(),
+                    context_window: None,
+                },
+                AgentModelOption {
+                    id: "claude-sonnet-4-5".into(),
+                    display_name: "Claude Sonnet 4.5".into(),
+                    context_window: Some(200),
+                },
+                AgentModelOption {
+                    id: "claude-haiku-3-5".into(),
+                    display_name: "Claude Haiku 3.5".into(),
+                    context_window: Some(200),
+                },
+            ],
+            default_model_id: Some("glm-5".into()),
+            custom_models: vec!["glm-5".into()],
+            hidden_models: vec!["claude-haiku-3-5".into()],
+            supported_permission_modes: all_perms.clone(),
+            supports_plan_mode: true,
+            customized: true,
+            account_family: Some(AccountFamily::Claude),
+            account_binding: AgentAccountBinding::Pinned {
+                account_id: "acct_claude_glm".into(),
+            },
             config_summary: None,
         },
         AgentInstanceOption {
@@ -4009,6 +4588,15 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             agent_id: "acp".into(),
             display_name: "Codex".into(),
             available: true,
+            enabled: true,
+            origin: Some(AgentInstanceOrigin::Registry),
+            version: Some("0.9.4".into()),
+            status_message: Some("握手就绪".into()),
+            auth_summary: Some("系统默认 · dev@pigcode.dev (Plus)".into()),
+            accent_color: Some("#16A34A".into()),
+            preset_id: Some("codex-acp".into()),
+            registry_id: Some("codex-acp".into()),
+            registry_version: Some("0.9.3".into()),
             models: vec![
                 AgentModelOption {
                     id: "gpt-5.3-codex".into(),
@@ -4022,8 +4610,13 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
                 },
             ],
             default_model_id: Some("gpt-5.3-codex".into()),
+            custom_models: Vec::new(),
+            hidden_models: Vec::new(),
             supported_permission_modes: all_perms.clone(),
             supports_plan_mode: true,
+            customized: true,
+            account_family: Some(AccountFamily::Codex),
+            account_binding: AgentAccountBinding::FollowActive {},
             config_summary: None,
         },
         AgentInstanceOption {
@@ -4031,6 +4624,15 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             agent_id: "acp".into(),
             display_name: "Antigravity".into(),
             available: true,
+            enabled: true,
+            origin: Some(AgentInstanceOrigin::AutoDiscovered),
+            version: None,
+            status_message: Some("已自动发现本机 CLI".into()),
+            auth_summary: None,
+            accent_color: None,
+            preset_id: None,
+            registry_id: None,
+            registry_version: None,
             models: vec![
                 AgentModelOption {
                     id: "gemini-2.5-pro".into(),
@@ -4044,8 +4646,13 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
                 },
             ],
             default_model_id: Some("gemini-2.5-pro".into()),
+            custom_models: Vec::new(),
+            hidden_models: Vec::new(),
             supported_permission_modes: all_perms.clone(),
             supports_plan_mode: true,
+            customized: false,
+            account_family: None,
+            account_binding: AgentAccountBinding::FollowActive {},
             config_summary: None,
         },
         AgentInstanceOption {
@@ -4053,6 +4660,15 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             agent_id: "acp".into(),
             display_name: "OpenCode".into(),
             available: true,
+            enabled: true,
+            origin: Some(AgentInstanceOrigin::AutoDiscovered),
+            version: Some("0.4.12".into()),
+            status_message: Some("已自动发现本机 CLI".into()),
+            auth_summary: None,
+            accent_color: None,
+            preset_id: Some("opencode-acp".into()),
+            registry_id: None,
+            registry_version: None,
             models: vec![
                 AgentModelOption {
                     id: "opencode-auto".into(),
@@ -4066,8 +4682,13 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
                 },
             ],
             default_model_id: Some("opencode-auto".into()),
+            custom_models: Vec::new(),
+            hidden_models: Vec::new(),
             supported_permission_modes: all_perms,
             supports_plan_mode: false,
+            customized: false,
+            account_family: None,
+            account_binding: AgentAccountBinding::FollowActive {},
             config_summary: None,
         },
     ]

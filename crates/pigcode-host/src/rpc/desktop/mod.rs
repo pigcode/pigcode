@@ -38,7 +38,9 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agents::{ApprovalError, ProcessTreeRegistry, RunScheduler, SchedulerError};
-use crate::capabilities::{AcpRegistryManager, CapabilitySecretStore, McpManager, SkillsManager};
+use crate::capabilities::{
+    AccountManager, AcpRegistryManager, CapabilitySecretStore, McpManager, SkillsManager,
+};
 use crate::config::HostConfig;
 use crate::crypto::{AgentSecretStore, MasterKey};
 use crate::git::{CheckpointEngine, GitCli, GitError};
@@ -64,6 +66,7 @@ pub struct DesktopRpcDeps {
     pub mcp_manager: McpManager,
     pub skills_manager: SkillsManager,
     pub acp_registry: AcpRegistryManager,
+    pub account_manager: AccountManager,
     pub process_tree: ProcessTreeRegistry,
     pub git_cli: GitCli,
     pub checkpoints: CheckpointEngine,
@@ -102,8 +105,15 @@ impl DesktopRpcDeps {
             AcpRegistryManager::new(&host_config.profile_dir, effective_path.clone());
         let capability_secret_store =
             CapabilitySecretStore::in_profile_dir(&host_config.profile_dir, master_key.clone());
-        let secret_store = AgentSecretStore::in_profile_dir(&host_config.profile_dir, master_key);
         let process_tree = ProcessTreeRegistry::new(&host_config.profile_dir);
+        let account_manager = AccountManager::new(
+            &host_config.profile_dir,
+            settings_store.clone(),
+            master_key.clone(),
+            process_tree.clone(),
+            effective_path.clone(),
+        );
+        let secret_store = AgentSecretStore::in_profile_dir(&host_config.profile_dir, master_key);
         Self {
             storage,
             scheduler,
@@ -114,6 +124,7 @@ impl DesktopRpcDeps {
             mcp_manager,
             skills_manager,
             acp_registry,
+            account_manager,
             process_tree,
             git_cli,
             checkpoints,
@@ -496,6 +507,22 @@ impl DesktopRpcDispatcher {
             desktop_only::ACP_REGISTRY_UNINSTALL => {
                 capabilities::acp_registry_uninstall(&self.inner, params).await
             }
+            desktop_only::ACCOUNT_LIST => capabilities::account_list(&self.inner, params).await,
+            desktop_only::ACCOUNT_SELECT => capabilities::account_select(&self.inner, params).await,
+            desktop_only::ACCOUNT_SIGN_IN_START => {
+                capabilities::account_sign_in_start(&self.inner, params).await
+            }
+            desktop_only::ACCOUNT_SIGN_IN_STATUS => {
+                capabilities::account_sign_in_status(&self.inner, params)
+            }
+            desktop_only::ACCOUNT_SIGN_IN_CANCEL => {
+                capabilities::account_sign_in_cancel(&self.inner, params).await
+            }
+            desktop_only::ACCOUNT_UPSERT_API_GATEWAY => {
+                capabilities::account_upsert_api_gateway(&self.inner, params).await
+            }
+            desktop_only::ACCOUNT_RENAME => capabilities::account_rename(&self.inner, params),
+            desktop_only::ACCOUNT_DELETE => capabilities::account_delete(&self.inner, params).await,
 
             unknown => Err(RpcError::new(
                 ErrorCode::MethodNotFound,

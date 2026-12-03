@@ -108,7 +108,15 @@
       "agent.probe",
       "acp.registry.list",
       "acp.registry.install",
-      "acp.registry.uninstall"
+      "acp.registry.uninstall",
+      "account.list",
+      "account.select",
+      "account.signInStart",
+      "account.signInStatus",
+      "account.signInCancel",
+      "account.upsertApiGateway",
+      "account.rename",
+      "account.delete"
     ],
     "admin": [
       "host.status",

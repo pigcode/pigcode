@@ -4,7 +4,7 @@
 pub mod desktop;
 pub mod mobile;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
@@ -12,21 +12,28 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use pigcode_protocol::domain::{
-    CheckpointPhase, DeviceRole, HostEvent, ThreadEventPayload, ThreadSummary,
+    AccountFamily, AgentAccountBinding, CapabilityChangeKind, CheckpointPhase, DeviceRole,
+    HostEvent, ThreadEventPayload, ThreadSummary,
 };
 use pigcode_protocol::methods::desktop_only;
 use pigcode_protocol::rpc::{
     ErrorCode, RpcError, RpcFailure, RpcMessage, RpcNotification, RpcRequest,
 };
+use serde_json::{Map, Value};
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::agents::claude::CLAUDE_ADAPTER_ID;
 use crate::agents::{AgentLaunchConfig, RunScheduler};
-use crate::capabilities::CapabilitySecretStore;
+use crate::capabilities::{AccountManager, CapabilitySecretStore};
 use crate::crypto::AgentSecretStore;
-use crate::rpc::desktop::management::{KEY_AGENT_INSTANCES, StoredAgentInstanceConfig};
+use crate::rpc::desktop::management::{
+    KEY_AGENT_INSTANCES, StoredAgentInstanceConfig, apply_instance_config_dir_env,
+    filter_default_model_placeholder, infer_account_family, is_builtin_default_claude_id,
+    is_legacy_bare_acp_placeholder,
+};
 use crate::settings::SettingsStore;
 use crate::transport::{AuthenticatedPeer, BoxFuture, PeerMessageSender, ReadySessionHandler};
 
@@ -48,8 +55,8 @@ pub enum RoleRpcError {
     AlreadyAttached,
 }
 
-/// Optional settings/secret context allowing [`RoleRpcDispatcher`] to synchronize Desktop
-/// `agent.configure` updates into [`MobileRpcDispatcher`]'s in-memory instance catalog.
+/// Optional settings/secret/account context allowing [`RoleRpcDispatcher`] to synchronize Desktop
+/// Agent & Account Pool updates into [`MobileRpcDispatcher`]'s in-memory instance catalog.
 #[derive(Debug, Clone)]
 pub struct InstanceSyncConfig {
     pub settings_store: SettingsStore,
@@ -57,41 +64,52 @@ pub struct InstanceSyncConfig {
     pub capability_secret_store: CapabilitySecretStore,
     pub profile_dir: PathBuf,
     pub effective_path: Option<OsString>,
+    pub account_manager: Option<AccountManager>,
 }
 
 /// Loads configured Agent instances from `settings.json["agents.instances"]`, unsealing any
-/// `local:v1:` secret slots, and projects them into [`AgentInstanceConfig`] entries suitable for
-/// [`MobileRpcDispatcher`].
+/// `local:v1:` secret slots, layering Account Pool env + `account_fingerprint` + `config_dir`
+/// (RFC 06 §4.3), synthesizing the default `claude` slot when absent, filtering disabled entries
+/// and legacy bare `"acp"` placeholders, and projecting them into [`AgentInstanceConfig`] entries
+/// suitable for [`MobileRpcDispatcher`].
 #[must_use]
 pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstanceConfig> {
-    let outcome = match sync.settings_store.load() {
-        Ok(outcome) => outcome,
+    let stored: Vec<StoredAgentInstanceConfig> = match sync.settings_store.load() {
+        Ok(outcome) => match outcome.document.get_typed(KEY_AGENT_INSTANCES) {
+            Ok(Some(list)) => list,
+            Ok(None) => Vec::new(),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to decode settings.json[agents.instances] while syncing mobile Agent instances"
+                );
+                Vec::new()
+            }
+        },
         Err(err) => {
             warn!(
                 error = %err,
                 "failed to load settings.json while syncing mobile Agent instances"
             );
-            return Vec::new();
+            Vec::new()
         }
     };
 
-    let stored: Vec<StoredAgentInstanceConfig> = match outcome
-        .document
-        .get_typed(KEY_AGENT_INSTANCES)
-    {
-        Ok(Some(list)) => list,
-        Ok(None) => return Vec::new(),
-        Err(err) => {
-            warn!(
-                error = %err,
-                "failed to decode settings.json[agents.instances] while syncing mobile Agent instances"
-            );
-            return Vec::new();
-        }
-    };
+    let mut instances = Vec::with_capacity(stored.len().saturating_add(1));
+    let mut has_default_claude = false;
 
-    let mut instances = Vec::with_capacity(stored.len());
     for entry in stored {
+        // Ignore legacy bare `"acp"` placeholder records lacking a concrete command/preset.
+        if is_legacy_bare_acp_placeholder(&entry) {
+            continue;
+        }
+        if is_builtin_default_claude_id(&entry.instance_id) && entry.agent_id == CLAUDE_ADAPTER_ID {
+            has_default_claude = true;
+        }
+        if !entry.enabled {
+            continue;
+        }
+
         let api_key = match &entry.secret_slot_id {
             Some(slot_id) => match sync.secret_store.unseal_slot_str(slot_id) {
                 Ok(secret) => secret.map(|s| (*s).clone()),
@@ -108,7 +126,38 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
             None => None,
         };
 
-        let mut env = entry.env;
+        // Layer 1: Account Pool runtime context (env + account_fingerprint).
+        let family = infer_account_family(&entry.agent_id, &entry.instance_id, &entry.extra);
+        let mut env = BTreeMap::new();
+        let mut account_fingerprint = None;
+        if let (Some(fam), Some(mgr)) = (family, sync.account_manager.as_ref()) {
+            match mgr.resolve_runtime_context(fam, &entry.account_binding) {
+                Ok(ctx) => {
+                    env.extend(ctx.env);
+                    account_fingerprint = Some(ctx.account_fingerprint);
+                }
+                Err(err) => {
+                    warn!(
+                        instance_id = %entry.instance_id,
+                        error = %err,
+                        "failed to resolve Account Pool context while syncing mobile Agent catalog; skipping instance"
+                    );
+                    continue;
+                }
+            }
+        }
+
+        // Layer 2: Explicit instance-level `configDir`.
+        if let Some(ref dir) = entry.config_dir {
+            apply_instance_config_dir_env(&mut env, family, &entry.agent_id, dir);
+        }
+
+        // Layer 3: Plain instance-level `env`.
+        for (k, v) in entry.env {
+            env.insert(k, v);
+        }
+
+        // Layer 4: Sealed instance-level `secretEnv`.
         if let Some(slot_id) = entry.secret_env_slot_id.as_deref() {
             match sync.capability_secret_store.unseal_map(slot_id) {
                 Ok(secret_env) => {
@@ -136,6 +185,7 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
             api_key,
             effective_path: sync.effective_path.clone(),
             profile_dir: Some(sync.profile_dir.clone()),
+            account_fingerprint,
             extra: entry.extra,
         };
 
@@ -143,9 +193,47 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
             id: entry.instance_id,
             agent_id: entry.agent_id,
             display_name: entry.display_name,
-            default_model_id: entry.default_model_id,
+            default_model_id: filter_default_model_placeholder(entry.default_model_id),
             launch_config,
         });
+    }
+
+    // Synthesize the built-in default `claude` slot when absent from `agents.instances` so Mobile
+    // always receives the active Claude Account Pool context + fingerprint instead of falling back
+    // to a bare `registry.list()` catalog.
+    if !has_default_claude && let Some(mgr) = sync.account_manager.as_ref() {
+        let (env, account_fingerprint) = match mgr
+            .resolve_runtime_context(AccountFamily::Claude, &AgentAccountBinding::FollowActive {})
+        {
+            Ok(ctx) => (ctx.env, Some(ctx.account_fingerprint)),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to resolve default Claude Account Pool context while syncing mobile catalog"
+                );
+                (BTreeMap::new(), None)
+            }
+        };
+        instances.insert(
+            0,
+            AgentInstanceConfig {
+                id: CLAUDE_ADAPTER_ID.to_owned(),
+                agent_id: CLAUDE_ADAPTER_ID.to_owned(),
+                display_name: None,
+                default_model_id: None,
+                launch_config: AgentLaunchConfig {
+                    instance_id: Some(CLAUDE_ADAPTER_ID.to_owned()),
+                    binary_path: None,
+                    launch_args: Vec::new(),
+                    env,
+                    api_key: None,
+                    effective_path: sync.effective_path.clone(),
+                    profile_dir: Some(sync.profile_dir.clone()),
+                    account_fingerprint,
+                    extra: Value::Object(Map::new()),
+                },
+            },
+        );
     }
 
     instances
@@ -251,6 +339,7 @@ impl RoleRpcDispatcher {
         let desktop_rx = desktop.subscribe_events();
         let scheduler_rx = scheduler.map(RunScheduler::subscribe_events);
         let mobile_for_bridge = mobile.clone();
+        let instance_sync_for_bridge = instance_sync.clone();
         let shutdown_rx = self.inner.shutdown_tx.subscribe();
 
         let attached = AttachedDispatchers {
@@ -270,6 +359,7 @@ impl RoleRpcDispatcher {
                 desktop_rx,
                 scheduler_rx,
                 mobile_for_bridge,
+                instance_sync_for_bridge,
                 shutdown_rx,
             ));
             let mut guard = self
@@ -379,7 +469,10 @@ impl RoleRpcDispatcher {
             desktop_only::AGENT_CONFIGURE
             | desktop_only::AGENT_DELETE
             | desktop_only::ACP_REGISTRY_INSTALL
-            | desktop_only::ACP_REGISTRY_UNINSTALL => {
+            | desktop_only::ACP_REGISTRY_UNINSTALL
+            | desktop_only::ACCOUNT_SELECT
+            | desktop_only::ACCOUNT_UPSERT_API_GATEWAY
+            | desktop_only::ACCOUNT_DELETE => {
                 self.sync_mobile_instances();
             }
             desktop_only::HOST_SET_NAME => {
@@ -535,6 +628,7 @@ async fn run_desktop_to_mobile_event_bridge(
     mut desktop_rx: broadcast::Receiver<HostEvent>,
     mut scheduler_rx: Option<broadcast::Receiver<HostEvent>>,
     mobile: MobileRpcDispatcher,
+    instance_sync: Option<InstanceSyncConfig>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut seen_scheduler_threads: VecDeque<ThreadSummary> =
@@ -549,9 +643,22 @@ async fn run_desktop_to_mobile_event_bridge(
 
         match received {
             Ok(event) => match event {
-                // `ProjectChanged` and `CapabilitiesChanged` are emitted solely by Desktop
-                // management paths (never RunScheduler). `MobileRpcDispatcher` strips `rootPath`
-                // before delivering to mobile connections.
+                // `CapabilitiesChanged::Agents` can originate asynchronously (e.g. background
+                // `account.signInStart` OAuth completion); re-sync Mobile's instance catalog
+                // BEFORE forwarding the event so Mobile sees the new Account Pool env/fingerprint.
+                HostEvent::CapabilitiesChanged {
+                    kind: CapabilityChangeKind::Agents,
+                    ..
+                } => {
+                    if let Some(ref sync) = instance_sync {
+                        let instances = load_mobile_agent_instances(sync);
+                        mobile.set_instances(instances, None);
+                    }
+                    mobile.publish_event(event);
+                }
+                // `ProjectChanged` and other `CapabilitiesChanged` events are emitted solely by
+                // Desktop management paths (never RunScheduler). `MobileRpcDispatcher` strips
+                // `rootPath` before delivering to mobile connections.
                 HostEvent::ProjectChanged { .. } | HostEvent::CapabilitiesChanged { .. } => {
                     mobile.publish_event(event);
                 }

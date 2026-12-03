@@ -9,30 +9,36 @@ use std::future::Future;
 use std::pin::Pin;
 
 use pigcode_protocol::methods::{
-    AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
-    AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
-    AgentDeleteParams, AgentDeleteResult, AgentProbeParams, AgentProbeResult, McpDeleteParams,
-    McpDeleteResult, McpImportParams, McpImportResult, McpListParams, McpListResult,
-    McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult, McpUpsertParams,
-    McpUpsertResult, PairingViewResult, RelayViewResult, SkillDeleteParams, SkillDeleteResult,
-    SkillImportParams, SkillImportResult, SkillListParams, SkillListResult, SkillReadParams,
-    SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
-    ThreadEventsResult, ThreadSubscribeResult, desktop_only, shared,
+    AccountDeleteParams, AccountDeleteResult, AccountListParams, AccountListResult,
+    AccountRenameParams, AccountRenameResult, AccountSelectParams, AccountSelectResult,
+    AccountSignInCancelParams, AccountSignInCancelResult, AccountSignInStartParams,
+    AccountSignInStartResult, AccountSignInStatusParams, AccountUpsertApiGatewayParams,
+    AccountUpsertApiGatewayResult, AcpRegistryInstallParams, AcpRegistryInstallResult,
+    AcpRegistryListParams, AcpRegistryListResult, AcpRegistryUninstallParams,
+    AcpRegistryUninstallResult, AgentDeleteParams, AgentDeleteResult, AgentProbeParams,
+    AgentProbeResult, McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult,
+    McpListParams, McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
+    McpUpsertParams, McpUpsertResult, PairingViewResult, RelayViewResult, SkillDeleteParams,
+    SkillDeleteResult, SkillImportParams, SkillImportResult, SkillListParams, SkillListResult,
+    SkillReadParams, SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams,
+    SkillUpsertResult, ThreadEventsResult, ThreadSubscribeResult, desktop_only, shared,
 };
 use pigcode_protocol::{
-    AgentInstanceOption, CheckpointSummary, DeviceSummary, HostEvent, HostId, HostSummary,
-    ProjectId, ProjectSummary, ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary,
-    WorktreeSummary,
+    AccountSignInStatusResult, AgentInstanceOption, CheckpointSummary, DeviceSummary, HostEvent,
+    HostId, HostSummary, ProjectId, ProjectSummary, ThreadEventPayload, ThreadId, ThreadStatus,
+    ThreadSummary, WorktreeSummary,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use pigcode_protocol::{
-    AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
-    AcpRegistryEntry, AgentConfigSummary, AttachmentId, CapabilityChangeKind, ImageAttachmentRef,
-    McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
-    McpToolSummary, McpTransport, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
+    AccountAuthState, AccountFamily, AccountFamilyState, AccountSignInPhase, AcpAuthMethodSummary,
+    AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult, AcpRegistryEntry,
+    AgentAccountBinding, AgentAccountKind, AgentAccountSummary, AgentConfigSummary,
+    AgentInstanceOrigin, AttachmentId, CapabilityChangeKind, ImageAttachmentRef, McpDiscoveredFile,
+    McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
+    SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary, SystemDefaultAccountSummary,
 };
 pub use remote::{
     RemoteClientError, RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,
@@ -218,6 +224,62 @@ pub trait CapabilityRpcExt: HostRpcCaller {
         params: &'a AcpRegistryUninstallParams,
     ) -> ClientRpcFuture<'a, Result<AcpRegistryUninstallResult, Self::Error>> {
         self.call_capability_typed(desktop_only::ACP_REGISTRY_UNINSTALL, params)
+    }
+
+    fn account_list<'a>(
+        &'a self,
+        params: &'a AccountListParams,
+    ) -> ClientRpcFuture<'a, Result<AccountListResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::ACCOUNT_LIST, params)
+    }
+
+    fn account_select<'a>(
+        &'a self,
+        params: &'a AccountSelectParams,
+    ) -> ClientRpcFuture<'a, Result<AccountSelectResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::ACCOUNT_SELECT, params)
+    }
+
+    fn account_sign_in_start<'a>(
+        &'a self,
+        params: &'a AccountSignInStartParams,
+    ) -> ClientRpcFuture<'a, Result<AccountSignInStartResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::ACCOUNT_SIGN_IN_START, params)
+    }
+
+    fn account_sign_in_status<'a>(
+        &'a self,
+        params: &'a AccountSignInStatusParams,
+    ) -> ClientRpcFuture<'a, Result<AccountSignInStatusResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::ACCOUNT_SIGN_IN_STATUS, params)
+    }
+
+    fn account_sign_in_cancel<'a>(
+        &'a self,
+        params: &'a AccountSignInCancelParams,
+    ) -> ClientRpcFuture<'a, Result<AccountSignInCancelResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::ACCOUNT_SIGN_IN_CANCEL, params)
+    }
+
+    fn account_upsert_api_gateway<'a>(
+        &'a self,
+        params: &'a AccountUpsertApiGatewayParams,
+    ) -> ClientRpcFuture<'a, Result<AccountUpsertApiGatewayResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::ACCOUNT_UPSERT_API_GATEWAY, params)
+    }
+
+    fn account_rename<'a>(
+        &'a self,
+        params: &'a AccountRenameParams,
+    ) -> ClientRpcFuture<'a, Result<AccountRenameResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::ACCOUNT_RENAME, params)
+    }
+
+    fn account_delete<'a>(
+        &'a self,
+        params: &'a AccountDeleteParams,
+    ) -> ClientRpcFuture<'a, Result<AccountDeleteResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::ACCOUNT_DELETE, params)
     }
 }
 
@@ -1070,5 +1132,218 @@ mod tests {
             },
         );
         assert_eq!(store.host_capabilities_revision(&host_id), 2);
+    }
+
+    #[tokio::test]
+    async fn capability_rpc_ext_account_methods_dispatch_expected_wire_names() {
+        use std::sync::Mutex;
+
+        struct MockCaller {
+            calls: Mutex<Vec<(String, Option<Value>)>>,
+        }
+
+        impl HostRpcCaller for MockCaller {
+            type Error = serde_json::Error;
+
+            fn call_json_rpc<'a>(
+                &'a self,
+                method: &'a str,
+                params: Option<Value>,
+            ) -> ClientRpcFuture<'a, Result<Value, Self::Error>> {
+                let method = method.to_owned();
+                Box::pin(async move {
+                    self.calls
+                        .lock()
+                        .expect("lock calls")
+                        .push((method.clone(), params));
+                    let sample_family = json!({
+                        "family": "claude",
+                        "activeAccountId": null,
+                        "systemDefault": {
+                            "family": "claude",
+                            "available": true,
+                            "authState": "authenticated"
+                        },
+                        "accounts": []
+                    });
+                    let resp = match method.as_str() {
+                        desktop_only::ACCOUNT_LIST => json!({
+                            "families": [sample_family]
+                        }),
+                        desktop_only::ACCOUNT_SELECT => json!({
+                            "familyState": {
+                                "family": "claude",
+                                "activeAccountId": "acct_1",
+                                "systemDefault": {
+                                    "family": "claude",
+                                    "available": true,
+                                    "authState": "authenticated"
+                                },
+                                "accounts": []
+                            }
+                        }),
+                        desktop_only::ACCOUNT_SIGN_IN_START => json!({
+                            "loginSessionId": "signin_1",
+                            "accountId": "acct_2",
+                            "family": "codex",
+                            "phase": "awaiting-browser",
+                            "authUrl": "https://auth.openai.com/authorize?state=1"
+                        }),
+                        desktop_only::ACCOUNT_SIGN_IN_STATUS => json!({
+                            "loginSessionId": "signin_1",
+                            "accountId": "acct_2",
+                            "family": "codex",
+                            "phase": "succeeded"
+                        }),
+                        desktop_only::ACCOUNT_SIGN_IN_CANCEL => json!({
+                            "cancelled": true
+                        }),
+                        desktop_only::ACCOUNT_UPSERT_API_GATEWAY => json!({
+                            "account": {
+                                "id": "gw_1",
+                                "family": "claude",
+                                "kind": "api-gateway",
+                                "label": "GLM Coding",
+                                "authState": "authenticated",
+                                "hasApiKey": true,
+                                "baseUrl": "https://open.bigmodel.cn/api/anthropic",
+                                "providerPreset": "glm-coding",
+                                "createdAtMs": 1_764_750_000_000i64
+                            },
+                            "familyState": sample_family
+                        }),
+                        desktop_only::ACCOUNT_RENAME => json!({
+                            "account": {
+                                "id": "gw_1",
+                                "family": "claude",
+                                "kind": "api-gateway",
+                                "label": "GLM 团队",
+                                "authState": "authenticated",
+                                "hasApiKey": true,
+                                "createdAtMs": 1_764_750_000_000i64
+                            }
+                        }),
+                        desktop_only::ACCOUNT_DELETE => json!({
+                            "deleted": true,
+                            "familyState": sample_family
+                        }),
+                        other => panic!("unexpected RPC method: {other}"),
+                    };
+                    Ok(resp)
+                })
+            }
+        }
+
+        let caller = MockCaller {
+            calls: Mutex::new(Vec::new()),
+        };
+
+        let listed = caller
+            .account_list(&AccountListParams {
+                family: Some(AccountFamily::Claude),
+            })
+            .await
+            .expect("account_list");
+        assert_eq!(listed.families.len(), 1);
+        assert_eq!(listed.families[0].family, AccountFamily::Claude);
+
+        let selected = caller
+            .account_select(&AccountSelectParams {
+                family: AccountFamily::Claude,
+                account_id: Some("acct_1".into()),
+            })
+            .await
+            .expect("account_select");
+        assert_eq!(
+            selected.family_state.active_account_id.as_deref(),
+            Some("acct_1")
+        );
+
+        let started = caller
+            .account_sign_in_start(&AccountSignInStartParams {
+                family: AccountFamily::Codex,
+                account_id: None,
+                label: Some("Work".into()),
+            })
+            .await
+            .expect("account_sign_in_start");
+        assert_eq!(started.login_session_id, "signin_1");
+        assert_eq!(started.phase, AccountSignInPhase::AwaitingBrowser);
+
+        let status = caller
+            .account_sign_in_status(&AccountSignInStatusParams {
+                login_session_id: "signin_1".into(),
+            })
+            .await
+            .expect("account_sign_in_status");
+        assert_eq!(status.phase, AccountSignInPhase::Succeeded);
+
+        let cancelled = caller
+            .account_sign_in_cancel(&AccountSignInCancelParams {
+                login_session_id: "signin_1".into(),
+            })
+            .await
+            .expect("account_sign_in_cancel");
+        assert!(cancelled.cancelled);
+
+        let upserted = caller
+            .account_upsert_api_gateway(&AccountUpsertApiGatewayParams {
+                family: AccountFamily::Claude,
+                account_id: None,
+                label: "GLM Coding".into(),
+                provider_preset: Some("glm-coding".into()),
+                base_url: Some("https://open.bigmodel.cn/api/anthropic".into()),
+                api_key: Some("secret-token".into()),
+                auth_env_var: Some("ANTHROPIC_AUTH_TOKEN".into()),
+                model_overrides: BTreeMap::new(),
+            })
+            .await
+            .expect("account_upsert_api_gateway");
+        assert_eq!(upserted.account.id, "gw_1");
+        assert!(upserted.account.has_api_key);
+        assert_eq!(
+            upserted.account.provider_preset.as_deref(),
+            Some("glm-coding")
+        );
+
+        let renamed = caller
+            .account_rename(&AccountRenameParams {
+                account_id: "gw_1".into(),
+                label: "GLM 团队".into(),
+            })
+            .await
+            .expect("account_rename");
+        assert_eq!(renamed.account.label, "GLM 团队");
+        assert!(renamed.account.has_api_key);
+
+        let deleted = caller
+            .account_delete(&AccountDeleteParams {
+                account_id: "gw_1".into(),
+            })
+            .await
+            .expect("account_delete");
+        assert!(deleted.deleted);
+        assert_eq!(deleted.family_state.active_account_id, None);
+
+        let methods: Vec<String> = caller
+            .calls
+            .lock()
+            .expect("lock calls")
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                desktop_only::ACCOUNT_LIST,
+                desktop_only::ACCOUNT_SELECT,
+                desktop_only::ACCOUNT_SIGN_IN_START,
+                desktop_only::ACCOUNT_SIGN_IN_STATUS,
+                desktop_only::ACCOUNT_SIGN_IN_CANCEL,
+                desktop_only::ACCOUNT_UPSERT_API_GATEWAY,
+                desktop_only::ACCOUNT_RENAME,
+                desktop_only::ACCOUNT_DELETE,
+            ]
+        );
     }
 }

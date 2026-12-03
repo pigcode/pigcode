@@ -13,7 +13,7 @@ use rune_kit::{Placement, TextInput, popover, scrim};
 use crate::state::{DesktopState, SettingsSection};
 use crate::state_sync::permission_mode_label;
 use crate::ui::icons;
-use crate::ui::theme::{PigcodeTheme, hex_rgb};
+use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 
 pub const FAVORITES_TAB: &str = "__favorites__";
 
@@ -21,6 +21,7 @@ struct PickerRowItem {
     instance_id: String,
     agent_id: String,
     instance_name: String,
+    account_label: Option<String>,
     available: bool,
     model_id: Option<String>,
     model_label: String,
@@ -49,6 +50,13 @@ pub fn build_composer_agent_selector(
         ),
     };
 
+    let selected_accent = selected_agent
+        .and_then(|inst| inst.accent_color.as_deref())
+        .and_then(parse_hex_rgb)
+        .map(|(r, g, b)| hex_rgb(r, g, b));
+    let selected_account_label =
+        selected_agent.and_then(|inst| state.resolve_effective_account_label(inst));
+
     let (perm_icon, perm_color) = permission_icon_and_color(state.selected_permission_mode, t);
     let open = state.agent_picker_open;
 
@@ -74,10 +82,12 @@ pub fn build_composer_agent_selector(
             s.composer_attach_menu_open = false;
             if next {
                 s.model_picker_search.replace_text("");
+                let enabled = s.enabled_composer_agent_options();
                 let default_tab = s
                     .selected_instance_id
                     .clone()
-                    .or_else(|| s.composer_agent_options().first().map(|a| a.id.clone()))
+                    .filter(|id| enabled.iter().any(|a| &a.id == id))
+                    .or_else(|| enabled.first().map(|a| a.id.clone()))
                     .unwrap_or_else(|| FAVORITES_TAB.into());
                 s.model_picker_tab = default_tab;
                 tx.focus_when_shown("model-picker-search-input", false);
@@ -89,14 +99,32 @@ pub fn build_composer_agent_selector(
             chip_agent_name,
             14.5,
             t,
-        ))
-        .child(
-            text(state.selected_agent_label.clone())
-                .font(t.ty_caption)
-                .color(t.text_primary)
-                .truncate()
-                .max_w(164.0),
+        ));
+    if let Some(ac) = selected_accent {
+        chip = chip.child(
+            el().key("composer-agent-accent-dot")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(ac)
+                .a11y_hidden(),
         );
+    }
+    chip = chip.child(
+        text(state.selected_agent_label.clone())
+            .font(t.ty_caption)
+            .color(t.text_primary)
+            .truncate()
+            .max_w(164.0),
+    );
+    if let Some(acct_lbl) = selected_account_label {
+        chip = chip.child(
+            text(format!("· {acct_lbl}"))
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .truncate()
+                .max_w(96.0),
+        );
+    }
 
     if let Some(eff) = state.selected_effort.as_deref() {
         chip = chip.child(
@@ -125,8 +153,8 @@ pub fn build_composer_agent_selector(
 }
 
 fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
-    let options = state.composer_agent_options();
-    let active_tab = resolve_active_tab(state, options);
+    let options = state.enabled_composer_agent_options();
+    let active_tab = resolve_active_tab(state, &options);
     let fav_gold = if t.dark {
         hex_rgb(0xE8, 0xB3, 0x39)
     } else {
@@ -185,10 +213,15 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .child(fav_btn)
         .child(el().w(22.0).h(1.0).my(2.0).fill(t.hairline).a11y_hidden());
 
-    for inst in options {
+    for inst in &options {
         let selected = active_tab == inst.id;
         let is_current = state.selected_instance_id.as_deref() == Some(inst.id.as_str());
         let tab_id = inst.id.clone();
+        let accent_dot = inst
+            .accent_color
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .map(|(r, g, b)| hex_rgb(r, g, b));
 
         let mut brand_el =
             icons::agent_brand_icon(&inst.agent_id, Some(&inst.id), &inst.display_name, 19.0, t);
@@ -214,6 +247,18 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 s.model_picker_permission_open = false;
             })
             .child(brand_el);
+
+        if let Some(ac) = accent_dot {
+            tab_btn = tab_btn.child(
+                el().key(format!("model-rail-accent-{}", inst.id))
+                    .size(7.0, 7.0)
+                    .radius(3.5)
+                    .fill(ac)
+                    .border(1.5, if selected { t.selected } else { t.field_bg })
+                    .pin(Some(2.0), Some(2.0), None, None)
+                    .a11y_hidden(),
+            );
+        }
 
         if is_current {
             tab_btn = tab_btn.child(
@@ -272,7 +317,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         );
     }
 
-    let rows = collect_picker_rows(state, options, &active_tab, &query);
+    let rows = collect_picker_rows(state, &options, &active_tab, &query);
     let mut list_col = col()
         .key("model-picker-list")
         .w_full()
@@ -385,6 +430,9 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             }
 
             let mut sub_parts = vec![item.instance_name.clone()];
+            if let Some(acct_lbl) = &item.account_label {
+                sub_parts.push(acct_lbl.clone());
+            }
             if let Some(ctx_k) = item.context_window {
                 sub_parts.push(format!("{ctx_k}K"));
             }
@@ -491,7 +539,51 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         }
     }
 
-    let right_pane = col()
+    let active_agent_header = if active_tab == FAVORITES_TAB {
+        None
+    } else {
+        options.iter().find(|a| a.id == active_tab).map(|inst| {
+            let accent = inst
+                .accent_color
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .map(|(r, g, b)| hex_rgb(r, g, b));
+            let acct_label = state.resolve_effective_account_label(inst);
+            let mut hdr = row()
+                .key(format!("model-picker-agent-header-{}", inst.id))
+                .w_full()
+                .h(28.0)
+                .px(12.0)
+                .gap(6.0)
+                .center_y()
+                .fill(t.field_bg.alpha(0.55));
+            if let Some(ac) = accent {
+                hdr = hdr.child(el().size(6.0, 6.0).radius(3.0).fill(ac).a11y_hidden());
+            }
+            hdr = hdr.child(
+                text(inst.display_name.clone())
+                    .font(t.ty_small)
+                    .color(t.text_secondary)
+                    .truncate(),
+            );
+            if let Some(lbl) = acct_label {
+                hdr = hdr
+                    .child(text("·").font(t.ty_small).color(t.text_muted))
+                    .child(
+                        el().key(format!("model-picker-account-badge-{}", inst.id))
+                            .px(6.0)
+                            .py(1.0)
+                            .radius(5.0)
+                            .fill(t.content_bg)
+                            .border(0.5, t.hairline)
+                            .child(text(lbl).font(t.ty_small).color(t.text_primary).truncate()),
+                    );
+            }
+            hdr
+        })
+    };
+
+    let mut right_pane = col()
         .key("model-picker-pane")
         .grow(1.0)
         .shrink()
@@ -501,8 +593,13 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .fill(t.elevated_bg)
         .clip_rounded(0.0)
         .child(search_bar)
-        .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden())
-        .child(list_col);
+        .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden());
+    if let Some(hdr) = active_agent_header {
+        right_pane = right_pane
+            .child(hdr)
+            .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden());
+    }
+    let right_pane = right_pane.child(list_col);
 
     let body = row()
         .key("model-picker-body")
@@ -798,6 +895,15 @@ fn resolve_active_tab(state: &DesktopState, options: &[AgentInstanceOption]) -> 
         .unwrap_or_else(|| FAVORITES_TAB.into())
 }
 
+fn visible_models(inst: &AgentInstanceOption) -> Vec<&pigcode_protocol::AgentModelOption> {
+    inst.models
+        .iter()
+        .filter(|m| {
+            !m.id.eq_ignore_ascii_case("default") && !inst.hidden_models.iter().any(|h| h == &m.id)
+        })
+        .collect()
+}
+
 fn collect_picker_rows(
     state: &DesktopState,
     options: &[AgentInstanceOption],
@@ -805,39 +911,54 @@ fn collect_picker_rows(
     query: &str,
 ) -> Vec<PickerRowItem> {
     let mut out = Vec::new();
-    let matches_query = |label: &str, id: &str, agent_name: &str| {
+    let matches_query = |label: &str, id: &str, agent_name: &str, acct: Option<&str>| {
         query.is_empty()
             || label.to_ascii_lowercase().contains(query)
             || id.to_ascii_lowercase().contains(query)
             || agent_name.to_ascii_lowercase().contains(query)
+            || acct.is_some_and(|a| a.to_ascii_lowercase().contains(query))
     };
 
     if active_tab == FAVORITES_TAB {
         for inst in options {
-            if inst.models.is_empty() {
+            let acct_label = state.resolve_effective_account_label(inst);
+            let models = visible_models(inst);
+            if models.is_empty() {
                 if state.is_favorite_model(&inst.id, &inst.display_name)
-                    && matches_query(&inst.display_name, &inst.id, &inst.display_name)
+                    && matches_query(
+                        &inst.display_name,
+                        &inst.id,
+                        &inst.display_name,
+                        acct_label.as_deref(),
+                    )
                 {
                     out.push(PickerRowItem {
                         instance_id: inst.id.clone(),
                         agent_id: inst.agent_id.clone(),
                         instance_name: inst.display_name.clone(),
+                        account_label: acct_label,
                         available: inst.available,
                         model_id: None,
-                        model_label: inst.display_name.clone(),
+                        model_label: "跟随 CLI 默认".into(),
                         is_default: true,
                         context_window: None,
                     });
                 }
             } else {
-                for model in &inst.models {
+                for model in models {
                     if state.is_favorite_model(&inst.id, &model.id)
-                        && matches_query(&model.display_name, &model.id, &inst.display_name)
+                        && matches_query(
+                            &model.display_name,
+                            &model.id,
+                            &inst.display_name,
+                            acct_label.as_deref(),
+                        )
                     {
                         out.push(PickerRowItem {
                             instance_id: inst.id.clone(),
                             agent_id: inst.agent_id.clone(),
                             instance_name: inst.display_name.clone(),
+                            account_label: acct_label.clone(),
                             available: inst.available,
                             model_id: Some(model.id.clone()),
                             model_label: model.display_name.clone(),
@@ -852,26 +973,40 @@ fn collect_picker_rows(
     }
 
     if let Some(inst) = options.iter().find(|a| a.id == active_tab) {
-        if inst.models.is_empty() {
-            if matches_query(&inst.display_name, &inst.id, &inst.display_name) {
+        let acct_label = state.resolve_effective_account_label(inst);
+        let models = visible_models(inst);
+        if models.is_empty() {
+            if matches_query(
+                "跟随 CLI 默认",
+                &inst.id,
+                &inst.display_name,
+                acct_label.as_deref(),
+            ) {
                 out.push(PickerRowItem {
                     instance_id: inst.id.clone(),
                     agent_id: inst.agent_id.clone(),
                     instance_name: inst.display_name.clone(),
+                    account_label: acct_label,
                     available: inst.available,
                     model_id: None,
-                    model_label: inst.display_name.clone(),
+                    model_label: "跟随 CLI 默认".into(),
                     is_default: true,
                     context_window: None,
                 });
             }
         } else {
-            for model in &inst.models {
-                if matches_query(&model.display_name, &model.id, &inst.display_name) {
+            for model in models {
+                if matches_query(
+                    &model.display_name,
+                    &model.id,
+                    &inst.display_name,
+                    acct_label.as_deref(),
+                ) {
                     out.push(PickerRowItem {
                         instance_id: inst.id.clone(),
                         agent_id: inst.agent_id.clone(),
                         instance_name: inst.display_name.clone(),
+                        account_label: acct_label.clone(),
                         available: inst.available,
                         model_id: Some(model.id.clone()),
                         model_label: model.display_name.clone(),
@@ -949,7 +1084,7 @@ pub(crate) fn handle_model_picker_key(
 }
 
 fn select_picker_row_at(state: &mut DesktopState, idx: usize) -> bool {
-    let options = state.composer_agent_options().to_vec();
+    let options = state.enabled_composer_agent_options();
     let active_tab = resolve_active_tab(state, &options);
     let query = state.model_picker_search.text.trim().to_ascii_lowercase();
     let rows = collect_picker_rows(state, &options, &active_tab, &query);

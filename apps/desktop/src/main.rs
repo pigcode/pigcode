@@ -295,13 +295,8 @@ fn scene_turn_middle_light(s: &mut DesktopState) {
 }
 
 fn enrich_model_picker_sample(s: &mut DesktopState) {
-    use pigcode_protocol::{AgentInstanceOption, AgentModelOption, HostId, PermissionMode};
+    use pigcode_protocol::{AgentModelOption, HostId};
 
-    let all_perms = vec![
-        PermissionMode::FullAccess,
-        PermissionMode::ApprovalRequired,
-        PermissionMode::Auto,
-    ];
     let mut agents = s.composer_agent_options().to_vec();
     if let Some(oc) = agents.iter_mut().find(|a| a.id == "opencode") {
         oc.models = vec![
@@ -348,23 +343,6 @@ fn enrich_model_picker_sample(s: &mut DesktopState) {
         ];
         oc.default_model_id = Some("big-pickle".into());
         oc.supports_plan_mode = true;
-    }
-    if !agents.iter().any(|a| a.id == "acp") {
-        agents.push(AgentInstanceOption {
-            id: "acp".into(),
-            agent_id: "acp".into(),
-            display_name: "ACP Agent".into(),
-            available: true,
-            models: vec![AgentModelOption {
-                id: "default".into(),
-                display_name: "Default".into(),
-                context_window: Some(200),
-            }],
-            default_model_id: Some("default".into()),
-            supported_permission_modes: all_perms,
-            supports_plan_mode: false,
-            config_summary: None,
-        });
     }
     let host_id = HostId(s.selected_host_id.clone());
     s.store
@@ -2240,6 +2218,85 @@ fn scene_m3_settings_custom_acp_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
 }
 
+fn scene_rfc06_agents_detail_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Agents);
+    s.select_agent_pane(crate::state::AgentPaneSelection::Agent("claude-glm".into()));
+    s.probe_agent_instance("claude-glm");
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_rfc06_agents_detail_dark(s: &mut DesktopState) {
+    scene_rfc06_agents_detail_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_rfc06_agents_accounts_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Agents);
+    s.select_agent_pane(crate::state::AgentPaneSelection::AccountPool(
+        pigcode_protocol::AccountFamily::Claude,
+    ));
+    s.open_api_gateway_create(pigcode_protocol::AccountFamily::Claude);
+    s.apply_api_gateway_preset("glm");
+    s.settings
+        .account_pool
+        .api_gateway_draft
+        .advanced_models_open = false;
+    s.start_account_sign_in(pigcode_protocol::AccountFamily::Claude, None, None);
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_rfc06_agents_accounts_dark(s: &mut DesktopState) {
+    scene_rfc06_agents_accounts_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_rfc06_agents_add_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Agents);
+    // Simulate Codex CLI detected locally before installing ACP bridge so the highlight shines.
+    s.settings.agents.retain(|a| a.id != "codex");
+    if let Some(entry) = s
+        .settings
+        .acp_registry_entries
+        .iter_mut()
+        .find(|e| e.id == "codex-acp")
+    {
+        entry.installed_instance_id = None;
+        entry.installed_version = None;
+        entry.update_available = false;
+        entry.local_cli_detected = true;
+    }
+    s.select_agent_pane(crate::state::AgentPaneSelection::AddAgent);
+    s.settings.add_agent_tab = crate::state::AddAgentTab::RecommendedAndRegistry;
+}
+
+fn scene_rfc06_agents_add_dark(s: &mut DesktopState) {
+    scene_rfc06_agents_add_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_rfc06_model_picker_accounts_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.select_composer_agent_keep_open("claude-glm", Some("glm-5".into()));
+    s.agent_picker_open = true;
+    s.model_picker_tab = "claude-glm".into();
+    s.model_picker_permission_open = false;
+    s.selected_effort = Some("medium".into());
+}
+
+fn scene_rfc06_model_picker_accounts_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    s.select_composer_agent_keep_open("claude-glm", Some("glm-5".into()));
+    s.agent_picker_open = true;
+    s.model_picker_tab = "claude-glm".into();
+    s.model_picker_permission_open = false;
+    s.selected_effort = Some("medium".into());
+}
+
 fn main() {
     let is_snap_mode = std::env::args().any(|arg| arg == "--snap");
     rune::text::set_face_weights(ui::theme::BUNDLED_FACE_WEIGHTS);
@@ -2399,6 +2456,26 @@ fn main() {
         (
             "m3-settings-custom-acp-dark",
             scene_m3_settings_custom_acp_dark,
+        ),
+        ("rfc06-agents-detail-light", scene_rfc06_agents_detail_light),
+        ("rfc06-agents-detail-dark", scene_rfc06_agents_detail_dark),
+        (
+            "rfc06-agents-accounts-light",
+            scene_rfc06_agents_accounts_light,
+        ),
+        (
+            "rfc06-agents-accounts-dark",
+            scene_rfc06_agents_accounts_dark,
+        ),
+        ("rfc06-agents-add-light", scene_rfc06_agents_add_light),
+        ("rfc06-agents-add-dark", scene_rfc06_agents_add_dark),
+        (
+            "rfc06-model-picker-accounts-light",
+            scene_rfc06_model_picker_accounts_light,
+        ),
+        (
+            "rfc06-model-picker-accounts-dark",
+            scene_rfc06_model_picker_accounts_dark,
         ),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
@@ -10426,18 +10503,27 @@ new file mode 100644
         let (_, y_daemon) = rt.find("settings-nav-Daemon").unwrap();
         assert!(y_agents < y_mcp && y_mcp < y_skills && y_skills < y_daemon);
 
-        // 2. Upgraded Agent page: configured agents + Custom ACP modal + live probe + Registry.
+        // 2. Upgraded Master-Detail Agent page: left pane + detail + Add Agent (Registry & Custom ACP).
+        assert!(rt.find("settings-agents-master-detail").is_some());
         assert!(rt.find("settings-agents-card").is_some());
-        assert!(rt.find("settings-add-custom-acp").is_some());
-        assert!(rt.find("settings-acp-registry-group").is_some());
+        assert!(rt.find("settings-add-agent-btn").is_some());
         assert!(
             rt.find("agent-delete-claude").is_none(),
             "builtin claude must not have delete"
         );
+        rt.update(|s, _| {
+            s.select_agent_pane(crate::state::AgentPaneSelection::Agent("codex".into()));
+        });
+        rt.frame(0.1);
         assert!(
             rt.find("agent-delete-codex").is_some(),
-            "non-builtin ACP must have delete"
+            "non-builtin ACP must have delete/uninstall when selected"
         );
+        rt.update(|s, _| {
+            s.select_agent_pane(crate::state::AgentPaneSelection::AddAgent);
+        });
+        rt.frame(0.1);
+        assert!(rt.find("settings-acp-registry-group").is_some());
 
         rt.update(|s, _| {
             s.open_custom_acp_create();
@@ -11443,6 +11529,787 @@ new file mode 100644
         assert!(
             last_msg.starts_with("[MCP: claude:pencil] 请优先使用上述 MCP 服务器提供的工具。\n"),
             "submitting with MCP chip must prepend instruction line, got: {last_msg:?}"
+        );
+    }
+
+    #[test]
+    fn rfc06_settings_master_detail_accounts_models_and_picker_sync_headless() {
+        use crate::host_bridge::open_external_https_url;
+        use crate::state::{AddAgentTab, AgentPaneSelection, NewInstanceKind};
+        use pigcode_protocol::{AccountFamily, AgentAccountBinding};
+
+        // 1. Live boot starts completely clean (zero fake accounts/agents/registry/probes) and
+        //    neither sample nor live states contain any ghost "ACP Agent" entry.
+        let live = DesktopState::new_live();
+        assert!(live.settings.agents.is_empty());
+        assert!(live.settings.account_pool.families.is_empty());
+        assert!(live.settings.acp_registry_entries.is_empty());
+        assert!(live.settings.agent_probes.is_empty());
+
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1440.0, 920.0),
+            Env::new(false, 2.0),
+        );
+        assert!(
+            !rt.state
+                .settings
+                .agents
+                .iter()
+                .any(|a| a.id == "acp" || a.name == "ACP Agent"),
+            "sample agents must never contain a ghost ACP Agent"
+        );
+        assert!(
+            !rt.state
+                .composer_agent_options()
+                .iter()
+                .any(|a| a.id == "acp" || a.display_name == "ACP Agent"),
+            "composer agent options must never contain a ghost ACP Agent"
+        );
+
+        // 2. Strict https:// validation on external OAuth browser opener.
+        assert!(open_external_https_url("http://insecure.example.com").is_err());
+        assert!(open_external_https_url("file:///etc/passwd").is_err());
+        assert!(open_external_https_url("https://claude.ai/oauth\nfoo").is_err());
+        assert!(open_external_https_url("https://").is_err());
+
+        // 3. Master-Detail navigation: Claude Account Pool -> cc-switch presets & OAuth strip.
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Agents);
+            s.select_agent_pane(AgentPaneSelection::AccountPool(AccountFamily::Claude));
+        });
+        rt.frame(0.1);
+        assert!(rt.find("settings-agents-master-detail").is_some());
+        assert!(rt.find("agent-master-pool-claude").is_some());
+        assert!(rt.find("agent-master-pool-codex").is_some());
+        assert!(rt.find("account-row-system-default").is_some());
+        assert!(rt.find("account-row-acct_claude_glm").is_some());
+
+        // Hot-swap active default account to GLM-5.2 and verify immediate state update.
+        let (gx, gy) = rt.find("account-row-acct_claude_glm").unwrap();
+        rt.pointer_down(gx, gy);
+        rt.pointer_up(gx, gy);
+        rt.frame(0.15);
+        assert_eq!(
+            rt.state
+                .settings
+                .account_pool
+                .families
+                .get(&AccountFamily::Claude)
+                .and_then(|f| f.active_account_id.as_deref()),
+            Some("acct_claude_glm")
+        );
+
+        // Open cc-switch API Gateway editor, switch presets, edit existing gateway with blank key.
+        rt.update(|s, _| {
+            s.open_api_gateway_create(AccountFamily::Claude);
+            s.apply_api_gateway_preset("minimax");
+        });
+        rt.frame(0.2);
+        assert!(rt.find("account-gateway-editor").is_some());
+        assert_eq!(
+            rt.state
+                .settings
+                .account_pool
+                .api_gateway_draft
+                .base_url_edit
+                .text,
+            "https://api.minimaxi.com/anthropic"
+        );
+        assert_eq!(
+            rt.state
+                .settings
+                .account_pool
+                .api_gateway_draft
+                .sonnet_model_edit
+                .text,
+            "MiniMax-M2.5"
+        );
+
+        // Editing existing GLM gateway with blank API Key preserves `has_api_key == true`.
+        rt.update(|s, _| {
+            s.open_api_gateway_edit(AccountFamily::Claude, "acct_claude_glm");
+            assert!(
+                s.settings
+                    .account_pool
+                    .api_gateway_draft
+                    .api_key_edit
+                    .text
+                    .is_empty()
+            );
+            s.settings
+                .account_pool
+                .api_gateway_draft
+                .label_edit
+                .replace_text("GLM-5.2 Pro");
+            s.save_api_gateway_account();
+        });
+        rt.frame(0.25);
+        let glm = rt
+            .state
+            .settings
+            .account_pool
+            .families
+            .get(&AccountFamily::Claude)
+            .unwrap()
+            .accounts
+            .iter()
+            .find(|a| a.id == "acct_claude_glm")
+            .unwrap();
+        assert_eq!(glm.label, "GLM-5.2 Pro");
+        assert!(
+            glm.has_api_key,
+            "blank API key on edit must preserve existing secret"
+        );
+
+        // OAuth sign-in strip mounts with open-browser, copy-url, user-code, and cancel controls.
+        rt.update(|s, _| s.start_account_sign_in(AccountFamily::Claude, None, None));
+        rt.frame(0.3);
+        assert!(rt.find("account-oauth-strip").is_some());
+        assert!(rt.find("account-oauth-open-browser").is_some());
+        assert!(rt.find("account-oauth-copy-url").is_some());
+        assert!(rt.find("account-oauth-user-code").is_some());
+        assert!(rt.find("account-oauth-cancel").is_some());
+        rt.update(|s, _| s.cancel_account_sign_in());
+        rt.frame(0.35);
+        assert!(rt.find("account-oauth-strip").is_none());
+
+        // 4. Agent Detail: account binding, accent color, T3 models (★ / 👁 / custom), enable toggle.
+        rt.update(|s, _| {
+            s.select_agent_pane(AgentPaneSelection::Agent("claude-glm".into()));
+            s.toggle_favorite_model("claude-glm", "glm-5");
+            s.add_agent_custom_model("claude-glm", "glm-5-turbo".into());
+            s.set_agent_accent_color("claude-glm", Some("#EA580C".into()));
+            s.set_agent_account_binding(
+                "claude-glm",
+                AgentAccountBinding::Pinned {
+                    account_id: "acct_claude_glm".into(),
+                },
+            );
+        });
+        rt.frame(0.4);
+        assert!(rt.find("agent-account-binding-trigger").is_some());
+        assert!(rt.find("agent-manage-account-pool").is_some());
+        assert!(rt.find("agent-model-row-glm-5-turbo").is_some());
+        assert!(rt.find("agent-model-remove-glm-5-turbo").is_some());
+        assert!(rt.state.is_favorite_model("claude-glm", "glm-5"));
+
+        // 5. Model Picker sync: accent dot, bound account label, hidden model excluded, favorites synced.
+        rt.update(|s, _| {
+            s.nav = crate::state::PrimaryNav::Home;
+            s.agent_picker_open = true;
+            s.model_picker_tab = "claude-glm".into();
+        });
+        rt.frame(0.45);
+        assert!(rt.find("model-rail-accent-claude-glm").is_some());
+        assert!(rt.find("model-picker-account-badge-claude-glm").is_some());
+        assert!(rt.find("model-row-claude-glm-glm-5-turbo").is_some());
+        assert!(
+            rt.find("model-row-claude-glm-claude-haiku-3-5").is_none(),
+            "hidden model must be excluded from Model Picker"
+        );
+
+        // Disabling `claude-glm` removes it immediately from Model Picker left rail.
+        rt.update(|s, _| s.toggle_agent_enabled("claude-glm"));
+        rt.frame(0.5);
+        assert!(
+            rt.find("model-rail-agent-claude-glm").is_none(),
+            "disabled Agent instance must be excluded from Model Picker"
+        );
+
+        // 6. `+ 添加 Agent`: Recommended + Registry + New Claude Instance form.
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Agents);
+            s.select_agent_pane(AgentPaneSelection::AddAgent);
+            s.settings.add_agent_tab = AddAgentTab::RecommendedAndRegistry;
+        });
+        rt.frame(0.55);
+        assert!(rt.find("add-agent-recommended-group").is_some());
+        assert!(rt.find("settings-acp-registry-group").is_some());
+
+        rt.update(|s, _| {
+            s.settings.add_agent_tab = AddAgentTab::NewOrCustom;
+            s.settings.new_instance_kind = NewInstanceKind::ClaudeInstance;
+            s.settings
+                .new_claude_draft
+                .display_name_edit
+                .replace_text("Claude · Team");
+            s.save_new_claude_instance();
+        });
+        rt.frame(0.6);
+        assert!(
+            rt.state
+                .settings
+                .agents
+                .iter()
+                .any(|a| a.name == "Claude · Team")
+        );
+    }
+
+    #[test]
+    fn rfc06_live_host_account_pool_agent_configure_and_probe_roundtrip() {
+        use crate::host_bridge::HostBridge;
+        use crate::state::AgentPaneSelection;
+        use pigcode_host::{HostConfig, HostStartOptions};
+        use pigcode_protocol::{AccountFamily, AgentAccountBinding};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = HostConfig::local_default();
+        cfg.profile_dir = tmp.path().join("profile");
+        cfg.runtime = "desktop-rfc06-test".into();
+        cfg.display_name = "RFC06 Live Host".into();
+        let mut opts = HostStartOptions::new(cfg);
+        opts.lan_config_override = Some(None);
+        let bridge = HostBridge::start_with_options(opts, Arc::new(|| {}));
+
+        let mut rt = Runtime::new(
+            DesktopState::new_live(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+        rt.update(|s, _| s.attach_host_bridge(bridge));
+
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.local_host_id.is_some()
+                    && !s.settings.agents.is_empty()
+                    && s.settings
+                        .account_pool
+                        .families
+                        .contains_key(&AccountFamily::Claude)
+            }),
+            "live host must hydrate agents and Claude/Codex account pools"
+        );
+        assert!(
+            !rt.state
+                .settings
+                .agents
+                .iter()
+                .any(|a| a.id == "acp" || a.name == "ACP Agent"),
+            "live host must never expose a ghost ACP Agent"
+        );
+
+        // 1. Create an API Gateway account in Claude pool and verify persistence.
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Agents);
+            s.select_agent_pane(AgentPaneSelection::AccountPool(AccountFamily::Claude));
+            s.open_api_gateway_create(AccountFamily::Claude);
+            s.apply_api_gateway_preset("glm");
+            s.settings
+                .account_pool
+                .api_gateway_draft
+                .label_edit
+                .replace_text("Live GLM");
+            s.settings
+                .account_pool
+                .api_gateway_draft
+                .api_key_edit
+                .replace_text("sk-test-glm-secret-123");
+            s.save_api_gateway_account();
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings
+                    .account_pool
+                    .families
+                    .get(&AccountFamily::Claude)
+                    .is_some_and(|f| {
+                        f.accounts
+                            .iter()
+                            .any(|a| a.label == "Live GLM" && a.has_api_key)
+                    })
+            }),
+            "account.upsertApiGateway must persist and hydrate back with has_api_key = true"
+        );
+        let glm_id = rt
+            .state
+            .settings
+            .account_pool
+            .families
+            .get(&AccountFamily::Claude)
+            .unwrap()
+            .accounts
+            .iter()
+            .find(|a| a.label == "Live GLM")
+            .unwrap()
+            .id
+            .clone();
+
+        // 2. Edit gateway with blank API key and verify secret is preserved.
+        rt.update(|s, _| {
+            s.open_api_gateway_edit(AccountFamily::Claude, &glm_id);
+            s.settings
+                .account_pool
+                .api_gateway_draft
+                .label_edit
+                .replace_text("Live GLM Edited");
+            s.save_api_gateway_account();
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings
+                    .account_pool
+                    .families
+                    .get(&AccountFamily::Claude)
+                    .is_some_and(|f| {
+                        f.accounts.iter().any(|a| {
+                            a.id == glm_id && a.label == "Live GLM Edited" && a.has_api_key
+                        })
+                    })
+            }),
+            "blank API key on edit must preserve existing sealed secret on Host"
+        );
+
+        // 3. Hot-swap active default via account.select, then create a new Claude instance pinned
+        //    to this gateway with accentColor + customModels + hiddenModels.
+        rt.update(|s, _| {
+            s.select_account(AccountFamily::Claude, Some(glm_id.clone()));
+            s.settings
+                .new_claude_draft
+                .display_name_edit
+                .replace_text("Claude Live GLM");
+            s.settings.new_claude_draft.account_binding = AgentAccountBinding::Pinned {
+                account_id: glm_id.clone(),
+            };
+            s.settings.new_claude_draft.accent_color = Some("#2563EB".into());
+            s.save_new_claude_instance();
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings
+                    .account_pool
+                    .families
+                    .get(&AccountFamily::Claude)
+                    .and_then(|f| f.active_account_id.as_deref())
+                    == Some(glm_id.as_str())
+                    && s.settings.agents.iter().any(|a| {
+                        a.name == "Claude Live GLM"
+                            && a.accent_color.as_deref() == Some("#2563EB")
+                            && a.account_binding
+                                == AgentAccountBinding::Pinned {
+                                    account_id: glm_id.clone(),
+                                }
+                    })
+            }),
+            "new Claude instance must persist pinned accountBinding and accentColor"
+        );
+        let new_claude_id = rt
+            .state
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.name == "Claude Live GLM")
+            .unwrap()
+            .id
+            .clone();
+
+        // 4. Add custom model, toggle hidden model, toggle disabled, verify partial patches preserve
+        //    accentColor & accountBinding, then delete instance and account cleanly.
+        rt.update(|s, _| {
+            s.add_agent_custom_model(&new_claude_id, "glm-5-live".into());
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings.agents.iter().any(|a| {
+                    a.id == new_claude_id
+                        && a.custom_models.iter().any(|m| m == "glm-5-live")
+                        && a.accent_color.as_deref() == Some("#2563EB")
+                })
+            }),
+            "customModels partial patch must persist without clobbering accentColor"
+        );
+
+        rt.update(|s, _| {
+            s.toggle_agent_enabled(&new_claude_id);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings
+                    .agents
+                    .iter()
+                    .any(|a| a.id == new_claude_id && !a.enabled)
+                    && !s
+                        .enabled_composer_agent_options()
+                        .iter()
+                        .any(|a| a.id == new_claude_id)
+            }),
+            "disabling an Agent instance must persist and exclude it from enabled_composer_agent_options"
+        );
+
+        rt.update(|s, _| {
+            s.reset_or_delete_agent(&new_claude_id, false);
+            s.delete_account(&glm_id);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                !s.settings.agents.iter().any(|a| a.id == new_claude_id)
+                    && s.settings
+                        .account_pool
+                        .families
+                        .get(&AccountFamily::Claude)
+                        .is_some_and(|f| !f.accounts.iter().any(|a| a.id == glm_id))
+            }),
+            "deleting custom agent instance and API gateway account must roundtrip cleanly"
+        );
+
+        if let Some(mut b) = rt.state.host_bridge.take() {
+            b.shutdown();
+        }
+    }
+
+    #[test]
+    fn rfc06_validate_external_https_url_allows_oauth_query_and_rejects_injection() {
+        use crate::host_bridge::validate_external_https_url;
+
+        let valid_oauth = "https://claude.ai/oauth/authorize?client_id=pigcode&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcb&state=abc_123&scope=openid+profile#frag";
+        assert_eq!(
+            validate_external_https_url(valid_oauth).expect("OAuth https URL with & must pass"),
+            valid_oauth
+        );
+        assert_eq!(
+            validate_external_https_url("  https://auth.openai.com/oauth/authorize?a=1&b=2  ")
+                .expect("trimmed OAuth URL must pass"),
+            "https://auth.openai.com/oauth/authorize?a=1&b=2"
+        );
+
+        for bad in [
+            "",
+            "http://claude.ai/oauth/authorize?client_id=1",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://",
+            "https:///leading-slash",
+            "https://example.com/a\"&calc.exe",
+            "https://example.com/a'&calc.exe",
+            "https://example.com/a<script>",
+            "https://example.com/a>out",
+            "https://example.com/`id`",
+            "https://example.com/foo\\bar",
+            "https://example.com/has space",
+            "https://example.com/crlf\r\nfoo",
+            "https://example.com/nul\0bar",
+        ] {
+            assert!(
+                validate_external_https_url(bad).is_err(),
+                "must reject unsafe/non-https URL: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc06_secret_env_row_renders_masked_secure_input() {
+        use crate::state::AgentPaneSelection;
+
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1280.0, 820.0),
+            Env::new(false, 2.0),
+        );
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Agents);
+            s.select_agent_pane(AgentPaneSelection::Agent("claude".into()));
+            s.settings.agent_detail.advanced_open = true;
+            s.add_agent_detail_env_row();
+        });
+        let row_id = rt.state.settings.agent_detail.env_rows[0].id;
+        assert!(
+            !rt.state.settings.agent_detail.env_rows[0].is_secret,
+            "newly added env row starts as plaintext"
+        );
+        rt.frame(0.1);
+        assert!(
+            rt.find(&format!("agent-detail-env-val-{row_id}-plain"))
+                .is_some(),
+            "plaintext env row should render normal text input"
+        );
+        assert!(
+            rt.find(&format!("agent-detail-env-val-{row_id}-sec"))
+                .is_none(),
+            "plaintext env row must not render secure input"
+        );
+
+        rt.update(|s, _| {
+            s.toggle_agent_detail_env_secret(row_id);
+        });
+        assert!(rt.state.settings.agent_detail.env_rows[0].is_secret);
+        rt.frame(0.1);
+        assert!(
+            rt.find(&format!("agent-detail-env-val-{row_id}-sec"))
+                .is_some(),
+            "secret env row must render masked secure input"
+        );
+        assert!(
+            rt.find(&format!("agent-detail-env-val-{row_id}-plain"))
+                .is_none(),
+            "secret env row must not render plaintext input"
+        );
+    }
+
+    #[test]
+    fn rfc06_multihost_account_pool_isolated_between_composer_and_settings() {
+        use crate::host_bridge::{BridgeEvent, HostHydrationPayload};
+        use pigcode_client::{HostChannel, HostSlot};
+        use pigcode_protocol::{
+            AccountAuthState, AccountFamily, AccountFamilyState, AgentAccountBinding,
+            AgentAccountKind, AgentAccountSummary, AgentInstanceOption, AgentInstanceOrigin,
+            AgentModelOption, HostId, HostSummary, PermissionMode, SystemDefaultAccountSummary,
+        };
+        use std::collections::{BTreeMap, HashMap};
+
+        let make_claude = |id: &str| AgentInstanceOption {
+            id: id.into(),
+            agent_id: "claude".into(),
+            display_name: "Claude Code".into(),
+            available: true,
+            enabled: true,
+            origin: Some(AgentInstanceOrigin::BuiltinDefault),
+            version: None,
+            status_message: None,
+            auth_summary: None,
+            accent_color: None,
+            preset_id: None,
+            registry_id: None,
+            registry_version: None,
+            models: vec![AgentModelOption {
+                id: "claude-sonnet-4-6".into(),
+                display_name: "Claude Sonnet 4.6".into(),
+                context_window: Some(200_000),
+            }],
+            default_model_id: Some("claude-sonnet-4-6".into()),
+            custom_models: vec![],
+            hidden_models: vec![],
+            supported_permission_modes: vec![PermissionMode::Auto],
+            supports_plan_mode: true,
+            customized: false,
+            account_family: Some(AccountFamily::Claude),
+            account_binding: AgentAccountBinding::FollowActive {},
+            config_summary: None,
+        };
+
+        let make_family = |acct_id: &str, label: &str| AccountFamilyState {
+            family: AccountFamily::Claude,
+            active_account_id: Some(acct_id.into()),
+            system_default: SystemDefaultAccountSummary {
+                family: AccountFamily::Claude,
+                available: true,
+                auth_state: AccountAuthState::Authenticated,
+                email: None,
+                plan: None,
+                detail: None,
+                config_dir_hint: None,
+            },
+            accounts: vec![AgentAccountSummary {
+                id: acct_id.into(),
+                family: AccountFamily::Claude,
+                kind: AgentAccountKind::ApiGateway,
+                label: label.into(),
+                auth_state: AccountAuthState::Configured,
+                email: None,
+                plan: None,
+                provider_preset: Some("glm".into()),
+                base_url: Some("https://open.bigmodel.cn/api/anthropic".into()),
+                auth_env_var: Some("ANTHROPIC_AUTH_TOKEN".into()),
+                has_api_key: true,
+                model_overrides: BTreeMap::new(),
+                detail: None,
+                created_at_ms: 1_764_750_000_000,
+                updated_at_ms: Some(1_764_750_000_000),
+            }],
+        };
+
+        let make_hydration = |hid: &str, name: &str, is_local: bool, acct_id: &str, label: &str| {
+            let inst = make_claude("claude");
+            BridgeEvent::HostHydrated(Box::new(HostHydrationPayload {
+                slot: HostSlot {
+                    summary: HostSummary {
+                        id: HostId(hid.into()),
+                        name: name.into(),
+                        is_local,
+                        protocol_version: 1,
+                    },
+                    online: true,
+                    channel: if is_local {
+                        HostChannel::LocalKernel
+                    } else {
+                        HostChannel::LanDirect
+                    },
+                    runtime: "test".into(),
+                    active_runs: 0,
+                    pending_requests: 0,
+                    agents: vec![inst.clone()],
+                    default_instance_id: Some("claude".into()),
+                    relay_view: None,
+                    pairing_view: None,
+                    devices: vec![],
+                    last_error: None,
+                },
+                projects: vec![],
+                threads: vec![],
+                worktrees: HashMap::new(),
+                project_git_info: HashMap::new(),
+                agents: vec![inst],
+                default_instance_id: Some("claude".into()),
+                account_families: vec![make_family(acct_id, label)],
+                relay_view: None,
+                pairing_view: None,
+                devices: vec![],
+            }))
+        };
+
+        let mut rt = Runtime::new(
+            DesktopState::new_live(),
+            view,
+            (1280.0, 820.0),
+            Env::new(false, 2.0),
+        );
+        rt.update(|s, _| {
+            s.apply_bridge_event(make_hydration("host_a", "Local A", true, "acct_a", "GLM-A"));
+            s.apply_bridge_event(make_hydration(
+                "host_b",
+                "Remote B",
+                false,
+                "acct_b",
+                "MiniMax-B",
+            ));
+            // Composer stays on host_a while Settings switches to host_b.
+            s.select_draft_host("host_a");
+            s.select_settings_host("host_b".into(), "Remote B".into());
+        });
+
+        assert_eq!(rt.state.selected_host_id, "host_a");
+        assert_eq!(rt.state.settings.active_host_id, "host_b");
+        assert_eq!(
+            rt.state
+                .settings
+                .account_pool
+                .families
+                .get(&AccountFamily::Claude)
+                .and_then(|f| f.active_account_id.as_deref()),
+            Some("acct_b"),
+            "Settings account pool should mirror host_b immediately"
+        );
+        let inst_a = rt.state.composer_agent_options()[0].clone();
+        assert_eq!(
+            rt.state.resolve_effective_account_label(&inst_a).as_deref(),
+            Some("GLM-A"),
+            "Composer on host_a must resolve host_a's GLM-A, never bleeding host_b's MiniMax-B"
+        );
+
+        // Mutating host_b's family in the background must not bleed into host_a's Composer badge.
+        rt.update(|s, _| {
+            s.apply_bridge_event(BridgeEvent::AccountFamilyUpdated {
+                host_id: HostId("host_b".into()),
+                family_state: Box::new(make_family("acct_b2", "DeepSeek-B")),
+                toast: None,
+            });
+        });
+        assert_eq!(
+            rt.state.resolve_effective_account_label(&inst_a).as_deref(),
+            Some("GLM-A")
+        );
+
+        // Now switch Composer to host_b and Settings back to host_a; Composer must resolve DeepSeek-B.
+        rt.update(|s, _| {
+            s.select_draft_host("host_b");
+            s.select_settings_host("host_a".into(), "Local A".into());
+        });
+        let inst_b = rt.state.composer_agent_options()[0].clone();
+        assert_eq!(
+            rt.state.resolve_effective_account_label(&inst_b).as_deref(),
+            Some("DeepSeek-B"),
+            "Composer on host_b must resolve host_b's DeepSeek-B even when Settings views host_a"
+        );
+    }
+
+    #[test]
+    fn rfc06_oauth_sign_in_succeeded_auto_collapses_active_login_strip() {
+        use crate::host_bridge::BridgeEvent;
+        use pigcode_protocol::{
+            AccountAuthState, AccountFamily, AccountSignInPhase, AccountSignInStatusResult,
+            AgentAccountKind, AgentAccountSummary, HostId,
+        };
+        use std::collections::BTreeMap;
+
+        let mut s = DesktopState::new_live();
+        s.settings.active_host_id = "host_local".into();
+
+        s.apply_bridge_event(BridgeEvent::AccountSignInUpdated {
+            host_id: HostId("host_local".into()),
+            result: Ok(Box::new(AccountSignInStatusResult {
+                login_session_id: "sess_1".into(),
+                family: AccountFamily::Claude,
+                account_id: "acct_work".into(),
+                phase: AccountSignInPhase::AwaitingBrowser,
+                auth_url: Some("https://claude.ai/oauth/authorize?state=1".into()),
+                user_code: Some("ABCD-1234".into()),
+                message: Some("等待浏览器授权".into()),
+                account: None,
+            })),
+        });
+        assert!(
+            s.settings.account_pool.active_login.is_some(),
+            "AwaitingBrowser should keep the OAuth progress strip open"
+        );
+
+        s.apply_bridge_event(BridgeEvent::AccountSignInUpdated {
+            host_id: HostId("host_local".into()),
+            result: Ok(Box::new(AccountSignInStatusResult {
+                login_session_id: "sess_1".into(),
+                family: AccountFamily::Claude,
+                account_id: "acct_work".into(),
+                phase: AccountSignInPhase::Succeeded,
+                auth_url: None,
+                user_code: None,
+                message: None,
+                account: Some(AgentAccountSummary {
+                    id: "acct_work".into(),
+                    family: AccountFamily::Claude,
+                    kind: AgentAccountKind::IsolatedOauth,
+                    label: "公司号".into(),
+                    auth_state: AccountAuthState::Authenticated,
+                    email: Some("work@acme.io".into()),
+                    plan: Some("Team".into()),
+                    provider_preset: None,
+                    base_url: None,
+                    auth_env_var: None,
+                    has_api_key: false,
+                    model_overrides: BTreeMap::new(),
+                    detail: None,
+                    created_at_ms: 1_764_750_000_000,
+                    updated_at_ms: Some(1_764_750_000_000),
+                }),
+            })),
+        });
+        assert!(
+            s.settings.account_pool.active_login.is_none(),
+            "Succeeded must auto-collapse active_login per RFC 06 §5.3"
+        );
+        assert!(
+            s.toast_message
+                .as_deref()
+                .is_some_and(|m| m.contains("已登录并启用账号「公司号」")),
+            "Succeeded should emit a success toast"
+        );
+
+        s.apply_bridge_event(BridgeEvent::AccountSignInUpdated {
+            host_id: HostId("host_local".into()),
+            result: Ok(Box::new(AccountSignInStatusResult {
+                login_session_id: "sess_2".into(),
+                family: AccountFamily::Codex,
+                account_id: "acct_fail".into(),
+                phase: AccountSignInPhase::Failed,
+                auth_url: None,
+                user_code: None,
+                message: Some("网络超时".into()),
+                account: None,
+            })),
+        });
+        assert!(
+            s.settings.account_pool.active_login.is_some(),
+            "Failed should keep active_login visible so the user can inspect the error"
         );
     }
 }

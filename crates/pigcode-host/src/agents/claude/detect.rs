@@ -11,7 +11,7 @@ use tokio::io::AsyncReadExt;
 use tracing::debug;
 
 use crate::agents::adapter::{AgentAuthStatus, AgentDetection, AgentLaunchConfig};
-use crate::agents::claude::launch::{ENV_CLAUDE_PATH, build_claude_command};
+use crate::agents::claude::launch::{ENV_CLAUDE_PATH, build_claude_command, build_claude_env};
 use crate::agents::process_tree::{capture_process_record, terminate_process_tree};
 use crate::config::{build_augmented_path, default_extra_path_dirs};
 
@@ -163,17 +163,15 @@ pub async fn detect_claude(config: &AgentLaunchConfig, timeout: Duration) -> Age
             if let Some(parsed) = parse_auth_status_json(&output.stdout)
                 .or_else(|| parse_auth_status_json(&output.stderr))
             {
-                (Some(parsed), None)
-            } else if has_explicit_api_key(config) {
-                (
-                    Some(AgentAuthStatus {
-                        logged_in: true,
-                        auth_method: Some("api_key".to_owned()),
-                        subscription_type: None,
-                        email: None,
-                    }),
-                    None,
-                )
+                if !parsed.logged_in
+                    && let Some(env_auth) = explicit_env_auth_status(config)
+                {
+                    (Some(env_auth), None)
+                } else {
+                    (Some(parsed), None)
+                }
+            } else if let Some(env_auth) = explicit_env_auth_status(config) {
+                (Some(env_auth), None)
             } else if !output.success {
                 let detail = first_non_empty_line(&output.stderr)
                     .or_else(|| first_non_empty_line(&output.stdout))
@@ -189,16 +187,7 @@ pub async fn detect_claude(config: &AgentLaunchConfig, timeout: Duration) -> Age
                 error = %err_reason,
                 "claude auth status probe failed; keeping CLI marked available"
             );
-            let fallback_auth = if has_explicit_api_key(config) {
-                Some(AgentAuthStatus {
-                    logged_in: true,
-                    auth_method: Some("api_key".to_owned()),
-                    subscription_type: None,
-                    email: None,
-                })
-            } else {
-                None
-            };
+            let fallback_auth = explicit_env_auth_status(config);
             (fallback_auth, Some(err_reason))
         }
     };
@@ -492,12 +481,31 @@ fn normalize_optional_str(value: Option<String>) -> Option<String> {
     value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
-fn has_explicit_api_key(config: &AgentLaunchConfig) -> bool {
-    config
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|key| !key.is_empty())
+fn explicit_env_auth_status(config: &AgentLaunchConfig) -> Option<AgentAuthStatus> {
+    let env = build_claude_env(config);
+    let has_api_key = env
+        .get("ANTHROPIC_API_KEY")
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_auth_token = env
+        .get("ANTHROPIC_AUTH_TOKEN")
+        .is_some_and(|v| !v.trim().is_empty());
+    if !has_api_key && !has_auth_token {
+        return None;
+    }
+    let has_custom_base = env
+        .get("ANTHROPIC_BASE_URL")
+        .is_some_and(|v| !v.trim().is_empty());
+    let method = if has_custom_base || has_auth_token {
+        "api_gateway"
+    } else {
+        "api_key"
+    };
+    Some(AgentAuthStatus {
+        logged_in: true,
+        auth_method: Some(method.to_owned()),
+        subscription_type: None,
+        email: None,
+    })
 }
 
 #[cfg(test)]

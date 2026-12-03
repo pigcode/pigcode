@@ -18,21 +18,27 @@ use crate::admin::{
     UNIX_SOCK_MAX_PATH_BYTES, admin_methods,
 };
 use crate::domain::{
-    AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
-    AcpRegistryEntry, AgentConfigSummary, AgentInstanceOption, AgentModelOption, ApprovalDecision,
-    ApprovalPayload, AttachmentId, CapabilityChangeKind, CheckpointId, CheckpointPhase,
-    CheckpointSummary, CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId,
-    DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef,
-    MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
-    McpServerSource, McpToolSummary, McpTransport, NoticeLevel, PendingRequestKind,
-    PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId, ProjectSummary,
-    QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId, RunId, RunStatus,
-    RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent,
-    ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
-    WorktreeSummary,
+    AccountAuthState, AccountFamily, AccountFamilyState, AccountSignInPhase,
+    AccountSignInStatusResult, AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities,
+    AcpProbeResult, AcpRegistryEntry, AgentAccountBinding, AgentAccountKind, AgentAccountSummary,
+    AgentConfigSummary, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
+    ApprovalDecision, ApprovalPayload, AttachmentId, CapabilityChangeKind, CheckpointId,
+    CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES,
+    DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary,
+    ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile, McpProbeSummary,
+    McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport, NoticeLevel,
+    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
+    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
+    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
+    SystemDefaultAccountSummary, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
+    ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
 };
 use crate::framing::FRAGMENT_MARKER;
 use crate::methods::{
+    AccountDeleteParams, AccountDeleteResult, AccountListParams, AccountListResult,
+    AccountRenameParams, AccountRenameResult, AccountSelectParams, AccountSelectResult,
+    AccountSignInCancelParams, AccountSignInCancelResult, AccountSignInStartParams,
+    AccountSignInStatusParams, AccountUpsertApiGatewayParams, AccountUpsertApiGatewayResult,
     AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
     AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
     AgentConfigureParams, AgentConfigureResult, AgentDeleteParams, AgentDeleteResult,
@@ -217,6 +223,16 @@ struct ProtocolV1Schema {
     thread_event: ThreadEvent,
     thread_event_payload: ThreadEventPayload,
     agent_model_option: AgentModelOption,
+    agent_instance_origin: AgentInstanceOrigin,
+    account_family: AccountFamily,
+    agent_account_binding: AgentAccountBinding,
+    agent_account_kind: AgentAccountKind,
+    account_auth_state: AccountAuthState,
+    system_default_account_summary: SystemDefaultAccountSummary,
+    agent_account_summary: AgentAccountSummary,
+    account_family_state: AccountFamilyState,
+    account_sign_in_phase: AccountSignInPhase,
+    account_sign_in_status_result: AccountSignInStatusResult,
     agent_config_summary: AgentConfigSummary,
     agent_instance_option: AgentInstanceOption,
     worktree_summary: WorktreeSummary,
@@ -359,6 +375,20 @@ struct ProtocolV1Schema {
     acp_registry_install_result: AcpRegistryInstallResult,
     acp_registry_uninstall_params: AcpRegistryUninstallParams,
     acp_registry_uninstall_result: AcpRegistryUninstallResult,
+    account_list_params: AccountListParams,
+    account_list_result: AccountListResult,
+    account_select_params: AccountSelectParams,
+    account_select_result: AccountSelectResult,
+    account_sign_in_start_params: AccountSignInStartParams,
+    account_sign_in_status_params: AccountSignInStatusParams,
+    account_sign_in_cancel_params: AccountSignInCancelParams,
+    account_sign_in_cancel_result: AccountSignInCancelResult,
+    account_upsert_api_gateway_params: AccountUpsertApiGatewayParams,
+    account_upsert_api_gateway_result: AccountUpsertApiGatewayResult,
+    account_rename_params: AccountRenameParams,
+    account_rename_result: AccountRenameResult,
+    account_delete_params: AccountDeleteParams,
+    account_delete_result: AccountDeleteResult,
 
     // --- relay.rs ---
     relay_health_response: RelayHealthResponse,
@@ -709,6 +739,16 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "ThreadEvent"
         | "ThreadEventPayload"
         | "AgentModelOption"
+        | "AgentInstanceOrigin"
+        | "AccountFamily"
+        | "AgentAccountBinding"
+        | "AgentAccountKind"
+        | "AccountAuthState"
+        | "SystemDefaultAccountSummary"
+        | "AgentAccountSummary"
+        | "AccountFamilyState"
+        | "AccountSignInPhase"
+        | "AccountSignInStatusResult"
         | "AgentConfigSummary"
         | "AgentInstanceOption"
         | "WorktreeSummary"
@@ -845,7 +885,21 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "AcpRegistryInstallParams"
         | "AcpRegistryInstallResult"
         | "AcpRegistryUninstallParams"
-        | "AcpRegistryUninstallResult" => DartModule::Methods,
+        | "AcpRegistryUninstallResult"
+        | "AccountListParams"
+        | "AccountListResult"
+        | "AccountSelectParams"
+        | "AccountSelectResult"
+        | "AccountSignInStartParams"
+        | "AccountSignInStatusParams"
+        | "AccountSignInCancelParams"
+        | "AccountSignInCancelResult"
+        | "AccountUpsertApiGatewayParams"
+        | "AccountUpsertApiGatewayResult"
+        | "AccountRenameParams"
+        | "AccountRenameResult"
+        | "AccountDeleteParams"
+        | "AccountDeleteResult" => DartModule::Methods,
 
         "RelayHealthResponse"
         | "RelayProbeStatus"
@@ -1290,7 +1344,7 @@ fn build_enum_spec(name: &str, doc: Option<String>, wire_values: &[String]) -> E
 
 fn detect_tag_field(obj: &Map<String, Value>) -> Option<String> {
     let props = obj.get("properties")?.as_object()?;
-    for candidate in ["kind", "type"] {
+    for candidate in ["kind", "type", "mode"] {
         if let Some(prop_obj) = props.get(candidate).and_then(Value::as_object)
             && prop_obj.get("const").and_then(Value::as_str).is_some()
         {
@@ -2272,6 +2326,17 @@ fn render_dart_constants() -> String {
         ("acpRegistryList", desktop_only::ACP_REGISTRY_LIST),
         ("acpRegistryInstall", desktop_only::ACP_REGISTRY_INSTALL),
         ("acpRegistryUninstall", desktop_only::ACP_REGISTRY_UNINSTALL),
+        ("accountList", desktop_only::ACCOUNT_LIST),
+        ("accountSelect", desktop_only::ACCOUNT_SELECT),
+        ("accountSignInStart", desktop_only::ACCOUNT_SIGN_IN_START),
+        ("accountSignInStatus", desktop_only::ACCOUNT_SIGN_IN_STATUS),
+        ("accountSignInCancel", desktop_only::ACCOUNT_SIGN_IN_CANCEL),
+        (
+            "accountUpsertApiGateway",
+            desktop_only::ACCOUNT_UPSERT_API_GATEWAY,
+        ),
+        ("accountRename", desktop_only::ACCOUNT_RENAME),
+        ("accountDelete", desktop_only::ACCOUNT_DELETE),
     ];
     writeln!(
         out,
@@ -2903,6 +2968,12 @@ fn ctor_param_expr(owner_name: &str, f: &FieldSpec) -> String {
                     inner.base_dart_name()
                 );
             }
+            DartType::Ref(ref_name) if ref_name == "AgentAccountBinding" => {
+                return format!(
+                    "this.{} = const AgentAccountBindingFollowActive()",
+                    f.dart_name
+                );
+            }
             _ => {}
         }
     }
@@ -2976,6 +3047,10 @@ fn field_from_json_expr(f: &FieldSpec, def_kinds: &BTreeMap<String, DefKind>) ->
             Some(DefKind::Struct | DefKind::TaggedUnion | DefKind::UntaggedUnion) | None => {
                 if f.nullable {
                     format!("readOptionalJsonModel(json, {key}, {ref_name}.fromJson)")
+                } else if !f.deser_required && ref_name == "AgentAccountBinding" {
+                    format!(
+                        "readOptionalJsonModel(json, {key}, {ref_name}.fromJson) ?? const AgentAccountBindingFollowActive()"
+                    )
                 } else {
                     format!("{ref_name}.fromJson(readJsonObject(json, {key}))")
                 }
@@ -3050,6 +3125,19 @@ fn write_field_to_json_entry(
     } else if matches!(f.ty, DartType::List(_)) {
         let val = encode_value_expr(name, &f.ty, false, def_kinds);
         writeln!(out, "{indent}if ({name}.isNotEmpty) {key}: {val},").unwrap();
+    } else if f.ty == DartType::Bool {
+        let d = f
+            .default_value
+            .as_ref()
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        writeln!(out, "{indent}if ({name} != {d}) {key}: {name},").unwrap();
+    } else if matches!(&f.ty, DartType::Ref(r) if r == "AgentAccountBinding") {
+        writeln!(
+            out,
+            "{indent}if ({name} is! AgentAccountBindingFollowActive) {key}: {name}.toJson(),"
+        )
+        .unwrap();
     } else {
         let val = encode_value_expr(name, &f.ty, false, def_kinds);
         writeln!(out, "{indent}{key}: {val},").unwrap();

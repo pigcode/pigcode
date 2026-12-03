@@ -36,6 +36,86 @@ typedef ThreadId = String;
 /// Strongly-typed session workspace Worktree identifier.
 typedef WorktreeId = String;
 
+/// Observed authentication state of a system default or managed account (RFC 06 §3.2).
+enum AccountAuthState {
+  authenticated('authenticated'),
+  unauthenticated('unauthenticated'),
+  needsReauth('needs-reauth'),
+  configured('configured'),
+  unknown('unknown');
+
+  const AccountAuthState(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static AccountAuthState fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// AI provider family managed by the Host Account Pool (RFC 06 §3.2).
+enum AccountFamily {
+  claude('claude'),
+  codex('codex'),
+  unknown('unknown');
+
+  const AccountFamily(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static AccountFamily fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Lifecycle phase of an asynchronous Host CLI OAuth login session.
+enum AccountSignInPhase {
+  starting('starting'),
+  awaitingBrowser('awaiting-browser'),
+  succeeded('succeeded'),
+  failed('failed'),
+  cancelled('cancelled'),
+  unknown('unknown');
+
+  const AccountSignInPhase(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static AccountSignInPhase fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Supported distribution mechanism for an official ACP Registry entry on the Host's OS/arch.
 enum AcpDistributionKind {
   binary('binary'),
@@ -50,6 +130,58 @@ enum AcpDistributionKind {
 
   /// Parses a wire value, degrading unknown values to [unknown].
   static AcpDistributionKind fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Authentication mechanism used by a managed Host Account Pool entry (RFC 06 §3.2).
+enum AgentAccountKind {
+  isolatedOauth('isolated-oauth'),
+  apiGateway('api-gateway'),
+  unknown('unknown');
+
+  const AgentAccountKind(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static AgentAccountKind fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Origin category of a configured or discovered Agent instance (RFC 06 §3.1).
+enum AgentInstanceOrigin {
+  builtinDefault('builtin-default'),
+  autoDiscovered('auto-discovered'),
+  registry('registry'),
+  custom('custom'),
+  unknown('unknown');
+
+  const AgentInstanceOrigin(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static AgentInstanceOrigin fromJson(Object? raw) {
     if (raw is String) {
       for (final value in values) {
         if (value.wireValue == raw) {
@@ -436,6 +568,132 @@ enum WorktreeStatus {
   String toJson() => wireValue;
 }
 
+/// Complete Account Pool snapshot for a single provider family.
+final class AccountFamilyState {
+  const AccountFamilyState({
+    this.accounts = const <AgentAccountSummary>[],
+    this.activeAccountId,
+    required this.family,
+    required this.systemDefault,
+  });
+
+  factory AccountFamilyState.fromJson(Map<String, Object?> json) {
+    return AccountFamilyState(
+      accounts: readOptionalJsonList<AgentAccountSummary>(json, 'accounts', (item) => AgentAccountSummary.fromJson(coerceJsonObject(item, 'accounts'))) ?? const <AgentAccountSummary>[],
+      activeAccountId: readOptionalJsonString(json, 'activeAccountId'),
+      family: AccountFamily.fromJson(readJsonString(json, 'family')),
+      systemDefault: SystemDefaultAccountSummary.fromJson(readJsonObject(json, 'systemDefault')),
+    );
+  }
+
+  final List<AgentAccountSummary> accounts;
+  final String? activeAccountId;
+  final AccountFamily family;
+  final SystemDefaultAccountSummary systemDefault;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'accounts': accounts.map((item) => item.toJson()).toList(),
+        if (activeAccountId != null) 'activeAccountId': activeAccountId,
+        'family': family.toJson(),
+        'systemDefault': systemDefault.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AccountFamilyState &&
+          jsonDeepEquals(accounts, other.accounts) &&
+          activeAccountId == other.activeAccountId &&
+          family == other.family &&
+          systemDefault == other.systemDefault);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(accounts),
+        activeAccountId.hashCode,
+        family.hashCode,
+        systemDefault.hashCode,
+      );
+
+  @override
+  String toString() => 'AccountFamilyState(accounts: $accounts, activeAccountId: $activeAccountId, family: $family, systemDefault: $systemDefault)';
+}
+
+/// Progress and completion payload for `account.signInStart` and `account.signInStatus`.
+final class AccountSignInStatusResult {
+  const AccountSignInStatusResult({
+    this.account,
+    required this.accountId,
+    this.authUrl,
+    required this.family,
+    required this.loginSessionId,
+    this.message,
+    required this.phase,
+    this.userCode,
+  });
+
+  factory AccountSignInStatusResult.fromJson(Map<String, Object?> json) {
+    return AccountSignInStatusResult(
+      account: readOptionalJsonModel(json, 'account', AgentAccountSummary.fromJson),
+      accountId: readJsonString(json, 'accountId'),
+      authUrl: readOptionalJsonString(json, 'authUrl'),
+      family: AccountFamily.fromJson(readJsonString(json, 'family')),
+      loginSessionId: readJsonString(json, 'loginSessionId'),
+      message: readOptionalJsonString(json, 'message'),
+      phase: AccountSignInPhase.fromJson(readJsonString(json, 'phase')),
+      userCode: readOptionalJsonString(json, 'userCode'),
+    );
+  }
+
+  final AgentAccountSummary? account;
+  final String accountId;
+  final String? authUrl;
+  final AccountFamily family;
+  final String loginSessionId;
+  final String? message;
+  final AccountSignInPhase phase;
+  final String? userCode;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (account case final value?) 'account': value.toJson(),
+        'accountId': accountId,
+        if (authUrl != null) 'authUrl': authUrl,
+        'family': family.toJson(),
+        'loginSessionId': loginSessionId,
+        if (message != null) 'message': message,
+        'phase': phase.toJson(),
+        if (userCode != null) 'userCode': userCode,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AccountSignInStatusResult &&
+          account == other.account &&
+          accountId == other.accountId &&
+          authUrl == other.authUrl &&
+          family == other.family &&
+          loginSessionId == other.loginSessionId &&
+          message == other.message &&
+          phase == other.phase &&
+          userCode == other.userCode);
+
+  @override
+  int get hashCode => Object.hash(
+        account.hashCode,
+        accountId.hashCode,
+        authUrl.hashCode,
+        family.hashCode,
+        loginSessionId.hashCode,
+        message.hashCode,
+        phase.hashCode,
+        userCode.hashCode,
+      );
+
+  @override
+  String toString() => 'AccountSignInStatusResult(account: $account, accountId: $accountId, authUrl: $authUrl, family: $family, loginSessionId: $loginSessionId, message: $message, phase: $phase, userCode: $userCode)';
+}
+
 /// Authentication method advertised by an ACP Agent during the `initialize` handshake.
 final class AcpAuthMethodSummary {
   const AcpAuthMethodSummary({
@@ -634,6 +892,7 @@ final class AcpRegistryEntry {
     required this.id,
     this.installedInstanceId,
     this.installedVersion,
+    this.localCliDetected = false,
     required this.name,
     this.repository,
     this.updateAvailable = false,
@@ -648,6 +907,7 @@ final class AcpRegistryEntry {
       id: readJsonString(json, 'id'),
       installedInstanceId: readOptionalJsonString(json, 'installedInstanceId'),
       installedVersion: readOptionalJsonString(json, 'installedVersion'),
+      localCliDetected: readOptionalJsonBool(json, 'localCliDetected') ?? false,
       name: readJsonString(json, 'name'),
       repository: readOptionalJsonString(json, 'repository'),
       updateAvailable: readOptionalJsonBool(json, 'updateAvailable') ?? false,
@@ -661,6 +921,7 @@ final class AcpRegistryEntry {
   final String id;
   final String? installedInstanceId;
   final String? installedVersion;
+  final bool localCliDetected;
   final String name;
   final String? repository;
   final bool updateAvailable;
@@ -673,6 +934,7 @@ final class AcpRegistryEntry {
         'id': id,
         if (installedInstanceId != null) 'installedInstanceId': installedInstanceId,
         if (installedVersion != null) 'installedVersion': installedVersion,
+        if (localCliDetected != false) 'localCliDetected': localCliDetected,
         'name': name,
         if (repository != null) 'repository': repository,
         'updateAvailable': updateAvailable,
@@ -689,6 +951,7 @@ final class AcpRegistryEntry {
           id == other.id &&
           installedInstanceId == other.installedInstanceId &&
           installedVersion == other.installedVersion &&
+          localCliDetected == other.localCliDetected &&
           name == other.name &&
           repository == other.repository &&
           updateAvailable == other.updateAvailable &&
@@ -702,6 +965,7 @@ final class AcpRegistryEntry {
         id.hashCode,
         installedInstanceId.hashCode,
         installedVersion.hashCode,
+        localCliDetected.hashCode,
         name.hashCode,
         repository.hashCode,
         updateAvailable.hashCode,
@@ -709,7 +973,124 @@ final class AcpRegistryEntry {
       );
 
   @override
-  String toString() => 'AcpRegistryEntry(description: $description, distributionKind: $distributionKind, homepage: $homepage, id: $id, installedInstanceId: $installedInstanceId, installedVersion: $installedVersion, name: $name, repository: $repository, updateAvailable: $updateAvailable, version: $version)';
+  String toString() => 'AcpRegistryEntry(description: $description, distributionKind: $distributionKind, homepage: $homepage, id: $id, installedInstanceId: $installedInstanceId, installedVersion: $installedVersion, localCliDetected: $localCliDetected, name: $name, repository: $repository, updateAvailable: $updateAvailable, version: $version)';
+}
+
+/// Sanitized metadata for a single Host-managed account in the Account Pool (never includes raw keys).
+final class AgentAccountSummary {
+  const AgentAccountSummary({
+    this.authEnvVar,
+    required this.authState,
+    this.baseUrl,
+    required this.createdAtMs,
+    this.detail,
+    this.email,
+    required this.family,
+    this.hasApiKey = false,
+    required this.id,
+    required this.kind,
+    required this.label,
+    this.modelOverrides,
+    this.plan,
+    this.providerPreset,
+    this.updatedAtMs,
+  });
+
+  factory AgentAccountSummary.fromJson(Map<String, Object?> json) {
+    return AgentAccountSummary(
+      authEnvVar: readOptionalJsonString(json, 'authEnvVar'),
+      authState: AccountAuthState.fromJson(readJsonString(json, 'authState')),
+      baseUrl: readOptionalJsonString(json, 'baseUrl'),
+      createdAtMs: readJsonInt(json, 'createdAtMs'),
+      detail: readOptionalJsonString(json, 'detail'),
+      email: readOptionalJsonString(json, 'email'),
+      family: AccountFamily.fromJson(readJsonString(json, 'family')),
+      hasApiKey: readOptionalJsonBool(json, 'hasApiKey') ?? false,
+      id: readJsonString(json, 'id'),
+      kind: AgentAccountKind.fromJson(readJsonString(json, 'kind')),
+      label: readJsonString(json, 'label'),
+      modelOverrides: json['modelOverrides'],
+      plan: readOptionalJsonString(json, 'plan'),
+      providerPreset: readOptionalJsonString(json, 'providerPreset'),
+      updatedAtMs: readOptionalJsonInt(json, 'updatedAtMs'),
+    );
+  }
+
+  final String? authEnvVar;
+  final AccountAuthState authState;
+  final String? baseUrl;
+  final int createdAtMs;
+  final String? detail;
+  final String? email;
+  final AccountFamily family;
+  final bool hasApiKey;
+  final String id;
+  final AgentAccountKind kind;
+  final String label;
+  final Object? modelOverrides;
+  final String? plan;
+  final String? providerPreset;
+  final int? updatedAtMs;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (authEnvVar != null) 'authEnvVar': authEnvVar,
+        'authState': authState.toJson(),
+        if (baseUrl != null) 'baseUrl': baseUrl,
+        'createdAtMs': createdAtMs,
+        if (detail != null) 'detail': detail,
+        if (email != null) 'email': email,
+        'family': family.toJson(),
+        'hasApiKey': hasApiKey,
+        'id': id,
+        'kind': kind.toJson(),
+        'label': label,
+        'modelOverrides': modelOverrides,
+        if (plan != null) 'plan': plan,
+        if (providerPreset != null) 'providerPreset': providerPreset,
+        if (updatedAtMs != null) 'updatedAtMs': updatedAtMs,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentAccountSummary &&
+          authEnvVar == other.authEnvVar &&
+          authState == other.authState &&
+          baseUrl == other.baseUrl &&
+          createdAtMs == other.createdAtMs &&
+          detail == other.detail &&
+          email == other.email &&
+          family == other.family &&
+          hasApiKey == other.hasApiKey &&
+          id == other.id &&
+          kind == other.kind &&
+          label == other.label &&
+          jsonDeepEquals(modelOverrides, other.modelOverrides) &&
+          plan == other.plan &&
+          providerPreset == other.providerPreset &&
+          updatedAtMs == other.updatedAtMs);
+
+  @override
+  int get hashCode => Object.hash(
+        authEnvVar.hashCode,
+        authState.hashCode,
+        baseUrl.hashCode,
+        createdAtMs.hashCode,
+        detail.hashCode,
+        email.hashCode,
+        family.hashCode,
+        hasApiKey.hashCode,
+        id.hashCode,
+        kind.hashCode,
+        label.hashCode,
+        jsonDeepHash(modelOverrides),
+        plan.hashCode,
+        providerPreset.hashCode,
+        updatedAtMs.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentAccountSummary(authEnvVar: $authEnvVar, authState: $authState, baseUrl: $baseUrl, createdAtMs: $createdAtMs, detail: $detail, email: $email, family: $family, hasApiKey: $hasApiKey, id: $id, kind: $kind, label: $label, modelOverrides: $modelOverrides, plan: $plan, providerPreset: $providerPreset, updatedAtMs: $updatedAtMs)';
 }
 
 /// Desktop-only sanitized Agent launch configuration summary returned on `AgentInstanceOption`
@@ -719,8 +1100,11 @@ final class AgentConfigSummary {
     this.args = const <String>[],
     this.authMethodId,
     this.command,
+    this.configDir,
     this.env,
+    this.hasApiKey = false,
     this.liveOnly = false,
+    this.resolvedBinaryPath,
     this.secretEnvKeys = const <String>[],
   });
 
@@ -729,8 +1113,11 @@ final class AgentConfigSummary {
       args: readOptionalJsonList<String>(json, 'args', (item) => coerceJsonString(item, 'args')) ?? const <String>[],
       authMethodId: readOptionalJsonString(json, 'authMethodId'),
       command: readOptionalJsonString(json, 'command'),
+      configDir: readOptionalJsonString(json, 'configDir'),
       env: json['env'],
+      hasApiKey: readOptionalJsonBool(json, 'hasApiKey') ?? false,
       liveOnly: readOptionalJsonBool(json, 'liveOnly') ?? false,
+      resolvedBinaryPath: readOptionalJsonString(json, 'resolvedBinaryPath'),
       secretEnvKeys: readOptionalJsonList<String>(json, 'secretEnvKeys', (item) => coerceJsonString(item, 'secretEnvKeys')) ?? const <String>[],
     );
   }
@@ -738,16 +1125,22 @@ final class AgentConfigSummary {
   final List<String> args;
   final String? authMethodId;
   final String? command;
+  final String? configDir;
   final Object? env;
+  final bool hasApiKey;
   final bool liveOnly;
+  final String? resolvedBinaryPath;
   final List<String> secretEnvKeys;
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (args.isNotEmpty) 'args': args,
         if (authMethodId != null) 'authMethodId': authMethodId,
         if (command != null) 'command': command,
+        if (configDir != null) 'configDir': configDir,
         'env': env,
+        if (hasApiKey != false) 'hasApiKey': hasApiKey,
         'liveOnly': liveOnly,
+        if (resolvedBinaryPath != null) 'resolvedBinaryPath': resolvedBinaryPath,
         if (secretEnvKeys.isNotEmpty) 'secretEnvKeys': secretEnvKeys,
       };
 
@@ -758,8 +1151,11 @@ final class AgentConfigSummary {
           jsonDeepEquals(args, other.args) &&
           authMethodId == other.authMethodId &&
           command == other.command &&
+          configDir == other.configDir &&
           jsonDeepEquals(env, other.env) &&
+          hasApiKey == other.hasApiKey &&
           liveOnly == other.liveOnly &&
+          resolvedBinaryPath == other.resolvedBinaryPath &&
           jsonDeepEquals(secretEnvKeys, other.secretEnvKeys));
 
   @override
@@ -767,94 +1163,181 @@ final class AgentConfigSummary {
         jsonDeepHash(args),
         authMethodId.hashCode,
         command.hashCode,
+        configDir.hashCode,
         jsonDeepHash(env),
+        hasApiKey.hashCode,
         liveOnly.hashCode,
+        resolvedBinaryPath.hashCode,
         jsonDeepHash(secretEnvKeys),
       );
 
   @override
-  String toString() => 'AgentConfigSummary(args: $args, authMethodId: $authMethodId, command: $command, env: $env, liveOnly: $liveOnly, secretEnvKeys: $secretEnvKeys)';
+  String toString() => 'AgentConfigSummary(args: $args, authMethodId: $authMethodId, command: $command, configDir: $configDir, env: $env, hasApiKey: $hasApiKey, liveOnly: $liveOnly, resolvedBinaryPath: $resolvedBinaryPath, secretEnvKeys: $secretEnvKeys)';
 }
 
 /// Configured agent instance offered in thread draft options and agent management.
 final class AgentInstanceOption {
   const AgentInstanceOption({
+    this.accentColor,
+    this.accountBinding = const AgentAccountBindingFollowActive(),
+    this.accountFamily,
     required this.agentId,
+    this.authSummary,
     required this.available,
     this.configSummary,
+    this.customModels = const <String>[],
+    this.customized = false,
     this.defaultModelId,
     required this.displayName,
+    this.enabled = false,
+    this.hiddenModels = const <String>[],
     required this.id,
     this.models = const <AgentModelOption>[],
+    this.origin,
+    this.presetId,
+    this.registryId,
+    this.registryVersion,
+    this.statusMessage,
     this.supportedPermissionModes = const <PermissionMode>[],
     this.supportsPlanMode = false,
+    this.version,
   });
 
   factory AgentInstanceOption.fromJson(Map<String, Object?> json) {
     return AgentInstanceOption(
+      accentColor: readOptionalJsonString(json, 'accentColor'),
+      accountBinding: readOptionalJsonModel(json, 'accountBinding', AgentAccountBinding.fromJson) ?? const AgentAccountBindingFollowActive(),
+      accountFamily: readOptionalJsonEnum(json, 'accountFamily', AccountFamily.fromJson),
       agentId: readJsonString(json, 'agentId'),
+      authSummary: readOptionalJsonString(json, 'authSummary'),
       available: readJsonBool(json, 'available'),
       configSummary: readOptionalJsonModel(json, 'configSummary', AgentConfigSummary.fromJson),
+      customModels: readOptionalJsonList<String>(json, 'customModels', (item) => coerceJsonString(item, 'customModels')) ?? const <String>[],
+      customized: readOptionalJsonBool(json, 'customized') ?? false,
       defaultModelId: readOptionalJsonString(json, 'defaultModelId'),
       displayName: readJsonString(json, 'displayName'),
+      enabled: readOptionalJsonBool(json, 'enabled') ?? false,
+      hiddenModels: readOptionalJsonList<String>(json, 'hiddenModels', (item) => coerceJsonString(item, 'hiddenModels')) ?? const <String>[],
       id: readJsonString(json, 'id'),
       models: readOptionalJsonList<AgentModelOption>(json, 'models', (item) => AgentModelOption.fromJson(coerceJsonObject(item, 'models'))) ?? const <AgentModelOption>[],
+      origin: readOptionalJsonEnum(json, 'origin', AgentInstanceOrigin.fromJson),
+      presetId: readOptionalJsonString(json, 'presetId'),
+      registryId: readOptionalJsonString(json, 'registryId'),
+      registryVersion: readOptionalJsonString(json, 'registryVersion'),
+      statusMessage: readOptionalJsonString(json, 'statusMessage'),
       supportedPermissionModes: readOptionalJsonList<PermissionMode>(json, 'supportedPermissionModes', PermissionMode.fromJson) ?? const <PermissionMode>[],
       supportsPlanMode: readOptionalJsonBool(json, 'supportsPlanMode') ?? false,
+      version: readOptionalJsonString(json, 'version'),
     );
   }
 
+  final String? accentColor;
+  final AgentAccountBinding accountBinding;
+  final AccountFamily? accountFamily;
   final String agentId;
+  final String? authSummary;
   final bool available;
   final AgentConfigSummary? configSummary;
+  final List<String> customModels;
+  final bool customized;
   final String? defaultModelId;
   final String displayName;
+  final bool enabled;
+  final List<String> hiddenModels;
   final String id;
   final List<AgentModelOption> models;
+  final AgentInstanceOrigin? origin;
+  final String? presetId;
+  final String? registryId;
+  final String? registryVersion;
+  final String? statusMessage;
   final List<PermissionMode> supportedPermissionModes;
   final bool supportsPlanMode;
+  final String? version;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (accentColor != null) 'accentColor': accentColor,
+        if (accountBinding is! AgentAccountBindingFollowActive) 'accountBinding': accountBinding.toJson(),
+        if (accountFamily case final value?) 'accountFamily': value.toJson(),
         'agentId': agentId,
+        if (authSummary != null) 'authSummary': authSummary,
         'available': available,
         if (configSummary case final value?) 'configSummary': value.toJson(),
+        if (customModels.isNotEmpty) 'customModels': customModels,
+        if (customized != false) 'customized': customized,
         if (defaultModelId != null) 'defaultModelId': defaultModelId,
         'displayName': displayName,
+        if (enabled != false) 'enabled': enabled,
+        if (hiddenModels.isNotEmpty) 'hiddenModels': hiddenModels,
         'id': id,
         'models': models.map((item) => item.toJson()).toList(),
+        if (origin case final value?) 'origin': value.toJson(),
+        if (presetId != null) 'presetId': presetId,
+        if (registryId != null) 'registryId': registryId,
+        if (registryVersion != null) 'registryVersion': registryVersion,
+        if (statusMessage != null) 'statusMessage': statusMessage,
         'supportedPermissionModes': supportedPermissionModes.map((item) => item.toJson()).toList(),
         'supportsPlanMode': supportsPlanMode,
+        if (version != null) 'version': version,
       };
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is AgentInstanceOption &&
+          accentColor == other.accentColor &&
+          accountBinding == other.accountBinding &&
+          accountFamily == other.accountFamily &&
           agentId == other.agentId &&
+          authSummary == other.authSummary &&
           available == other.available &&
           configSummary == other.configSummary &&
+          jsonDeepEquals(customModels, other.customModels) &&
+          customized == other.customized &&
           defaultModelId == other.defaultModelId &&
           displayName == other.displayName &&
+          enabled == other.enabled &&
+          jsonDeepEquals(hiddenModels, other.hiddenModels) &&
           id == other.id &&
           jsonDeepEquals(models, other.models) &&
+          origin == other.origin &&
+          presetId == other.presetId &&
+          registryId == other.registryId &&
+          registryVersion == other.registryVersion &&
+          statusMessage == other.statusMessage &&
           jsonDeepEquals(supportedPermissionModes, other.supportedPermissionModes) &&
-          supportsPlanMode == other.supportsPlanMode);
+          supportsPlanMode == other.supportsPlanMode &&
+          version == other.version);
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll(<Object?>[
+        accentColor.hashCode,
+        accountBinding.hashCode,
+        accountFamily.hashCode,
         agentId.hashCode,
+        authSummary.hashCode,
         available.hashCode,
         configSummary.hashCode,
+        jsonDeepHash(customModels),
+        customized.hashCode,
         defaultModelId.hashCode,
         displayName.hashCode,
+        enabled.hashCode,
+        jsonDeepHash(hiddenModels),
         id.hashCode,
         jsonDeepHash(models),
+        origin.hashCode,
+        presetId.hashCode,
+        registryId.hashCode,
+        registryVersion.hashCode,
+        statusMessage.hashCode,
         jsonDeepHash(supportedPermissionModes),
         supportsPlanMode.hashCode,
-      );
+        version.hashCode,
+      ]);
 
   @override
-  String toString() => 'AgentInstanceOption(agentId: $agentId, available: $available, configSummary: $configSummary, defaultModelId: $defaultModelId, displayName: $displayName, id: $id, models: $models, supportedPermissionModes: $supportedPermissionModes, supportsPlanMode: $supportsPlanMode)';
+  String toString() => 'AgentInstanceOption(accentColor: $accentColor, accountBinding: $accountBinding, accountFamily: $accountFamily, agentId: $agentId, authSummary: $authSummary, available: $available, configSummary: $configSummary, customModels: $customModels, customized: $customized, defaultModelId: $defaultModelId, displayName: $displayName, enabled: $enabled, hiddenModels: $hiddenModels, id: $id, models: $models, origin: $origin, presetId: $presetId, registryId: $registryId, registryVersion: $registryVersion, statusMessage: $statusMessage, supportedPermissionModes: $supportedPermissionModes, supportsPlanMode: $supportsPlanMode, version: $version)';
 }
 
 /// Model option offered by a configured agent instance.
@@ -2141,6 +2624,75 @@ final class SkillSummary {
   String toString() => 'SkillSummary(description: $description, diagnostic: $diagnostic, editable: $editable, enabled: $enabled, fileCount: $fileCount, id: $id, name: $name, pack: $pack, scope: $scope, shadowedBy: $shadowedBy, slug: $slug, source: $source)';
 }
 
+/// Read-only status summary of the Host's native user CLI login (`~/.claude` / `~/.codex`).
+final class SystemDefaultAccountSummary {
+  const SystemDefaultAccountSummary({
+    required this.authState,
+    required this.available,
+    this.configDirHint,
+    this.detail,
+    this.email,
+    required this.family,
+    this.plan,
+  });
+
+  factory SystemDefaultAccountSummary.fromJson(Map<String, Object?> json) {
+    return SystemDefaultAccountSummary(
+      authState: AccountAuthState.fromJson(readJsonString(json, 'authState')),
+      available: readJsonBool(json, 'available'),
+      configDirHint: readOptionalJsonString(json, 'configDirHint'),
+      detail: readOptionalJsonString(json, 'detail'),
+      email: readOptionalJsonString(json, 'email'),
+      family: AccountFamily.fromJson(readJsonString(json, 'family')),
+      plan: readOptionalJsonString(json, 'plan'),
+    );
+  }
+
+  final AccountAuthState authState;
+  final bool available;
+  final String? configDirHint;
+  final String? detail;
+  final String? email;
+  final AccountFamily family;
+  final String? plan;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'authState': authState.toJson(),
+        'available': available,
+        if (configDirHint != null) 'configDirHint': configDirHint,
+        if (detail != null) 'detail': detail,
+        if (email != null) 'email': email,
+        'family': family.toJson(),
+        if (plan != null) 'plan': plan,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SystemDefaultAccountSummary &&
+          authState == other.authState &&
+          available == other.available &&
+          configDirHint == other.configDirHint &&
+          detail == other.detail &&
+          email == other.email &&
+          family == other.family &&
+          plan == other.plan);
+
+  @override
+  int get hashCode => Object.hash(
+        authState.hashCode,
+        available.hashCode,
+        configDirHint.hashCode,
+        detail.hashCode,
+        email.hashCode,
+        family.hashCode,
+        plan.hashCode,
+      );
+
+  @override
+  String toString() => 'SystemDefaultAccountSummary(authState: $authState, available: $available, configDirHint: $configDirHint, detail: $detail, email: $email, family: $family, plan: $plan)';
+}
+
 /// Append-only thread timeline event paginated strictly by monotonic `seq`.
 final class ThreadEvent {
   const ThreadEvent({
@@ -2430,6 +2982,121 @@ final class WorktreeSummary {
 
   @override
   String toString() => 'WorktreeSummary(branch: $branch, createdAt: $createdAt, cwd: $cwd, external: $external, id: $id, path: $path, projectId: $projectId, removedAt: $removedAt, status: $status, threadId: $threadId)';
+}
+
+/// Binding mode linking an Agent instance to its provider Account Pool (RFC 06 §3.1).
+sealed class AgentAccountBinding {
+  const AgentAccountBinding();
+
+  String get mode;
+
+  factory AgentAccountBinding.fromJson(Map<String, Object?> json) {
+    final tag = json['mode'];
+    return switch (tag) {
+      'follow-active' => AgentAccountBindingFollowActive.fromJson(json),
+      'pinned' => AgentAccountBindingPinned.fromJson(json),
+      _ => AgentAccountBindingUnknown(
+        rawMode: tag is String ? tag : 'unknown',
+        rawJson: Map<String, Object?>.unmodifiable(json),
+      ),
+    };
+  }
+
+  Map<String, Object?> toJson();
+}
+
+/// Follow the currently active default account for the instance's provider family (hot-swap).
+final class AgentAccountBindingFollowActive extends AgentAccountBinding {
+  const AgentAccountBindingFollowActive();
+
+  factory AgentAccountBindingFollowActive.fromJson(Map<String, Object?> json) {
+    return const AgentAccountBindingFollowActive();
+  }
+
+  @override
+  String get mode => 'follow-active';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'mode': 'follow-active',
+      };
+
+  @override
+  bool operator ==(Object other) => identical(this, other) || other is AgentAccountBindingFollowActive;
+
+  @override
+  int get hashCode => (AgentAccountBindingFollowActive).hashCode;
+
+  @override
+  String toString() => 'AgentAccountBindingFollowActive()';
+}
+
+/// Pin this instance to a specific managed account ID for parallel multi-instance usage.
+final class AgentAccountBindingPinned extends AgentAccountBinding {
+  const AgentAccountBindingPinned({
+    required this.accountId,
+  });
+
+  factory AgentAccountBindingPinned.fromJson(Map<String, Object?> json) {
+    return AgentAccountBindingPinned(
+      accountId: readJsonString(json, 'accountId'),
+    );
+  }
+
+  @override
+  String get mode => 'pinned';
+  final String accountId;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'mode': 'pinned',
+        'accountId': accountId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentAccountBindingPinned &&
+          accountId == other.accountId);
+
+  @override
+  int get hashCode => accountId.hashCode;
+
+  @override
+  String toString() => 'AgentAccountBindingPinned(accountId: $accountId)';
+}
+
+/// Forward-compatible fallback for unrecognized `AgentAccountBinding` variants.
+final class AgentAccountBindingUnknown extends AgentAccountBinding {
+  const AgentAccountBindingUnknown({
+    this.rawMode = 'unknown',
+    this.rawJson = const <String, Object?>{},
+  });
+
+  final String rawMode;
+  final Map<String, Object?> rawJson;
+
+  @override
+  String get mode => rawMode;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        ...rawJson,
+        'mode': rawMode,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentAccountBindingUnknown &&
+          rawMode == other.rawMode &&
+          jsonDeepEquals(rawJson, other.rawJson));
+
+  @override
+  int get hashCode => Object.hash(rawMode, jsonDeepHash(rawJson));
+
+  @override
+  String toString() => 'AgentAccountBindingUnknown(rawMode: $rawMode, rawJson: $rawJson)';
 }
 
 /// Real-time host notification stream reduced by `pigcode-client`.

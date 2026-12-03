@@ -721,6 +721,7 @@ impl MockAcpFixture {
             effective_path: None,
             profile_dir: Some(self.profile_dir.clone()),
             extra: Value::Null,
+            account_fingerprint: None,
         }
     }
 

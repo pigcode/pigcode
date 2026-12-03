@@ -347,6 +347,17 @@ impl MobileRpcDispatcher {
         guard.default_instance_id = default_instance_id;
     }
 
+    /// Returns a snapshot of the currently synced Agent instance catalog.
+    #[must_use]
+    pub fn instances(&self) -> Vec<AgentInstanceConfig> {
+        self.inner
+            .catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .instances
+            .clone()
+    }
+
     /// Attaches or replaces the host [`McpManager`] used to serve read-only redacted `mcp.list`.
     pub fn set_mcp_manager(&self, manager: Option<McpManager>) {
         let mut guard = self
