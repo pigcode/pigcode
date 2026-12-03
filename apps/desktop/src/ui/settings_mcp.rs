@@ -1364,7 +1364,7 @@ pub(crate) fn mount_project_picker_popover(
             }))
             .child(
                 text(proj.name.clone())
-                    .font(if active { t.ty_ui_medium } else { t.ty_ui })
+                    .font(t.ty_ui)
                     .color(t.text_primary)
                     .grow(1.0)
                     .truncate(),

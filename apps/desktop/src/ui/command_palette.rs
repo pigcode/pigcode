@@ -423,11 +423,7 @@ pub fn mount_command_palette(state: &DesktopState, t: &PigcodeTheme, layer: &mut
                 } else {
                     t.text_secondary
                 }))
-                .child(
-                    text(entry.title)
-                        .font(if active { t.ty_ui_medium } else { t.ty_ui })
-                        .color(t.text_primary),
-                );
+                .child(text(entry.title).font(t.ty_ui).color(t.text_primary));
             if !active {
                 item_row = item_row.hover(t.hover);
             }

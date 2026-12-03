@@ -2484,6 +2484,27 @@ pub(crate) fn filter_default_model_placeholder(raw: Option<String>) -> Option<St
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
 }
 
+pub(crate) fn normalize_legacy_preset_display_name(record: &mut StoredAgentInstanceConfig) {
+    let preset = extract_preset_id(&record.extra)
+        .and_then(|pid| find_acp_preset(&pid))
+        .or_else(|| find_acp_preset(&record.instance_id).filter(|p| p.id == record.instance_id));
+    let Some(preset) = preset else {
+        return;
+    };
+    let legacy = format!("{} (ACP)", preset.display_name);
+    if let Some(ref mut name) = record.display_name
+        && name.trim().eq_ignore_ascii_case(&legacy)
+    {
+        *name = preset.display_name.clone();
+    }
+    if let Some(extra_obj) = record.extra.as_object_mut()
+        && let Some(Value::String(extra_name)) = extra_obj.get_mut("displayName")
+        && extra_name.trim().eq_ignore_ascii_case(&legacy)
+    {
+        *extra_name = preset.display_name;
+    }
+}
+
 fn load_stored_instances(
     inner: &DesktopRpcInner,
 ) -> Result<Vec<StoredAgentInstanceConfig>, RpcError> {
@@ -2493,7 +2514,7 @@ fn load_stored_instances(
             format!("failed to load settings.json: {err}"),
         )
     })?;
-    outcome
+    let mut records = outcome
         .document
         .get_typed::<Vec<StoredAgentInstanceConfig>>(KEY_AGENT_INSTANCES)
         .map_err(|err| {
@@ -2501,8 +2522,12 @@ fn load_stored_instances(
                 ErrorCode::InternalError,
                 format!("failed to decode agents.instances: {err}"),
             )
-        })
-        .map(Option::unwrap_or_default)
+        })?
+        .unwrap_or_default();
+    for record in &mut records {
+        normalize_legacy_preset_display_name(record);
+    }
+    Ok(records)
 }
 
 fn load_dismissed_presets(inner: &DesktopRpcInner) -> Result<HashSet<String>, RpcError> {
@@ -3179,4 +3204,90 @@ fn is_valid_instance_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_stored_record(
+        instance_id: &str,
+        display_name: Option<&str>,
+        extra: Value,
+    ) -> StoredAgentInstanceConfig {
+        StoredAgentInstanceConfig {
+            instance_id: instance_id.to_owned(),
+            agent_id: ACP_ADAPTER_ID.to_owned(),
+            display_name: display_name.map(ToOwned::to_owned),
+            enabled: true,
+            accent_color: None,
+            binary_path: None,
+            config_dir: None,
+            shadow_home: None,
+            gcp_project: None,
+            gcp_location: None,
+            launch_args: Vec::new(),
+            env: BTreeMap::new(),
+            default_model_id: None,
+            custom_models: Vec::new(),
+            hidden_models: Vec::new(),
+            secret_slot_id: None,
+            secret_env_slot_id: None,
+            secret_env_keys: Vec::new(),
+            extra,
+        }
+    }
+
+    #[test]
+    fn normalize_legacy_preset_display_name_strips_acp_suffix_on_builtin_presets_only() {
+        let cases = [
+            ("antigravity-acp", "Antigravity (ACP)", "Antigravity"),
+            ("opencode-acp", "OpenCode (ACP)", "OpenCode"),
+            ("codex-acp", "codex (acp)", "Codex"),
+            ("goose-acp", "Goose (ACP)", "Goose"),
+            ("kiro-acp", "Kiro (ACP)", "Kiro"),
+            ("claude-acp", "Claude Code (ACP)", "Claude Code"),
+        ];
+        for (preset_id, legacy_name, expected) in cases {
+            let mut rec = sample_stored_record(
+                preset_id,
+                Some(legacy_name),
+                json!({
+                    "presetId": preset_id,
+                    "displayName": legacy_name,
+                }),
+            );
+            normalize_legacy_preset_display_name(&mut rec);
+            assert_eq!(rec.display_name.as_deref(), Some(expected));
+            assert_eq!(rec.extra["displayName"].as_str(), Some(expected));
+        }
+
+        // Works even when `extra.presetId` was omitted on a built-in preset slot ID.
+        let mut no_extra_preset =
+            sample_stored_record("antigravity-acp", Some("Antigravity (ACP)"), json!({}));
+        normalize_legacy_preset_display_name(&mut no_extra_preset);
+        assert_eq!(no_extra_preset.display_name.as_deref(), Some("Antigravity"));
+
+        // Custom user names on built-in presets are NEVER modified.
+        let mut custom_named = sample_stored_record(
+            "antigravity-work",
+            Some("Antigravity · 工作"),
+            json!({ "presetId": "antigravity-acp" }),
+        );
+        normalize_legacy_preset_display_name(&mut custom_named);
+        assert_eq!(
+            custom_named.display_name.as_deref(),
+            Some("Antigravity · 工作")
+        );
+
+        // Non-preset custom ACP instances keep their exact name even if it ends with `(ACP)`.
+        let mut custom_acp = sample_stored_record(
+            "custom-bot",
+            Some("Custom Bot (ACP)"),
+            json!({ "command": "custom-bot" }),
+        );
+        normalize_legacy_preset_display_name(&mut custom_acp);
+        assert_eq!(custom_acp.display_name.as_deref(), Some("Custom Bot (ACP)"));
+    }
 }

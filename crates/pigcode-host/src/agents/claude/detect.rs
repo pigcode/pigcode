@@ -10,7 +10,9 @@ use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tracing::debug;
 
-use crate::agents::adapter::{AgentAuthStatus, AgentDetection, AgentLaunchConfig};
+use crate::agents::adapter::{
+    AgentAuthStatus, AgentDetection, AgentLaunchConfig, normalize_cli_version,
+};
 use crate::agents::claude::launch::{ENV_CLAUDE_PATH, build_claude_command, build_claude_env};
 use crate::agents::process_tree::{capture_process_record, terminate_process_tree};
 use crate::config::{build_augmented_path, default_extra_path_dirs};
@@ -225,10 +227,10 @@ pub fn parse_auth_status_json(raw: &str) -> Option<AgentAuthStatus> {
         .map(RawAuthStatus::into_status)
 }
 
-/// Extracts the trimmed version banner from `claude --version` output.
+/// Extracts the normalized version token from `claude --version` output.
 #[must_use]
 pub fn parse_version_output(raw: &str) -> Option<String> {
-    first_non_empty_line(raw).map(ToOwned::to_owned)
+    normalize_cli_version(raw)
 }
 
 #[derive(Debug, Deserialize)]
@@ -572,5 +574,15 @@ mod tests {
             resolve_claude_binary_with(Some(&missing), Some(bin_b.as_os_str()), None, None),
             BinaryResolution::NotFound { .. }
         ));
+    }
+
+    #[test]
+    fn parse_version_output_normalizes_claude_banner() {
+        assert_eq!(
+            parse_version_output("2.1.335 (Claude Code)\n"),
+            Some("2.1.335".to_owned())
+        );
+        assert_eq!(parse_version_output("v2.1.335"), Some("2.1.335".to_owned()));
+        assert_eq!(parse_version_output("   "), None);
     }
 }

@@ -3236,7 +3236,7 @@ fn mount_project_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
 
             let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(
                 text(proj.name.clone())
-                    .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                    .font(t.ty_ui)
                     .color(t.text_primary)
                     .truncate(),
             );
@@ -3411,7 +3411,7 @@ fn mount_host_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El
                     .child(dot)
                     .child(
                         text(host.name.clone())
-                            .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                            .font(t.ty_ui)
                             .color(if host.online {
                                 t.text_primary
                             } else {
@@ -3544,11 +3544,7 @@ fn mount_workdir_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         .child(icon(&icons::FOLDER, 13.0).color(t.text_secondary))
         .child(
             text("项目文件夹")
-                .font(if root_selected {
-                    t.ty_ui_medium
-                } else {
-                    t.ty_ui
-                })
+                .font(t.ty_ui)
                 .color(t.text_primary)
                 .grow(1.0),
         )
@@ -3609,12 +3605,7 @@ fn mount_workdir_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                             .shrink()
                             .min_w(0.0)
                             .gap(1.0)
-                            .child(
-                                text(label)
-                                    .font(if selected { t.ty_ui_medium } else { t.ty_ui })
-                                    .color(t.text_primary)
-                                    .truncate(),
-                            )
+                            .child(text(label).font(t.ty_ui).color(t.text_primary).truncate())
                             .child(
                                 text(wt.path.clone())
                                     .font(t.ty_small)
@@ -3787,7 +3778,7 @@ fn mount_branch_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
                 )
                 .child(
                     text(branch.clone())
-                        .font(if current { t.ty_ui_medium } else { t.ty_ui })
+                        .font(t.ty_ui)
                         .color(t.text_primary)
                         .truncate()
                         .grow(1.0),

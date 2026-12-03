@@ -1002,29 +1002,45 @@ pub struct AgentConfigItem {
     pub config_summary: Option<AgentConfigSummary>,
 }
 
-/// Active right-pane mode inside Settings -> Agent Master-Detail layout (RFC 06 §4.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AgentPaneSelection {
-    Agent(String),
-    AddAgent,
-}
-
-impl Default for AgentPaneSelection {
-    fn default() -> Self {
-        Self::Agent("claude".into())
-    }
-}
-
-/// Top tab inside `+ 添加 Agent` view (T3 Code multi-instance creator + Registry + Custom ACP).
+/// Active step inside the T3 Code step-by-step `添加 Agent` modal wizard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AddAgentTab {
+pub enum AddAgentWizardStep {
     #[default]
-    NewInstance,
+    SelectType,
+    Identity,
+    AuthConfig,
+    Authenticate,
+}
+
+/// Secondary tab inside Step 1's collapsible `更多来源（官方 ACP 目录 / 自定义命令）` drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddAgentMoreSourceTab {
+    #[default]
     OfficialRegistry,
     CustomCommand,
 }
 
-/// First-class Agent provider types supported by the T3 multi-instance creator (`新建多开实例`).
+/// State for the centered `添加 Agent` / `新建多开实例` step-by-step modal wizard.
+#[derive(Debug, Clone, Default)]
+pub struct AddAgentWizardState {
+    pub open: bool,
+    /// True when launched via `+ 多开` from an existing Agent detail header.
+    pub launched_from_duplicate: bool,
+    pub step: AddAgentWizardStep,
+    /// Collapsible `更多来源（官方 ACP 目录 / 自定义命令）` disclosure on Step 1.
+    pub more_sources_open: bool,
+    pub more_sources_tab: AddAgentMoreSourceTab,
+    /// Collapsed `> 高级：自定义实例 ID` disclosure on Step 2.
+    pub custom_id_open: bool,
+    /// Collapsed `> 自定义配置目录（可选）` disclosure on Step 3 (OAuth modes).
+    pub custom_dir_open: bool,
+    /// Newly created instance ID when advancing from Step 3 -> Step 4 (`登录认证`).
+    pub created_instance_id: Option<String>,
+    /// True in live mode between `agent.configure` dispatch and `AgentConfigured` hydration.
+    pub awaiting_creation: bool,
+}
+
+/// First-class Agent provider types supported by the T3 multi-instance wizard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MultiInstanceProvider {
     #[default]
@@ -1035,7 +1051,18 @@ pub enum MultiInstanceProvider {
 }
 
 impl MultiInstanceProvider {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Antigravity, Self::OpenCode, Self::Codex];
+    pub const GRID_ORDER: [Self; 4] =
+        [Self::Claude, Self::Antigravity, Self::Codex, Self::OpenCode];
+
+    #[must_use]
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Claude => "Anthropic",
+            Self::Antigravity => "Google",
+            Self::Codex => "OpenAI",
+            Self::OpenCode => "开源多模型",
+        }
+    }
 
     #[must_use]
     pub const fn display_name(self) -> &'static str {
@@ -1396,6 +1423,8 @@ pub struct NewInstanceDraft {
     pub provider: MultiInstanceProvider,
     pub display_name_edit: TextEdit,
     pub instance_id_edit: TextEdit,
+    /// True once the user explicitly edits `instance_id_edit` under `> 高级：自定义实例 ID`.
+    pub custom_id_edited: bool,
     pub antigravity_auth_mode: AntigravityAuthMode,
     pub claude_auth_mode: ClaudeAuthMode,
     pub codex_auth_mode: CodexCreateAuthMode,
@@ -1448,6 +1477,7 @@ impl Default for NewInstanceDraft {
             provider: MultiInstanceProvider::Claude,
             display_name_edit: TextEdit::new(""),
             instance_id_edit: TextEdit::new(""),
+            custom_id_edited: false,
             antigravity_auth_mode: AntigravityAuthMode::OAuthPersonal,
             claude_auth_mode: ClaudeAuthMode::OAuth,
             codex_auth_mode: CodexCreateAuthMode::ChatGptShared,
@@ -1727,6 +1757,7 @@ pub struct CustomAcpDraft {
     pub display_name_edit: TextEdit,
     pub command_edit: TextEdit,
     pub args_edit: TextEdit,
+    pub config_dir_edit: TextEdit,
     pub auth_method_edit: TextEdit,
     pub live_only: bool,
     pub env_rows: Vec<SecretKvRow>,
@@ -1748,6 +1779,7 @@ impl Default for CustomAcpDraft {
             display_name_edit: TextEdit::new(""),
             command_edit: TextEdit::new(""),
             args_edit: TextEdit::new(""),
+            config_dir_edit: TextEdit::new(""),
             auth_method_edit: TextEdit::new(""),
             live_only: false,
             env_rows: Vec::new(),
@@ -1765,7 +1797,7 @@ pub struct SettingsState {
     pub search_edit: TextEdit,
     pub active_host_id: String,
     pub selected_agent_idx: usize,
-    pub agent_pane_selection: AgentPaneSelection,
+    pub selected_agent_id: Option<String>,
     pub agent_auth_flow: Option<AgentAuthFlowUiState>,
     /// Non-panicking scratch target for queued IME/focus callbacks if `agent_auth_flow` closes mid-edit.
     pub agent_auth_scratch_edit: TextEdit,
@@ -1775,7 +1807,7 @@ pub struct SettingsState {
     pub pending_cancel_auth_instances: HashSet<String>,
     pub pending_auto_auth_instance_id: Option<String>,
     pub agent_detail: AgentDetailDraft,
-    pub add_agent_tab: AddAgentTab,
+    pub add_agent_wizard: AddAgentWizardState,
     pub new_instance_draft: NewInstanceDraft,
     pub pending_select_agent_id: Option<String>,
     pub pending_probe_agent_id: Option<String>,
@@ -2808,14 +2840,14 @@ impl SettingsState {
             search_edit: TextEdit::new(""),
             active_host_id: "host_local".into(),
             selected_agent_idx: 0,
-            agent_pane_selection: AgentPaneSelection::Agent("claude".into()),
+            selected_agent_id: Some("claude".into()),
             agent_auth_flow: None,
             agent_auth_scratch_edit: TextEdit::new(""),
             agent_auth_busy_id: None,
             pending_cancel_auth_instances: HashSet::new(),
             pending_auto_auth_instance_id: None,
             agent_detail: detail_draft,
-            add_agent_tab: AddAgentTab::NewInstance,
+            add_agent_wizard: AddAgentWizardState::default(),
             new_instance_draft: NewInstanceDraft::default(),
             pending_select_agent_id: None,
             pending_probe_agent_id: None,
@@ -3965,7 +3997,8 @@ impl DesktopState {
         settings.pending_cancel_auth_instances.clear();
         settings.pending_auto_auth_instance_id = None;
         settings.agent_detail = AgentDetailDraft::default();
-        settings.agent_pane_selection = AgentPaneSelection::AddAgent;
+        settings.selected_agent_id = None;
+        settings.add_agent_wizard = AddAgentWizardState::default();
         settings.new_instance_draft = NewInstanceDraft::default();
         settings.pending_select_agent_id = None;
         settings.pending_probe_agent_id = None;

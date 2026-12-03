@@ -511,15 +511,16 @@ fn rail_nav_item(
     });
 
     if expanded {
-        btn = btn.w_full().px(8.0).gap(10.0).child(glyph_el).child(
-            text(title)
-                .font(if active { t.ty_ui_medium } else { t.ty_ui })
-                .color(if active {
+        btn =
+            btn.w_full()
+                .px(8.0)
+                .gap(10.0)
+                .child(glyph_el)
+                .child(text(title).font(t.ty_ui).color(if active {
                     t.text_primary
                 } else {
                     t.text_secondary
-                }),
-        );
+                }));
         btn
     } else {
         btn = btn.w(32.0).justify_center().child(glyph_el);

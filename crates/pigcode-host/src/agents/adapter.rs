@@ -928,3 +928,151 @@ impl AgentRegistry {
         items
     }
 }
+
+/// Normalizes a raw CLI `--version` banner into a clean version token without leading `v`/`V`
+/// or binary/product name wrappers (e.g. `"opencode v2.4.4"` -> `"2.4.4"`,
+/// `"2.1.335 (Claude Code)"` -> `"2.1.335"`, `"v1.5.23"` -> `"1.5.23"`, `"1.5.23"` -> `"1.5.23"`).
+///
+/// Falls back to trimming leading `v`/`V` on the first non-empty line if no semver-like token
+/// is found.
+#[must_use]
+pub fn normalize_cli_version(raw: &str) -> Option<String> {
+    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+
+    let mut two_part_match: Option<&str> = None;
+    for raw_token in first_line.split_whitespace() {
+        let stripped =
+            raw_token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+        if stripped.is_empty() {
+            continue;
+        }
+        let mut candidates = [stripped, ""];
+        let count = if let Some((_, tail)) = stripped.rsplit_once('/') {
+            candidates[1] = tail;
+            2
+        } else {
+            1
+        };
+        for cand in &candidates[..count] {
+            let trimmed_v = cand.trim_start_matches(['v', 'V']);
+            if let Some(parts) = semver_numeric_part_count(trimmed_v) {
+                if parts >= 3 {
+                    return Some(trimmed_v.to_owned());
+                }
+                if two_part_match.is_none() {
+                    two_part_match = Some(trimmed_v);
+                }
+            }
+        }
+    }
+
+    if let Some(matched) = two_part_match {
+        return Some(matched.to_owned());
+    }
+
+    if first_line
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("version"))
+    {
+        return Some(first_line.to_owned());
+    }
+
+    let fallback = first_line.trim_start_matches(['v', 'V']).trim();
+    if fallback.is_empty() {
+        Some(first_line.to_owned())
+    } else {
+        Some(fallback.to_owned())
+    }
+}
+
+fn semver_numeric_part_count(token: &str) -> Option<usize> {
+    if !token.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let (core, suffix) = match token.find(['-', '+']) {
+        Some(idx) => (&token[..idx], Some(&token[idx + 1..])),
+        None => (token, None),
+    };
+    let mut parts = 0usize;
+    for seg in core.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts += 1;
+    }
+    if parts < 2 {
+        return None;
+    }
+    if let Some(rest) = suffix
+        && (rest.is_empty()
+            || !rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_')))
+    {
+        return None;
+    }
+    Some(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_cli_version_extracts_clean_semver_and_fallbacks() {
+        assert_eq!(
+            normalize_cli_version("opencode v2.4.4"),
+            Some("2.4.4".to_owned())
+        );
+        assert_eq!(
+            normalize_cli_version("opencode 2.5.0\nextra info"),
+            Some("2.5.0".to_owned())
+        );
+        assert_eq!(
+            normalize_cli_version("2.1.335 (Claude Code)"),
+            Some("2.1.335".to_owned())
+        );
+        assert_eq!(normalize_cli_version("v1.5.23"), Some("1.5.23".to_owned()));
+        assert_eq!(normalize_cli_version("V1.5.23"), Some("1.5.23".to_owned()));
+        assert_eq!(normalize_cli_version("1.5.23"), Some("1.5.23".to_owned()));
+        assert_eq!(
+            normalize_cli_version("agy v1.5.23-beta.1+build.42"),
+            Some("1.5.23-beta.1+build.42".to_owned())
+        );
+        assert_eq!(
+            normalize_cli_version("claude/2.1.335 darwin-arm64"),
+            Some("2.1.335".to_owned())
+        );
+        assert_eq!(
+            normalize_cli_version("codex-acp 0.4.0"),
+            Some("0.4.0".to_owned())
+        );
+        assert_eq!(
+            normalize_cli_version("my-cli 2026.04"),
+            Some("2026.04".to_owned())
+        );
+        // Non-semver fallback trims leading `v`/`V` while preserving non-ASCII / `"version ..."`.
+        assert_eq!(
+            normalize_cli_version("v20260401"),
+            Some("20260401".to_owned())
+        );
+        assert_eq!(
+            normalize_cli_version("Vnightly"),
+            Some("nightly".to_owned())
+        );
+        assert_eq!(
+            normalize_cli_version("custom-dev"),
+            Some("custom-dev".to_owned())
+        );
+        assert_eq!(
+            normalize_cli_version("version unknown"),
+            Some("version unknown".to_owned())
+        );
+        assert_eq!(
+            normalize_cli_version("版本测试"),
+            Some("版本测试".to_owned())
+        );
+        assert_eq!(normalize_cli_version("  \n\t  "), None);
+    }
+}

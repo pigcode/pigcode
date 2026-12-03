@@ -35,16 +35,17 @@ use crate::host_bridge::{
     format_relative_timestamp,
 };
 use crate::state::{
-    AGENT_ACCENT_PALETTE, ActivePairingState, AddAgentTab, AgentAuthFlowUiState, AgentConfigItem,
-    AgentDetailDraft, AgentModelItem, AgentPaneSelection, AntigravityAuthMode,
-    AppearanceFontSizeField, AppearanceHexField, CLAUDE_GATEWAY_PRESETS, CheckpointItem,
-    CheckpointPhase, ClaudeAuthMode, CodexAuthMode, CodexCreateAuthMode, CustomAcpDraft,
-    DesktopState, HomeView, HostUiMeta, ImageLightboxState, LocalPreviewProbeStatus,
-    McpEditorDraft, McpImportDraft, McpModal, McpTransportChoice, MultiInstanceProvider,
-    NewInstanceDraft, OptimisticUserMessage, PrimaryNav, ProjectUiItem, RemoteHostDialog,
-    RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow, SettingsSection,
-    SkillEditorDraft, SkillImportDraft, ThreadDisplay, TurnCheckpointDiff, WorkbenchDiffScope,
-    WorkbenchTab, WorkbenchTabKind, detect_claude_gateway_preset, schedule_label_for_mins,
+    AGENT_ACCENT_PALETTE, ActivePairingState, AddAgentMoreSourceTab, AddAgentWizardState,
+    AddAgentWizardStep, AgentAuthFlowUiState, AgentConfigItem, AgentDetailDraft, AgentModelItem,
+    AntigravityAuthMode, AppearanceFontSizeField, AppearanceHexField, CLAUDE_GATEWAY_PRESETS,
+    CheckpointItem, CheckpointPhase, ClaudeAuthMode, CodexAuthMode, CodexCreateAuthMode,
+    CustomAcpDraft, DesktopState, HomeView, HostUiMeta, ImageLightboxState,
+    LocalPreviewProbeStatus, McpEditorDraft, McpImportDraft, McpModal, McpTransportChoice,
+    MultiInstanceProvider, NewInstanceDraft, OptimisticUserMessage, PrimaryNav, ProjectUiItem,
+    RemoteHostDialog, RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow,
+    SettingsSection, SkillEditorDraft, SkillImportDraft, ThreadDisplay, TurnCheckpointDiff,
+    WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind, detect_claude_gateway_preset,
+    schedule_label_for_mins,
 };
 use crate::ui::theme::{
     AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
@@ -94,7 +95,7 @@ impl DesktopState {
         self.settings.agent_auth_busy_id = None;
         self.settings.pending_auto_auth_instance_id = None;
         self.settings.agent_detail = AgentDetailDraft::default();
-        self.settings.agent_pane_selection = AgentPaneSelection::Agent("claude".into());
+        self.settings.selected_agent_id = Some("claude".into());
         self.settings.new_instance_draft = NewInstanceDraft::default();
         self.settings.pending_select_agent_id = None;
         self.settings.pending_probe_agent_id = None;
@@ -623,6 +624,13 @@ impl DesktopState {
                         == Some(inst_id.as_str())
                 {
                     self.settings.pending_auto_auth_instance_id = None;
+                    if self.settings.add_agent_wizard.open
+                        && self.settings.add_agent_wizard.step == AddAgentWizardStep::Authenticate
+                    {
+                        self.settings.add_agent_wizard.awaiting_creation = false;
+                        self.settings.add_agent_wizard.created_instance_id = Some(inst_id.clone());
+                        self.settings.new_instance_draft = NewInstanceDraft::default();
+                    }
                     self.start_agent_auth(&inst_id);
                 }
             }
@@ -953,6 +961,12 @@ impl DesktopState {
                                 .insert(new_id.clone(), installed.probe);
                             self.settings.pending_select_agent_id = Some(new_id.clone());
                             self.settings.pending_probe_agent_id = Some(new_id);
+                            if self.settings.add_agent_wizard.open
+                                && self.settings.add_agent_wizard.step
+                                    == AddAgentWizardStep::SelectType
+                            {
+                                self.settings.add_agent_wizard.open = false;
+                            }
                             self.show_toast(format!("已安装「{name}」，正在刷新探测…"));
                         }
                         Err(err) => {
@@ -1290,6 +1304,14 @@ impl DesktopState {
             BridgeEvent::Toast(msg) => self.show_toast(msg),
             BridgeEvent::Error(err) => {
                 self.settings.pending_auto_auth_instance_id = None;
+                if self.settings.add_agent_wizard.open
+                    && self.settings.add_agent_wizard.awaiting_creation
+                {
+                    self.settings.add_agent_wizard.awaiting_creation = false;
+                    self.settings.add_agent_wizard.created_instance_id = None;
+                    self.settings.add_agent_wizard.step = AddAgentWizardStep::AuthConfig;
+                    self.settings.new_instance_draft.error = Some(err.clone());
+                }
                 if let HomeView::PendingThread(local_id) = self.home_view {
                     self.pending_live_sends
                         .retain(|o| o.id != local_id || o.thread_id.is_some());
@@ -1461,14 +1483,12 @@ impl DesktopState {
         // 4. Sync Settings (agents, devices, relay view) for `settings.active_host_id`.
         let settings_hid = HostId(self.settings.active_host_id.clone());
         if let Some(slot) = self.store.host_slot(&settings_hid).cloned() {
-            let prev_selected_id = match &self.settings.agent_pane_selection {
-                AgentPaneSelection::Agent(id) => Some(id.clone()),
-                _ => self
-                    .settings
+            let prev_selected_id = self.settings.selected_agent_id.clone().or_else(|| {
+                self.settings
                     .agents
                     .get(self.settings.selected_agent_idx)
-                    .map(|a| a.id.clone()),
-            };
+                    .map(|a| a.id.clone())
+            });
             self.settings.agents = slot
                 .agents
                 .iter()
@@ -1483,7 +1503,7 @@ impl DesktopState {
                 .map(ToOwned::to_owned);
             if let Some(target_id) = pending_id {
                 self.settings.pending_select_agent_id = None;
-                self.settings.agent_pane_selection = AgentPaneSelection::Agent(target_id.clone());
+                self.settings.selected_agent_id = Some(target_id.clone());
                 if let Some(pos) = self.settings.agents.iter().position(|a| a.id == target_id) {
                     self.settings.selected_agent_idx = pos;
                 }
@@ -1502,17 +1522,22 @@ impl DesktopState {
                 self.settings.selected_agent_idx =
                     chosen_idx.min(self.settings.agents.len().saturating_sub(1));
 
-                if let AgentPaneSelection::Agent(cur_id) = &self.settings.agent_pane_selection {
-                    if self.settings.agents.iter().any(|a| &a.id == cur_id) {
-                        let cid = cur_id.clone();
-                        self.sync_agent_detail_from_item(&cid, false);
-                    } else if let Some(first) =
-                        self.settings.agents.get(self.settings.selected_agent_idx)
-                    {
-                        let fid = first.id.clone();
-                        self.settings.agent_pane_selection = AgentPaneSelection::Agent(fid.clone());
-                        self.sync_agent_detail_from_item(&fid, true);
-                    }
+                let cur_valid = self
+                    .settings
+                    .selected_agent_id
+                    .as_deref()
+                    .filter(|cid| self.settings.agents.iter().any(|a| a.id == *cid))
+                    .map(ToOwned::to_owned);
+                if let Some(cid) = cur_valid {
+                    self.sync_agent_detail_from_item(&cid, false);
+                } else if let Some(first) =
+                    self.settings.agents.get(self.settings.selected_agent_idx)
+                {
+                    let fid = first.id.clone();
+                    self.settings.selected_agent_id = Some(fid.clone());
+                    self.sync_agent_detail_from_item(&fid, true);
+                } else {
+                    self.settings.selected_agent_id = None;
                 }
             }
 
@@ -4641,6 +4666,7 @@ impl DesktopState {
         self.settings.skill_editor.open = false;
         self.settings.skill_import.open = false;
         self.settings.custom_acp.open = false;
+        self.settings.add_agent_wizard = AddAgentWizardState::default();
         self.settings.mcp_expanded_ids.clear();
         self.settings.mcp_probing_ids.clear();
         self.settings.agent_probes.clear();
@@ -5718,8 +5744,17 @@ impl DesktopState {
             .push(SecretKvRow::new(1, "", "", false, false));
         draft.next_env_id = 2;
         self.settings.custom_acp = draft;
-        self.settings.agent_pane_selection = AgentPaneSelection::AddAgent;
-        self.settings.add_agent_tab = AddAgentTab::CustomCommand;
+        self.settings.add_agent_wizard = AddAgentWizardState {
+            open: true,
+            launched_from_duplicate: false,
+            step: AddAgentWizardStep::SelectType,
+            more_sources_open: true,
+            more_sources_tab: AddAgentMoreSourceTab::CustomCommand,
+            custom_id_open: false,
+            custom_dir_open: false,
+            created_instance_id: None,
+            awaiting_creation: false,
+        };
     }
 
     #[cfg(test)]
@@ -5784,6 +5819,7 @@ impl DesktopState {
 
     pub fn close_custom_acp_editor(&mut self) {
         self.settings.custom_acp.open = false;
+        self.settings.add_agent_wizard = AddAgentWizardState::default();
         self.settings.custom_acp.error = None;
     }
 
@@ -5874,6 +5910,10 @@ impl DesktopState {
         }
         if !secret_env.is_empty() {
             obj.insert("secretEnv".into(), serde_json::Value::Object(secret_env));
+        }
+        let config_dir = self.settings.custom_acp.config_dir_edit.text.trim();
+        if !config_dir.is_empty() {
+            obj.insert("configDir".into(), serde_json::json!(config_dir));
         }
         let auth_method = self.settings.custom_acp.auth_method_edit.text.trim();
         if !auth_method.is_empty() {
@@ -6057,12 +6097,14 @@ impl DesktopState {
                 self.settings.agent_probes.insert(id.clone(), probe);
             }
             self.settings.custom_acp.open = false;
+            self.settings.add_agent_wizard = AddAgentWizardState::default();
             self.sync_sample_agent_to_store(&id);
-            self.select_agent_pane(AgentPaneSelection::Agent(id));
+            self.select_agent_instance(&id);
             self.show_toast(format!("已保存自定义 ACP「{display_name}」"));
             return;
         }
         self.settings.custom_acp.open = false;
+        self.settings.add_agent_wizard = AddAgentWizardState::default();
         let host_id = self.settings_target_host_id();
         self.send_bridge(BridgeCommand::AgentConfigure {
             host_id,
@@ -6198,47 +6240,266 @@ impl DesktopState {
 
     // ---- T3 Code Per-Instance Agent Management actions ----
 
-    /// Switches the active right-pane mode inside Settings -> Agent Master-Detail layout.
-    pub fn select_agent_pane(&mut self, selection: AgentPaneSelection) {
+    /// Selects an Agent instance inside the Settings -> Agent Master-Detail pane.
+    pub fn select_agent_instance(&mut self, instance_id: &str) {
         self.settings.pending_confirm_delete_agent_id = None;
-        match &selection {
-            AgentPaneSelection::Agent(id) => {
-                if self.settings.pending_auto_auth_instance_id.as_deref() != Some(id.as_str()) {
-                    self.settings.pending_auto_auth_instance_id = None;
+        if self.settings.pending_auto_auth_instance_id.as_deref() != Some(instance_id) {
+            self.settings.pending_auto_auth_instance_id = None;
+        }
+        if let Some(pos) = self
+            .settings
+            .agents
+            .iter()
+            .position(|a| a.id == instance_id)
+        {
+            self.settings.selected_agent_idx = pos;
+        }
+        self.settings.selected_agent_id = Some(instance_id.to_owned());
+        self.sync_agent_detail_from_item(instance_id, true);
+    }
+
+    /// Opens the T3 Code step-by-step `添加 Agent` modal wizard at Step 1 (`选择类型`).
+    pub fn open_add_agent_wizard(&mut self) {
+        self.settings.pending_confirm_delete_agent_id = None;
+        self.settings.new_instance_draft = NewInstanceDraft {
+            accent_color: self.pick_unused_accent_color(),
+            ..NewInstanceDraft::default()
+        };
+        let mut custom = CustomAcpDraft::default();
+        custom
+            .env_rows
+            .push(SecretKvRow::new(1, "", "", false, false));
+        custom.next_env_id = 2;
+        self.settings.custom_acp = custom;
+        self.settings.add_agent_wizard = AddAgentWizardState {
+            open: true,
+            launched_from_duplicate: false,
+            step: AddAgentWizardStep::SelectType,
+            more_sources_open: false,
+            more_sources_tab: AddAgentMoreSourceTab::OfficialRegistry,
+            custom_id_open: false,
+            custom_dir_open: false,
+            created_instance_id: None,
+            awaiting_creation: false,
+        };
+    }
+
+    /// Closes the `添加 Agent` modal wizard cleanly, cancelling any in-progress Step 4 login.
+    pub fn close_add_agent_wizard(&mut self) {
+        if self.settings.add_agent_wizard.step == AddAgentWizardStep::Authenticate {
+            if let Some(flow) = &self.settings.agent_auth_flow {
+                let in_progress = matches!(
+                    flow.phase,
+                    AgentAuthPhase::Starting
+                        | AgentAuthPhase::AwaitingBrowser
+                        | AgentAuthPhase::AwaitingCode
+                        | AgentAuthPhase::Verifying
+                );
+                if in_progress {
+                    self.cancel_agent_auth();
                 }
-                if let Some(pos) = self.settings.agents.iter().position(|a| a.id == *id) {
-                    self.settings.selected_agent_idx = pos;
-                }
-                self.sync_agent_detail_from_item(id, true);
             }
-            AgentPaneSelection::AddAgent => {
-                if self.settings.new_instance_draft.accent_color.is_none() {
-                    self.settings.new_instance_draft.accent_color = self.pick_unused_accent_color();
+            self.settings.agent_auth_flow = None;
+            self.settings.pending_auto_auth_instance_id = None;
+        }
+        self.settings.add_agent_wizard.open = false;
+        self.settings.add_agent_wizard.awaiting_creation = false;
+        self.settings.custom_acp.open = false;
+    }
+
+    /// Toggles the collapsible `更多来源（官方 ACP 目录 / 自定义命令）` drawer on Step 1.
+    pub fn wizard_toggle_more_sources(&mut self) {
+        let next = !self.settings.add_agent_wizard.more_sources_open;
+        self.settings.add_agent_wizard.more_sources_open = next;
+        if next
+            && self.settings.add_agent_wizard.more_sources_tab
+                == AddAgentMoreSourceTab::OfficialRegistry
+            && self.live_mode
+            && self.settings.acp_registry_entries.is_empty()
+            && !self.settings.acp_registry_loading
+        {
+            self.refresh_acp_registry(false);
+        }
+    }
+
+    /// Switches the active tab inside Step 1's `更多来源` drawer.
+    pub fn wizard_select_more_sources_tab(&mut self, tab: AddAgentMoreSourceTab) {
+        self.settings.add_agent_wizard.more_sources_tab = tab;
+        self.settings.custom_acp.open = tab == AddAgentMoreSourceTab::CustomCommand;
+        if tab == AddAgentMoreSourceTab::OfficialRegistry
+            && self.live_mode
+            && self.settings.acp_registry_entries.is_empty()
+            && !self.settings.acp_registry_loading
+        {
+            self.refresh_acp_registry(false);
+        }
+    }
+
+    /// Handles picking an Official ACP Registry entry inside Step 1's `更多来源` drawer:
+    /// maps core multi-instance providers directly into Step 2 (`命名与标识`), or installs/opens
+    /// standalone registry agents smoothly.
+    pub fn wizard_pick_registry_entry(&mut self, entry_id: &str) {
+        let low = entry_id.to_ascii_lowercase();
+        let mapped_provider = if low.contains("claude") {
+            Some(MultiInstanceProvider::Claude)
+        } else if low.contains("antigravity") || low.contains("agy") {
+            Some(MultiInstanceProvider::Antigravity)
+        } else if low.contains("codex") {
+            Some(MultiInstanceProvider::Codex)
+        } else if low.contains("opencode") {
+            Some(MultiInstanceProvider::OpenCode)
+        } else {
+            None
+        };
+        let entry_snapshot = self
+            .settings
+            .acp_registry_entries
+            .iter()
+            .find(|e| e.id == entry_id)
+            .cloned();
+
+        if let Some(entry) = entry_snapshot {
+            let busy = self
+                .settings
+                .acp_registry_installing_ids
+                .contains(&entry.id)
+                || entry
+                    .installed_instance_id
+                    .as_ref()
+                    .is_some_and(|iid| self.settings.acp_registry_installing_ids.contains(iid));
+            if busy || entry.distribution_kind == pigcode_protocol::AcpDistributionKind::Unsupported
+            {
+                return;
+            }
+            if entry.installed_instance_id.is_none() {
+                self.install_acp_registry_entry(&entry.id, Some(entry.name.clone()), None);
+                if !self.live_mode {
+                    self.settings.add_agent_wizard.open = false;
+                }
+                return;
+            }
+            if let Some(provider) = mapped_provider {
+                let (suggested_id, suggested_name) = self.suggest_next_instance_identity(provider);
+                let accent = self.pick_unused_accent_color();
+                let mut draft = NewInstanceDraft::for_provider(provider);
+                draft.display_name_edit.replace_text(&suggested_name);
+                draft.instance_id_edit.replace_text(&suggested_id);
+                draft.accent_color = accent;
+                self.settings.new_instance_draft = draft;
+                self.settings.add_agent_wizard.more_sources_open = false;
+                self.settings.add_agent_wizard.custom_id_open = false;
+                self.settings.add_agent_wizard.step = AddAgentWizardStep::Identity;
+                return;
+            }
+            if let Some(inst_id) = entry.installed_instance_id {
+                self.settings.add_agent_wizard.open = false;
+                self.select_agent_instance(&inst_id);
+            }
+        }
+    }
+
+    /// Advances the modal wizard from Step 1 (`选择类型`) to Step 2 (`命名与标识`).
+    pub fn wizard_advance_from_select_type(&mut self) {
+        let provider = self.settings.new_instance_draft.provider;
+        let (suggested_id, suggested_name) = self.suggest_next_instance_identity(provider);
+        if self
+            .settings
+            .new_instance_draft
+            .display_name_edit
+            .text
+            .trim()
+            .is_empty()
+        {
+            self.settings
+                .new_instance_draft
+                .display_name_edit
+                .replace_text(&suggested_name);
+        }
+        if self
+            .settings
+            .new_instance_draft
+            .instance_id_edit
+            .text
+            .trim()
+            .is_empty()
+        {
+            self.settings
+                .new_instance_draft
+                .instance_id_edit
+                .replace_text(&suggested_id);
+        }
+        if self.settings.new_instance_draft.accent_color.is_none() {
+            self.settings.new_instance_draft.accent_color = self.pick_unused_accent_color();
+        }
+        self.settings.new_instance_draft.error = None;
+        self.settings.add_agent_wizard.more_sources_open = false;
+        self.settings.add_agent_wizard.step = AddAgentWizardStep::Identity;
+    }
+
+    /// Validates Step 2 (`命名与标识`) and advances the modal wizard to Step 3 (`认证与配置`).
+    pub fn wizard_advance_from_identity(&mut self) {
+        let provider = self.settings.new_instance_draft.provider;
+        let display_name = self
+            .settings
+            .new_instance_draft
+            .display_name_edit
+            .text
+            .trim()
+            .to_owned();
+        if display_name.is_empty() {
+            self.settings.new_instance_draft.error = Some(format!(
+                "请填写显示名称（例如：{} · 工作）",
+                provider.short_name()
+            ));
+            return;
+        }
+        if self.settings.new_instance_draft.custom_id_edited {
+            let raw_id = self
+                .settings
+                .new_instance_draft
+                .instance_id_edit
+                .text
+                .trim()
+                .to_ascii_lowercase();
+            if !raw_id.is_empty() {
+                if !is_valid_instance_slug(&raw_id) {
+                    self.settings.new_instance_draft.error = Some(
+                        "实例 ID 仅支持小写英文字母、数字、连字符（-）与下划线（_），且需以字母或数字开头"
+                            .into(),
+                    );
+                    return;
                 }
                 if self
                     .settings
-                    .new_instance_draft
-                    .instance_id_edit
-                    .text
-                    .trim()
-                    .is_empty()
+                    .agents
+                    .iter()
+                    .any(|a| a.id.eq_ignore_ascii_case(&raw_id))
                 {
-                    let (suggested_id, _) = self
-                        .suggest_next_instance_identity(self.settings.new_instance_draft.provider);
-                    self.settings
-                        .new_instance_draft
-                        .instance_id_edit
-                        .replace_text(&suggested_id);
-                }
-                if self.live_mode
-                    && self.settings.acp_registry_entries.is_empty()
-                    && !self.settings.acp_registry_loading
-                {
-                    self.refresh_acp_registry(false);
+                    self.settings.new_instance_draft.error =
+                        Some(format!("实例 ID「{raw_id}」已存在，请更换其他 ID"));
+                    return;
                 }
             }
         }
-        self.settings.agent_pane_selection = selection;
+        self.settings.new_instance_draft.error = None;
+        self.settings.add_agent_wizard.step = AddAgentWizardStep::AuthConfig;
+    }
+
+    /// Jumps back to an earlier completed wizard step via the breadcrumb bar.
+    pub fn wizard_go_to_step(&mut self, target: AddAgentWizardStep) {
+        if self.settings.add_agent_wizard.step == AddAgentWizardStep::Authenticate {
+            return;
+        }
+        let rank = |s: AddAgentWizardStep| match s {
+            AddAgentWizardStep::SelectType => 0,
+            AddAgentWizardStep::Identity => 1,
+            AddAgentWizardStep::AuthConfig => 2,
+            AddAgentWizardStep::Authenticate => 3,
+        };
+        if rank(target) < rank(self.settings.add_agent_wizard.step) {
+            self.settings.new_instance_draft.error = None;
+            self.settings.add_agent_wizard.step = target;
+        }
     }
 
     /// Populates `settings.agent_detail` losslessly from the selected `AgentConfigItem`.
@@ -7052,9 +7313,9 @@ impl DesktopState {
                     slot.agents.retain(|a| a.id != instance_id);
                 }
                 if let Some(first) = self.settings.agents.first().map(|a| a.id.clone()) {
-                    self.select_agent_pane(AgentPaneSelection::Agent(first));
+                    self.select_agent_instance(&first);
                 } else {
-                    self.select_agent_pane(AgentPaneSelection::AddAgent);
+                    self.settings.selected_agent_id = None;
                 }
                 self.ensure_selected_agent_valid();
                 self.show_toast(if remove_registry_files {
@@ -8129,9 +8390,9 @@ impl DesktopState {
         }
     }
 
-    /// 1-click `+ 多开` shortcut from any Agent detail header: opens `+ 添加 Agent` on the
-    /// `新建多开实例` tab pre-filled with the matching provider, non-colliding display name &
-    /// instance ID, and an unused accent color.
+    /// 1-click `+ 多开` shortcut from any Agent detail header: opens the Modal Wizard directly
+    /// at Step 2 (`命名与标识`) pre-filled with the matching provider, non-colliding display name,
+    /// silent unique slug, and an unused accent color.
     pub fn start_multi_instance_from_agent(&mut self, source_instance_id: &str) {
         let provider = self
             .settings
@@ -8149,8 +8410,17 @@ impl DesktopState {
         draft.accent_color = accent;
 
         self.settings.new_instance_draft = draft;
-        self.settings.add_agent_tab = AddAgentTab::NewInstance;
-        self.select_agent_pane(AgentPaneSelection::AddAgent);
+        self.settings.add_agent_wizard = AddAgentWizardState {
+            open: true,
+            launched_from_duplicate: true,
+            step: AddAgentWizardStep::Identity,
+            more_sources_open: false,
+            more_sources_tab: AddAgentMoreSourceTab::OfficialRegistry,
+            custom_id_open: false,
+            custom_dir_open: false,
+            created_instance_id: None,
+            awaiting_creation: false,
+        };
     }
 
     pub fn add_new_instance_env_row(&mut self) {
@@ -8575,10 +8845,18 @@ impl DesktopState {
             self.settings.agents.push(item);
             self.settings.new_instance_draft = NewInstanceDraft::default();
             self.sync_sample_agent_to_store(&instance_id);
-            self.select_agent_pane(AgentPaneSelection::Agent(instance_id.clone()));
+            self.select_agent_instance(&instance_id);
             self.show_toast(format!("已创建实例「{display_name}」"));
             if start_auth_immediately {
+                self.settings.add_agent_wizard.open = true;
+                self.settings.add_agent_wizard.step = AddAgentWizardStep::Authenticate;
+                self.settings.add_agent_wizard.created_instance_id = Some(instance_id.clone());
+                self.settings.add_agent_wizard.awaiting_creation = false;
                 self.start_agent_auth(&instance_id);
+            } else {
+                self.settings.add_agent_wizard.open = false;
+                self.settings.add_agent_wizard.awaiting_creation = false;
+                self.settings.add_agent_wizard.created_instance_id = None;
             }
             return;
         }
@@ -8629,9 +8907,19 @@ impl DesktopState {
                 serde_json::Value::Object(secret_env_map),
             );
         }
-        self.settings.new_instance_draft = NewInstanceDraft::default();
         self.settings.pending_auto_auth_instance_id =
             start_auth_immediately.then(|| instance_id.clone());
+        if start_auth_immediately {
+            self.settings.add_agent_wizard.open = true;
+            self.settings.add_agent_wizard.step = AddAgentWizardStep::Authenticate;
+            self.settings.add_agent_wizard.created_instance_id = Some(instance_id.clone());
+            self.settings.add_agent_wizard.awaiting_creation = true;
+        } else {
+            self.settings.new_instance_draft = NewInstanceDraft::default();
+            self.settings.add_agent_wizard.open = false;
+            self.settings.add_agent_wizard.awaiting_creation = false;
+            self.settings.add_agent_wizard.created_instance_id = None;
+        }
         let host_id = self.settings_target_host_id();
         self.send_bridge(BridgeCommand::AgentConfigure {
             host_id,

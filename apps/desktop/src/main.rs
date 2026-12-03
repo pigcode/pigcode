@@ -2238,7 +2238,7 @@ fn scene_m3_settings_custom_acp_dark(s: &mut DesktopState) {
 fn scene_rfc06_agents_detail_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::Agents);
-    s.select_agent_pane(crate::state::AgentPaneSelection::Agent("claude-glm".into()));
+    s.select_agent_instance("claude-glm");
     s.probe_agent_instance("claude-glm");
     s.toast_message = None;
     s.toast_expires_at = None;
@@ -2252,7 +2252,7 @@ fn scene_rfc06_agents_detail_dark(s: &mut DesktopState) {
 fn scene_per_instance_auth_antigravity_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::Agents);
-    // Add an isolated Antigravity multi-instance in `Unauthenticated` state and start inline OAuth.
+    s.open_add_agent_wizard();
     s.select_new_instance_provider(crate::state::MultiInstanceProvider::Antigravity);
     s.settings
         .new_instance_draft
@@ -2280,7 +2280,7 @@ fn scene_per_instance_auth_claude_gateway_light(s: &mut DesktopState) {
         a.auth_state = Some(pigcode_protocol::AgentAuthState::Unauthenticated);
         a.auth_summary = Some("未登录".into());
     }
-    s.select_agent_pane(crate::state::AgentPaneSelection::Agent("claude-glm".into()));
+    s.select_agent_instance("claude-glm");
     s.toast_message = None;
     s.toast_expires_at = None;
 }
@@ -2290,31 +2290,70 @@ fn scene_per_instance_auth_claude_gateway_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
 }
 
-fn scene_per_instance_auth_add_light(s: &mut DesktopState) {
+fn scene_wizard_step1_select_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Agents);
+    s.open_add_agent_wizard();
+    s.select_new_instance_provider(crate::state::MultiInstanceProvider::Antigravity);
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_wizard_step1_select_dark(s: &mut DesktopState) {
+    scene_wizard_step1_select_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_wizard_step2_identity_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::Agents);
     s.start_multi_instance_from_agent("antigravity");
     s.settings
         .new_instance_draft
         .display_name_edit
-        .replace_text("Antigravity · 公司");
+        .replace_text("Antigravity · 工作");
     s.settings
         .new_instance_draft
         .instance_id_edit
         .replace_text("antigravity-work");
+    s.settings.new_instance_draft.accent_color = Some("#2563EB".into());
     s.toast_message = None;
     s.toast_expires_at = None;
 }
 
-fn scene_per_instance_auth_add_dark(s: &mut DesktopState) {
-    scene_per_instance_auth_add_light(s);
+fn scene_wizard_step2_identity_dark(s: &mut DesktopState) {
+    scene_wizard_step2_identity_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_wizard_step3_auth_light(s: &mut DesktopState) {
+    scene_wizard_step2_identity_light(s);
+    s.wizard_advance_from_identity();
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_wizard_step3_auth_dark(s: &mut DesktopState) {
+    scene_wizard_step3_auth_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_wizard_step4_auth_agy_light(s: &mut DesktopState) {
+    scene_wizard_step3_auth_light(s);
+    s.save_new_agent_instance_with_auth(true);
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_wizard_step4_auth_agy_dark(s: &mut DesktopState) {
+    scene_wizard_step4_auth_agy_light(s);
     s.theme_mode = ThemeMode::Dark;
 }
 
 fn scene_rfc06v2_agents_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::Agents);
-    s.select_agent_pane(crate::state::AgentPaneSelection::Agent("opencode".into()));
+    s.select_agent_instance("opencode");
     s.toast_message = None;
     s.toast_expires_at = None;
 }
@@ -2379,9 +2418,7 @@ fn scene_effort_picker_orchestrator_dark(s: &mut DesktopState) {
 fn scene_effort_agents_antigravity_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::Agents);
-    s.select_agent_pane(crate::state::AgentPaneSelection::Agent(
-        "antigravity".into(),
-    ));
+    s.select_agent_instance("antigravity");
     s.toast_message = None;
     s.toast_expires_at = None;
 }
@@ -2407,8 +2444,10 @@ fn scene_rfc06_agents_add_light(s: &mut DesktopState) {
         entry.update_available = false;
         entry.local_cli_detected = true;
     }
-    s.select_agent_pane(crate::state::AgentPaneSelection::AddAgent);
-    s.settings.add_agent_tab = crate::state::AddAgentTab::OfficialRegistry;
+    s.open_add_agent_wizard();
+    s.settings.add_agent_wizard.more_sources_open = true;
+    s.settings.add_agent_wizard.more_sources_tab =
+        crate::state::AddAgentMoreSourceTab::OfficialRegistry;
 }
 
 fn scene_rfc06_agents_add_dark(s: &mut DesktopState) {
@@ -2419,9 +2458,7 @@ fn scene_rfc06_agents_add_dark(s: &mut DesktopState) {
 fn scene_t3mi_agents_list_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::Agents);
-    s.select_agent_pane(crate::state::AgentPaneSelection::Agent(
-        "opencode-company".into(),
-    ));
+    s.select_agent_instance("opencode-company");
     s.toast_message = None;
     s.toast_expires_at = None;
 }
@@ -2670,13 +2707,25 @@ fn main() {
             "per-instance-auth-claude-gateway-dark",
             scene_per_instance_auth_claude_gateway_dark,
         ),
+        ("wizard-step1-select-light", scene_wizard_step1_select_light),
+        ("wizard-step1-select-dark", scene_wizard_step1_select_dark),
         (
-            "per-instance-auth-add-light",
-            scene_per_instance_auth_add_light,
+            "wizard-step2-identity-light",
+            scene_wizard_step2_identity_light,
         ),
         (
-            "per-instance-auth-add-dark",
-            scene_per_instance_auth_add_dark,
+            "wizard-step2-identity-dark",
+            scene_wizard_step2_identity_dark,
+        ),
+        ("wizard-step3-auth-light", scene_wizard_step3_auth_light),
+        ("wizard-step3-auth-dark", scene_wizard_step3_auth_dark),
+        (
+            "wizard-step4-auth-agy-light",
+            scene_wizard_step4_auth_agy_light,
+        ),
+        (
+            "wizard-step4-auth-agy-dark",
+            scene_wizard_step4_auth_agy_dark,
         ),
         ("rfc06-agents-add-light", scene_rfc06_agents_add_light),
         ("rfc06-agents-add-dark", scene_rfc06_agents_add_dark),
@@ -10774,7 +10823,7 @@ new file mode 100644
             "builtin claude must not have delete"
         );
         rt.update(|s, _| {
-            s.select_agent_pane(crate::state::AgentPaneSelection::Agent("codex".into()));
+            s.select_agent_instance("codex");
         });
         rt.frame(0.1);
         assert!(
@@ -10782,12 +10831,13 @@ new file mode 100644
             "non-builtin ACP must have delete/uninstall when selected"
         );
         rt.update(|s, _| {
-            s.select_agent_pane(crate::state::AgentPaneSelection::AddAgent);
+            s.open_add_agent_wizard();
         });
         rt.frame(0.1);
-        assert!(rt.find("new-instance-form").is_some());
+        assert!(rt.find("add-agent-wizard-modal").is_some());
+        assert!(rt.find("wizard-step-select-type").is_some());
         rt.update(|s, _| {
-            s.settings.add_agent_tab = crate::state::AddAgentTab::OfficialRegistry;
+            s.wizard_toggle_more_sources();
         });
         rt.frame(0.1);
         assert!(rt.find("settings-acp-registry-group").is_some());
@@ -11805,7 +11855,7 @@ new file mode 100644
     fn rfc06_settings_master_detail_per_instance_auth_models_and_picker_sync_headless() {
         use crate::host_bridge::open_external_https_url;
         use crate::state::{
-            AddAgentTab, AgentPaneSelection, AntigravityAuthMode, ClaudeAuthMode,
+            AddAgentMoreSourceTab, AddAgentWizardStep, AntigravityAuthMode, ClaudeAuthMode,
             CodexCreateAuthMode, MultiInstanceProvider,
         };
         use pigcode_protocol::{AgentAuthPhase, AgentAuthState};
@@ -11868,12 +11918,12 @@ new file mode 100644
             "command palette must not expose removed Account Pool entry"
         );
 
-        // 4. Antigravity Per-Instance Auth: create isolated multi-instance with `创建并立即登录`,
-        //    verify `AwaitingCode` inline login flow, paste code, and complete login.
+        // 4. Antigravity Per-Instance Auth via 4-step Modal Wizard:
+        //    Step 1 (`选择类型`) -> Step 2 (`命名与标识`) -> Step 3 (`认证与配置`) -> Step 4 (`登录认证`).
         rt.update(|s, _| {
-            s.select_agent_pane(AgentPaneSelection::AddAgent);
-            s.settings.add_agent_tab = AddAgentTab::NewInstance;
+            s.open_add_agent_wizard();
             s.select_new_instance_provider(MultiInstanceProvider::Antigravity);
+            s.wizard_advance_from_select_type();
             s.settings
                 .new_instance_draft
                 .display_name_edit
@@ -11882,19 +11932,22 @@ new file mode 100644
                 .new_instance_draft
                 .instance_id_edit
                 .replace_text("antigravity-work");
+            s.wizard_advance_from_identity();
         });
         rt.frame(0.15);
+        assert!(rt.find("add-agent-wizard-modal").is_some());
+        assert!(rt.find("wizard-step-auth-config").is_some());
         assert!(rt.find("new-instance-auth-mode-bar").is_some());
         assert!(
             rt.find("new-instance-save-only").is_some(),
-            "OAuth mode must render `仅创建实例`"
+            "OAuth mode must render `稍后登录`"
         );
         assert!(
             rt.find("new-instance-save").is_some(),
-            "OAuth mode must render `创建并立即登录`"
+            "OAuth mode must render `添加并登录 Google`"
         );
 
-        // Switching to Gemini API Key hides `仅创建实例` and shows GEMINI_API_KEY field.
+        // Switching to Gemini API Key hides `稍后登录` and shows GEMINI_API_KEY field.
         rt.update(|s, _| {
             s.settings.new_instance_draft.antigravity_auth_mode = AntigravityAuthMode::GeminiApiKey;
         });
@@ -11902,7 +11955,7 @@ new file mode 100644
         assert!(rt.find("new-instance-save-only").is_none());
         assert!(rt.find("new-instance-api-key-input").is_some());
 
-        // Switch back to Google OAuth and click `创建并立即登录`.
+        // Switch back to Google OAuth and click `添加并登录 Google` -> Step 4 inside modal!
         rt.update(|s, _| {
             s.settings.new_instance_draft.antigravity_auth_mode =
                 AntigravityAuthMode::OAuthPersonal;
@@ -11910,22 +11963,27 @@ new file mode 100644
         });
         rt.frame(0.22);
         assert_eq!(
-            rt.state.settings.agent_pane_selection,
-            AgentPaneSelection::Agent("antigravity-work".into())
+            rt.state.settings.selected_agent_id.as_deref(),
+            Some("antigravity-work")
+        );
+        assert!(rt.state.settings.add_agent_wizard.open);
+        assert_eq!(
+            rt.state.settings.add_agent_wizard.step,
+            AddAgentWizardStep::Authenticate
         );
         assert_eq!(
             rt.state.settings.agent_auth_flow.as_ref().map(|f| f.phase),
             Some(AgentAuthPhase::AwaitingCode)
         );
-        assert!(rt.find("agent-auth-flow-panel").is_some());
+        assert!(rt.find("wizard-step-authenticate").is_some());
         assert!(rt.find("agent-auth-open-url-btn").is_some());
         assert!(rt.find("agent-auth-copy-url-btn").is_some());
         assert!(rt.find("agent-auth-code-input").is_some());
         assert!(rt.find("agent-auth-submit-code-btn").is_some());
-        assert!(rt.find("agent-auth-cancel-btn").is_some());
+        assert!(rt.find("wizard-defer-auth-btn").is_some());
 
-        // Submit pasted code -> completes login, transitions flow to Succeeded with dismiss
-        // button, and updates instance auth_state to Authenticated.
+        // Submit pasted code -> completes login inside Step 4 with `[完成]` button,
+        // updates instance auth_state to Authenticated, and closing wizard cleans up flow.
         rt.update(|s, _| {
             if let Some(flow) = &mut s.settings.agent_auth_flow {
                 flow.code_input.replace_text("4/0A-mock-google-oauth-code");
@@ -11937,11 +11995,12 @@ new file mode 100644
             rt.state.settings.agent_auth_flow.as_ref().map(|f| f.phase),
             Some(AgentAuthPhase::Succeeded)
         );
-        assert!(rt.find("agent-auth-dismiss-btn").is_some());
-        rt.update(|s, _| s.dismiss_agent_auth_flow());
+        assert!(rt.find("wizard-finish-btn").is_some());
+        rt.update(|s, _| s.close_add_agent_wizard());
         rt.frame(0.28);
+        assert!(!rt.state.settings.add_agent_wizard.open);
         assert!(rt.state.settings.agent_auth_flow.is_none());
-        assert!(rt.find("agent-auth-flow-panel").is_none());
+        assert!(rt.find("add-agent-wizard-modal").is_none());
         let agy_work = rt
             .state
             .settings
@@ -11954,7 +12013,7 @@ new file mode 100644
         // 5. Claude Per-Instance Auth: 7 gateway presets, custom models, accent color,
         //    and Model Picker sync.
         rt.update(|s, _| {
-            s.select_agent_pane(AgentPaneSelection::Agent("claude-glm".into()));
+            s.select_agent_instance("claude-glm");
             s.toggle_favorite_model("claude-glm", "glm-5");
             s.add_agent_custom_model("claude-glm", "glm-5-turbo".into());
             s.set_agent_accent_color("claude-glm", Some("#EA580C".into()));
@@ -12001,7 +12060,7 @@ new file mode 100644
             if let Some(c) = s.settings.agents.iter_mut().find(|a| a.id == "codex") {
                 c.models.clear();
             }
-            s.select_agent_pane(AgentPaneSelection::Agent("codex".into()));
+            s.select_agent_instance("codex");
             s.start_agent_auth("codex");
         });
         rt.frame(0.4);
@@ -12022,7 +12081,7 @@ new file mode 100644
 
         // Long model list (> 8 models on OpenCode) displays inline search filter.
         rt.update(|s, _| {
-            s.select_agent_pane(AgentPaneSelection::Agent("opencode".into()));
+            s.select_agent_instance("opencode");
         });
         rt.frame(0.44);
         assert!(rt.find("agent-models-filter-input").is_some());
@@ -12067,19 +12126,19 @@ new file mode 100644
             "disabled Agent instance must be excluded from Model Picker"
         );
 
-        // 8. `+ 添加 Agent`: Official Registry + Codex isolated creation.
+        // 8. `+ 添加 Agent` Modal Wizard: collapsible Official Registry + Codex isolated creation.
         rt.update(|s, _| {
             s.open_settings(SettingsSection::Agents);
-            s.select_agent_pane(AgentPaneSelection::AddAgent);
-            s.settings.add_agent_tab = AddAgentTab::OfficialRegistry;
+            s.open_add_agent_wizard();
+            s.wizard_toggle_more_sources();
+            s.wizard_select_more_sources_tab(AddAgentMoreSourceTab::OfficialRegistry);
         });
         rt.frame(0.55);
         assert!(rt.find("settings-acp-registry-group").is_some());
 
         rt.update(|s, _| {
-            s.settings.add_agent_tab = AddAgentTab::NewInstance;
             s.select_new_instance_provider(MultiInstanceProvider::Codex);
-            s.settings.new_instance_draft.codex_auth_mode = CodexCreateAuthMode::ChatGptIsolated;
+            s.wizard_advance_from_select_type();
             s.settings
                 .new_instance_draft
                 .display_name_edit
@@ -12088,9 +12147,12 @@ new file mode 100644
                 .new_instance_draft
                 .instance_id_edit
                 .replace_text("codex-iso");
+            s.wizard_advance_from_identity();
+            s.settings.new_instance_draft.codex_auth_mode = CodexCreateAuthMode::ChatGptIsolated;
             s.save_new_agent_instance_with_auth(false);
         });
         rt.frame(0.6);
+        assert!(!rt.state.settings.add_agent_wizard.open);
         assert!(
             rt.state
                 .settings
@@ -12300,8 +12362,6 @@ new file mode 100644
 
     #[test]
     fn rfc06_secret_env_row_renders_masked_secure_input() {
-        use crate::state::AgentPaneSelection;
-
         let mut rt = Runtime::new(
             DesktopState::default(),
             view,
@@ -12310,7 +12370,7 @@ new file mode 100644
         );
         rt.update(|s, _| {
             s.open_settings(SettingsSection::Agents);
-            s.select_agent_pane(AgentPaneSelection::Agent("claude".into()));
+            s.select_agent_instance("claude");
             s.settings.agent_detail.advanced_open = true;
             s.add_agent_detail_env_row();
         });
@@ -13036,8 +13096,26 @@ new file mode 100644
 
     #[test]
     fn t3mi_instance_badge_initials_and_multi_instance_creator_headless() {
-        use crate::state::{AddAgentTab, AgentPaneSelection, MultiInstanceProvider};
+        use crate::state::{AddAgentWizardStep, MultiInstanceProvider};
         use crate::ui::icons::{instance_badge_initials, should_show_instance_badge};
+        use crate::ui::settings_agents::format_display_version;
+
+        // 0. Clean version formatting (never `vopencode v2.4.4` or `vv1.5.23`).
+        assert_eq!(
+            format_display_version("opencode v2.4.4").as_deref(),
+            Some("v2.4.4")
+        );
+        assert_eq!(
+            format_display_version("2.1.335 (Claude Code)").as_deref(),
+            Some("v2.1.335")
+        );
+        assert_eq!(
+            format_display_version("v1.5.23").as_deref(),
+            Some("v1.5.23")
+        );
+        assert_eq!(format_display_version("1.5.23").as_deref(), Some("v1.5.23"));
+        assert_eq!(format_display_version("vv0.9.1").as_deref(), Some("v0.9.1"));
+        assert_eq!(format_display_version("   "), None);
 
         // 1. Corner badge initials & show/hide predicate.
         assert_eq!(instance_badge_initials("Claude · GLM", "Claude Code"), "G");
@@ -13097,7 +13175,7 @@ new file mode 100644
         //    (Custom) has both `+ 多开` and `删除`.
         rt.update(|s, _| {
             s.open_settings(SettingsSection::Agents);
-            s.select_agent_pane(AgentPaneSelection::Agent("opencode".into()));
+            s.select_agent_instance("opencode");
         });
         rt.frame(0.05);
         assert!(rt.find("agent-detail-duplicate-opencode").is_some());
@@ -13107,7 +13185,7 @@ new file mode 100644
         );
 
         rt.update(|s, _| {
-            s.select_agent_pane(AgentPaneSelection::Agent("opencode-company".into()));
+            s.select_agent_instance("opencode-company");
         });
         rt.frame(0.1);
         assert!(rt.find("agent-detail-duplicate-opencode-company").is_some());
@@ -13116,19 +13194,22 @@ new file mode 100644
             "Custom multi-instance must expose delete button"
         );
 
-        // 4. Clicking `+ 多开` on `opencode` opens `新建多开实例` pre-filled with OpenCode,
-        //    `OpenCode · 2`, `opencode-2`, and an unused accent color; creating it adds the instance.
+        // 4. Clicking `+ 多开` on `opencode` opens the centered Modal Wizard directly at Step 2
+        //    (`命名与标识`) pre-filled with OpenCode, `OpenCode · 2`, silent slug `opencode-2`,
+        //    and an unused accent color; breadcrumb can jump back to Step 1 (2x2 grid), and
+        //    clicking `完成添加` creates `opencode-2` and closes the modal!
         rt.update(|s, _| {
-            s.select_agent_pane(AgentPaneSelection::Agent("opencode".into()));
+            s.select_agent_instance("opencode");
         });
         rt.frame(0.12);
         tap(&mut rt, "agent-detail-duplicate-opencode");
         rt.frame(0.15);
+        assert!(rt.state.settings.add_agent_wizard.open);
+        assert!(rt.state.settings.add_agent_wizard.launched_from_duplicate);
         assert_eq!(
-            rt.state.settings.agent_pane_selection,
-            AgentPaneSelection::AddAgent
+            rt.state.settings.add_agent_wizard.step,
+            AddAgentWizardStep::Identity
         );
-        assert_eq!(rt.state.settings.add_agent_tab, AddAgentTab::NewInstance);
         assert_eq!(
             rt.state.settings.new_instance_draft.provider,
             MultiInstanceProvider::OpenCode
@@ -13156,19 +13237,43 @@ new file mode 100644
             }),
             "pre-picked accent color `{picked_accent}` must not collide with existing instances"
         );
+        assert!(rt.find("add-agent-wizard-modal").is_some());
+        assert!(rt.find("wizard-step-identity").is_some());
         assert!(rt.find("new-instance-identity-preview").is_some());
+        assert!(
+            rt.find("wizard-custom-id-input").is_none(),
+            "custom instance ID must stay tucked inside collapsed disclosure by default"
+        );
+
+        // Breadcrumb click jumps back to Step 1 showing the clean 2x2 ProviderOptionGrid.
+        tap(&mut rt, "wizard-crumb-0");
+        rt.frame(0.17);
+        assert_eq!(
+            rt.state.settings.add_agent_wizard.step,
+            AddAgentWizardStep::SelectType
+        );
         assert!(rt.find("new-instance-provider-claude").is_some());
         assert!(rt.find("new-instance-provider-antigravity").is_some());
         assert!(rt.find("new-instance-provider-opencode").is_some());
         assert!(rt.find("new-instance-provider-codex").is_some());
         assert!(
-            rt.find("new-instance-account-trigger").is_none(),
-            "OpenCode has no account pool and must not render account binding dropdown"
+            rt.find("settings-acp-registry-group").is_none(),
+            "More sources drawer must be collapsed by default on Step 1"
         );
 
-        // Save the new OpenCode multi-instance via button click.
+        // Advance back to Step 2 and save `opencode-2` with 1 click on `完成添加`.
+        tap(&mut rt, "wizard-next-btn");
+        rt.frame(0.18);
+        assert_eq!(
+            rt.state.settings.add_agent_wizard.step,
+            AddAgentWizardStep::Identity
+        );
         tap(&mut rt, "new-instance-save");
         rt.frame(0.2);
+        assert!(
+            !rt.state.settings.add_agent_wizard.open,
+            "completing OpenCode wizard must close modal"
+        );
         assert!(
             rt.state
                 .settings
@@ -13225,5 +13330,250 @@ new file mode 100644
         });
         rt.frame(0.3);
         assert!(rt.find("model-effort-control").is_none());
+    }
+
+    #[test]
+    fn t3_wizard_step4_close_cancels_live_auth_and_configure_error_reverts_to_step3() {
+        use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+        use crate::state::{AddAgentWizardStep, MultiInstanceProvider};
+        use pigcode_protocol::{AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, HostId};
+
+        let (bridge, mut cmd_rx) = HostBridge::mock_channel();
+        let mut s = DesktopState::new_live();
+        s.settings.active_host_id = "host_local".into();
+        s.attach_host_bridge(bridge);
+
+        // 1. Live Step 3 -> Step 4 (`添加并登录 Google`): if `agent.configure` returns an error,
+        //    reverts cleanly to Step 3 (`AuthConfig`) preserving user draft and surfacing error.
+        s.open_add_agent_wizard();
+        s.select_new_instance_provider(MultiInstanceProvider::Antigravity);
+        s.wizard_advance_from_select_type();
+        s.settings
+            .new_instance_draft
+            .display_name_edit
+            .replace_text("Antigravity · 办公");
+        s.settings
+            .new_instance_draft
+            .instance_id_edit
+            .replace_text("agy-office");
+        s.wizard_advance_from_identity();
+        s.save_new_agent_instance_with_auth(true);
+        assert!(s.settings.add_agent_wizard.open);
+        assert_eq!(
+            s.settings.add_agent_wizard.step,
+            AddAgentWizardStep::Authenticate
+        );
+        assert!(s.settings.add_agent_wizard.awaiting_creation);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BridgeCommand::AgentConfigure { .. })
+        ));
+
+        s.apply_bridge_event(BridgeEvent::Error("disk full".into()));
+        assert!(s.settings.add_agent_wizard.open);
+        assert_eq!(
+            s.settings.add_agent_wizard.step,
+            AddAgentWizardStep::AuthConfig
+        );
+        assert!(!s.settings.add_agent_wizard.awaiting_creation);
+        assert_eq!(
+            s.settings.new_instance_draft.display_name_edit.text,
+            "Antigravity · 办公"
+        );
+        assert!(
+            s.settings
+                .new_instance_draft
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("disk full"))
+        );
+
+        // 2. Closing wizard during active Step 4 (`AwaitingCode`) cancels the Host session cleanly!
+        s.settings.add_agent_wizard.step = AddAgentWizardStep::Authenticate;
+        s.settings.add_agent_wizard.created_instance_id = Some("agy-office".into());
+        s.start_agent_auth("agy-office");
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BridgeCommand::AgentAuthStart { .. })
+        ));
+        s.apply_bridge_event(BridgeEvent::AgentAuthUpdated {
+            host_id: HostId("host_local".into()),
+            instance_id: Some("agy-office".into()),
+            login_session_id: Some("sess_wiz_4".into()),
+            from_respond: false,
+            result: Ok(Box::new(AgentAuthStatusResult {
+                login_session_id: "sess_wiz_4".into(),
+                instance_id: "agy-office".into(),
+                phase: AgentAuthPhase::AwaitingCode,
+                auth_url: Some("https://accounts.google.com/o/oauth2/v2/auth?state=w4".into()),
+                user_code: None,
+                message: None,
+                auth_state: Some(AgentAuthState::Unauthenticated),
+                auth_summary: None,
+            })),
+        });
+        s.close_add_agent_wizard();
+        assert!(!s.settings.add_agent_wizard.open);
+        assert!(s.settings.agent_auth_flow.is_none());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BridgeCommand::AgentAuthCancel { ref login_session_id, .. }) if login_session_id == "sess_wiz_4"
+        ));
+    }
+
+    #[test]
+    fn t3_wizard_step4_no_duplicate_auth_strip_and_registry_guards_headless() {
+        use crate::host_bridge::{BridgeEvent, HostBridge};
+        use crate::state::AddAgentWizardStep;
+        use pigcode_protocol::methods::AcpRegistryInstallResult;
+        use pigcode_protocol::{
+            AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult, AcpRegistryEntry,
+            AgentInstanceOption, AgentInstanceOrigin, HostId,
+        };
+
+        // 1. Step 4 modal owns the auth flow: `"agent-auth-flow-panel"` must NOT mount in the
+        //    background Detail pane, while `"agent-auth-code-input"` renders once inside
+        //    `"wizard-step-authenticate"` with zero key collisions.
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1440.0, 920.0),
+            Env::new(false, 2.0),
+        );
+        rt.update(|s, _| scene_wizard_step4_auth_agy_light(s));
+        rt.frame(0.05);
+
+        assert!(
+            rt.find("wizard-step-authenticate").is_some(),
+            "Step 4 wizard auth container should mount"
+        );
+        assert!(
+            rt.find("agent-auth-flow-panel").is_none(),
+            "background Detail pane must not mount duplicate agent-auth-flow-panel during Step 4"
+        );
+        assert!(
+            rt.find("agent-auth-status-row").is_some(),
+            "background Detail status row stays visible"
+        );
+        let elems = rt.elements();
+        for key in [
+            "agent-auth-code-input",
+            "agent-auth-open-url-btn",
+            "agent-auth-copy-url-btn",
+            "agent-auth-submit-code-btn",
+        ] {
+            let count = elems
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(key))
+                .count();
+            assert_eq!(
+                count, 1,
+                "Step 4 auth control `{key}` must mount exactly once (zero duplicate keys)"
+            );
+        }
+
+        // 2. Non-multi-instance Custom/Registry agent (e.g. Goose) must NOT render `+ 多开`.
+        rt.update(|s, _| {
+            s.close_add_agent_wizard();
+            let mut goose = s.settings.agents[0].clone();
+            goose.id = "goose".into();
+            goose.agent_id = "goose".into();
+            goose.name = "Goose".into();
+            goose.origin = Some(AgentInstanceOrigin::Registry);
+            s.settings.agents.push(goose);
+            s.select_agent_instance("goose");
+        });
+        rt.frame(0.1);
+        assert!(
+            rt.find("agent-detail-duplicate-goose").is_none(),
+            "non-multi-instance agent must not render + 多开"
+        );
+
+        // 3. Step 1 Official ACP Registry guards: unsupported & busy entries are no-ops,
+        //    and live `AcpRegistryInstalled` closes the Step 1 wizard cleanly.
+        let (bridge, mut cmd_rx) = HostBridge::mock_channel();
+        let mut live = DesktopState::new_live();
+        live.settings.active_host_id = "host_local".into();
+        live.attach_host_bridge(bridge);
+        live.open_add_agent_wizard();
+        live.settings.acp_registry_entries = vec![
+            AcpRegistryEntry {
+                id: "unsupported-agent".into(),
+                name: "Unsupported Agent".into(),
+                version: String::new(),
+                description: "No supported binary".into(),
+                repository: None,
+                homepage: None,
+                distribution_kind: AcpDistributionKind::Unsupported,
+                installed_instance_id: None,
+                installed_version: None,
+                update_available: false,
+                local_cli_detected: false,
+            },
+            AcpRegistryEntry {
+                id: "goose".into(),
+                name: "Goose".into(),
+                version: "1.0.0".into(),
+                description: "Goose ACP".into(),
+                repository: None,
+                homepage: None,
+                distribution_kind: AcpDistributionKind::Binary,
+                installed_instance_id: None,
+                installed_version: None,
+                update_available: false,
+                local_cli_detected: false,
+            },
+        ];
+        live.settings
+            .acp_registry_installing_ids
+            .insert("goose".into());
+
+        live.wizard_pick_registry_entry("unsupported-agent");
+        live.wizard_pick_registry_entry("goose");
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "unsupported and busy registry entries must not dispatch AcpRegistryInstall"
+        );
+        assert!(live.settings.add_agent_wizard.open);
+        assert_eq!(
+            live.settings.add_agent_wizard.step,
+            AddAgentWizardStep::SelectType
+        );
+
+        let installed_instance: AgentInstanceOption = serde_json::from_value(serde_json::json!({
+            "id": "goose",
+            "agentId": "goose",
+            "displayName": "Goose",
+            "available": true,
+            "origin": "registry"
+        }))
+        .expect("deserialize installed registry AgentInstanceOption");
+        live.apply_bridge_event(BridgeEvent::AcpRegistryInstalled {
+            host_id: HostId("host_local".into()),
+            registry_id: "goose".into(),
+            result: Ok(Box::new(AcpRegistryInstallResult {
+                instance: installed_instance,
+                probe: AcpProbeResult {
+                    ok: true,
+                    latency_ms: 42,
+                    protocol_version: Some("1".into()),
+                    agent_name: Some("Goose".into()),
+                    agent_version: Some("v1.0.0".into()),
+                    capabilities: AcpProbeCapabilities::default(),
+                    auth_methods: Vec::new(),
+                    error: None,
+                    stderr_tail: None,
+                    probed_at_ms: 1,
+                },
+            })),
+        });
+        assert!(
+            !live.settings.add_agent_wizard.open,
+            "live AcpRegistryInstalled must close Step 1 wizard"
+        );
+        assert_eq!(
+            live.settings.pending_select_agent_id.as_deref(),
+            Some("goose")
+        );
     }
 }

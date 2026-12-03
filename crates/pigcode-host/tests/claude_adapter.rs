@@ -714,7 +714,7 @@ async fn metadata_detect_auth_status_and_timeout_guards() {
         .insert("MOCK_CLAUDE_AUTH_MODE".to_owned(), "logged_in".to_owned());
     let detection = adapter.detect(&cfg).await.expect("detect logged_in");
     assert!(detection.available);
-    assert_eq!(detection.version.as_deref(), Some("2.1.332 (Claude Code)"));
+    assert_eq!(detection.version.as_deref(), Some("2.1.332"));
     let auth = detection.auth.expect("auth parsed");
     assert!(auth.logged_in);
     assert_eq!(auth.auth_method.as_deref(), Some("claude.ai"));

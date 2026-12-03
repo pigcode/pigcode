@@ -36,7 +36,7 @@ use crate::crypto::AgentSecretStore;
 use crate::rpc::desktop::management::{
     KEY_AGENT_INSTANCES, KEY_DISMISSED_PRESETS, StoredAgentInstanceConfig,
     filter_default_model_placeholder, is_builtin_default_claude_id, is_legacy_bare_acp_placeholder,
-    registry_matches_preset, stored_record_from_preset,
+    normalize_legacy_preset_display_name, registry_matches_preset, stored_record_from_preset,
 };
 use crate::settings::SettingsStore;
 use crate::transport::{AuthenticatedPeer, BoxFuture, PeerMessageSender, ReadySessionHandler};
@@ -92,8 +92,16 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
         .load()
     {
         Ok(outcome) => {
-            let list = match outcome.document.get_typed(KEY_AGENT_INSTANCES) {
-                Ok(Some(list)) => list,
+            let list = match outcome
+                .document
+                .get_typed::<Vec<StoredAgentInstanceConfig>>(KEY_AGENT_INSTANCES)
+            {
+                Ok(Some(mut list)) => {
+                    for record in &mut list {
+                        normalize_legacy_preset_display_name(record);
+                    }
+                    list
+                }
                 Ok(None) => Vec::new(),
                 Err(err) => {
                     warn!(

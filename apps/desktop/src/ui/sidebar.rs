@@ -775,7 +775,7 @@ fn build_worktree_row(
         .center_y()
         .child(
             text(label.to_owned())
-                .font(if emphasized { t.ty_ui_medium } else { t.ty_ui })
+                .font(t.ty_ui)
                 .color(if emphasized {
                     t.text_primary
                 } else {
@@ -1676,13 +1676,8 @@ fn mount_sidebar_customize_popover(
                 t.text_muted
             }));
         }
-        r.child(
-            text(label)
-                .font(if checked { t.ty_ui_medium } else { t.ty_ui })
-                .color(t.text_primary)
-                .grow(1.0),
-        )
-        .children(checked.then(|| icon(&icons::CHECK, 12.5).color(t.text_primary)))
+        r.child(text(label).font(t.ty_ui).color(t.text_primary).grow(1.0))
+            .children(checked.then(|| icon(&icons::CHECK, 12.5).color(t.text_primary)))
     };
 
     let mut filter_head = row().w_full().px(8.0).pt(4.0).pb(2.0).center_y().child(

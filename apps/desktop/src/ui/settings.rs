@@ -588,7 +588,7 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 )
                 .child(
                     text(preset.name)
-                        .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                        .font(t.ty_ui)
                         .color(t.text_primary)
                         .grow(1.0),
                 )
@@ -668,7 +668,7 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 )
                 .child(
                     text(preset.label())
-                        .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                        .font(t.ty_ui)
                         .color(t.text_primary)
                         .grow(1.0),
                 )
@@ -1793,7 +1793,7 @@ fn build_simple_menu_opt(
         .on_press(on_press)
         .child(
             text(label_str)
-                .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                .font(t.ty_ui)
                 .color(t.text_primary)
                 .grow(1.0),
         )
@@ -1996,7 +1996,7 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .child(el().size(7.0, 7.0).radius(3.5).fill(host.dot.color(t.dark)))
                 .child(
                     text(host.name.clone())
-                        .font(if selected { t.ty_ui_medium } else { t.ty_ui })
+                        .font(t.ty_ui)
                         .color(if host.online {
                             t.text_primary
                         } else {

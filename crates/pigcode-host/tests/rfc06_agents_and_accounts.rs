@@ -257,6 +257,92 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
     assert_eq!(after_legacy.instances[0].id, "claude");
     assert!(!after_legacy.instances.iter().any(|i| i.id == "acp"));
 
+    // Legacy persisted `"<Preset> (ACP)"` names in `settings.json` must normalize cleanly on read
+    // for both Desktop `agent.list` and Mobile instance sync, while preserving custom names.
+    let _saved_legacy_names = fixture
+        .settings_store
+        .update(|doc| {
+            doc.set_raw(
+                "agents.instances",
+                json!([
+                    {
+                        "instanceId": "antigravity-acp",
+                        "agentId": "acp",
+                        "displayName": "Antigravity (ACP)",
+                        "extra": { "presetId": "antigravity-acp", "command": "agy" }
+                    },
+                    {
+                        "instanceId": "opencode-acp",
+                        "agentId": "acp",
+                        "displayName": "OpenCode (ACP)",
+                        "extra": { "presetId": "opencode-acp", "command": "opencode" }
+                    },
+                    {
+                        "instanceId": "antigravity-work",
+                        "agentId": "acp",
+                        "displayName": "Antigravity · Work",
+                        "extra": { "presetId": "antigravity-acp", "command": "agy" }
+                    }
+                ]),
+            );
+        })
+        .expect("persist legacy preset displayNames");
+
+    let normalized_list: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    let agy_default = normalized_list
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity-acp")
+        .expect("antigravity-acp present");
+    assert_eq!(agy_default.display_name, "Antigravity");
+    let oc_default = normalized_list
+        .instances
+        .iter()
+        .find(|i| i.id == "opencode-acp")
+        .expect("opencode-acp present");
+    assert_eq!(oc_default.display_name, "OpenCode");
+    let agy_work = normalized_list
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity-work")
+        .expect("antigravity-work present");
+    assert_eq!(agy_work.display_name, "Antigravity · Work");
+
+    let master_key = MasterKey::from_bytes([0x63; 32]);
+    let mobile_synced = load_mobile_agent_instances(&InstanceSyncConfig {
+        settings_store: fixture.settings_store.clone(),
+        secret_store: AgentSecretStore::in_profile_dir(&fixture.profile_path, master_key.clone()),
+        capability_secret_store: CapabilitySecretStore::in_profile_dir(
+            &fixture.profile_path,
+            master_key,
+        ),
+        profile_dir: fixture.profile_path.clone(),
+        effective_path: Some(OsString::from(fixture.bin_dir.as_os_str())),
+        instance_auth: None,
+    });
+    assert_eq!(
+        mobile_synced
+            .iter()
+            .find(|i| i.id == "antigravity-acp")
+            .and_then(|i| i.display_name.as_deref()),
+        Some("Antigravity")
+    );
+    assert_eq!(
+        mobile_synced
+            .iter()
+            .find(|i| i.id == "opencode-acp")
+            .and_then(|i| i.display_name.as_deref()),
+        Some("OpenCode")
+    );
+    assert_eq!(
+        mobile_synced
+            .iter()
+            .find(|i| i.id == "antigravity-work")
+            .and_then(|i| i.display_name.as_deref()),
+        Some("Antigravity · Work")
+    );
+
     fixture.shutdown().await;
 }
 
@@ -271,7 +357,7 @@ async fn auto_discovers_local_acp_presets_supports_dismiss_and_reconfigure() {
     let opencode_bin = fixture.bin_dir.join("opencode");
     let agy_bin = fixture.bin_dir.join("agy");
     let gemini_bin = fixture.bin_dir.join("gemini");
-    write_executable(&opencode_bin, "#!/bin/sh\necho opencode 1.2.3\n");
+    write_executable(&opencode_bin, "#!/bin/sh\necho opencode v1.2.3\n");
     write_executable(&agy_bin, "#!/bin/sh\necho agy 0.9.0\n");
     write_executable(&gemini_bin, "#!/bin/sh\necho gemini 0.9.0\n");
 
@@ -285,7 +371,7 @@ async fn auto_discovers_local_acp_presets_supports_dismiss_and_reconfigure() {
     assert_eq!(oc.origin, Some(AgentInstanceOrigin::AutoDiscovered));
     assert_eq!(oc.display_name, "OpenCode");
     assert_eq!(oc.preset_id.as_deref(), Some("opencode-acp"));
-    assert_eq!(oc.version.as_deref(), Some("opencode 1.2.3"));
+    assert_eq!(oc.version.as_deref(), Some("1.2.3"));
     assert!(oc.available);
     assert_eq!(
         oc.config_summary
@@ -300,7 +386,7 @@ async fn auto_discovers_local_acp_presets_supports_dismiss_and_reconfigure() {
         .expect("antigravity-acp should be auto-discovered");
     assert_eq!(agy.origin, Some(AgentInstanceOrigin::AutoDiscovered));
     assert_eq!(agy.display_name, "Antigravity");
-    assert_eq!(agy.version.as_deref(), Some("agy 0.9.0"));
+    assert_eq!(agy.version.as_deref(), Some("0.9.0"));
     assert!(
         !discovered.instances.iter().any(|i| i.id == "gemini-acp"),
         "gemini-acp must NOT be auto-discovered even when `gemini` is in PATH"
@@ -2074,7 +2160,7 @@ exit 0
         .expect("opencode-acp should be auto-discovered");
     assert_eq!(oc.origin, Some(AgentInstanceOrigin::AutoDiscovered));
     assert_eq!(oc.display_name, "OpenCode");
-    assert_eq!(oc.version.as_deref(), Some("opencode 2.4.1"));
+    assert_eq!(oc.version.as_deref(), Some("2.4.1"));
     let oc_ids: Vec<&str> = oc.models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(
         oc_ids,
@@ -2097,7 +2183,7 @@ exit 0
         .expect("antigravity-acp should be auto-discovered");
     assert_eq!(agy.origin, Some(AgentInstanceOrigin::AutoDiscovered));
     assert_eq!(agy.display_name, "Antigravity");
-    assert_eq!(agy.version.as_deref(), Some("agy 1.5.23"));
+    assert_eq!(agy.version.as_deref(), Some("1.5.23"));
     let agy_ids: Vec<&str> = agy.models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(agy_ids, vec!["gemini-2.5-pro", "claude-sonnet-4-5"]);
     assert_eq!(agy.models[0].display_name, "Gemini 2.5 Pro");
@@ -2359,7 +2445,7 @@ for raw in sys.stdin:
         .expect("opencode-acp should be auto-discovered");
     assert_eq!(oc.display_name, "OpenCode");
     assert_eq!(oc.origin, Some(AgentInstanceOrigin::AutoDiscovered));
-    assert_eq!(oc.version.as_deref(), Some("opencode 2.5.0"));
+    assert_eq!(oc.version.as_deref(), Some("2.5.0"));
     assert_eq!(oc.models.len(), 2);
 
     let big_pickle = oc

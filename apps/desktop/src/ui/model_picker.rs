@@ -444,7 +444,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
 
             let mut line1 = row().w_full().min_w(0.0).gap(6.0).center_y().child(
                 text(item.model_label.clone())
-                    .font(if is_current { t.ty_ui_medium } else { t.ty_ui })
+                    .font(t.ty_ui)
                     .color(t.text_primary)
                     .truncate()
                     .shrink()
@@ -944,7 +944,7 @@ fn mount_permission_submenu(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                     .gap(1.0)
                     .child(
                         text(permission_mode_label(mode))
-                            .font(if active { t.ty_ui_medium } else { t.ty_ui })
+                            .font(t.ty_ui)
                             .color(label_color),
                     )
                     .child(text(desc).font(t.ty_small).color(t.text_muted).wrap()),

@@ -628,6 +628,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.close_skill_import_modal();
             return true;
         }
+        if state.settings.add_agent_wizard.open {
+            state.close_add_agent_wizard();
+            return true;
+        }
         if state.settings.custom_acp.open {
             state.close_custom_acp_editor();
             return true;

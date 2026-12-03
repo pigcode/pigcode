@@ -18,7 +18,9 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tracing::debug;
 
-use crate::agents::adapter::{AgentDetection, AgentError, AgentLaunchConfig, AgentSlashCommand};
+use crate::agents::adapter::{
+    AgentDetection, AgentError, AgentLaunchConfig, AgentSlashCommand, normalize_cli_version,
+};
 use crate::agents::process_tree::{configure_isolated_command, resolve_windows_shim_command};
 use crate::config::{build_augmented_path, default_extra_path_dirs};
 
@@ -352,7 +354,15 @@ pub fn resolve_acp_launch(config: &AgentLaunchConfig) -> Result<ResolvedAcpLaunc
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+        .map(|name| {
+            if let Some(ref p) = preset
+                && name.eq_ignore_ascii_case(&format!("{} (ACP)", p.display_name))
+            {
+                p.display_name.clone()
+            } else {
+                name.to_owned()
+            }
+        })
         .or_else(|| preset.as_ref().map(|p| p.display_name.clone()))
         .unwrap_or_else(|| "ACP Agent".to_owned());
 
@@ -487,20 +497,11 @@ async fn probe_binary_version(resolved: &ResolvedAcpLaunch, timeout: Duration) -
         return None;
     }
 
-    let stdout_line = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(ToOwned::to_owned);
-    if stdout_line.is_some() {
-        return stdout_line;
+    if let Some(version) = normalize_cli_version(&String::from_utf8_lossy(&output.stdout)) {
+        return Some(version);
     }
 
-    String::from_utf8_lossy(&output.stderr)
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
+    normalize_cli_version(&String::from_utf8_lossy(&output.stderr))
 }
 
 /// Resolves an executable path directly or across `search_path` without invoking an external shell.
