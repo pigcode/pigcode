@@ -91,7 +91,7 @@ const MAX_LOGIN_LINE_BYTES: usize = 16 * 1024;
 const CLAUDE_SHARED_SUBDIRS: &[&str] = &["plugins", "skills"];
 
 /// Codex Shadow Home directories symlinked into isolated homes (T3 `CodexHomeLayout` pattern).
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 const CODEX_SHADOW_DIRS: &[&str] = &[
     "sessions",
     "archived_sessions",
