@@ -1695,11 +1695,11 @@ pub(crate) fn build_inline_choice_pill<T: Copy + PartialEq + 'static>(
                 Color::TRANSPARENT
             })
             .on_press(move |s: &mut DesktopState| on_select(s, val))
-            .child(
-                text(label_str)
-                    .font(if active { t.ty_ui_medium } else { t.ty_caption })
-                    .color(if active { t.text_primary } else { t.text_muted }),
-            );
+            .child(text(label_str).font(t.ty_caption).color(if active {
+                t.text_primary
+            } else {
+                t.text_muted
+            }));
         if !active {
             item = item.hover(t.hover).press(t.selected);
         }

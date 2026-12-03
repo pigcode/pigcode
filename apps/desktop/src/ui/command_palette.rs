@@ -349,15 +349,14 @@ pub fn mount_command_palette(state: &DesktopState, t: &PigcodeTheme, layer: &mut
                 s.palette.filter = *f;
                 s.palette.selected = 0;
             })
-            .child(
-                text(f.label())
-                    .font(if active { t.ty_ui_medium } else { t.ty_caption })
-                    .color(if active {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    }),
-            );
+            .child(text(f.label()).font(t.ty_caption).color(if active {
+                t.text_primary
+            } else {
+                t.text_secondary
+            }))
+            .transition(rune::Transition::none())
+            .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+            .press_motion(rune::Anim::INSTANT, rune::Anim::INSTANT);
         if !active {
             pill = pill.hover(t.hover);
         }

@@ -614,15 +614,11 @@ fn build_skill_editor_view(
                     .on_press(move |s: &mut DesktopState| {
                         s.settings.skill_editor.project_id = Some(pid.clone());
                     })
-                    .child(
-                        text(proj.name.clone())
-                            .font(if active { t.ty_ui_medium } else { t.ty_small })
-                            .color(if active {
-                                t.text_primary
-                            } else {
-                                t.text_secondary
-                            }),
-                    );
+                    .child(text(proj.name.clone()).font(t.ty_small).color(if active {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    }));
                 if !active {
                     pill = pill.hover(t.hover);
                 }
@@ -874,15 +870,11 @@ fn mount_skill_import_modal(
                 .on_press(move |s: &mut DesktopState| {
                     s.settings.skill_import.project_id = Some(pid.clone());
                 })
-                .child(
-                    text(proj.name.clone())
-                        .font(if active { t.ty_ui_medium } else { t.ty_small })
-                        .color(if active {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        }),
-                );
+                .child(text(proj.name.clone()).font(t.ty_small).color(if active {
+                    t.text_primary
+                } else {
+                    t.text_secondary
+                }));
             if !active {
                 pill = pill.hover(t.hover);
             }
