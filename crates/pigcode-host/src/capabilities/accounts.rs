@@ -87,9 +87,11 @@ const MAX_ACCOUNT_LABEL_LEN: usize = 128;
 const MAX_LOGIN_LINE_BYTES: usize = 16 * 1024;
 
 /// Claude directories safely shared (read-only symlink on Unix) into isolated homes.
+#[cfg(unix)]
 const CLAUDE_SHARED_SUBDIRS: &[&str] = &["plugins", "skills"];
 
 /// Codex Shadow Home directories symlinked into isolated homes (T3 `CodexHomeLayout` pattern).
+#[cfg(unix)]
 const CODEX_SHADOW_DIRS: &[&str] = &[
     "sessions",
     "archived_sessions",
@@ -2505,23 +2507,21 @@ fn is_runnable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 

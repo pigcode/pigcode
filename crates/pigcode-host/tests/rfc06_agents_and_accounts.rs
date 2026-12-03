@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 //! RFC 06 Stage 1 integration tests:
 //! - Zero phantom `ACP Agent` default & legacy bare `"acp"` placeholder filtering
 //! - Fast `PATH` auto-discovery of `builtin_acp_presets()`, `agent.delete` dismissal, and re-enable

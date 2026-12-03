@@ -1096,6 +1096,7 @@ fn strip_ansi_escapes(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::collections::BTreeMap;
 
     #[test]
