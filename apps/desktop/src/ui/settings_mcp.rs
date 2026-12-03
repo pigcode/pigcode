@@ -9,14 +9,15 @@ use pigcode_protocol::{McpServerEntry, McpServerScope, McpServerSource, McpTrans
 use rune::{Color, El, ScrollSpec, col, el, hairline, icon, row, text};
 use rune_kit::{Placement, Switch, TextArea, popover, scrim};
 
+use crate::composer::{deduplicate_mcp_entries, format_mcp_display_body, mcp_source_badge};
 use crate::state::{
     DesktopState, McpModal, McpScopeFilter, McpTransportChoice, ProjectUiItem, SecretKvRow,
 };
 use crate::ui::icons;
 use crate::ui::settings::{
-    build_inline_choice_pill, mount_settings_modal, pill_primary_btn, pill_secondary_btn,
-    quiet_badge, quiet_text_btn, section_header, settings_field_input, settings_flat_row,
-    settings_group_header, status_dot_label,
+    build_inline_choice_pill, instant_interactive, mount_settings_modal, pill_primary_btn,
+    pill_secondary_btn, quiet_badge, quiet_text_btn, section_header, settings_field_input,
+    settings_flat_row, settings_group_header, status_dot_label,
 };
 use crate::ui::theme::PigcodeTheme;
 
@@ -100,7 +101,7 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         if !menu_open {
             proj_trigger = proj_trigger.hover(t.hover).press(t.selected);
         }
-        filter_bar = filter_bar.child(proj_trigger);
+        filter_bar = filter_bar.child(instant_interactive(proj_trigger));
 
         if menu_open {
             mount_project_picker_popover(
@@ -136,23 +137,23 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         }
     };
 
-    let managed: Vec<&McpServerEntry> = state
+    let non_builtin_filtered: Vec<&McpServerEntry> = state
         .settings
         .mcp_servers
         .iter()
-        .filter(|s| matches!(s.source, McpServerSource::Managed {}) && filter_matches(s))
+        .filter(|s| !matches!(s.source, McpServerSource::Builtin {}) && filter_matches(s))
         .collect();
-    let external: Vec<&McpServerEntry> = state
-        .settings
-        .mcp_servers
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.source,
-                McpServerSource::ProjectFile { .. } | McpServerSource::ExternalCli { .. }
-            ) && filter_matches(s)
-        })
-        .collect();
+    let deduped = deduplicate_mcp_entries(non_builtin_filtered);
+
+    let mut managed: Vec<(&McpServerEntry, Vec<&McpServerEntry>)> = Vec::new();
+    let mut external: Vec<(&McpServerEntry, Vec<&McpServerEntry>)> = Vec::new();
+    for (primary, dups) in deduped {
+        if matches!(primary.source, McpServerSource::Managed {}) {
+            managed.push((primary, dups));
+        } else {
+            external.push((primary, dups));
+        }
+    }
     let builtin: Vec<&McpServerEntry> = state
         .settings
         .mcp_servers
@@ -183,12 +184,12 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             ),
         );
     } else {
-        for (idx, entry) in managed.iter().enumerate() {
+        for (idx, (entry, dups)) in managed.iter().enumerate() {
             if idx > 0 {
                 managed_group = managed_group.child(hairline(t.hairline).w_full());
             }
             managed_group =
-                managed_group.child(build_mcp_server_row(entry, &host_projects, state, t));
+                managed_group.child(build_mcp_server_row(entry, dups, &host_projects, state, t));
         }
     }
 
@@ -215,12 +216,12 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             ),
         );
     } else {
-        for (idx, entry) in external.iter().enumerate() {
+        for (idx, (entry, dups)) in external.iter().enumerate() {
             if idx > 0 {
                 external_group = external_group.child(hairline(t.hairline).w_full());
             }
             external_group =
-                external_group.child(build_mcp_server_row(entry, &host_projects, state, t));
+                external_group.child(build_mcp_server_row(entry, dups, &host_projects, state, t));
         }
         external_group = external_group.child(
             el().w_full().pt(8.0).child(
@@ -303,7 +304,7 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                 builtin_group = builtin_group.child(hairline(t.hairline).w_full());
             }
             builtin_group =
-                builtin_group.child(build_mcp_server_row(entry, &host_projects, state, t));
+                builtin_group.child(build_mcp_server_row(entry, &[], &host_projects, state, t));
         }
     }
 
@@ -344,6 +345,7 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
 
 fn build_mcp_server_row(
     entry: &McpServerEntry,
+    duplicates: &[&McpServerEntry],
     host_projects: &[ProjectUiItem],
     state: &DesktopState,
     t: &PigcodeTheme,
@@ -411,24 +413,36 @@ fn build_mcp_server_row(
         (t.text_muted.alpha(0.35), Some("已停用".to_owned()))
     };
 
+    let display_body = format_mcp_display_body(entry);
+    let title_color = if entry.enabled {
+        t.text_primary
+    } else {
+        t.text_muted
+    };
     let mut title_row = row()
         .gap(6.0)
         .center_y()
         .flex_wrap()
         .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
         .child(
-            text(entry.name.clone())
-                .font(t.ty_ui_medium)
-                .color(if entry.enabled {
-                    t.text_primary
-                } else {
-                    t.text_muted
-                }),
+            row()
+                .gap(0.0)
+                .center_y()
+                .child(text("mcp:").font(t.ty_ui).color(t.text_muted))
+                .child(text(display_body).font(t.ty_ui_medium).color(title_color)),
         )
         .child(quiet_badge(transport_label, t.text_secondary, t))
         .child(quiet_badge(scope_label, t.text_muted, t));
     if let Some(sb) = source_badge {
         title_row = title_row.child(quiet_badge(sb, t.text_secondary, t));
+    }
+    if !duplicates.is_empty() {
+        let dup_badge = if duplicates.len() == 1 {
+            format!("另见于 {}", mcp_source_badge(&duplicates[0].source))
+        } else {
+            format!("另见于 {} 处", duplicates.len())
+        };
+        title_row = title_row.child(quiet_badge(dup_badge, t.text_muted, t));
     }
     if let Some(shadow) = &entry.shadowed_by {
         title_row = title_row.child(quiet_badge(format!("已被 {shadow} 覆盖"), t.warning, t));
@@ -444,47 +458,49 @@ fn build_mcp_server_row(
     let subtitle_text = subtitle_parts.join(" · ");
 
     let toggle_expand_id = id.clone();
-    let left_clickable = row()
-        .key(format!("mcp-row-expand-{}", entry.id))
-        .role("button")
-        .cursor(cursor)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .on_press(move |s: &mut DesktopState| {
-            if s.settings.mcp_expanded_ids.contains(&toggle_expand_id) {
-                s.settings.mcp_expanded_ids.remove(&toggle_expand_id);
-            } else {
-                s.settings.mcp_expanded_ids.insert(toggle_expand_id.clone());
-            }
-        })
-        .child(
-            icon(
-                if expanded {
-                    &icons::CHEVRON_DOWN
+    let left_clickable = instant_interactive(
+        row()
+            .key(format!("mcp-row-expand-{}", entry.id))
+            .role("button")
+            .cursor(cursor)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .on_press(move |s: &mut DesktopState| {
+                if s.settings.mcp_expanded_ids.contains(&toggle_expand_id) {
+                    s.settings.mcp_expanded_ids.remove(&toggle_expand_id);
                 } else {
-                    &icons::CHEVRON_RIGHT
-                },
-                12.0,
+                    s.settings.mcp_expanded_ids.insert(toggle_expand_id.clone());
+                }
+            })
+            .child(
+                icon(
+                    if expanded {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    12.0,
+                )
+                .color(t.text_muted),
             )
-            .color(t.text_muted),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(3.0)
-                .child(title_row)
-                .child(
-                    text(subtitle_text)
-                        .font(t.ty_caption)
-                        .color(t.text_muted)
-                        .truncate(),
-                ),
-        );
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(title_row)
+                    .child(
+                        text(subtitle_text)
+                            .font(t.ty_caption)
+                            .color(t.text_muted)
+                            .truncate(),
+                    ),
+            ),
+    );
 
     let mut controls = row().gap(6.0).center_y();
     if !is_builtin {
@@ -536,6 +552,11 @@ fn build_mcp_server_row(
         ));
     } else {
         let toggle_id = id.clone();
+        let mut group_ids = Vec::with_capacity(1 + duplicates.len());
+        group_ids.push(entry.id.clone());
+        for dup in duplicates {
+            group_ids.push(dup.id.clone());
+        }
         let next_enabled = !entry.enabled;
         controls = controls.child(
             Switch::new(entry.enabled)
@@ -543,9 +564,10 @@ fn build_mcp_server_row(
                 .label(format!("启用 MCP {}", entry.name))
                 .hide_label()
                 .on_toggle(move |s: &mut DesktopState| {
-                    s.toggle_mcp_server(&toggle_id, next_enabled);
+                    s.toggle_mcp_group(&toggle_id, &group_ids, next_enabled);
                 })
-                .build(&t.kit),
+                .build(&t.kit)
+                .key(format!("mcp-toggle-{}", entry.id)),
         );
     }
 
@@ -582,6 +604,48 @@ fn build_mcp_server_row(
             );
         }
         _ => {}
+    }
+
+    if !duplicates.is_empty() {
+        let mut dup_col = col()
+            .key(format!("mcp-duplicates-{}", entry.id))
+            .w_full()
+            .gap(4.0)
+            .child(
+                text("其他来源（已自动去重）")
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            );
+        for dup in duplicates {
+            let dup_source = mcp_source_badge(&dup.source);
+            let dup_endpoint = match &dup.transport {
+                McpTransport::Stdio { command, args, .. } => {
+                    if args.is_empty() {
+                        command.clone()
+                    } else {
+                        format!("{command} {}", args.join(" "))
+                    }
+                }
+                McpTransport::Http { url, .. } | McpTransport::Sse { url, .. } => url.clone(),
+            };
+            dup_col = dup_col.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(quiet_badge(dup_source, t.text_muted, t))
+                    .child(
+                        text(dup_endpoint)
+                            .font(t.ty_small)
+                            .color(t.text_muted)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            );
+        }
+        detail = detail.child(dup_col);
     }
 
     // Show sealed secret keys (never plaintext!)
@@ -818,7 +882,7 @@ fn mount_mcp_editor_modal(
             if !active {
                 pill = pill.hover(t.hover);
             }
-            proj_pills = proj_pills.child(pill);
+            proj_pills = proj_pills.child(instant_interactive(pill));
         }
         form = form.child(row().w_full().pb(8.0).justify_end().child(proj_pills));
     }
@@ -1042,6 +1106,7 @@ fn build_mcp_kv_row(idx: usize, kv: &SecretKvRow, is_stdio: bool, t: &PigcodeThe
     if !kv.is_secret {
         secret_pill = secret_pill.hover(t.hover);
     }
+    secret_pill = instant_interactive(secret_pill);
 
     let mut r = row()
         .key(format!("mcp-kv-row-{row_id}"))
@@ -1078,7 +1143,7 @@ fn build_mcp_kv_row(idx: usize, kv: &SecretKvRow, is_stdio: bool, t: &PigcodeThe
         ));
     }
 
-    r.child(
+    r.child(instant_interactive(
         el().key(format!("mcp-kv-del-{row_id}"))
             .role("button")
             .label("移除该项")
@@ -1089,7 +1154,7 @@ fn build_mcp_kv_row(idx: usize, kv: &SecretKvRow, is_stdio: bool, t: &PigcodeThe
             .hover(t.hover)
             .on_press(move |s: &mut DesktopState| s.remove_mcp_kv_row(row_id))
             .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
-    )
+    ))
 }
 
 fn mount_mcp_import_modal(
@@ -1193,7 +1258,7 @@ fn mount_mcp_import_modal(
             if !active {
                 pill = pill.hover(t.hover);
             }
-            proj_pills = proj_pills.child(pill);
+            proj_pills = proj_pills.child(instant_interactive(pill));
         }
         form = form.child(row().w_full().pb(6.0).justify_end().child(proj_pills));
     }
@@ -1316,7 +1381,7 @@ pub(crate) fn mount_project_picker_popover(
         if !active {
             item = item.hover(t.hover);
         }
-        list = list.child(item);
+        list = list.child(instant_interactive(item));
     }
 
     layer.push(

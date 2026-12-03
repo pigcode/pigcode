@@ -269,6 +269,7 @@ pub enum BridgeCommand {
     McpList {
         host_id: HostId,
         project_id: Option<ProjectId>,
+        for_composer: bool,
     },
     McpUpsert {
         host_id: HostId,
@@ -487,6 +488,7 @@ pub enum BridgeEvent {
     McpListLoaded {
         host_id: HostId,
         project_id: Option<ProjectId>,
+        for_composer: bool,
         result: Result<McpListResult, String>,
     },
     McpUpserted {
@@ -1850,6 +1852,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
         BridgeCommand::McpList {
             host_id,
             project_id,
+            for_composer,
         } => {
             let result: Result<McpListResult, String> = dispatch_typed(
                 ctx,
@@ -1863,6 +1866,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             ctx.emitter.send(BridgeEvent::McpListLoaded {
                 host_id,
                 project_id,
+                for_composer,
                 result,
             });
         }
@@ -1893,6 +1897,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     ctx.emitter.send(BridgeEvent::McpListLoaded {
                         host_id: host_id.clone(),
                         project_id: list_project_id.clone(),
+                        for_composer: false,
                         result: list,
                     });
                     if probe_after_save && let Ok(target) = resolve_rpc_target(ctx, &host_id) {
@@ -1943,6 +1948,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     ctx.emitter.send(BridgeEvent::McpListLoaded {
                         host_id,
                         project_id: list_project_id,
+                        for_composer: false,
                         result: list,
                     });
                 }
@@ -1979,6 +1985,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     ctx.emitter.send(BridgeEvent::McpListLoaded {
                         host_id,
                         project_id: list_project_id,
+                        for_composer: false,
                         result: list,
                     });
                 }
@@ -2044,6 +2051,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     ctx.emitter.send(BridgeEvent::McpListLoaded {
                         host_id,
                         project_id: list_project_id,
+                        for_composer: false,
                         result: list,
                     });
                 }

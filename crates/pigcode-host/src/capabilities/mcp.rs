@@ -182,6 +182,7 @@ struct DiscoveredServerRecord {
     name: String,
     scope: McpServerScope,
     source: McpServerSource,
+    pack: Option<String>,
     compiled_transport: CompiledMcpTransport,
     default_enabled: bool,
 }
@@ -300,6 +301,7 @@ impl McpManager {
                 name: stored.name.clone(),
                 scope: stored.scope.clone(),
                 source: McpServerSource::Managed {},
+                pack: None,
                 transport,
                 enabled: stored.enabled,
                 agent_allowlist: stored.agent_allowlist.clone(),
@@ -326,6 +328,7 @@ impl McpManager {
                 name: rec.name.clone(),
                 scope: rec.scope.clone(),
                 source,
+                pack: rec.pack.clone(),
                 transport,
                 enabled,
                 agent_allowlist: Vec::new(),
@@ -510,6 +513,7 @@ impl McpManager {
             name: stored.name,
             scope: stored.scope,
             source: McpServerSource::Managed {},
+            pack: None,
             transport: stored.transport,
             enabled: stored.enabled,
             agent_allowlist: stored.agent_allowlist,
@@ -546,6 +550,7 @@ impl McpManager {
                 name: stored.name.clone(),
                 scope: stored.scope.clone(),
                 source: McpServerSource::Managed {},
+                pack: None,
                 transport: stored.transport.clone(),
                 enabled: stored.enabled,
                 agent_allowlist: stored.agent_allowlist.clone(),
@@ -576,6 +581,7 @@ impl McpManager {
             name: rec.name,
             scope: rec.scope,
             source: rec.source,
+            pack: rec.pack,
             transport: sanitize_compiled_transport(&rec.compiled_transport),
             enabled: params.enabled,
             agent_allowlist: Vec::new(),
@@ -1009,6 +1015,7 @@ impl McpManager {
             name: MCP_SERVER_NAME.to_owned(),
             scope: McpServerScope::Global {},
             source: McpServerSource::Builtin {},
+            pack: None,
             transport: McpTransport::Http {
                 url,
                 headers: BTreeMap::new(),
@@ -1533,6 +1540,12 @@ fn scan_mcp_servers_json_file(
         }
     };
 
+    let pack = match &source {
+        McpServerSource::ProjectFile { .. } => Some("project".to_owned()),
+        McpServerSource::ExternalCli { cli, .. } => Some(cli.clone()),
+        McpServerSource::Builtin {} | McpServerSource::Managed {} => None,
+    };
+
     let mut count = 0u32;
     if let Some(servers_obj) = parsed.get("mcpServers").and_then(Value::as_object) {
         for (name, val) in servers_obj {
@@ -1542,6 +1555,7 @@ fn scan_mcp_servers_json_file(
                     name: name.clone(),
                     scope: scope.clone(),
                     source: source.clone(),
+                    pack: pack.clone(),
                     compiled_transport: transport,
                     default_enabled: enabled,
                 });
@@ -1606,6 +1620,7 @@ fn scan_claude_json_file(
                     name: name.clone(),
                     scope: McpServerScope::Global {},
                     source: source.clone(),
+                    pack: Some("claude".to_owned()),
                     compiled_transport: transport,
                     default_enabled: enabled,
                 });
@@ -1639,6 +1654,7 @@ fn scan_claude_json_file(
                             project_id: pid.clone(),
                         },
                         source: source.clone(),
+                        pack: Some("claude".to_owned()),
                         compiled_transport: transport,
                         default_enabled: enabled,
                     });
@@ -1664,7 +1680,7 @@ fn scan_claude_plugin_mcp_files(
     let plugins = super::skills::discover_enabled_claude_plugins(claude_config_dir);
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
 
-    for (plugin_slug, install_path) in plugins {
+    for (plugin_slug, display_pack_name, install_path) in plugins {
         let mcp_path = install_path.join(".mcp.json");
         if !mcp_path.is_file() {
             continue;
@@ -1737,6 +1753,7 @@ fn scan_claude_plugin_mcp_files(
                         name: name.clone(),
                         scope: McpServerScope::Global {},
                         source: source.clone(),
+                        pack: Some(display_pack_name.clone()),
                         compiled_transport: expanded,
                         default_enabled: enabled,
                     });
@@ -1832,6 +1849,7 @@ fn scan_codex_toml_file(
                     name: name.clone(),
                     scope: McpServerScope::Global {},
                     source: source.clone(),
+                    pack: Some("codex".to_owned()),
                     compiled_transport: transport,
                     default_enabled: enabled,
                 });
@@ -1907,6 +1925,7 @@ fn scan_opencode_json_file(
                     name: name.clone(),
                     scope: McpServerScope::Global {},
                     source: source.clone(),
+                    pack: Some("opencode".to_owned()),
                     compiled_transport: transport,
                     default_enabled: enabled,
                 });
@@ -2763,12 +2782,25 @@ args = ["-y", "codex-mcp"]
         );
 
         // ProjectFile `shared` wins over Global Managed & ExternalCli `shared`.
+        let builtin = listed
+            .servers
+            .iter()
+            .find(|s| s.id == BUILTIN_MCP_ID)
+            .expect("builtin");
+        assert_eq!(builtin.pack, None);
+        let managed_shared = listed
+            .servers
+            .iter()
+            .find(|s| matches!(s.source, McpServerSource::Managed {}) && s.name == "shared")
+            .expect("managed shared");
+        assert_eq!(managed_shared.pack, None);
         let proj_shared = listed
             .servers
             .iter()
             .find(|s| s.id == "project-file:proj_1:shared")
             .expect("project shared");
         assert!(proj_shared.shadowed_by.is_none());
+        assert_eq!(proj_shared.pack.as_deref(), Some("project"));
         // Discovered secret key `API_TOKEN` must be redacted into `secret_env_keys`.
         match &proj_shared.transport {
             McpTransport::Stdio {
@@ -2790,6 +2822,27 @@ args = ["-y", "codex-mcp"]
         assert_eq!(
             claude_shared.shadowed_by.as_deref(),
             Some("project-file:proj_1:shared")
+        );
+        assert_eq!(claude_shared.pack.as_deref(), Some("claude"));
+        assert_eq!(
+            listed
+                .servers
+                .iter()
+                .find(|s| s.id == "external:codex:codex_tool")
+                .expect("codex tool")
+                .pack
+                .as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            listed
+                .servers
+                .iter()
+                .find(|s| s.id == "external:opencode:oc_local")
+                .expect("opencode local")
+                .pack
+                .as_deref(),
+            Some("opencode")
         );
 
         // Compile selects ProjectFile `shared` plus non-conflicting discovered servers.
@@ -3104,6 +3157,13 @@ args = ["--from-codex"]
         )
         .unwrap();
 
+        let cursor_path = dir.path().join("cursor-mcp.json");
+        fs::write(
+            &cursor_path,
+            r#"{"mcpServers": {"cursor-srv": {"command": "cursor-mcp-bin"}}}"#,
+        )
+        .unwrap();
+
         // Plugin 3: explicitly disabled via `settings.json["enabledPlugins"]`.
         let plugin_disabled = dir.path().join("plugin-disabled");
         fs::create_dir_all(&plugin_disabled).unwrap();
@@ -3150,6 +3210,7 @@ args = ["--from-codex"]
             McpScanRoots {
                 claude_config_dir: Some(claude_dir.clone()),
                 codex_config_path: Some(codex_path),
+                cursor_config_path: Some(cursor_path),
                 ..McpScanRoots::default()
             },
         );
@@ -3198,6 +3259,7 @@ args = ["--from-codex"]
             &ctx7.source,
             McpServerSource::ExternalCli { cli, path: Some(_) } if cli == "claude-plugin"
         ));
+        assert_eq!(ctx7.pack.as_deref(), Some("context7"));
         match &ctx7.transport {
             McpTransport::Stdio {
                 command,
@@ -3229,6 +3291,17 @@ args = ["--from-codex"]
                 s.id == "external:claude-plugin:playwright-claude-plugins-official:playwright"
             })
             .expect("top-level map plugin entry must be discovered");
+        assert_eq!(pw.pack.as_deref(), Some("playwright"));
+        assert_eq!(
+            listed
+                .servers
+                .iter()
+                .find(|s| s.id == "external:cursor:cursor-srv")
+                .expect("cursor server")
+                .pack
+                .as_deref(),
+            Some("cursor")
+        );
         match &pw.transport {
             McpTransport::Stdio { command, args, .. } => {
                 assert_eq!(command, "npx");

@@ -246,6 +246,7 @@ impl DesktopState {
                 self.sync_from_store();
                 self.ensure_initial_selections();
                 self.refresh_composer_skills();
+                self.refresh_composer_mcps();
                 if self.nav == PrimaryNav::Settings && self.settings.active_host_id == host_id.0 {
                     let sec = self.settings.section;
                     self.refresh_settings_section_data(sec);
@@ -355,6 +356,7 @@ impl DesktopState {
                 if let Some(kind) = cap_changed {
                     match kind {
                         CapabilityChangeKind::Mcp => {
+                            self.refresh_composer_mcps();
                             if self.settings.active_host_id == host_id.0 {
                                 self.refresh_settings_mcp();
                             }
@@ -677,24 +679,44 @@ impl DesktopState {
             BridgeEvent::McpListLoaded {
                 host_id,
                 project_id,
+                for_composer,
                 result,
-            } => {
-                let proj_matches = project_id.as_ref().map(|p| p.0.as_str())
-                    == self.settings.mcp_project_id.as_deref();
-                if self.settings.active_host_id == host_id.0 && proj_matches {
-                    self.settings.mcp_loading = false;
-                    match result {
-                        Ok(res) => {
+            } => match result {
+                Ok(res) => {
+                    if for_composer {
+                        let active_host = self.active_composer_host_id();
+                        let active_proj = self.active_composer_project_id();
+                        let proj_matches =
+                            project_id.as_ref().map(|p| p.0.as_str()) == active_proj.as_deref();
+                        if active_host == host_id.0 && proj_matches {
+                            self.composer.available_mcps = res.servers;
+                        }
+                    } else {
+                        let proj_matches = project_id.as_ref().map(|p| p.0.as_str())
+                            == self.settings.mcp_project_id.as_deref();
+                        if self.settings.active_host_id == host_id.0 && proj_matches {
+                            self.settings.mcp_loading = false;
                             self.settings.mcp_error = None;
+                            let active_host = self.active_composer_host_id();
+                            let active_proj = self.active_composer_project_id();
+                            if active_host == host_id.0
+                                && project_id.as_ref().map(|p| p.0.as_str())
+                                    == active_proj.as_deref()
+                            {
+                                self.composer.available_mcps = res.servers.clone();
+                            }
                             self.settings.mcp_servers = res.servers;
                             self.settings.mcp_discovered_files = res.discovered_files;
                         }
-                        Err(err) => {
-                            self.settings.mcp_error = Some(err);
-                        }
                     }
                 }
-            }
+                Err(err) => {
+                    if !for_composer && self.settings.active_host_id == host_id.0 {
+                        self.settings.mcp_loading = false;
+                        self.settings.mcp_error = Some(err);
+                    }
+                }
+            },
             BridgeEvent::McpUpserted { host_id, server } => {
                 if self.settings.active_host_id == host_id.0 {
                     self.settings.mcp_modal = None;
@@ -1311,6 +1333,7 @@ impl DesktopState {
         self.ensure_selected_agent_valid();
         self.sync_composer_thread_mentions();
         self.refresh_composer_skills();
+        self.refresh_composer_mcps();
         if self.live_mode {
             self.send_bridge(BridgeCommand::WorktreeList {
                 host_id: HostId(proj.host_id),
@@ -1481,6 +1504,7 @@ impl DesktopState {
         self.sync_active_thread_checkpoints(&th.id);
         self.ensure_thread_attachments_loaded(&th.id);
         self.refresh_composer_skills();
+        self.refresh_composer_mcps();
         self.send_bridge(BridgeCommand::ThreadOpen {
             host_id: th.host_id,
             thread_id: th.id,
@@ -1664,13 +1688,16 @@ impl DesktopState {
     pub fn sync_composer_after_change(&mut self) {
         self.composer.sync_after_change();
         if self.live_mode
-            && self.composer.available_skills.is_empty()
-            && self
-                .composer
-                .active_trigger()
-                .is_some_and(|t| t.kind == TriggerKind::Skill && t.query.is_empty())
+            && self.composer.active_trigger().is_some_and(|t| {
+                matches!(t.kind, TriggerKind::Skill | TriggerKind::Command) && t.query.is_empty()
+            })
         {
-            self.refresh_composer_skills();
+            if self.composer.available_skills.is_empty() {
+                self.refresh_composer_skills();
+            }
+            if self.composer.available_mcps.is_empty() {
+                self.refresh_composer_mcps();
+            }
         }
     }
 
@@ -1692,8 +1719,13 @@ impl DesktopState {
         }
         self.composer.popup_dismissed_at = None;
         self.composer.sync_after_change();
-        if self.live_mode && self.composer.available_skills.is_empty() {
-            self.refresh_composer_skills();
+        if self.live_mode {
+            if self.composer.available_skills.is_empty() {
+                self.refresh_composer_skills();
+            }
+            if self.composer.available_mcps.is_empty() {
+                self.refresh_composer_mcps();
+            }
         }
         tx.focus("composer_input", false);
     }
@@ -1861,6 +1893,7 @@ impl DesktopState {
             let raw = self.composer.edit.text.trim().to_owned();
             if self.composer.pending_images.is_empty()
                 && self.composer.pending_skills.is_empty()
+                && self.composer.pending_mcps.is_empty()
                 && let Some(rewritten) = self.try_execute_slash_command(&raw, tx)
             {
                 if let Some(prompt) = rewritten {
@@ -1876,9 +1909,19 @@ impl DesktopState {
                 return true;
             }
         }
+        let prev_active = self.composer.popup_active;
         let was_new_thread = matches!(self.home_view, HomeView::NewThread);
         let before = self.composer.submit_count;
         let handled = self.composer.handle_key(ev);
+        if handled
+            && matches!(ev.key, Key::Down | Key::Up)
+            && self.composer.popup_active != prev_active
+        {
+            tx.scroll_into_view_in(
+                "composer_popup_list",
+                format!("composer-popup-row-{}", self.composer.popup_active),
+            );
+        }
         if self.composer.submit_count > before {
             if self.live_mode {
                 if let Some(msg) = self.composer.messages.last().cloned() {
@@ -1933,6 +1976,7 @@ impl DesktopState {
         let body = self.composer.edit.text.trim().to_owned();
         if self.composer.pending_images.is_empty()
             && self.composer.pending_skills.is_empty()
+            && self.composer.pending_mcps.is_empty()
             && let Some(rewritten) = self.try_execute_slash_command(&body, tx)
         {
             if let Some(prompt) = rewritten {
@@ -4242,6 +4286,24 @@ impl DesktopState {
         self.send_bridge(BridgeCommand::McpList {
             host_id,
             project_id,
+            for_composer: false,
+        });
+    }
+
+    pub fn refresh_composer_mcps(&mut self) {
+        if !self.live_mode {
+            self.composer.available_mcps = self.settings.mcp_servers.clone();
+            return;
+        }
+        let host_id_str = self.active_composer_host_id();
+        if host_id_str.is_empty() {
+            return;
+        }
+        let project_id = self.active_composer_project_id().map(ProjectId);
+        self.send_bridge(BridgeCommand::McpList {
+            host_id: HostId(host_id_str),
+            project_id,
+            for_composer: true,
         });
     }
 
@@ -4557,6 +4619,7 @@ impl DesktopState {
                 name: name.clone(),
                 scope,
                 source: McpServerSource::Managed {},
+                pack: None,
                 transport,
                 enabled,
                 agent_allowlist: Vec::new(),
@@ -4694,6 +4757,7 @@ impl DesktopState {
             s.enabled = enabled;
         }
         if !self.live_mode {
+            self.composer.available_mcps = self.settings.mcp_servers.clone();
             return;
         }
         let host_id = self.settings_target_host_id();
@@ -4707,6 +4771,29 @@ impl DesktopState {
             },
             list_project_id: project_id,
         });
+    }
+
+    /// Group-aware toggle for deduplicated MCP rows: turning OFF disables every currently enabled
+    /// duplicate in the same-name group so the server never silently falls back to a secondary copy;
+    /// turning ON enables the primary entry.
+    pub fn toggle_mcp_group(&mut self, primary_id: &str, group_ids: &[String], enabled: bool) {
+        if enabled {
+            self.toggle_mcp_server(primary_id, true);
+            return;
+        }
+        let mut to_disable: Vec<String> = self
+            .settings
+            .mcp_servers
+            .iter()
+            .filter(|s| s.enabled && group_ids.iter().any(|gid| gid == &s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        if to_disable.is_empty() {
+            to_disable.push(primary_id.to_owned());
+        }
+        for id in to_disable {
+            self.toggle_mcp_server(&id, false);
+        }
     }
 
     pub fn delete_mcp_server(&mut self, id: &str) {
@@ -4942,6 +5029,7 @@ impl DesktopState {
                 description,
                 scope,
                 source,
+                pack: None,
                 enabled: true,
                 shadowed_by: None,
                 diagnostic: None,
@@ -4997,6 +5085,29 @@ impl DesktopState {
             },
             list_project_id: project_id,
         });
+    }
+
+    /// Group-aware toggle for deduplicated Skill rows: turning OFF disables every currently enabled
+    /// duplicate in the same-name group so the skill never silently falls back to a secondary copy;
+    /// turning ON enables the primary entry.
+    pub fn toggle_skill_group(&mut self, primary_id: &str, group_ids: &[String], enabled: bool) {
+        if enabled {
+            self.toggle_skill(primary_id, true);
+            return;
+        }
+        let mut to_disable: Vec<String> = self
+            .settings
+            .skills
+            .iter()
+            .filter(|s| s.enabled && group_ids.iter().any(|gid| gid == &s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        if to_disable.is_empty() {
+            to_disable.push(primary_id.to_owned());
+        }
+        for id in to_disable {
+            self.toggle_skill(&id, false);
+        }
     }
 
     pub fn delete_skill(&mut self, id: &str) {

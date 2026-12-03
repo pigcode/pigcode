@@ -5,18 +5,24 @@
 //! - Flat hairline rows with source badges, shadow/diagnostic indicators, view/edit, import, delete, and `Switch::flat()`.
 //! - Flat `SKILL.md` viewer/editor (metadata hairline rows + Edit/Markdown Preview + auxiliary files list).
 
+use std::collections::BTreeMap;
+
 use pigcode_protocol::{SkillScope, SkillSource, SkillSummary};
 use rune::{El, col, el, hairline, icon, row, text};
 use rune_kit::markdown::{Markdown, MarkdownStyle};
 use rune_kit::syntax::Highlighter;
 use rune_kit::{Switch, TextArea, TextInput};
 
+use crate::composer::{
+    deduplicate_skill_entries, effective_capability_pack, format_skill_display_body,
+    skill_source_badge,
+};
 use crate::state::{DesktopState, ProjectUiItem, SkillsFilter};
 use crate::ui::icons;
 use crate::ui::settings::{
-    build_inline_choice_pill, mount_settings_modal, pill_primary_btn, pill_secondary_btn,
-    quiet_badge, quiet_text_btn, section_header, settings_field_input, settings_flat_row,
-    settings_group_header,
+    build_inline_choice_pill, instant_interactive, mount_settings_modal, pill_primary_btn,
+    pill_secondary_btn, quiet_badge, quiet_text_btn, section_header, settings_field_input,
+    settings_flat_row, settings_group_header,
 };
 use crate::ui::settings_mcp::mount_project_picker_popover;
 use crate::ui::theme::PigcodeTheme;
@@ -110,7 +116,7 @@ pub fn build_skills_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         if !menu_open {
             proj_trigger = proj_trigger.hover(t.hover).press(t.selected);
         }
-        filter_row = filter_row.child(proj_trigger);
+        filter_row = filter_row.child(instant_interactive(proj_trigger));
 
         if menu_open {
             mount_project_picker_popover(
@@ -144,7 +150,7 @@ pub fn build_skills_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                     TextInput::new(&state.settings.skills_search_edit)
                         .plain()
                         .label("搜索 Skills")
-                        .placeholder("按名称、Slug 或描述搜索 Skills…")
+                        .placeholder("按名称、系列（Pack）、Slug 或描述搜索 Skills…")
                         .leading_icon(&icons::SEARCH)
                         .text_style(t.ty_caption)
                         .height(26.0)
@@ -193,42 +199,105 @@ pub fn build_skills_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             if query.is_empty() {
                 return true;
             }
+            let display_body = format_skill_display_body(sk).to_ascii_lowercase();
             sk.name.to_ascii_lowercase().contains(&query)
                 || sk.slug.to_ascii_lowercase().contains(&query)
                 || sk.description.to_ascii_lowercase().contains(&query)
+                || display_body.contains(&query)
+                || sk
+                    .pack
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(&query))
         })
         .collect();
+    let deduped = deduplicate_skill_entries(filtered);
 
-    let mut list_group = col()
-        .key("settings-skills-list")
-        .w_full()
-        .child(settings_group_header(
-            "已发现与托管的 Skills",
-            Some(
-                text(format!("{} 项", filtered.len()))
-                    .font(t.ty_small)
-                    .color(t.text_muted),
-            ),
-            t,
-        ));
+    let mut list_group = col().key("settings-skills-list").w_full().gap(16.0);
 
-    if filtered.is_empty() {
+    if deduped.is_empty() {
         let empty_msg = if state.settings.skills.is_empty() {
             "当前主机尚未发现 SKILL.md，点击右上角「+ 新建 Skill」或「导入目录」开始"
         } else {
             "没有匹配当前筛选或搜索条件的 Skill"
         };
-        list_group = list_group.child(
-            el().w_full()
-                .py(18.0)
-                .child(text(empty_msg).font(t.ty_caption).color(t.text_muted)),
-        );
+        list_group = list_group
+            .child(settings_group_header(
+                "已发现与托管的 Skills",
+                Some(text("0 项").font(t.ty_small).color(t.text_muted)),
+                t,
+            ))
+            .child(
+                el().w_full()
+                    .py(18.0)
+                    .child(text(empty_msg).font(t.ty_caption).color(t.text_muted)),
+            );
     } else {
-        for (idx, skill) in filtered.iter().enumerate() {
-            if idx > 0 {
-                list_group = list_group.child(hairline(t.hairline).w_full());
+        let mut pack_groups: BTreeMap<String, Vec<(&SkillSummary, Vec<&SkillSummary>)>> =
+            BTreeMap::new();
+        let mut standalone: Vec<(&SkillSummary, Vec<&SkillSummary>)> = Vec::new();
+        for (skill, dups) in deduped {
+            if let Some(pack) = effective_capability_pack(skill.pack.as_deref(), &skill.name) {
+                pack_groups
+                    .entry(pack.to_owned())
+                    .or_default()
+                    .push((skill, dups));
+            } else {
+                standalone.push((skill, dups));
             }
-            list_group = list_group.child(build_skill_row(skill, t));
+        }
+
+        if pack_groups.is_empty() {
+            let mut flat_col = col().w_full().child(settings_group_header(
+                "已发现与托管的 Skills",
+                Some(
+                    text(format!("{} 项", standalone.len()))
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
+                t,
+            ));
+            for (idx, (skill, dups)) in standalone.iter().enumerate() {
+                if idx > 0 {
+                    flat_col = flat_col.child(hairline(t.hairline).w_full());
+                }
+                flat_col = flat_col.child(build_skill_row(skill, dups, t));
+            }
+            list_group = list_group.child(flat_col);
+        } else {
+            for (pack_name, mut members) in pack_groups {
+                members.sort_by(|a, b| {
+                    a.0.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.0.name.to_ascii_lowercase())
+                });
+                let mut pack_col = col()
+                    .key(format!("settings-skills-pack-{pack_name}"))
+                    .w_full()
+                    .child(settings_group_header(
+                        format!("{pack_name} · {} 项", members.len()),
+                        None,
+                        t,
+                    ));
+                for (idx, (skill, dups)) in members.iter().enumerate() {
+                    if idx > 0 {
+                        pack_col = pack_col.child(hairline(t.hairline).w_full());
+                    }
+                    pack_col = pack_col.child(build_skill_row(skill, dups, t));
+                }
+                list_group = list_group.child(pack_col);
+            }
+            if !standalone.is_empty() {
+                let mut solo_col = col().key("settings-skills-pack-standalone").w_full().child(
+                    settings_group_header(format!("独立技能 · {} 项", standalone.len()), None, t),
+                );
+                for (idx, (skill, dups)) in standalone.iter().enumerate() {
+                    if idx > 0 {
+                        solo_col = solo_col.child(hairline(t.hairline).w_full());
+                    }
+                    solo_col = solo_col.child(build_skill_row(skill, dups, t));
+                }
+                list_group = list_group.child(solo_col);
+            }
         }
     }
 
@@ -238,7 +307,7 @@ pub fn build_skills_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .gap(18.0)
         .child(section_header(
             "Skills",
-            "开放 SKILL.md 标准，对话中输入 $ 快速调用；支持 5 级多目录扫描与无污染启停",
+            "开放 SKILL.md 标准，对话中输入 /、$ 或 ¥ 快速调用；支持多目录扫描、自动去重与系列分组",
             Some(header_actions),
             t,
         ))
@@ -259,23 +328,37 @@ pub fn build_skills_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
     page.child(list_group)
 }
 
-fn build_skill_row(skill: &SkillSummary, t: &PigcodeTheme) -> El {
+fn build_skill_row(skill: &SkillSummary, duplicates: &[&SkillSummary], t: &PigcodeTheme) -> El {
     let id = skill.id.clone();
     let source_label = skill_source_full_label(&skill.source);
+    let display_body = format_skill_display_body(skill);
+    let title_color = if skill.enabled && skill.shadowed_by.is_none() {
+        t.text_primary
+    } else {
+        t.text_muted
+    };
 
     let mut title_line = row()
         .gap(6.0)
         .center_y()
         .flex_wrap()
-        .child(text(skill.name.clone()).font(t.ty_ui_medium).color(
-            if skill.enabled && skill.shadowed_by.is_none() {
-                t.text_primary
-            } else {
-                t.text_muted
-            },
-        ))
+        .child(
+            row()
+                .gap(0.0)
+                .center_y()
+                .child(text("skill:").font(t.ty_ui).color(t.text_muted))
+                .child(text(display_body).font(t.ty_ui_medium).color(title_color)),
+        )
         .child(quiet_badge(source_label, t.text_secondary, t));
 
+    if !duplicates.is_empty() {
+        let dup_badge = if duplicates.len() == 1 {
+            format!("另见于 {}", skill_source_badge(&duplicates[0].source))
+        } else {
+            format!("另见于 {} 处", duplicates.len())
+        };
+        title_line = title_line.child(quiet_badge(dup_badge, t.text_muted, t));
+    }
     if skill.file_count > 1 {
         title_line = title_line.child(quiet_badge(
             format!("{} 个文件", skill.file_count),
@@ -353,6 +436,11 @@ fn build_skill_row(skill: &SkillSummary, t: &PigcodeTheme) -> El {
     }
 
     let toggle_id = id.clone();
+    let mut group_ids = Vec::with_capacity(1 + duplicates.len());
+    group_ids.push(skill.id.clone());
+    for dup in duplicates {
+        group_ids.push(dup.id.clone());
+    }
     let next_enabled = !skill.enabled;
     controls = controls.child(
         Switch::new(skill.enabled)
@@ -360,9 +448,10 @@ fn build_skill_row(skill: &SkillSummary, t: &PigcodeTheme) -> El {
             .label(format!("启用 Skill {}", skill.name))
             .hide_label()
             .on_toggle(move |s: &mut DesktopState| {
-                s.toggle_skill(&toggle_id, next_enabled);
+                s.toggle_skill_group(&toggle_id, &group_ids, next_enabled);
             })
-            .build(&t.kit),
+            .build(&t.kit)
+            .key(format!("skill-toggle-{}", skill.id)),
     );
 
     row()
@@ -537,7 +626,7 @@ fn build_skill_editor_view(
                 if !active {
                     pill = pill.hover(t.hover);
                 }
-                pills = pills.child(pill);
+                pills = pills.child(instant_interactive(pill));
             }
             meta_group = meta_group.child(row().w_full().pb(8.0).justify_end().child(pills));
         }
@@ -797,7 +886,7 @@ fn mount_skill_import_modal(
             if !active {
                 pill = pill.hover(t.hover);
             }
-            pills = pills.child(pill);
+            pills = pills.child(instant_interactive(pill));
         }
         form = form.child(row().w_full().pb(6.0).justify_end().child(pills));
     }

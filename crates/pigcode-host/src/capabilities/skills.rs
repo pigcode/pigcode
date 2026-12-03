@@ -112,6 +112,8 @@ pub struct SkillScanRoots {
     pub codex_skills_dir: Option<PathBuf>,
     /// OpenCode user skills dir (`${XDG_CONFIG_HOME}/opencode/skills` or `~/.config/opencode/skills`).
     pub opencode_skills_dir: Option<PathBuf>,
+    /// Cursor user skills dir (`~/.cursor/skills`).
+    pub cursor_skills_dir: Option<PathBuf>,
     /// Universal cross-tool user skills dir (`~/.agents/skills`).
     pub universal_agents_skills_dir: Option<PathBuf>,
 }
@@ -142,6 +144,8 @@ impl SkillScanRoots {
                     .map(|h| h.join(".config").join("opencode").join("skills"))
             });
 
+        let cursor_skills_dir = home.as_ref().map(|h| h.join(".cursor").join("skills"));
+
         let universal_agents_skills_dir = home.as_ref().map(|h| h.join(".agents").join("skills"));
 
         Self {
@@ -149,6 +153,7 @@ impl SkillScanRoots {
             claude_skills_dir,
             codex_skills_dir,
             opencode_skills_dir,
+            cursor_skills_dir,
             universal_agents_skills_dir,
         }
     }
@@ -206,6 +211,7 @@ enum ExternalSkillCli {
     ClaudePlugin,
     Codex,
     OpenCode,
+    Cursor,
 }
 
 impl ExternalSkillCli {
@@ -215,6 +221,7 @@ impl ExternalSkillCli {
             Self::ClaudePlugin => "claude-plugin",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
+            Self::Cursor => "cursor",
         }
     }
 }
@@ -238,6 +245,7 @@ impl SkillTier {
             Self::ExternalUser(ExternalSkillCli::ClaudePlugin) => 31,
             Self::ExternalUser(ExternalSkillCli::Codex) => 32,
             Self::ExternalUser(ExternalSkillCli::OpenCode) => 33,
+            Self::ExternalUser(ExternalSkillCli::Cursor) => 34,
             Self::UniversalUser => 40,
         }
     }
@@ -265,6 +273,7 @@ struct DiscoveredSkillRecord {
     body: Option<String>,
     diagnostic: Option<String>,
     tier: SkillTier,
+    pack: Option<String>,
     project_id: Option<ProjectId>,
     root_dir: PathBuf,
     skill_dir: PathBuf,
@@ -312,6 +321,7 @@ impl DiscoveredSkillRecord {
             description: self.description.clone(),
             scope: self.scope(),
             source: self.source(redact_paths),
+            pack: self.pack.clone(),
             enabled: self.enabled,
             shadowed_by: self.shadowed_by.clone(),
             diagnostic: self.diagnostic.clone(),
@@ -1134,6 +1144,7 @@ impl SkillsManager {
     ) -> Vec<DiscoveredSkillRecord> {
         let mut records = Vec::new();
         let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+        let mut seen_skill_dirs: HashSet<PathBuf> = HashSet::new();
 
         // Tier 1: Project `<projectRoot>/.agents/skills/`
         if let (Some(pid), Some(root)) = (project_id, project_root) {
@@ -1143,8 +1154,10 @@ impl SkillsManager {
                 SkillTier::ProjectAgents,
                 Some(pid),
                 &format!("project-agents:{}:", pid.0),
+                None,
                 state,
                 &mut seen_roots,
+                &mut seen_skill_dirs,
                 &mut records,
             );
 
@@ -1155,8 +1168,10 @@ impl SkillsManager {
                 SkillTier::ProjectClaude,
                 Some(pid),
                 &format!("project-claude:{}:", pid.0),
+                None,
                 state,
                 &mut seen_roots,
+                &mut seen_skill_dirs,
                 &mut records,
             );
         }
@@ -1168,35 +1183,48 @@ impl SkillsManager {
             SkillTier::ManagedGlobal,
             None,
             "managed-global:",
+            None,
             state,
             &mut seen_roots,
+            &mut seen_skill_dirs,
             &mut records,
         );
 
-        // Tier 4: User External Agent native dirs (Claude -> Claude Plugins -> Codex -> OpenCode)
+        // Tier 4: User External Agent native dirs (Claude -> Claude Plugins -> Codex -> OpenCode -> Cursor)
         if let Some(dir) = self.inner.scan_roots.claude_skills_dir.as_deref() {
             scan_skills_root(
                 dir,
                 SkillTier::ExternalUser(ExternalSkillCli::Claude),
                 None,
                 "external:claude:",
+                None,
                 state,
                 &mut seen_roots,
+                &mut seen_skill_dirs,
                 &mut records,
             );
         }
         if let Some(claude_dir) = self.inner.scan_roots.claude_config_dir.as_deref() {
-            for (plugin_slug, install_path) in discover_enabled_claude_plugins(claude_dir) {
-                let plugin_skills_dir = install_path.join("skills");
-                scan_skills_root(
-                    &plugin_skills_dir,
-                    SkillTier::ExternalUser(ExternalSkillCli::ClaudePlugin),
-                    None,
-                    &format!("external:claude-plugin:{plugin_slug}:"),
-                    state,
-                    &mut seen_roots,
-                    &mut records,
-                );
+            for (plugin_slug, display_pack_name, install_path) in
+                discover_enabled_claude_plugins(claude_dir)
+            {
+                let id_prefix = format!("external:claude-plugin:{plugin_slug}:");
+                for plugin_skills_dir in [
+                    install_path.join("skills"),
+                    install_path.join(".claude").join("skills"),
+                ] {
+                    scan_skills_root(
+                        &plugin_skills_dir,
+                        SkillTier::ExternalUser(ExternalSkillCli::ClaudePlugin),
+                        None,
+                        &id_prefix,
+                        Some(display_pack_name.as_str()),
+                        state,
+                        &mut seen_roots,
+                        &mut seen_skill_dirs,
+                        &mut records,
+                    );
+                }
             }
         }
         if let Some(dir) = self.inner.scan_roots.codex_skills_dir.as_deref() {
@@ -1205,8 +1233,10 @@ impl SkillsManager {
                 SkillTier::ExternalUser(ExternalSkillCli::Codex),
                 None,
                 "external:codex:",
+                None,
                 state,
                 &mut seen_roots,
+                &mut seen_skill_dirs,
                 &mut records,
             );
         }
@@ -1216,8 +1246,23 @@ impl SkillsManager {
                 SkillTier::ExternalUser(ExternalSkillCli::OpenCode),
                 None,
                 "external:opencode:",
+                None,
                 state,
                 &mut seen_roots,
+                &mut seen_skill_dirs,
+                &mut records,
+            );
+        }
+        if let Some(dir) = self.inner.scan_roots.cursor_skills_dir.as_deref() {
+            scan_skills_root(
+                dir,
+                SkillTier::ExternalUser(ExternalSkillCli::Cursor),
+                None,
+                "external:cursor:",
+                None,
+                state,
+                &mut seen_roots,
+                &mut seen_skill_dirs,
                 &mut records,
             );
         }
@@ -1229,8 +1274,10 @@ impl SkillsManager {
                 SkillTier::UniversalUser,
                 None,
                 "universal:",
+                None,
                 state,
                 &mut seen_roots,
+                &mut seen_skill_dirs,
                 &mut records,
             );
         }
@@ -1359,8 +1406,11 @@ fn escape_xml_attr(input: &str) -> String {
 ///
 /// Includes a plugin when `enabledPlugins` is absent or `enabledPlugins[key] == true`; skips it
 /// when `enabledPlugins[key]` is explicitly `false`. Returns deterministically sorted
-/// `(sanitized_plugin_slug, install_path)` pairs for existing plugin directories.
-pub(super) fn discover_enabled_claude_plugins(claude_config_dir: &Path) -> Vec<(String, PathBuf)> {
+/// `(sanitized_plugin_slug, display_pack_name, install_path)` tuples for existing plugin
+/// directories, where `display_pack_name` is the clean plugin name before `@`.
+pub(super) fn discover_enabled_claude_plugins(
+    claude_config_dir: &Path,
+) -> Vec<(String, String, PathBuf)> {
     let installed_path = claude_config_dir
         .join("plugins")
         .join("installed_plugins.json");
@@ -1439,11 +1489,24 @@ pub(super) fn discover_enabled_claude_plugins(claude_config_dir: &Path) -> Vec<(
             slug = format!("{slug}-{}", &suffix[..6]);
             seen_slugs.insert(slug.clone());
         }
+        let display_pack_name = claude_plugin_display_pack_name(plugin_key);
 
-        results.push((slug, install_path));
+        results.push((slug, display_pack_name, install_path));
     }
 
     results
+}
+
+fn claude_plugin_display_pack_name(plugin_key: &str) -> String {
+    let trimmed = plugin_key.trim();
+    let before_at = trimmed
+        .split_once('@')
+        .map_or(trimmed, |(name, _)| name.trim());
+    if before_at.is_empty() {
+        sanitize_claude_plugin_id(plugin_key)
+    } else {
+        before_at.to_owned()
+    }
 }
 
 fn select_claude_plugin_install_path(entry_val: &Value) -> Option<PathBuf> {
@@ -1517,13 +1580,16 @@ fn sanitize_claude_plugin_id(raw: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_skills_root(
     root_dir: &Path,
     tier: SkillTier,
     project_id: Option<&ProjectId>,
     id_prefix: &str,
+    plugin_pack: Option<&str>,
     state: &StoredSkillsState,
     seen_roots: &mut HashSet<PathBuf>,
+    seen_skill_dirs: &mut HashSet<PathBuf>,
     out_records: &mut Vec<DiscoveredSkillRecord>,
 ) {
     if !root_dir.exists() {
@@ -1548,8 +1614,10 @@ fn scan_skills_root(
         tier,
         project_id,
         id_prefix,
+        plugin_pack,
         state,
         &mut visited_dirs,
+        seen_skill_dirs,
         out_records,
     );
 }
@@ -1564,8 +1632,10 @@ fn scan_skills_dir_recursive(
     tier: SkillTier,
     project_id: Option<&ProjectId>,
     id_prefix: &str,
+    plugin_pack: Option<&str>,
     state: &StoredSkillsState,
     visited_dirs: &mut HashSet<PathBuf>,
+    seen_skill_dirs: &mut HashSet<PathBuf>,
     out_records: &mut Vec<DiscoveredSkillRecord>,
 ) {
     if depth >= MAX_SKILL_SCAN_DEPTH {
@@ -1677,6 +1747,12 @@ fn scan_skills_dir_recursive(
                 continue;
             }
 
+            // Cross-tier physical directory deduplication: keep only the highest-precedence entry
+            // when multiple roots or symlinks resolve to the same canonical skill directory.
+            if !seen_skill_dirs.insert(canon_child.clone()) {
+                continue;
+            }
+
             let record = load_discovered_skill_record(
                 &effective_root,
                 &canon_child,
@@ -1687,8 +1763,12 @@ fn scan_skills_dir_recursive(
                 tier,
                 project_id,
                 id_prefix,
+                plugin_pack,
                 state,
             );
+            if out_records.iter().any(|existing| existing.id == record.id) {
+                continue;
+            }
             out_records.push(record);
             continue;
         }
@@ -1702,10 +1782,34 @@ fn scan_skills_dir_recursive(
             tier,
             project_id,
             id_prefix,
+            plugin_pack,
             state,
             visited_dirs,
+            seen_skill_dirs,
             out_records,
         );
+    }
+}
+
+fn derive_skill_pack(tier: SkillTier, plugin_pack: Option<&str>, rel_slug: &str) -> Option<String> {
+    match tier {
+        SkillTier::ExternalUser(ExternalSkillCli::ClaudePlugin) => plugin_pack
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        SkillTier::ExternalUser(cli) => Some(cli.as_str().to_owned()),
+        SkillTier::ManagedGlobal
+        | SkillTier::ProjectAgents
+        | SkillTier::ProjectClaude
+        | SkillTier::UniversalUser => {
+            let (first, _rest) = rel_slug.split_once('/')?;
+            let trimmed = first.trim();
+            if trimmed.is_empty() || trimmed.starts_with('.') {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
     }
 }
 
@@ -1720,10 +1824,12 @@ fn load_discovered_skill_record(
     tier: SkillTier,
     project_id: Option<&ProjectId>,
     id_prefix: &str,
+    plugin_pack: Option<&str>,
     state: &StoredSkillsState,
 ) -> DiscoveredSkillRecord {
     let id = format!("{id_prefix}{rel_slug}");
     let enabled = !state.disabled.contains(&id);
+    let pack = derive_skill_pack(tier, plugin_pack, rel_slug);
 
     let (aux_files, aux_diagnostic) = enumerate_auxiliary_files(canon_skill_dir);
     let file_count = u32::try_from(aux_files.len().saturating_add(1)).unwrap_or(u32::MAX);
@@ -1779,6 +1885,7 @@ fn load_discovered_skill_record(
         body,
         diagnostic,
         tier,
+        pack,
         project_id: project_id.cloned(),
         root_dir: canon_root.to_path_buf(),
         skill_dir: canon_skill_dir.to_path_buf(),
@@ -3701,6 +3808,7 @@ metadata:
                 claude_skills_dir: Some(claude_user.clone()),
                 codex_skills_dir: Some(codex_user.clone()),
                 opencode_skills_dir: Some(opencode_user.clone()),
+                cursor_skills_dir: None,
                 universal_agents_skills_dir: Some(universal_user.clone()),
             },
         );
@@ -4681,6 +4789,11 @@ Body text.
         let ids: Vec<&str> = listed.skills.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["external:codex:.system/skill-creator"]);
         assert_eq!(listed.skills[0].name, "skill-creator");
+        assert_eq!(
+            listed.skills[0].pack.as_deref(),
+            Some("codex"),
+            "Codex .system skill must have pack `codex`, not `.system`"
+        );
 
         let detail = mgr
             .read("external:codex:.system/skill-creator", None, None)
@@ -4945,5 +5058,211 @@ Body text.
             "deleting a top-level symlink pointing outside project root must be refused"
         );
         assert!(proj_linked_target.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn skill_pack_metadata_covers_plugins_dot_claude_skills_cursor_and_nested_roots() {
+        let dir = TempDir::new().expect("tempdir");
+        let profile = dir.path().join("profile");
+        let project_root = dir.path().join("repo");
+        let claude_dir = dir.path().join("claude-config");
+        let claude_skills = claude_dir.join("skills");
+        let cursor_skills = dir.path().join("cursor-skills");
+        let universal_skills = dir.path().join("universal-skills");
+        let plugins_dir = claude_dir.join("plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+
+        // Plugin 1: `<installPath>/skills/` with `@` marketplace suffix.
+        let plugin_matt = dir.path().join("plugin-mattpocock");
+        write_skill(
+            &plugin_matt.join("skills"),
+            "tdd",
+            "---\nname: tdd\ndescription: Matt TDD\n---\nTDD",
+        );
+
+        // Plugin 2: `<installPath>/.claude/skills/` layout (e.g. `ui-ux-pro-max`).
+        let plugin_uiux = dir.path().join("plugin-uiux");
+        write_skill(
+            &plugin_uiux.join(".claude/skills"),
+            "design-system",
+            "---\nname: design-system\ndescription: UI/UX Pro Max\n---\nUI/UX",
+        );
+
+        fs::write(
+            plugins_dir.join("installed_plugins.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "mattpocock-skills@claude-plugins-official": [
+                        { "scope": "user", "installPath": plugin_matt.to_string_lossy() }
+                    ],
+                    "ui-ux-pro-max@community-hub": [
+                        { "scope": "user", "installPath": plugin_uiux.to_string_lossy() }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // External standalone Claude & Cursor.
+        write_skill(
+            &claude_skills,
+            "claude-helper",
+            "---\nname: claude-helper\ndescription: Standalone Claude\n---\nClaude",
+        );
+        write_skill(
+            &cursor_skills,
+            "cursor-helper",
+            "---\nname: cursor-helper\ndescription: Standalone Cursor\n---\nCursor",
+        );
+
+        // ProjectAgents flat vs nested pack.
+        write_skill(
+            &project_root.join(".agents/skills"),
+            "proj-flat",
+            "---\nname: proj-flat\ndescription: Flat project skill\n---\nFlat",
+        );
+        write_skill(
+            &project_root.join(".agents/skills/team-kit"),
+            "proj-nested",
+            "---\nname: proj-nested\ndescription: Nested project skill\n---\nNested",
+        );
+
+        // UniversalUser flat vs nested pack.
+        write_skill(
+            &universal_skills,
+            "univ-flat",
+            "---\nname: univ-flat\ndescription: Flat universal skill\n---\nFlat",
+        );
+        write_skill(
+            &universal_skills.join("my-pack"),
+            "univ-nested",
+            "---\nname: univ-nested\ndescription: Nested universal skill\n---\nNested",
+        );
+
+        let mgr = test_manager(
+            &profile,
+            SkillScanRoots {
+                claude_config_dir: Some(claude_dir),
+                claude_skills_dir: Some(claude_skills),
+                cursor_skills_dir: Some(cursor_skills),
+                universal_agents_skills_dir: Some(universal_skills),
+                ..SkillScanRoots::default()
+            },
+        );
+        // ManagedGlobal flat vs nested pack.
+        write_skill(
+            &mgr.global_skills_dir(),
+            "global-flat",
+            "---\nname: global-flat\ndescription: Flat global\n---\nFlat",
+        );
+        write_skill(
+            &mgr.global_skills_dir().join("custom-series"),
+            "global-nested",
+            "---\nname: global-nested\ndescription: Nested global\n---\nNested",
+        );
+
+        let pid = ProjectId("proj_pack".into());
+        let listed = mgr
+            .list(Some(&pid), Some(&project_root), false)
+            .expect("list");
+        let pack_of = |id: &str| {
+            listed
+                .skills
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap_or_else(|| panic!("missing skill {id}"))
+                .pack
+                .clone()
+        };
+
+        assert_eq!(
+            pack_of("external:claude-plugin:mattpocock-skills-claude-plugins-official:tdd")
+                .as_deref(),
+            Some("mattpocock-skills")
+        );
+        assert_eq!(
+            pack_of("external:claude-plugin:ui-ux-pro-max-community-hub:design-system").as_deref(),
+            Some("ui-ux-pro-max")
+        );
+        assert_eq!(
+            pack_of("external:claude:claude-helper").as_deref(),
+            Some("claude")
+        );
+        let cursor_skill = listed
+            .skills
+            .iter()
+            .find(|s| s.id == "external:cursor:cursor-helper")
+            .expect("cursor skill must be discovered");
+        assert!(matches!(
+            &cursor_skill.source,
+            SkillSource::ExternalUser { cli, path: Some(_) } if cli == "cursor"
+        ));
+        assert_eq!(cursor_skill.pack.as_deref(), Some("cursor"));
+
+        assert_eq!(pack_of("project-agents:proj_pack:proj-flat"), None);
+        assert_eq!(
+            pack_of("project-agents:proj_pack:team-kit/proj-nested").as_deref(),
+            Some("team-kit")
+        );
+        assert_eq!(pack_of("managed-global:global-flat"), None);
+        assert_eq!(
+            pack_of("managed-global:custom-series/global-nested").as_deref(),
+            Some("custom-series")
+        );
+        assert_eq!(pack_of("universal:univ-flat"), None);
+        assert_eq!(
+            pack_of("universal:my-pack/univ-nested").as_deref(),
+            Some("my-pack")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_root_symlinks_to_same_physical_skill_dir_deduplicate_by_precedence() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().expect("tempdir");
+        let profile = dir.path().join("profile");
+        let claude_skills = dir.path().join("claude-skills");
+        let cursor_skills = dir.path().join("cursor-skills");
+        let universal_skills = dir.path().join("universal-skills");
+        fs::create_dir_all(&claude_skills).unwrap();
+        fs::create_dir_all(&cursor_skills).unwrap();
+        fs::create_dir_all(&universal_skills).unwrap();
+
+        // Single physical skill directory referenced by 3 different tiers via symlink + direct dir.
+        let physical_skill = universal_skills.join("brainstorming");
+        write_skill(
+            &universal_skills,
+            "brainstorming",
+            "---\nname: brainstorming\ndescription: Single physical skill\n---\nBody",
+        );
+        symlink(&physical_skill, claude_skills.join("brainstorming")).unwrap();
+        symlink(&physical_skill, cursor_skills.join("brainstorming-alias")).unwrap();
+
+        let mgr = test_manager(
+            &profile,
+            SkillScanRoots {
+                claude_skills_dir: Some(claude_skills),
+                cursor_skills_dir: Some(cursor_skills),
+                universal_agents_skills_dir: Some(universal_skills),
+                ..SkillScanRoots::default()
+            },
+        );
+
+        let listed = mgr.list(None, None, false).expect("list");
+        assert_eq!(
+            listed.skills.len(),
+            1,
+            "identical physical skill directory across roots must emit only one record, got: {:?}",
+            listed.skills.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            listed.skills[0].id, "external:claude:brainstorming",
+            "highest-precedence tier (Claude) must win physical-dir dedup"
+        );
+        assert_eq!(listed.skills[0].pack.as_deref(), Some("claude"));
     }
 }

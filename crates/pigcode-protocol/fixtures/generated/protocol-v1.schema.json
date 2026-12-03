@@ -2064,6 +2064,13 @@
         "name": {
           "type": "string"
         },
+        "pack": {
+          "description": "Optional capability pack / series identifier (e.g. `mattpocock-skills`, `oh-my-claudecode`,\n`codex`, `claude`) used for hierarchical grouping and T3-style `skill:<pack>:<name>` /\n`mcp:<pack>:<name>` display.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "scope": {
           "$ref": "#/$defs/McpServerScope"
         },
@@ -4434,6 +4441,13 @@
         },
         "name": {
           "type": "string"
+        },
+        "pack": {
+          "description": "Optional capability pack / series identifier (e.g. `mattpocock-skills`, `oh-my-claudecode`,\n`codex`, `claude`) used for hierarchical grouping and T3-style `skill:<pack>:<name>` /\n`mcp:<pack>:<name>` display.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "scope": {
           "$ref": "#/$defs/SkillScope"

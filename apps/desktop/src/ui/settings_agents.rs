@@ -11,8 +11,8 @@ use rune_kit::{Placement, Switch, TextInput, popover, scrim};
 use crate::state::{DesktopState, SecretKvRow};
 use crate::ui::icons;
 use crate::ui::settings::{
-    mount_settings_modal, pill_primary_btn, pill_secondary_btn, quiet_badge, quiet_text_btn,
-    section_header, settings_field_input, settings_flat_row, settings_group_header,
+    instant_interactive, mount_settings_modal, pill_primary_btn, pill_secondary_btn, quiet_badge,
+    quiet_text_btn, section_header, settings_field_input, settings_flat_row, settings_group_header,
     status_dot_label,
 };
 use crate::ui::theme::PigcodeTheme;
@@ -65,7 +65,7 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             .padding(6.0)
             .gap(2.0);
         for &(preset_id, display_name) in ACP_PRESETS {
-            menu_col = menu_col.child(
+            menu_col = menu_col.child(instant_interactive(
                 row()
                     .key(format!("add-acp-preset-{preset_id}"))
                     .role("button")
@@ -94,7 +94,7 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                             .color(t.text_primary)
                             .grow(1.0),
                     ),
-            );
+            ));
         }
         layer.push(scrim("settings-add-agent-scrim", |s: &mut DesktopState| {
             s.settings.add_agent_menu_open = false;
@@ -308,7 +308,7 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             if !selected {
                 row_el = row_el.hover(t.hover);
             }
-            list_col = list_col.child(row_el);
+            list_col = list_col.child(instant_interactive(row_el));
 
             if let Some(p) = probe {
                 list_col = list_col.child(build_probe_result_strip(&agent.id, p, false, t));
@@ -448,7 +448,7 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 if !m.is_default {
                     m_row = m_row.hover(t.hover);
                 }
-                models_list = models_list.child(m_row);
+                models_list = models_list.child(instant_interactive(m_row));
             }
         }
 
@@ -1040,6 +1040,7 @@ fn build_custom_acp_env_row(idx: usize, kv: &SecretKvRow, t: &PigcodeTheme) -> E
     if !kv.is_secret {
         secret_pill = secret_pill.hover(t.hover);
     }
+    secret_pill = instant_interactive(secret_pill);
 
     let mut r = row()
         .key(format!("custom-acp-env-row-{row_id}"))
@@ -1076,7 +1077,7 @@ fn build_custom_acp_env_row(idx: usize, kv: &SecretKvRow, t: &PigcodeTheme) -> E
         ));
     }
 
-    r.child(
+    r.child(instant_interactive(
         el().key(format!("custom-acp-env-del-{row_id}"))
             .role("button")
             .label("移除环境变量")
@@ -1087,7 +1088,7 @@ fn build_custom_acp_env_row(idx: usize, kv: &SecretKvRow, t: &PigcodeTheme) -> E
             .hover(t.hover)
             .on_press(move |s: &mut DesktopState| s.remove_custom_acp_env_row(row_id))
             .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
-    )
+    ))
 }
 
 fn build_probe_result_strip(
@@ -1139,7 +1140,7 @@ fn build_probe_result_strip(
             for method in &probe.auth_methods {
                 let mid = method.id.clone();
                 if interactive_auth {
-                    auth_row = auth_row.child(
+                    auth_row = auth_row.child(instant_interactive(
                         el().key(format!("probe-auth-{id}-{}", method.id))
                             .role("button")
                             .cursor(t.interactive_cursor())
@@ -1156,7 +1157,7 @@ fn build_probe_result_strip(
                                     .font(t.ty_small)
                                     .color(t.text_primary),
                             ),
-                    );
+                    ));
                 } else {
                     auth_row = auth_row.child(quiet_badge(
                         format!("{} ({})", method.name, method.id),

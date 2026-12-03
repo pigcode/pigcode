@@ -1421,6 +1421,7 @@ final class McpServerEntry {
     required this.id,
     this.lastProbe,
     required this.name,
+    this.pack,
     required this.scope,
     this.shadowedBy,
     required this.source,
@@ -1434,6 +1435,7 @@ final class McpServerEntry {
       id: readJsonString(json, 'id'),
       lastProbe: readOptionalJsonModel(json, 'lastProbe', McpProbeSummary.fromJson),
       name: readJsonString(json, 'name'),
+      pack: readOptionalJsonString(json, 'pack'),
       scope: McpServerScope.fromJson(readJsonObject(json, 'scope')),
       shadowedBy: readOptionalJsonString(json, 'shadowedBy'),
       source: McpServerSource.fromJson(readJsonObject(json, 'source')),
@@ -1446,6 +1448,7 @@ final class McpServerEntry {
   final String id;
   final McpProbeSummary? lastProbe;
   final String name;
+  final String? pack;
   final McpServerScope scope;
   final String? shadowedBy;
   final McpServerSource source;
@@ -1457,6 +1460,7 @@ final class McpServerEntry {
         'id': id,
         if (lastProbe case final value?) 'lastProbe': value.toJson(),
         'name': name,
+        if (pack != null) 'pack': pack,
         'scope': scope.toJson(),
         if (shadowedBy != null) 'shadowedBy': shadowedBy,
         'source': source.toJson(),
@@ -1472,6 +1476,7 @@ final class McpServerEntry {
           id == other.id &&
           lastProbe == other.lastProbe &&
           name == other.name &&
+          pack == other.pack &&
           scope == other.scope &&
           shadowedBy == other.shadowedBy &&
           source == other.source &&
@@ -1484,6 +1489,7 @@ final class McpServerEntry {
         id.hashCode,
         lastProbe.hashCode,
         name.hashCode,
+        pack.hashCode,
         scope.hashCode,
         shadowedBy.hashCode,
         source.hashCode,
@@ -1491,7 +1497,7 @@ final class McpServerEntry {
       );
 
   @override
-  String toString() => 'McpServerEntry(agentAllowlist: $agentAllowlist, enabled: $enabled, id: $id, lastProbe: $lastProbe, name: $name, scope: $scope, shadowedBy: $shadowedBy, source: $source, transport: $transport)';
+  String toString() => 'McpServerEntry(agentAllowlist: $agentAllowlist, enabled: $enabled, id: $id, lastProbe: $lastProbe, name: $name, pack: $pack, scope: $scope, shadowedBy: $shadowedBy, source: $source, transport: $transport)';
 }
 
 /// Single MCP tool metadata discovered during `mcp.probe`.
@@ -2046,6 +2052,7 @@ final class SkillSummary {
     required this.fileCount,
     required this.id,
     required this.name,
+    this.pack,
     required this.scope,
     this.shadowedBy,
     required this.slug,
@@ -2061,6 +2068,7 @@ final class SkillSummary {
       fileCount: readJsonInt(json, 'fileCount'),
       id: readJsonString(json, 'id'),
       name: readJsonString(json, 'name'),
+      pack: readOptionalJsonString(json, 'pack'),
       scope: SkillScope.fromJson(readJsonObject(json, 'scope')),
       shadowedBy: readOptionalJsonString(json, 'shadowedBy'),
       slug: readJsonString(json, 'slug'),
@@ -2075,6 +2083,7 @@ final class SkillSummary {
   final int fileCount;
   final String id;
   final String name;
+  final String? pack;
   final SkillScope scope;
   final String? shadowedBy;
   final String slug;
@@ -2088,6 +2097,7 @@ final class SkillSummary {
         'fileCount': fileCount,
         'id': id,
         'name': name,
+        if (pack != null) 'pack': pack,
         'scope': scope.toJson(),
         if (shadowedBy != null) 'shadowedBy': shadowedBy,
         'slug': slug,
@@ -2105,6 +2115,7 @@ final class SkillSummary {
           fileCount == other.fileCount &&
           id == other.id &&
           name == other.name &&
+          pack == other.pack &&
           scope == other.scope &&
           shadowedBy == other.shadowedBy &&
           slug == other.slug &&
@@ -2119,6 +2130,7 @@ final class SkillSummary {
         fileCount.hashCode,
         id.hashCode,
         name.hashCode,
+        pack.hashCode,
         scope.hashCode,
         shadowedBy.hashCode,
         slug.hashCode,
@@ -2126,7 +2138,7 @@ final class SkillSummary {
       );
 
   @override
-  String toString() => 'SkillSummary(description: $description, diagnostic: $diagnostic, editable: $editable, enabled: $enabled, fileCount: $fileCount, id: $id, name: $name, scope: $scope, shadowedBy: $shadowedBy, slug: $slug, source: $source)';
+  String toString() => 'SkillSummary(description: $description, diagnostic: $diagnostic, editable: $editable, enabled: $enabled, fileCount: $fileCount, id: $id, name: $name, pack: $pack, scope: $scope, shadowedBy: $shadowedBy, slug: $slug, source: $source)';
 }
 
 /// Append-only thread timeline event paginated strictly by monotonic `seq`.

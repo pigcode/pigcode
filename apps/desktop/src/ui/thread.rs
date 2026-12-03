@@ -15,7 +15,7 @@ use rune::{
     Anim, Color, Cursor, Drag, El, FileDialogOptions, Icon, Phase, ScrollSpec, Spring, SurfaceFit,
     Transition, Tx, col, el, hairline, icon, row, text,
 };
-use rune_kit::{Placement, PopupItem, PopupList, Switch, TextArea, TextInput, popover, scrim};
+use rune_kit::{Placement, Switch, TextArea, TextInput, popover, scrim};
 
 use crate::state::{
     ApprovalDecision, DesktopState, HomeView, SCHEDULE_PRESETS, ScheduledTask, SplitterId,
@@ -331,7 +331,7 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
     let editor = TextArea::new(&state.composer.edit)
         .plain()
         .label("新会话输入框")
-        .placeholder("想做什么？输入 @ 引用文件，/ 触发快捷命令，$ 调用 Skill")
+        .placeholder("想做什么？输入 @ 引用文件，/ 触发命令或技能，$ / ¥ 调用 Skill 与 MCP")
         .auto_grow(2, 6)
         .width(None)
         .on_edit(|s: &mut DesktopState| &mut s.composer.edit)
@@ -2702,7 +2702,7 @@ fn build_composer_drop_hint(t: &PigcodeTheme) -> El {
 }
 
 fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
-    if state.composer.pending_skills.is_empty() {
+    if state.composer.pending_skills.is_empty() && state.composer.pending_mcps.is_empty() {
         return None;
     }
     let cursor = t.interactive_cursor();
@@ -2718,6 +2718,7 @@ fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option
     for skill in &state.composer.pending_skills {
         let skill_id_open = skill.id.clone();
         let skill_id_remove = skill.id.clone();
+        let display_body = state.composer.skill_chip_display_body(skill);
         let tooltip = state
             .composer
             .available_skills
@@ -2725,20 +2726,22 @@ fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option
             .find(|s| s.id == skill.id)
             .map(|s| s.description.clone())
             .filter(|d| !d.trim().is_empty())
-            .unwrap_or_else(|| format!("点击查看 Skill「{}」", skill.name));
+            .unwrap_or_else(|| format!("点击查看 Skill「{display_body}」"));
 
         let remove_btn = el()
             .key(format!("composer-skill-remove-{}", skill.id))
             .role("button")
-            .label(format!("移除 Skill {}", skill.name))
+            .label(format!("移除 Skill {display_body}"))
             .help("移除 Skill")
             .help_above()
             .size(16.0, 16.0)
             .radius(8.0)
             .center()
             .cursor(cursor)
+            .transition(Transition::none())
             .hover(t.selected)
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
             .on_press(move |s: &mut DesktopState| {
                 let _ = s.composer.remove_pending_skill(&skill_id_remove);
             })
@@ -2747,7 +2750,7 @@ fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option
         let chip = row()
             .key(format!("composer-skill-chip-{}", skill.id))
             .role("button")
-            .label(format!("Skill ${}", skill.name))
+            .label(format!("skill:{display_body}"))
             .help(tooltip)
             .help_above()
             .h(24.0)
@@ -2759,16 +2762,81 @@ fn build_composer_skills_strip(state: &DesktopState, t: &PigcodeTheme) -> Option
             .fill(t.field_bg)
             .border(0.5, t.hairline)
             .cursor(cursor)
+            .transition(Transition::none())
             .hover(t.hover)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
             .on_press(move |s: &mut DesktopState| {
                 s.open_settings(crate::state::SettingsSection::Skills);
                 s.open_skill_detail(&skill_id_open);
             })
             .child(icon(&icons::SPARK, 11.5).color(t.text_secondary))
             .child(
-                text(format!("${}", skill.name))
-                    .font(t.ty_caption)
-                    .color(t.text_primary),
+                row()
+                    .gap(0.0)
+                    .center_y()
+                    .child(text("skill:").font(t.ty_caption).color(t.text_muted))
+                    .child(text(display_body).font(t.ty_caption).color(t.text_primary)),
+            )
+            .child(remove_btn);
+
+        strip = strip.child(chip);
+    }
+
+    for mcp in &state.composer.pending_mcps {
+        let mcp_id_remove = mcp.id.clone();
+        let display_label = mcp.display_label.clone();
+
+        let remove_btn = el()
+            .key(format!("composer-mcp-remove-{}", mcp.id))
+            .role("button")
+            .label(format!("移除 MCP {display_label}"))
+            .help("移除 MCP")
+            .help_above()
+            .size(16.0, 16.0)
+            .radius(8.0)
+            .center()
+            .cursor(cursor)
+            .transition(Transition::none())
+            .hover(t.selected)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(move |s: &mut DesktopState| {
+                let _ = s.composer.remove_pending_mcp(&mcp_id_remove);
+            })
+            .child(icon(&icons::CLOSE, 9.5).color(t.text_muted));
+
+        let chip = row()
+            .key(format!("composer-mcp-chip-{}", mcp.id))
+            .role("button")
+            .label(format!("mcp:{display_label}"))
+            .help(format!(
+                "发送时将提示 Agent 优先调用 MCP「{display_label}」"
+            ))
+            .help_above()
+            .h(24.0)
+            .pl(8.0)
+            .pr(4.0)
+            .gap(5.0)
+            .center_y()
+            .radius(12.0)
+            .fill(t.field_bg)
+            .border(0.5, t.hairline)
+            .cursor(cursor)
+            .transition(Transition::none())
+            .hover(t.hover)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press(|s: &mut DesktopState| {
+                s.open_settings(crate::state::SettingsSection::Mcp);
+            })
+            .child(icon(&icons::PLUG, 11.5).color(t.text_secondary))
+            .child(
+                row()
+                    .gap(0.0)
+                    .center_y()
+                    .child(text("mcp:").font(t.ty_caption).color(t.text_muted))
+                    .child(text(display_label).font(t.ty_caption).color(t.text_primary)),
             )
             .child(remove_btn);
 
@@ -2926,6 +2994,9 @@ fn mount_composer_popup(
     let is_skill_trigger = trigger
         .as_ref()
         .is_some_and(|tr| tr.kind == crate::composer::TriggerKind::Skill);
+    let is_command_trigger = trigger
+        .as_ref()
+        .is_some_and(|tr| tr.kind == crate::composer::TriggerKind::Command);
     let candidates = state.composer.filtered_candidates();
     let popup_open = trigger.is_some()
         && (!candidates.is_empty() || is_skill_trigger)
@@ -2956,8 +3027,11 @@ fn mount_composer_popup(
         }
     };
 
+    let cursor = t.interactive_cursor();
     let (body_el, footer_hint) = if candidates.is_empty() {
-        let empty_msg = if state.composer.available_skills.is_empty() {
+        let empty_msg = if state.composer.available_skills.is_empty()
+            && state.composer.available_mcps.is_empty()
+        {
             "当前项目与主机暂无可用 Skill"
         } else {
             "未找到匹配的 Skill"
@@ -2979,13 +3053,14 @@ fn mount_composer_popup(
                 row()
                     .key("composer-popup-open-skills")
                     .role("button")
-                    .cursor(t.interactive_cursor())
+                    .cursor(cursor)
                     .w_full()
                     .h(32.0)
                     .px(8.0)
                     .gap(8.0)
                     .center_y()
                     .radius(6.0)
+                    .transition(Transition::none())
                     .hover(t.hover)
                     .press(t.selected)
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
@@ -3007,48 +3082,81 @@ fn mount_composer_popup(
             );
         (empty_body, "前往设置管理或导入 Skills · Esc 关闭")
     } else {
-        let popup_items: Vec<PopupItem> = candidates
-            .iter()
-            .map(|item| {
-                let mut pi = PopupItem::new(item.id.clone(), item.label.clone())
-                    .description(item.description.clone());
-                if let Some(badge) = &item.badge {
-                    pi = pi.trailing(
-                        el().px(5.0)
-                            .py(1.0)
-                            .radius(4.0)
-                            .fill(t.field_bg)
-                            .child(text(badge.clone()).font(t.ty_small).color(t.text_muted)),
-                    );
-                }
-                pi
-            })
-            .collect();
+        let active_idx = state
+            .composer
+            .popup_active
+            .min(candidates.len().saturating_sub(1));
+        let mut list_col = col()
+            .key("composer_popup_list")
+            .w_full()
+            .max_h(288.0)
+            .padding(4.0)
+            .gap(1.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
 
-        let list_el = PopupList::<DesktopState>::new("composer_popup_list", anchor_key)
-            .width((popup_w - 8.0).max(120.0))
-            .max_height(216.0)
-            .items(popup_items)
-            .active(Some(state.composer.popup_active))
-            .on_active(|s: &mut DesktopState, idx| {
-                s.composer.popup_active = idx;
-            })
-            .on_choose(|s: &mut DesktopState, id, tx| {
-                s.choose_composer_candidate_tx(id, tx);
-            })
-            .on_close(|s: &mut DesktopState| {
-                if let Some(trig) = s.composer.active_trigger() {
-                    s.composer.popup_dismissed_at = Some(trig.range.start);
-                }
-            })
-            .build_list(&t.kit);
+        for (idx, item) in candidates.iter().enumerate() {
+            let is_active = idx == active_idx;
+            let cand_id = item.id.clone();
+
+            let mut label_cluster = row().gap(0.0).center_y();
+            if let Some(prefix) = &item.prefix {
+                label_cluster =
+                    label_cluster.child(text(prefix.clone()).font(t.ty_ui).color(t.text_muted));
+            }
+            label_cluster = label_cluster.child(
+                text(item.display_body.clone())
+                    .font(t.ty_ui_medium)
+                    .color(t.text_primary),
+            );
+
+            let mut row_el = row()
+                .key(format!("composer-popup-row-{idx}"))
+                .role("option")
+                .label(item.label.clone())
+                .cursor(cursor)
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .fill(if is_active {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .transition(Transition::none())
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .press_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.choose_composer_candidate_tx(&cand_id, tx);
+                })
+                .child(label_cluster)
+                .child(
+                    text(item.description.clone())
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            if !is_active {
+                row_el = row_el.hover(t.hover).press(t.selected);
+            }
+            list_col = list_col.child(row_el);
+        }
 
         let hint = if is_skill_trigger {
-            "↑↓ 选择 Skill · ↵ 附加胶囊 · Esc 关闭"
+            "↑↓ 选择 Skill / MCP · ↵ 附加胶囊 · Esc 关闭"
+        } else if is_command_trigger {
+            "↑↓ 选择命令 / Skill / MCP · ↵ 执行或附加 · Esc 关闭"
         } else {
             "↑↓ 选择 · ↵ 插入 · Esc 关闭"
         };
-        (el().w_full().padding(4.0).child(list_el), hint)
+        (list_col, hint)
     };
 
     let footer = row()

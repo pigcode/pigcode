@@ -171,6 +171,7 @@ mod tests {
             name: "github".into(),
             scope: McpServerScope::Global {},
             source: McpServerSource::Managed {},
+            pack: None,
             transport: McpTransport::Http {
                 url: "https://api.githubcopilot.com/mcp/".into(),
                 headers: std::collections::BTreeMap::from([("X-Client".into(), "pigcode".into())]),
@@ -196,10 +197,19 @@ mod tests {
         let encoded = serde_json::to_value(&entry).expect("encode McpServerEntry");
         assert_eq!(encoded["scope"]["kind"], "global");
         assert_eq!(encoded["source"]["kind"], "managed");
+        assert!(encoded.get("pack").is_none());
         assert_eq!(encoded["transport"]["kind"], "http");
         assert_eq!(encoded["transport"]["secretHeaderKeys"][0], "Authorization");
         let decoded: McpServerEntry = serde_json::from_value(encoded).expect("decode");
         assert_eq!(decoded, entry);
+
+        let mut packed_entry = entry.clone();
+        packed_entry.pack = Some("oh-my-claudecode".into());
+        let packed_encoded = serde_json::to_value(&packed_entry).expect("encode packed entry");
+        assert_eq!(packed_encoded["pack"], "oh-my-claudecode");
+        let packed_decoded: McpServerEntry =
+            serde_json::from_value(packed_encoded).expect("decode packed entry");
+        assert_eq!(packed_decoded, packed_entry);
 
         // Mobile may read sanitized `mcp.list`, but all mutating/probing MCP RPCs are Desktop-only.
         assert_eq!(
@@ -234,6 +244,7 @@ mod tests {
             source: SkillSource::ProjectAgents {
                 path: Some("/Users/dev/repo/.agents/skills/review/SKILL.md".into()),
             },
+            pack: Some("mattpocock-skills".into()),
             enabled: true,
             shadowed_by: None,
             diagnostic: None,
@@ -245,12 +256,23 @@ mod tests {
             mobile_skill.source,
             SkillSource::ProjectAgents { path: None }
         );
+        assert_eq!(mobile_skill.pack.as_deref(), Some("mattpocock-skills"));
         let encoded = serde_json::to_value(&skill).expect("encode SkillSummary");
         assert_eq!(encoded["scope"]["kind"], "project");
         assert_eq!(encoded["source"]["kind"], "project-agents");
+        assert_eq!(encoded["pack"], "mattpocock-skills");
         assert_eq!(
             serde_json::from_value::<SkillSummary>(encoded).expect("decode SkillSummary"),
             skill
+        );
+
+        let mut unpacked_skill = skill.clone();
+        unpacked_skill.pack = None;
+        let unpacked_encoded = serde_json::to_value(&unpacked_skill).expect("encode unpacked");
+        assert!(unpacked_encoded.get("pack").is_none());
+        assert_eq!(
+            serde_json::from_value::<SkillSummary>(unpacked_encoded).expect("decode unpacked"),
+            unpacked_skill
         );
 
         let user_msg = ThreadEventPayload::MessageUser {

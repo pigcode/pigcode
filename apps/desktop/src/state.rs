@@ -1395,6 +1395,7 @@ impl SettingsState {
                 name: "filesystem".into(),
                 scope: McpServerScope::Global {},
                 source: McpServerSource::Managed {},
+                pack: None,
                 transport: McpTransport::Stdio {
                     command: "npx".into(),
                     args: vec![
@@ -1440,6 +1441,7 @@ impl SettingsState {
                     project_id: ProjectId("proj_pigcode".into()),
                 },
                 source: McpServerSource::Managed {},
+                pack: None,
                 transport: McpTransport::Http {
                     url: "https://mcp.linear.app/mcp".into(),
                     headers: BTreeMap::new(),
@@ -1476,6 +1478,7 @@ impl SettingsState {
                     cli: "claude".into(),
                     path: Some("~/.claude.json".into()),
                 },
+                pack: Some("claude".into()),
                 transport: McpTransport::Stdio {
                     command: "npx".into(),
                     args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
@@ -1489,6 +1492,27 @@ impl SettingsState {
                 last_probe: None,
             },
             McpServerEntry {
+                id: "mcp_ext_opencode_github".into(),
+                name: "github".into(),
+                scope: McpServerScope::Global {},
+                source: McpServerSource::ExternalCli {
+                    cli: "opencode".into(),
+                    path: Some("~/.config/opencode/opencode.json".into()),
+                },
+                pack: Some("opencode".into()),
+                transport: McpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    secret_env_keys: Vec::new(),
+                },
+                enabled: true,
+                agent_allowlist: Vec::new(),
+                shadowed_by: Some("mcp_ext_github".into()),
+                last_probe: None,
+            },
+            McpServerEntry {
                 id: "mcp_ext_proj_sqlite".into(),
                 name: "sqlite".into(),
                 scope: McpServerScope::Project {
@@ -1497,6 +1521,7 @@ impl SettingsState {
                 source: McpServerSource::ProjectFile {
                     path: Some(".mcp.json".into()),
                 },
+                pack: Some("project".into()),
                 transport: McpTransport::Stdio {
                     command: "uvx".into(),
                     args: vec![
@@ -1518,6 +1543,7 @@ impl SettingsState {
                 name: "pigcode".into(),
                 scope: McpServerScope::Global {},
                 source: McpServerSource::Builtin {},
+                pack: None,
                 transport: McpTransport::Http {
                     url: "http://127.0.0.1:0/mcp".into(),
                     headers: BTreeMap::new(),
@@ -1560,6 +1586,7 @@ impl SettingsState {
                 source: SkillSource::ProjectAgents {
                     path: Some(".agents/skills/tdd-workflow/SKILL.md".into()),
                 },
+                pack: None,
                 enabled: true,
                 shadowed_by: None,
                 diagnostic: None,
@@ -1573,6 +1600,7 @@ impl SettingsState {
                 description: "系统审查所有权、异步取消安全、unsafe 边界与 clippy 规范".into(),
                 scope: SkillScope::Global {},
                 source: SkillSource::ManagedGlobal {},
+                pack: None,
                 enabled: true,
                 shadowed_by: None,
                 diagnostic: None,
@@ -1589,10 +1617,47 @@ impl SettingsState {
                     cli: "claude".into(),
                     path: Some("~/.claude/skills/sql-audit/SKILL.md".into()),
                 },
+                pack: Some("claude".into()),
                 enabled: true,
                 shadowed_by: None,
                 diagnostic: None,
                 file_count: 1,
+                editable: false,
+            },
+            SkillSummary {
+                id: "external:claude-plugin:mattpocock-skills:pr".into(),
+                name: "pr".into(),
+                slug: "pr".into(),
+                description: "整理分支改动并起草结构化 Pull Request 描述与测试清单".into(),
+                scope: SkillScope::Global {},
+                source: SkillSource::ExternalUser {
+                    cli: "claude-plugin".into(),
+                    path: Some("~/.claude/plugins/mattpocock-skills/skills/pr/SKILL.md".into()),
+                },
+                pack: Some("mattpocock-skills".into()),
+                enabled: true,
+                shadowed_by: None,
+                diagnostic: None,
+                file_count: 1,
+                editable: false,
+            },
+            SkillSummary {
+                id: "external:claude-plugin:oh-my-claudecode:autopilot".into(),
+                name: "autopilot".into(),
+                slug: "autopilot".into(),
+                description: "端到端规划、实现、测试与自检的多阶段自主开发工作流".into(),
+                scope: SkillScope::Global {},
+                source: SkillSource::ExternalUser {
+                    cli: "claude-plugin".into(),
+                    path: Some(
+                        "~/.claude/plugins/oh-my-claudecode/skills/autopilot/SKILL.md".into(),
+                    ),
+                },
+                pack: Some("oh-my-claudecode".into()),
+                enabled: true,
+                shadowed_by: None,
+                diagnostic: None,
+                file_count: 2,
                 editable: false,
             },
             SkillSummary {
@@ -1604,6 +1669,7 @@ impl SettingsState {
                 source: SkillSource::UniversalUser {
                     path: Some("~/.agents/skills/release-notes/SKILL.md".into()),
                 },
+                pack: None,
                 enabled: false,
                 shadowed_by: None,
                 diagnostic: None,
@@ -2692,6 +2758,7 @@ impl Default for DesktopState {
         settings.active_host_id = local_id_str.clone();
         let composer = ComposerState {
             available_skills: settings.skills.clone(),
+            available_mcps: settings.mcp_servers.clone(),
             ..Default::default()
         };
 
@@ -2890,6 +2957,7 @@ impl DesktopState {
 
         let mut composer = ComposerState::default();
         composer.available_skills.clear();
+        composer.available_mcps.clear();
 
         let mut initial_term = TerminalViewState::default();
         initial_term.cwd_name = "本机".into();
@@ -3786,6 +3854,8 @@ impl DesktopState {
         }
         let body = self.composer.edit.text.trim().to_owned();
         if self.composer.pending_images.is_empty()
+            && self.composer.pending_skills.is_empty()
+            && self.composer.pending_mcps.is_empty()
             && let Some(rewritten) = self.try_execute_slash_command(&body, tx)
         {
             if let Some(prompt) = rewritten {

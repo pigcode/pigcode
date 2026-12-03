@@ -9,8 +9,8 @@
 use pigcode_protocol::{DevicePlatform, DeviceRole, PermissionMode};
 use qrcode::QrCode;
 use rune::{
-    Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, Transition, Tx, col, el, hairline, icon, row,
-    text,
+    Anim, Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, Transition, Tx, col, el, hairline,
+    icon, row, text,
 };
 use rune_kit::{Placement, Slider, Switch, TextInput, popover, scrim};
 
@@ -146,6 +146,16 @@ pub(crate) fn settings_flat_row(
         .child(control)
 }
 
+/// Disables hover/press/fill transition animations on Settings interactive controls so tab/filter
+/// switches feel crisp and never leave a lingering ghost gray pill.
+#[inline]
+pub(crate) fn instant_interactive(widget: El) -> El {
+    widget
+        .transition(Transition::none())
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+}
+
 /// Rounded primary capsule button (`h=32`, `r=16`, accent fill).
 pub(crate) fn pill_primary_btn(
     key: impl Into<String>,
@@ -154,17 +164,19 @@ pub(crate) fn pill_primary_btn(
     on_press: impl Fn(&mut DesktopState) + 'static,
 ) -> El {
     let label_str = label.into();
-    el().key(key)
-        .role("button")
-        .label(label_str.clone())
-        .cursor(t.interactive_cursor())
-        .h(32.0)
-        .px(14.0)
-        .radius(16.0)
-        .center()
-        .fill(t.primary_bg)
-        .on_press(on_press)
-        .child(text(label_str).font(t.ty_caption).color(t.primary_fg))
+    instant_interactive(
+        el().key(key)
+            .role("button")
+            .label(label_str.clone())
+            .cursor(t.interactive_cursor())
+            .h(32.0)
+            .px(14.0)
+            .radius(16.0)
+            .center()
+            .fill(t.primary_bg)
+            .on_press(on_press)
+            .child(text(label_str).font(t.ty_caption).color(t.primary_fg)),
+    )
 }
 
 /// Rounded secondary outline capsule button (`h=32`, `r=16`, `0.5px` border, optional leading icon).
@@ -177,19 +189,21 @@ pub(crate) fn pill_secondary_btn(
     on_press: impl Fn(&mut DesktopState) + 'static,
 ) -> El {
     let label_str = label.into();
-    let mut btn = row()
-        .key(key)
-        .role("button")
-        .label(label_str.clone())
-        .cursor(t.interactive_cursor())
-        .h(32.0)
-        .px(12.0)
-        .gap(6.0)
-        .center_y()
-        .radius(16.0)
-        .fill(if active { t.selected } else { t.content_bg })
-        .border(0.5, t.control_border)
-        .on_press(on_press);
+    let mut btn = instant_interactive(
+        row()
+            .key(key)
+            .role("button")
+            .label(label_str.clone())
+            .cursor(t.interactive_cursor())
+            .h(32.0)
+            .px(12.0)
+            .gap(6.0)
+            .center_y()
+            .radius(16.0)
+            .fill(if active { t.selected } else { t.content_bg })
+            .border(0.5, t.control_border)
+            .on_press(on_press),
+    );
     if let Some(glyph) = leading {
         btn = btn.child(icon(glyph, 13.0).color(t.text_secondary));
     }
@@ -209,18 +223,20 @@ pub(crate) fn quiet_text_btn(
     on_press: impl Fn(&mut DesktopState) + 'static,
 ) -> El {
     let label_str = label.into();
-    el().key(key)
-        .role("button")
-        .label(label_str.clone())
-        .cursor(t.interactive_cursor())
-        .h(28.0)
-        .px(8.0)
-        .radius(6.0)
-        .center()
-        .hover(t.hover)
-        .press(t.selected)
-        .on_press(on_press)
-        .child(text(label_str).font(t.ty_caption).color(color))
+    instant_interactive(
+        el().key(key)
+            .role("button")
+            .label(label_str.clone())
+            .cursor(t.interactive_cursor())
+            .h(28.0)
+            .px(8.0)
+            .radius(6.0)
+            .center()
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(on_press)
+            .child(text(label_str).font(t.ty_caption).color(color)),
+    )
 }
 
 /// Clean single-line borderless `TextInput::plain()` wrapped in a hairline rounded field (`h=32`).
@@ -386,7 +402,7 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         if !open {
             btn = btn.hover(t.hover).press(t.selected);
         }
-        btn
+        instant_interactive(btn)
     };
 
     // ---- Row 1: 颜色模式 (3 mini window preview cards: System split / Light / Dark) ----
@@ -411,37 +427,39 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         ));
 
     // ---- Row 2: 主题 (Import ↓ + Copy JSON ⧉ + Aa <Preset> ⌄ capsule) ----
-    let import_btn = el()
-        .key("appearance-theme-import")
-        .role("button")
-        .label("从剪贴板导入主题 JSON")
-        .cursor(cursor)
-        .size(28.0, 28.0)
-        .radius(7.0)
-        .center()
-        .hover(t.hover)
-        .press(t.selected)
-        .on_press(move |s: &mut DesktopState| {
-            s.import_appearance_theme_from_clipboard(editing_dark);
-        })
-        .child(icon(&icons::DOWNLOAD, 14.0).color(t.text_muted));
+    let import_btn = instant_interactive(
+        el().key("appearance-theme-import")
+            .role("button")
+            .label("从剪贴板导入主题 JSON")
+            .cursor(cursor)
+            .size(28.0, 28.0)
+            .radius(7.0)
+            .center()
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(move |s: &mut DesktopState| {
+                s.import_appearance_theme_from_clipboard(editing_dark);
+            })
+            .child(icon(&icons::DOWNLOAD, 14.0).color(t.text_muted)),
+    );
 
-    let export_btn = el()
-        .key("appearance-theme-export")
-        .role("button")
-        .label("复制主题配置 JSON")
-        .cursor(cursor)
-        .size(28.0, 28.0)
-        .radius(7.0)
-        .center()
-        .hover(t.hover)
-        .press(t.selected)
-        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
-            let json = s.export_appearance_theme_json();
-            tx.copy(&json);
-            s.show_toast("已复制主题配置 JSON");
-        })
-        .child(icon(&icons::COPY, 14.0).color(t.text_muted));
+    let export_btn = instant_interactive(
+        el().key("appearance-theme-export")
+            .role("button")
+            .label("复制主题配置 JSON")
+            .cursor(cursor)
+            .size(28.0, 28.0)
+            .radius(7.0)
+            .center()
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                let json = s.export_appearance_theme_json();
+                tx.copy(&json);
+                s.show_toast("已复制主题配置 JSON");
+            })
+            .child(icon(&icons::COPY, 14.0).color(t.text_muted)),
+    );
 
     let preset_badge = el()
         .h(20.0)
@@ -523,7 +541,7 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             if !selected {
                 opt = opt.hover(t.hover);
             }
-            menu_col = menu_col.child(opt);
+            menu_col = menu_col.child(instant_interactive(opt));
         }
         mount_appearance_popover(
             "appearance-preset-scrim",
@@ -603,7 +621,7 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             if !selected {
                 opt = opt.hover(t.hover);
             }
-            menu_col = menu_col.child(opt);
+            menu_col = menu_col.child(instant_interactive(opt));
         }
         mount_appearance_popover(
             "appearance-accent-scrim",
@@ -785,7 +803,7 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         .pt(14.0)
         .pb(10.0)
         .center_y()
-        .child(
+        .child(instant_interactive(
             row()
                 .key("appearance-advanced-toggle")
                 .role("button")
@@ -818,9 +836,9 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                     )
                     .color(t.text_muted),
                 ),
-        )
+        ))
         .child(el().grow(1.0))
-        .child(
+        .child(instant_interactive(
             el().key("appearance-reset-btn")
                 .role("button")
                 .label("重置为默认设置")
@@ -839,7 +857,7 @@ fn build_appearance_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                         .font(t.ty_caption)
                         .color(t.text_secondary),
                 ),
-        );
+        ));
 
     let mut page = col()
         .key("settings-appearance-card")
@@ -1369,7 +1387,7 @@ fn build_color_mode_card(mode: ThemeMode, active: bool, t: &PigcodeTheme) -> El 
     if !active {
         card = card.hover(t.hover);
     }
-    card
+    instant_interactive(card)
 }
 
 /// Editable `[● #RRGGBB]` color capsule used by `强调色`, `背景`, and `前景`.
@@ -1427,6 +1445,7 @@ fn build_hex_color_capsule(
     if !picker_open {
         swatch_btn = swatch_btn.hover(t.hover).press(t.selected);
     }
+    swatch_btn = instant_interactive(swatch_btn);
 
     row()
         .key(key)
@@ -1684,7 +1703,7 @@ pub(crate) fn build_inline_choice_pill<T: Copy + PartialEq + 'static>(
         if !active {
             item = item.hover(t.hover).press(t.selected);
         }
-        bar = bar.child(item);
+        bar = bar.child(instant_interactive(item));
     }
     bar
 }
@@ -1722,7 +1741,7 @@ fn build_simple_menu_opt(
     if !selected {
         opt = opt.hover(t.hover);
     }
-    opt
+    instant_interactive(opt)
 }
 
 fn mount_appearance_popover(
@@ -1888,6 +1907,7 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
     if !default_menu_open {
         default_host_trigger = default_host_trigger.hover(t.hover).press(t.selected);
     }
+    default_host_trigger = instant_interactive(default_host_trigger);
 
     if default_menu_open {
         let mut menu_col = col()
@@ -1939,7 +1959,7 @@ fn build_remote_hosts_section(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                     opt = opt.hover(t.hover);
                 }
             }
-            menu_col = menu_col.child(opt);
+            menu_col = menu_col.child(instant_interactive(opt));
         }
         layer.push(scrim(
             "settings-default-host-scrim",
@@ -2220,7 +2240,7 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
                         .wrap(),
                 ),
         )
-        .child(
+        .child(instant_interactive(
             el().key("add-host-modal-close")
                 .role("button")
                 .label("关闭添加远程主机弹窗")
@@ -2232,7 +2252,7 @@ fn mount_add_remote_host_modal(state: &DesktopState, t: &PigcodeTheme, layer: &m
                 .press(t.selected)
                 .on_press(|s: &mut DesktopState| s.close_remote_host_dialog(true))
                 .child(icon(&icons::CLOSE, 12.0).color(t.text_muted)),
-        );
+        ));
 
     let link_input = TextInput::new(&state.settings.remote_pair_input)
         .plain()
@@ -2693,7 +2713,7 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                         .wrap(),
                 ),
         )
-        .child(
+        .child(instant_interactive(
             el().key("share-host-modal-close")
                 .role("button")
                 .label("关闭共享此电脑弹窗")
@@ -2705,7 +2725,7 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .press(t.selected)
                 .on_press(|s: &mut DesktopState| s.close_remote_host_dialog(true))
                 .child(icon(&icons::CLOSE, 12.0).color(t.text_muted)),
-        );
+        ));
 
     let role_pill = build_inline_choice_pill(
         "pairing-role-pill",
@@ -3265,37 +3285,39 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             ));
     }
 
-    let pair_link = row()
-        .key("mobile-go-pair")
-        .role("button")
-        .cursor(t.interactive_cursor())
-        .w_full()
-        .min_h(56.0)
-        .py(11.0)
-        .gap(12.0)
-        .center_y()
-        .radius(8.0)
-        .hover(t.hover)
-        .press(t.selected)
-        .on_press(|s: &mut DesktopState| {
-            s.open_share_computer_dialog(true);
-        })
-        .child(
-            col()
-                .grow(1.0)
-                .gap(2.0)
-                .child(
-                    text("配对新的手机端设备")
-                        .font(t.ty_ui_medium)
-                        .color(t.text_primary),
-                )
-                .child(
-                    text("前往远程主机页生成一次性二维码，授权手机端或另一台桌面端访问")
-                        .font(t.ty_caption)
-                        .color(t.text_muted),
-                ),
-        )
-        .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(t.text_muted));
+    let pair_link = instant_interactive(
+        row()
+            .key("mobile-go-pair")
+            .role("button")
+            .cursor(t.interactive_cursor())
+            .w_full()
+            .min_h(56.0)
+            .py(11.0)
+            .gap(12.0)
+            .center_y()
+            .radius(8.0)
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(|s: &mut DesktopState| {
+                s.open_share_computer_dialog(true);
+            })
+            .child(
+                col()
+                    .grow(1.0)
+                    .gap(2.0)
+                    .child(
+                        text("配对新的手机端设备")
+                            .font(t.ty_ui_medium)
+                            .color(t.text_primary),
+                    )
+                    .child(
+                        text("前往远程主机页生成一次性二维码，授权手机端或另一台桌面端访问")
+                            .font(t.ty_caption)
+                            .color(t.text_muted),
+                    ),
+            )
+            .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(t.text_muted)),
+    );
 
     devices_group = devices_group
         .child(hairline(t.hairline).w_full())
@@ -3430,7 +3452,7 @@ fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         if !selected {
             ring = ring.hover(t.hover);
         }
-        dots = dots.child(ring);
+        dots = dots.child(instant_interactive(ring));
     }
 
     let host_name_control = row()

@@ -10562,19 +10562,32 @@ new file mode 100644
             );
         }
 
-        // Pure `/` slash commands NEVER include Skills.
+        // `/` unified popup surfaces built-in slash commands FIRST, followed by enabled `/skill:` and `/mcp:` items.
         rt.update(|s, _| {
             s.composer.edit.replace_text("/");
             s.composer.edit.set_caret(1);
             s.composer.sync_after_change();
         });
         rt.frame(0.1);
+        let slash_cands = rt.state.composer.filtered_candidates();
+        assert_eq!(
+            slash_cands[0].kind,
+            crate::composer::TriggerKind::Command,
+            "built-in slash commands must appear first in `/` popup"
+        );
         assert!(
-            rt.state
-                .composer
-                .filtered_candidates()
+            slash_cands
                 .iter()
-                .all(|c| c.kind == crate::composer::TriggerKind::Command)
+                .any(|c| c.kind == crate::composer::TriggerKind::Skill
+                    && c.prefix.as_deref() == Some("/skill:")),
+            "`/` popup must also surface enabled `/skill:` items"
+        );
+        assert!(
+            slash_cands
+                .iter()
+                .any(|c| c.kind == crate::composer::TriggerKind::Mcp
+                    && c.prefix.as_deref() == Some("/mcp:")),
+            "`/` popup must also surface enabled `/mcp:` items"
         );
 
         // Typing `$tdd` after whitespace opens popup aligned to `composer_box` width.
@@ -11115,6 +11128,7 @@ new file mode 100644
         assert!(live.settings.acp_registry_entries.is_empty());
         assert!(live.settings.agent_probes.is_empty());
         assert!(live.composer.available_skills.is_empty());
+        assert!(live.composer.available_mcps.is_empty());
 
         // 2. open_settings() and bottom-left Settings gear button always expand a collapsed sidebar.
         let mut rt = Runtime::new(
@@ -11249,5 +11263,186 @@ new file mode 100644
         rt.update(|s, tx| crate::ui::command_palette::execute_action(s, skill_action, tx));
         assert_eq!(rt.state.nav, crate::state::PrimaryNav::Settings);
         assert_eq!(rt.state.settings.section, SettingsSection::Skills);
+    }
+
+    #[test]
+    fn m3_round2_dedup_group_toggle_t3_series_popup_and_instant_settings_filters() {
+        use pigcode_protocol::{
+            McpServerEntry, McpServerScope, McpServerSource, McpTransport, SkillScope, SkillSource,
+            SkillSummary,
+        };
+        use std::collections::BTreeMap;
+
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1440.0, 920.0),
+            Env::new(false, 2.0),
+        );
+
+        // 1. Settings -> MCP deduplicates same-name servers (`github` in Claude + OpenCode)
+        //    to 1 row, shows folded sources when expanded, and group-toggle OFF disables ALL copies.
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Mcp);
+            s.settings.mcp_expanded_ids.insert("mcp_ext_github".into());
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.find("mcp-row-mcp_ext_github").is_some(),
+            "winning Claude github MCP row must render"
+        );
+        assert!(
+            rt.find("mcp-row-mcp_ext_opencode_github").is_none(),
+            "duplicate OpenCode github MCP row must be folded into the winner"
+        );
+        assert!(
+            rt.find("mcp-duplicates-mcp_ext_github").is_some(),
+            "expanded winner row must show folded duplicate sources"
+        );
+
+        let (tx_x, tx_y) = rt
+            .find("mcp-toggle-mcp_ext_github")
+            .expect("mcp-toggle-mcp_ext_github switch");
+        rt.pointer_down(tx_x, tx_y);
+        rt.pointer_up(tx_x, tx_y);
+        rt.frame(0.05);
+        assert!(
+            rt.state
+                .settings
+                .mcp_servers
+                .iter()
+                .filter(|m| m.name.eq_ignore_ascii_case("github"))
+                .all(|m| !m.enabled),
+            "turning OFF deduplicated MCP row must disable BOTH Claude and OpenCode copies"
+        );
+
+        // Turning back ON enables the primary copy.
+        let (tx_x, tx_y) = rt
+            .find("mcp-toggle-mcp_ext_github")
+            .expect("mcp-toggle-mcp_ext_github switch");
+        rt.pointer_down(tx_x, tx_y);
+        rt.pointer_up(tx_x, tx_y);
+        rt.frame(0.1);
+        assert!(
+            rt.state
+                .settings
+                .mcp_servers
+                .iter()
+                .find(|m| m.id == "mcp_ext_github")
+                .unwrap()
+                .enabled
+        );
+
+        // 2. Settings -> Skills deduplicates same-name skills, groups by `pack` series,
+        //    group-toggles OFF all copies, and switches filter pills instantaneously.
+        rt.update(|s, _| {
+            s.settings.skills.push(SkillSummary {
+                id: "external-codex:rust-review".into(),
+                name: "rust-review".into(),
+                slug: "rust-review".into(),
+                description: "Duplicate codex rust review".into(),
+                scope: SkillScope::Global {},
+                source: SkillSource::ExternalUser {
+                    cli: "codex".into(),
+                    path: Some("~/.codex/skills/rust-review/SKILL.md".into()),
+                },
+                pack: Some("codex".into()),
+                enabled: true,
+                shadowed_by: Some("managed-global:rust-review".into()),
+                diagnostic: None,
+                file_count: 1,
+                editable: false,
+            });
+            s.open_settings(SettingsSection::Skills);
+        });
+        rt.frame(0.15);
+        assert!(rt.find("settings-skills-pack-mattpocock-skills").is_some());
+        assert!(rt.find("settings-skills-pack-oh-my-claudecode").is_some());
+        assert!(rt.find("settings-skills-pack-standalone").is_some());
+        assert!(rt.find("skill-row-managed-global:rust-review").is_some());
+        assert!(
+            rt.find("skill-row-external-codex:rust-review").is_none(),
+            "duplicate rust-review skill must be folded into primary row"
+        );
+
+        let (sx, sy) = rt
+            .find("skill-toggle-managed-global:rust-review")
+            .expect("skill toggle switch");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.2);
+        assert!(
+            rt.state
+                .settings
+                .skills
+                .iter()
+                .filter(|sk| sk.name.eq_ignore_ascii_case("rust-review"))
+                .all(|sk| !sk.enabled),
+            "turning OFF deduplicated skill must disable all copies in the group"
+        );
+
+        // Instant filter pill switch (`全部` -> `外部发现`).
+        let (fx, fy) = rt
+            .find("settings-skills-filter-3")
+            .expect("外部发现 filter pill");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(0.21);
+        assert_eq!(
+            rt.state.settings.skills_filter,
+            crate::state::SkillsFilter::ExternalDiscovered
+        );
+
+        // 3. T3 single-line composer popup renders `¥` & `/` series items + MCP chip attachment & submit.
+        rt.update(|s, tx| {
+            s.nav = crate::state::PrimaryNav::Home;
+            s.workbench.open = false;
+            s.open_new_thread(tx);
+            s.composer.available_mcps.push(McpServerEntry {
+                id: "ext:claude:pencil".into(),
+                name: "pencil".into(),
+                scope: McpServerScope::Global {},
+                source: McpServerSource::ExternalCli {
+                    cli: "claude".into(),
+                    path: None,
+                },
+                pack: Some("claude".into()),
+                transport: McpTransport::Stdio {
+                    command: "pencil-mcp".into(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    secret_env_keys: Vec::new(),
+                },
+                enabled: true,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: None,
+            });
+            s.composer.edit.replace_text("画个页面 ¥pencil");
+            s.composer.edit.set_caret(s.composer.edit.text.len());
+            s.composer.sync_after_change();
+        });
+        rt.frame(0.25);
+        assert!(rt.find("composer_popup_list").is_some());
+        let (rx, ry) = rt
+            .find("composer-popup-row-0")
+            .expect("T3 single-line popup row 0");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.3);
+        assert_eq!(rt.state.composer.edit.text, "画个页面 ");
+        assert!(
+            rt.find("composer-mcp-chip-ext:claude:pencil").is_some(),
+            "selecting MCP candidate must render removable MCP chip"
+        );
+        rt.update(|s, tx| s.submit_composer_tx(tx));
+        rt.frame(0.35);
+        assert!(rt.state.composer.pending_mcps.is_empty());
+        let last_msg = &rt.state.composer.messages.last().unwrap().text;
+        assert!(
+            last_msg.starts_with("[MCP: claude:pencil] 请优先使用上述 MCP 服务器提供的工具。\n"),
+            "submitting with MCP chip must prepend instruction line, got: {last_msg:?}"
+        );
     }
 }

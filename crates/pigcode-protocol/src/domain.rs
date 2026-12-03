@@ -811,6 +811,11 @@ pub struct McpServerEntry {
     pub name: String,
     pub scope: McpServerScope,
     pub source: McpServerSource,
+    /// Optional capability pack / series identifier (e.g. `mattpocock-skills`, `oh-my-claudecode`,
+    /// `codex`, `claude`) used for hierarchical grouping and T3-style `skill:<pack>:<name>` /
+    /// `mcp:<pack>:<name>` display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<String>,
     pub transport: McpTransport,
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -904,6 +909,11 @@ pub struct SkillSummary {
     pub description: String,
     pub scope: SkillScope,
     pub source: SkillSource,
+    /// Optional capability pack / series identifier (e.g. `mattpocock-skills`, `oh-my-claudecode`,
+    /// `codex`, `claude`) used for hierarchical grouping and T3-style `skill:<pack>:<name>` /
+    /// `mcp:<pack>:<name>` display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<String>,
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadowed_by: Option<String>,
