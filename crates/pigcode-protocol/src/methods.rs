@@ -1,14 +1,18 @@
 //! Canonical JSON-RPC 2.0 method names, role authorization, and request/response/notification payloads.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::{
-    AgentInstanceOption, ApprovalDecision, AttachmentId, CheckpointId, CheckpointSummary,
-    CommandId, CommandReceipt, DeltaKind, DeviceId, DeviceRole, DeviceSummary, HostId,
-    ImageAttachmentRef, PendingRequestView, PermissionMode, ProjectId, ProjectSummary,
-    QuestionAnswer, RequestActionState, RequestId, RunId, RunStatus, RunSummary, ThreadEvent,
+    AcpProbeResult, AcpRegistryEntry, AgentInstanceOption, ApprovalDecision, AttachmentId,
+    CapabilityChangeKind, CheckpointId, CheckpointSummary, CommandId, CommandReceipt, DeltaKind,
+    DeviceId, DeviceRole, DeviceSummary, HostId, ImageAttachmentRef, McpDiscoveredFile,
+    McpProbeSummary, McpServerEntry, McpServerScope, McpTransport, PendingRequestView,
+    PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestActionState, RequestId,
+    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSummary, ThreadEvent,
     ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
 };
 use crate::pairing::HandshakeStage;
@@ -32,6 +36,8 @@ pub mod shared {
     pub const REQUEST_DETAILS: &str = "request.details";
     pub const RUN_RESPOND_APPROVAL: &str = "run.respondApproval";
     pub const RUN_ANSWER_QUESTION: &str = "run.answerQuestion";
+    pub const MCP_LIST: &str = "mcp.list";
+    pub const SKILL_LIST: &str = "skill.list";
 }
 
 /// Real-time server-to-client JSON-RPC notification method names.
@@ -42,6 +48,7 @@ pub mod notifications {
     pub const THREAD_DELTA: &str = "thread.delta";
     pub const REQUEST_PENDING: &str = "request.pending";
     pub const REQUEST_RESOLVED: &str = "request.resolved";
+    pub const CAPABILITIES_CHANGED: &str = "capabilities.changed";
 }
 
 /// Desktop-only full-control method names (strictly rejected with `FORBIDDEN` for Mobile).
@@ -69,6 +76,21 @@ pub mod desktop_only {
     pub const AGENT_CONFIGURE: &str = "agent.configure";
     pub const ATTACHMENT_UPLOAD: &str = "attachment.upload";
     pub const ATTACHMENT_READ: &str = "attachment.read";
+    pub const MCP_UPSERT: &str = "mcp.upsert";
+    pub const MCP_TOGGLE: &str = "mcp.toggle";
+    pub const MCP_DELETE: &str = "mcp.delete";
+    pub const MCP_PROBE: &str = "mcp.probe";
+    pub const MCP_IMPORT: &str = "mcp.import";
+    pub const SKILL_READ: &str = "skill.read";
+    pub const SKILL_UPSERT: &str = "skill.upsert";
+    pub const SKILL_TOGGLE: &str = "skill.toggle";
+    pub const SKILL_DELETE: &str = "skill.delete";
+    pub const SKILL_IMPORT: &str = "skill.import";
+    pub const AGENT_DELETE: &str = "agent.delete";
+    pub const AGENT_PROBE: &str = "agent.probe";
+    pub const ACP_REGISTRY_LIST: &str = "acp.registry.list";
+    pub const ACP_REGISTRY_INSTALL: &str = "acp.registry.install";
+    pub const ACP_REGISTRY_UNINSTALL: &str = "acp.registry.uninstall";
 }
 
 /// Explicit Mobile RPC allowlist. Any Desktop-only method is rejected with [`ErrorCode::Forbidden`].
@@ -89,6 +111,8 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::REQUEST_DETAILS,
     shared::RUN_RESPOND_APPROVAL,
     shared::RUN_ANSWER_QUESTION,
+    shared::MCP_LIST,
+    shared::SKILL_LIST,
 ];
 
 /// Full list of Desktop-only methods forbidden to Mobile clients.
@@ -116,11 +140,34 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::AGENT_CONFIGURE,
     desktop_only::ATTACHMENT_UPLOAD,
     desktop_only::ATTACHMENT_READ,
+    desktop_only::MCP_UPSERT,
+    desktop_only::MCP_TOGGLE,
+    desktop_only::MCP_DELETE,
+    desktop_only::MCP_PROBE,
+    desktop_only::MCP_IMPORT,
+    desktop_only::SKILL_READ,
+    desktop_only::SKILL_UPSERT,
+    desktop_only::SKILL_TOGGLE,
+    desktop_only::SKILL_DELETE,
+    desktop_only::SKILL_IMPORT,
+    desktop_only::AGENT_DELETE,
+    desktop_only::AGENT_PROBE,
+    desktop_only::ACP_REGISTRY_LIST,
+    desktop_only::ACP_REGISTRY_INSTALL,
+    desktop_only::ACP_REGISTRY_UNINSTALL,
 ];
 
 /// Extension namespaces reserved in `session.welcome.capabilities` / `extensions` for M2+.
-pub const RESERVED_EXTENSION_NAMESPACES: &[&str] =
-    &["terminal", "push.apns", "workbench", "attachments", "queue"];
+pub const RESERVED_EXTENSION_NAMESPACES: &[&str] = &[
+    "terminal",
+    "push.apns",
+    "workbench",
+    "attachments",
+    "queue",
+    "mcp",
+    "skills",
+    "acp.registry",
+];
 
 /// Checks whether a given [`DeviceRole`] is authorized to invoke `method`.
 pub fn authorize_method(role: DeviceRole, method: &str) -> Result<(), ErrorCode> {
@@ -234,6 +281,8 @@ pub struct ThreadCreateParams {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<AttachmentId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_refs: Vec<SkillRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -330,6 +379,8 @@ pub struct RunStartParams {
     pub plan_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<AttachmentId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_refs: Vec<SkillRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -781,4 +832,308 @@ pub struct AttachmentReadResult {
     pub attachment: ImageAttachmentRef,
     pub mime_type: String,
     pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilitiesChangedParams {
+    pub kind: CapabilityChangeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpListResult {
+    pub servers: Vec<McpServerEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discovered_files: Vec<McpDiscoveredFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpUpsertParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    pub scope: McpServerScope,
+    pub transport: McpTransport,
+    /// Sensitive env entries sealed into `local:v1:` on the Host. Empty string clears an existing
+    /// key; omitted keys keep their previously sealed value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_env: BTreeMap<String, String>,
+    /// Sensitive HTTP/SSE header entries sealed into `local:v1:` on the Host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_allowlist: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpUpsertResult {
+    pub server: McpServerEntry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToggleParams {
+    pub id: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToggleResult {
+    pub server: McpServerEntry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpDeleteParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpDeleteResult {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpProbeParams {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpProbeResult {
+    pub id: String,
+    pub probe: McpProbeSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpImportParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_json: Option<String>,
+    pub scope: McpServerScope,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpImportResult {
+    pub imported: Vec<McpServerEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2: Skills Payloads (RFC 05 §3)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillListResult {
+    pub skills: Vec<SkillSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillReadParams {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillReadResult {
+    pub skill: SkillDetail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUpsertParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub slug: String,
+    pub scope: SkillScope,
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUpsertResult {
+    pub skill: SkillSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillToggleParams {
+    pub id: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillToggleResult {
+    pub skill: SkillSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDeleteParams {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDeleteResult {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillImportParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_skill_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub target_scope: SkillScope,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillImportResult {
+    pub skill: SkillSummary,
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3: Custom ACP Lifecycle & Official ACP Registry Payloads (RFC 05 §4)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDeleteParams {
+    pub instance_id: String,
+    #[serde(default)]
+    pub remove_registry_files: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDeleteResult {
+    pub deleted: bool,
+    #[serde(default)]
+    pub removed_registry_files: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProbeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_config: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProbeResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    pub probe: AcpProbeResult,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpRegistryListParams {
+    #[serde(default)]
+    pub force_refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpRegistryListResult {
+    pub fetched_at_ms: i64,
+    pub from_cache: bool,
+    pub host_platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    pub entries: Vec<AcpRegistryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpRegistryInstallParams {
+    pub registry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpRegistryInstallResult {
+    pub instance: AgentInstanceOption,
+    pub probe: AcpProbeResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpRegistryUninstallParams {
+    pub instance_id: String,
+    pub remove_files: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpRegistryUninstallResult {
+    pub uninstalled: bool,
+    pub removed_files: bool,
 }

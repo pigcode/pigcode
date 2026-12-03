@@ -13,8 +13,8 @@ use std::time::Duration;
 use pigcode_protocol::methods::RunInterruptResult;
 use pigcode_protocol::{
     CheckpointId, CheckpointPhase, ErrorCode, HostEvent, HostId, ImageAttachmentRef,
-    MAX_MESSAGE_ATTACHMENTS, NoticeLevel, PermissionMode, RunId, RunStatus, ThreadEventPayload,
-    ThreadId,
+    MAX_MESSAGE_ATTACHMENTS, NoticeLevel, PermissionMode, ProjectId, RunId, RunStatus, SkillRef,
+    ThreadEventPayload, ThreadId,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
@@ -34,6 +34,10 @@ use crate::agents::handoff::{
 };
 use crate::agents::mcp_bridge::McpBridgeEndpoint;
 use crate::agents::process_tree::{DEFAULT_TERMINATE_GRACE, ProcessTreeRegistry};
+use crate::capabilities::McpManager;
+use crate::capabilities::skills::{
+    ResolvedTurnSkill, SkillsManager, format_turn_prompt_with_skills,
+};
 use crate::git::{
     CaptureCheckpointRequest, CheckpointEngine, FinalizeRunCheckpointRequest, GitError,
     resolve_repo_layout,
@@ -159,6 +163,8 @@ pub struct StartRunRequest {
     pub prompt: String,
     /// Optional resolved image attachments committed to this thread.
     pub attachments: Vec<TurnImageAttachment>,
+    /// Optional explicit `$skill` references accompanying this user turn.
+    pub skill_refs: Vec<SkillRef>,
     /// Optional adapter ID override (defaults to `thread.default_agent_id`).
     pub agent_id: Option<String>,
     /// Optional instance ID override (defaults to `thread.default_instance_id`).
@@ -188,6 +194,7 @@ impl StartRunRequest {
             thread_id,
             prompt: prompt.into(),
             attachments: Vec::new(),
+            skill_refs: Vec::new(),
             agent_id: None,
             instance_id: None,
             model_id: None,
@@ -240,12 +247,16 @@ pub struct SchedulerMetrics {
 struct PreparedRunJob {
     run_id: RunId,
     thread_id: ThreadId,
+    project_id: ProjectId,
+    project_root: Option<PathBuf>,
     agent_id: String,
     instance_id: Option<String>,
     adapter: Arc<dyn AgentAdapter>,
     initial_agent_session_id: String,
     prompt: String,
     attachments: Vec<TurnImageAttachment>,
+    skill_refs: Vec<SkillRef>,
+    resolved_skills: Vec<ResolvedTurnSkill>,
     policy: ExecutionPolicySnapshot,
     launch_config: AgentLaunchConfig,
     workspace_path: PathBuf,
@@ -257,6 +268,7 @@ struct PreparedRunJob {
 
 struct ActiveRunEntry {
     thread_id: ThreadId,
+    instance_id: Option<String>,
     adapter: Arc<dyn AgentAdapter>,
     cancel: CancelController,
     adapter_session_id: Option<String>,
@@ -288,6 +300,8 @@ struct SchedulerInner {
     approvals: ApprovalBridge,
     events_tx: broadcast::Sender<HostEvent>,
     mcp_endpoint: Mutex<Option<McpBridgeEndpoint>>,
+    mcp_manager: Mutex<Option<McpManager>>,
+    skills_manager: Mutex<Option<SkillsManager>>,
     process_tree: Option<ProcessTreeRegistry>,
     pool: Mutex<PoolState>,
 }
@@ -338,6 +352,8 @@ impl RunScheduler {
                 approvals,
                 events_tx,
                 mcp_endpoint: Mutex::new(None),
+                mcp_manager: Mutex::new(None),
+                skills_manager: Mutex::new(None),
                 process_tree: None,
                 pool: Mutex::new(PoolState::default()),
             }),
@@ -373,6 +389,8 @@ impl RunScheduler {
                 approvals,
                 events_tx,
                 mcp_endpoint: Mutex::new(mcp_endpoint),
+                mcp_manager: Mutex::new(None),
+                skills_manager: Mutex::new(None),
                 process_tree,
                 pool: Mutex::new(PoolState::default()),
             }),
@@ -387,6 +405,69 @@ impl RunScheduler {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = endpoint;
+    }
+
+    /// Attaches or replaces the host [`McpManager`] used to compile per-run MCP server sets.
+    pub fn set_mcp_manager(&self, manager: Option<McpManager>) {
+        let mut guard = self
+            .inner
+            .mcp_manager
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = manager;
+    }
+
+    /// Returns a cloned handle to the attached [`McpManager`], if configured.
+    #[must_use]
+    pub fn mcp_manager(&self) -> Option<McpManager> {
+        self.inner
+            .mcp_manager
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Attaches or replaces the host [`SkillsManager`] used for turn-level `$skill` resolution
+    /// and Claude Code disabled-skill `--settings` overrides.
+    pub fn set_skills_manager(&self, manager: Option<SkillsManager>) {
+        let mut guard = self
+            .inner
+            .skills_manager
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = manager;
+    }
+
+    /// Returns a cloned handle to the attached [`SkillsManager`], if configured.
+    #[must_use]
+    pub fn skills_manager(&self) -> Option<SkillsManager> {
+        self.inner
+            .skills_manager
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns `true` if any currently running or queued run targets `instance_id`.
+    #[must_use]
+    pub fn has_active_run_for_instance(&self, instance_id: &str) -> bool {
+        let trimmed = instance_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let guard = self
+            .inner
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .running_runs
+            .values()
+            .any(|entry| entry.instance_id.as_deref() == Some(trimmed))
+            || guard
+                .queued
+                .iter()
+                .any(|entry| entry.job.instance_id.as_deref() == Some(trimmed))
     }
 
     /// Returns the shared [`ApprovalBridge`].
@@ -453,7 +534,10 @@ impl RunScheduler {
     /// immediately and either starting it in the concurrency pool or queueing it (up to
     /// `max_queued_runs`) while enforcing strict per-thread serialization.
     pub async fn start_run(&self, request: StartRunRequest) -> Result<StartedRun, SchedulerError> {
-        if request.prompt.trim().is_empty() && request.attachments.is_empty() {
+        if request.prompt.trim().is_empty()
+            && request.attachments.is_empty()
+            && request.skill_refs.is_empty()
+        {
             return Err(SchedulerError::InvalidRequest(
                 "run prompt or attachments must not be empty".to_owned(),
             ));
@@ -501,6 +585,27 @@ impl RunScheduler {
         let workspace_path = self
             .resolve_workspace_path(&thread, request.workspace_path)
             .await?;
+        let project_root = self
+            .inner
+            .storage
+            .get_project(thread.project_id.clone())
+            .await?
+            .and_then(|p| p.root_path)
+            .map(PathBuf::from);
+
+        let resolved_skills = if request.skill_refs.is_empty() {
+            Vec::new()
+        } else if let Some(skills_mgr) = self.skills_manager() {
+            skills_mgr
+                .resolve_for_turn(
+                    &request.skill_refs,
+                    Some(&thread.project_id),
+                    project_root.as_deref(),
+                )
+                .map_err(|err| SchedulerError::InvalidRequest(err.to_string()))?
+        } else {
+            Vec::new()
+        };
 
         let run_id = request
             .run_id
@@ -577,6 +682,7 @@ impl RunScheduler {
                     ThreadEventPayload::MessageUser {
                         text: request.prompt.clone(),
                         attachments: attachment_refs,
+                        skill_refs: request.skill_refs.clone(),
                     },
                 )
                 .with_attribution(attribution.clone()),
@@ -616,12 +722,16 @@ impl RunScheduler {
         let job = PreparedRunJob {
             run_id: run_id.clone(),
             thread_id: thread.id.clone(),
+            project_id: thread.project_id.clone(),
+            project_root,
             agent_id,
             instance_id,
             adapter,
             initial_agent_session_id: session_record.id,
             prompt: request.prompt,
             attachments: request.attachments,
+            skill_refs: request.skill_refs,
+            resolved_skills,
             policy: policy.clone(),
             launch_config,
             workspace_path,
@@ -1004,6 +1114,7 @@ impl RunScheduler {
                     job.run_id.clone(),
                     ActiveRunEntry {
                         thread_id: job.thread_id.clone(),
+                        instance_id: job.instance_id.clone(),
                         adapter: Arc::clone(&job.adapter),
                         cancel: job.cancel_controller.clone(),
                         adapter_session_id: None,
@@ -1069,6 +1180,7 @@ impl RunScheduler {
                         entry.job.run_id.clone(),
                         ActiveRunEntry {
                             thread_id: entry.job.thread_id.clone(),
+                            instance_id: entry.job.instance_id.clone(),
                             adapter: Arc::clone(&entry.job.adapter),
                             cancel: entry.job.cancel_controller.clone(),
                             adapter_session_id: None,
@@ -1569,7 +1681,8 @@ impl RunScheduler {
                     message: err.to_string(),
                 })?;
 
-        let mut effective_prompt = job.prompt.clone();
+        let base_prompt = format_turn_prompt_with_skills(&job.prompt, &job.resolved_skills);
+        let mut effective_prompt = base_prompt.clone();
         let mcp_endpoint = {
             let guard = self
                 .inner
@@ -1577,6 +1690,70 @@ impl RunScheduler {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.clone()
+        };
+
+        let (compiled_mcp, mcp_fingerprint) = if let Some(mgr) = self.mcp_manager() {
+            match mgr.compile_for_session(
+                Some(&job.project_id),
+                job.project_root.as_deref(),
+                job.instance_id.as_deref(),
+            ) {
+                Ok(compiled) => compiled,
+                Err(err) => {
+                    warn!(
+                        run_id = %job.run_id.0,
+                        error = %err,
+                        "failed to compile MCP servers for run; continuing with built-in bridge only"
+                    );
+                    (Vec::new(), String::new())
+                }
+            }
+        } else {
+            (Vec::new(), String::new())
+        };
+
+        let (claude_settings_json, claude_skills_fp) = if job.agent_id == "claude" {
+            if let Some(skills_mgr) = self.skills_manager() {
+                let settings = match skills_mgr.build_claude_disabled_skills_settings(
+                    Some(&job.project_id),
+                    job.project_root.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(
+                            run_id = %job.run_id.0,
+                            error = %err,
+                            "failed to compute Claude disabled skills --settings payload"
+                        );
+                        None
+                    }
+                };
+                let fp = match skills_mgr.compute_claude_skills_fingerprint(
+                    Some(&job.project_id),
+                    job.project_root.as_deref(),
+                ) {
+                    Ok(fp) => fp,
+                    Err(err) => {
+                        warn!(
+                            run_id = %job.run_id.0,
+                            error = %err,
+                            "failed to compute Claude disabled skills fingerprint"
+                        );
+                        String::new()
+                    }
+                };
+                (settings, fp)
+            } else {
+                (None, String::new())
+            }
+        } else {
+            (None, String::new())
+        };
+
+        let capabilities_fingerprint = if claude_skills_fp.is_empty() {
+            mcp_fingerprint
+        } else {
+            format!("{mcp_fingerprint}|skills:{claude_skills_fp}")
         };
 
         loop {
@@ -1599,6 +1776,9 @@ impl RunScheduler {
                 policy: job.policy.clone(),
                 launch_config: job.launch_config.clone(),
                 mcp_endpoint: mcp_endpoint.clone(),
+                compiled_mcp: compiled_mcp.clone(),
+                claude_settings_json: claude_settings_json.clone(),
+                capabilities_fingerprint: capabilities_fingerprint.clone(),
             };
 
             let turn_result: Result<(String, TurnOutcome), (Option<String>, AgentError)> = match job
@@ -1659,8 +1839,12 @@ impl RunScheduler {
                         cwd: job.workspace_path.clone(),
                         prompt: send_prompt,
                         attachments: job.attachments.clone(),
+                        skill_refs: job.skill_refs.clone(),
                         policy: job.policy.clone(),
                         mcp_endpoint: mcp_endpoint.clone(),
+                        compiled_mcp: compiled_mcp.clone(),
+                        claude_settings_json: claude_settings_json.clone(),
+                        capabilities_fingerprint: capabilities_fingerprint.clone(),
                         cancel: job.cancel.clone(),
                         interactions,
                     };
@@ -1777,7 +1961,7 @@ impl RunScheduler {
                                 thread_id: job.thread_id.clone(),
                                 run_id: job.run_id.clone(),
                                 to_instance_id: job.instance_id.clone(),
-                                user_prompt: job.prompt.clone(),
+                                user_prompt: base_prompt.clone(),
                                 strategy: HandoffStrategy::FreshSession,
                                 config: handoff_cfg,
                             },

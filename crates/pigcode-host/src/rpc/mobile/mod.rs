@@ -21,9 +21,10 @@ use std::time::Duration;
 
 use pigcode_protocol::domain::{DeviceRole, HostEvent, HostId, ThreadId};
 use pigcode_protocol::methods::{
-    HostStatusResult, ProjectChangedParams, RequestPendingParams, RequestResolvedParams,
-    ThreadChangedParams, ThreadDeltaParams, ThreadEventParams, authorize_method, notifications,
-    shared,
+    CapabilitiesChangedParams, HostStatusResult, McpListParams, McpListResult,
+    ProjectChangedParams, RequestPendingParams, RequestResolvedParams, SkillListParams,
+    SkillListResult, ThreadChangedParams, ThreadDeltaParams, ThreadEventParams, authorize_method,
+    notifications, shared,
 };
 use pigcode_protocol::rpc::{
     ErrorCode, RpcError, RpcFailure, RpcMessage, RpcNotification, RpcRequest, RpcSuccess,
@@ -39,6 +40,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agents::{AgentLaunchConfig, ApprovalError, RunScheduler, SchedulerError};
+use crate::capabilities::{McpManager, SkillsManager};
 use crate::config::DEFAULT_RUNTIME;
 use crate::storage::{StorageError, StorageHandle};
 use crate::transport::{
@@ -226,6 +228,8 @@ pub(crate) struct DispatcherInner {
     pub(crate) device_store: Arc<DeviceStore>,
     pub(crate) runtime_name: String,
     pub(crate) catalog: RwLock<InstanceCatalog>,
+    pub(crate) mcp_manager: RwLock<Option<McpManager>>,
+    pub(crate) skills_manager: RwLock<Option<SkillsManager>>,
     pub(crate) inflight_commands: InflightCommands,
     hub_tx: mpsc::Sender<HubCommand>,
     hub_init: Mutex<Option<PendingHubInit>>,
@@ -292,6 +296,8 @@ impl MobileRpcDispatcher {
             config.runtime_name
         };
 
+        let initial_mcp_manager = scheduler.mcp_manager();
+        let initial_skills_manager = scheduler.skills_manager();
         let inner = Arc::new(DispatcherInner {
             storage,
             scheduler,
@@ -301,6 +307,8 @@ impl MobileRpcDispatcher {
                 instances: config.instances,
                 default_instance_id: config.default_instance_id,
             }),
+            mcp_manager: RwLock::new(initial_mcp_manager),
+            skills_manager: RwLock::new(initial_skills_manager),
             inflight_commands: InflightCommands::default(),
             hub_tx,
             hub_init: Mutex::new(Some(pending_init)),
@@ -337,6 +345,26 @@ impl MobileRpcDispatcher {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.instances = instances;
         guard.default_instance_id = default_instance_id;
+    }
+
+    /// Attaches or replaces the host [`McpManager`] used to serve read-only redacted `mcp.list`.
+    pub fn set_mcp_manager(&self, manager: Option<McpManager>) {
+        let mut guard = self
+            .inner
+            .mcp_manager
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = manager;
+    }
+
+    /// Attaches or replaces the host [`SkillsManager`] used to serve read-only redacted `skill.list`.
+    pub fn set_skills_manager(&self, manager: Option<SkillsManager>) {
+        let mut guard = self
+            .inner
+            .skills_manager
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = manager;
     }
 
     /// Publishes an internal [`HostEvent`] into the mobile notification hub (e.g. `ProjectChanged`
@@ -528,6 +556,8 @@ impl MobileRpcDispatcher {
                 requests::handle_respond_approval(self, id, params).await
             }
             shared::RUN_ANSWER_QUESTION => requests::handle_answer_question(self, id, params).await,
+            shared::MCP_LIST => self.handle_mcp_list(id, params).await,
+            shared::SKILL_LIST => self.handle_skill_list(id, params).await,
             _ => rpc_err(
                 id,
                 ErrorCode::MethodNotFound,
@@ -538,6 +568,72 @@ impl MobileRpcDispatcher {
 
     pub(crate) fn inner(&self) -> &DispatcherInner {
         &self.inner
+    }
+
+    async fn handle_mcp_list(&self, id: String, params: Option<Value>) -> RpcMessage {
+        let parsed: McpListParams = match parse_optional_params(&id, params) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+        let project_root = if let Some(pid) = parsed.project_id.clone() {
+            match self.inner.storage.get_project(pid).await {
+                Ok(Some(project)) => project.root_path.map(std::path::PathBuf::from),
+                Ok(None) => None,
+                Err(err) => return map_storage_error(id, err),
+            }
+        } else {
+            None
+        };
+        let manager = self
+            .inner
+            .mcp_manager
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .or_else(|| self.inner.scheduler.mcp_manager());
+        let Some(mgr) = manager else {
+            return rpc_ok(
+                id,
+                &McpListResult {
+                    servers: Vec::new(),
+                    discovered_files: Vec::new(),
+                },
+            );
+        };
+        match mgr.list(parsed.project_id.as_ref(), project_root.as_deref(), true) {
+            Ok(result) => rpc_ok(id, &result),
+            Err(err) => rpc_err(id, ErrorCode::InternalError, err.to_string()),
+        }
+    }
+
+    async fn handle_skill_list(&self, id: String, params: Option<Value>) -> RpcMessage {
+        let parsed: SkillListParams = match parse_optional_params(&id, params) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+        let project_root = if let Some(pid) = parsed.project_id.clone() {
+            match self.inner.storage.get_project(pid).await {
+                Ok(Some(project)) => project.root_path.map(std::path::PathBuf::from),
+                Ok(None) => None,
+                Err(err) => return map_storage_error(id, err),
+            }
+        } else {
+            None
+        };
+        let manager = self
+            .inner
+            .skills_manager
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .or_else(|| self.inner.scheduler.skills_manager());
+        let Some(mgr) = manager else {
+            return rpc_ok(id, &SkillListResult { skills: Vec::new() });
+        };
+        match mgr.list(parsed.project_id.as_ref(), project_root.as_deref(), true) {
+            Ok(result) => rpc_ok(id, &result),
+            Err(err) => rpc_err(id, ErrorCode::InternalError, err.to_string()),
+        }
     }
 
     pub(crate) async fn subscribe_connection(&self, connection_id: Uuid, thread_id: ThreadId) {
@@ -874,6 +970,14 @@ impl SubscriptionHubState {
                 if let Some(notif) = encode_notification(notifications::REQUEST_RESOLVED, &payload)
                 {
                     self.broadcast_to_all(&notif, Some(&flush_thread));
+                }
+            }
+            HostEvent::CapabilitiesChanged { kind, project_id } => {
+                let payload = CapabilitiesChangedParams { kind, project_id };
+                if let Some(notif) =
+                    encode_notification(notifications::CAPABILITIES_CHANGED, &payload)
+                {
+                    self.broadcast_to_all(&notif, None);
                 }
             }
         }

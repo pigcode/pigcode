@@ -233,15 +233,18 @@ pub(crate) async fn handle_thread_draft_options(
                 .clone()
                 .or_else(|| models.first().map(|m| m.id.clone()));
 
-            // `build_instance_option` intentionally omits `binary_path`, `auth`, and `reason`.
-            instances.push(build_instance_option(
-                adapter.as_ref(),
-                cfg.id,
-                cfg.display_name,
-                &detection,
-                models,
-                default_model_id,
-            ));
+            // `build_instance_option` intentionally omits `binary_path`, `auth`, `reason`, and `config_summary`.
+            instances.push(
+                build_instance_option(
+                    adapter.as_ref(),
+                    cfg.id,
+                    cfg.display_name,
+                    &detection,
+                    models,
+                    default_model_id,
+                )
+                .for_role(DeviceRole::Mobile),
+            );
         } else {
             instances.push(AgentInstanceOption {
                 id: cfg.id.clone(),
@@ -252,6 +255,7 @@ pub(crate) async fn handle_thread_draft_options(
                 default_model_id: cfg.default_model_id,
                 supported_permission_modes: Vec::new(),
                 supports_plan_mode: false,
+                config_summary: None,
             });
         }
     }

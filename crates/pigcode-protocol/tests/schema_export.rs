@@ -6,14 +6,15 @@ use pigcode_protocol::admin::{
     HostStopResult,
 };
 use pigcode_protocol::methods::{
-    AgentConfigureParams, CheckpointDiffParams, CheckpointDiffResult, DESKTOP_ONLY_METHODS,
-    HostStatusResult, MOBILE_ALLOWED_METHODS, PairingStartParams, PairingViewResult,
-    ProjectListParams, ProjectListResult, RESERVED_EXTENSION_NAMESPACES, RelayAcknowledgeParams,
-    RelayAcknowledgeResult, RequestResolvedParams, RunAnswerQuestionParams,
-    RunAnswerQuestionResult, RunInterruptParams, RunInterruptResult, RunRespondApprovalParams,
-    RunRespondApprovalResult, RunStartParams, RunStartResult, ThreadCreateParams,
-    ThreadDeltaParams, ThreadDraftOptionsResult, ThreadEventsParams, ThreadListParams,
-    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams, notifications,
+    AcpRegistryListResult, AgentConfigureParams, AgentProbeResult, CheckpointDiffParams,
+    CheckpointDiffResult, DESKTOP_ONLY_METHODS, HostStatusResult, MOBILE_ALLOWED_METHODS,
+    PairingStartParams, PairingViewResult, ProjectListParams, ProjectListResult,
+    RESERVED_EXTENSION_NAMESPACES, RelayAcknowledgeParams, RelayAcknowledgeResult,
+    RequestResolvedParams, RunAnswerQuestionParams, RunAnswerQuestionResult, RunInterruptParams,
+    RunInterruptResult, RunRespondApprovalParams, RunRespondApprovalResult, RunStartParams,
+    RunStartResult, SkillListResult, ThreadCreateParams, ThreadDeltaParams,
+    ThreadDraftOptionsResult, ThreadEventsParams, ThreadListParams, ThreadSubscribeParams,
+    ThreadSubscribeResult, ThreadUpdateParams, notifications,
 };
 use pigcode_protocol::schema::{
     DART_SRC_RELATIVE_DIR, PROTOCOL_SCHEMA_ID, PROTOCOL_SCHEMA_RELATIVE_PATH, check_workspace,
@@ -139,6 +140,16 @@ fn draft_2020_12_schema_is_deterministic_forward_compatible_and_complete() {
         "AdminRequest",
         "AdminResponse",
         "AdminErrorCode",
+        "SkillScope",
+        "SkillSource",
+        "SkillSummary",
+        "SkillDetail",
+        "SkillRef",
+        "AcpDistributionKind",
+        "AcpAuthMethodSummary",
+        "AcpProbeCapabilities",
+        "AcpProbeResult",
+        "AcpRegistryEntry",
     ] {
         assert!(
             defs.contains_key(required_def),
@@ -422,8 +433,8 @@ fn protocol_v1_golden_fixture_roundtrips_and_validates_forward_compatibility() {
     let host_events = domain["hostEvents"].as_array().expect("hostEvents");
     assert_eq!(
         host_events.len(),
-        6,
-        "golden fixture must cover all 6 HostEvent variants"
+        7,
+        "golden fixture must cover all 7 HostEvent variants"
     );
     for case in host_events {
         let _: HostEvent = assert_roundtrip(case["name"].as_str().unwrap(), &case["value"]);
@@ -524,6 +535,15 @@ fn protocol_v1_golden_fixture_roundtrips_and_validates_forward_compatibility() {
             }
             "AgentConfigureParams" => {
                 let _: AgentConfigureParams = assert_roundtrip(ty, val);
+            }
+            "SkillListResult" => {
+                let _: SkillListResult = assert_roundtrip(ty, val);
+            }
+            "AgentProbeResult" => {
+                let _: AgentProbeResult = assert_roundtrip(ty, val);
+            }
+            "AcpRegistryListResult" => {
+                let _: AcpRegistryListResult = assert_roundtrip(ty, val);
             }
             other => panic!("unhandled methodPayload type `{other}` in golden fixture"),
         }

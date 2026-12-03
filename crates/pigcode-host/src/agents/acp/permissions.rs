@@ -17,6 +17,7 @@ use crate::agents::adapter::{
 };
 use crate::agents::approval::is_auto_approved_tool;
 use crate::agents::mcp_bridge::{MCP_SERVER_NAME, McpBridgeEndpoint};
+use crate::capabilities::{CompiledMcpServer, CompiledMcpTransport};
 
 /// Prefix identifying an interactive user question encoded inside ACP `session/request_permission`.
 pub const ACP_INTERACTION_PREFIX: &str = "interaction_";
@@ -332,6 +333,129 @@ pub async fn handle_permission_request(
     }
 }
 
+/// Result of compiling ACP `mcpServers` entries along with any servers skipped due to unsupported
+/// remote transports (`http`/`sse`) on the target ACP Agent.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AcpMcpBuildOutcome {
+    pub servers: Vec<Value>,
+    /// Pairs of `(server_name, transport_kind)` skipped because the ACP Agent did not advertise
+    /// the corresponding `mcpCapabilities.{http,sse}` capability.
+    pub skipped_servers: Vec<(String, &'static str)>,
+}
+
+/// Builds the ACP `mcpServers` array for `session/new`, `session/resume`, `session/load`, and
+/// `session/fork` (RFC 05 §2.4), combining the built-in `pigcode` bridge, Host-compiled
+/// [`CompiledMcpServer`] entries, and any custom `extra_servers`, while filtering out HTTP/SSE
+/// servers unsupported by the Agent and recording them in [`AcpMcpBuildOutcome::skipped_servers`].
+#[must_use]
+pub fn build_acp_mcp_servers_with_diagnostics(
+    mcp_endpoint: Option<&McpBridgeEndpoint>,
+    compiled_mcp: &[CompiledMcpServer],
+    supports_http_mcp: bool,
+    supports_sse_mcp: bool,
+    stdio_fallback: Option<&AcpStdioMcpServerConfig>,
+    extra_servers: &[Value],
+) -> AcpMcpBuildOutcome {
+    let mut outcome = AcpMcpBuildOutcome::default();
+    let mut seen_names: HashSet<String> = HashSet::new();
+
+    if let Some(endpoint) = mcp_endpoint {
+        if supports_http_mcp {
+            outcome
+                .servers
+                .push(endpoint.acp_mcp_server_json(MCP_SERVER_NAME));
+            seen_names.insert(MCP_SERVER_NAME.to_ascii_lowercase());
+        } else if let Some(stdio) = stdio_fallback {
+            debug!(
+                server_name = MCP_SERVER_NAME,
+                "ACP agent does not advertise HTTP MCP support; falling back to stdio MCP server"
+            );
+            outcome.servers.push(stdio.to_acp_json(MCP_SERVER_NAME));
+            seen_names.insert(MCP_SERVER_NAME.to_ascii_lowercase());
+        } else {
+            debug!(
+                "ACP agent does not advertise HTTP MCP support and no stdio MCP fallback is configured; omitting HTTP MCP bridge"
+            );
+        }
+    } else if let Some(stdio) = stdio_fallback {
+        outcome.servers.push(stdio.to_acp_json(MCP_SERVER_NAME));
+        seen_names.insert(MCP_SERVER_NAME.to_ascii_lowercase());
+    }
+
+    for server in compiled_mcp {
+        let key = server.name.trim().to_ascii_lowercase();
+        if key.is_empty() || key == MCP_SERVER_NAME || seen_names.contains(&key) {
+            continue;
+        }
+        match &server.transport {
+            CompiledMcpTransport::Stdio { .. } => {
+                outcome.servers.push(server.to_acp_json());
+                seen_names.insert(key);
+            }
+            CompiledMcpTransport::Http { .. } => {
+                if supports_http_mcp {
+                    outcome.servers.push(server.to_acp_json());
+                    seen_names.insert(key);
+                } else {
+                    warn!(
+                        server = %server.name,
+                        transport = "http",
+                        "skipping compiled HTTP MCP server unsupported by target ACP agent"
+                    );
+                    outcome.skipped_servers.push((server.name.clone(), "http"));
+                }
+            }
+            CompiledMcpTransport::Sse { .. } => {
+                if supports_sse_mcp {
+                    outcome.servers.push(server.to_acp_json());
+                    seen_names.insert(key);
+                } else {
+                    warn!(
+                        server = %server.name,
+                        transport = "sse",
+                        "skipping compiled SSE MCP server unsupported by target ACP agent"
+                    );
+                    outcome.skipped_servers.push((server.name.clone(), "sse"));
+                }
+            }
+        }
+    }
+
+    for extra in extra_servers {
+        if let Some(name) = extra.get("name").and_then(Value::as_str)
+            && seen_names.contains(&name.trim().to_ascii_lowercase())
+        {
+            continue;
+        }
+        let server_type = extra
+            .get("type")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        match server_type.as_deref() {
+            Some("http") if !supports_http_mcp => {
+                debug!("omitting extra HTTP MCP server unsupported by ACP agent");
+                if let Some(name) = extra.get("name").and_then(Value::as_str) {
+                    outcome.skipped_servers.push((name.to_owned(), "http"));
+                }
+            }
+            Some("sse") if !supports_sse_mcp => {
+                debug!("omitting extra SSE MCP server unsupported by ACP agent");
+                if let Some(name) = extra.get("name").and_then(Value::as_str) {
+                    outcome.skipped_servers.push((name.to_owned(), "sse"));
+                }
+            }
+            _ => {
+                if let Some(name) = extra.get("name").and_then(Value::as_str) {
+                    seen_names.insert(name.trim().to_ascii_lowercase());
+                }
+                outcome.servers.push(extra.clone());
+            }
+        }
+    }
+
+    outcome
+}
+
 /// Builds the ACP `mcpServers` array for `session/new`, `session/resume`, and `session/load`.
 ///
 /// Prefers the shared local Streamable HTTP MCP bridge (`McpBridgeEndpoint::acp_mcp_server_json`)
@@ -345,43 +469,15 @@ pub fn build_acp_mcp_servers(
     stdio_fallback: Option<&AcpStdioMcpServerConfig>,
     extra_servers: &[Value],
 ) -> Vec<Value> {
-    let mut servers = Vec::new();
-
-    if let Some(endpoint) = mcp_endpoint {
-        if supports_http_mcp {
-            servers.push(endpoint.acp_mcp_server_json(MCP_SERVER_NAME));
-        } else if let Some(stdio) = stdio_fallback {
-            debug!(
-                server_name = MCP_SERVER_NAME,
-                "ACP agent does not advertise HTTP MCP support; falling back to stdio MCP server"
-            );
-            servers.push(stdio.to_acp_json(MCP_SERVER_NAME));
-        } else {
-            debug!(
-                "ACP agent does not advertise HTTP MCP support and no stdio MCP fallback is configured; omitting HTTP MCP bridge"
-            );
-        }
-    } else if let Some(stdio) = stdio_fallback {
-        servers.push(stdio.to_acp_json(MCP_SERVER_NAME));
-    }
-
-    for extra in extra_servers {
-        let server_type = extra
-            .get("type")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
-        match server_type.as_deref() {
-            Some("http") if !supports_http_mcp => {
-                debug!("omitting extra HTTP MCP server unsupported by ACP agent");
-            }
-            Some("sse") if !supports_sse_mcp => {
-                debug!("omitting extra SSE MCP server unsupported by ACP agent");
-            }
-            _ => servers.push(extra.clone()),
-        }
-    }
-
-    servers
+    build_acp_mcp_servers_with_diagnostics(
+        mcp_endpoint,
+        &[],
+        supports_http_mcp,
+        supports_sse_mcp,
+        stdio_fallback,
+        extra_servers,
+    )
+    .servers
 }
 
 /// Constructs a canonical ACP `cancelled` permission outcome.

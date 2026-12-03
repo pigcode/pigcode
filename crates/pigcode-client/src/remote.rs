@@ -10,8 +10,16 @@ use pigcode_protocol::framing::{
     FrameReassembler, FramingError, encode_frames, encode_json_for_role,
 };
 use pigcode_protocol::methods::{
-    self, ProjectChangedParams, RequestPendingParams, RequestResolvedParams, ThreadChangedParams,
-    ThreadDeltaParams, ThreadEventParams, notifications,
+    self, AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
+    AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
+    AgentDeleteParams, AgentDeleteResult, AgentProbeParams, AgentProbeResult,
+    CapabilitiesChangedParams, McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult,
+    McpListParams, McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
+    McpUpsertParams, McpUpsertResult, ProjectChangedParams, RequestPendingParams,
+    RequestResolvedParams, SkillDeleteParams, SkillDeleteResult, SkillImportParams,
+    SkillImportResult, SkillListParams, SkillListResult, SkillReadParams, SkillReadResult,
+    SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
+    ThreadChangedParams, ThreadDeltaParams, ThreadEventParams, desktop_only, notifications, shared,
 };
 use pigcode_protocol::noise::{
     NoiseError, NoiseHandshake, NoiseTransport, StaticPrivateKey, StaticPublicKey,
@@ -43,6 +51,7 @@ use uuid::Uuid;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const ACP_REGISTRY_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_HANDSHAKE_CONTROL_BYTES: usize = 32 * 1024;
 
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -90,6 +99,7 @@ pub struct RemoteSessionWelcome {
     pub runtime: String,
     pub channel: TransportChannel,
     pub lan_addresses: Vec<String>,
+    pub capabilities: Vec<String>,
 }
 
 /// Errors returned by [`RemoteRpcSession`] connection, pairing, or JSON-RPC calls.
@@ -184,11 +194,24 @@ impl RemoteRpcSession {
         method: &str,
         params: Option<&P>,
     ) -> Result<R, RemoteClientError> {
+        self.call_typed_with_timeout(method, params, DEFAULT_RPC_TIMEOUT)
+            .await
+    }
+
+    /// Sends a typed JSON-RPC 2.0 request with a custom timeout and awaits the typed result.
+    pub async fn call_typed_with_timeout<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Option<&P>,
+        rpc_timeout: Duration,
+    ) -> Result<R, RemoteClientError> {
         let encoded_params = match params {
             Some(p) => Some(serde_json::to_value(p)?),
             None => None,
         };
-        let raw = self.call_raw(method, encoded_params).await?;
+        let raw = self
+            .call_raw_with_timeout(method, encoded_params, rpc_timeout)
+            .await?;
         Ok(serde_json::from_value(raw)?)
     }
 
@@ -197,6 +220,17 @@ impl RemoteRpcSession {
         &self,
         method: &str,
         params: Option<Value>,
+    ) -> Result<Value, RemoteClientError> {
+        self.call_raw_with_timeout(method, params, DEFAULT_RPC_TIMEOUT)
+            .await
+    }
+
+    /// Sends a raw JSON-RPC 2.0 request with an explicit timeout and awaits its JSON result payload.
+    pub async fn call_raw_with_timeout(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        rpc_timeout: Duration,
     ) -> Result<Value, RemoteClientError> {
         if !self.is_connected() {
             return Err(RemoteClientError::Closed);
@@ -219,7 +253,7 @@ impl RemoteRpcSession {
             return Err(RemoteClientError::Closed);
         }
 
-        let waited = timeout(DEFAULT_RPC_TIMEOUT, reply_rx).await;
+        let waited = timeout(rpc_timeout, reply_rx).await;
         match waited {
             Ok(Ok(Ok(value))) => Ok(value),
             Ok(Ok(Err(err))) => Err(RemoteClientError::Rpc {
@@ -233,6 +267,147 @@ impl RemoteRpcSession {
                 Err(RemoteClientError::Timeout)
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Typed M3 Capability RPCs (Slice 1 MCP, Slice 2 Skills, Slice 3 ACP)
+    // -----------------------------------------------------------------------
+
+    pub async fn mcp_list(
+        &self,
+        params: &McpListParams,
+    ) -> Result<McpListResult, RemoteClientError> {
+        self.call_typed(shared::MCP_LIST, Some(params)).await
+    }
+
+    pub async fn mcp_upsert(
+        &self,
+        params: &McpUpsertParams,
+    ) -> Result<McpUpsertResult, RemoteClientError> {
+        self.call_typed(desktop_only::MCP_UPSERT, Some(params))
+            .await
+    }
+
+    pub async fn mcp_toggle(
+        &self,
+        params: &McpToggleParams,
+    ) -> Result<McpToggleResult, RemoteClientError> {
+        self.call_typed(desktop_only::MCP_TOGGLE, Some(params))
+            .await
+    }
+
+    pub async fn mcp_delete(
+        &self,
+        params: &McpDeleteParams,
+    ) -> Result<McpDeleteResult, RemoteClientError> {
+        self.call_typed(desktop_only::MCP_DELETE, Some(params))
+            .await
+    }
+
+    pub async fn mcp_probe(
+        &self,
+        params: &McpProbeParams,
+    ) -> Result<McpProbeResult, RemoteClientError> {
+        self.call_typed(desktop_only::MCP_PROBE, Some(params)).await
+    }
+
+    pub async fn mcp_import(
+        &self,
+        params: &McpImportParams,
+    ) -> Result<McpImportResult, RemoteClientError> {
+        self.call_typed(desktop_only::MCP_IMPORT, Some(params))
+            .await
+    }
+
+    pub async fn skill_list(
+        &self,
+        params: &SkillListParams,
+    ) -> Result<SkillListResult, RemoteClientError> {
+        self.call_typed(shared::SKILL_LIST, Some(params)).await
+    }
+
+    pub async fn skill_read(
+        &self,
+        params: &SkillReadParams,
+    ) -> Result<SkillReadResult, RemoteClientError> {
+        self.call_typed(desktop_only::SKILL_READ, Some(params))
+            .await
+    }
+
+    pub async fn skill_upsert(
+        &self,
+        params: &SkillUpsertParams,
+    ) -> Result<SkillUpsertResult, RemoteClientError> {
+        self.call_typed(desktop_only::SKILL_UPSERT, Some(params))
+            .await
+    }
+
+    pub async fn skill_toggle(
+        &self,
+        params: &SkillToggleParams,
+    ) -> Result<SkillToggleResult, RemoteClientError> {
+        self.call_typed(desktop_only::SKILL_TOGGLE, Some(params))
+            .await
+    }
+
+    pub async fn skill_delete(
+        &self,
+        params: &SkillDeleteParams,
+    ) -> Result<SkillDeleteResult, RemoteClientError> {
+        self.call_typed(desktop_only::SKILL_DELETE, Some(params))
+            .await
+    }
+
+    pub async fn skill_import(
+        &self,
+        params: &SkillImportParams,
+    ) -> Result<SkillImportResult, RemoteClientError> {
+        self.call_typed(desktop_only::SKILL_IMPORT, Some(params))
+            .await
+    }
+
+    pub async fn agent_delete(
+        &self,
+        params: &AgentDeleteParams,
+    ) -> Result<AgentDeleteResult, RemoteClientError> {
+        self.call_typed(desktop_only::AGENT_DELETE, Some(params))
+            .await
+    }
+
+    pub async fn agent_probe(
+        &self,
+        params: &AgentProbeParams,
+    ) -> Result<AgentProbeResult, RemoteClientError> {
+        self.call_typed(desktop_only::AGENT_PROBE, Some(params))
+            .await
+    }
+
+    pub async fn acp_registry_list(
+        &self,
+        params: &AcpRegistryListParams,
+    ) -> Result<AcpRegistryListResult, RemoteClientError> {
+        self.call_typed(desktop_only::ACP_REGISTRY_LIST, Some(params))
+            .await
+    }
+
+    pub async fn acp_registry_install(
+        &self,
+        params: &AcpRegistryInstallParams,
+    ) -> Result<AcpRegistryInstallResult, RemoteClientError> {
+        self.call_typed_with_timeout(
+            desktop_only::ACP_REGISTRY_INSTALL,
+            Some(params),
+            ACP_REGISTRY_INSTALL_TIMEOUT,
+        )
+        .await
+    }
+
+    pub async fn acp_registry_uninstall(
+        &self,
+        params: &AcpRegistryUninstallParams,
+    ) -> Result<AcpRegistryUninstallResult, RemoteClientError> {
+        self.call_typed(desktop_only::ACP_REGISTRY_UNINSTALL, Some(params))
+            .await
     }
 
     /// Pairs this Desktop device with a remote Host using a `DesktopPairPayload` (from
@@ -460,6 +635,13 @@ pub fn notification_to_host_event(notification: &RpcNotification) -> Option<Host
                 state: p.state,
             })
         }
+        notifications::CAPABILITIES_CHANGED => {
+            let p: CapabilitiesChangedParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::CapabilitiesChanged {
+                kind: p.kind,
+                project_id: p.project_id,
+            })
+        }
         _ => None,
     }
 }
@@ -593,7 +775,10 @@ async fn complete_hello_stage(
         min_version: MIN_PROTOCOL_VERSION,
         max_version: MAX_PROTOCOL_VERSION,
         role: DeviceRole::Desktop,
-        capabilities: vec![methods::RESERVED_EXTENSION_NAMESPACES[0].to_owned()],
+        capabilities: methods::RESERVED_EXTENSION_NAMESPACES
+            .iter()
+            .map(|ns| (*ns).to_owned())
+            .collect(),
     };
     send_encrypted_control(ws, transport, &hello).await?;
 
@@ -605,6 +790,7 @@ async fn complete_hello_stage(
             host_name,
             device_id,
             runtime,
+            capabilities,
             lan_addresses,
             ..
         } => Ok(RemoteSessionWelcome {
@@ -615,6 +801,7 @@ async fn complete_hello_stage(
             runtime,
             channel,
             lan_addresses,
+            capabilities,
         }),
         HandshakeControlFrame::SessionIncompatible {
             min_version,

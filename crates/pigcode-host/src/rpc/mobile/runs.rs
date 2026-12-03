@@ -120,6 +120,7 @@ pub(crate) async fn handle_run_start(
             thread_id: parsed.thread_id,
             prompt: parsed.text,
             attachments: Vec::new(),
+            skill_refs: parsed.skill_refs,
             agent_id,
             instance_id,
             model_id: parsed.model_id,

@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pigcode_protocol::{AgentModelOption, PermissionMode, RunId};
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -31,6 +32,7 @@ use crate::agents::mcp_bridge::McpBridgeEndpoint;
 use crate::agents::process_tree::{
     DEFAULT_TERMINATE_GRACE, ProcessTreeRegistry, TrackedProcessRecord, terminate_process_tree,
 };
+use crate::capabilities::{CompiledMcpServer, McpManager, RuntimeTempFile};
 
 pub use control::{
     ControlDispatchOutcome, DEFAULT_INTERRUPT_GRACE, StdinWriter, TOOL_ASK_USER_QUESTION,
@@ -194,6 +196,9 @@ struct ClaudeSession {
     fork_session: bool,
     fork_consumed: Mutex<bool>,
     mcp_endpoint: Option<McpBridgeEndpoint>,
+    compiled_mcp: Vec<CompiledMcpServer>,
+    claude_settings_json: Option<Value>,
+    capabilities_fingerprint: String,
     interrupt_tx: watch::Sender<bool>,
     live: AsyncMutex<Option<LiveClaudeProcess>>,
 }
@@ -208,6 +213,14 @@ struct LiveClaudeProcess {
     registry: Option<ProcessTreeRegistry>,
     active_policy: Arc<Mutex<ExecutionPolicySnapshot>>,
     active_mcp_endpoint: Option<McpBridgeEndpoint>,
+    active_claude_settings: Option<Value>,
+    active_capabilities_fingerprint: String,
+    /// Ephemeral `0o600` `--mcp-config` file under `<profileDir>/runtime/mcp-*.json` automatically
+    /// unlinked when this live process drops or restarts.
+    _mcp_config_file: Option<RuntimeTempFile>,
+    /// Ephemeral `0o600` `--settings` file under `<profileDir>/runtime/claude-settings-*.json`
+    /// carrying disabled Claude-native `skillOverrides`, unlinked when this live process drops.
+    _claude_settings_file: Option<RuntimeTempFile>,
     active_cwd: PathBuf,
 }
 
@@ -391,6 +404,9 @@ impl AgentAdapter for ClaudeAdapter {
                 fork_session: request.fork_session,
                 fork_consumed: Mutex::new(false),
                 mcp_endpoint: request.mcp_endpoint,
+                compiled_mcp: request.compiled_mcp,
+                claude_settings_json: request.claude_settings_json,
+                capabilities_fingerprint: request.capabilities_fingerprint,
                 interrupt_tx,
                 live: AsyncMutex::new(None),
             });
@@ -444,6 +460,25 @@ impl AgentAdapter for ClaudeAdapter {
                     .mcp_endpoint
                     .clone()
                     .or_else(|| session.mcp_endpoint.clone());
+                let effective_compiled_mcp = if !request.compiled_mcp.is_empty()
+                    || !request.capabilities_fingerprint.is_empty()
+                {
+                    &request.compiled_mcp
+                } else {
+                    &session.compiled_mcp
+                };
+                let effective_fingerprint = if !request.capabilities_fingerprint.is_empty() {
+                    request.capabilities_fingerprint.as_str()
+                } else {
+                    session.capabilities_fingerprint.as_str()
+                };
+                let effective_claude_settings = if request.claude_settings_json.is_some()
+                    || !request.capabilities_fingerprint.is_empty()
+                {
+                    request.claude_settings_json.as_ref()
+                } else {
+                    session.claude_settings_json.as_ref()
+                };
                 let effective_cwd = if request.cwd.as_os_str().is_empty() {
                     session.cwd.clone()
                 } else {
@@ -451,7 +486,8 @@ impl AgentAdapter for ClaudeAdapter {
                 };
 
                 // Reuse live resident process ONLY if still alive AND its active policy, MCP
-                // endpoint, and working directory all match the incoming turn request.
+                // endpoint, disabled-skill settings, capabilities fingerprint, and working
+                // directory all match the incoming turn.
                 let needs_spawn = match live_guard.as_mut() {
                     Some(existing) => {
                         let policy_matches = existing
@@ -462,6 +498,8 @@ impl AgentAdapter for ClaudeAdapter {
                         !existing.is_alive()
                             || !policy_matches
                             || existing.active_mcp_endpoint != effective_mcp
+                            || existing.active_claude_settings.as_ref() != effective_claude_settings
+                            || existing.active_capabilities_fingerprint != effective_fingerprint
                             || existing.active_cwd != effective_cwd
                     }
                     None => true,
@@ -500,11 +538,58 @@ impl AgentAdapter for ClaudeAdapter {
                         && !fork_already_consumed;
                     spawned_with_fork = should_fork;
 
+                    let runtime_root = session
+                        .launch_config
+                        .profile_dir
+                        .clone()
+                        .unwrap_or_else(|| std::env::temp_dir().join("pigcode-claude-runtime"));
+
+                    let mcp_config_file =
+                        if effective_mcp.is_some() || !effective_compiled_mcp.is_empty() {
+                            let payload = McpManager::build_claude_mcp_config_json(
+                                effective_mcp.as_ref(),
+                                effective_compiled_mcp,
+                            );
+                            let file = RuntimeTempFile::create_json(&runtime_root, "mcp", &payload)
+                            .map_err(|err| AgentError::Internal {
+                                message: format!(
+                                    "failed to create 0o600 Claude --mcp-config temp file: {err}"
+                                ),
+                            })?;
+                            Some(file)
+                        } else {
+                            None
+                        };
+
+                    let claude_settings_file =
+                        if let Some(settings_json) = effective_claude_settings {
+                            let file = RuntimeTempFile::create_json(
+                                &runtime_root,
+                                "claude-settings",
+                                settings_json,
+                            )
+                            .map_err(|err| AgentError::Internal {
+                                message: format!(
+                                    "failed to create 0o600 Claude --settings temp file: {err}"
+                                ),
+                            })?;
+                            Some(file)
+                        } else {
+                            None
+                        };
+
                     let args = build_launch_args(&ClaudeLaunchSpec {
                         policy: &request.policy,
                         resume_native_session_id: effective_resume_id.as_deref(),
                         fork_session: should_fork,
-                        mcp_endpoint: effective_mcp.as_ref(),
+                        mcp_endpoint: if mcp_config_file.is_some() {
+                            None
+                        } else {
+                            effective_mcp.as_ref()
+                        },
+                        mcp_config_path: mcp_config_file.as_ref().map(RuntimeTempFile::path),
+                        strict_mcp_config: mcp_config_file.is_some(),
+                        settings_path: claude_settings_file.as_ref().map(RuntimeTempFile::path),
                         user_launch_args: &session.launch_config.launch_args,
                     })?;
 
@@ -543,6 +628,10 @@ impl AgentAdapter for ClaudeAdapter {
                         registry: spawned.registry,
                         active_policy: Arc::new(Mutex::new(request.policy.clone())),
                         active_mcp_endpoint: effective_mcp,
+                        active_claude_settings: effective_claude_settings.cloned(),
+                        active_capabilities_fingerprint: effective_fingerprint.to_owned(),
+                        _mcp_config_file: mcp_config_file,
+                        _claude_settings_file: claude_settings_file,
                         active_cwd: effective_cwd,
                     });
                 }

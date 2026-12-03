@@ -57,7 +57,9 @@
       "command.receipt",
       "request.details",
       "run.respondApproval",
-      "run.answerQuestion"
+      "run.answerQuestion",
+      "mcp.list",
+      "skill.list"
     ],
     "notifications": [
       "project.changed",
@@ -65,7 +67,8 @@
       "thread.event",
       "thread.delta",
       "request.pending",
-      "request.resolved"
+      "request.resolved",
+      "capabilities.changed"
     ],
     "desktopOnly": [
       "project.add",
@@ -90,7 +93,22 @@
       "agent.list",
       "agent.configure",
       "attachment.upload",
-      "attachment.read"
+      "attachment.read",
+      "mcp.upsert",
+      "mcp.toggle",
+      "mcp.delete",
+      "mcp.probe",
+      "mcp.import",
+      "skill.read",
+      "skill.upsert",
+      "skill.toggle",
+      "skill.delete",
+      "skill.import",
+      "agent.delete",
+      "agent.probe",
+      "acp.registry.list",
+      "acp.registry.install",
+      "acp.registry.uninstall"
     ],
     "admin": [
       "host.status",
@@ -111,7 +129,10 @@
       "push.apns",
       "workbench",
       "attachments",
-      "queue"
+      "queue",
+      "mcp",
+      "skills",
+      "acp.registry"
     ]
   },
   "rpcMessages": [
@@ -891,6 +912,14 @@
           "runId": "run_001",
           "state": "applied"
         }
+      },
+      {
+        "name": "capabilities-changed",
+        "value": {
+          "type": "capabilities-changed",
+          "kind": "mcp",
+          "projectId": "proj_001"
+        }
       }
     ],
     "deviceSummary": {
@@ -1217,6 +1246,77 @@
           "binaryPath": "/usr/local/bin/claude"
         }
       }
+    },
+    {
+      "type": "SkillListResult",
+      "value": {
+        "skills": [
+          {
+            "id": "project-agents:review",
+            "name": "review",
+            "slug": "review",
+            "description": "Code review checklist",
+            "scope": {
+              "kind": "project",
+              "projectId": "proj_001"
+            },
+            "source": {
+              "kind": "project-agents",
+              "path": "/Users/dev/pigcode/.agents/skills/review/SKILL.md"
+            },
+            "enabled": true,
+            "fileCount": 2,
+            "editable": true
+          }
+        ]
+      }
+    },
+    {
+      "type": "AgentProbeResult",
+      "value": {
+        "instanceId": "codex-acp",
+        "probe": {
+          "ok": true,
+          "latencyMs": 74,
+          "protocolVersion": "1",
+          "agentName": "codex-acp",
+          "agentVersion": "0.5.0",
+          "capabilities": {
+            "loadSession": true,
+            "resumeSession": true,
+            "mcpHttp": true,
+            "mcpSse": false,
+            "imagePrompt": true
+          },
+          "authMethods": [
+            {
+              "id": "api-key",
+              "name": "API Key"
+            }
+          ],
+          "probedAtMs": 1760000000000
+        }
+      }
+    },
+    {
+      "type": "AcpRegistryListResult",
+      "value": {
+        "fetchedAtMs": 1760000000000,
+        "fromCache": false,
+        "hostPlatform": "darwin-aarch64",
+        "entries": [
+          {
+            "id": "codex-acp",
+            "name": "Codex ACP",
+            "version": "0.5.0",
+            "description": "Official Codex ACP adapter",
+            "distributionKind": "binary",
+            "installedInstanceId": "codex-acp",
+            "installedVersion": "0.4.0",
+            "updateAvailable": true
+          }
+        ]
+      }
     }
   ],
   "pairing": {
@@ -1521,7 +1621,9 @@
       "RelayHostLifecycleState": "hibernating",
       "RelayHostStatusState": "hibernating",
       "RelayApnsEnvironment": "staging",
-      "RelayPushStatus": "throttled"
+      "RelayPushStatus": "throttled",
+      "CapabilityChangeKind": "plugins",
+      "AcpDistributionKind": "docker"
     },
     "unknownTaggedUnions": {
       "ThreadEventPayload": {
@@ -1531,6 +1633,14 @@
       "HostEvent": {
         "type": "future-host-event",
         "metric": 42
+      },
+      "SkillScope": {
+        "kind": "workspace-tier",
+        "workspaceId": "ws_1"
+      },
+      "SkillSource": {
+        "kind": "remote-catalog",
+        "url": "https://example.com"
       },
       "RelayControlFrame": {
         "type": "relay.futureControl",

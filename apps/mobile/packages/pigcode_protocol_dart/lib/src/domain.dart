@@ -36,6 +36,33 @@ typedef ThreadId = String;
 /// Strongly-typed session workspace Worktree identifier.
 typedef WorktreeId = String;
 
+/// Supported distribution mechanism for an official ACP Registry entry on the Host's OS/arch.
+enum AcpDistributionKind {
+  binary('binary'),
+  npx('npx'),
+  uvx('uvx'),
+  unsupported('unsupported'),
+  unknown('unknown');
+
+  const AcpDistributionKind(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static AcpDistributionKind fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// User decision for a pending tool approval request.
 enum ApprovalDecision {
   allowOnce('allow-once'),
@@ -49,6 +76,32 @@ enum ApprovalDecision {
 
   /// Parses a wire value, degrading unknown values to [unknown].
   static ApprovalDecision fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Category of host capability plugin mutation broadcast via `capabilities.changed`.
+enum CapabilityChangeKind {
+  mcp('mcp'),
+  skills('skills'),
+  agents('agents'),
+  unknown('unknown');
+
+  const CapabilityChangeKind(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static CapabilityChangeKind fromJson(Object? raw) {
     if (raw is String) {
       for (final value in values) {
         if (value.wireValue == raw) {
@@ -383,11 +436,352 @@ enum WorktreeStatus {
   String toJson() => wireValue;
 }
 
+/// Authentication method advertised by an ACP Agent during the `initialize` handshake.
+final class AcpAuthMethodSummary {
+  const AcpAuthMethodSummary({
+    this.description,
+    required this.id,
+    required this.name,
+  });
+
+  factory AcpAuthMethodSummary.fromJson(Map<String, Object?> json) {
+    return AcpAuthMethodSummary(
+      description: readOptionalJsonString(json, 'description'),
+      id: readJsonString(json, 'id'),
+      name: readJsonString(json, 'name'),
+    );
+  }
+
+  final String? description;
+  final String id;
+  final String name;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (description != null) 'description': description,
+        'id': id,
+        'name': name,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AcpAuthMethodSummary &&
+          description == other.description &&
+          id == other.id &&
+          name == other.name);
+
+  @override
+  int get hashCode => Object.hash(
+        description.hashCode,
+        id.hashCode,
+        name.hashCode,
+      );
+
+  @override
+  String toString() => 'AcpAuthMethodSummary(description: $description, id: $id, name: $name)';
+}
+
+/// Capabilities advertised by an ACP Agent during the `initialize` probe handshake.
+final class AcpProbeCapabilities {
+  const AcpProbeCapabilities({
+    this.imagePrompt = false,
+    this.loadSession = false,
+    this.mcpHttp = false,
+    this.mcpSse = false,
+    this.resumeSession = false,
+  });
+
+  factory AcpProbeCapabilities.fromJson(Map<String, Object?> json) {
+    return AcpProbeCapabilities(
+      imagePrompt: readOptionalJsonBool(json, 'imagePrompt') ?? false,
+      loadSession: readOptionalJsonBool(json, 'loadSession') ?? false,
+      mcpHttp: readOptionalJsonBool(json, 'mcpHttp') ?? false,
+      mcpSse: readOptionalJsonBool(json, 'mcpSse') ?? false,
+      resumeSession: readOptionalJsonBool(json, 'resumeSession') ?? false,
+    );
+  }
+
+  final bool imagePrompt;
+  final bool loadSession;
+  final bool mcpHttp;
+  final bool mcpSse;
+  final bool resumeSession;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'imagePrompt': imagePrompt,
+        'loadSession': loadSession,
+        'mcpHttp': mcpHttp,
+        'mcpSse': mcpSse,
+        'resumeSession': resumeSession,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AcpProbeCapabilities &&
+          imagePrompt == other.imagePrompt &&
+          loadSession == other.loadSession &&
+          mcpHttp == other.mcpHttp &&
+          mcpSse == other.mcpSse &&
+          resumeSession == other.resumeSession);
+
+  @override
+  int get hashCode => Object.hash(
+        imagePrompt.hashCode,
+        loadSession.hashCode,
+        mcpHttp.hashCode,
+        mcpSse.hashCode,
+        resumeSession.hashCode,
+      );
+
+  @override
+  String toString() => 'AcpProbeCapabilities(imagePrompt: $imagePrompt, loadSession: $loadSession, mcpHttp: $mcpHttp, mcpSse: $mcpSse, resumeSession: $resumeSession)';
+}
+
+/// Result of a live ACP `initialize` handshake probe executed on the target Host.
+final class AcpProbeResult {
+  const AcpProbeResult({
+    this.agentName,
+    this.agentVersion,
+    this.authMethods = const <AcpAuthMethodSummary>[],
+    required this.capabilities,
+    this.error,
+    required this.latencyMs,
+    required this.ok,
+    required this.probedAtMs,
+    this.protocolVersion,
+    this.stderrTail,
+  });
+
+  factory AcpProbeResult.fromJson(Map<String, Object?> json) {
+    return AcpProbeResult(
+      agentName: readOptionalJsonString(json, 'agentName'),
+      agentVersion: readOptionalJsonString(json, 'agentVersion'),
+      authMethods: readOptionalJsonList<AcpAuthMethodSummary>(json, 'authMethods', (item) => AcpAuthMethodSummary.fromJson(coerceJsonObject(item, 'authMethods'))) ?? const <AcpAuthMethodSummary>[],
+      capabilities: AcpProbeCapabilities.fromJson(readJsonObject(json, 'capabilities')),
+      error: readOptionalJsonString(json, 'error'),
+      latencyMs: readJsonInt(json, 'latencyMs'),
+      ok: readJsonBool(json, 'ok'),
+      probedAtMs: readJsonInt(json, 'probedAtMs'),
+      protocolVersion: readOptionalJsonString(json, 'protocolVersion'),
+      stderrTail: readOptionalJsonString(json, 'stderrTail'),
+    );
+  }
+
+  final String? agentName;
+  final String? agentVersion;
+  final List<AcpAuthMethodSummary> authMethods;
+  final AcpProbeCapabilities capabilities;
+  final String? error;
+  final int latencyMs;
+  final bool ok;
+  final int probedAtMs;
+  final String? protocolVersion;
+  final String? stderrTail;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (agentName != null) 'agentName': agentName,
+        if (agentVersion != null) 'agentVersion': agentVersion,
+        if (authMethods.isNotEmpty) 'authMethods': authMethods.map((item) => item.toJson()).toList(),
+        'capabilities': capabilities.toJson(),
+        if (error != null) 'error': error,
+        'latencyMs': latencyMs,
+        'ok': ok,
+        'probedAtMs': probedAtMs,
+        if (protocolVersion != null) 'protocolVersion': protocolVersion,
+        if (stderrTail != null) 'stderrTail': stderrTail,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AcpProbeResult &&
+          agentName == other.agentName &&
+          agentVersion == other.agentVersion &&
+          jsonDeepEquals(authMethods, other.authMethods) &&
+          capabilities == other.capabilities &&
+          error == other.error &&
+          latencyMs == other.latencyMs &&
+          ok == other.ok &&
+          probedAtMs == other.probedAtMs &&
+          protocolVersion == other.protocolVersion &&
+          stderrTail == other.stderrTail);
+
+  @override
+  int get hashCode => Object.hash(
+        agentName.hashCode,
+        agentVersion.hashCode,
+        jsonDeepHash(authMethods),
+        capabilities.hashCode,
+        error.hashCode,
+        latencyMs.hashCode,
+        ok.hashCode,
+        probedAtMs.hashCode,
+        protocolVersion.hashCode,
+        stderrTail.hashCode,
+      );
+
+  @override
+  String toString() => 'AcpProbeResult(agentName: $agentName, agentVersion: $agentVersion, authMethods: $authMethods, capabilities: $capabilities, error: $error, latencyMs: $latencyMs, ok: $ok, probedAtMs: $probedAtMs, protocolVersion: $protocolVersion, stderrTail: $stderrTail)';
+}
+
+/// Single entry from the official ACP Registry enriched with this Host's install status.
+final class AcpRegistryEntry {
+  const AcpRegistryEntry({
+    required this.description,
+    required this.distributionKind,
+    this.homepage,
+    required this.id,
+    this.installedInstanceId,
+    this.installedVersion,
+    required this.name,
+    this.repository,
+    this.updateAvailable = false,
+    required this.version,
+  });
+
+  factory AcpRegistryEntry.fromJson(Map<String, Object?> json) {
+    return AcpRegistryEntry(
+      description: readJsonString(json, 'description'),
+      distributionKind: AcpDistributionKind.fromJson(readJsonString(json, 'distributionKind')),
+      homepage: readOptionalJsonString(json, 'homepage'),
+      id: readJsonString(json, 'id'),
+      installedInstanceId: readOptionalJsonString(json, 'installedInstanceId'),
+      installedVersion: readOptionalJsonString(json, 'installedVersion'),
+      name: readJsonString(json, 'name'),
+      repository: readOptionalJsonString(json, 'repository'),
+      updateAvailable: readOptionalJsonBool(json, 'updateAvailable') ?? false,
+      version: readJsonString(json, 'version'),
+    );
+  }
+
+  final String description;
+  final AcpDistributionKind distributionKind;
+  final String? homepage;
+  final String id;
+  final String? installedInstanceId;
+  final String? installedVersion;
+  final String name;
+  final String? repository;
+  final bool updateAvailable;
+  final String version;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'description': description,
+        'distributionKind': distributionKind.toJson(),
+        if (homepage != null) 'homepage': homepage,
+        'id': id,
+        if (installedInstanceId != null) 'installedInstanceId': installedInstanceId,
+        if (installedVersion != null) 'installedVersion': installedVersion,
+        'name': name,
+        if (repository != null) 'repository': repository,
+        'updateAvailable': updateAvailable,
+        'version': version,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AcpRegistryEntry &&
+          description == other.description &&
+          distributionKind == other.distributionKind &&
+          homepage == other.homepage &&
+          id == other.id &&
+          installedInstanceId == other.installedInstanceId &&
+          installedVersion == other.installedVersion &&
+          name == other.name &&
+          repository == other.repository &&
+          updateAvailable == other.updateAvailable &&
+          version == other.version);
+
+  @override
+  int get hashCode => Object.hash(
+        description.hashCode,
+        distributionKind.hashCode,
+        homepage.hashCode,
+        id.hashCode,
+        installedInstanceId.hashCode,
+        installedVersion.hashCode,
+        name.hashCode,
+        repository.hashCode,
+        updateAvailable.hashCode,
+        version.hashCode,
+      );
+
+  @override
+  String toString() => 'AcpRegistryEntry(description: $description, distributionKind: $distributionKind, homepage: $homepage, id: $id, installedInstanceId: $installedInstanceId, installedVersion: $installedVersion, name: $name, repository: $repository, updateAvailable: $updateAvailable, version: $version)';
+}
+
+/// Desktop-only sanitized Agent launch configuration summary returned on `AgentInstanceOption`
+/// (never includes plaintext secrets; omitted for `DeviceRole::Mobile`).
+final class AgentConfigSummary {
+  const AgentConfigSummary({
+    this.args = const <String>[],
+    this.authMethodId,
+    this.command,
+    this.env,
+    this.liveOnly = false,
+    this.secretEnvKeys = const <String>[],
+  });
+
+  factory AgentConfigSummary.fromJson(Map<String, Object?> json) {
+    return AgentConfigSummary(
+      args: readOptionalJsonList<String>(json, 'args', (item) => coerceJsonString(item, 'args')) ?? const <String>[],
+      authMethodId: readOptionalJsonString(json, 'authMethodId'),
+      command: readOptionalJsonString(json, 'command'),
+      env: json['env'],
+      liveOnly: readOptionalJsonBool(json, 'liveOnly') ?? false,
+      secretEnvKeys: readOptionalJsonList<String>(json, 'secretEnvKeys', (item) => coerceJsonString(item, 'secretEnvKeys')) ?? const <String>[],
+    );
+  }
+
+  final List<String> args;
+  final String? authMethodId;
+  final String? command;
+  final Object? env;
+  final bool liveOnly;
+  final List<String> secretEnvKeys;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (args.isNotEmpty) 'args': args,
+        if (authMethodId != null) 'authMethodId': authMethodId,
+        if (command != null) 'command': command,
+        'env': env,
+        'liveOnly': liveOnly,
+        if (secretEnvKeys.isNotEmpty) 'secretEnvKeys': secretEnvKeys,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentConfigSummary &&
+          jsonDeepEquals(args, other.args) &&
+          authMethodId == other.authMethodId &&
+          command == other.command &&
+          jsonDeepEquals(env, other.env) &&
+          liveOnly == other.liveOnly &&
+          jsonDeepEquals(secretEnvKeys, other.secretEnvKeys));
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(args),
+        authMethodId.hashCode,
+        command.hashCode,
+        jsonDeepHash(env),
+        liveOnly.hashCode,
+        jsonDeepHash(secretEnvKeys),
+      );
+
+  @override
+  String toString() => 'AgentConfigSummary(args: $args, authMethodId: $authMethodId, command: $command, env: $env, liveOnly: $liveOnly, secretEnvKeys: $secretEnvKeys)';
+}
+
 /// Configured agent instance offered in thread draft options and agent management.
 final class AgentInstanceOption {
   const AgentInstanceOption({
     required this.agentId,
     required this.available,
+    this.configSummary,
     this.defaultModelId,
     required this.displayName,
     required this.id,
@@ -400,6 +794,7 @@ final class AgentInstanceOption {
     return AgentInstanceOption(
       agentId: readJsonString(json, 'agentId'),
       available: readJsonBool(json, 'available'),
+      configSummary: readOptionalJsonModel(json, 'configSummary', AgentConfigSummary.fromJson),
       defaultModelId: readOptionalJsonString(json, 'defaultModelId'),
       displayName: readJsonString(json, 'displayName'),
       id: readJsonString(json, 'id'),
@@ -411,6 +806,7 @@ final class AgentInstanceOption {
 
   final String agentId;
   final bool available;
+  final AgentConfigSummary? configSummary;
   final String? defaultModelId;
   final String displayName;
   final String id;
@@ -421,6 +817,7 @@ final class AgentInstanceOption {
   Map<String, Object?> toJson() => <String, Object?>{
         'agentId': agentId,
         'available': available,
+        if (configSummary case final value?) 'configSummary': value.toJson(),
         if (defaultModelId != null) 'defaultModelId': defaultModelId,
         'displayName': displayName,
         'id': id,
@@ -435,6 +832,7 @@ final class AgentInstanceOption {
       (other is AgentInstanceOption &&
           agentId == other.agentId &&
           available == other.available &&
+          configSummary == other.configSummary &&
           defaultModelId == other.defaultModelId &&
           displayName == other.displayName &&
           id == other.id &&
@@ -446,6 +844,7 @@ final class AgentInstanceOption {
   int get hashCode => Object.hash(
         agentId.hashCode,
         available.hashCode,
+        configSummary.hashCode,
         defaultModelId.hashCode,
         displayName.hashCode,
         id.hashCode,
@@ -455,7 +854,7 @@ final class AgentInstanceOption {
       );
 
   @override
-  String toString() => 'AgentInstanceOption(agentId: $agentId, available: $available, defaultModelId: $defaultModelId, displayName: $displayName, id: $id, models: $models, supportedPermissionModes: $supportedPermissionModes, supportsPlanMode: $supportsPlanMode)';
+  String toString() => 'AgentInstanceOption(agentId: $agentId, available: $available, configSummary: $configSummary, defaultModelId: $defaultModelId, displayName: $displayName, id: $id, models: $models, supportedPermissionModes: $supportedPermissionModes, supportsPlanMode: $supportsPlanMode)';
 }
 
 /// Model option offered by a configured agent instance.
@@ -888,6 +1287,252 @@ final class ImageAttachmentRef {
   String toString() => 'ImageAttachmentRef(fileName: $fileName, height: $height, id: $id, mimeType: $mimeType, sizeBytes: $sizeBytes, width: $width)';
 }
 
+/// Read-only external or project MCP configuration file scanned by the Host.
+final class McpDiscoveredFile {
+  const McpDiscoveredFile({
+    this.diagnostic,
+    this.path,
+    required this.serverCount,
+    required this.sourceKind,
+  });
+
+  factory McpDiscoveredFile.fromJson(Map<String, Object?> json) {
+    return McpDiscoveredFile(
+      diagnostic: readOptionalJsonString(json, 'diagnostic'),
+      path: readOptionalJsonString(json, 'path'),
+      serverCount: readJsonInt(json, 'serverCount'),
+      sourceKind: readJsonString(json, 'sourceKind'),
+    );
+  }
+
+  final String? diagnostic;
+  final String? path;
+  final int serverCount;
+  final String sourceKind;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (diagnostic != null) 'diagnostic': diagnostic,
+        if (path != null) 'path': path,
+        'serverCount': serverCount,
+        'sourceKind': sourceKind,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpDiscoveredFile &&
+          diagnostic == other.diagnostic &&
+          path == other.path &&
+          serverCount == other.serverCount &&
+          sourceKind == other.sourceKind);
+
+  @override
+  int get hashCode => Object.hash(
+        diagnostic.hashCode,
+        path.hashCode,
+        serverCount.hashCode,
+        sourceKind.hashCode,
+      );
+
+  @override
+  String toString() => 'McpDiscoveredFile(diagnostic: $diagnostic, path: $path, serverCount: $serverCount, sourceKind: $sourceKind)';
+}
+
+/// Result summary of a live MCP `initialize` + `tools/list` probe on the target Host.
+final class McpProbeSummary {
+  const McpProbeSummary({
+    this.error,
+    required this.latencyMs,
+    required this.ok,
+    required this.probedAtMs,
+    this.protocolVersion,
+    this.serverName,
+    this.serverVersion,
+    this.tools = const <McpToolSummary>[],
+  });
+
+  factory McpProbeSummary.fromJson(Map<String, Object?> json) {
+    return McpProbeSummary(
+      error: readOptionalJsonString(json, 'error'),
+      latencyMs: readJsonInt(json, 'latencyMs'),
+      ok: readJsonBool(json, 'ok'),
+      probedAtMs: readJsonInt(json, 'probedAtMs'),
+      protocolVersion: readOptionalJsonString(json, 'protocolVersion'),
+      serverName: readOptionalJsonString(json, 'serverName'),
+      serverVersion: readOptionalJsonString(json, 'serverVersion'),
+      tools: readOptionalJsonList<McpToolSummary>(json, 'tools', (item) => McpToolSummary.fromJson(coerceJsonObject(item, 'tools'))) ?? const <McpToolSummary>[],
+    );
+  }
+
+  final String? error;
+  final int latencyMs;
+  final bool ok;
+  final int probedAtMs;
+  final String? protocolVersion;
+  final String? serverName;
+  final String? serverVersion;
+  final List<McpToolSummary> tools;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (error != null) 'error': error,
+        'latencyMs': latencyMs,
+        'ok': ok,
+        'probedAtMs': probedAtMs,
+        if (protocolVersion != null) 'protocolVersion': protocolVersion,
+        if (serverName != null) 'serverName': serverName,
+        if (serverVersion != null) 'serverVersion': serverVersion,
+        if (tools.isNotEmpty) 'tools': tools.map((item) => item.toJson()).toList(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpProbeSummary &&
+          error == other.error &&
+          latencyMs == other.latencyMs &&
+          ok == other.ok &&
+          probedAtMs == other.probedAtMs &&
+          protocolVersion == other.protocolVersion &&
+          serverName == other.serverName &&
+          serverVersion == other.serverVersion &&
+          jsonDeepEquals(tools, other.tools));
+
+  @override
+  int get hashCode => Object.hash(
+        error.hashCode,
+        latencyMs.hashCode,
+        ok.hashCode,
+        probedAtMs.hashCode,
+        protocolVersion.hashCode,
+        serverName.hashCode,
+        serverVersion.hashCode,
+        jsonDeepHash(tools),
+      );
+
+  @override
+  String toString() => 'McpProbeSummary(error: $error, latencyMs: $latencyMs, ok: $ok, probedAtMs: $probedAtMs, protocolVersion: $protocolVersion, serverName: $serverName, serverVersion: $serverVersion, tools: $tools)';
+}
+
+/// Sanitized MCP server entry returned by `mcp.list` and capability mutations.
+final class McpServerEntry {
+  const McpServerEntry({
+    this.agentAllowlist = const <String>[],
+    required this.enabled,
+    required this.id,
+    this.lastProbe,
+    required this.name,
+    required this.scope,
+    this.shadowedBy,
+    required this.source,
+    required this.transport,
+  });
+
+  factory McpServerEntry.fromJson(Map<String, Object?> json) {
+    return McpServerEntry(
+      agentAllowlist: readOptionalJsonList<String>(json, 'agentAllowlist', (item) => coerceJsonString(item, 'agentAllowlist')) ?? const <String>[],
+      enabled: readJsonBool(json, 'enabled'),
+      id: readJsonString(json, 'id'),
+      lastProbe: readOptionalJsonModel(json, 'lastProbe', McpProbeSummary.fromJson),
+      name: readJsonString(json, 'name'),
+      scope: McpServerScope.fromJson(readJsonObject(json, 'scope')),
+      shadowedBy: readOptionalJsonString(json, 'shadowedBy'),
+      source: McpServerSource.fromJson(readJsonObject(json, 'source')),
+      transport: McpTransport.fromJson(readJsonObject(json, 'transport')),
+    );
+  }
+
+  final List<String> agentAllowlist;
+  final bool enabled;
+  final String id;
+  final McpProbeSummary? lastProbe;
+  final String name;
+  final McpServerScope scope;
+  final String? shadowedBy;
+  final McpServerSource source;
+  final McpTransport transport;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (agentAllowlist.isNotEmpty) 'agentAllowlist': agentAllowlist,
+        'enabled': enabled,
+        'id': id,
+        if (lastProbe case final value?) 'lastProbe': value.toJson(),
+        'name': name,
+        'scope': scope.toJson(),
+        if (shadowedBy != null) 'shadowedBy': shadowedBy,
+        'source': source.toJson(),
+        'transport': transport.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpServerEntry &&
+          jsonDeepEquals(agentAllowlist, other.agentAllowlist) &&
+          enabled == other.enabled &&
+          id == other.id &&
+          lastProbe == other.lastProbe &&
+          name == other.name &&
+          scope == other.scope &&
+          shadowedBy == other.shadowedBy &&
+          source == other.source &&
+          transport == other.transport);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(agentAllowlist),
+        enabled.hashCode,
+        id.hashCode,
+        lastProbe.hashCode,
+        name.hashCode,
+        scope.hashCode,
+        shadowedBy.hashCode,
+        source.hashCode,
+        transport.hashCode,
+      );
+
+  @override
+  String toString() => 'McpServerEntry(agentAllowlist: $agentAllowlist, enabled: $enabled, id: $id, lastProbe: $lastProbe, name: $name, scope: $scope, shadowedBy: $shadowedBy, source: $source, transport: $transport)';
+}
+
+/// Single MCP tool metadata discovered during `mcp.probe`.
+final class McpToolSummary {
+  const McpToolSummary({
+    this.description,
+    required this.name,
+  });
+
+  factory McpToolSummary.fromJson(Map<String, Object?> json) {
+    return McpToolSummary(
+      description: readOptionalJsonString(json, 'description'),
+      name: readJsonString(json, 'name'),
+    );
+  }
+
+  final String? description;
+  final String name;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (description != null) 'description': description,
+        'name': name,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpToolSummary &&
+          description == other.description &&
+          name == other.name);
+
+  @override
+  int get hashCode => Object.hash(
+        description.hashCode,
+        name.hashCode,
+      );
+
+  @override
+  String toString() => 'McpToolSummary(description: $description, name: $name)';
+}
+
 /// View of a pending approval or question request.
 final class PendingRequestView {
   const PendingRequestView({
@@ -1275,6 +1920,215 @@ final class RunSummary {
   String toString() => 'RunSummary(checkpointId: $checkpointId, completedAt: $completedAt, errorCode: $errorCode, errorMessage: $errorMessage, id: $id, startedAt: $startedAt, status: $status, threadId: $threadId)';
 }
 
+/// Full `SKILL.md` detail payload returned by Desktop-only `skill.read`.
+final class SkillDetail {
+  const SkillDetail({
+    required this.body,
+    this.compatibility,
+    this.files = const <String>[],
+    this.frontmatter,
+    this.license,
+    this.metadata,
+    this.path,
+    required this.summary,
+  });
+
+  factory SkillDetail.fromJson(Map<String, Object?> json) {
+    return SkillDetail(
+      body: readJsonString(json, 'body'),
+      compatibility: readOptionalJsonString(json, 'compatibility'),
+      files: readOptionalJsonList<String>(json, 'files', (item) => coerceJsonString(item, 'files')) ?? const <String>[],
+      frontmatter: json['frontmatter'],
+      license: readOptionalJsonString(json, 'license'),
+      metadata: json['metadata'],
+      path: readOptionalJsonString(json, 'path'),
+      summary: SkillSummary.fromJson(readJsonObject(json, 'summary')),
+    );
+  }
+
+  final String body;
+  final String? compatibility;
+  final List<String> files;
+  final Object? frontmatter;
+  final String? license;
+  final Object? metadata;
+  final String? path;
+  final SkillSummary summary;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'body': body,
+        if (compatibility != null) 'compatibility': compatibility,
+        if (files.isNotEmpty) 'files': files,
+        'frontmatter': frontmatter,
+        if (license != null) 'license': license,
+        'metadata': metadata,
+        if (path != null) 'path': path,
+        'summary': summary.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillDetail &&
+          body == other.body &&
+          compatibility == other.compatibility &&
+          jsonDeepEquals(files, other.files) &&
+          jsonDeepEquals(frontmatter, other.frontmatter) &&
+          license == other.license &&
+          jsonDeepEquals(metadata, other.metadata) &&
+          path == other.path &&
+          summary == other.summary);
+
+  @override
+  int get hashCode => Object.hash(
+        body.hashCode,
+        compatibility.hashCode,
+        jsonDeepHash(files),
+        jsonDeepHash(frontmatter),
+        license.hashCode,
+        jsonDeepHash(metadata),
+        path.hashCode,
+        summary.hashCode,
+      );
+
+  @override
+  String toString() => 'SkillDetail(body: $body, compatibility: $compatibility, files: $files, frontmatter: $frontmatter, license: $license, metadata: $metadata, path: $path, summary: $summary)';
+}
+
+/// Compact reference to an invoked Skill attached to `ThreadCreateParams` / `RunStartParams` and
+/// persisted in `ThreadEventPayload::MessageUser` for inline Skill pill replay.
+final class SkillRef {
+  const SkillRef({
+    required this.id,
+    required this.name,
+  });
+
+  factory SkillRef.fromJson(Map<String, Object?> json) {
+    return SkillRef(
+      id: readJsonString(json, 'id'),
+      name: readJsonString(json, 'name'),
+    );
+  }
+
+  final String id;
+  final String name;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'id': id,
+        'name': name,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillRef &&
+          id == other.id &&
+          name == other.name);
+
+  @override
+  int get hashCode => Object.hash(
+        id.hashCode,
+        name.hashCode,
+      );
+
+  @override
+  String toString() => 'SkillRef(id: $id, name: $name)';
+}
+
+/// Lightweight `SKILL.md` metadata summary returned by `skill.list` (never includes Markdown body;
+/// host-local paths inside `source` are redacted for Mobile clients).
+final class SkillSummary {
+  const SkillSummary({
+    required this.description,
+    this.diagnostic,
+    required this.editable,
+    required this.enabled,
+    required this.fileCount,
+    required this.id,
+    required this.name,
+    required this.scope,
+    this.shadowedBy,
+    required this.slug,
+    required this.source,
+  });
+
+  factory SkillSummary.fromJson(Map<String, Object?> json) {
+    return SkillSummary(
+      description: readJsonString(json, 'description'),
+      diagnostic: readOptionalJsonString(json, 'diagnostic'),
+      editable: readJsonBool(json, 'editable'),
+      enabled: readJsonBool(json, 'enabled'),
+      fileCount: readJsonInt(json, 'fileCount'),
+      id: readJsonString(json, 'id'),
+      name: readJsonString(json, 'name'),
+      scope: SkillScope.fromJson(readJsonObject(json, 'scope')),
+      shadowedBy: readOptionalJsonString(json, 'shadowedBy'),
+      slug: readJsonString(json, 'slug'),
+      source: SkillSource.fromJson(readJsonObject(json, 'source')),
+    );
+  }
+
+  final String description;
+  final String? diagnostic;
+  final bool editable;
+  final bool enabled;
+  final int fileCount;
+  final String id;
+  final String name;
+  final SkillScope scope;
+  final String? shadowedBy;
+  final String slug;
+  final SkillSource source;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'description': description,
+        if (diagnostic != null) 'diagnostic': diagnostic,
+        'editable': editable,
+        'enabled': enabled,
+        'fileCount': fileCount,
+        'id': id,
+        'name': name,
+        'scope': scope.toJson(),
+        if (shadowedBy != null) 'shadowedBy': shadowedBy,
+        'slug': slug,
+        'source': source.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillSummary &&
+          description == other.description &&
+          diagnostic == other.diagnostic &&
+          editable == other.editable &&
+          enabled == other.enabled &&
+          fileCount == other.fileCount &&
+          id == other.id &&
+          name == other.name &&
+          scope == other.scope &&
+          shadowedBy == other.shadowedBy &&
+          slug == other.slug &&
+          source == other.source);
+
+  @override
+  int get hashCode => Object.hash(
+        description.hashCode,
+        diagnostic.hashCode,
+        editable.hashCode,
+        enabled.hashCode,
+        fileCount.hashCode,
+        id.hashCode,
+        name.hashCode,
+        scope.hashCode,
+        shadowedBy.hashCode,
+        slug.hashCode,
+        source.hashCode,
+      );
+
+  @override
+  String toString() => 'SkillSummary(description: $description, diagnostic: $diagnostic, editable: $editable, enabled: $enabled, fileCount: $fileCount, id: $id, name: $name, scope: $scope, shadowedBy: $shadowedBy, slug: $slug, source: $source)';
+}
+
 /// Append-only thread timeline event paginated strictly by monotonic `seq`.
 final class ThreadEvent {
   const ThreadEvent({
@@ -1581,6 +2435,7 @@ sealed class HostEvent {
       'thread-delta' => HostEventThreadDelta.fromJson(json),
       'request-pending' => HostEventRequestPending.fromJson(json),
       'request-resolved' => HostEventRequestResolved.fromJson(json),
+      'capabilities-changed' => HostEventCapabilitiesChanged.fromJson(json),
       _ => HostEventUnknown(
         rawType: tag is String ? tag : 'unknown',
         rawJson: Map<String, Object?>.unmodifiable(json),
@@ -1855,6 +2710,48 @@ final class HostEventRequestResolved extends HostEvent {
   String toString() => 'HostEventRequestResolved(requestId: $requestId, runId: $runId, state: $state, threadId: $threadId)';
 }
 
+final class HostEventCapabilitiesChanged extends HostEvent {
+  const HostEventCapabilitiesChanged({
+    required this.kind,
+    this.projectId,
+  });
+
+  factory HostEventCapabilitiesChanged.fromJson(Map<String, Object?> json) {
+    return HostEventCapabilitiesChanged(
+      kind: CapabilityChangeKind.fromJson(readJsonString(json, 'kind')),
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  @override
+  String get type => 'capabilities-changed';
+  final CapabilityChangeKind kind;
+  final ProjectId? projectId;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'capabilities-changed',
+        'kind': kind.toJson(),
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventCapabilitiesChanged &&
+          kind == other.kind &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => Object.hash(
+        kind.hashCode,
+        projectId.hashCode,
+      );
+
+  @override
+  String toString() => 'HostEventCapabilitiesChanged(kind: $kind, projectId: $projectId)';
+}
+
 /// Forward-compatible fallback for unrecognized `HostEvent` variants.
 final class HostEventUnknown extends HostEvent {
   const HostEventUnknown({
@@ -1886,6 +2783,852 @@ final class HostEventUnknown extends HostEvent {
 
   @override
   String toString() => 'HostEventUnknown(rawType: $rawType, rawJson: $rawJson)';
+}
+
+/// Visibility scope of an MCP server entry on a Host.
+sealed class McpServerScope {
+  const McpServerScope();
+
+  String get kind;
+
+  factory McpServerScope.fromJson(Map<String, Object?> json) {
+    final tag = json['kind'];
+    return switch (tag) {
+      'global' => McpServerScopeGlobal.fromJson(json),
+      'project' => McpServerScopeProject.fromJson(json),
+      _ => McpServerScopeUnknown(
+        rawKind: tag is String ? tag : 'unknown',
+        rawJson: Map<String, Object?>.unmodifiable(json),
+      ),
+    };
+  }
+
+  Map<String, Object?> toJson();
+}
+
+final class McpServerScopeGlobal extends McpServerScope {
+  const McpServerScopeGlobal();
+
+  factory McpServerScopeGlobal.fromJson(Map<String, Object?> json) {
+    return const McpServerScopeGlobal();
+  }
+
+  @override
+  String get kind => 'global';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'global',
+      };
+
+  @override
+  bool operator ==(Object other) => identical(this, other) || other is McpServerScopeGlobal;
+
+  @override
+  int get hashCode => (McpServerScopeGlobal).hashCode;
+
+  @override
+  String toString() => 'McpServerScopeGlobal()';
+}
+
+final class McpServerScopeProject extends McpServerScope {
+  const McpServerScopeProject({
+    required this.projectId,
+  });
+
+  factory McpServerScopeProject.fromJson(Map<String, Object?> json) {
+    return McpServerScopeProject(
+      projectId: readJsonString(json, 'projectId'),
+    );
+  }
+
+  @override
+  String get kind => 'project';
+  final ProjectId projectId;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'project',
+        'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpServerScopeProject &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => projectId.hashCode;
+
+  @override
+  String toString() => 'McpServerScopeProject(projectId: $projectId)';
+}
+
+/// Forward-compatible fallback for unrecognized `McpServerScope` variants.
+final class McpServerScopeUnknown extends McpServerScope {
+  const McpServerScopeUnknown({
+    this.rawKind = 'unknown',
+    this.rawJson = const <String, Object?>{},
+  });
+
+  final String rawKind;
+  final Map<String, Object?> rawJson;
+
+  @override
+  String get kind => rawKind;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        ...rawJson,
+        'kind': rawKind,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpServerScopeUnknown &&
+          rawKind == other.rawKind &&
+          jsonDeepEquals(rawJson, other.rawJson));
+
+  @override
+  int get hashCode => Object.hash(rawKind, jsonDeepHash(rawJson));
+
+  @override
+  String toString() => 'McpServerScopeUnknown(rawKind: $rawKind, rawJson: $rawJson)';
+}
+
+/// Origin of an MCP server entry (Pigcode-managed, built-in bridge, or read-only discovered).
+sealed class McpServerSource {
+  const McpServerSource();
+
+  String get kind;
+
+  factory McpServerSource.fromJson(Map<String, Object?> json) {
+    final tag = json['kind'];
+    return switch (tag) {
+      'builtin' => McpServerSourceBuiltin.fromJson(json),
+      'managed' => McpServerSourceManaged.fromJson(json),
+      'project-file' => McpServerSourceProjectFile.fromJson(json),
+      'external-cli' => McpServerSourceExternalCli.fromJson(json),
+      _ => McpServerSourceUnknown(
+        rawKind: tag is String ? tag : 'unknown',
+        rawJson: Map<String, Object?>.unmodifiable(json),
+      ),
+    };
+  }
+
+  Map<String, Object?> toJson();
+}
+
+final class McpServerSourceBuiltin extends McpServerSource {
+  const McpServerSourceBuiltin();
+
+  factory McpServerSourceBuiltin.fromJson(Map<String, Object?> json) {
+    return const McpServerSourceBuiltin();
+  }
+
+  @override
+  String get kind => 'builtin';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'builtin',
+      };
+
+  @override
+  bool operator ==(Object other) => identical(this, other) || other is McpServerSourceBuiltin;
+
+  @override
+  int get hashCode => (McpServerSourceBuiltin).hashCode;
+
+  @override
+  String toString() => 'McpServerSourceBuiltin()';
+}
+
+final class McpServerSourceManaged extends McpServerSource {
+  const McpServerSourceManaged();
+
+  factory McpServerSourceManaged.fromJson(Map<String, Object?> json) {
+    return const McpServerSourceManaged();
+  }
+
+  @override
+  String get kind => 'managed';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'managed',
+      };
+
+  @override
+  bool operator ==(Object other) => identical(this, other) || other is McpServerSourceManaged;
+
+  @override
+  int get hashCode => (McpServerSourceManaged).hashCode;
+
+  @override
+  String toString() => 'McpServerSourceManaged()';
+}
+
+final class McpServerSourceProjectFile extends McpServerSource {
+  const McpServerSourceProjectFile({
+    this.path,
+  });
+
+  factory McpServerSourceProjectFile.fromJson(Map<String, Object?> json) {
+    return McpServerSourceProjectFile(
+      path: readOptionalJsonString(json, 'path'),
+    );
+  }
+
+  @override
+  String get kind => 'project-file';
+  final String? path;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'project-file',
+        if (path != null) 'path': path,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpServerSourceProjectFile &&
+          path == other.path);
+
+  @override
+  int get hashCode => path.hashCode;
+
+  @override
+  String toString() => 'McpServerSourceProjectFile(path: $path)';
+}
+
+final class McpServerSourceExternalCli extends McpServerSource {
+  const McpServerSourceExternalCli({
+    required this.cli,
+    this.path,
+  });
+
+  factory McpServerSourceExternalCli.fromJson(Map<String, Object?> json) {
+    return McpServerSourceExternalCli(
+      cli: readJsonString(json, 'cli'),
+      path: readOptionalJsonString(json, 'path'),
+    );
+  }
+
+  @override
+  String get kind => 'external-cli';
+  final String cli;
+  final String? path;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'external-cli',
+        'cli': cli,
+        if (path != null) 'path': path,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpServerSourceExternalCli &&
+          cli == other.cli &&
+          path == other.path);
+
+  @override
+  int get hashCode => Object.hash(
+        cli.hashCode,
+        path.hashCode,
+      );
+
+  @override
+  String toString() => 'McpServerSourceExternalCli(cli: $cli, path: $path)';
+}
+
+/// Forward-compatible fallback for unrecognized `McpServerSource` variants.
+final class McpServerSourceUnknown extends McpServerSource {
+  const McpServerSourceUnknown({
+    this.rawKind = 'unknown',
+    this.rawJson = const <String, Object?>{},
+  });
+
+  final String rawKind;
+  final Map<String, Object?> rawJson;
+
+  @override
+  String get kind => rawKind;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        ...rawJson,
+        'kind': rawKind,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpServerSourceUnknown &&
+          rawKind == other.rawKind &&
+          jsonDeepEquals(rawJson, other.rawJson));
+
+  @override
+  int get hashCode => Object.hash(rawKind, jsonDeepHash(rawJson));
+
+  @override
+  String toString() => 'McpServerSourceUnknown(rawKind: $rawKind, rawJson: $rawJson)';
+}
+
+/// Sanitized MCP transport definition (secret values are sealed on the Host via `local:v1:` and
+/// never transmitted back to clients; only secret key names are exposed).
+sealed class McpTransport {
+  const McpTransport();
+
+  String get kind;
+
+  factory McpTransport.fromJson(Map<String, Object?> json) {
+    final tag = json['kind'];
+    return switch (tag) {
+      'stdio' => McpTransportStdio.fromJson(json),
+      'http' => McpTransportHttp.fromJson(json),
+      'sse' => McpTransportSse.fromJson(json),
+      _ => McpTransportUnknown(
+        rawKind: tag is String ? tag : 'unknown',
+        rawJson: Map<String, Object?>.unmodifiable(json),
+      ),
+    };
+  }
+
+  Map<String, Object?> toJson();
+}
+
+final class McpTransportStdio extends McpTransport {
+  const McpTransportStdio({
+    this.args = const <String>[],
+    required this.command,
+    this.cwd,
+    this.env,
+    this.secretEnvKeys = const <String>[],
+  });
+
+  factory McpTransportStdio.fromJson(Map<String, Object?> json) {
+    return McpTransportStdio(
+      args: readOptionalJsonList<String>(json, 'args', (item) => coerceJsonString(item, 'args')) ?? const <String>[],
+      command: readJsonString(json, 'command'),
+      cwd: readOptionalJsonString(json, 'cwd'),
+      env: json['env'],
+      secretEnvKeys: readOptionalJsonList<String>(json, 'secretEnvKeys', (item) => coerceJsonString(item, 'secretEnvKeys')) ?? const <String>[],
+    );
+  }
+
+  @override
+  String get kind => 'stdio';
+  final List<String> args;
+  final String command;
+  final String? cwd;
+  final Object? env;
+  final List<String> secretEnvKeys;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'stdio',
+        if (args.isNotEmpty) 'args': args,
+        'command': command,
+        if (cwd != null) 'cwd': cwd,
+        'env': env,
+        if (secretEnvKeys.isNotEmpty) 'secretEnvKeys': secretEnvKeys,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpTransportStdio &&
+          jsonDeepEquals(args, other.args) &&
+          command == other.command &&
+          cwd == other.cwd &&
+          jsonDeepEquals(env, other.env) &&
+          jsonDeepEquals(secretEnvKeys, other.secretEnvKeys));
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(args),
+        command.hashCode,
+        cwd.hashCode,
+        jsonDeepHash(env),
+        jsonDeepHash(secretEnvKeys),
+      );
+
+  @override
+  String toString() => 'McpTransportStdio(args: $args, command: $command, cwd: $cwd, env: $env, secretEnvKeys: $secretEnvKeys)';
+}
+
+final class McpTransportHttp extends McpTransport {
+  const McpTransportHttp({
+    this.headers,
+    this.secretHeaderKeys = const <String>[],
+    required this.url,
+  });
+
+  factory McpTransportHttp.fromJson(Map<String, Object?> json) {
+    return McpTransportHttp(
+      headers: json['headers'],
+      secretHeaderKeys: readOptionalJsonList<String>(json, 'secretHeaderKeys', (item) => coerceJsonString(item, 'secretHeaderKeys')) ?? const <String>[],
+      url: readJsonString(json, 'url'),
+    );
+  }
+
+  @override
+  String get kind => 'http';
+  final Object? headers;
+  final List<String> secretHeaderKeys;
+  final String url;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'http',
+        'headers': headers,
+        if (secretHeaderKeys.isNotEmpty) 'secretHeaderKeys': secretHeaderKeys,
+        'url': url,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpTransportHttp &&
+          jsonDeepEquals(headers, other.headers) &&
+          jsonDeepEquals(secretHeaderKeys, other.secretHeaderKeys) &&
+          url == other.url);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(headers),
+        jsonDeepHash(secretHeaderKeys),
+        url.hashCode,
+      );
+
+  @override
+  String toString() => 'McpTransportHttp(headers: $headers, secretHeaderKeys: $secretHeaderKeys, url: $url)';
+}
+
+final class McpTransportSse extends McpTransport {
+  const McpTransportSse({
+    this.headers,
+    this.secretHeaderKeys = const <String>[],
+    required this.url,
+  });
+
+  factory McpTransportSse.fromJson(Map<String, Object?> json) {
+    return McpTransportSse(
+      headers: json['headers'],
+      secretHeaderKeys: readOptionalJsonList<String>(json, 'secretHeaderKeys', (item) => coerceJsonString(item, 'secretHeaderKeys')) ?? const <String>[],
+      url: readJsonString(json, 'url'),
+    );
+  }
+
+  @override
+  String get kind => 'sse';
+  final Object? headers;
+  final List<String> secretHeaderKeys;
+  final String url;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'sse',
+        'headers': headers,
+        if (secretHeaderKeys.isNotEmpty) 'secretHeaderKeys': secretHeaderKeys,
+        'url': url,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpTransportSse &&
+          jsonDeepEquals(headers, other.headers) &&
+          jsonDeepEquals(secretHeaderKeys, other.secretHeaderKeys) &&
+          url == other.url);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(headers),
+        jsonDeepHash(secretHeaderKeys),
+        url.hashCode,
+      );
+
+  @override
+  String toString() => 'McpTransportSse(headers: $headers, secretHeaderKeys: $secretHeaderKeys, url: $url)';
+}
+
+/// Forward-compatible fallback for unrecognized `McpTransport` variants.
+final class McpTransportUnknown extends McpTransport {
+  const McpTransportUnknown({
+    this.rawKind = 'unknown',
+    this.rawJson = const <String, Object?>{},
+  });
+
+  final String rawKind;
+  final Map<String, Object?> rawJson;
+
+  @override
+  String get kind => rawKind;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        ...rawJson,
+        'kind': rawKind,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpTransportUnknown &&
+          rawKind == other.rawKind &&
+          jsonDeepEquals(rawJson, other.rawJson));
+
+  @override
+  int get hashCode => Object.hash(rawKind, jsonDeepHash(rawJson));
+
+  @override
+  String toString() => 'McpTransportUnknown(rawKind: $rawKind, rawJson: $rawJson)';
+}
+
+/// Visibility scope of a `SKILL.md` entry on a Host.
+sealed class SkillScope {
+  const SkillScope();
+
+  String get kind;
+
+  factory SkillScope.fromJson(Map<String, Object?> json) {
+    final tag = json['kind'];
+    return switch (tag) {
+      'global' => SkillScopeGlobal.fromJson(json),
+      'project' => SkillScopeProject.fromJson(json),
+      _ => SkillScopeUnknown(
+        rawKind: tag is String ? tag : 'unknown',
+        rawJson: Map<String, Object?>.unmodifiable(json),
+      ),
+    };
+  }
+
+  Map<String, Object?> toJson();
+}
+
+final class SkillScopeGlobal extends SkillScope {
+  const SkillScopeGlobal();
+
+  factory SkillScopeGlobal.fromJson(Map<String, Object?> json) {
+    return const SkillScopeGlobal();
+  }
+
+  @override
+  String get kind => 'global';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'global',
+      };
+
+  @override
+  bool operator ==(Object other) => identical(this, other) || other is SkillScopeGlobal;
+
+  @override
+  int get hashCode => (SkillScopeGlobal).hashCode;
+
+  @override
+  String toString() => 'SkillScopeGlobal()';
+}
+
+final class SkillScopeProject extends SkillScope {
+  const SkillScopeProject({
+    required this.projectId,
+  });
+
+  factory SkillScopeProject.fromJson(Map<String, Object?> json) {
+    return SkillScopeProject(
+      projectId: readJsonString(json, 'projectId'),
+    );
+  }
+
+  @override
+  String get kind => 'project';
+  final ProjectId projectId;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'project',
+        'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillScopeProject &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => projectId.hashCode;
+
+  @override
+  String toString() => 'SkillScopeProject(projectId: $projectId)';
+}
+
+/// Forward-compatible fallback for unrecognized `SkillScope` variants.
+final class SkillScopeUnknown extends SkillScope {
+  const SkillScopeUnknown({
+    this.rawKind = 'unknown',
+    this.rawJson = const <String, Object?>{},
+  });
+
+  final String rawKind;
+  final Map<String, Object?> rawJson;
+
+  @override
+  String get kind => rawKind;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        ...rawJson,
+        'kind': rawKind,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillScopeUnknown &&
+          rawKind == other.rawKind &&
+          jsonDeepEquals(rawJson, other.rawJson));
+
+  @override
+  int get hashCode => Object.hash(rawKind, jsonDeepHash(rawJson));
+
+  @override
+  String toString() => 'SkillScopeUnknown(rawKind: $rawKind, rawJson: $rawJson)';
+}
+
+/// Discovery origin of a `SKILL.md` entry across the 5-tier precedence hierarchy (RFC 05 §3.1).
+sealed class SkillSource {
+  const SkillSource();
+
+  String get kind;
+
+  factory SkillSource.fromJson(Map<String, Object?> json) {
+    final tag = json['kind'];
+    return switch (tag) {
+      'managed-global' => SkillSourceManagedGlobal.fromJson(json),
+      'project-agents' => SkillSourceProjectAgents.fromJson(json),
+      'project-claude' => SkillSourceProjectClaude.fromJson(json),
+      'external-user' => SkillSourceExternalUser.fromJson(json),
+      'universal-user' => SkillSourceUniversalUser.fromJson(json),
+      _ => SkillSourceUnknown(
+        rawKind: tag is String ? tag : 'unknown',
+        rawJson: Map<String, Object?>.unmodifiable(json),
+      ),
+    };
+  }
+
+  Map<String, Object?> toJson();
+}
+
+final class SkillSourceManagedGlobal extends SkillSource {
+  const SkillSourceManagedGlobal();
+
+  factory SkillSourceManagedGlobal.fromJson(Map<String, Object?> json) {
+    return const SkillSourceManagedGlobal();
+  }
+
+  @override
+  String get kind => 'managed-global';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'managed-global',
+      };
+
+  @override
+  bool operator ==(Object other) => identical(this, other) || other is SkillSourceManagedGlobal;
+
+  @override
+  int get hashCode => (SkillSourceManagedGlobal).hashCode;
+
+  @override
+  String toString() => 'SkillSourceManagedGlobal()';
+}
+
+final class SkillSourceProjectAgents extends SkillSource {
+  const SkillSourceProjectAgents({
+    this.path,
+  });
+
+  factory SkillSourceProjectAgents.fromJson(Map<String, Object?> json) {
+    return SkillSourceProjectAgents(
+      path: readOptionalJsonString(json, 'path'),
+    );
+  }
+
+  @override
+  String get kind => 'project-agents';
+  final String? path;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'project-agents',
+        if (path != null) 'path': path,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillSourceProjectAgents &&
+          path == other.path);
+
+  @override
+  int get hashCode => path.hashCode;
+
+  @override
+  String toString() => 'SkillSourceProjectAgents(path: $path)';
+}
+
+final class SkillSourceProjectClaude extends SkillSource {
+  const SkillSourceProjectClaude({
+    this.path,
+  });
+
+  factory SkillSourceProjectClaude.fromJson(Map<String, Object?> json) {
+    return SkillSourceProjectClaude(
+      path: readOptionalJsonString(json, 'path'),
+    );
+  }
+
+  @override
+  String get kind => 'project-claude';
+  final String? path;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'project-claude',
+        if (path != null) 'path': path,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillSourceProjectClaude &&
+          path == other.path);
+
+  @override
+  int get hashCode => path.hashCode;
+
+  @override
+  String toString() => 'SkillSourceProjectClaude(path: $path)';
+}
+
+final class SkillSourceExternalUser extends SkillSource {
+  const SkillSourceExternalUser({
+    required this.cli,
+    this.path,
+  });
+
+  factory SkillSourceExternalUser.fromJson(Map<String, Object?> json) {
+    return SkillSourceExternalUser(
+      cli: readJsonString(json, 'cli'),
+      path: readOptionalJsonString(json, 'path'),
+    );
+  }
+
+  @override
+  String get kind => 'external-user';
+  final String cli;
+  final String? path;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'external-user',
+        'cli': cli,
+        if (path != null) 'path': path,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillSourceExternalUser &&
+          cli == other.cli &&
+          path == other.path);
+
+  @override
+  int get hashCode => Object.hash(
+        cli.hashCode,
+        path.hashCode,
+      );
+
+  @override
+  String toString() => 'SkillSourceExternalUser(cli: $cli, path: $path)';
+}
+
+final class SkillSourceUniversalUser extends SkillSource {
+  const SkillSourceUniversalUser({
+    this.path,
+  });
+
+  factory SkillSourceUniversalUser.fromJson(Map<String, Object?> json) {
+    return SkillSourceUniversalUser(
+      path: readOptionalJsonString(json, 'path'),
+    );
+  }
+
+  @override
+  String get kind => 'universal-user';
+  final String? path;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': 'universal-user',
+        if (path != null) 'path': path,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillSourceUniversalUser &&
+          path == other.path);
+
+  @override
+  int get hashCode => path.hashCode;
+
+  @override
+  String toString() => 'SkillSourceUniversalUser(path: $path)';
+}
+
+/// Forward-compatible fallback for unrecognized `SkillSource` variants.
+final class SkillSourceUnknown extends SkillSource {
+  const SkillSourceUnknown({
+    this.rawKind = 'unknown',
+    this.rawJson = const <String, Object?>{},
+  });
+
+  final String rawKind;
+  final Map<String, Object?> rawJson;
+
+  @override
+  String get kind => rawKind;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        ...rawJson,
+        'kind': rawKind,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillSourceUnknown &&
+          rawKind == other.rawKind &&
+          jsonDeepEquals(rawJson, other.rawJson));
+
+  @override
+  int get hashCode => Object.hash(rawKind, jsonDeepHash(rawJson));
+
+  @override
+  String toString() => 'SkillSourceUnknown(rawKind: $rawKind, rawJson: $rawJson)';
 }
 
 /// Tagged union of all canonical thread timeline event payloads.
@@ -2135,12 +3878,14 @@ final class ThreadEventPayloadRunInterrupted extends ThreadEventPayload {
 final class ThreadEventPayloadMessageUser extends ThreadEventPayload {
   const ThreadEventPayloadMessageUser({
     this.attachments = const <ImageAttachmentRef>[],
+    this.skillRefs = const <SkillRef>[],
     required this.text,
   });
 
   factory ThreadEventPayloadMessageUser.fromJson(Map<String, Object?> json) {
     return ThreadEventPayloadMessageUser(
       attachments: readOptionalJsonList<ImageAttachmentRef>(json, 'attachments', (item) => ImageAttachmentRef.fromJson(coerceJsonObject(item, 'attachments'))) ?? const <ImageAttachmentRef>[],
+      skillRefs: readOptionalJsonList<SkillRef>(json, 'skillRefs', (item) => SkillRef.fromJson(coerceJsonObject(item, 'skillRefs'))) ?? const <SkillRef>[],
       text: readJsonString(json, 'text'),
     );
   }
@@ -2148,12 +3893,14 @@ final class ThreadEventPayloadMessageUser extends ThreadEventPayload {
   @override
   String get kind => 'message-user';
   final List<ImageAttachmentRef> attachments;
+  final List<SkillRef> skillRefs;
   final String text;
 
   @override
   Map<String, Object?> toJson() => <String, Object?>{
         'kind': 'message-user',
         if (attachments.isNotEmpty) 'attachments': attachments.map((item) => item.toJson()).toList(),
+        if (skillRefs.isNotEmpty) 'skillRefs': skillRefs.map((item) => item.toJson()).toList(),
         'text': text,
       };
 
@@ -2162,16 +3909,18 @@ final class ThreadEventPayloadMessageUser extends ThreadEventPayload {
       identical(this, other) ||
       (other is ThreadEventPayloadMessageUser &&
           jsonDeepEquals(attachments, other.attachments) &&
+          jsonDeepEquals(skillRefs, other.skillRefs) &&
           text == other.text);
 
   @override
   int get hashCode => Object.hash(
         jsonDeepHash(attachments),
+        jsonDeepHash(skillRefs),
         text.hashCode,
       );
 
   @override
-  String toString() => 'ThreadEventPayloadMessageUser(attachments: $attachments, text: $text)';
+  String toString() => 'ThreadEventPayloadMessageUser(attachments: $attachments, skillRefs: $skillRefs, text: $text)';
 }
 
 final class ThreadEventPayloadMessageAssistant extends ThreadEventPayload {

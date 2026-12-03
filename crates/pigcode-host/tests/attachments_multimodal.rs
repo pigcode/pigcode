@@ -815,6 +815,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
                     plan_mode: Some(false),
                     text: "   ".to_owned(),
                     attachment_ids: Vec::new(),
+                    skill_refs: Vec::new(),
                 })
                 .expect("empty create params"),
             ),
@@ -838,6 +839,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
                 plan_mode: Some(false),
                 text: String::new(),
                 attachment_ids: vec![uploaded.attachment.id.clone()],
+                skill_refs: Vec::new(),
             })
             .expect("pure-image create params"),
         ),
@@ -880,7 +882,9 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
         "MessageUser wire JSON must NEVER leak host filesystem paths: {user_evt_json}"
     );
     match &user_evt.payload {
-        ThreadEventPayload::MessageUser { text, attachments } => {
+        ThreadEventPayload::MessageUser {
+            text, attachments, ..
+        } => {
             assert!(text.is_empty());
             assert_eq!(attachments, std::slice::from_ref(&uploaded.attachment));
         }
@@ -973,6 +977,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
                 permission_mode: None,
                 plan_mode: None,
                 attachment_ids: vec![uploaded_jpg.attachment.id.clone()],
+                skill_refs: Vec::new(),
             })
             .expect("plain run.start"),
         ),
@@ -1046,6 +1051,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
                         plan_mode: Some(false),
                         text: "hello".to_owned(),
                         attachment_ids: vec![uploaded.attachment.id.clone()],
+                        skill_refs: Vec::new(),
                     })
                     .expect("mobile create params"),
                 ),
@@ -1075,6 +1081,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
                         permission_mode: None,
                         plan_mode: None,
                         attachment_ids: vec![uploaded.attachment.id],
+                        skill_refs: Vec::new(),
                     })
                     .expect("mobile run params"),
                 ),
@@ -1424,6 +1431,9 @@ for line in sys.stdin:
                 policy: ExecutionPolicySnapshot::default(),
                 launch_config: launch_cfg,
                 mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: String::new(),
             })
             .await
             .expect("create vision acp session");
@@ -1440,8 +1450,12 @@ for line in sys.stdin:
                     cwd: temp.path().to_path_buf(),
                     prompt: "Analyze screenshot".to_owned(),
                     attachments: vec![att.clone()],
+                    skill_refs: Vec::new(),
                     policy: ExecutionPolicySnapshot::default(),
                     mcp_endpoint: None,
+                    compiled_mcp: Vec::new(),
+                    claude_settings_json: None,
+                    capabilities_fingerprint: String::new(),
                     cancel,
                     interactions: Arc::new(DenyInteractions),
                 },
@@ -1489,6 +1503,9 @@ for line in sys.stdin:
                 policy: ExecutionPolicySnapshot::default(),
                 launch_config: launch_cfg,
                 mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: String::new(),
             })
             .await
             .expect("create text acp session");
@@ -1505,8 +1522,12 @@ for line in sys.stdin:
                     cwd: temp.path().to_path_buf(),
                     prompt: "Fallback test".to_owned(),
                     attachments: vec![att],
+                    skill_refs: Vec::new(),
                     policy: ExecutionPolicySnapshot::default(),
                     mcp_endpoint: None,
+                    compiled_mcp: Vec::new(),
+                    claude_settings_json: None,
+                    capabilities_fingerprint: String::new(),
                     cancel,
                     interactions: Arc::new(DenyInteractions),
                 },

@@ -7,6 +7,7 @@
 //! implements [`ReadySessionHandler`] for direct integration into Wave 4b `rpc/mod.rs`.
 
 pub mod attachments;
+pub mod capabilities;
 pub mod checkpoints;
 pub mod management;
 pub mod projects;
@@ -22,8 +23,9 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 
 use pigcode_protocol::domain::{CommandId, DeviceId, DeviceRole, HostEvent, HostId, ThreadId};
 use pigcode_protocol::methods::{
-    self, ProjectChangedParams, RequestPendingParams, RequestResolvedParams, ThreadChangedParams,
-    ThreadDeltaParams, ThreadEventParams, desktop_only, notifications, shared,
+    self, CapabilitiesChangedParams, ProjectChangedParams, RequestPendingParams,
+    RequestResolvedParams, ThreadChangedParams, ThreadDeltaParams, ThreadEventParams, desktop_only,
+    notifications, shared,
 };
 use pigcode_protocol::rpc::{
     ErrorCode, RpcError, RpcFailure, RpcMessage, RpcNotification, RpcRequest, RpcSuccess,
@@ -35,7 +37,8 @@ use tokio::sync::{Mutex as TokioMutex, OwnedMutexGuard, broadcast, watch};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::agents::{ApprovalError, RunScheduler, SchedulerError};
+use crate::agents::{ApprovalError, ProcessTreeRegistry, RunScheduler, SchedulerError};
+use crate::capabilities::{AcpRegistryManager, CapabilitySecretStore, McpManager, SkillsManager};
 use crate::config::HostConfig;
 use crate::crypto::{AgentSecretStore, MasterKey};
 use crate::git::{CheckpointEngine, GitCli, GitError};
@@ -57,6 +60,11 @@ pub struct DesktopRpcDeps {
     pub transport: Arc<TransportService>,
     pub settings_store: SettingsStore,
     pub secret_store: AgentSecretStore,
+    pub capability_secret_store: CapabilitySecretStore,
+    pub mcp_manager: McpManager,
+    pub skills_manager: SkillsManager,
+    pub acp_registry: AcpRegistryManager,
+    pub process_tree: ProcessTreeRegistry,
     pub git_cli: GitCli,
     pub checkpoints: CheckpointEngine,
     pub profile_dir: PathBuf,
@@ -78,17 +86,39 @@ impl DesktopRpcDeps {
     ) -> Self {
         let checkpoints = scheduler.checkpoints().clone();
         let git_cli = checkpoints.cli().clone();
+        let effective_path = Some(host_config.effective_path());
+        let mcp_manager = scheduler.mcp_manager().unwrap_or_else(|| {
+            McpManager::new(
+                &host_config.profile_dir,
+                settings_store.clone(),
+                master_key.clone(),
+                effective_path.clone(),
+            )
+        });
+        let skills_manager = scheduler.skills_manager().unwrap_or_else(|| {
+            SkillsManager::new(&host_config.profile_dir, settings_store.clone())
+        });
+        let acp_registry =
+            AcpRegistryManager::new(&host_config.profile_dir, effective_path.clone());
+        let capability_secret_store =
+            CapabilitySecretStore::in_profile_dir(&host_config.profile_dir, master_key.clone());
         let secret_store = AgentSecretStore::in_profile_dir(&host_config.profile_dir, master_key);
+        let process_tree = ProcessTreeRegistry::new(&host_config.profile_dir);
         Self {
             storage,
             scheduler,
             transport,
             settings_store,
             secret_store,
+            capability_secret_store,
+            mcp_manager,
+            skills_manager,
+            acp_registry,
+            process_tree,
             git_cli,
             checkpoints,
             profile_dir: host_config.profile_dir.clone(),
-            effective_path: Some(host_config.effective_path()),
+            effective_path,
             runtime: host_config.runtime.clone(),
             event_bus_capacity: DEFAULT_DESKTOP_EVENT_BUS_CAPACITY,
         }
@@ -164,7 +194,8 @@ impl DesktopRpcInner {
             HostEvent::ProjectChanged { .. }
             | HostEvent::ThreadChanged { .. }
             | HostEvent::RequestPending { .. }
-            | HostEvent::RequestResolved { .. } => None,
+            | HostEvent::RequestResolved { .. }
+            | HostEvent::CapabilitiesChanged { .. } => None,
         };
 
         let recipients: Vec<(Uuid, PeerMessageSender)> = {
@@ -403,8 +434,10 @@ impl DesktopRpcDispatcher {
             shared::REQUEST_DETAILS => runs::request_details(&self.inner, params).await,
             shared::RUN_RESPOND_APPROVAL => runs::run_respond_approval(&self.inner, params).await,
             shared::RUN_ANSWER_QUESTION => runs::run_answer_question(&self.inner, params).await,
+            shared::MCP_LIST => capabilities::mcp_list(&self.inner, params).await,
+            shared::SKILL_LIST => capabilities::skill_list(&self.inner, params).await,
 
-            // --- Desktop-only 21 full-control management methods ---
+            // --- Desktop-only full-control management & capability methods ---
             desktop_only::PROJECT_ADD => projects::project_add(&self.inner, params).await,
             desktop_only::PROJECT_REMOVE => projects::project_remove(&self.inner, params).await,
             desktop_only::WORKTREE_LIST => worktrees::worktree_list(&self.inner, params).await,
@@ -436,11 +469,32 @@ impl DesktopRpcDispatcher {
             desktop_only::HOST_SET_NAME => management::host_set_name(&self.inner, params),
             desktop_only::AGENT_LIST => management::agent_list(&self.inner).await,
             desktop_only::AGENT_CONFIGURE => management::agent_configure(&self.inner, params).await,
+            desktop_only::AGENT_DELETE => management::agent_delete(&self.inner, params).await,
+            desktop_only::AGENT_PROBE => management::agent_probe(&self.inner, params).await,
             desktop_only::ATTACHMENT_UPLOAD => {
                 attachments::attachment_upload(&self.inner, params).await
             }
             desktop_only::ATTACHMENT_READ => {
                 attachments::attachment_read(&self.inner, params).await
+            }
+            desktop_only::MCP_UPSERT => capabilities::mcp_upsert(&self.inner, params).await,
+            desktop_only::MCP_TOGGLE => capabilities::mcp_toggle(&self.inner, params).await,
+            desktop_only::MCP_DELETE => capabilities::mcp_delete(&self.inner, params).await,
+            desktop_only::MCP_PROBE => capabilities::mcp_probe(&self.inner, params).await,
+            desktop_only::MCP_IMPORT => capabilities::mcp_import(&self.inner, params).await,
+            desktop_only::SKILL_READ => capabilities::skill_read(&self.inner, params).await,
+            desktop_only::SKILL_UPSERT => capabilities::skill_upsert(&self.inner, params).await,
+            desktop_only::SKILL_TOGGLE => capabilities::skill_toggle(&self.inner, params).await,
+            desktop_only::SKILL_DELETE => capabilities::skill_delete(&self.inner, params).await,
+            desktop_only::SKILL_IMPORT => capabilities::skill_import(&self.inner, params).await,
+            desktop_only::ACP_REGISTRY_LIST => {
+                capabilities::acp_registry_list(&self.inner, params).await
+            }
+            desktop_only::ACP_REGISTRY_INSTALL => {
+                capabilities::acp_registry_install(&self.inner, params).await
+            }
+            desktop_only::ACP_REGISTRY_UNINSTALL => {
+                capabilities::acp_registry_uninstall(&self.inner, params).await
             }
 
             unknown => Err(RpcError::new(
@@ -544,6 +598,13 @@ pub fn host_event_to_notification(event: &HostEvent) -> Result<RpcNotification, 
                 thread_id: thread_id.clone(),
                 run_id: run_id.clone(),
                 state: *state,
+            },
+        ),
+        HostEvent::CapabilitiesChanged { kind, project_id } => RpcNotification::from_typed(
+            notifications::CAPABILITIES_CHANGED,
+            &CapabilitiesChangedParams {
+                kind: *kind,
+                project_id: project_id.clone(),
             },
         ),
     }

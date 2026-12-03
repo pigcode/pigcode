@@ -134,6 +134,7 @@ pub(crate) async fn run_start(inner: &DesktopRpcInner, params: Option<Value>) ->
 
     let mut req = StartRunRequest::new(thread.id, parsed.text);
     req.attachments = turn_attachments;
+    req.skill_refs = parsed.skill_refs;
     req.agent_id = Some(resolved_agent.agent_id);
     req.instance_id = Some(resolved_agent.instance_id);
     req.model_id = parsed.model_id.or(resolved_agent.default_model_id);

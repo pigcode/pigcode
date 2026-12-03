@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use pigcode_protocol::{AgentModelOption, DESKTOP_MAX_IMAGE_BYTES, PermissionMode};
+use pigcode_protocol::{AgentModelOption, DESKTOP_MAX_IMAGE_BYTES, NoticeLevel, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -25,10 +25,15 @@ use crate::agents::acp::catalog::{DEFAULT_VERSION_PROBE_TIMEOUT, ResolvedAcpLaun
 use crate::agents::acp::connection::{
     ACP_AUTH_REQUIRED, AcpConnection, AcpSpawnConfig, ConnectionError, DEFAULT_MAX_MESSAGE_BYTES,
     DEFAULT_SETUP_TIMEOUT, InboundEvent, InboundEventHandler, InboundNotification, InboundRequest,
-    JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,
+    JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,
+};
+use crate::agents::acp::extensions::{
+    AcpExtensionContext, AcpExtensionNotificationOutcome, AcpExtensionRegistry,
+    AcpExtensionRequestOutcome, AcpExtensionSessionMeta,
 };
 use crate::agents::acp::permissions::{
-    AcpSessionGrants, build_acp_mcp_servers, cancelled_outcome, handle_permission_request,
+    AcpSessionGrants, build_acp_mcp_servers_with_diagnostics, cancelled_outcome,
+    handle_permission_request,
 };
 use crate::agents::acp::turn::{
     AcpConfigOption, AcpModeDescriptor, TurnNormalizer, extract_metadata_update,
@@ -42,6 +47,7 @@ use crate::agents::adapter::{
 };
 use crate::agents::mcp_bridge::McpBridgeEndpoint;
 use crate::agents::process_tree::DEFAULT_TERMINATE_GRACE;
+use crate::capabilities::CompiledMcpServer;
 
 /// ACP protocol version negotiated during `initialize` (RFC 02 §5.3).
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
@@ -204,14 +210,23 @@ struct SessionMutableState {
 struct SessionRouter {
     continuation_key: String,
     metadata_cache: AcpMetadataCache,
+    extension_registry: Arc<AcpExtensionRegistry>,
+    session_meta: Mutex<AcpExtensionSessionMeta>,
     state: Mutex<SessionMutableState>,
 }
 
 impl SessionRouter {
-    fn new(continuation_key: String, metadata_cache: AcpMetadataCache) -> Self {
+    fn new(
+        continuation_key: String,
+        metadata_cache: AcpMetadataCache,
+        extension_registry: Arc<AcpExtensionRegistry>,
+        session_meta: AcpExtensionSessionMeta,
+    ) -> Self {
         Self {
             continuation_key,
             metadata_cache,
+            extension_registry,
+            session_meta: Mutex::new(session_meta),
             state: Mutex::new(SessionMutableState {
                 config_options: Vec::new(),
                 available_modes: Vec::new(),
@@ -223,6 +238,28 @@ impl SessionRouter {
                 connection: None,
             }),
         }
+    }
+
+    fn update_session_meta(
+        &self,
+        native_session_id: String,
+        agent_name: Option<String>,
+        agent_version: Option<String>,
+    ) {
+        let mut guard = self
+            .session_meta
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.native_session_id = native_session_id;
+        guard.agent_name = agent_name;
+        guard.agent_version = agent_version;
+    }
+
+    fn snapshot_meta(&self) -> AcpExtensionSessionMeta {
+        self.session_meta
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn attach_connection(&self, connection: AcpConnection) {
@@ -288,10 +325,27 @@ impl SessionRouter {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     guard.active_turn.as_ref().map(|t| t.inbound_tx.clone())
                 };
-                if let Some(tx) = active_tx
-                    && tx.send(InboundEvent::Notification(notif)).is_err()
+                if let Some(tx) = active_tx {
+                    if tx.send(InboundEvent::Notification(notif)).is_err() {
+                        debug!("active ACP turn notification receiver dropped");
+                    }
+                } else if notif.method != "session/update"
+                    && self.extension_registry.has_handler_for(&notif.method)
                 {
-                    debug!("active ACP turn notification receiver dropped");
+                    let registry = Arc::clone(&self.extension_registry);
+                    let ctx = AcpExtensionContext::new(self.snapshot_meta());
+                    tokio::spawn(async move {
+                        let outcome = registry
+                            .dispatch_notification(&notif.method, &notif.params, &ctx)
+                            .await;
+                        if let AcpExtensionNotificationOutcome::Error(err) = outcome {
+                            warn!(
+                                method = %notif.method,
+                                error = %err,
+                                "out-of-turn ACP extension notification handler failed"
+                            );
+                        }
+                    });
                 }
             }
             InboundEvent::Request(req) => {
@@ -311,11 +365,42 @@ impl SessionRouter {
                     return;
                 }
 
-                // No active turn: respond promptly so the ACP Agent never blocks forever.
+                // No active turn: dispatch registered extensions or respond promptly so the ACP
+                // Agent never blocks forever.
                 if let Some(conn) = fallback_conn {
+                    let registry = Arc::clone(&self.extension_registry);
+                    let meta = self.snapshot_meta();
                     tokio::spawn(async move {
                         let send_res = if req.method == "session/request_permission" {
                             conn.respond_result(req.id, cancelled_outcome()).await
+                        } else if registry.has_handler_for(&req.method) {
+                            let ctx = AcpExtensionContext::new(meta);
+                            match registry
+                                .dispatch_request(&req.method, &req.params, &ctx)
+                                .await
+                            {
+                                AcpExtensionRequestOutcome::Handled(result) => {
+                                    conn.respond_result(req.id, result).await
+                                }
+                                AcpExtensionRequestOutcome::Error(rpc_err) => {
+                                    conn.respond_error(
+                                        req.id,
+                                        rpc_err.code,
+                                        rpc_err.message,
+                                        rpc_err.data,
+                                    )
+                                    .await
+                                }
+                                AcpExtensionRequestOutcome::Unhandled => {
+                                    conn.respond_error(
+                                        req.id,
+                                        JSONRPC_METHOD_NOT_FOUND,
+                                        format!("ACP client method not supported: {}", req.method),
+                                        None,
+                                    )
+                                    .await
+                                }
+                            }
                         } else {
                             conn.respond_error(
                                 req.id,
@@ -350,8 +435,11 @@ pub struct EstablishSessionParams<'a> {
     pub launch: ResolvedAcpLaunch,
     pub profile_dir: Option<PathBuf>,
     pub mcp_endpoint: Option<McpBridgeEndpoint>,
+    pub compiled_mcp: Vec<CompiledMcpServer>,
+    pub capabilities_fingerprint: String,
     pub timeouts: AcpTimeouts,
     pub metadata_cache: AcpMetadataCache,
+    pub extension_registry: Arc<AcpExtensionRegistry>,
 }
 
 /// Live resident ACP session wrapping a single stdio JSON-RPC 2.0 subprocess.
@@ -362,10 +450,14 @@ pub struct AcpSession {
     pub cwd: PathBuf,
     pub live_only: bool,
     pub init_info: AcpInitializeInfo,
+    pub mcp_endpoint: Option<McpBridgeEndpoint>,
+    pub capabilities_fingerprint: String,
+    skipped_mcp_notice: Mutex<Option<String>>,
     preferred_auth_method_id: Option<String>,
     timeouts: AcpTimeouts,
     connection: AcpConnection,
     router: Arc<SessionRouter>,
+    extension_registry: Arc<AcpExtensionRegistry>,
     grants: Arc<Mutex<AcpSessionGrants>>,
     turn_lock: AsyncMutex<()>,
 }
@@ -378,9 +470,22 @@ impl AcpSession {
         let session_id = format!("acp_sess_{}", Uuid::new_v4().simple());
         let deadline = Instant::now() + params.timeouts.setup;
 
+        let initial_meta = AcpExtensionSessionMeta {
+            agent_id: params.agent_id.to_owned(),
+            session_id: session_id.clone(),
+            native_session_id: params.resume_native_session_id.clone().unwrap_or_default(),
+            continuation_key: params.continuation_key.clone(),
+            cwd: params.cwd.clone(),
+            thread_id: None,
+            run_id: None,
+            agent_name: None,
+            agent_version: None,
+        };
         let router = Arc::new(SessionRouter::new(
             params.continuation_key.clone(),
             params.metadata_cache.clone(),
+            Arc::clone(&params.extension_registry),
+            initial_meta,
         ));
         let handler_router = Arc::clone(&router);
         let inbound_handler: InboundEventHandler = Arc::new(move |evt| {
@@ -471,14 +576,30 @@ impl AcpSession {
             !init_info.capabilities.resume_session && !init_info.capabilities.load_session,
         );
 
-        // 2. Build MCP bridge configuration (`http` preferred when supported, else `stdio` fallback).
-        let mcp_servers = build_acp_mcp_servers(
+        // 2. Build merged MCP servers (`builtin` + `compiled_mcp` + `extra_mcp_servers`) filtered
+        //    by the Agent's advertised `mcpCapabilities.{http,sse}`.
+        let mcp_outcome = build_acp_mcp_servers_with_diagnostics(
             params.mcp_endpoint.as_ref(),
+            &params.compiled_mcp,
             init_info.capabilities.mcp_http,
             init_info.capabilities.mcp_sse,
             params.launch.mcp_stdio_fallback.as_ref(),
             &params.launch.extra_mcp_servers,
         );
+        let skipped_mcp_notice = if mcp_outcome.skipped_servers.is_empty() {
+            None
+        } else {
+            let summary = mcp_outcome
+                .skipped_servers
+                .iter()
+                .map(|(name, kind)| format!("{name} ({kind})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!(
+                "已跳过目标 ACP Agent 不支持的远程 MCP 服务器（仅支持已协商的传输方式）：{summary}"
+            ))
+        };
+        let mcp_servers = mcp_outcome.servers;
 
         let cwd_str = params.cwd.to_string_lossy().into_owned();
         let preferred_auth_method_id = params.launch.auth_method_id.clone();
@@ -683,6 +804,12 @@ impl AcpSession {
                 .update_models(&params.continuation_key, discovered_models);
         }
 
+        router.update_session_meta(
+            native_session_id.clone(),
+            init_info.agent_name.clone(),
+            init_info.agent_version.clone(),
+        );
+
         let session = Self {
             session_id,
             native_session_id,
@@ -690,10 +817,14 @@ impl AcpSession {
             cwd: params.cwd,
             live_only,
             init_info,
+            mcp_endpoint: params.mcp_endpoint,
+            capabilities_fingerprint: params.capabilities_fingerprint,
+            skipped_mcp_notice: Mutex::new(skipped_mcp_notice),
             preferred_auth_method_id,
             timeouts: params.timeouts,
             connection,
             router,
+            extension_registry: params.extension_registry,
             grants: Arc::new(Mutex::new(AcpSessionGrants::new())),
             turn_lock: AsyncMutex::new(()),
         };
@@ -942,6 +1073,20 @@ impl AcpSession {
         })
         .await?;
 
+        let pending_mcp_notice = self
+            .skipped_mcp_notice
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(message) = pending_mcp_notice {
+            sink.emit(AgentEvent::Notice {
+                key: Some("mcp.transport_unsupported".to_owned()),
+                message,
+                level: Some(NoticeLevel::Warning),
+            })
+            .await?;
+        }
+
         let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<InboundEvent>();
         let (ext_cancel_tx, mut ext_cancel_rx) = watch::channel(false);
         let cancel_sent = Arc::new(AtomicBool::new(false));
@@ -954,6 +1099,13 @@ impl AcpSession {
                 cancel_sent: Arc::clone(&cancel_sent),
             },
         );
+
+        let mut turn_meta = self.router.snapshot_meta();
+        turn_meta.thread_id = Some(request.thread_id.clone());
+        turn_meta.run_id = Some(request.run_id.clone());
+        let turn_ext_ctx = AcpExtensionContext::new(turn_meta)
+            .with_event_sink(Arc::clone(&sink))
+            .with_interactions(Arc::clone(&request.interactions));
 
         let mut normalizer = TurnNormalizer::new();
         let mut perm_tasks: Vec<JoinHandle<()>> = Vec::new();
@@ -972,7 +1124,15 @@ impl AcpSession {
                     // by the stdout reader before the `session/prompt` response resolved.
                     while let Ok(evt) = inbound_rx.try_recv() {
                         if let InboundEvent::Notification(notif) = evt {
-                            dispatch_turn_notification(&notif, &mut normalizer, &sink, &self.router).await;
+                            dispatch_turn_notification(
+                                &notif,
+                                &mut normalizer,
+                                &sink,
+                                &self.router,
+                                &self.extension_registry,
+                                &turn_ext_ctx,
+                            )
+                            .await;
                         }
                     }
                     abort_tasks(&mut perm_tasks);
@@ -1020,7 +1180,15 @@ impl AcpSession {
                     if let Some(evt) = maybe_evt {
                         match evt {
                             InboundEvent::Notification(notif) => {
-                                dispatch_turn_notification(&notif, &mut normalizer, &sink, &self.router).await;
+                                dispatch_turn_notification(
+                                    &notif,
+                                    &mut normalizer,
+                                    &sink,
+                                    &self.router,
+                                    &self.extension_registry,
+                                    &turn_ext_ctx,
+                                )
+                                .await;
                             }
                             InboundEvent::Request(req) => {
                                 perm_tasks.retain(|h| !h.is_finished());
@@ -1030,6 +1198,8 @@ impl AcpSession {
                                     request.policy.clone(),
                                     Arc::clone(&self.grants),
                                     Arc::clone(&request.interactions),
+                                    Arc::clone(&self.extension_registry),
+                                    turn_ext_ctx.clone(),
                                     ext_cancel_tx.subscribe(),
                                 );
                                 perm_tasks.push(task);
@@ -1332,12 +1502,36 @@ async fn dispatch_turn_notification(
     normalizer: &mut TurnNormalizer,
     sink: &Arc<dyn RunEventSink>,
     router: &Arc<SessionRouter>,
+    extension_registry: &Arc<AcpExtensionRegistry>,
+    ext_ctx: &AcpExtensionContext,
 ) {
     if notif.method != "session/update" {
-        debug!(
-            method = %notif.method,
-            "ignoring non-session/update ACP notification during turn"
-        );
+        if extension_registry.has_handler_for(&notif.method) {
+            match extension_registry
+                .dispatch_notification(&notif.method, &notif.params, ext_ctx)
+                .await
+            {
+                AcpExtensionNotificationOutcome::Handled => {}
+                AcpExtensionNotificationOutcome::Error(err) => {
+                    warn!(
+                        method = %notif.method,
+                        error = %err,
+                        "ACP extension notification handler returned error during active turn"
+                    );
+                }
+                AcpExtensionNotificationOutcome::Unhandled => {
+                    debug!(
+                        method = %notif.method,
+                        "non-session/update ACP notification declined by extension handlers"
+                    );
+                }
+            }
+        } else {
+            debug!(
+                method = %notif.method,
+                "ignoring non-session/update ACP notification during turn"
+            );
+        }
         if let Err(err) = sink.emit(AgentEvent::Activity).await {
             debug!(error = %err, "ACP activity event sink returned error");
         }
@@ -1358,16 +1552,65 @@ async fn dispatch_turn_notification(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_turn_request_task(
     connection: AcpConnection,
     req: InboundRequest,
     policy: ExecutionPolicySnapshot,
     grants: Arc<Mutex<AcpSessionGrants>>,
     interactions: Arc<dyn AgentInteractionHandler>,
+    extension_registry: Arc<AcpExtensionRegistry>,
+    ext_ctx: AcpExtensionContext,
     mut ext_cancel_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         if req.method != "session/request_permission" {
+            if extension_registry.has_handler_for(&req.method) {
+                let outcome = tokio::select! {
+                    biased;
+                    () = wait_ext_cancel(&mut ext_cancel_rx) => None,
+                    res = extension_registry.dispatch_request(&req.method, &req.params, &ext_ctx) => Some(res),
+                };
+                let send_res = match outcome {
+                    Some(AcpExtensionRequestOutcome::Handled(result)) => {
+                        connection.respond_result(req.id, result).await
+                    }
+                    Some(AcpExtensionRequestOutcome::Error(rpc_err)) => {
+                        connection
+                            .respond_error(req.id, rpc_err.code, rpc_err.message, rpc_err.data)
+                            .await
+                    }
+                    Some(AcpExtensionRequestOutcome::Unhandled) => {
+                        connection
+                            .respond_error(
+                                req.id,
+                                JSONRPC_METHOD_NOT_FOUND,
+                                format!("ACP client method not supported: {}", req.method),
+                                None,
+                            )
+                            .await
+                    }
+                    None => {
+                        connection
+                            .respond_error(
+                                req.id,
+                                JSONRPC_INTERNAL_ERROR,
+                                "ACP turn cancelled while handling extension request".to_owned(),
+                                None,
+                            )
+                            .await
+                    }
+                };
+                if let Err(err) = send_res {
+                    debug!(
+                        method = %req.method,
+                        error = %err,
+                        "failed sending ACP extension response"
+                    );
+                }
+                return;
+            }
+
             if let Err(err) = connection
                 .respond_error(
                     req.id,

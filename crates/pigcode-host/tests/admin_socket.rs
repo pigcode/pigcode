@@ -1771,6 +1771,7 @@ async fn desktop_rpc_projects_worktrees_and_checkpoints_full_lifecycle() {
                 plan_mode: Some(false),
                 text: "Initial checkpoint workflow".to_owned(),
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),
@@ -2004,6 +2005,7 @@ async fn desktop_rpc_projects_worktrees_and_checkpoints_full_lifecycle() {
                 plan_mode: Some(false),
                 text: "Worktree checkpoint thread".to_owned(),
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),
@@ -2295,6 +2297,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
         plan_mode: Some(false),
         text: "Hello desktop world".to_owned(),
         attachment_ids: Vec::new(),
+        skill_refs: Vec::new(),
     };
     let created: ThreadCreateResult = call_ok(
         dispatcher,
@@ -2433,6 +2436,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
                 permission_mode: Some(PermissionMode::ApprovalRequired),
                 plan_mode: None,
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),
@@ -2453,6 +2457,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
                 permission_mode: Some(PermissionMode::ApprovalRequired),
                 plan_mode: None,
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),
@@ -2562,6 +2567,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
                 permission_mode: None,
                 plan_mode: None,
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),
@@ -2623,6 +2629,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
                 permission_mode: None,
                 plan_mode: None,
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),
@@ -2668,9 +2675,9 @@ async fn desktop_rpc_management_methods_and_all_37_methods_routed() {
     let fixture = build_test_host_fixture().await;
     let dispatcher = &fixture.dispatcher;
 
-    // Confirm total canonical Desktop method count is exactly 39 (16 shared + 23 desktop-only)
-    assert_eq!(MOBILE_ALLOWED_METHODS.len(), 16);
-    assert_eq!(DESKTOP_ONLY_METHODS.len(), 23);
+    // Confirm total canonical Desktop method count is exactly 56 (18 shared + 38 desktop-only)
+    assert_eq!(MOBILE_ALLOWED_METHODS.len(), 18);
+    assert_eq!(DESKTOP_ONLY_METHODS.len(), 38);
 
     for method in MOBILE_ALLOWED_METHODS
         .iter()
@@ -3124,6 +3131,7 @@ async fn desktop_rpc_ready_session_over_lan_noise_pushes_unredacted_notification
                 plan_mode: Some(false),
                 text: "Initial seed".to_owned(),
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),
@@ -3174,6 +3182,7 @@ async fn desktop_rpc_ready_session_over_lan_noise_pushes_unredacted_notification
                 permission_mode: None,
                 plan_mode: None,
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),
@@ -3279,6 +3288,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
                 plan_mode: Some(false),
                 text: "Run inside managed worktree".to_owned(),
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),
@@ -3343,6 +3353,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
                 plan_mode: Some(false),
                 text: "Run inside external worktree".to_owned(),
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),
@@ -3366,6 +3377,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
                 plan_mode: Some(false),
                 text: "bad empty worktree".to_owned(),
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),
@@ -3387,6 +3399,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
                 plan_mode: Some(false),
                 text: "bad missing worktree".to_owned(),
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),
@@ -3408,6 +3421,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
                 plan_mode: Some(false),
                 text: "bad cross-project worktree".to_owned(),
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),
@@ -3455,6 +3469,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
                 plan_mode: Some(false),
                 text: "bad deleted worktree".to_owned(),
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             })
             .expect("params"),
         ),

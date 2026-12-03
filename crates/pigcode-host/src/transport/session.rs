@@ -129,7 +129,12 @@ impl SessionContext {
             handler,
             lan_addresses,
             runtime_name: runtime_name.into(),
-            advertised_capabilities: vec![RELAY_CAPABILITY_STATUS.to_owned()],
+            advertised_capabilities: vec![
+                RELAY_CAPABILITY_STATUS.to_owned(),
+                "mcp".to_owned(),
+                "skills".to_owned(),
+                "acp.registry".to_owned(),
+            ],
             handshake_step_timeout: Duration::from_secs(HANDSHAKE_STEP_TIMEOUT_SECS),
             shutdown_rx,
         }

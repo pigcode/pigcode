@@ -139,6 +139,26 @@ fn main() {
     let capture_path = env::var("MOCK_CLAUDE_CAPTURE_FILE").ok();
     let capture_ref = capture_path.as_deref();
     capture_line(capture_ref, &format!("ARGV:{}", format_args_json(&args)));
+    for (flag, tag) in [("--mcp-config", "MCP_CONFIG"), ("--settings", "SETTINGS")] {
+        if let Some(idx) = args.iter().position(|a| a == flag) {
+            if let Some(path_arg) = args.get(idx + 1) {
+                if let Ok(raw) = fs::read_to_string(path_arg) {
+                    let compact = raw.replace('\r', "").replace('\n', "");
+                    capture_line(capture_ref, &format!("{tag}_JSON:{compact}"));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = fs::metadata(path_arg) {
+                        capture_line(
+                            capture_ref,
+                            &format!("{tag}_MODE:{:o}", meta.permissions().mode() & 0o777),
+                        );
+                    }
+                }
+            }
+        }
+    }
     match env::var("ANTHROPIC_API_KEY") {
         Ok(val) => capture_line(capture_ref, &format!("API_KEY:SET:{val}")),
         Err(_) => capture_line(capture_ref, "API_KEY:UNSET"),
@@ -449,6 +469,10 @@ struct CapturedRun {
     argvs: Vec<Vec<String>>,
     api_key: Option<String>,
     stdin_messages: Vec<Value>,
+    mcp_config_jsons: Vec<Value>,
+    mcp_config_modes: Vec<String>,
+    settings_jsons: Vec<Value>,
+    settings_modes: Vec<String>,
 }
 
 fn read_capture(path: &Path) -> CapturedRun {
@@ -457,6 +481,10 @@ fn read_capture(path: &Path) -> CapturedRun {
     let mut argvs = Vec::new();
     let mut api_key = None;
     let mut stdin_messages = Vec::new();
+    let mut mcp_config_jsons = Vec::new();
+    let mut mcp_config_modes = Vec::new();
+    let mut settings_jsons = Vec::new();
+    let mut settings_modes = Vec::new();
 
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("ARGV:") {
@@ -467,6 +495,16 @@ fn read_capture(path: &Path) -> CapturedRun {
             api_key = Some(rest.to_owned());
         } else if line == "API_KEY:UNSET" {
             api_key = None;
+        } else if let Some(rest) = line.strip_prefix("MCP_CONFIG_JSON:") {
+            let parsed: Value = serde_json::from_str(rest).expect("parse captured MCP_CONFIG JSON");
+            mcp_config_jsons.push(parsed);
+        } else if let Some(rest) = line.strip_prefix("MCP_CONFIG_MODE:") {
+            mcp_config_modes.push(rest.to_owned());
+        } else if let Some(rest) = line.strip_prefix("SETTINGS_JSON:") {
+            let parsed: Value = serde_json::from_str(rest).expect("parse captured SETTINGS JSON");
+            settings_jsons.push(parsed);
+        } else if let Some(rest) = line.strip_prefix("SETTINGS_MODE:") {
+            settings_modes.push(rest.to_owned());
         } else if let Some(rest) = line.strip_prefix("STDIN:")
             && !rest.trim().is_empty()
         {
@@ -480,6 +518,10 @@ fn read_capture(path: &Path) -> CapturedRun {
         argvs,
         api_key,
         stdin_messages,
+        mcp_config_jsons,
+        mcp_config_modes,
+        settings_jsons,
+        settings_modes,
     }
 }
 
@@ -775,6 +817,9 @@ async fn launch_args_permission_mapping_mcp_bridge_and_api_key_preservation() {
             policy: policy_default.clone(),
             launch_config: cfg_default,
             mcp_endpoint: Some(endpoint.clone()),
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create session");
@@ -792,8 +837,12 @@ async fn launch_args_permission_mapping_mcp_bridge_and_api_key_preservation() {
                 cwd: tmp.path().to_path_buf(),
                 prompt: "Run checks".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
                 policy: policy_default,
                 mcp_endpoint: Some(endpoint.clone()),
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: String::new(),
                 cancel,
                 interactions: Arc::new(DenyAllInteractions),
             },
@@ -840,14 +889,36 @@ async fn launch_args_permission_mapping_mcp_bridge_and_api_key_preservation() {
         "managed user flag value must be filtered"
     );
 
-    // Verify `--mcp-config` points to our local Streamable HTTP MCP bridge
+    // Verify `--mcp-config` passes an ephemeral `0o600` temp file + `--strict-mcp-config`
+    // (never inline secrets in argv) and is unlinked once the session disposes.
     let mcp_idx = cap
         .argv
         .iter()
         .position(|a| a == "--mcp-config")
         .expect("--mcp-config arg present");
-    let mcp_json: Value =
-        serde_json::from_str(&cap.argv[mcp_idx + 1]).expect("parse --mcp-config JSON");
+    let mcp_config_path = &cap.argv[mcp_idx + 1];
+    assert!(
+        !mcp_config_path.trim_start().starts_with('{'),
+        "--mcp-config must pass an ephemeral file path rather than inline JSON: {mcp_config_path}"
+    );
+    assert!(
+        cap.argv.iter().any(|a| a == "--strict-mcp-config"),
+        "--strict-mcp-config must accompany ephemeral --mcp-config file"
+    );
+    assert!(
+        !Path::new(mcp_config_path).exists(),
+        "ephemeral --mcp-config temp file must be removed after session dispose"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        cap.mcp_config_modes.first().map(String::as_str),
+        Some("600"),
+        "ephemeral --mcp-config file must have 0o600 permissions"
+    );
+    let mcp_json = cap
+        .mcp_config_jsons
+        .first()
+        .expect("captured --mcp-config JSON content");
     assert_eq!(
         mcp_json["mcpServers"][MCP_SERVER_NAME]["type"],
         Value::String("http".to_owned())
@@ -883,6 +954,9 @@ async fn launch_args_permission_mapping_mcp_bridge_and_api_key_preservation() {
             policy: policy_full.clone(),
             launch_config: cfg_full,
             mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create session 2");
@@ -898,8 +972,12 @@ async fn launch_args_permission_mapping_mcp_bridge_and_api_key_preservation() {
                 cwd: tmp.path().to_path_buf(),
                 prompt: "Full access".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
                 policy: policy_full,
                 mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: String::new(),
                 cancel: cancel2,
                 interactions: Arc::new(DenyAllInteractions),
             },
@@ -945,6 +1023,9 @@ async fn streaming_deltas_last_text_dedup_and_subagent_parent_tool_use_id_groupi
             policy: policy.clone(),
             launch_config: mock_launch_config("streaming_and_subagent", &capture, None),
             mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create session");
@@ -962,8 +1043,12 @@ async fn streaming_deltas_last_text_dedup_and_subagent_parent_tool_use_id_groupi
                 cwd: tmp.path().to_path_buf(),
                 prompt: "Inspect workspace".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
                 policy,
                 mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: String::new(),
                 cancel,
                 interactions: Arc::new(DenyAllInteractions),
             },
@@ -1103,6 +1188,9 @@ async fn can_use_tool_three_approval_decisions_and_updated_permissions_via_appro
             policy: policy.clone(),
             launch_config: mock_launch_config("approvals_three_decisions", &capture, None),
             mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create session");
@@ -1170,8 +1258,12 @@ async fn can_use_tool_three_approval_decisions_and_updated_permissions_via_appro
                 cwd: tmp.path().to_path_buf(),
                 prompt: "Exercise approvals".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
                 policy,
                 mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: String::new(),
                 cancel,
                 interactions,
             },
@@ -1254,6 +1346,9 @@ async fn ask_user_question_writes_updated_input_answers_via_approval_bridge() {
             policy: policy.clone(),
             launch_config: mock_launch_config("ask_user_question", &capture, None),
             mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create session");
@@ -1311,8 +1406,12 @@ async fn ask_user_question_writes_updated_input_answers_via_approval_bridge() {
                 cwd: tmp.path().to_path_buf(),
                 prompt: "Clarify choices".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
                 policy,
                 mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: String::new(),
                 cancel,
                 interactions,
             },
@@ -1362,6 +1461,9 @@ async fn exit_plan_mode_sets_mode_switch_flag_sends_set_mode_and_emits_policy_mo
             policy: policy.clone(),
             launch_config: mock_launch_config("exit_plan_mode", &capture, None),
             mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create plan session");
@@ -1400,8 +1502,12 @@ async fn exit_plan_mode_sets_mode_switch_flag_sends_set_mode_and_emits_policy_mo
                 cwd: tmp.path().to_path_buf(),
                 prompt: "Draft and exit plan".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
                 policy,
                 mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: String::new(),
                 cancel,
                 interactions,
             },
@@ -1461,6 +1567,9 @@ async fn graceful_interrupt_completes_via_control_request_within_grace_window() 
                 Some(tmp.path().to_path_buf()),
             ),
             mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create session");
@@ -1492,8 +1601,12 @@ async fn graceful_interrupt_completes_via_control_request_within_grace_window() 
                 cwd: tmp.path().to_path_buf(),
                 prompt: "Long running turn".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
                 policy,
                 mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: String::new(),
                 cancel,
                 interactions: Arc::new(DenyAllInteractions),
             },
@@ -1563,6 +1676,9 @@ async fn hung_interrupt_escalates_after_3s_timeout_to_process_tree_force_kill() 
             policy: policy.clone(),
             launch_config: cfg,
             mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create hang session");
@@ -1600,8 +1716,12 @@ async fn hung_interrupt_escalates_after_3s_timeout_to_process_tree_force_kill() 
                 cwd: tmp.path().to_path_buf(),
                 prompt: "Hang forever".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
                 policy,
                 mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: String::new(),
                 cancel,
                 interactions: Arc::new(DenyAllInteractions),
             },
@@ -1671,6 +1791,9 @@ async fn unknown_events_and_unknown_control_subtypes_are_tolerated_without_crash
             policy: policy.clone(),
             launch_config: mock_launch_config("unknown_events", &capture, None),
             mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create session");
@@ -1688,8 +1811,12 @@ async fn unknown_events_and_unknown_control_subtypes_are_tolerated_without_crash
                 cwd: tmp.path().to_path_buf(),
                 prompt: "Test forward compatibility".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
                 policy,
                 mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: String::new(),
                 cancel,
                 interactions: Arc::new(DenyAllInteractions),
             },
@@ -1800,6 +1927,9 @@ async fn session_not_found_detected_from_result_and_stderr_and_recovers_via_sche
                 None,
             ),
             mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create session");
@@ -1815,8 +1945,12 @@ async fn session_not_found_detected_from_result_and_stderr_and_recovers_via_sche
                 cwd: tmp.path().to_path_buf(),
                 prompt: "Resume me".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
                 policy: policy.clone(),
                 mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: String::new(),
                 cancel: cancel1,
                 interactions: Arc::new(DenyAllInteractions),
             },
@@ -1929,6 +2063,9 @@ async fn multi_turn_reuses_live_process_until_disposed() {
             policy: policy.clone(),
             launch_config: mock_launch_config("multi_turn", &capture, None),
             mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create session");
@@ -1947,8 +2084,12 @@ async fn multi_turn_reuses_live_process_until_disposed() {
                     cwd: tmp.path().to_path_buf(),
                     prompt: format!("Prompt {turn}"),
                     attachments: Vec::new(),
+                    skill_refs: Vec::new(),
                     policy: policy.clone(),
                     mcp_endpoint: None,
+                    compiled_mcp: Vec::new(),
+                    claude_settings_json: None,
+                    capabilities_fingerprint: String::new(),
                     cancel,
                     interactions: Arc::new(DenyAllInteractions),
                 },
@@ -2001,6 +2142,9 @@ async fn multi_turn_respawns_on_policy_change_syncs_exit_plan_mode_and_forks_onc
             policy: policy_t1.clone(),
             launch_config: mock_launch_config("multi_turn", &cap_policy_path, None),
             mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create policy session");
@@ -2018,8 +2162,12 @@ async fn multi_turn_respawns_on_policy_change_syncs_exit_plan_mode_and_forks_onc
                     cwd: tmp.path().to_path_buf(),
                     prompt: format!("Policy turn {turn}"),
                     attachments: Vec::new(),
+                    skill_refs: Vec::new(),
                     policy: pol,
                     mcp_endpoint: None,
+                    compiled_mcp: Vec::new(),
+                    claude_settings_json: None,
+                    capabilities_fingerprint: String::new(),
                     cancel,
                     interactions: Arc::new(DenyAllInteractions),
                 },
@@ -2079,6 +2227,9 @@ async fn multi_turn_respawns_on_policy_change_syncs_exit_plan_mode_and_forks_onc
             policy: plan_t1.clone(),
             launch_config: mock_launch_config("exit_plan_then_multi_turn", &cap_plan_path, None),
             mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create plan sync session");
@@ -2107,8 +2258,12 @@ async fn multi_turn_respawns_on_policy_change_syncs_exit_plan_mode_and_forks_onc
                     cwd: tmp.path().to_path_buf(),
                     prompt: format!("Plan turn {turn}"),
                     attachments: Vec::new(),
+                    skill_refs: Vec::new(),
                     policy: pol,
                     mcp_endpoint: None,
+                    compiled_mcp: Vec::new(),
+                    claude_settings_json: None,
+                    capabilities_fingerprint: String::new(),
                     cancel,
                     interactions: allow_plan.clone(),
                 },
@@ -2139,6 +2294,9 @@ async fn multi_turn_respawns_on_policy_change_syncs_exit_plan_mode_and_forks_onc
             policy: fork_policy.clone(),
             launch_config: mock_launch_config("fork_once_single_turn", &cap_fork_path, None),
             mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: None,
+            capabilities_fingerprint: String::new(),
         })
         .await
         .expect("create fork session");
@@ -2156,8 +2314,12 @@ async fn multi_turn_respawns_on_policy_change_syncs_exit_plan_mode_and_forks_onc
                     cwd: tmp.path().to_path_buf(),
                     prompt: format!("Fork turn {turn}"),
                     attachments: Vec::new(),
+                    skill_refs: Vec::new(),
                     policy: fork_policy.clone(),
                     mcp_endpoint: None,
+                    compiled_mcp: Vec::new(),
+                    claude_settings_json: None,
+                    capabilities_fingerprint: String::new(),
                     cancel,
                     interactions: Arc::new(DenyAllInteractions),
                 },
@@ -2430,4 +2592,137 @@ fn replay_claude_2_1_golden_fixtures_if_present() {
             "fixture `{label}` produced no recognized Claude stream-json events"
         );
     }
+}
+
+#[tokio::test]
+async fn claude_adapter_ephemeral_settings_overrides_and_hot_restart_on_capability_change() {
+    let tmp = TempDir::new().expect("tempdir");
+    let capture_path = tmp.path().join("settings_capture.log");
+    let mut cfg = mock_launch_config("multi_turn", &capture_path, Some(tmp.path().to_path_buf()));
+    cfg.launch_args = vec![
+        "--settings".to_owned(),
+        "/should/be/stripped.json".to_owned(),
+        "--add-dir".to_owned(),
+        "/kept/dir".to_owned(),
+    ];
+
+    let adapter = ClaudeAdapter::new();
+    let policy = ExecutionPolicySnapshot::new(PermissionMode::FullAccess, false);
+    let initial_settings = serde_json::json!({
+        "skillOverrides": {
+            "disabled-native-skill": "off"
+        }
+    });
+
+    let handle = adapter
+        .create_session(CreateSessionRequest {
+            host_session_id: "as_settings".to_owned(),
+            thread_id: ThreadId("thr_settings".to_owned()),
+            cwd: tmp.path().to_path_buf(),
+            resume_native_session_id: None,
+            fork_session: false,
+            policy: policy.clone(),
+            launch_config: cfg,
+            mcp_endpoint: None,
+            compiled_mcp: Vec::new(),
+            claude_settings_json: Some(initial_settings.clone()),
+            capabilities_fingerprint: "fp-v1".to_owned(),
+        })
+        .await
+        .expect("create session");
+
+    // Turn 1: spawns with 0o600 `--settings <profileDir>/runtime/claude-settings-*.json`
+    let (_c1, cancel1) = CancelSignal::channel();
+    let sink1 = Arc::new(RecordingSink::default());
+    adapter
+        .send(
+            SendTurnRequest {
+                session_id: handle.session_id.clone(),
+                host_session_id: "as_settings".to_owned(),
+                native_session_id: None,
+                thread_id: ThreadId("thr_settings".to_owned()),
+                run_id: RunId("run_s1".to_owned()),
+                cwd: tmp.path().to_path_buf(),
+                prompt: "Turn 1 with disabled skill".to_owned(),
+                attachments: Vec::new(),
+                skill_refs: Vec::new(),
+                policy: policy.clone(),
+                mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: Some(initial_settings.clone()),
+                capabilities_fingerprint: "fp-v1".to_owned(),
+                cancel: cancel1,
+                interactions: Arc::new(DenyAllInteractions),
+            },
+            sink1,
+        )
+        .await
+        .expect("send turn 1");
+
+    // Turn 2: capabilities_fingerprint changes + no disabled Claude skills -> live process restarts
+    // cleanly without `--settings`, and Turn 1's ephemeral temp file is unlinked!
+    let (_c2, cancel2) = CancelSignal::channel();
+    let sink2 = Arc::new(RecordingSink::default());
+    adapter
+        .send(
+            SendTurnRequest {
+                session_id: handle.session_id.clone(),
+                host_session_id: "as_settings".to_owned(),
+                native_session_id: None,
+                thread_id: ThreadId("thr_settings".to_owned()),
+                run_id: RunId("run_s2".to_owned()),
+                cwd: tmp.path().to_path_buf(),
+                prompt: "Turn 2 after re-enabling skill".to_owned(),
+                attachments: Vec::new(),
+                skill_refs: Vec::new(),
+                policy,
+                mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: "fp-v2".to_owned(),
+                cancel: cancel2,
+                interactions: Arc::new(DenyAllInteractions),
+            },
+            sink2,
+        )
+        .await
+        .expect("send turn 2");
+
+    adapter.dispose(&handle.session_id).await.expect("dispose");
+
+    let cap = read_capture(&capture_path);
+    assert_eq!(
+        cap.argvs.len(),
+        2,
+        "changing capabilities_fingerprint must hot-restart live Claude process"
+    );
+
+    let turn1_argv = &cap.argvs[0];
+    let settings_idx = turn1_argv
+        .iter()
+        .position(|a| a == "--settings")
+        .expect("turn 1 must pass --settings");
+    let settings_path = &turn1_argv[settings_idx + 1];
+    assert_ne!(settings_path, "/should/be/stripped.json");
+    assert!(
+        !turn1_argv.iter().any(|a| a == "/should/be/stripped.json"),
+        "conflicting user --settings value must be stripped when Pigcode passes --settings"
+    );
+    assert!(
+        turn1_argv
+            .windows(2)
+            .any(|w| w == ["--add-dir", "/kept/dir"])
+    );
+    assert!(
+        !Path::new(settings_path).exists(),
+        "ephemeral --settings file must be unlinked after restart/dispose"
+    );
+    assert_eq!(cap.settings_jsons.len(), 1);
+    assert_eq!(cap.settings_jsons[0], initial_settings);
+    #[cfg(unix)]
+    assert_eq!(
+        cap.settings_modes.first().map(String::as_str),
+        Some("600"),
+        "ephemeral --settings file must have 0o600 permissions"
+    );
 }

@@ -131,6 +131,7 @@ void main() {
           RpcNotifications.threadDelta,
           RpcNotifications.requestPending,
           RpcNotifications.requestResolved,
+          RpcNotifications.capabilitiesChanged,
         ]),
       );
       expect(_asList(methods['desktopOnly']), equals(DesktopOnlyRpcMethods.all));
@@ -161,7 +162,7 @@ void main() {
       expect((successNull as RpcSuccess).result, isNull);
     });
 
-    test('all domain entities, all 19 ThreadEventPayloads, and all 6 HostEvents roundtrip', () {
+    test('all domain entities, all 19 ThreadEventPayloads, and all 7 HostEvents roundtrip', () {
       final domain = _asMap(fixture['domain']);
 
       for (final entry in _asList(domain['projects'])) {
@@ -228,7 +229,7 @@ void main() {
       }
 
       final hostEvents = _asList(domain['hostEvents']);
-      expect(hostEvents, hasLength(6));
+      expect(hostEvents, hasLength(7));
       for (final entry in hostEvents) {
         final map = _asMap(entry);
         final name = map['name'] as String;
@@ -476,6 +477,27 @@ void main() {
               fromJson: AgentConfigureParams.fromJson,
               toJson: (v) => v.toJson(),
             );
+          case 'SkillListResult':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: SkillListResult.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'AgentProbeResult':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: AgentProbeResult.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'AcpRegistryListResult':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: AcpRegistryListResult.fromJson,
+              toJson: (v) => v.toJson(),
+            );
           default:
             fail('Unhandled methodPayload type "$type"');
         }
@@ -694,6 +716,14 @@ void main() {
         RelayPushStatus.fromJson(unknownEnums['RelayPushStatus']),
         equals(RelayPushStatus.unknown),
       );
+      expect(
+        CapabilityChangeKind.fromJson(unknownEnums['CapabilityChangeKind']),
+        equals(CapabilityChangeKind.unknown),
+      );
+      expect(
+        AcpDistributionKind.fromJson(unknownEnums['AcpDistributionKind']),
+        equals(AcpDistributionKind.unknown),
+      );
 
       final unknownUnions = _asMap(dartCases['unknownTaggedUnions']);
 
@@ -707,6 +737,16 @@ void main() {
       expect(unknownHostEvent, isA<HostEventUnknown>());
       expect(unknownHostEvent.type, equals('future-host-event'));
       expect(unknownHostEvent.toJson(), equals(_asMap(unknownUnions['HostEvent'])));
+
+      final unknownSkillScope = SkillScope.fromJson(_asMap(unknownUnions['SkillScope']));
+      expect(unknownSkillScope, isA<SkillScopeUnknown>());
+      expect(unknownSkillScope.kind, equals('workspace-tier'));
+      expect(unknownSkillScope.toJson(), equals(_asMap(unknownUnions['SkillScope'])));
+
+      final unknownSkillSource = SkillSource.fromJson(_asMap(unknownUnions['SkillSource']));
+      expect(unknownSkillSource, isA<SkillSourceUnknown>());
+      expect(unknownSkillSource.kind, equals('remote-catalog'));
+      expect(unknownSkillSource.toJson(), equals(_asMap(unknownUnions['SkillSource'])));
 
       final unknownRelay = RelayControlFrame.fromJson(_asMap(unknownUnions['RelayControlFrame']));
       expect(unknownRelay, isA<RelayControlFrameUnknown>());

@@ -24,6 +24,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::agents::{AgentLaunchConfig, RunScheduler};
+use crate::capabilities::CapabilitySecretStore;
 use crate::crypto::AgentSecretStore;
 use crate::rpc::desktop::management::{KEY_AGENT_INSTANCES, StoredAgentInstanceConfig};
 use crate::settings::SettingsStore;
@@ -53,6 +54,7 @@ pub enum RoleRpcError {
 pub struct InstanceSyncConfig {
     pub settings_store: SettingsStore,
     pub secret_store: AgentSecretStore,
+    pub capability_secret_store: CapabilitySecretStore,
     pub profile_dir: PathBuf,
     pub effective_path: Option<OsString>,
 }
@@ -106,11 +108,31 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
             None => None,
         };
 
+        let mut env = entry.env;
+        if let Some(slot_id) = entry.secret_env_slot_id.as_deref() {
+            match sync.capability_secret_store.unseal_map(slot_id) {
+                Ok(secret_env) => {
+                    for (k, v) in secret_env {
+                        env.insert(k, v);
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        instance_id = %entry.instance_id,
+                        slot_id,
+                        error = %err,
+                        "failed to unseal Agent secretEnv slot while syncing mobile Agent catalog; skipping instance"
+                    );
+                    continue;
+                }
+            }
+        }
+
         let launch_config = AgentLaunchConfig {
             instance_id: Some(entry.instance_id.clone()),
             binary_path: entry.binary_path,
             launch_args: entry.launch_args,
-            env: entry.env,
+            env,
             api_key,
             effective_path: sync.effective_path.clone(),
             profile_dir: Some(sync.profile_dir.clone()),
@@ -354,7 +376,10 @@ impl RoleRpcDispatcher {
             return;
         }
         match method {
-            desktop_only::AGENT_CONFIGURE => {
+            desktop_only::AGENT_CONFIGURE
+            | desktop_only::AGENT_DELETE
+            | desktop_only::ACP_REGISTRY_INSTALL
+            | desktop_only::ACP_REGISTRY_UNINSTALL => {
                 self.sync_mobile_instances();
             }
             desktop_only::HOST_SET_NAME => {
@@ -524,9 +549,10 @@ async fn run_desktop_to_mobile_event_bridge(
 
         match received {
             Ok(event) => match event {
-                // `ProjectChanged` is emitted solely by Desktop management paths (never RunScheduler).
-                // `MobileRpcDispatcher` strips `rootPath` before delivering to mobile connections.
-                HostEvent::ProjectChanged { .. } => {
+                // `ProjectChanged` and `CapabilitiesChanged` are emitted solely by Desktop
+                // management paths (never RunScheduler). `MobileRpcDispatcher` strips `rootPath`
+                // before delivering to mobile connections.
+                HostEvent::ProjectChanged { .. } | HostEvent::CapabilitiesChanged { .. } => {
                     mobile.publish_event(event);
                 }
                 // Manual checkpoints are emitted only by Desktop `checkpoint.create` (scheduler emits

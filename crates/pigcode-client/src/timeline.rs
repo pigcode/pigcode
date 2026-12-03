@@ -7,7 +7,7 @@ use pigcode_protocol::methods::{ThreadEventsResult, ThreadSubscribeResult};
 use pigcode_protocol::{
     CheckpointId, CheckpointPhase, CheckpointSummary, DeltaKind, ImageAttachmentRef, NoticeLevel,
     PendingRequestKind, PendingRequestView, PlanStep, QuestionAnswer, QuestionItem, RequestId,
-    RunId, RunStatus, RunSummary, ThreadEvent, ThreadEventPayload,
+    RunId, RunStatus, RunSummary, SkillRef, ThreadEvent, ThreadEventPayload,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -196,6 +196,7 @@ pub struct ProjectedTurn {
     pub user_seq: Option<u64>,
     pub user_text: Option<String>,
     pub user_attachments: Vec<ImageAttachmentRef>,
+    pub user_skill_refs: Vec<SkillRef>,
     pub work: Vec<TurnWorkItem>,
     pub answer: Option<TurnAnswer>,
     pub notices: Vec<TurnNotice>,
@@ -206,10 +207,12 @@ pub struct ProjectedTurn {
 }
 
 impl ProjectedTurn {
-    /// Returns `true` when this turn carries user text and/or user image attachments.
+    /// Returns `true` when this turn carries user text, image attachments, and/or skill references.
     #[must_use]
     pub fn has_user_message(&self) -> bool {
-        self.user_text.is_some() || !self.user_attachments.is_empty()
+        self.user_text.is_some()
+            || !self.user_attachments.is_empty()
+            || !self.user_skill_refs.is_empty()
     }
 
     /// Returns `true` when Layer 1 (`work`) must stay expanded and non-toggleable.
@@ -305,6 +308,7 @@ pub enum TimelineItem {
         seq: u64,
         text: String,
         attachments: Vec<ImageAttachmentRef>,
+        skill_refs: Vec<SkillRef>,
     },
     Reasoning {
         text: String,
@@ -615,11 +619,16 @@ impl ThreadTimeline {
 
         for ev in &self.events {
             match &ev.payload {
-                ThreadEventPayload::MessageUser { text, attachments } => {
+                ThreadEventPayload::MessageUser {
+                    text,
+                    attachments,
+                    skill_refs,
+                } => {
                     out.push(TimelineItem::UserMessage {
                         seq: ev.seq,
                         text: text.clone(),
                         attachments: attachments.clone(),
+                        skill_refs: skill_refs.clone(),
                     });
                 }
                 ThreadEventPayload::Reasoning {
@@ -825,7 +834,11 @@ impl ThreadTimeline {
 
         for ev in &self.events {
             match &ev.payload {
-                ThreadEventPayload::MessageUser { text, attachments } => {
+                ThreadEventPayload::MessageUser {
+                    text,
+                    attachments,
+                    skill_refs,
+                } => {
                     if let Some(prev) = builders.last_mut()
                         && !prev.explicitly_ended
                     {
@@ -845,6 +858,7 @@ impl ThreadTimeline {
                         ev.seq,
                         text.clone(),
                         attachments.clone(),
+                        skill_refs.clone(),
                         ev.created_at.clone(),
                     ));
                 }
@@ -1910,6 +1924,7 @@ impl TurnBuilder {
         user_seq: u64,
         user_text: String,
         user_attachments: Vec<ImageAttachmentRef>,
+        user_skill_refs: Vec<SkillRef>,
         created_at: String,
     ) -> Self {
         let normalized_text = if user_text.trim().is_empty() && !user_attachments.is_empty() {
@@ -1927,6 +1942,7 @@ impl TurnBuilder {
                 user_seq: Some(user_seq),
                 user_text: normalized_text,
                 user_attachments,
+                user_skill_refs,
                 work: Vec::new(),
                 answer: None,
                 notices: Vec::new(),
@@ -1957,6 +1973,7 @@ impl TurnBuilder {
                 user_seq: None,
                 user_text: None,
                 user_attachments: Vec::new(),
+                user_skill_refs: Vec::new(),
                 work: Vec::new(),
                 answer: None,
                 notices: Vec::new(),
@@ -2545,6 +2562,7 @@ mod tests {
             ThreadEventPayload::MessageUser {
                 text: "请逐项检查并验证工作区".into(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
             },
         ));
         tl.apply_event(mk_event(
@@ -2724,6 +2742,7 @@ mod tests {
             ThreadEventPayload::MessageUser {
                 text: "跑完整套 21 条诊断命令".into(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
             },
         ));
         tl.apply_event(mk_event(
@@ -2847,6 +2866,7 @@ mod tests {
             ThreadEventPayload::MessageUser {
                 text: "帮我查一下依赖".into(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
             },
         ));
         tl.apply_event(mk_event(
@@ -2913,6 +2933,7 @@ mod tests {
             ThreadEventPayload::MessageUser {
                 text: "修改并运行测试".into(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
             },
         ));
         tl.apply_event(mk_event(
@@ -3038,6 +3059,7 @@ mod tests {
             ThreadEventPayload::MessageUser {
                 text: "执行构建".into(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
             },
         ));
         tl.apply_event(mk_event(
@@ -3153,6 +3175,7 @@ mod tests {
             ThreadEventPayload::MessageUser {
                 text: "Edit theme and add helper".into(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
             },
         ));
         tl.apply_event(mk_event(
@@ -3389,6 +3412,7 @@ mod tests {
             ThreadEventPayload::MessageUser {
                 text: "   ".into(),
                 attachments: vec![att1.clone()],
+                skill_refs: Vec::new(),
             },
         ));
         tl.apply_event(mk_event(
@@ -3437,6 +3461,10 @@ mod tests {
             ThreadEventPayload::MessageUser {
                 text: "帮我定位这个界面错位".into(),
                 attachments: vec![att2.clone()],
+                skill_refs: vec![SkillRef {
+                    id: "project-agents:review".into(),
+                    name: "review".into(),
+                }],
             },
         ));
         tl.apply_event(mk_event(
@@ -3478,12 +3506,25 @@ mod tests {
         assert_eq!(turns[1].run_id, Some(RunId("run_img_2".into())));
         assert_eq!(turns[1].user_text.as_deref(), Some("帮我定位这个界面错位"));
         assert_eq!(turns[1].user_attachments, vec![att2.clone()]);
+        assert_eq!(
+            turns[1].user_skill_refs,
+            vec![SkillRef {
+                id: "project-agents:review".into(),
+                name: "review".into(),
+            }]
+        );
         assert!(turns[1].has_user_message());
 
         let items = tl.projected_items();
         assert!(matches!(
             &items[0],
-            TimelineItem::UserMessage { seq: 1, attachments, .. } if attachments == &[att1]
+            TimelineItem::UserMessage { seq: 1, attachments, skill_refs, .. }
+                if attachments == &[att1] && skill_refs.is_empty()
         ));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            TimelineItem::UserMessage { seq: 6, skill_refs, .. }
+                if skill_refs.len() == 1 && skill_refs[0].id == "project-agents:review"
+        )));
     }
 }

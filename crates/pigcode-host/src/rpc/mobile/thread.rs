@@ -181,6 +181,7 @@ pub(crate) async fn handle_thread_create(
             thread_id: created_thread.id.clone(),
             prompt: parsed.text,
             attachments: Vec::new(),
+            skill_refs: parsed.skill_refs,
             agent_id: Some(resolved.agent_id),
             instance_id: Some(resolved.instance_id),
             model_id: parsed.model_id,

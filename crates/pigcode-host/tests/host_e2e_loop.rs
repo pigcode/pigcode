@@ -1216,7 +1216,11 @@ async fn full_host_runtime_e2e_pairing_role_isolation_acp_checkpoints_recovery_a
         "Desktop project.add MUST expose full rootPath"
     );
 
-    // Mobile receives `project.changed` notification with `rootPath` strictly redacted!
+    // Mobile receives `capabilities.changed` (from `agent.configure`) followed by
+    // `project.changed` with `rootPath` strictly redacted!
+    let cap_notif = mobile.next_notification(Duration::from_secs(5)).await;
+    assert_eq!(cap_notif.method, notifications::CAPABILITIES_CHANGED);
+
     let proj_notif = mobile.next_notification(Duration::from_secs(5)).await;
     assert_eq!(proj_notif.method, notifications::PROJECT_CHANGED);
     let proj_changed: ProjectChangedParams =
@@ -1270,6 +1274,7 @@ async fn full_host_runtime_e2e_pairing_role_isolation_acp_checkpoints_recovery_a
                 plan_mode: Some(false),
                 text: "QUICK_HELLO".to_owned(),
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             }),
         )
         .await;
@@ -1310,6 +1315,7 @@ async fn full_host_runtime_e2e_pairing_role_isolation_acp_checkpoints_recovery_a
                 permission_mode: Some(PermissionMode::ApprovalRequired),
                 plan_mode: Some(false),
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             }),
         )
         .await;
@@ -1489,6 +1495,7 @@ async fn full_host_runtime_e2e_pairing_role_isolation_acp_checkpoints_recovery_a
                 permission_mode: Some(PermissionMode::ApprovalRequired),
                 plan_mode: Some(false),
                 attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
             }),
         )
         .await;

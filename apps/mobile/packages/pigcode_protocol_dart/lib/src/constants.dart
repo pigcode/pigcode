@@ -81,6 +81,8 @@ abstract final class RpcMethods {
   static const String requestDetails = 'request.details';
   static const String runRespondApproval = 'run.respondApproval';
   static const String runAnswerQuestion = 'run.answerQuestion';
+  static const String mcpList = 'mcp.list';
+  static const String skillList = 'skill.list';
 
   /// Explicit Mobile RPC allowlist.
   static const List<String> mobileAllowed = <String>[
@@ -100,6 +102,8 @@ abstract final class RpcMethods {
     'request.details',
     'run.respondApproval',
     'run.answerQuestion',
+    'mcp.list',
+    'skill.list',
   ];
 
   /// Extension namespaces reserved in `session.welcome` for M2+.
@@ -109,6 +113,9 @@ abstract final class RpcMethods {
     'workbench',
     'attachments',
     'queue',
+    'mcp',
+    'skills',
+    'acp.registry',
   ];
 }
 
@@ -120,6 +127,7 @@ abstract final class RpcNotifications {
   static const String threadDelta = 'thread.delta';
   static const String requestPending = 'request.pending';
   static const String requestResolved = 'request.resolved';
+  static const String capabilitiesChanged = 'capabilities.changed';
 }
 
 /// Desktop-only full-control JSON-RPC 2.0 methods (rejected with `FORBIDDEN` for Mobile).
@@ -147,6 +155,21 @@ abstract final class DesktopOnlyRpcMethods {
   static const String agentConfigure = 'agent.configure';
   static const String attachmentUpload = 'attachment.upload';
   static const String attachmentRead = 'attachment.read';
+  static const String mcpUpsert = 'mcp.upsert';
+  static const String mcpToggle = 'mcp.toggle';
+  static const String mcpDelete = 'mcp.delete';
+  static const String mcpProbe = 'mcp.probe';
+  static const String mcpImport = 'mcp.import';
+  static const String skillRead = 'skill.read';
+  static const String skillUpsert = 'skill.upsert';
+  static const String skillToggle = 'skill.toggle';
+  static const String skillDelete = 'skill.delete';
+  static const String skillImport = 'skill.import';
+  static const String agentDelete = 'agent.delete';
+  static const String agentProbe = 'agent.probe';
+  static const String acpRegistryList = 'acp.registry.list';
+  static const String acpRegistryInstall = 'acp.registry.install';
+  static const String acpRegistryUninstall = 'acp.registry.uninstall';
 
   /// Full list of Desktop-only methods.
   static const List<String> all = <String>[
@@ -173,6 +196,21 @@ abstract final class DesktopOnlyRpcMethods {
     'agent.configure',
     'attachment.upload',
     'attachment.read',
+    'mcp.upsert',
+    'mcp.toggle',
+    'mcp.delete',
+    'mcp.probe',
+    'mcp.import',
+    'skill.read',
+    'skill.upsert',
+    'skill.toggle',
+    'skill.delete',
+    'skill.import',
+    'agent.delete',
+    'agent.probe',
+    'acp.registry.list',
+    'acp.registry.install',
+    'acp.registry.uninstall',
   ];
 }
 

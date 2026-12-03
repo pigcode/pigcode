@@ -17,7 +17,9 @@
 
 pub mod catalog;
 pub mod connection;
+pub mod extensions;
 pub mod permissions;
+pub mod probe;
 pub mod session;
 pub mod turn;
 
@@ -43,10 +45,19 @@ pub use connection::{
     DEFAULT_MAX_MESSAGE_BYTES, DEFAULT_SETUP_TIMEOUT, InboundEvent, InboundNotification,
     InboundRequest, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND, JsonRpcError, JsonRpcId,
 };
+pub use extensions::{
+    AcpExtensionContext, AcpExtensionError, AcpExtensionHandler, AcpExtensionNotificationOutcome,
+    AcpExtensionRegistry, AcpExtensionRequestOutcome, AcpExtensionSessionMeta, ThreadEventEmitter,
+};
 pub use permissions::{
-    ACP_INTERACTION_PREFIX, AcpPermissionOption, AcpPermissionRequest, AcpPermissionToolCall,
-    AcpSessionGrants, build_acp_mcp_servers, cancelled_outcome, handle_permission_request,
+    ACP_INTERACTION_PREFIX, AcpMcpBuildOutcome, AcpPermissionOption, AcpPermissionRequest,
+    AcpPermissionToolCall, AcpSessionGrants, build_acp_mcp_servers,
+    build_acp_mcp_servers_with_diagnostics, cancelled_outcome, handle_permission_request,
     is_interaction_question, is_mode_switch_tool_call, parse_permission_request, selected_outcome,
+};
+pub use probe::{
+    AcpProbeCommand, DEFAULT_ACP_PROBE_TIMEOUT, MAX_PROBE_STDERR_BYTES, probe_acp_command,
+    probe_acp_launch,
 };
 pub use session::{
     ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpAuthMethod, AcpInitializeInfo, AcpMetadataCache,
@@ -87,6 +98,7 @@ pub struct AcpAdapter {
     config: AcpAdapterConfig,
     sessions: Arc<Mutex<HashMap<String, Arc<AcpSession>>>>,
     metadata_cache: AcpMetadataCache,
+    extension_registry: Arc<AcpExtensionRegistry>,
 }
 
 impl fmt::Debug for AcpAdapter {
@@ -120,7 +132,21 @@ impl AcpAdapter {
             config,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             metadata_cache: AcpMetadataCache::new(),
+            extension_registry: Arc::new(AcpExtensionRegistry::new()),
         }
+    }
+
+    /// Replaces the [`AcpExtensionRegistry`] attached to sessions spawned by this adapter.
+    #[must_use]
+    pub fn with_extension_registry(mut self, registry: Arc<AcpExtensionRegistry>) -> Self {
+        self.extension_registry = registry;
+        self
+    }
+
+    /// Returns the shared [`AcpExtensionRegistry`] used by sessions spawned by this adapter.
+    #[must_use]
+    pub fn extension_registry(&self) -> &Arc<AcpExtensionRegistry> {
+        &self.extension_registry
     }
 
     /// Returns the active timeout and message-size limits configured for this adapter.
@@ -339,30 +365,44 @@ impl AgentAdapter for AcpAdapter {
             }
 
             // 1. Live in-memory reuse (`liveOnly` or warm resident session) when resuming without fork.
+            //    If the MCP endpoint or `capabilities_fingerprint` changed since the live subprocess
+            //    was established, cleanly close it and establish a fresh subprocess with updated MCP!
             if let Some(ref resume_id) = request.resume_native_session_id
                 && !request.fork_session
                 && let Some(existing) =
                     self.find_reusable_live_session(resume_id, &continuation_key, &request.cwd)
             {
-                let deadline = Instant::now() + self.config.timeouts.setup;
-                match existing.apply_policy(&request.policy, Some(deadline)).await {
-                    Ok(()) => {
-                        return Ok(AdapterSessionHandle {
-                            session_id: existing.session_id.clone(),
-                            native_session_id: Some(existing.native_session_id.clone()),
-                            live_only: existing.live_only,
-                        });
+                let capabilities_match = existing.capabilities_fingerprint
+                    == request.capabilities_fingerprint
+                    && existing.mcp_endpoint == request.mcp_endpoint;
+                if !capabilities_match {
+                    let _ = self.remove_session(&existing.session_id);
+                    existing.close().await;
+                    tracing::info!(
+                        session_id = %existing.session_id,
+                        "restarting live ACP session due to capabilities_fingerprint / MCP change"
+                    );
+                } else {
+                    let deadline = Instant::now() + self.config.timeouts.setup;
+                    match existing.apply_policy(&request.policy, Some(deadline)).await {
+                        Ok(()) => {
+                            return Ok(AdapterSessionHandle {
+                                session_id: existing.session_id.clone(),
+                                native_session_id: Some(existing.native_session_id.clone()),
+                                live_only: existing.live_only,
+                            });
+                        }
+                        Err(err) if !existing.is_alive() => {
+                            let _ = self.remove_session(&existing.session_id);
+                            existing.force_terminate().await;
+                            tracing::debug!(
+                                session_id = %existing.session_id,
+                                error = %err,
+                                "resident ACP session exited during policy refresh; re-establishing"
+                            );
+                        }
+                        Err(err) => return Err(err),
                     }
-                    Err(err) if !existing.is_alive() => {
-                        let _ = self.remove_session(&existing.session_id);
-                        existing.force_terminate().await;
-                        tracing::debug!(
-                            session_id = %existing.session_id,
-                            error = %err,
-                            "resident ACP session exited during policy refresh; re-establishing"
-                        );
-                    }
-                    Err(err) => return Err(err),
                 }
             }
 
@@ -377,8 +417,11 @@ impl AgentAdapter for AcpAdapter {
                 launch,
                 profile_dir: request.launch_config.profile_dir,
                 mcp_endpoint: request.mcp_endpoint,
+                compiled_mcp: request.compiled_mcp,
+                capabilities_fingerprint: request.capabilities_fingerprint,
                 timeouts: self.config.timeouts.clone(),
                 metadata_cache: self.metadata_cache.clone(),
+                extension_registry: Arc::clone(&self.extension_registry),
             })
             .await?;
 

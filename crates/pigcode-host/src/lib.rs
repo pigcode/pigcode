@@ -2,6 +2,7 @@
 
 pub mod admin_socket;
 pub mod agents;
+pub mod capabilities;
 pub mod config;
 pub mod crypto;
 pub mod git;
@@ -38,6 +39,10 @@ use crate::agents::{
     AgentAdapter, AgentRegistry, DEFAULT_TERMINATE_GRACE, McpBridge, McpBridgeEndpoint,
     McpBridgeError, ProcessTreeError, ProcessTreeRegistry, RunScheduler, SchedulerConfig,
     SweepReport, sweep_orphaned_processes_with_grace,
+};
+use crate::capabilities::{
+    AcpRegistryManager, CapabilitySecretStore, McpManager, McpScanRoots, SkillScanRoots,
+    SkillsManager, cleanup_stale_runtime_files,
 };
 use crate::config::{AdminSocketEndpoint, ConfigError};
 use crate::crypto::{AgentSecretStore, CryptoError, MasterKey};
@@ -139,6 +144,12 @@ pub struct HostStartOptions {
     pub master_key_override: Option<MasterKey>,
     /// Optional extra [`AgentAdapter`] implementations registered alongside `claude` and `acp`.
     pub extra_adapters: Vec<Arc<dyn AgentAdapter>>,
+    /// Optional explicit external MCP scan roots override (for isolated integration tests).
+    pub mcp_scan_roots_override: Option<McpScanRoots>,
+    /// Optional explicit external Skills scan roots override (for isolated integration tests).
+    pub skill_scan_roots_override: Option<SkillScanRoots>,
+    /// Optional explicit ACP Registry catalog URL override (for mirrors and integration tests).
+    pub acp_registry_url_override: Option<String>,
 }
 
 impl fmt::Debug for HostStartOptions {
@@ -171,6 +182,9 @@ impl HostStartOptions {
             scheduler_config: None,
             master_key_override: None,
             extra_adapters: Vec::new(),
+            mcp_scan_roots_override: None,
+            skill_scan_roots_override: None,
+            acp_registry_url_override: None,
         }
     }
 }
@@ -261,6 +275,9 @@ struct RunningHost {
     transport: Arc<TransportService>,
     scheduler: RunScheduler,
     acp_adapter: Arc<AcpAdapter>,
+    mcp_manager: McpManager,
+    skills_manager: SkillsManager,
+    acp_registry: AcpRegistryManager,
     mcp_bridge: McpBridge,
     storage: StorageHandle,
     git_cli: GitCli,
@@ -436,11 +453,22 @@ impl HostRuntime {
             );
         }
 
+        // Step 6b: Sweep any stale ephemeral `0o600` runtime capability files (`runtime/mcp-*.json`,
+        // `runtime/claude-settings-*.json`) left behind after an unclean shutdown.
+        let cleaned_runtime_files = cleanup_stale_runtime_files(&config.profile_dir);
+        if cleaned_runtime_files > 0 {
+            info!(
+                cleaned_runtime_files,
+                "swept stale ephemeral runtime capability files on host startup"
+            );
+        }
+
         // Step 7: Initialize Git CLI and zero-pollution CheckpointEngine.
         let git_cli = GitCli::new();
         let checkpoints = CheckpointEngine::new(git_cli.clone());
 
-        // Step 8: Start shared loopback Streamable HTTP MCP bridge with built-in `thread_read`.
+        // Step 8: Start shared loopback Streamable HTTP MCP bridge with built-in `thread_read`
+        // and initialize the Host MCP capability manager.
         let mcp_bridge = match McpBridge::start_with_storage(storage.clone(), host_id.clone()).await
         {
             Ok(bridge) => bridge,
@@ -451,6 +479,42 @@ impl HostRuntime {
                 return Err(HostRuntimeError::McpBridge(err));
             }
         };
+        let mcp_manager = match options.mcp_scan_roots_override {
+            Some(roots) => McpManager::with_scan_roots(
+                &config.profile_dir,
+                settings_store.clone(),
+                master_key.clone(),
+                Some(config.effective_path()),
+                roots,
+            ),
+            None => McpManager::new(
+                &config.profile_dir,
+                settings_store.clone(),
+                master_key.clone(),
+                Some(config.effective_path()),
+            ),
+        };
+        mcp_manager.set_bridge_endpoint(Some(mcp_bridge.endpoint()));
+
+        let skills_manager = match options.skill_scan_roots_override {
+            Some(roots) => {
+                SkillsManager::with_scan_roots(&config.profile_dir, settings_store.clone(), roots)
+            }
+            None => SkillsManager::new(&config.profile_dir, settings_store.clone()),
+        };
+
+        let mut acp_registry =
+            AcpRegistryManager::new(&config.profile_dir, Some(config.effective_path()));
+        if let Some(url) = options.acp_registry_url_override {
+            acp_registry = acp_registry.with_registry_url(url);
+        }
+        let cleaned_registry_staging = acp_registry.cleanup_stale_staging_dirs();
+        if cleaned_registry_staging > 0 {
+            info!(
+                cleaned_registry_staging,
+                "swept stale ACP registry staging directories on host startup"
+            );
+        }
 
         // Step 9: Assemble AgentRegistry (`ClaudeAdapter` + `AcpAdapter`) and start RunScheduler.
         let process_tree = ProcessTreeRegistry::new(&config.profile_dir);
@@ -476,6 +540,8 @@ impl HostRuntime {
             Some(mcp_bridge.endpoint()),
             Some(process_tree),
         );
+        scheduler.set_mcp_manager(Some(mcp_manager.clone()));
+        scheduler.set_skills_manager(Some(skills_manager.clone()));
 
         // Step 10: Start TransportService (Relay v1 + LAN WS) and attach RoleRpcDispatcher.
         let role_dispatcher = Arc::new(RoleRpcDispatcher::new_deferred());
@@ -511,7 +577,7 @@ impl HostRuntime {
             }
         };
 
-        let desktop_deps = DesktopRpcDeps::from_host_components(
+        let mut desktop_deps = DesktopRpcDeps::from_host_components(
             &config,
             storage.clone(),
             scheduler.clone(),
@@ -519,11 +585,16 @@ impl HostRuntime {
             settings_store.clone(),
             master_key.clone(),
         );
+        desktop_deps.acp_registry = acp_registry.clone();
         let desktop_rpc = DesktopRpcDispatcher::new(desktop_deps);
 
         let instance_sync = InstanceSyncConfig {
             settings_store: settings_store.clone(),
-            secret_store: AgentSecretStore::in_profile_dir(&config.profile_dir, master_key),
+            secret_store: AgentSecretStore::in_profile_dir(&config.profile_dir, master_key.clone()),
+            capability_secret_store: CapabilitySecretStore::in_profile_dir(
+                &config.profile_dir,
+                master_key,
+            ),
             profile_dir: config.profile_dir.clone(),
             effective_path: Some(config.effective_path()),
         };
@@ -605,6 +676,9 @@ impl HostRuntime {
                 transport,
                 scheduler,
                 acp_adapter,
+                mcp_manager,
+                skills_manager,
+                acp_registry,
                 mcp_bridge,
                 storage,
                 git_cli,
@@ -744,6 +818,30 @@ impl HostRuntime {
     #[must_use]
     pub fn mcp_endpoint(&self) -> Option<McpBridgeEndpoint> {
         self.running.as_ref().map(|r| r.mcp_bridge.endpoint())
+    }
+
+    /// Returns the live Host [`McpManager`] when running.
+    #[must_use]
+    pub fn mcp_manager(&self) -> Option<&McpManager> {
+        self.running.as_ref().map(|r| &r.mcp_manager)
+    }
+
+    /// Returns the live Host [`SkillsManager`] when running.
+    #[must_use]
+    pub fn skills_manager(&self) -> Option<&SkillsManager> {
+        self.running.as_ref().map(|r| &r.skills_manager)
+    }
+
+    /// Returns the live Host [`AcpRegistryManager`] when running.
+    #[must_use]
+    pub fn acp_registry(&self) -> Option<&AcpRegistryManager> {
+        self.running.as_ref().map(|r| &r.acp_registry)
+    }
+
+    /// Returns the live Host [`AcpAdapter`] (including its [`agents::acp::AcpExtensionRegistry`]).
+    #[must_use]
+    pub fn acp_adapter(&self) -> Option<&Arc<AcpAdapter>> {
+        self.running.as_ref().map(|r| &r.acp_adapter)
     }
 
     /// Returns the bound local [`AdminSocketEndpoint`] when running.

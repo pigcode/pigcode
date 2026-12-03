@@ -12,7 +12,7 @@ use std::sync::{Arc, RwLock};
 use pigcode_protocol::{
     AgentInstanceOption, AgentModelOption, ApprovalDecision, ApprovalPayload, DeltaKind, ErrorCode,
     ImageAttachmentRef, NoticeLevel, PermissionMode, PlanStep, QuestionAnswer, QuestionItem, RunId,
-    ThreadId,
+    SkillRef, ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,6 +20,7 @@ use thiserror::Error;
 use tokio::sync::watch;
 
 use crate::agents::mcp_bridge::McpBridgeEndpoint;
+use crate::capabilities::CompiledMcpServer;
 
 /// Dyn-compatible boxed future returned by async [`AgentAdapter`] and callback trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -230,6 +231,12 @@ pub struct CreateSessionRequest {
     pub launch_config: AgentLaunchConfig,
     /// Optional local Streamable HTTP MCP bridge endpoint for shared host tools.
     pub mcp_endpoint: Option<McpBridgeEndpoint>,
+    /// Compiled effective MCP servers (managed + external discovered, unsealed in memory).
+    pub compiled_mcp: Vec<CompiledMcpServer>,
+    /// Optional ephemeral Claude Code `--settings` JSON payload (e.g. disabled native `skillOverrides`).
+    pub claude_settings_json: Option<Value>,
+    /// Deterministic SHA-256 fingerprint across compiled capabilities for live process hot-restart.
+    pub capabilities_fingerprint: String,
 }
 
 /// Live adapter session handle returned by [`AgentAdapter::create_session`].
@@ -498,10 +505,18 @@ pub struct SendTurnRequest {
     pub prompt: String,
     /// Resolved image attachments accompanying this user turn.
     pub attachments: Vec<TurnImageAttachment>,
+    /// Explicit `$skill` references accompanying this user turn.
+    pub skill_refs: Vec<SkillRef>,
     /// Locked execution policy snapshot for this run.
     pub policy: ExecutionPolicySnapshot,
     /// Optional local Streamable HTTP MCP bridge endpoint.
     pub mcp_endpoint: Option<McpBridgeEndpoint>,
+    /// Compiled effective MCP servers (managed + external discovered, unsealed in memory).
+    pub compiled_mcp: Vec<CompiledMcpServer>,
+    /// Optional ephemeral Claude Code `--settings` JSON payload (e.g. disabled native `skillOverrides`).
+    pub claude_settings_json: Option<Value>,
+    /// Deterministic SHA-256 fingerprint across compiled capabilities for live process hot-restart.
+    pub capabilities_fingerprint: String,
     /// Cooperative cancellation token triggered on user interrupt or host shutdown.
     pub cancel: CancelSignal,
     /// Interactive approval and question callback bridge.
@@ -518,6 +533,9 @@ impl fmt::Debug for SendTurnRequest {
             .field("run_id", &self.run_id)
             .field("cwd", &self.cwd)
             .field("attachments_count", &self.attachments.len())
+            .field("skill_refs_count", &self.skill_refs.len())
+            .field("compiled_mcp_count", &self.compiled_mcp.len())
+            .field("capabilities_fingerprint", &self.capabilities_fingerprint)
             .field("policy", &self.policy)
             .field("has_mcp_endpoint", &self.mcp_endpoint.is_some())
             .field("cancelled", &self.cancel.is_cancelled())
@@ -776,6 +794,7 @@ pub fn build_instance_option(
         default_model_id,
         supported_permission_modes: adapter.execution_modes(),
         supports_plan_mode: adapter.features().plan_mode,
+        config_summary: None,
     }
 }
 

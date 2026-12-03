@@ -343,6 +343,7 @@ async fn wal_concurrent_read_write_stress_and_graceful_drain() {
                         ThreadEventPayload::MessageUser {
                             text: format!("writer-{idx}-msg-{step}"),
                             attachments: Vec::new(),
+                            skill_refs: Vec::new(),
                         },
                     ))
                     .await
@@ -506,6 +507,7 @@ async fn atomic_dual_write_event_and_item_projection_consistency() {
             ThreadEventPayload::MessageUser {
                 text: "Run cargo test".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
             },
         ))
         .await
@@ -728,6 +730,7 @@ async fn atomic_dual_write_event_and_item_projection_consistency() {
                 ThreadEventPayload::MessageUser {
                     text: "must roll back".to_owned(),
                     attachments: Vec::new(),
+                    skill_refs: Vec::new(),
                 },
             ),
             NewThreadEvent::new(
@@ -736,6 +739,7 @@ async fn atomic_dual_write_event_and_item_projection_consistency() {
                 ThreadEventPayload::MessageUser {
                     text: "fk failure".to_owned(),
                     attachments: Vec::new(),
+                    skill_refs: Vec::new(),
                 },
             ),
         ])
@@ -1120,6 +1124,7 @@ async fn pure_seq_pagination_and_read_seq_unread_watermarks() {
                 ThreadEventPayload::MessageUser {
                     text: format!("a-{i}"),
                     attachments: Vec::new(),
+                    skill_refs: Vec::new(),
                 },
             ))
             .await
@@ -1133,6 +1138,7 @@ async fn pure_seq_pagination_and_read_seq_unread_watermarks() {
                 ThreadEventPayload::MessageUser {
                     text: format!("b-{i}"),
                     attachments: Vec::new(),
+                    skill_refs: Vec::new(),
                 },
             ))
             .await

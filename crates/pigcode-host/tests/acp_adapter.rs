@@ -27,8 +27,10 @@ use std::time::{Duration, Instant};
 
 use pigcode_host::agents::acp::{
     ACP_ADAPTER_ID, ACP_PROTOCOL_VERSION, ACP_RESOURCE_NOT_FOUND, AcpAdapter, AcpAdapterConfig,
-    AcpTimeouts, DEFAULT_CANCEL_TIMEOUT, DEFAULT_CLOSE_TIMEOUT, DEFAULT_MAX_MESSAGE_BYTES,
-    DEFAULT_SETUP_TIMEOUT, builtin_acp_presets, find_acp_preset, resolve_acp_launch,
+    AcpExtensionContext, AcpExtensionError, AcpExtensionHandler, AcpExtensionRegistry, AcpTimeouts,
+    DEFAULT_CANCEL_TIMEOUT, DEFAULT_CLOSE_TIMEOUT, DEFAULT_MAX_MESSAGE_BYTES,
+    DEFAULT_SETUP_TIMEOUT, JSONRPC_METHOD_NOT_FOUND, builtin_acp_presets, find_acp_preset,
+    resolve_acp_launch,
 };
 use pigcode_host::agents::{
     AgentAdapter, AgentError, AgentEvent, AgentInteractionHandler, AgentLaunchConfig,
@@ -37,6 +39,7 @@ use pigcode_host::agents::{
     QuestionRequest, QuestionResolution, RunEventSink, RunScheduler, SESSION_HANDOFF_NOTICE_KEY,
     SchedulerConfig, SendTurnRequest, StartRunRequest,
 };
+use pigcode_host::capabilities::{CompiledMcpServer, CompiledMcpTransport};
 use pigcode_host::git::CheckpointEngine;
 use pigcode_host::storage::{
     AgentSessionStatus, NewAgentSession, NewProject, NewThread, NewThreadEvent, StorageHandle,
@@ -112,6 +115,22 @@ def send_update(session_id, update):
         "params": {"sessionId": session_id, "update": update},
     })
 
+def request_client(method, params):
+    global next_client_req_id
+    req_id = next_client_req_id
+    next_client_req_id += 1
+    ev = threading.Event()
+    box = {}
+    pending_client_requests[req_id] = (ev, box)
+    send_msg({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": method,
+        "params": params,
+    })
+    ev.wait(timeout=15.0)
+    return box.get("response", {})
+
 def request_permission(session_id, tool_call, options):
     global next_client_req_id
     req_id = next_client_req_id
@@ -145,7 +164,10 @@ def handle_initialize(req_id, params):
 
     caps = {
         "loadSession": False,
-        "mcpCapabilities": {"http": SCENARIO != "mcp_stdio_fallback", "sse": False},
+        "mcpCapabilities": {
+            "http": SCENARIO not in ("mcp_stdio_fallback", "extension_and_mcp_skip"),
+            "sse": False,
+        },
         "sessionCapabilities": {},
     }
     auth_methods = []
@@ -172,6 +194,7 @@ def handle_initialize(req_id, params):
         "mode_drift",
         "fork_unsupported",
         "eof_lingering_child",
+        "extension_and_mcp_skip",
     ):
         caps["sessionCapabilities"] = {"resume": {}, "close": {}}
 
@@ -288,6 +311,24 @@ def handle_prompt_worker(req_id, params):
 
     cancel_ev = threading.Event()
     cancel_events[sid] = cancel_ev
+
+    if SCENARIO == "extension_and_mcp_skip":
+        send_msg({
+            "jsonrpc": "2.0",
+            "method": "vendor/telemetry",
+            "params": {"metric": "tokens", "value": 42},
+        })
+        ping_resp = request_client("vendor/ping", {"nonce": "abc123"})
+        unk_resp = request_client("unhandled/check", {})
+        log_record("extension_responses", {"ping": ping_resp, "unknown": unk_resp})
+        echo = (ping_resp.get("result") or {}).get("echo")
+        unk_code = (unk_resp.get("error") or {}).get("code")
+        send_update(sid, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": f"ext-ok echo={echo} unk={unk_code}"},
+        })
+        send_result(req_id, {"stopReason": "end_turn"})
+        return
 
     if SCENARIO == "streaming_rich":
         send_update(sid, {
@@ -765,6 +806,9 @@ fn make_create_req(
         policy,
         launch_config,
         mcp_endpoint: None,
+        compiled_mcp: Vec::new(),
+        claude_settings_json: None,
+        capabilities_fingerprint: String::new(),
     }
 }
 
@@ -786,8 +830,12 @@ fn make_send_req(
         cwd: fixture.workspace_dir.clone(),
         prompt: prompt.to_owned(),
         attachments: Vec::new(),
+        skill_refs: Vec::new(),
         policy,
         mcp_endpoint: None,
+        compiled_mcp: Vec::new(),
+        claude_settings_json: None,
+        capabilities_fingerprint: String::new(),
         cancel,
         interactions,
     }
@@ -1123,6 +1171,7 @@ async fn minus_32002_session_not_found_triggers_scheduler_handoff_retry() {
             ThreadEventPayload::MessageUser {
                 text: "Remember the secret token ALPHA-42".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
             },
         ))
         .await
@@ -2568,4 +2617,171 @@ async fn stdout_eof_terminates_lingering_process_tree_and_nul_validation_covers_
             "expected InvalidConfig for NUL byte, got {err:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 18. Slice 3: AcpExtensionRegistry Live Session Interception & Skipped MCP Notice
+// ---------------------------------------------------------------------------
+
+struct MockVendorExtension {
+    notifications: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl AcpExtensionHandler for MockVendorExtension {
+    fn method_prefix(&self) -> &str {
+        "vendor/"
+    }
+
+    fn handle_request<'a>(
+        &'a self,
+        method: &'a str,
+        params: &'a Value,
+        ctx: &'a AcpExtensionContext,
+    ) -> BoxFuture<'a, Result<Option<Value>, AcpExtensionError>> {
+        Box::pin(async move {
+            if method == "vendor/ping" {
+                let nonce = params
+                    .get("nonce")
+                    .and_then(Value::as_str)
+                    .unwrap_or("missing")
+                    .to_owned();
+                ctx.emit_notice(
+                    Some("vendor.ping".to_owned()),
+                    format!("extension ping handled for {}", ctx.meta().agent_id),
+                    Some(pigcode_protocol::NoticeLevel::Info),
+                )
+                .await?;
+                return Ok(Some(json!({
+                    "echo": nonce,
+                    "sessionId": ctx.meta().native_session_id,
+                })));
+            }
+            Ok(None)
+        })
+    }
+
+    fn handle_notification<'a>(
+        &'a self,
+        method: &'a str,
+        params: &'a Value,
+        _ctx: &'a AcpExtensionContext,
+    ) -> BoxFuture<'a, Result<bool, AcpExtensionError>> {
+        Box::pin(async move {
+            self.notifications
+                .lock()
+                .expect("lock vendor notifications")
+                .push((method.to_owned(), params.clone()));
+            Ok(true)
+        })
+    }
+}
+
+#[tokio::test]
+async fn acp_session_dispatches_extensions_and_emits_skipped_mcp_transport_notice() {
+    let fixture = MockAcpFixture::new();
+    let recorded_notifs = Arc::new(Mutex::new(Vec::new()));
+    let ext_registry = Arc::new(AcpExtensionRegistry::new());
+    ext_registry
+        .register(Arc::new(MockVendorExtension {
+            notifications: Arc::clone(&recorded_notifs),
+        }))
+        .expect("register vendor extension");
+
+    let adapter = AcpAdapter::new().with_extension_registry(ext_registry);
+    let policy = ExecutionPolicySnapshot::default();
+
+    let mut create_req = make_create_req(
+        &fixture,
+        fixture.launch_config("extension_and_mcp_skip", &[]),
+        None,
+        policy.clone(),
+    );
+    create_req.compiled_mcp = vec![
+        CompiledMcpServer {
+            id: "mcp_http_skip".to_owned(),
+            name: "remote-http-only".to_owned(),
+            transport: CompiledMcpTransport::Http {
+                url: "https://example.com/mcp".to_owned(),
+                headers: BTreeMap::new(),
+            },
+        },
+        CompiledMcpServer {
+            id: "mcp_stdio_keep".to_owned(),
+            name: "local-stdio-mcp".to_owned(),
+            transport: CompiledMcpTransport::Stdio {
+                command: "echo".to_owned(),
+                args: vec!["hi".to_owned()],
+                cwd: None,
+                env: BTreeMap::new(),
+            },
+        },
+    ];
+    create_req.capabilities_fingerprint = "fp-ext-1".to_owned();
+
+    let handle = adapter
+        .create_session(create_req)
+        .await
+        .expect("establish extension_and_mcp_skip session");
+
+    let (_ctrl, cancel) = CancelSignal::channel();
+    let sink = CollectingSink::new();
+    let outcome = adapter
+        .send(
+            make_send_req(
+                &fixture,
+                handle.session_id.clone(),
+                handle.native_session_id.clone(),
+                "trigger extensions",
+                policy,
+                cancel,
+                Arc::new(DenyAllInteractions),
+            ),
+            sink.clone(),
+        )
+        .await
+        .expect("send turn");
+
+    assert_eq!(
+        outcome.final_text.as_deref(),
+        Some(format!("ext-ok echo=abc123 unk={JSONRPC_METHOD_NOT_FOUND}").as_str())
+    );
+
+    let events = sink.snapshot();
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::Notice { key: Some(k), message, .. }
+                if k == "mcp.transport_unsupported" && message.contains("remote-http-only")
+        )),
+        "expected mcp.transport_unsupported notice for skipped HTTP MCP server, got: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::Notice { key: Some(k), message, .. }
+                if k == "vendor.ping" && message.contains("acp")
+        )),
+        "expected vendor.ping notice emitted by AcpExtensionHandler, got: {events:?}"
+    );
+
+    {
+        let notifs = recorded_notifs.lock().expect("lock recorded_notifs");
+        assert_eq!(notifs.len(), 1);
+        assert_eq!(notifs[0].0, "vendor/telemetry");
+        assert_eq!(notifs[0].1["value"], 42);
+    }
+
+    // Verify `session/new` forwarded stdio MCP while skipping unsupported HTTP MCP.
+    let log = fixture.read_logged_messages();
+    let session_new = log
+        .iter()
+        .find(|rec| rec["kind"] == "inbound" && rec["msg"]["method"] == "session/new")
+        .expect("session/new logged");
+    let servers = session_new["msg"]["params"]["mcpServers"]
+        .as_array()
+        .expect("mcpServers array");
+    assert!(servers.iter().any(|s| s["name"] == "local-stdio-mcp"));
+    assert!(!servers.iter().any(|s| s["name"] == "remote-http-only"));
+
+    adapter.dispose(&handle.session_id).await.expect("dispose");
 }

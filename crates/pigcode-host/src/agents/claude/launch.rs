@@ -80,6 +80,15 @@ pub struct ClaudeLaunchSpec<'a> {
     pub resume_native_session_id: Option<&'a str>,
     pub fork_session: bool,
     pub mcp_endpoint: Option<&'a McpBridgeEndpoint>,
+    /// Optional `0o600` ephemeral `--mcp-config <path>` file generated under `<profileDir>/runtime/`.
+    /// Takes precedence over inline `mcp_endpoint` JSON so secrets never appear in process argv.
+    pub mcp_config_path: Option<&'a Path>,
+    /// When `true` alongside `mcp_config_path`, appends `--strict-mcp-config` so disabled external
+    /// MCP servers in `~/.claude.json` are not loaded behind Pigcode's back.
+    pub strict_mcp_config: bool,
+    /// Optional `0o600` ephemeral `--settings <path>` file generated under
+    /// `<profileDir>/runtime/claude-settings-*.json` (e.g. disabled Claude-native `skillOverrides`).
+    pub settings_path: Option<&'a Path>,
     pub user_launch_args: &'a [String],
 }
 
@@ -246,7 +255,13 @@ pub fn build_launch_args(spec: &ClaudeLaunchSpec<'_>) -> Result<Vec<String>, Age
         }
     }
 
-    if let Some(endpoint) = spec.mcp_endpoint {
+    if let Some(mcp_path) = spec.mcp_config_path {
+        args.push("--mcp-config".to_owned());
+        args.push(mcp_path.to_string_lossy().into_owned());
+        if spec.strict_mcp_config {
+            args.push("--strict-mcp-config".to_owned());
+        }
+    } else if let Some(endpoint) = spec.mcp_endpoint {
         let mcp_payload = endpoint.claude_mcp_config_json(MCP_SERVER_NAME);
         let serialized =
             serde_json::to_string(&mcp_payload).map_err(|err| AgentError::InvalidConfig {
@@ -256,6 +271,11 @@ pub fn build_launch_args(spec: &ClaudeLaunchSpec<'_>) -> Result<Vec<String>, Age
         args.push(serialized);
     }
 
+    if let Some(settings_path) = spec.settings_path {
+        args.push("--settings".to_owned());
+        args.push(settings_path.to_string_lossy().into_owned());
+    }
+
     let filtered = filter_user_launch_args(spec.user_launch_args);
     if !filtered.stripped.is_empty() {
         warn!(
@@ -263,7 +283,27 @@ pub fn build_launch_args(spec: &ClaudeLaunchSpec<'_>) -> Result<Vec<String>, Age
             "filtered user launchArgs conflicting with managed Claude Code CLI flags"
         );
     }
-    args.extend(filtered.kept);
+    if spec.settings_path.is_some() {
+        let mut idx = 0usize;
+        while idx < filtered.kept.len() {
+            let tok = filtered.kept[idx].trim();
+            if tok == "--settings" {
+                idx += 1;
+                if idx < filtered.kept.len() && !filtered.kept[idx].starts_with('-') {
+                    idx += 1;
+                }
+                continue;
+            }
+            if tok.starts_with("--settings=") {
+                idx += 1;
+                continue;
+            }
+            args.push(filtered.kept[idx].clone());
+            idx += 1;
+        }
+    } else {
+        args.extend(filtered.kept);
+    }
 
     Ok(args)
 }
@@ -556,6 +596,9 @@ mod tests {
             resume_native_session_id: Some("sess-42"),
             fork_session: true,
             mcp_endpoint: None,
+            mcp_config_path: None,
+            strict_mcp_config: false,
+            settings_path: None,
             user_launch_args: &["--add-dir".to_owned(), "/work".to_owned()],
         })
         .expect("build args");

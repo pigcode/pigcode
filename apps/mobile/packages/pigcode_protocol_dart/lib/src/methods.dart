@@ -7,6 +7,250 @@ import 'domain.dart';
 import 'json_helpers.dart';
 import 'pairing.dart';
 
+final class AcpRegistryInstallParams {
+  const AcpRegistryInstallParams({
+    this.displayName,
+    this.instanceId,
+    required this.registryId,
+  });
+
+  factory AcpRegistryInstallParams.fromJson(Map<String, Object?> json) {
+    return AcpRegistryInstallParams(
+      displayName: readOptionalJsonString(json, 'displayName'),
+      instanceId: readOptionalJsonString(json, 'instanceId'),
+      registryId: readJsonString(json, 'registryId'),
+    );
+  }
+
+  final String? displayName;
+  final String? instanceId;
+  final String registryId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (displayName != null) 'displayName': displayName,
+        if (instanceId != null) 'instanceId': instanceId,
+        'registryId': registryId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AcpRegistryInstallParams &&
+          displayName == other.displayName &&
+          instanceId == other.instanceId &&
+          registryId == other.registryId);
+
+  @override
+  int get hashCode => Object.hash(
+        displayName.hashCode,
+        instanceId.hashCode,
+        registryId.hashCode,
+      );
+
+  @override
+  String toString() => 'AcpRegistryInstallParams(displayName: $displayName, instanceId: $instanceId, registryId: $registryId)';
+}
+
+final class AcpRegistryInstallResult {
+  const AcpRegistryInstallResult({
+    required this.instance,
+    required this.probe,
+  });
+
+  factory AcpRegistryInstallResult.fromJson(Map<String, Object?> json) {
+    return AcpRegistryInstallResult(
+      instance: AgentInstanceOption.fromJson(readJsonObject(json, 'instance')),
+      probe: AcpProbeResult.fromJson(readJsonObject(json, 'probe')),
+    );
+  }
+
+  final AgentInstanceOption instance;
+  final AcpProbeResult probe;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'instance': instance.toJson(),
+        'probe': probe.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AcpRegistryInstallResult &&
+          instance == other.instance &&
+          probe == other.probe);
+
+  @override
+  int get hashCode => Object.hash(
+        instance.hashCode,
+        probe.hashCode,
+      );
+
+  @override
+  String toString() => 'AcpRegistryInstallResult(instance: $instance, probe: $probe)';
+}
+
+final class AcpRegistryListParams {
+  const AcpRegistryListParams({
+    this.forceRefresh = false,
+  });
+
+  factory AcpRegistryListParams.fromJson(Map<String, Object?> json) {
+    return AcpRegistryListParams(
+      forceRefresh: readOptionalJsonBool(json, 'forceRefresh') ?? false,
+    );
+  }
+
+  final bool forceRefresh;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'forceRefresh': forceRefresh,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AcpRegistryListParams &&
+          forceRefresh == other.forceRefresh);
+
+  @override
+  int get hashCode => forceRefresh.hashCode;
+
+  @override
+  String toString() => 'AcpRegistryListParams(forceRefresh: $forceRefresh)';
+}
+
+final class AcpRegistryListResult {
+  const AcpRegistryListResult({
+    required this.entries,
+    required this.fetchedAtMs,
+    required this.fromCache,
+    required this.hostPlatform,
+    this.warning,
+  });
+
+  factory AcpRegistryListResult.fromJson(Map<String, Object?> json) {
+    return AcpRegistryListResult(
+      entries: readJsonList<AcpRegistryEntry>(json, 'entries', (item) => AcpRegistryEntry.fromJson(coerceJsonObject(item, 'entries'))),
+      fetchedAtMs: readJsonInt(json, 'fetchedAtMs'),
+      fromCache: readJsonBool(json, 'fromCache'),
+      hostPlatform: readJsonString(json, 'hostPlatform'),
+      warning: readOptionalJsonString(json, 'warning'),
+    );
+  }
+
+  final List<AcpRegistryEntry> entries;
+  final int fetchedAtMs;
+  final bool fromCache;
+  final String hostPlatform;
+  final String? warning;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'entries': entries.map((item) => item.toJson()).toList(),
+        'fetchedAtMs': fetchedAtMs,
+        'fromCache': fromCache,
+        'hostPlatform': hostPlatform,
+        if (warning != null) 'warning': warning,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AcpRegistryListResult &&
+          jsonDeepEquals(entries, other.entries) &&
+          fetchedAtMs == other.fetchedAtMs &&
+          fromCache == other.fromCache &&
+          hostPlatform == other.hostPlatform &&
+          warning == other.warning);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(entries),
+        fetchedAtMs.hashCode,
+        fromCache.hashCode,
+        hostPlatform.hashCode,
+        warning.hashCode,
+      );
+
+  @override
+  String toString() => 'AcpRegistryListResult(entries: $entries, fetchedAtMs: $fetchedAtMs, fromCache: $fromCache, hostPlatform: $hostPlatform, warning: $warning)';
+}
+
+final class AcpRegistryUninstallParams {
+  const AcpRegistryUninstallParams({
+    required this.instanceId,
+    required this.removeFiles,
+  });
+
+  factory AcpRegistryUninstallParams.fromJson(Map<String, Object?> json) {
+    return AcpRegistryUninstallParams(
+      instanceId: readJsonString(json, 'instanceId'),
+      removeFiles: readJsonBool(json, 'removeFiles'),
+    );
+  }
+
+  final String instanceId;
+  final bool removeFiles;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'instanceId': instanceId,
+        'removeFiles': removeFiles,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AcpRegistryUninstallParams &&
+          instanceId == other.instanceId &&
+          removeFiles == other.removeFiles);
+
+  @override
+  int get hashCode => Object.hash(
+        instanceId.hashCode,
+        removeFiles.hashCode,
+      );
+
+  @override
+  String toString() => 'AcpRegistryUninstallParams(instanceId: $instanceId, removeFiles: $removeFiles)';
+}
+
+final class AcpRegistryUninstallResult {
+  const AcpRegistryUninstallResult({
+    required this.removedFiles,
+    required this.uninstalled,
+  });
+
+  factory AcpRegistryUninstallResult.fromJson(Map<String, Object?> json) {
+    return AcpRegistryUninstallResult(
+      removedFiles: readJsonBool(json, 'removedFiles'),
+      uninstalled: readJsonBool(json, 'uninstalled'),
+    );
+  }
+
+  final bool removedFiles;
+  final bool uninstalled;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'removedFiles': removedFiles,
+        'uninstalled': uninstalled,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AcpRegistryUninstallResult &&
+          removedFiles == other.removedFiles &&
+          uninstalled == other.uninstalled);
+
+  @override
+  int get hashCode => Object.hash(
+        removedFiles.hashCode,
+        uninstalled.hashCode,
+      );
+
+  @override
+  String toString() => 'AcpRegistryUninstallResult(removedFiles: $removedFiles, uninstalled: $uninstalled)';
+}
+
 final class AgentConfigureParams {
   const AgentConfigureParams({
     required this.agentId,
@@ -87,6 +331,82 @@ final class AgentConfigureResult {
   String toString() => 'AgentConfigureResult(instance: $instance)';
 }
 
+final class AgentDeleteParams {
+  const AgentDeleteParams({
+    required this.instanceId,
+    this.removeRegistryFiles = false,
+  });
+
+  factory AgentDeleteParams.fromJson(Map<String, Object?> json) {
+    return AgentDeleteParams(
+      instanceId: readJsonString(json, 'instanceId'),
+      removeRegistryFiles: readOptionalJsonBool(json, 'removeRegistryFiles') ?? false,
+    );
+  }
+
+  final String instanceId;
+  final bool removeRegistryFiles;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'instanceId': instanceId,
+        'removeRegistryFiles': removeRegistryFiles,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentDeleteParams &&
+          instanceId == other.instanceId &&
+          removeRegistryFiles == other.removeRegistryFiles);
+
+  @override
+  int get hashCode => Object.hash(
+        instanceId.hashCode,
+        removeRegistryFiles.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentDeleteParams(instanceId: $instanceId, removeRegistryFiles: $removeRegistryFiles)';
+}
+
+final class AgentDeleteResult {
+  const AgentDeleteResult({
+    required this.deleted,
+    this.removedRegistryFiles = false,
+  });
+
+  factory AgentDeleteResult.fromJson(Map<String, Object?> json) {
+    return AgentDeleteResult(
+      deleted: readJsonBool(json, 'deleted'),
+      removedRegistryFiles: readOptionalJsonBool(json, 'removedRegistryFiles') ?? false,
+    );
+  }
+
+  final bool deleted;
+  final bool removedRegistryFiles;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'deleted': deleted,
+        'removedRegistryFiles': removedRegistryFiles,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentDeleteResult &&
+          deleted == other.deleted &&
+          removedRegistryFiles == other.removedRegistryFiles);
+
+  @override
+  int get hashCode => Object.hash(
+        deleted.hashCode,
+        removedRegistryFiles.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentDeleteResult(deleted: $deleted, removedRegistryFiles: $removedRegistryFiles)';
+}
+
 final class AgentListResult {
   const AgentListResult({
     required this.instances,
@@ -115,6 +435,88 @@ final class AgentListResult {
 
   @override
   String toString() => 'AgentListResult(instances: $instances)';
+}
+
+final class AgentProbeParams {
+  const AgentProbeParams({
+    this.agentId,
+    this.draftConfig,
+    this.instanceId,
+  });
+
+  factory AgentProbeParams.fromJson(Map<String, Object?> json) {
+    return AgentProbeParams(
+      agentId: readOptionalJsonString(json, 'agentId'),
+      draftConfig: json['draftConfig'],
+      instanceId: readOptionalJsonString(json, 'instanceId'),
+    );
+  }
+
+  final String? agentId;
+  final Object? draftConfig;
+  final String? instanceId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (agentId != null) 'agentId': agentId,
+        if (draftConfig != null) 'draftConfig': draftConfig,
+        if (instanceId != null) 'instanceId': instanceId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentProbeParams &&
+          agentId == other.agentId &&
+          jsonDeepEquals(draftConfig, other.draftConfig) &&
+          instanceId == other.instanceId);
+
+  @override
+  int get hashCode => Object.hash(
+        agentId.hashCode,
+        jsonDeepHash(draftConfig),
+        instanceId.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentProbeParams(agentId: $agentId, draftConfig: $draftConfig, instanceId: $instanceId)';
+}
+
+final class AgentProbeResult {
+  const AgentProbeResult({
+    this.instanceId,
+    required this.probe,
+  });
+
+  factory AgentProbeResult.fromJson(Map<String, Object?> json) {
+    return AgentProbeResult(
+      instanceId: readOptionalJsonString(json, 'instanceId'),
+      probe: AcpProbeResult.fromJson(readJsonObject(json, 'probe')),
+    );
+  }
+
+  final String? instanceId;
+  final AcpProbeResult probe;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (instanceId != null) 'instanceId': instanceId,
+        'probe': probe.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentProbeResult &&
+          instanceId == other.instanceId &&
+          probe == other.probe);
+
+  @override
+  int get hashCode => Object.hash(
+        instanceId.hashCode,
+        probe.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentProbeResult(instanceId: $instanceId, probe: $probe)';
 }
 
 final class AttachmentReadParams {
@@ -277,6 +679,44 @@ final class AttachmentUploadResult {
 
   @override
   String toString() => 'AttachmentUploadResult(attachment: $attachment)';
+}
+
+final class CapabilitiesChangedParams {
+  const CapabilitiesChangedParams({
+    required this.kind,
+    this.projectId,
+  });
+
+  factory CapabilitiesChangedParams.fromJson(Map<String, Object?> json) {
+    return CapabilitiesChangedParams(
+      kind: CapabilityChangeKind.fromJson(readJsonString(json, 'kind')),
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  final CapabilityChangeKind kind;
+  final ProjectId? projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'kind': kind.toJson(),
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is CapabilitiesChangedParams &&
+          kind == other.kind &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => Object.hash(
+        kind.hashCode,
+        projectId.hashCode,
+      );
+
+  @override
+  String toString() => 'CapabilitiesChangedParams(kind: $kind, projectId: $projectId)';
 }
 
 final class CheckpointCreateParams {
@@ -865,6 +1305,476 @@ final class HostStatusResult {
 
   @override
   String toString() => 'HostStatusResult(activeRuns: $activeRuns, deviceId: $deviceId, hostId: $hostId, hostName: $hostName, pendingRequests: $pendingRequests, protocolVersion: $protocolVersion, runtime: $runtime)';
+}
+
+final class McpDeleteParams {
+  const McpDeleteParams({
+    required this.id,
+  });
+
+  factory McpDeleteParams.fromJson(Map<String, Object?> json) {
+    return McpDeleteParams(
+      id: readJsonString(json, 'id'),
+    );
+  }
+
+  final String id;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'id': id,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpDeleteParams &&
+          id == other.id);
+
+  @override
+  int get hashCode => id.hashCode;
+
+  @override
+  String toString() => 'McpDeleteParams(id: $id)';
+}
+
+final class McpDeleteResult {
+  const McpDeleteResult({
+    required this.deleted,
+  });
+
+  factory McpDeleteResult.fromJson(Map<String, Object?> json) {
+    return McpDeleteResult(
+      deleted: readJsonBool(json, 'deleted'),
+    );
+  }
+
+  final bool deleted;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'deleted': deleted,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpDeleteResult &&
+          deleted == other.deleted);
+
+  @override
+  int get hashCode => deleted.hashCode;
+
+  @override
+  String toString() => 'McpDeleteResult(deleted: $deleted)';
+}
+
+final class McpImportParams {
+  const McpImportParams({
+    this.overwrite = false,
+    this.rawJson,
+    required this.scope,
+    this.sourceId,
+  });
+
+  factory McpImportParams.fromJson(Map<String, Object?> json) {
+    return McpImportParams(
+      overwrite: readOptionalJsonBool(json, 'overwrite') ?? false,
+      rawJson: readOptionalJsonString(json, 'rawJson'),
+      scope: McpServerScope.fromJson(readJsonObject(json, 'scope')),
+      sourceId: readOptionalJsonString(json, 'sourceId'),
+    );
+  }
+
+  final bool overwrite;
+  final String? rawJson;
+  final McpServerScope scope;
+  final String? sourceId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'overwrite': overwrite,
+        if (rawJson != null) 'rawJson': rawJson,
+        'scope': scope.toJson(),
+        if (sourceId != null) 'sourceId': sourceId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpImportParams &&
+          overwrite == other.overwrite &&
+          rawJson == other.rawJson &&
+          scope == other.scope &&
+          sourceId == other.sourceId);
+
+  @override
+  int get hashCode => Object.hash(
+        overwrite.hashCode,
+        rawJson.hashCode,
+        scope.hashCode,
+        sourceId.hashCode,
+      );
+
+  @override
+  String toString() => 'McpImportParams(overwrite: $overwrite, rawJson: $rawJson, scope: $scope, sourceId: $sourceId)';
+}
+
+final class McpImportResult {
+  const McpImportResult({
+    required this.imported,
+    this.skipped = const <String>[],
+  });
+
+  factory McpImportResult.fromJson(Map<String, Object?> json) {
+    return McpImportResult(
+      imported: readJsonList<McpServerEntry>(json, 'imported', (item) => McpServerEntry.fromJson(coerceJsonObject(item, 'imported'))),
+      skipped: readOptionalJsonList<String>(json, 'skipped', (item) => coerceJsonString(item, 'skipped')) ?? const <String>[],
+    );
+  }
+
+  final List<McpServerEntry> imported;
+  final List<String> skipped;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'imported': imported.map((item) => item.toJson()).toList(),
+        if (skipped.isNotEmpty) 'skipped': skipped,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpImportResult &&
+          jsonDeepEquals(imported, other.imported) &&
+          jsonDeepEquals(skipped, other.skipped));
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(imported),
+        jsonDeepHash(skipped),
+      );
+
+  @override
+  String toString() => 'McpImportResult(imported: $imported, skipped: $skipped)';
+}
+
+final class McpListParams {
+  const McpListParams({
+    this.projectId,
+  });
+
+  factory McpListParams.fromJson(Map<String, Object?> json) {
+    return McpListParams(
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  final ProjectId? projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpListParams &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => projectId.hashCode;
+
+  @override
+  String toString() => 'McpListParams(projectId: $projectId)';
+}
+
+final class McpListResult {
+  const McpListResult({
+    this.discoveredFiles = const <McpDiscoveredFile>[],
+    required this.servers,
+  });
+
+  factory McpListResult.fromJson(Map<String, Object?> json) {
+    return McpListResult(
+      discoveredFiles: readOptionalJsonList<McpDiscoveredFile>(json, 'discoveredFiles', (item) => McpDiscoveredFile.fromJson(coerceJsonObject(item, 'discoveredFiles'))) ?? const <McpDiscoveredFile>[],
+      servers: readJsonList<McpServerEntry>(json, 'servers', (item) => McpServerEntry.fromJson(coerceJsonObject(item, 'servers'))),
+    );
+  }
+
+  final List<McpDiscoveredFile> discoveredFiles;
+  final List<McpServerEntry> servers;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (discoveredFiles.isNotEmpty) 'discoveredFiles': discoveredFiles.map((item) => item.toJson()).toList(),
+        'servers': servers.map((item) => item.toJson()).toList(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpListResult &&
+          jsonDeepEquals(discoveredFiles, other.discoveredFiles) &&
+          jsonDeepEquals(servers, other.servers));
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(discoveredFiles),
+        jsonDeepHash(servers),
+      );
+
+  @override
+  String toString() => 'McpListResult(discoveredFiles: $discoveredFiles, servers: $servers)';
+}
+
+final class McpProbeParams {
+  const McpProbeParams({
+    required this.id,
+    this.projectId,
+  });
+
+  factory McpProbeParams.fromJson(Map<String, Object?> json) {
+    return McpProbeParams(
+      id: readJsonString(json, 'id'),
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  final String id;
+  final ProjectId? projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'id': id,
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpProbeParams &&
+          id == other.id &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => Object.hash(
+        id.hashCode,
+        projectId.hashCode,
+      );
+
+  @override
+  String toString() => 'McpProbeParams(id: $id, projectId: $projectId)';
+}
+
+final class McpProbeResult {
+  const McpProbeResult({
+    required this.id,
+    required this.probe,
+  });
+
+  factory McpProbeResult.fromJson(Map<String, Object?> json) {
+    return McpProbeResult(
+      id: readJsonString(json, 'id'),
+      probe: McpProbeSummary.fromJson(readJsonObject(json, 'probe')),
+    );
+  }
+
+  final String id;
+  final McpProbeSummary probe;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'id': id,
+        'probe': probe.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpProbeResult &&
+          id == other.id &&
+          probe == other.probe);
+
+  @override
+  int get hashCode => Object.hash(
+        id.hashCode,
+        probe.hashCode,
+      );
+
+  @override
+  String toString() => 'McpProbeResult(id: $id, probe: $probe)';
+}
+
+final class McpToggleParams {
+  const McpToggleParams({
+    required this.enabled,
+    required this.id,
+    this.projectId,
+  });
+
+  factory McpToggleParams.fromJson(Map<String, Object?> json) {
+    return McpToggleParams(
+      enabled: readJsonBool(json, 'enabled'),
+      id: readJsonString(json, 'id'),
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  final bool enabled;
+  final String id;
+  final ProjectId? projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'enabled': enabled,
+        'id': id,
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpToggleParams &&
+          enabled == other.enabled &&
+          id == other.id &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => Object.hash(
+        enabled.hashCode,
+        id.hashCode,
+        projectId.hashCode,
+      );
+
+  @override
+  String toString() => 'McpToggleParams(enabled: $enabled, id: $id, projectId: $projectId)';
+}
+
+final class McpToggleResult {
+  const McpToggleResult({
+    required this.server,
+  });
+
+  factory McpToggleResult.fromJson(Map<String, Object?> json) {
+    return McpToggleResult(
+      server: McpServerEntry.fromJson(readJsonObject(json, 'server')),
+    );
+  }
+
+  final McpServerEntry server;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'server': server.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpToggleResult &&
+          server == other.server);
+
+  @override
+  int get hashCode => server.hashCode;
+
+  @override
+  String toString() => 'McpToggleResult(server: $server)';
+}
+
+final class McpUpsertParams {
+  const McpUpsertParams({
+    this.agentAllowlist,
+    this.enabled,
+    this.id,
+    required this.name,
+    required this.scope,
+    this.secretEnv,
+    this.secretHeaders,
+    required this.transport,
+  });
+
+  factory McpUpsertParams.fromJson(Map<String, Object?> json) {
+    return McpUpsertParams(
+      agentAllowlist: readOptionalJsonList<String>(json, 'agentAllowlist', (item) => coerceJsonString(item, 'agentAllowlist')),
+      enabled: readOptionalJsonBool(json, 'enabled'),
+      id: readOptionalJsonString(json, 'id'),
+      name: readJsonString(json, 'name'),
+      scope: McpServerScope.fromJson(readJsonObject(json, 'scope')),
+      secretEnv: json['secretEnv'],
+      secretHeaders: json['secretHeaders'],
+      transport: McpTransport.fromJson(readJsonObject(json, 'transport')),
+    );
+  }
+
+  final List<String>? agentAllowlist;
+  final bool? enabled;
+  final String? id;
+  final String name;
+  final McpServerScope scope;
+  final Object? secretEnv;
+  final Object? secretHeaders;
+  final McpTransport transport;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (agentAllowlist != null) 'agentAllowlist': agentAllowlist,
+        if (enabled != null) 'enabled': enabled,
+        if (id != null) 'id': id,
+        'name': name,
+        'scope': scope.toJson(),
+        'secretEnv': secretEnv,
+        'secretHeaders': secretHeaders,
+        'transport': transport.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpUpsertParams &&
+          jsonDeepEquals(agentAllowlist, other.agentAllowlist) &&
+          enabled == other.enabled &&
+          id == other.id &&
+          name == other.name &&
+          scope == other.scope &&
+          jsonDeepEquals(secretEnv, other.secretEnv) &&
+          jsonDeepEquals(secretHeaders, other.secretHeaders) &&
+          transport == other.transport);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(agentAllowlist),
+        enabled.hashCode,
+        id.hashCode,
+        name.hashCode,
+        scope.hashCode,
+        jsonDeepHash(secretEnv),
+        jsonDeepHash(secretHeaders),
+        transport.hashCode,
+      );
+
+  @override
+  String toString() => 'McpUpsertParams(agentAllowlist: $agentAllowlist, enabled: $enabled, id: $id, name: $name, scope: $scope, secretEnv: $secretEnv, secretHeaders: $secretHeaders, transport: $transport)';
+}
+
+final class McpUpsertResult {
+  const McpUpsertResult({
+    required this.server,
+  });
+
+  factory McpUpsertResult.fromJson(Map<String, Object?> json) {
+    return McpUpsertResult(
+      server: McpServerEntry.fromJson(readJsonObject(json, 'server')),
+    );
+  }
+
+  final McpServerEntry server;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'server': server.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is McpUpsertResult &&
+          server == other.server);
+
+  @override
+  int get hashCode => server.hashCode;
+
+  @override
+  String toString() => 'McpUpsertResult(server: $server)';
 }
 
 final class PairingCancelParams {
@@ -2003,6 +2913,7 @@ final class RunStartParams {
     this.modelId,
     this.permissionMode,
     this.planMode,
+    this.skillRefs = const <SkillRef>[],
     required this.text,
     required this.threadId,
   });
@@ -2015,6 +2926,7 @@ final class RunStartParams {
       modelId: readOptionalJsonString(json, 'modelId'),
       permissionMode: readOptionalJsonEnum(json, 'permissionMode', PermissionMode.fromJson),
       planMode: readOptionalJsonBool(json, 'planMode'),
+      skillRefs: readOptionalJsonList<SkillRef>(json, 'skillRefs', (item) => SkillRef.fromJson(coerceJsonObject(item, 'skillRefs'))) ?? const <SkillRef>[],
       text: readJsonString(json, 'text'),
       threadId: readJsonString(json, 'threadId'),
     );
@@ -2026,6 +2938,7 @@ final class RunStartParams {
   final String? modelId;
   final PermissionMode? permissionMode;
   final bool? planMode;
+  final List<SkillRef> skillRefs;
   final String text;
   final ThreadId threadId;
 
@@ -2036,6 +2949,7 @@ final class RunStartParams {
         if (modelId != null) 'modelId': modelId,
         if (permissionMode case final value?) 'permissionMode': value.toJson(),
         if (planMode != null) 'planMode': planMode,
+        if (skillRefs.isNotEmpty) 'skillRefs': skillRefs.map((item) => item.toJson()).toList(),
         'text': text,
         'threadId': threadId,
       };
@@ -2050,6 +2964,7 @@ final class RunStartParams {
           modelId == other.modelId &&
           permissionMode == other.permissionMode &&
           planMode == other.planMode &&
+          jsonDeepEquals(skillRefs, other.skillRefs) &&
           text == other.text &&
           threadId == other.threadId);
 
@@ -2061,12 +2976,13 @@ final class RunStartParams {
         modelId.hashCode,
         permissionMode.hashCode,
         planMode.hashCode,
+        jsonDeepHash(skillRefs),
         text.hashCode,
         threadId.hashCode,
       );
 
   @override
-  String toString() => 'RunStartParams(attachmentIds: $attachmentIds, commandId: $commandId, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, text: $text, threadId: $threadId)';
+  String toString() => 'RunStartParams(attachmentIds: $attachmentIds, commandId: $commandId, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, skillRefs: $skillRefs, text: $text, threadId: $threadId)';
 }
 
 final class RunStartResult {
@@ -2113,6 +3029,472 @@ final class RunStartResult {
   String toString() => 'RunStartResult(receipt: $receipt, runId: $runId, status: $status)';
 }
 
+final class SkillDeleteParams {
+  const SkillDeleteParams({
+    required this.id,
+    this.projectId,
+  });
+
+  factory SkillDeleteParams.fromJson(Map<String, Object?> json) {
+    return SkillDeleteParams(
+      id: readJsonString(json, 'id'),
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  final String id;
+  final ProjectId? projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'id': id,
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillDeleteParams &&
+          id == other.id &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => Object.hash(
+        id.hashCode,
+        projectId.hashCode,
+      );
+
+  @override
+  String toString() => 'SkillDeleteParams(id: $id, projectId: $projectId)';
+}
+
+final class SkillDeleteResult {
+  const SkillDeleteResult({
+    required this.deleted,
+  });
+
+  factory SkillDeleteResult.fromJson(Map<String, Object?> json) {
+    return SkillDeleteResult(
+      deleted: readJsonBool(json, 'deleted'),
+    );
+  }
+
+  final bool deleted;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'deleted': deleted,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillDeleteResult &&
+          deleted == other.deleted);
+
+  @override
+  int get hashCode => deleted.hashCode;
+
+  @override
+  String toString() => 'SkillDeleteResult(deleted: $deleted)';
+}
+
+final class SkillImportParams {
+  const SkillImportParams({
+    this.overwrite = false,
+    this.projectId,
+    this.sourcePath,
+    this.sourceSkillId,
+    required this.targetScope,
+  });
+
+  factory SkillImportParams.fromJson(Map<String, Object?> json) {
+    return SkillImportParams(
+      overwrite: readOptionalJsonBool(json, 'overwrite') ?? false,
+      projectId: readOptionalJsonString(json, 'projectId'),
+      sourcePath: readOptionalJsonString(json, 'sourcePath'),
+      sourceSkillId: readOptionalJsonString(json, 'sourceSkillId'),
+      targetScope: SkillScope.fromJson(readJsonObject(json, 'targetScope')),
+    );
+  }
+
+  final bool overwrite;
+  final ProjectId? projectId;
+  final String? sourcePath;
+  final String? sourceSkillId;
+  final SkillScope targetScope;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'overwrite': overwrite,
+        if (projectId != null) 'projectId': projectId,
+        if (sourcePath != null) 'sourcePath': sourcePath,
+        if (sourceSkillId != null) 'sourceSkillId': sourceSkillId,
+        'targetScope': targetScope.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillImportParams &&
+          overwrite == other.overwrite &&
+          projectId == other.projectId &&
+          sourcePath == other.sourcePath &&
+          sourceSkillId == other.sourceSkillId &&
+          targetScope == other.targetScope);
+
+  @override
+  int get hashCode => Object.hash(
+        overwrite.hashCode,
+        projectId.hashCode,
+        sourcePath.hashCode,
+        sourceSkillId.hashCode,
+        targetScope.hashCode,
+      );
+
+  @override
+  String toString() => 'SkillImportParams(overwrite: $overwrite, projectId: $projectId, sourcePath: $sourcePath, sourceSkillId: $sourceSkillId, targetScope: $targetScope)';
+}
+
+final class SkillImportResult {
+  const SkillImportResult({
+    required this.skill,
+  });
+
+  factory SkillImportResult.fromJson(Map<String, Object?> json) {
+    return SkillImportResult(
+      skill: SkillSummary.fromJson(readJsonObject(json, 'skill')),
+    );
+  }
+
+  final SkillSummary skill;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'skill': skill.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillImportResult &&
+          skill == other.skill);
+
+  @override
+  int get hashCode => skill.hashCode;
+
+  @override
+  String toString() => 'SkillImportResult(skill: $skill)';
+}
+
+final class SkillListParams {
+  const SkillListParams({
+    this.projectId,
+  });
+
+  factory SkillListParams.fromJson(Map<String, Object?> json) {
+    return SkillListParams(
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  final ProjectId? projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillListParams &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => projectId.hashCode;
+
+  @override
+  String toString() => 'SkillListParams(projectId: $projectId)';
+}
+
+final class SkillListResult {
+  const SkillListResult({
+    required this.skills,
+  });
+
+  factory SkillListResult.fromJson(Map<String, Object?> json) {
+    return SkillListResult(
+      skills: readJsonList<SkillSummary>(json, 'skills', (item) => SkillSummary.fromJson(coerceJsonObject(item, 'skills'))),
+    );
+  }
+
+  final List<SkillSummary> skills;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'skills': skills.map((item) => item.toJson()).toList(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillListResult &&
+          jsonDeepEquals(skills, other.skills));
+
+  @override
+  int get hashCode => jsonDeepHash(skills);
+
+  @override
+  String toString() => 'SkillListResult(skills: $skills)';
+}
+
+final class SkillReadParams {
+  const SkillReadParams({
+    required this.id,
+    this.projectId,
+  });
+
+  factory SkillReadParams.fromJson(Map<String, Object?> json) {
+    return SkillReadParams(
+      id: readJsonString(json, 'id'),
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  final String id;
+  final ProjectId? projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'id': id,
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillReadParams &&
+          id == other.id &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => Object.hash(
+        id.hashCode,
+        projectId.hashCode,
+      );
+
+  @override
+  String toString() => 'SkillReadParams(id: $id, projectId: $projectId)';
+}
+
+final class SkillReadResult {
+  const SkillReadResult({
+    required this.skill,
+  });
+
+  factory SkillReadResult.fromJson(Map<String, Object?> json) {
+    return SkillReadResult(
+      skill: SkillDetail.fromJson(readJsonObject(json, 'skill')),
+    );
+  }
+
+  final SkillDetail skill;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'skill': skill.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillReadResult &&
+          skill == other.skill);
+
+  @override
+  int get hashCode => skill.hashCode;
+
+  @override
+  String toString() => 'SkillReadResult(skill: $skill)';
+}
+
+final class SkillToggleParams {
+  const SkillToggleParams({
+    required this.enabled,
+    required this.id,
+    this.projectId,
+  });
+
+  factory SkillToggleParams.fromJson(Map<String, Object?> json) {
+    return SkillToggleParams(
+      enabled: readJsonBool(json, 'enabled'),
+      id: readJsonString(json, 'id'),
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  final bool enabled;
+  final String id;
+  final ProjectId? projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'enabled': enabled,
+        'id': id,
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillToggleParams &&
+          enabled == other.enabled &&
+          id == other.id &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => Object.hash(
+        enabled.hashCode,
+        id.hashCode,
+        projectId.hashCode,
+      );
+
+  @override
+  String toString() => 'SkillToggleParams(enabled: $enabled, id: $id, projectId: $projectId)';
+}
+
+final class SkillToggleResult {
+  const SkillToggleResult({
+    required this.skill,
+  });
+
+  factory SkillToggleResult.fromJson(Map<String, Object?> json) {
+    return SkillToggleResult(
+      skill: SkillSummary.fromJson(readJsonObject(json, 'skill')),
+    );
+  }
+
+  final SkillSummary skill;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'skill': skill.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillToggleResult &&
+          skill == other.skill);
+
+  @override
+  int get hashCode => skill.hashCode;
+
+  @override
+  String toString() => 'SkillToggleResult(skill: $skill)';
+}
+
+final class SkillUpsertParams {
+  const SkillUpsertParams({
+    required this.body,
+    this.compatibility,
+    required this.description,
+    this.id,
+    this.license,
+    this.metadata,
+    required this.name,
+    required this.scope,
+    required this.slug,
+  });
+
+  factory SkillUpsertParams.fromJson(Map<String, Object?> json) {
+    return SkillUpsertParams(
+      body: readJsonString(json, 'body'),
+      compatibility: readOptionalJsonString(json, 'compatibility'),
+      description: readJsonString(json, 'description'),
+      id: readOptionalJsonString(json, 'id'),
+      license: readOptionalJsonString(json, 'license'),
+      metadata: json['metadata'],
+      name: readJsonString(json, 'name'),
+      scope: SkillScope.fromJson(readJsonObject(json, 'scope')),
+      slug: readJsonString(json, 'slug'),
+    );
+  }
+
+  final String body;
+  final String? compatibility;
+  final String description;
+  final String? id;
+  final String? license;
+  final Object? metadata;
+  final String name;
+  final SkillScope scope;
+  final String slug;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'body': body,
+        if (compatibility != null) 'compatibility': compatibility,
+        'description': description,
+        if (id != null) 'id': id,
+        if (license != null) 'license': license,
+        'metadata': metadata,
+        'name': name,
+        'scope': scope.toJson(),
+        'slug': slug,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillUpsertParams &&
+          body == other.body &&
+          compatibility == other.compatibility &&
+          description == other.description &&
+          id == other.id &&
+          license == other.license &&
+          jsonDeepEquals(metadata, other.metadata) &&
+          name == other.name &&
+          scope == other.scope &&
+          slug == other.slug);
+
+  @override
+  int get hashCode => Object.hash(
+        body.hashCode,
+        compatibility.hashCode,
+        description.hashCode,
+        id.hashCode,
+        license.hashCode,
+        jsonDeepHash(metadata),
+        name.hashCode,
+        scope.hashCode,
+        slug.hashCode,
+      );
+
+  @override
+  String toString() => 'SkillUpsertParams(body: $body, compatibility: $compatibility, description: $description, id: $id, license: $license, metadata: $metadata, name: $name, scope: $scope, slug: $slug)';
+}
+
+final class SkillUpsertResult {
+  const SkillUpsertResult({
+    required this.skill,
+  });
+
+  factory SkillUpsertResult.fromJson(Map<String, Object?> json) {
+    return SkillUpsertResult(
+      skill: SkillSummary.fromJson(readJsonObject(json, 'skill')),
+    );
+  }
+
+  final SkillSummary skill;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'skill': skill.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SkillUpsertResult &&
+          skill == other.skill);
+
+  @override
+  int get hashCode => skill.hashCode;
+
+  @override
+  String toString() => 'SkillUpsertResult(skill: $skill)';
+}
+
 final class ThreadChangedParams {
   const ThreadChangedParams({
     required this.thread,
@@ -2152,6 +3534,7 @@ final class ThreadCreateParams {
     required this.permissionMode,
     this.planMode,
     required this.projectId,
+    this.skillRefs = const <SkillRef>[],
     required this.text,
     this.worktreeId,
   });
@@ -2165,6 +3548,7 @@ final class ThreadCreateParams {
       permissionMode: PermissionMode.fromJson(readJsonString(json, 'permissionMode')),
       planMode: readOptionalJsonBool(json, 'planMode'),
       projectId: readJsonString(json, 'projectId'),
+      skillRefs: readOptionalJsonList<SkillRef>(json, 'skillRefs', (item) => SkillRef.fromJson(coerceJsonObject(item, 'skillRefs'))) ?? const <SkillRef>[],
       text: readJsonString(json, 'text'),
       worktreeId: readOptionalJsonString(json, 'worktreeId'),
     );
@@ -2177,6 +3561,7 @@ final class ThreadCreateParams {
   final PermissionMode permissionMode;
   final bool? planMode;
   final ProjectId projectId;
+  final List<SkillRef> skillRefs;
   final String text;
   final WorktreeId? worktreeId;
 
@@ -2188,6 +3573,7 @@ final class ThreadCreateParams {
         'permissionMode': permissionMode.toJson(),
         if (planMode != null) 'planMode': planMode,
         'projectId': projectId,
+        if (skillRefs.isNotEmpty) 'skillRefs': skillRefs.map((item) => item.toJson()).toList(),
         'text': text,
         if (worktreeId != null) 'worktreeId': worktreeId,
       };
@@ -2203,6 +3589,7 @@ final class ThreadCreateParams {
           permissionMode == other.permissionMode &&
           planMode == other.planMode &&
           projectId == other.projectId &&
+          jsonDeepEquals(skillRefs, other.skillRefs) &&
           text == other.text &&
           worktreeId == other.worktreeId);
 
@@ -2215,12 +3602,13 @@ final class ThreadCreateParams {
         permissionMode.hashCode,
         planMode.hashCode,
         projectId.hashCode,
+        jsonDeepHash(skillRefs),
         text.hashCode,
         worktreeId.hashCode,
       );
 
   @override
-  String toString() => 'ThreadCreateParams(attachmentIds: $attachmentIds, commandId: $commandId, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, projectId: $projectId, text: $text, worktreeId: $worktreeId)';
+  String toString() => 'ThreadCreateParams(attachmentIds: $attachmentIds, commandId: $commandId, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, projectId: $projectId, skillRefs: $skillRefs, text: $text, worktreeId: $worktreeId)';
 }
 
 final class ThreadCreateResult {

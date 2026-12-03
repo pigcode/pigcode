@@ -1,5 +1,298 @@
 {
   "$defs": {
+    "AcpAuthMethodSummary": {
+      "description": "Authentication method advertised by an ACP Agent during the `initialize` handshake.",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "AcpDistributionKind": {
+      "description": "Supported distribution mechanism for an official ACP Registry entry on the Host's OS/arch.",
+      "enum": [
+        "binary",
+        "npx",
+        "uvx",
+        "unsupported"
+      ],
+      "type": "string"
+    },
+    "AcpProbeCapabilities": {
+      "description": "Capabilities advertised by an ACP Agent during the `initialize` probe handshake.",
+      "properties": {
+        "imagePrompt": {
+          "default": false,
+          "type": "boolean"
+        },
+        "loadSession": {
+          "default": false,
+          "type": "boolean"
+        },
+        "mcpHttp": {
+          "default": false,
+          "type": "boolean"
+        },
+        "mcpSse": {
+          "default": false,
+          "type": "boolean"
+        },
+        "resumeSession": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "AcpProbeResult": {
+      "description": "Result of a live ACP `initialize` handshake probe executed on the target Host.",
+      "properties": {
+        "agentName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agentVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "authMethods": {
+          "items": {
+            "$ref": "#/$defs/AcpAuthMethodSummary"
+          },
+          "type": "array"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/AcpProbeCapabilities",
+          "default": {
+            "imagePrompt": false,
+            "loadSession": false,
+            "mcpHttp": false,
+            "mcpSse": false,
+            "resumeSession": false
+          }
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "latencyMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "probedAtMs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "protocolVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stderrTail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "latencyMs",
+        "ok",
+        "probedAtMs"
+      ],
+      "type": "object"
+    },
+    "AcpRegistryEntry": {
+      "description": "Single entry from the official ACP Registry enriched with this Host's install status.",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "distributionKind": {
+          "$ref": "#/$defs/AcpDistributionKind"
+        },
+        "homepage": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "installedInstanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "installedVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "repository": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updateAvailable": {
+          "default": false,
+          "type": "boolean"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "description",
+        "distributionKind",
+        "id",
+        "name",
+        "version"
+      ],
+      "type": "object"
+    },
+    "AcpRegistryInstallParams": {
+      "properties": {
+        "displayName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "registryId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "registryId"
+      ],
+      "type": "object"
+    },
+    "AcpRegistryInstallResult": {
+      "properties": {
+        "instance": {
+          "$ref": "#/$defs/AgentInstanceOption"
+        },
+        "probe": {
+          "$ref": "#/$defs/AcpProbeResult"
+        }
+      },
+      "required": [
+        "instance",
+        "probe"
+      ],
+      "type": "object"
+    },
+    "AcpRegistryListParams": {
+      "properties": {
+        "forceRefresh": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "AcpRegistryListResult": {
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/AcpRegistryEntry"
+          },
+          "type": "array"
+        },
+        "fetchedAtMs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "fromCache": {
+          "type": "boolean"
+        },
+        "hostPlatform": {
+          "type": "string"
+        },
+        "warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "entries",
+        "fetchedAtMs",
+        "fromCache",
+        "hostPlatform"
+      ],
+      "type": "object"
+    },
+    "AcpRegistryUninstallParams": {
+      "properties": {
+        "instanceId": {
+          "type": "string"
+        },
+        "removeFiles": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "instanceId",
+        "removeFiles"
+      ],
+      "type": "object"
+    },
+    "AcpRegistryUninstallResult": {
+      "properties": {
+        "removedFiles": {
+          "type": "boolean"
+        },
+        "uninstalled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "removedFiles",
+        "uninstalled"
+      ],
+      "type": "object"
+    },
     "AdminError": {
       "description": "Structured error payload inside [`AdminResponse`].",
       "properties": {
@@ -74,6 +367,46 @@
       ],
       "type": "object"
     },
+    "AgentConfigSummary": {
+      "description": "Desktop-only sanitized Agent launch configuration summary returned on [`AgentInstanceOption`]\n(never includes plaintext secrets; omitted for [`DeviceRole::Mobile`]).",
+      "properties": {
+        "args": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "authMethodId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "liveOnly": {
+          "default": false,
+          "type": "boolean"
+        },
+        "secretEnvKeys": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "AgentConfigureParams": {
       "properties": {
         "agentId": {
@@ -110,6 +443,36 @@
       ],
       "type": "object"
     },
+    "AgentDeleteParams": {
+      "properties": {
+        "instanceId": {
+          "type": "string"
+        },
+        "removeRegistryFiles": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "instanceId"
+      ],
+      "type": "object"
+    },
+    "AgentDeleteResult": {
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        },
+        "removedRegistryFiles": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "deleted"
+      ],
+      "type": "object"
+    },
     "AgentInstanceOption": {
       "description": "Configured agent instance offered in thread draft options and agent management.",
       "properties": {
@@ -118,6 +481,17 @@
         },
         "available": {
           "type": "boolean"
+        },
+        "configSummary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentConfigSummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Desktop-only sanitized launch configuration summary (never populated for Mobile role)."
         },
         "defaultModelId": {
           "type": [
@@ -193,6 +567,41 @@
       "required": [
         "displayName",
         "id"
+      ],
+      "type": "object"
+    },
+    "AgentProbeParams": {
+      "properties": {
+        "agentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "draftConfig": true,
+        "instanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AgentProbeResult": {
+      "properties": {
+        "instanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "probe": {
+          "$ref": "#/$defs/AcpProbeResult"
+        }
+      },
+      "required": [
+        "probe"
       ],
       "type": "object"
     },
@@ -327,6 +736,36 @@
         "attachment"
       ],
       "type": "object"
+    },
+    "CapabilitiesChangedParams": {
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/CapabilityChangeKind"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "CapabilityChangeKind": {
+      "description": "Category of host capability plugin mutation broadcast via `capabilities.changed`.",
+      "enum": [
+        "mcp",
+        "skills",
+        "agents"
+      ],
+      "type": "string"
     },
     "CheckpointCreateParams": {
       "properties": {
@@ -1142,6 +1581,32 @@
             "type"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/CapabilityChangeKind"
+            },
+            "projectId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "const": "capabilities-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "type"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1345,6 +1810,605 @@
         "id",
         "mimeType",
         "sizeBytes"
+      ],
+      "type": "object"
+    },
+    "McpDeleteParams": {
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "McpDeleteResult": {
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "deleted"
+      ],
+      "type": "object"
+    },
+    "McpDiscoveredFile": {
+      "description": "Read-only external or project MCP configuration file scanned by the Host.",
+      "properties": {
+        "diagnostic": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "serverCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sourceKind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "serverCount",
+        "sourceKind"
+      ],
+      "type": "object"
+    },
+    "McpImportParams": {
+      "properties": {
+        "overwrite": {
+          "default": false,
+          "type": "boolean"
+        },
+        "rawJson": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/McpServerScope"
+        },
+        "sourceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "scope"
+      ],
+      "type": "object"
+    },
+    "McpImportResult": {
+      "properties": {
+        "imported": {
+          "items": {
+            "$ref": "#/$defs/McpServerEntry"
+          },
+          "type": "array"
+        },
+        "skipped": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "imported"
+      ],
+      "type": "object"
+    },
+    "McpListParams": {
+      "properties": {
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "McpListResult": {
+      "properties": {
+        "discoveredFiles": {
+          "items": {
+            "$ref": "#/$defs/McpDiscoveredFile"
+          },
+          "type": "array"
+        },
+        "servers": {
+          "items": {
+            "$ref": "#/$defs/McpServerEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "servers"
+      ],
+      "type": "object"
+    },
+    "McpProbeParams": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "McpProbeResult": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "probe": {
+          "$ref": "#/$defs/McpProbeSummary"
+        }
+      },
+      "required": [
+        "id",
+        "probe"
+      ],
+      "type": "object"
+    },
+    "McpProbeSummary": {
+      "description": "Result summary of a live MCP `initialize` + `tools/list` probe on the target Host.",
+      "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "latencyMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "probedAtMs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "protocolVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "serverName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "serverVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tools": {
+          "items": {
+            "$ref": "#/$defs/McpToolSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "latencyMs",
+        "ok",
+        "probedAtMs"
+      ],
+      "type": "object"
+    },
+    "McpServerEntry": {
+      "description": "Sanitized MCP server entry returned by `mcp.list` and capability mutations.",
+      "properties": {
+        "agentAllowlist": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "lastProbe": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpProbeSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/McpServerScope"
+        },
+        "shadowedBy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/McpServerSource"
+        },
+        "transport": {
+          "$ref": "#/$defs/McpTransport"
+        }
+      },
+      "required": [
+        "enabled",
+        "id",
+        "name",
+        "scope",
+        "source",
+        "transport"
+      ],
+      "type": "object"
+    },
+    "McpServerScope": {
+      "description": "Visibility scope of an MCP server entry on a Host.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "global",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "project",
+              "type": "string"
+            },
+            "projectId": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "kind",
+            "projectId"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "McpServerSource": {
+      "description": "Origin of an MCP server entry (Pigcode-managed, built-in bridge, or read-only discovered).",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "builtin",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "managed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "project-file",
+              "type": "string"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cli": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "external-cli",
+              "type": "string"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "cli",
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "McpToggleParams": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "id"
+      ],
+      "type": "object"
+    },
+    "McpToggleResult": {
+      "properties": {
+        "server": {
+          "$ref": "#/$defs/McpServerEntry"
+        }
+      },
+      "required": [
+        "server"
+      ],
+      "type": "object"
+    },
+    "McpToolSummary": {
+      "description": "Single MCP tool metadata discovered during `mcp.probe`.",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "McpTransport": {
+      "description": "Sanitized MCP transport definition (secret values are sealed on the Host via `local:v1:` and\nnever transmitted back to clients; only secret key names are exposed).",
+      "oneOf": [
+        {
+          "properties": {
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "command": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "kind": {
+              "const": "stdio",
+              "type": "string"
+            },
+            "secretEnvKeys": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "command",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "kind": {
+              "const": "http",
+              "type": "string"
+            },
+            "secretHeaderKeys": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "kind": {
+              "const": "sse",
+              "type": "string"
+            },
+            "secretHeaderKeys": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "McpUpsertParams": {
+      "properties": {
+        "agentAllowlist": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/McpServerScope"
+        },
+        "secretEnv": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Sensitive env entries sealed into `local:v1:` on the Host. Empty string clears an existing\nkey; omitted keys keep their previously sealed value.",
+          "type": "object"
+        },
+        "secretHeaders": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Sensitive HTTP/SSE header entries sealed into `local:v1:` on the Host.",
+          "type": "object"
+        },
+        "transport": {
+          "$ref": "#/$defs/McpTransport"
+        }
+      },
+      "required": [
+        "name",
+        "scope",
+        "transport"
+      ],
+      "type": "object"
+    },
+    "McpUpsertResult": {
+      "properties": {
+        "server": {
+          "$ref": "#/$defs/McpServerEntry"
+        }
+      },
+      "required": [
+        "server"
       ],
       "type": "object"
     },
@@ -2899,6 +3963,12 @@
             "null"
           ]
         },
+        "skillRefs": {
+          "items": {
+            "$ref": "#/$defs/SkillRef"
+          },
+          "type": "array"
+        },
         "text": {
           "type": "string"
         },
@@ -3001,6 +4071,497 @@
       ],
       "type": "object"
     },
+    "SkillDeleteParams": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "SkillDeleteResult": {
+      "properties": {
+        "deleted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "deleted"
+      ],
+      "type": "object"
+    },
+    "SkillDetail": {
+      "description": "Full `SKILL.md` detail payload returned by Desktop-only `skill.read`.",
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "compatibility": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "files": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "frontmatter": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "license": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "$ref": "#/$defs/SkillSummary"
+        }
+      },
+      "required": [
+        "body",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "SkillImportParams": {
+      "properties": {
+        "overwrite": {
+          "default": false,
+          "type": "boolean"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sourcePath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sourceSkillId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetScope": {
+          "$ref": "#/$defs/SkillScope"
+        }
+      },
+      "required": [
+        "targetScope"
+      ],
+      "type": "object"
+    },
+    "SkillImportResult": {
+      "properties": {
+        "skill": {
+          "$ref": "#/$defs/SkillSummary"
+        }
+      },
+      "required": [
+        "skill"
+      ],
+      "type": "object"
+    },
+    "SkillListParams": {
+      "properties": {
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SkillListResult": {
+      "properties": {
+        "skills": {
+          "items": {
+            "$ref": "#/$defs/SkillSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "skills"
+      ],
+      "type": "object"
+    },
+    "SkillReadParams": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "SkillReadResult": {
+      "properties": {
+        "skill": {
+          "$ref": "#/$defs/SkillDetail"
+        }
+      },
+      "required": [
+        "skill"
+      ],
+      "type": "object"
+    },
+    "SkillRef": {
+      "description": "Compact reference to an invoked Skill attached to `ThreadCreateParams` / `RunStartParams` and\npersisted in `ThreadEventPayload::MessageUser` for inline Skill pill replay.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "SkillScope": {
+      "description": "Visibility scope of a `SKILL.md` entry on a Host.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "global",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "project",
+              "type": "string"
+            },
+            "projectId": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "kind",
+            "projectId"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SkillSource": {
+      "description": "Discovery origin of a `SKILL.md` entry across the 5-tier precedence hierarchy (RFC 05 §3.1).",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "managed-global",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "project-agents",
+              "type": "string"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "project-claude",
+              "type": "string"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cli": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "external-user",
+              "type": "string"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "cli",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "universal-user",
+              "type": "string"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SkillSummary": {
+      "description": "Lightweight `SKILL.md` metadata summary returned by `skill.list` (never includes Markdown body;\nhost-local paths inside `source` are redacted for Mobile clients).",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "diagnostic": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "editable": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "fileCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/SkillScope"
+        },
+        "shadowedBy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "slug": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/SkillSource"
+        }
+      },
+      "required": [
+        "description",
+        "editable",
+        "enabled",
+        "fileCount",
+        "id",
+        "name",
+        "scope",
+        "slug",
+        "source"
+      ],
+      "type": "object"
+    },
+    "SkillToggleParams": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "id"
+      ],
+      "type": "object"
+    },
+    "SkillToggleResult": {
+      "properties": {
+        "skill": {
+          "$ref": "#/$defs/SkillSummary"
+        }
+      },
+      "required": [
+        "skill"
+      ],
+      "type": "object"
+    },
+    "SkillUpsertParams": {
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "compatibility": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "license": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "name": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/SkillScope"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "body",
+        "description",
+        "name",
+        "scope",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "SkillUpsertResult": {
+      "properties": {
+        "skill": {
+          "$ref": "#/$defs/SkillSummary"
+        }
+      },
+      "required": [
+        "skill"
+      ],
+      "type": "object"
+    },
     "ThreadChangedParams": {
       "properties": {
         "thread": {
@@ -3043,6 +4604,12 @@
         },
         "projectId": {
           "$ref": "#/$defs/ProjectId"
+        },
+        "skillRefs": {
+          "items": {
+            "$ref": "#/$defs/SkillRef"
+          },
+          "type": "array"
         },
         "text": {
           "type": "string"
@@ -3328,6 +4895,12 @@
             "kind": {
               "const": "message-user",
               "type": "string"
+            },
+            "skillRefs": {
+              "items": {
+                "$ref": "#/$defs/SkillRef"
+              },
+              "type": "array"
             },
             "text": {
               "type": "string"
@@ -4234,6 +5807,39 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "Canonical Pigcode v1 protocol JSON Schema (Draft 2020-12, forward-compatible).",
   "properties": {
+    "acpAuthMethodSummary": {
+      "$ref": "#/$defs/AcpAuthMethodSummary"
+    },
+    "acpDistributionKind": {
+      "$ref": "#/$defs/AcpDistributionKind"
+    },
+    "acpProbeCapabilities": {
+      "$ref": "#/$defs/AcpProbeCapabilities"
+    },
+    "acpProbeResult": {
+      "$ref": "#/$defs/AcpProbeResult"
+    },
+    "acpRegistryEntry": {
+      "$ref": "#/$defs/AcpRegistryEntry"
+    },
+    "acpRegistryInstallParams": {
+      "$ref": "#/$defs/AcpRegistryInstallParams"
+    },
+    "acpRegistryInstallResult": {
+      "$ref": "#/$defs/AcpRegistryInstallResult"
+    },
+    "acpRegistryListParams": {
+      "$ref": "#/$defs/AcpRegistryListParams"
+    },
+    "acpRegistryListResult": {
+      "$ref": "#/$defs/AcpRegistryListResult"
+    },
+    "acpRegistryUninstallParams": {
+      "$ref": "#/$defs/AcpRegistryUninstallParams"
+    },
+    "acpRegistryUninstallResult": {
+      "$ref": "#/$defs/AcpRegistryUninstallResult"
+    },
     "adminError": {
       "$ref": "#/$defs/AdminError"
     },
@@ -4246,11 +5852,20 @@
     "adminResponse": {
       "$ref": "#/$defs/AdminResponse"
     },
+    "agentConfigSummary": {
+      "$ref": "#/$defs/AgentConfigSummary"
+    },
     "agentConfigureParams": {
       "$ref": "#/$defs/AgentConfigureParams"
     },
     "agentConfigureResult": {
       "$ref": "#/$defs/AgentConfigureResult"
+    },
+    "agentDeleteParams": {
+      "$ref": "#/$defs/AgentDeleteParams"
+    },
+    "agentDeleteResult": {
+      "$ref": "#/$defs/AgentDeleteResult"
     },
     "agentInstanceOption": {
       "$ref": "#/$defs/AgentInstanceOption"
@@ -4260,6 +5875,12 @@
     },
     "agentModelOption": {
       "$ref": "#/$defs/AgentModelOption"
+    },
+    "agentProbeParams": {
+      "$ref": "#/$defs/AgentProbeParams"
+    },
+    "agentProbeResult": {
+      "$ref": "#/$defs/AgentProbeResult"
     },
     "approvalDecision": {
       "$ref": "#/$defs/ApprovalDecision"
@@ -4281,6 +5902,12 @@
     },
     "attachmentUploadResult": {
       "$ref": "#/$defs/AttachmentUploadResult"
+    },
+    "capabilitiesChangedParams": {
+      "$ref": "#/$defs/CapabilitiesChangedParams"
+    },
+    "capabilityChangeKind": {
+      "$ref": "#/$defs/CapabilityChangeKind"
     },
     "checkpointCreateParams": {
       "$ref": "#/$defs/CheckpointCreateParams"
@@ -4392,6 +6019,63 @@
     },
     "imageAttachmentRef": {
       "$ref": "#/$defs/ImageAttachmentRef"
+    },
+    "mcpDeleteParams": {
+      "$ref": "#/$defs/McpDeleteParams"
+    },
+    "mcpDeleteResult": {
+      "$ref": "#/$defs/McpDeleteResult"
+    },
+    "mcpDiscoveredFile": {
+      "$ref": "#/$defs/McpDiscoveredFile"
+    },
+    "mcpImportParams": {
+      "$ref": "#/$defs/McpImportParams"
+    },
+    "mcpImportResult": {
+      "$ref": "#/$defs/McpImportResult"
+    },
+    "mcpListParams": {
+      "$ref": "#/$defs/McpListParams"
+    },
+    "mcpListResult": {
+      "$ref": "#/$defs/McpListResult"
+    },
+    "mcpProbeParams": {
+      "$ref": "#/$defs/McpProbeParams"
+    },
+    "mcpProbeResult": {
+      "$ref": "#/$defs/McpProbeResult"
+    },
+    "mcpProbeSummary": {
+      "$ref": "#/$defs/McpProbeSummary"
+    },
+    "mcpServerEntry": {
+      "$ref": "#/$defs/McpServerEntry"
+    },
+    "mcpServerScope": {
+      "$ref": "#/$defs/McpServerScope"
+    },
+    "mcpServerSource": {
+      "$ref": "#/$defs/McpServerSource"
+    },
+    "mcpToggleParams": {
+      "$ref": "#/$defs/McpToggleParams"
+    },
+    "mcpToggleResult": {
+      "$ref": "#/$defs/McpToggleResult"
+    },
+    "mcpToolSummary": {
+      "$ref": "#/$defs/McpToolSummary"
+    },
+    "mcpTransport": {
+      "$ref": "#/$defs/McpTransport"
+    },
+    "mcpUpsertParams": {
+      "$ref": "#/$defs/McpUpsertParams"
+    },
+    "mcpUpsertResult": {
+      "$ref": "#/$defs/McpUpsertResult"
     },
     "mobilePairPayload": {
       "$ref": "#/$defs/MobilePairPayload"
@@ -4594,6 +6278,57 @@
     "runSummary": {
       "$ref": "#/$defs/RunSummary"
     },
+    "skillDeleteParams": {
+      "$ref": "#/$defs/SkillDeleteParams"
+    },
+    "skillDeleteResult": {
+      "$ref": "#/$defs/SkillDeleteResult"
+    },
+    "skillDetail": {
+      "$ref": "#/$defs/SkillDetail"
+    },
+    "skillImportParams": {
+      "$ref": "#/$defs/SkillImportParams"
+    },
+    "skillImportResult": {
+      "$ref": "#/$defs/SkillImportResult"
+    },
+    "skillListParams": {
+      "$ref": "#/$defs/SkillListParams"
+    },
+    "skillListResult": {
+      "$ref": "#/$defs/SkillListResult"
+    },
+    "skillReadParams": {
+      "$ref": "#/$defs/SkillReadParams"
+    },
+    "skillReadResult": {
+      "$ref": "#/$defs/SkillReadResult"
+    },
+    "skillRef": {
+      "$ref": "#/$defs/SkillRef"
+    },
+    "skillScope": {
+      "$ref": "#/$defs/SkillScope"
+    },
+    "skillSource": {
+      "$ref": "#/$defs/SkillSource"
+    },
+    "skillSummary": {
+      "$ref": "#/$defs/SkillSummary"
+    },
+    "skillToggleParams": {
+      "$ref": "#/$defs/SkillToggleParams"
+    },
+    "skillToggleResult": {
+      "$ref": "#/$defs/SkillToggleResult"
+    },
+    "skillUpsertParams": {
+      "$ref": "#/$defs/SkillUpsertParams"
+    },
+    "skillUpsertResult": {
+      "$ref": "#/$defs/SkillUpsertResult"
+    },
     "threadChangedParams": {
       "$ref": "#/$defs/ThreadChangedParams"
     },
@@ -4689,15 +6424,31 @@
     }
   },
   "required": [
+    "acpAuthMethodSummary",
+    "acpDistributionKind",
+    "acpProbeCapabilities",
+    "acpProbeResult",
+    "acpRegistryEntry",
+    "acpRegistryInstallParams",
+    "acpRegistryInstallResult",
+    "acpRegistryListParams",
+    "acpRegistryListResult",
+    "acpRegistryUninstallParams",
+    "acpRegistryUninstallResult",
     "adminError",
     "adminErrorCode",
     "adminRequest",
     "adminResponse",
+    "agentConfigSummary",
     "agentConfigureParams",
     "agentConfigureResult",
+    "agentDeleteParams",
+    "agentDeleteResult",
     "agentInstanceOption",
     "agentListResult",
     "agentModelOption",
+    "agentProbeParams",
+    "agentProbeResult",
     "approvalDecision",
     "approvalPayload",
     "attachmentId",
@@ -4705,6 +6456,8 @@
     "attachmentReadResult",
     "attachmentUploadParams",
     "attachmentUploadResult",
+    "capabilitiesChangedParams",
+    "capabilityChangeKind",
     "checkpointCreateParams",
     "checkpointCreateResult",
     "checkpointDiffParams",
@@ -4742,6 +6495,25 @@
     "hostStopResult",
     "hostSummary",
     "imageAttachmentRef",
+    "mcpDeleteParams",
+    "mcpDeleteResult",
+    "mcpDiscoveredFile",
+    "mcpImportParams",
+    "mcpImportResult",
+    "mcpListParams",
+    "mcpListResult",
+    "mcpProbeParams",
+    "mcpProbeResult",
+    "mcpProbeSummary",
+    "mcpServerEntry",
+    "mcpServerScope",
+    "mcpServerSource",
+    "mcpToggleParams",
+    "mcpToggleResult",
+    "mcpToolSummary",
+    "mcpTransport",
+    "mcpUpsertParams",
+    "mcpUpsertResult",
     "mobilePairPayload",
     "noiseMsg0Payload",
     "noiseMsg1Payload",
@@ -4809,6 +6581,23 @@
     "runStartResult",
     "runStatus",
     "runSummary",
+    "skillDeleteParams",
+    "skillDeleteResult",
+    "skillDetail",
+    "skillImportParams",
+    "skillImportResult",
+    "skillListParams",
+    "skillListResult",
+    "skillReadParams",
+    "skillReadResult",
+    "skillRef",
+    "skillScope",
+    "skillSource",
+    "skillSummary",
+    "skillToggleParams",
+    "skillToggleResult",
+    "skillUpsertParams",
+    "skillUpsertResult",
     "threadChangedParams",
     "threadCreateParams",
     "threadCreateResult",

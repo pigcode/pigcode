@@ -43,14 +43,18 @@ pub const DESKTOP_MAX_MESSAGE_BYTES: usize = 16_777_216;
 
 pub use admin::{AdminError, AdminErrorCode, AdminRequest, AdminResponse, HostLockRecord};
 pub use domain::{
-    AgentInstanceOption, AgentModelOption, ApprovalDecision, ApprovalPayload, AttachmentId,
-    CheckpointId, CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt,
-    DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary,
-    HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS, NoticeLevel,
-    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
-    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
-    RunId, RunStatus, RunSummary, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
-    ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
+    AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
+    AcpRegistryEntry, AgentConfigSummary, AgentInstanceOption, AgentModelOption, ApprovalDecision,
+    ApprovalPayload, AttachmentId, CapabilityChangeKind, CheckpointId, CheckpointPhase,
+    CheckpointSummary, CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId,
+    DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef,
+    MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
+    McpServerSource, McpToolSummary, McpTransport, NoticeLevel, PendingRequestKind,
+    PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId, ProjectSummary,
+    QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId, RunId, RunStatus,
+    RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent,
+    ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
+    WorktreeSummary,
 };
 pub use framing::{FrameReassembler, FramingError, encode_frames, encode_frames_for_role};
 pub use methods::{authorize_method, is_method_allowed};
@@ -104,10 +108,12 @@ mod tests {
             ThreadEventPayload::MessageUser {
                 text: "hello".into(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
             }
         );
         let legacy_json = serde_json::to_string(&legacy).expect("encode legacy");
         assert!(!legacy_json.contains("attachments"));
+        assert!(!legacy_json.contains("skillRefs"));
 
         // MessageUser with lightweight metadata attachments roundtrips in camelCase.
         let att = ImageAttachmentRef {
@@ -121,6 +127,7 @@ mod tests {
         let with_att = ThreadEventPayload::MessageUser {
             text: String::new(),
             attachments: vec![att.clone()],
+            skill_refs: Vec::new(),
         };
         let val = serde_json::to_value(&with_att).expect("serialize with attachments");
         assert_eq!(val["kind"], "message-user");
@@ -155,6 +162,183 @@ mod tests {
             authorize_method(DeviceRole::Mobile, methods::desktop_only::ATTACHMENT_READ),
             Err(ErrorCode::Forbidden)
         );
+    }
+
+    #[test]
+    fn mcp_capability_models_and_role_permissions_roundtrip() {
+        let entry = McpServerEntry {
+            id: "mcp_github".into(),
+            name: "github".into(),
+            scope: McpServerScope::Global {},
+            source: McpServerSource::Managed {},
+            transport: McpTransport::Http {
+                url: "https://api.githubcopilot.com/mcp/".into(),
+                headers: std::collections::BTreeMap::from([("X-Client".into(), "pigcode".into())]),
+                secret_header_keys: vec!["Authorization".into()],
+            },
+            enabled: true,
+            agent_allowlist: Vec::new(),
+            shadowed_by: None,
+            last_probe: Some(McpProbeSummary {
+                ok: true,
+                protocol_version: Some("2025-03-26".into()),
+                server_name: Some("github-mcp".into()),
+                server_version: Some("1.0.0".into()),
+                tools: vec![McpToolSummary {
+                    name: "list_issues".into(),
+                    description: Some("List GitHub issues".into()),
+                }],
+                latency_ms: 42,
+                error: None,
+                probed_at_ms: 1_760_000_000_000,
+            }),
+        };
+        let encoded = serde_json::to_value(&entry).expect("encode McpServerEntry");
+        assert_eq!(encoded["scope"]["kind"], "global");
+        assert_eq!(encoded["source"]["kind"], "managed");
+        assert_eq!(encoded["transport"]["kind"], "http");
+        assert_eq!(encoded["transport"]["secretHeaderKeys"][0], "Authorization");
+        let decoded: McpServerEntry = serde_json::from_value(encoded).expect("decode");
+        assert_eq!(decoded, entry);
+
+        // Mobile may read sanitized `mcp.list`, but all mutating/probing MCP RPCs are Desktop-only.
+        assert_eq!(
+            authorize_method(DeviceRole::Mobile, methods::shared::MCP_LIST),
+            Ok(())
+        );
+        for method in [
+            methods::desktop_only::MCP_UPSERT,
+            methods::desktop_only::MCP_TOGGLE,
+            methods::desktop_only::MCP_DELETE,
+            methods::desktop_only::MCP_PROBE,
+            methods::desktop_only::MCP_IMPORT,
+        ] {
+            assert_eq!(authorize_method(DeviceRole::Desktop, method), Ok(()));
+            assert_eq!(
+                authorize_method(DeviceRole::Mobile, method),
+                Err(ErrorCode::Forbidden)
+            );
+        }
+    }
+
+    #[test]
+    fn skills_and_acp_registry_models_and_permissions_roundtrip() {
+        let skill = SkillSummary {
+            id: "project-agents:review".into(),
+            name: "review".into(),
+            slug: "review".into(),
+            description: "Code review checklist".into(),
+            scope: SkillScope::Project {
+                project_id: ProjectId("proj_1".into()),
+            },
+            source: SkillSource::ProjectAgents {
+                path: Some("/Users/dev/repo/.agents/skills/review/SKILL.md".into()),
+            },
+            enabled: true,
+            shadowed_by: None,
+            diagnostic: None,
+            file_count: 3,
+            editable: true,
+        };
+        let mobile_skill = skill.for_role(DeviceRole::Mobile);
+        assert_eq!(
+            mobile_skill.source,
+            SkillSource::ProjectAgents { path: None }
+        );
+        let encoded = serde_json::to_value(&skill).expect("encode SkillSummary");
+        assert_eq!(encoded["scope"]["kind"], "project");
+        assert_eq!(encoded["source"]["kind"], "project-agents");
+        assert_eq!(
+            serde_json::from_value::<SkillSummary>(encoded).expect("decode SkillSummary"),
+            skill
+        );
+
+        let user_msg = ThreadEventPayload::MessageUser {
+            text: "Run $review on this PR".into(),
+            attachments: Vec::new(),
+            skill_refs: vec![SkillRef {
+                id: skill.id.clone(),
+                name: skill.name.clone(),
+            }],
+        };
+        let encoded_msg = serde_json::to_value(&user_msg).expect("encode MessageUser");
+        assert_eq!(encoded_msg["skillRefs"][0]["id"], "project-agents:review");
+        assert_eq!(
+            serde_json::from_value::<ThreadEventPayload>(encoded_msg).expect("decode MessageUser"),
+            user_msg
+        );
+
+        let probe = AcpProbeResult {
+            ok: true,
+            latency_ms: 85,
+            protocol_version: Some("1".into()),
+            agent_name: Some("codex-acp".into()),
+            agent_version: Some("0.5.0".into()),
+            capabilities: AcpProbeCapabilities {
+                load_session: true,
+                resume_session: true,
+                mcp_http: true,
+                mcp_sse: false,
+                image_prompt: true,
+            },
+            auth_methods: vec![AcpAuthMethodSummary {
+                id: "api-key".into(),
+                name: "API Key".into(),
+                description: Some("OPENAI_API_KEY".into()),
+            }],
+            error: None,
+            stderr_tail: None,
+            probed_at_ms: 1_760_000_000_000,
+        };
+        let encoded_probe = serde_json::to_value(&probe).expect("encode AcpProbeResult");
+        assert_eq!(encoded_probe["capabilities"]["imagePrompt"], true);
+        assert_eq!(
+            serde_json::from_value::<AcpProbeResult>(encoded_probe).expect("decode AcpProbeResult"),
+            probe
+        );
+
+        let entry = AcpRegistryEntry {
+            id: "codex-acp".into(),
+            name: "Codex ACP".into(),
+            version: "0.5.0".into(),
+            description: "Official Codex ACP adapter".into(),
+            repository: Some("https://github.com/example/codex-acp".into()),
+            homepage: None,
+            distribution_kind: AcpDistributionKind::Binary,
+            installed_instance_id: Some("codex-acp".into()),
+            installed_version: Some("0.4.0".into()),
+            update_available: true,
+        };
+        let encoded_entry = serde_json::to_value(&entry).expect("encode AcpRegistryEntry");
+        assert_eq!(encoded_entry["distributionKind"], "binary");
+        assert_eq!(
+            serde_json::from_value::<AcpRegistryEntry>(encoded_entry)
+                .expect("decode AcpRegistryEntry"),
+            entry
+        );
+
+        assert_eq!(
+            authorize_method(DeviceRole::Mobile, methods::shared::SKILL_LIST),
+            Ok(())
+        );
+        for method in [
+            methods::desktop_only::SKILL_READ,
+            methods::desktop_only::SKILL_UPSERT,
+            methods::desktop_only::SKILL_TOGGLE,
+            methods::desktop_only::SKILL_DELETE,
+            methods::desktop_only::SKILL_IMPORT,
+            methods::desktop_only::AGENT_DELETE,
+            methods::desktop_only::AGENT_PROBE,
+            methods::desktop_only::ACP_REGISTRY_LIST,
+            methods::desktop_only::ACP_REGISTRY_INSTALL,
+            methods::desktop_only::ACP_REGISTRY_UNINSTALL,
+        ] {
+            assert_eq!(authorize_method(DeviceRole::Desktop, method), Ok(()));
+            assert_eq!(
+                authorize_method(DeviceRole::Mobile, method),
+                Err(ErrorCode::Forbidden)
+            );
+        }
     }
 
     #[test]
@@ -366,6 +550,7 @@ mod tests {
                 ThreadEventPayload::MessageUser {
                     text: "hello".into(),
                     attachments: Vec::new(),
+                    skill_refs: Vec::new(),
                 },
             ),
             (
@@ -664,5 +849,42 @@ mod tests {
                 "protocol schemas must stay forward-compatible without additionalProperties:false"
             );
         }
+    }
+
+    #[test]
+    fn agent_config_summary_roundtrips_and_redacts_for_mobile() {
+        let opt = AgentInstanceOption {
+            id: "acp-custom".to_owned(),
+            agent_id: "acp".to_owned(),
+            display_name: "Custom ACP".to_owned(),
+            available: true,
+            models: Vec::new(),
+            default_model_id: None,
+            supported_permission_modes: vec![PermissionMode::FullAccess],
+            supports_plan_mode: true,
+            config_summary: Some(AgentConfigSummary {
+                command: Some("/usr/local/bin/my-acp".to_owned()),
+                args: vec!["--stdio".to_owned()],
+                env: std::collections::BTreeMap::from([("MODE".to_owned(), "fast".to_owned())]),
+                secret_env_keys: vec!["OPENAI_API_KEY".to_owned()],
+                auth_method_id: Some("api-key".to_owned()),
+                live_only: true,
+            }),
+        };
+
+        let desktop_json = serde_json::to_string(&opt.for_role(DeviceRole::Desktop))
+            .expect("serialize desktop AgentInstanceOption");
+        assert!(desktop_json.contains("\"configSummary\""));
+        assert!(desktop_json.contains("\"secretEnvKeys\":[\"OPENAI_API_KEY\"]"));
+        let decoded: AgentInstanceOption =
+            serde_json::from_str(&desktop_json).expect("decode AgentInstanceOption");
+        assert_eq!(decoded, opt);
+
+        let mobile_opt = opt.for_role(DeviceRole::Mobile);
+        assert!(mobile_opt.config_summary.is_none());
+        let mobile_json = serde_json::to_string(&mobile_opt).expect("serialize mobile option");
+        assert!(!mobile_json.contains("configSummary"));
+        assert!(!mobile_json.contains("/usr/local/bin/my-acp"));
+        assert!(!mobile_json.contains("OPENAI_API_KEY"));
     }
 }

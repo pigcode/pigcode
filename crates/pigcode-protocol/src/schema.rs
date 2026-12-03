@@ -18,38 +18,50 @@ use crate::admin::{
     UNIX_SOCK_MAX_PATH_BYTES, admin_methods,
 };
 use crate::domain::{
-    AgentInstanceOption, AgentModelOption, ApprovalDecision, ApprovalPayload, AttachmentId,
-    CheckpointId, CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt,
-    DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary,
-    HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS, NoticeLevel,
-    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
-    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
-    RunId, RunStatus, RunSummary, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
-    ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
+    AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
+    AcpRegistryEntry, AgentConfigSummary, AgentInstanceOption, AgentModelOption, ApprovalDecision,
+    ApprovalPayload, AttachmentId, CapabilityChangeKind, CheckpointId, CheckpointPhase,
+    CheckpointSummary, CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId,
+    DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef,
+    MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
+    McpServerSource, McpToolSummary, McpTransport, NoticeLevel, PendingRequestKind,
+    PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId, ProjectSummary,
+    QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId, RunId, RunStatus,
+    RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent,
+    ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
+    WorktreeSummary,
 };
 use crate::framing::FRAGMENT_MARKER;
 use crate::methods::{
-    AgentConfigureParams, AgentConfigureResult, AgentListResult, AttachmentReadParams,
-    AttachmentReadResult, AttachmentUploadParams, AttachmentUploadResult, CheckpointCreateParams,
-    CheckpointCreateResult, CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams,
-    CheckpointListResult, CheckpointRestoreParams, CheckpointRestoreResult, CommandReceiptParams,
-    CommandReceiptResult, DESKTOP_ONLY_METHODS, DevicesListResult, DevicesRevokeParams,
-    DevicesRevokeResult, HostSetNameParams, HostSetNameResult, HostStatusResult,
-    MOBILE_ALLOWED_METHODS, PairingCancelParams, PairingCancelResult, PairingConfirmParams,
-    PairingConfirmResult, PairingStartParams, PairingStartResult, PairingViewResult,
-    ProjectAddParams, ProjectAddResult, ProjectChangedParams, ProjectListParams, ProjectListResult,
-    ProjectRemoveParams, ProjectRemoveResult, RESERVED_EXTENSION_NAMESPACES,
+    AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
+    AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
+    AgentConfigureParams, AgentConfigureResult, AgentDeleteParams, AgentDeleteResult,
+    AgentListResult, AgentProbeParams, AgentProbeResult, AttachmentReadParams,
+    AttachmentReadResult, AttachmentUploadParams, AttachmentUploadResult,
+    CapabilitiesChangedParams, CheckpointCreateParams, CheckpointCreateResult,
+    CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams, CheckpointListResult,
+    CheckpointRestoreParams, CheckpointRestoreResult, CommandReceiptParams, CommandReceiptResult,
+    DESKTOP_ONLY_METHODS, DevicesListResult, DevicesRevokeParams, DevicesRevokeResult,
+    HostSetNameParams, HostSetNameResult, HostStatusResult, MOBILE_ALLOWED_METHODS,
+    McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult, McpListParams,
+    McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
+    McpUpsertParams, McpUpsertResult, PairingCancelParams, PairingCancelResult,
+    PairingConfirmParams, PairingConfirmResult, PairingStartParams, PairingStartResult,
+    PairingViewResult, ProjectAddParams, ProjectAddResult, ProjectChangedParams, ProjectListParams,
+    ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, RESERVED_EXTENSION_NAMESPACES,
     RelayAcknowledgeParams, RelayAcknowledgeResult, RelayClearResult, RelayTestAndSaveParams,
     RelayTestAndSaveResult, RelayViewResult, RequestDetailsParams, RequestDetailsResult,
     RequestPendingParams, RequestResolvedParams, RunAnswerQuestionParams, RunAnswerQuestionResult,
     RunInterruptParams, RunInterruptResult, RunRespondApprovalParams, RunRespondApprovalResult,
-    RunStartParams, RunStartResult, ThreadChangedParams, ThreadCreateParams, ThreadCreateResult,
-    ThreadDeltaParams, ThreadDraftOptionsResult, ThreadEventParams, ThreadEventsParams,
-    ThreadEventsResult, ThreadListParams, ThreadListResult, ThreadSubscribeParams,
-    ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateParams,
-    ThreadUpdateResult, WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams,
-    WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult, desktop_only, notifications,
-    shared,
+    RunStartParams, RunStartResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams,
+    SkillImportResult, SkillListParams, SkillListResult, SkillReadParams, SkillReadResult,
+    SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
+    ThreadChangedParams, ThreadCreateParams, ThreadCreateResult, ThreadDeltaParams,
+    ThreadDraftOptionsResult, ThreadEventParams, ThreadEventsParams, ThreadEventsResult,
+    ThreadListParams, ThreadListResult, ThreadSubscribeParams, ThreadSubscribeResult,
+    ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateParams, ThreadUpdateResult,
+    WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
+    WorktreeRemoveParams, WorktreeRemoveResult, desktop_only, notifications, shared,
 };
 use crate::noise::{
     FINGERPRINT_HEX_LEN, NOISE_DEFAULT_PROLOGUE, NOISE_PROTOCOL_NAME, PAIRING_CHECK_DOMAIN,
@@ -205,10 +217,29 @@ struct ProtocolV1Schema {
     thread_event: ThreadEvent,
     thread_event_payload: ThreadEventPayload,
     agent_model_option: AgentModelOption,
+    agent_config_summary: AgentConfigSummary,
     agent_instance_option: AgentInstanceOption,
     worktree_summary: WorktreeSummary,
     checkpoint_summary: CheckpointSummary,
     command_receipt: CommandReceipt,
+    capability_change_kind: CapabilityChangeKind,
+    mcp_transport: McpTransport,
+    mcp_server_scope: McpServerScope,
+    mcp_server_source: McpServerSource,
+    mcp_tool_summary: McpToolSummary,
+    mcp_probe_summary: McpProbeSummary,
+    mcp_server_entry: McpServerEntry,
+    mcp_discovered_file: McpDiscoveredFile,
+    skill_scope: SkillScope,
+    skill_source: SkillSource,
+    skill_summary: SkillSummary,
+    skill_detail: SkillDetail,
+    skill_ref: SkillRef,
+    acp_distribution_kind: AcpDistributionKind,
+    acp_auth_method_summary: AcpAuthMethodSummary,
+    acp_probe_capabilities: AcpProbeCapabilities,
+    acp_probe_result: AcpProbeResult,
+    acp_registry_entry: AcpRegistryEntry,
     host_event: HostEvent,
 
     // --- methods.rs (shared) ---
@@ -242,6 +273,10 @@ struct ProtocolV1Schema {
     run_respond_approval_result: RunRespondApprovalResult,
     run_answer_question_params: RunAnswerQuestionParams,
     run_answer_question_result: RunAnswerQuestionResult,
+    mcp_list_params: McpListParams,
+    mcp_list_result: McpListResult,
+    skill_list_params: SkillListParams,
+    skill_list_result: SkillListResult,
 
     // --- methods.rs (notifications) ---
     project_changed_params: ProjectChangedParams,
@@ -250,6 +285,7 @@ struct ProtocolV1Schema {
     thread_delta_params: ThreadDeltaParams,
     request_pending_params: RequestPendingParams,
     request_resolved_params: RequestResolvedParams,
+    capabilities_changed_params: CapabilitiesChangedParams,
 
     // --- methods.rs (desktop-only) ---
     project_add_params: ProjectAddParams,
@@ -293,6 +329,36 @@ struct ProtocolV1Schema {
     attachment_upload_result: AttachmentUploadResult,
     attachment_read_params: AttachmentReadParams,
     attachment_read_result: AttachmentReadResult,
+    mcp_upsert_params: McpUpsertParams,
+    mcp_upsert_result: McpUpsertResult,
+    mcp_toggle_params: McpToggleParams,
+    mcp_toggle_result: McpToggleResult,
+    mcp_delete_params: McpDeleteParams,
+    mcp_delete_result: McpDeleteResult,
+    mcp_probe_params: McpProbeParams,
+    mcp_probe_result: McpProbeResult,
+    mcp_import_params: McpImportParams,
+    mcp_import_result: McpImportResult,
+    skill_read_params: SkillReadParams,
+    skill_read_result: SkillReadResult,
+    skill_upsert_params: SkillUpsertParams,
+    skill_upsert_result: SkillUpsertResult,
+    skill_toggle_params: SkillToggleParams,
+    skill_toggle_result: SkillToggleResult,
+    skill_delete_params: SkillDeleteParams,
+    skill_delete_result: SkillDeleteResult,
+    skill_import_params: SkillImportParams,
+    skill_import_result: SkillImportResult,
+    agent_delete_params: AgentDeleteParams,
+    agent_delete_result: AgentDeleteResult,
+    agent_probe_params: AgentProbeParams,
+    agent_probe_result: AgentProbeResult,
+    acp_registry_list_params: AcpRegistryListParams,
+    acp_registry_list_result: AcpRegistryListResult,
+    acp_registry_install_params: AcpRegistryInstallParams,
+    acp_registry_install_result: AcpRegistryInstallResult,
+    acp_registry_uninstall_params: AcpRegistryUninstallParams,
+    acp_registry_uninstall_result: AcpRegistryUninstallResult,
 
     // --- relay.rs ---
     relay_health_response: RelayHealthResponse,
@@ -643,10 +709,29 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "ThreadEvent"
         | "ThreadEventPayload"
         | "AgentModelOption"
+        | "AgentConfigSummary"
         | "AgentInstanceOption"
         | "WorktreeSummary"
         | "CheckpointSummary"
         | "CommandReceipt"
+        | "CapabilityChangeKind"
+        | "McpTransport"
+        | "McpServerScope"
+        | "McpServerSource"
+        | "McpToolSummary"
+        | "McpProbeSummary"
+        | "McpServerEntry"
+        | "McpDiscoveredFile"
+        | "SkillScope"
+        | "SkillSource"
+        | "SkillSummary"
+        | "SkillDetail"
+        | "SkillRef"
+        | "AcpDistributionKind"
+        | "AcpAuthMethodSummary"
+        | "AcpProbeCapabilities"
+        | "AcpProbeResult"
+        | "AcpRegistryEntry"
         | "HostEvent" => DartModule::Domain,
 
         "HostStatusResult"
@@ -725,7 +810,42 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "AttachmentUploadParams"
         | "AttachmentUploadResult"
         | "AttachmentReadParams"
-        | "AttachmentReadResult" => DartModule::Methods,
+        | "AttachmentReadResult"
+        | "CapabilitiesChangedParams"
+        | "McpListParams"
+        | "McpListResult"
+        | "McpUpsertParams"
+        | "McpUpsertResult"
+        | "McpToggleParams"
+        | "McpToggleResult"
+        | "McpDeleteParams"
+        | "McpDeleteResult"
+        | "McpProbeParams"
+        | "McpProbeResult"
+        | "McpImportParams"
+        | "McpImportResult"
+        | "SkillListParams"
+        | "SkillListResult"
+        | "SkillReadParams"
+        | "SkillReadResult"
+        | "SkillUpsertParams"
+        | "SkillUpsertResult"
+        | "SkillToggleParams"
+        | "SkillToggleResult"
+        | "SkillDeleteParams"
+        | "SkillDeleteResult"
+        | "SkillImportParams"
+        | "SkillImportResult"
+        | "AgentDeleteParams"
+        | "AgentDeleteResult"
+        | "AgentProbeParams"
+        | "AgentProbeResult"
+        | "AcpRegistryListParams"
+        | "AcpRegistryListResult"
+        | "AcpRegistryInstallParams"
+        | "AcpRegistryInstallResult"
+        | "AcpRegistryUninstallParams"
+        | "AcpRegistryUninstallResult" => DartModule::Methods,
 
         "RelayHealthResponse"
         | "RelayProbeStatus"
@@ -2055,6 +2175,8 @@ fn render_dart_constants() -> String {
         ("requestDetails", shared::REQUEST_DETAILS),
         ("runRespondApproval", shared::RUN_RESPOND_APPROVAL),
         ("runAnswerQuestion", shared::RUN_ANSWER_QUESTION),
+        ("mcpList", shared::MCP_LIST),
+        ("skillList", shared::SKILL_LIST),
     ];
     writeln!(
         out,
@@ -2092,6 +2214,7 @@ fn render_dart_constants() -> String {
         ("threadDelta", notifications::THREAD_DELTA),
         ("requestPending", notifications::REQUEST_PENDING),
         ("requestResolved", notifications::REQUEST_RESOLVED),
+        ("capabilitiesChanged", notifications::CAPABILITIES_CHANGED),
     ];
     writeln!(
         out,
@@ -2134,6 +2257,21 @@ fn render_dart_constants() -> String {
         ("agentConfigure", desktop_only::AGENT_CONFIGURE),
         ("attachmentUpload", desktop_only::ATTACHMENT_UPLOAD),
         ("attachmentRead", desktop_only::ATTACHMENT_READ),
+        ("mcpUpsert", desktop_only::MCP_UPSERT),
+        ("mcpToggle", desktop_only::MCP_TOGGLE),
+        ("mcpDelete", desktop_only::MCP_DELETE),
+        ("mcpProbe", desktop_only::MCP_PROBE),
+        ("mcpImport", desktop_only::MCP_IMPORT),
+        ("skillRead", desktop_only::SKILL_READ),
+        ("skillUpsert", desktop_only::SKILL_UPSERT),
+        ("skillToggle", desktop_only::SKILL_TOGGLE),
+        ("skillDelete", desktop_only::SKILL_DELETE),
+        ("skillImport", desktop_only::SKILL_IMPORT),
+        ("agentDelete", desktop_only::AGENT_DELETE),
+        ("agentProbe", desktop_only::AGENT_PROBE),
+        ("acpRegistryList", desktop_only::ACP_REGISTRY_LIST),
+        ("acpRegistryInstall", desktop_only::ACP_REGISTRY_INSTALL),
+        ("acpRegistryUninstall", desktop_only::ACP_REGISTRY_UNINSTALL),
     ];
     writeln!(
         out,

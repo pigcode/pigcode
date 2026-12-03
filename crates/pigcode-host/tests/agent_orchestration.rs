@@ -1317,6 +1317,7 @@ async fn session_not_found_triggers_16k_verbatim_handoff_once_and_never_loops_in
             ThreadEventPayload::MessageUser {
                 text: "Implement the parser module".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
             },
         ))
         .await
@@ -1997,6 +1998,7 @@ async fn mcp_http_bridge_serves_thread_read_and_blocks_dns_rebinding_headers() {
             ThreadEventPayload::MessageUser {
                 text: "Read me via MCP".to_owned(),
                 attachments: Vec::new(),
+                skill_refs: Vec::new(),
             },
         ))
         .await
@@ -2333,6 +2335,7 @@ async fn queued_run_interrupt_mode_switch_guard_mcp_wiring_and_16k_budget_trimmi
                     ThreadEventPayload::MessageUser {
                         text: format!("Big turn {i}: {big_chunk}"),
                         attachments: Vec::new(),
+                        skill_refs: Vec::new(),
                     }
                 } else {
                     ThreadEventPayload::MessageAssistant {

@@ -5,18 +5,35 @@ pub mod remote;
 pub mod timeline;
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 
 use pigcode_protocol::methods::{
-    PairingViewResult, RelayViewResult, ThreadEventsResult, ThreadSubscribeResult,
+    AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
+    AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
+    AgentDeleteParams, AgentDeleteResult, AgentProbeParams, AgentProbeResult, McpDeleteParams,
+    McpDeleteResult, McpImportParams, McpImportResult, McpListParams, McpListResult,
+    McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult, McpUpsertParams,
+    McpUpsertResult, PairingViewResult, RelayViewResult, SkillDeleteParams, SkillDeleteResult,
+    SkillImportParams, SkillImportResult, SkillListParams, SkillListResult, SkillReadParams,
+    SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
+    ThreadEventsResult, ThreadSubscribeResult, desktop_only, shared,
 };
 use pigcode_protocol::{
     AgentInstanceOption, CheckpointSummary, DeviceSummary, HostEvent, HostId, HostSummary,
     ProjectId, ProjectSummary, ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary,
     WorktreeSummary,
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-pub use pigcode_protocol::{AttachmentId, ImageAttachmentRef};
+pub use pigcode_protocol::{
+    AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
+    AcpRegistryEntry, AgentConfigSummary, AttachmentId, CapabilityChangeKind, ImageAttachmentRef,
+    McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
+    McpToolSummary, McpTransport, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
+};
 pub use remote::{
     RemoteClientError, RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,
     RemoteSessionWelcome, current_desktop_platform, notification_to_host_event,
@@ -29,6 +46,182 @@ pub use timeline::{
     is_hidden_tool, joins_summary, summary_category, summary_counts, summary_icon_kind,
     turn_elapsed_secs,
 };
+
+/// Dyn-compatible boxed future returned by [`HostRpcCaller`] and [`CapabilityRpcExt`].
+pub type ClientRpcFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Transport-agnostic JSON-RPC 2.0 caller implemented by both local desktop dispatchers and
+/// [`RemoteRpcSession`], unlocking uniform typed M3 capability methods (`mcp_*`, `skill_*`,
+/// `agent_delete`, `agent_probe`, `acp_registry_*`) across local and remote Hosts.
+pub trait HostRpcCaller: Send + Sync {
+    type Error: From<serde_json::Error> + Send + 'static;
+
+    /// Dispatches a single JSON-RPC 2.0 request and returns its JSON `result` value.
+    fn call_json_rpc<'a>(
+        &'a self,
+        method: &'a str,
+        params: Option<Value>,
+    ) -> ClientRpcFuture<'a, Result<Value, Self::Error>>;
+}
+
+impl HostRpcCaller for RemoteRpcSession {
+    type Error = RemoteClientError;
+
+    fn call_json_rpc<'a>(
+        &'a self,
+        method: &'a str,
+        params: Option<Value>,
+    ) -> ClientRpcFuture<'a, Result<Value, Self::Error>> {
+        Box::pin(async move {
+            if method == desktop_only::ACP_REGISTRY_INSTALL {
+                self.call_raw_with_timeout(method, params, std::time::Duration::from_secs(180))
+                    .await
+            } else {
+                self.call_raw(method, params).await
+            }
+        })
+    }
+}
+
+/// Extension trait providing strongly-typed async M3 capability RPCs over any [`HostRpcCaller`].
+pub trait CapabilityRpcExt: HostRpcCaller {
+    fn call_capability_typed<'a, P, R>(
+        &'a self,
+        method: &'a str,
+        params: &'a P,
+    ) -> ClientRpcFuture<'a, Result<R, Self::Error>>
+    where
+        P: Serialize + Sync,
+        R: DeserializeOwned + Send + 'static,
+    {
+        Box::pin(async move {
+            let encoded = serde_json::to_value(params)?;
+            let raw = self.call_json_rpc(method, Some(encoded)).await?;
+            Ok(serde_json::from_value(raw)?)
+        })
+    }
+
+    fn mcp_list<'a>(
+        &'a self,
+        params: &'a McpListParams,
+    ) -> ClientRpcFuture<'a, Result<McpListResult, Self::Error>> {
+        self.call_capability_typed(shared::MCP_LIST, params)
+    }
+
+    fn mcp_upsert<'a>(
+        &'a self,
+        params: &'a McpUpsertParams,
+    ) -> ClientRpcFuture<'a, Result<McpUpsertResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::MCP_UPSERT, params)
+    }
+
+    fn mcp_toggle<'a>(
+        &'a self,
+        params: &'a McpToggleParams,
+    ) -> ClientRpcFuture<'a, Result<McpToggleResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::MCP_TOGGLE, params)
+    }
+
+    fn mcp_delete<'a>(
+        &'a self,
+        params: &'a McpDeleteParams,
+    ) -> ClientRpcFuture<'a, Result<McpDeleteResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::MCP_DELETE, params)
+    }
+
+    fn mcp_probe<'a>(
+        &'a self,
+        params: &'a McpProbeParams,
+    ) -> ClientRpcFuture<'a, Result<McpProbeResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::MCP_PROBE, params)
+    }
+
+    fn mcp_import<'a>(
+        &'a self,
+        params: &'a McpImportParams,
+    ) -> ClientRpcFuture<'a, Result<McpImportResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::MCP_IMPORT, params)
+    }
+
+    fn skill_list<'a>(
+        &'a self,
+        params: &'a SkillListParams,
+    ) -> ClientRpcFuture<'a, Result<SkillListResult, Self::Error>> {
+        self.call_capability_typed(shared::SKILL_LIST, params)
+    }
+
+    fn skill_read<'a>(
+        &'a self,
+        params: &'a SkillReadParams,
+    ) -> ClientRpcFuture<'a, Result<SkillReadResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::SKILL_READ, params)
+    }
+
+    fn skill_upsert<'a>(
+        &'a self,
+        params: &'a SkillUpsertParams,
+    ) -> ClientRpcFuture<'a, Result<SkillUpsertResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::SKILL_UPSERT, params)
+    }
+
+    fn skill_toggle<'a>(
+        &'a self,
+        params: &'a SkillToggleParams,
+    ) -> ClientRpcFuture<'a, Result<SkillToggleResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::SKILL_TOGGLE, params)
+    }
+
+    fn skill_delete<'a>(
+        &'a self,
+        params: &'a SkillDeleteParams,
+    ) -> ClientRpcFuture<'a, Result<SkillDeleteResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::SKILL_DELETE, params)
+    }
+
+    fn skill_import<'a>(
+        &'a self,
+        params: &'a SkillImportParams,
+    ) -> ClientRpcFuture<'a, Result<SkillImportResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::SKILL_IMPORT, params)
+    }
+
+    fn agent_delete<'a>(
+        &'a self,
+        params: &'a AgentDeleteParams,
+    ) -> ClientRpcFuture<'a, Result<AgentDeleteResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::AGENT_DELETE, params)
+    }
+
+    fn agent_probe<'a>(
+        &'a self,
+        params: &'a AgentProbeParams,
+    ) -> ClientRpcFuture<'a, Result<AgentProbeResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::AGENT_PROBE, params)
+    }
+
+    fn acp_registry_list<'a>(
+        &'a self,
+        params: &'a AcpRegistryListParams,
+    ) -> ClientRpcFuture<'a, Result<AcpRegistryListResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::ACP_REGISTRY_LIST, params)
+    }
+
+    fn acp_registry_install<'a>(
+        &'a self,
+        params: &'a AcpRegistryInstallParams,
+    ) -> ClientRpcFuture<'a, Result<AcpRegistryInstallResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::ACP_REGISTRY_INSTALL, params)
+    }
+
+    fn acp_registry_uninstall<'a>(
+        &'a self,
+        params: &'a AcpRegistryUninstallParams,
+    ) -> ClientRpcFuture<'a, Result<AcpRegistryUninstallResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::ACP_REGISTRY_UNINSTALL, params)
+    }
+}
+
+impl<T: HostRpcCaller + ?Sized> CapabilityRpcExt for T {}
 
 /// Active transport channel connecting this client to a Host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +320,7 @@ pub struct ClientStore {
     threads: BTreeMap<String, ThreadSummary>,
     timelines: BTreeMap<String, ThreadTimeline>,
     worktrees: BTreeMap<String, Vec<WorktreeSummary>>,
+    capabilities_revisions: BTreeMap<String, u64>,
 }
 
 impl ClientStore {
@@ -161,6 +355,7 @@ impl ClientStore {
     pub fn remove_host(&mut self, host_id: &HostId) {
         let _ = self.hosts.remove(&host_id.0);
         let _ = self.host_slots.remove(&host_id.0);
+        let _ = self.capabilities_revisions.remove(&host_id.0);
         let removed_projects: Vec<String> = self
             .project_hosts
             .iter()
@@ -350,6 +545,15 @@ impl ClientStore {
             .unwrap_or(&[])
     }
 
+    /// Monotonic counter incremented each time `HostEvent::CapabilitiesChanged` arrives for `host_id`.
+    #[must_use]
+    pub fn host_capabilities_revision(&self, host_id: &HostId) -> u64 {
+        self.capabilities_revisions
+            .get(&host_id.0)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Reduces a [`HostEvent`] without explicit host tagging (kept for M0/M1 compatibility).
     pub fn apply_event(&mut self, event: HostEvent) {
         let fallback_host = self.hosts.values().next().map(|h| h.id.clone());
@@ -454,6 +658,15 @@ impl ClientStore {
                 }
                 self.timeline_mut(&thread_id)
                     .apply_request_resolved(&request_id);
+            }
+            HostEvent::CapabilitiesChanged { .. } => {
+                if let Some(hid) = host_id {
+                    let rev = self
+                        .capabilities_revisions
+                        .entry(hid.0.clone())
+                        .or_insert(0);
+                    *rev = rev.saturating_add(1);
+                }
             }
         }
     }
@@ -662,6 +875,7 @@ mod tests {
                     payload: ThreadEventPayload::MessageUser {
                         text: "检查 README".into(),
                         attachments: Vec::new(),
+                        skill_refs: Vec::new(),
                     },
                 },
             },
@@ -823,5 +1037,38 @@ mod tests {
             restored.project(&ProjectId("p_rem".into())).unwrap().name,
             "relay"
         );
+    }
+
+    #[test]
+    fn capabilities_changed_notification_and_store_revision() {
+        let notif = pigcode_protocol::RpcNotification::new(
+            pigcode_protocol::methods::notifications::CAPABILITIES_CHANGED,
+            json!({
+                "kind": "skills",
+                "projectId": "proj_1"
+            }),
+        );
+        let event = notification_to_host_event(&notif).expect("capabilities.changed event");
+        assert_eq!(
+            event,
+            HostEvent::CapabilitiesChanged {
+                kind: CapabilityChangeKind::Skills,
+                project_id: Some(ProjectId("proj_1".into())),
+            }
+        );
+
+        let mut store = ClientStore::new();
+        let host_id = HostId("local".into());
+        assert_eq!(store.host_capabilities_revision(&host_id), 0);
+        store.apply_event_for_host(&host_id, event);
+        assert_eq!(store.host_capabilities_revision(&host_id), 1);
+        store.apply_event_for_host(
+            &host_id,
+            HostEvent::CapabilitiesChanged {
+                kind: CapabilityChangeKind::Agents,
+                project_id: None,
+            },
+        );
+        assert_eq!(store.host_capabilities_revision(&host_id), 2);
     }
 }

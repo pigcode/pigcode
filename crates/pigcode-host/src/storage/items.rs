@@ -242,7 +242,9 @@ pub(crate) fn project_event_in_tx(
     let resolved = resolve_attribution_in_tx(tx, event.run_id.as_ref(), attribution)?;
 
     match &event.payload {
-        ThreadEventPayload::MessageUser { text, attachments } => {
+        ThreadEventPayload::MessageUser {
+            text, attachments, ..
+        } => {
             let projected_text = if attachments.is_empty() {
                 text.clone()
             } else {

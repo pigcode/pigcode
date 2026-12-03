@@ -1,5 +1,7 @@
 //! Unified domain entities, roles, statuses, and thread events for Pigcode v1.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -504,6 +506,8 @@ pub enum ThreadEventPayload {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<ImageAttachmentRef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skill_refs: Vec<SkillRef>,
     },
     MessageAssistant {
         text: String,
@@ -594,6 +598,25 @@ pub struct AgentModelOption {
     pub context_window: Option<u32>,
 }
 
+/// Desktop-only sanitized Agent launch configuration summary returned on [`AgentInstanceOption`]
+/// (never includes plaintext secrets; omitted for [`DeviceRole::Mobile`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfigSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method_id: Option<String>,
+    #[serde(default)]
+    pub live_only: bool,
+}
+
 /// Configured agent instance offered in thread draft options and agent management.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -610,6 +633,22 @@ pub struct AgentInstanceOption {
     pub supported_permission_modes: Vec<PermissionMode>,
     #[serde(default)]
     pub supports_plan_mode: bool,
+    /// Desktop-only sanitized launch configuration summary (never populated for Mobile role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_summary: Option<AgentConfigSummary>,
+}
+
+impl AgentInstanceOption {
+    /// Projects this agent instance option for `role`, stripping host filesystem paths and
+    /// environment metadata (`config_summary`) for [`DeviceRole::Mobile`].
+    #[must_use]
+    pub fn for_role(&self, role: DeviceRole) -> Self {
+        let mut cloned = self.clone();
+        if role == DeviceRole::Mobile {
+            cloned.config_summary = None;
+        }
+        cloned
+    }
 }
 
 /// Session workspace Git worktree summary.
@@ -658,6 +697,341 @@ pub struct CommandReceipt {
     pub result: Value,
 }
 
+/// Category of host capability plugin mutation broadcast via `capabilities.changed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CapabilityChangeKind {
+    Mcp,
+    Skills,
+    Agents,
+}
+
+/// Sanitized MCP transport definition (secret values are sealed on the Host via `local:v1:` and
+/// never transmitted back to clients; only secret key names are exposed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum McpTransport {
+    Stdio {
+        command: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        secret_env_keys: Vec<String>,
+    },
+    Http {
+        url: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        secret_header_keys: Vec<String>,
+    },
+    Sse {
+        url: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        secret_header_keys: Vec<String>,
+    },
+}
+
+/// Visibility scope of an MCP server entry on a Host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum McpServerScope {
+    Global {},
+    Project { project_id: ProjectId },
+}
+
+/// Origin of an MCP server entry (Pigcode-managed, built-in bridge, or read-only discovered).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum McpServerSource {
+    Builtin {},
+    Managed {},
+    ProjectFile {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    ExternalCli {
+        cli: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+}
+
+/// Single MCP tool metadata discovered during `mcp.probe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Result summary of a live MCP `initialize` + `tools/list` probe on the target Host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpProbeSummary {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<McpToolSummary>,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub probed_at_ms: i64,
+}
+
+/// Sanitized MCP server entry returned by `mcp.list` and capability mutations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerEntry {
+    pub id: String,
+    pub name: String,
+    pub scope: McpServerScope,
+    pub source: McpServerSource,
+    pub transport: McpTransport,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_allowlist: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe: Option<McpProbeSummary>,
+}
+
+/// Read-only external or project MCP configuration file scanned by the Host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpDiscoveredFile {
+    pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub server_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
+/// Visibility scope of a `SKILL.md` entry on a Host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum SkillScope {
+    Global {},
+    Project { project_id: ProjectId },
+}
+
+/// Discovery origin of a `SKILL.md` entry across the 5-tier precedence hierarchy (RFC 05 §3.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum SkillSource {
+    ManagedGlobal {},
+    ProjectAgents {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    ProjectClaude {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    ExternalUser {
+        cli: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    UniversalUser {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+}
+
+impl SkillSource {
+    /// Returns a role-appropriate copy, stripping host-local filesystem paths for Mobile clients.
+    #[must_use]
+    pub fn for_role(&self, role: DeviceRole) -> Self {
+        if role != DeviceRole::Mobile {
+            return self.clone();
+        }
+        match self {
+            Self::ManagedGlobal {} => Self::ManagedGlobal {},
+            Self::ProjectAgents { .. } => Self::ProjectAgents { path: None },
+            Self::ProjectClaude { .. } => Self::ProjectClaude { path: None },
+            Self::ExternalUser { cli, .. } => Self::ExternalUser {
+                cli: cli.clone(),
+                path: None,
+            },
+            Self::UniversalUser { .. } => Self::UniversalUser { path: None },
+        }
+    }
+}
+
+/// Lightweight `SKILL.md` metadata summary returned by `skill.list` (never includes Markdown body;
+/// host-local paths inside `source` are redacted for Mobile clients).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSummary {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub description: String,
+    pub scope: SkillScope,
+    pub source: SkillSource,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+    pub file_count: u32,
+    pub editable: bool,
+}
+
+impl SkillSummary {
+    /// Returns a role-appropriate copy, stripping host filesystem paths for Mobile clients.
+    #[must_use]
+    pub fn for_role(&self, role: DeviceRole) -> Self {
+        let mut copy = self.clone();
+        copy.source = copy.source.for_role(role);
+        copy
+    }
+}
+
+/// Full `SKILL.md` detail payload returned by Desktop-only `skill.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDetail {
+    pub summary: SkillSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub frontmatter: BTreeMap<String, String>,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Compact reference to an invoked Skill attached to `ThreadCreateParams` / `RunStartParams` and
+/// persisted in `ThreadEventPayload::MessageUser` for inline Skill pill replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillRef {
+    pub id: String,
+    pub name: String,
+}
+
+/// Supported distribution mechanism for an official ACP Registry entry on the Host's OS/arch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcpDistributionKind {
+    Binary,
+    Npx,
+    Uvx,
+    Unsupported,
+}
+
+/// Authentication method advertised by an ACP Agent during the `initialize` handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAuthMethodSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Capabilities advertised by an ACP Agent during the `initialize` probe handshake.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpProbeCapabilities {
+    #[serde(default)]
+    pub load_session: bool,
+    #[serde(default)]
+    pub resume_session: bool,
+    #[serde(default)]
+    pub mcp_http: bool,
+    #[serde(default)]
+    pub mcp_sse: bool,
+    #[serde(default)]
+    pub image_prompt: bool,
+}
+
+/// Result of a live ACP `initialize` handshake probe executed on the target Host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpProbeResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    #[serde(default)]
+    pub capabilities: AcpProbeCapabilities,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_methods: Vec<AcpAuthMethodSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_tail: Option<String>,
+    pub probed_at_ms: i64,
+}
+
+/// Single entry from the official ACP Registry enriched with this Host's install status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpRegistryEntry {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homepage: Option<String>,
+    pub distribution_kind: AcpDistributionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+}
+
 /// Real-time host notification stream reduced by `pigcode-client`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(
@@ -694,5 +1068,10 @@ pub enum HostEvent {
         thread_id: ThreadId,
         run_id: RunId,
         state: RequestActionState,
+    },
+    CapabilitiesChanged {
+        kind: CapabilityChangeKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
     },
 }
