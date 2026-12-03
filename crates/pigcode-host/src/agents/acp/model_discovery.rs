@@ -312,6 +312,10 @@ pub async fn discover_acp_models(
                             cli_launch
                                 .env
                                 .insert("AGY_ACP_FORCE_FILE_STORAGE".to_owned(), "1".to_owned());
+                            cli_launch.env.insert(
+                                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_owned(),
+                                "1".to_owned(),
+                            );
                             let cli_models = run_cli_models_fast_path(
                                 &cli_launch,
                                 profile_dir,

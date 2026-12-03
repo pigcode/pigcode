@@ -337,11 +337,18 @@ pub(crate) fn status_dot_label(
     text_color: Color,
     t: &PigcodeTheme,
 ) -> El {
-    let mut r = row().gap(6.0).center_y();
+    let mut r = row().min_w(0.0).gap(6.0).center_y();
     if let Some(dc) = dot_color {
         r = r.child(el().size(6.0, 6.0).radius(3.0).fill(dc));
     }
-    r.child(text(label.into()).font(t.ty_caption).color(text_color))
+    r.child(
+        text(label.into())
+            .font(t.ty_caption)
+            .color(text_color)
+            .wrap()
+            .shrink()
+            .min_w(0.0),
+    )
 }
 
 /// Quiet metadata pill badge used for transport, scope, source, and capabilities.

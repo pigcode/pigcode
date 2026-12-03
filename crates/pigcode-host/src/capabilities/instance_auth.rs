@@ -83,6 +83,7 @@ pub const ANTIGRAVITY_STRIP_ENV_VARS: &[&str] = &[
     "AGY_ACP_ENABLE_OAUTH",
     "GEMINI_HOME",
     "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
     "AGY_CLI_DISABLE_AUTO_UPDATE",
 ];
 
@@ -494,6 +495,10 @@ impl InstanceAuthManager {
                             ANTIGRAVITY_SSH_CONNECTION_TRICK.to_owned(),
                         );
                         env.insert("AGY_ACP_FORCE_FILE_STORAGE".to_owned(), "1".to_owned());
+                        env.insert(
+                            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_owned(),
+                            "1".to_owned(),
+                        );
                     }
 
                     // Filter conflicting Google/Gemini credential env vars per active auth mode
@@ -1342,6 +1347,7 @@ impl InstanceAuthManager {
         cmd.env("GEMINI_HOME", &config_dir);
         cmd.env("SSH_CONNECTION", ANTIGRAVITY_SSH_CONNECTION_TRICK);
         cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
+        cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
         cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         configure_isolated_command(&mut cmd);
         cmd.stdin(Stdio::piped())
@@ -1526,6 +1532,10 @@ impl InstanceAuthManager {
                             st.phase = AgentAuthPhase::Failed;
                             st.auth_state = Some(AgentAuthState::Unauthenticated);
                             st.message = Some(match extra {
+                                Some(line) if line.to_ascii_lowercase().contains("invalid_grant") => {
+                                    "Google 授权码无效或已使用，请点击「重试」重新打开新的登录链接并粘贴最新授权码"
+                                        .to_owned()
+                                }
                                 Some(line) => format!("{reason}: {line}"),
                                 None => reason,
                             });
@@ -3668,6 +3678,13 @@ mod tests {
             Some("1")
         );
         assert_eq!(
+            personal
+                .env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
             personal.env.get("CUSTOM_FLAG").map(String::as_str),
             Some("keep-me")
         );
@@ -3690,6 +3707,13 @@ mod tests {
                 .map(String::as_str),
             Some("1")
         );
+        assert_eq!(
+            business
+                .env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
         assert!(!business.env.contains_key("GEMINI_API_KEY"));
         assert!(!business.env.contains_key("GOOGLE_API_KEY"));
         assert!(business.suppress_legacy_api_key);
@@ -3707,6 +3731,7 @@ mod tests {
         assert!(!api_key.env.contains_key("GOOGLE_API_KEY"));
         assert!(!api_key.env.contains_key("SSH_CONNECTION"));
         assert!(!api_key.env.contains_key("AGY_ACP_FORCE_FILE_STORAGE"));
+        assert!(!api_key.env.contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
         assert!(!api_key.suppress_legacy_api_key);
 
         // 4. `agent-platform`: keeps GOOGLE_API_KEY, strips GEMINI_API_KEY & legacy api_key & SSH trick.
@@ -3718,6 +3743,11 @@ mod tests {
         assert!(!platform.env.contains_key("GEMINI_API_KEY"));
         assert!(!platform.env.contains_key("SSH_CONNECTION"));
         assert!(!platform.env.contains_key("AGY_ACP_FORCE_FILE_STORAGE"));
+        assert!(
+            !platform
+                .env
+                .contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        );
         assert!(platform.suppress_legacy_api_key);
         assert_ne!(
             api_key.auth_fingerprint, platform.auth_fingerprint,
