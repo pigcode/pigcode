@@ -33,9 +33,9 @@ use crate::capabilities::{AccountManager, CapabilitySecretStore, extract_install
 use crate::crypto::AgentSecretStore;
 use crate::rpc::desktop::management::{
     KEY_AGENT_INSTANCES, KEY_DISMISSED_PRESETS, StoredAgentInstanceConfig,
-    apply_instance_config_dir_env, extract_preset_id, filter_default_model_placeholder,
-    infer_account_family, is_builtin_default_claude_id, is_legacy_bare_acp_placeholder,
-    registry_matches_preset, stored_record_from_preset,
+    apply_instance_config_dir, filter_default_model_placeholder, infer_account_family,
+    is_builtin_default_claude_id, is_legacy_bare_acp_placeholder, registry_matches_preset,
+    stored_record_from_preset,
 };
 use crate::settings::SettingsStore;
 use crate::transport::{AuthenticatedPeer, BoxFuture, PeerMessageSender, ReadySessionHandler};
@@ -131,9 +131,8 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
         if is_builtin_default_claude_id(&entry.instance_id) && entry.agent_id == CLAUDE_ADAPTER_ID {
             has_default_claude = true;
         }
-        if let Some(pid) = extract_preset_id(&entry.extra) {
-            covered_preset_ids.insert(pid);
-        }
+        // Only suppress auto-discovery of `preset.id` when the default preset slot itself is
+        // stored; extra multi-instances (e.g. `opencode-work`) MUST coexist side-by-side!
         if find_acp_preset(&entry.instance_id).is_some_and(|p| p.id == entry.instance_id) {
             covered_preset_ids.insert(entry.instance_id.clone());
         }
@@ -182,8 +181,17 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
         }
 
         // Layer 2: Explicit instance-level `configDir`.
+        let mut launch_args = entry.launch_args;
         if let Some(ref dir) = entry.config_dir {
-            apply_instance_config_dir_env(&mut env, family, &entry.agent_id, dir);
+            apply_instance_config_dir(
+                &mut env,
+                &mut launch_args,
+                family,
+                &entry.agent_id,
+                entry.binary_path.as_deref(),
+                &entry.extra,
+                dir,
+            );
         }
 
         // Layer 3: Plain instance-level `env`.
@@ -214,7 +222,7 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
         let launch_config = AgentLaunchConfig {
             instance_id: Some(entry.instance_id.clone()),
             binary_path: entry.binary_path,
-            launch_args: entry.launch_args,
+            launch_args,
             env,
             api_key,
             effective_path: sync.effective_path.clone(),
@@ -273,60 +281,61 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
     // Include auto-discovered local runnable ACP presets (respecting `agents.dismissedPresets` and
     // deduplicating against stored presets/registry entries) so Mobile `thread.draftOptions` and
     // `thread.create` receive their live discovered models too.
-    if let Some(mgr) = sync.account_manager.as_ref() {
-        let search_path = sync
-            .effective_path
-            .clone()
-            .or_else(|| std::env::var_os("PATH"));
-        for preset in builtin_acp_presets() {
-            if dismissed_presets.contains(&preset.id)
-                || covered_preset_ids.contains(&preset.id)
-                || covered_registry_ids
-                    .iter()
-                    .any(|reg_id| registry_matches_preset(reg_id, &preset.id))
-            {
-                continue;
-            }
-            let found = preset.binary_candidates.iter().any(|candidate| {
-                find_executable_in_path(candidate, search_path.as_deref()).is_some()
-            });
-            if !found {
-                continue;
-            }
-
-            let transient = stored_record_from_preset(&preset);
-            let family = infer_account_family(
-                &transient.agent_id,
-                &transient.instance_id,
-                &transient.extra,
-            );
-            let mut env = BTreeMap::new();
-            let mut account_fingerprint = None;
-            if let Some(fam) = family
-                && let Ok(ctx) = mgr.resolve_runtime_context(fam, &transient.account_binding)
-            {
-                env.extend(ctx.env);
-                account_fingerprint = Some(ctx.account_fingerprint);
-            }
-
-            instances.push(AgentInstanceConfig {
-                id: transient.instance_id.clone(),
-                agent_id: transient.agent_id,
-                display_name: transient.display_name,
-                default_model_id: None,
-                launch_config: AgentLaunchConfig {
-                    instance_id: Some(transient.instance_id),
-                    binary_path: transient.binary_path,
-                    launch_args: transient.launch_args,
-                    env,
-                    api_key: None,
-                    effective_path: sync.effective_path.clone(),
-                    profile_dir: Some(sync.profile_dir.clone()),
-                    account_fingerprint,
-                    extra: transient.extra,
-                },
-            });
+    let search_path = sync
+        .effective_path
+        .clone()
+        .or_else(|| std::env::var_os("PATH"));
+    for preset in builtin_acp_presets() {
+        if dismissed_presets.contains(&preset.id)
+            || covered_preset_ids.contains(&preset.id)
+            || covered_registry_ids
+                .iter()
+                .any(|reg_id| registry_matches_preset(reg_id, &preset.id))
+        {
+            continue;
         }
+        let Some(found_path) = preset
+            .binary_candidates
+            .iter()
+            .find_map(|candidate| find_executable_in_path(candidate, search_path.as_deref()))
+        else {
+            continue;
+        };
+
+        let mut transient = stored_record_from_preset(&preset);
+        transient.binary_path = Some(found_path);
+        let family = infer_account_family(
+            &transient.agent_id,
+            &transient.instance_id,
+            &transient.extra,
+        );
+        let mut env = BTreeMap::new();
+        let mut account_fingerprint = None;
+        if let Some(fam) = family
+            && let Some(mgr) = sync.account_manager.as_ref()
+            && let Ok(ctx) = mgr.resolve_runtime_context(fam, &transient.account_binding)
+        {
+            env.extend(ctx.env);
+            account_fingerprint = Some(ctx.account_fingerprint);
+        }
+
+        instances.push(AgentInstanceConfig {
+            id: transient.instance_id.clone(),
+            agent_id: transient.agent_id,
+            display_name: transient.display_name,
+            default_model_id: None,
+            launch_config: AgentLaunchConfig {
+                instance_id: Some(transient.instance_id),
+                binary_path: transient.binary_path,
+                launch_args: transient.launch_args,
+                env,
+                api_key: None,
+                effective_path: sync.effective_path.clone(),
+                profile_dir: Some(sync.profile_dir.clone()),
+                account_fingerprint,
+                extra: transient.extra,
+            },
+        });
     }
 
     instances

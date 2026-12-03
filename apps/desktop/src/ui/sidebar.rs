@@ -973,11 +973,15 @@ fn build_compact_thread_row(th: &ThreadDisplay, state: &DesktopState, t: &Pigcod
             });
         })
         .child(el().size(5.5, 5.5).radius(2.75).fill(dot_color))
-        .child(icons::agent_brand_icon(
-            &th.agent_id,
-            th.instance_id.as_deref(),
-            &th.agent_name,
-            13.0,
+        .child(sidebar_thread_instance_icon(
+            state,
+            th,
+            13.5,
+            if active {
+                t.surface_active
+            } else {
+                t.content_bg
+            },
             t,
         ))
         .child(
@@ -1158,11 +1162,15 @@ fn build_thread_row(
         line2 = line2.child(text("·").font(t.ty_small).color(t.text_muted));
     }
     line2 = line2
-        .child(icons::agent_brand_icon(
-            &th.agent_id,
-            th.instance_id.as_deref(),
-            &th.agent_name,
-            11.5,
+        .child(sidebar_thread_instance_icon(
+            state,
+            th,
+            12.5,
+            if active {
+                t.surface_active
+            } else {
+                t.content_bg
+            },
             t,
         ))
         .child(
@@ -1831,4 +1839,47 @@ fn mount_sidebar_customize_popover(
         Placement::BottomEnd,
         6.0,
     ));
+}
+
+fn sidebar_thread_instance_icon(
+    state: &DesktopState,
+    th: &ThreadDisplay,
+    size: f32,
+    cutout_bg: Color,
+    t: &PigcodeTheme,
+) -> El {
+    let host_agents = state
+        .store
+        .host_slot(&pigcode_protocol::HostId(th.host_id.clone()))
+        .map_or(&[][..], |slot| slot.agents.as_slice());
+    let matched = th
+        .instance_id
+        .as_deref()
+        .and_then(|iid| host_agents.iter().find(|a| a.id == iid))
+        .or_else(|| host_agents.iter().find(|a| a.id == th.agent_id));
+    let display_name = matched.map_or(th.agent_name.as_str(), |a| a.display_name.as_str());
+    let accent = matched.and_then(|a| a.accent_color.as_deref());
+    let same_brand_count = icons::count_same_brand(
+        &th.agent_id,
+        th.instance_id.as_deref(),
+        display_name,
+        host_agents.iter().filter(|a| a.enabled).map(|a| {
+            (
+                a.agent_id.as_str(),
+                Some(a.id.as_str()),
+                a.display_name.as_str(),
+            )
+        }),
+    );
+    let show_badge = icons::should_show_instance_badge(same_brand_count, accent);
+    icons::agent_instance_icon(
+        &th.agent_id,
+        th.instance_id.as_deref(),
+        display_name,
+        accent,
+        show_badge,
+        size,
+        cutout_bg,
+        t,
+    )
 }

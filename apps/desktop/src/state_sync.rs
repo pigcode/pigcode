@@ -35,14 +35,14 @@ use crate::composer::{
 };
 use crate::host_bridge::{
     BridgeCommand, BridgeEvent, DesktopUiPrefs, HostBridge, UploadImagePayload,
-    build_agent_configure_payload, format_relative_timestamp,
+    format_relative_timestamp,
 };
 use crate::state::{
-    AccountPoolUiState, ActivePairingState, AddAgentTab, AgentConfigItem, AgentDetailDraft,
-    AgentModelItem, AgentPaneSelection, ApiGatewayDraft, AppearanceFontSizeField,
+    AGENT_ACCENT_PALETTE, AccountPoolUiState, ActivePairingState, AddAgentTab, AgentConfigItem,
+    AgentDetailDraft, AgentModelItem, AgentPaneSelection, ApiGatewayDraft, AppearanceFontSizeField,
     AppearanceHexField, CheckpointItem, CheckpointPhase, CustomAcpDraft, DesktopState, HomeView,
     HostUiMeta, ImageLightboxState, LocalPreviewProbeStatus, McpEditorDraft, McpImportDraft,
-    McpModal, McpTransportChoice, NewClaudeInstanceDraft, NewInstanceKind, OptimisticUserMessage,
+    McpModal, McpTransportChoice, MultiInstanceProvider, NewInstanceDraft, OptimisticUserMessage,
     PrimaryNav, ProjectUiItem, RemoteHostDialog, RemotePairingBanner, RenameAccountDraft,
     SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow, SettingsSection, SkillEditorDraft,
     SkillImportDraft, ThreadDisplay, TurnCheckpointDiff, WorkbenchDiffScope, WorkbenchTab,
@@ -97,7 +97,7 @@ impl DesktopState {
         self.settings.agent_detail = AgentDetailDraft::default();
         self.settings.agent_pane_selection = AgentPaneSelection::Agent("claude".into());
         self.settings.agent_binding_menu_open = false;
-        self.settings.new_claude_draft = NewClaudeInstanceDraft::default();
+        self.settings.new_instance_draft = NewInstanceDraft::default();
         self.settings.pending_select_agent_id = None;
         self.settings.pending_probe_agent_id = None;
         self.settings.pending_confirm_delete_agent_id = None;
@@ -3718,25 +3718,6 @@ impl DesktopState {
         self.send_bridge(BridgeCommand::AgentRefresh { host_id });
     }
 
-    pub fn add_acp_preset_agent(&mut self, preset_id: &str, display_name: &str) {
-        self.settings.add_agent_menu_open = false;
-        if !self.live_mode {
-            self.show_toast(format!("已添加 Agent 预设「{display_name}」"));
-            return;
-        }
-        let host_id = self.settings_target_host_id();
-        let config = build_agent_configure_payload(None, None, None, Some(preset_id), &[]);
-        self.send_bridge(BridgeCommand::AgentConfigure {
-            host_id,
-            instance_id: Some(preset_id.to_owned()),
-            agent_id: "acp".into(),
-            display_name: Some(display_name.to_owned()),
-            config,
-            silent: false,
-            select_after_save: true,
-        });
-    }
-
     pub fn save_host_name(&mut self) {
         let name = self.settings.host_name_edit.text.trim().to_owned();
         if name.is_empty() {
@@ -5635,8 +5616,7 @@ impl DesktopState {
         draft.next_env_id = 2;
         self.settings.custom_acp = draft;
         self.settings.agent_pane_selection = AgentPaneSelection::AddAgent;
-        self.settings.add_agent_tab = AddAgentTab::NewOrCustom;
-        self.settings.new_instance_kind = NewInstanceKind::CustomAcp;
+        self.settings.add_agent_tab = AddAgentTab::CustomCommand;
     }
 
     #[cfg(test)]
@@ -6161,7 +6141,7 @@ impl DesktopState {
     /// Switches the active right-pane mode inside Settings -> Agent Master-Detail layout.
     pub fn select_agent_pane(&mut self, selection: AgentPaneSelection) {
         self.settings.agent_binding_menu_open = false;
-        self.settings.new_claude_draft.account_menu_open = false;
+        self.settings.new_instance_draft.account_menu_open = false;
         self.settings.pending_confirm_delete_agent_id = None;
         match &selection {
             AgentPaneSelection::Agent(id) => {
@@ -6171,6 +6151,24 @@ impl DesktopState {
                 self.sync_agent_detail_from_item(id, true);
             }
             AgentPaneSelection::AddAgent => {
+                if self.settings.new_instance_draft.accent_color.is_none() {
+                    self.settings.new_instance_draft.accent_color = self.pick_unused_accent_color();
+                }
+                if self
+                    .settings
+                    .new_instance_draft
+                    .instance_id_edit
+                    .text
+                    .trim()
+                    .is_empty()
+                {
+                    let (suggested_id, _) = self
+                        .suggest_next_instance_identity(self.settings.new_instance_draft.provider);
+                    self.settings
+                        .new_instance_draft
+                        .instance_id_edit
+                        .replace_text(&suggested_id);
+                }
                 if self.live_mode
                     && self.settings.acp_registry_entries.is_empty()
                     && !self.settings.acp_registry_loading
@@ -6838,35 +6836,52 @@ impl DesktopState {
         });
     }
 
-    /// Resets a customized built-in `claude` instance back to clean defaults, or deletes/uninstalls
-    /// any non-builtin instance via `agent.delete`.
+    /// Resets a customized built-in / auto-discovered default instance back to clean defaults, or
+    /// deletes/uninstalls any custom/registry instance via `agent.delete`.
     pub fn reset_or_delete_agent(&mut self, instance_id: &str, remove_registry_files: bool) {
         self.settings.pending_confirm_delete_agent_id = None;
-        let is_builtin = matches!(instance_id, "claude" | "claude-default");
-        if is_builtin {
-            let customized = self
-                .settings
-                .agents
-                .iter()
-                .find(|a| a.id == instance_id)
-                .is_some_and(|a| a.customized);
+        let existing = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == instance_id)
+            .cloned();
+        let is_builtin = matches!(instance_id, "claude" | "claude-default")
+            || existing
+                .as_ref()
+                .is_some_and(|a| matches!(a.origin, Some(AgentInstanceOrigin::BuiltinDefault)));
+        let is_autodiscovered = !is_builtin
+            && existing
+                .as_ref()
+                .is_some_and(|a| matches!(a.origin, Some(AgentInstanceOrigin::AutoDiscovered)));
+        if is_builtin || is_autodiscovered {
+            let customized = existing.as_ref().is_some_and(|a| a.customized);
             if !customized {
-                self.show_toast("内置默认 Claude 已处于默认配置");
+                self.show_toast(if is_builtin {
+                    "内置默认 Claude 已处于默认配置"
+                } else {
+                    "自动发现的默认实例已处于默认配置"
+                });
                 return;
             }
         }
         if !self.live_mode {
-            if is_builtin {
+            if is_builtin || is_autodiscovered {
                 if let Some(a) = self
                     .settings
                     .agents
                     .iter_mut()
                     .find(|a| a.id == instance_id)
                 {
-                    a.name = "Claude Code".into();
+                    if is_builtin {
+                        a.name = "Claude Code".into();
+                    } else if let Some(provider) = MultiInstanceProvider::from_agent(a) {
+                        a.name = provider.display_name().into();
+                    }
                     a.enabled = true;
                     a.accent_color = None;
                     a.account_binding = AgentAccountBinding::FollowActive {};
+                    a.config_dir.clear();
                     a.custom_models.clear();
                     a.hidden_models.clear();
                     a.models.retain(|m| !m.is_custom);
@@ -6877,7 +6892,7 @@ impl DesktopState {
                 }
                 self.sync_sample_agent_to_store(instance_id);
                 self.sync_agent_detail_from_item(instance_id, true);
-                self.show_toast("已恢复内置 Claude 默认配置");
+                self.show_toast("已重置默认配置");
             } else {
                 self.settings.agents.retain(|a| a.id != instance_id);
                 self.settings.agent_probes.remove(instance_id);
@@ -6900,6 +6915,42 @@ impl DesktopState {
             return;
         }
         let host_id = self.settings_target_host_id();
+        if is_autodiscovered {
+            // Reset overrides via `agent.configure` so the auto-discovered preset stays visible
+            // instead of being dismissed into `dismissedPresets`.
+            let agent_id = existing
+                .as_ref()
+                .map_or_else(|| "acp".to_owned(), |a| a.agent_id.clone());
+            let default_name = existing
+                .as_ref()
+                .and_then(MultiInstanceProvider::from_agent)
+                .map(|p| p.display_name().to_owned());
+            let mut cfg = serde_json::Map::new();
+            cfg.insert("enabled".into(), serde_json::json!(true));
+            cfg.insert("accentColor".into(), serde_json::Value::Null);
+            cfg.insert("configDir".into(), serde_json::Value::Null);
+            cfg.insert("defaultModelId".into(), serde_json::Value::Null);
+            cfg.insert("env".into(), serde_json::json!({}));
+            cfg.insert("customModels".into(), serde_json::json!([]));
+            cfg.insert("hiddenModels".into(), serde_json::json!([]));
+            cfg.insert(
+                "accountBinding".into(),
+                serde_json::json!(AgentAccountBinding::FollowActive {}),
+            );
+            if let Some(ref name) = default_name {
+                cfg.insert("displayName".into(), serde_json::json!(name));
+            }
+            self.send_bridge(BridgeCommand::AgentConfigure {
+                host_id,
+                instance_id: Some(instance_id.to_owned()),
+                agent_id,
+                display_name: default_name,
+                config: serde_json::Value::Object(cfg),
+                silent: false,
+                select_after_save: false,
+            });
+            return;
+        }
         self.send_bridge(BridgeCommand::AgentDelete {
             host_id,
             instance_id: instance_id.to_owned(),
@@ -7299,28 +7350,140 @@ impl DesktopState {
         });
     }
 
-    // ---- `+ 添加 Agent` -> New Claude Code Instance actions ----
+    // ---- `+ 添加 Agent` -> T3 Code Multi-Instance Creator actions ----
 
-    pub fn add_new_claude_env_row(&mut self) {
-        let id = self.settings.new_claude_draft.next_env_id;
-        self.settings.new_claude_draft.next_env_id = id.saturating_add(1);
+    /// Picks the first palette accent color not currently assigned to any existing Agent instance.
+    #[must_use]
+    pub fn pick_unused_accent_color(&self) -> Option<String> {
+        for &(hex, _) in AGENT_ACCENT_PALETTE {
+            let used = self.settings.agents.iter().any(|a| {
+                a.accent_color
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(hex))
+            });
+            if !used {
+                return Some(hex.to_owned());
+            }
+        }
+        AGENT_ACCENT_PALETTE
+            .first()
+            .map(|(hex, _)| (*hex).to_owned())
+    }
+
+    /// Computes the next non-colliding `(instance_id, display_name)` pair for a multi-instance
+    /// provider (e.g. `("opencode-2", "OpenCode · 2")`, `("antigravity-2", "Antigravity · 2")`).
+    #[must_use]
+    pub fn suggest_next_instance_identity(
+        &self,
+        provider: MultiInstanceProvider,
+    ) -> (String, String) {
+        let prefix = provider.slug_prefix();
+        let short = provider.short_name();
+        for n in 2usize..=99 {
+            let candidate_id = format!("{prefix}-{n}");
+            let candidate_name = format!("{short} · {n}");
+            let collides = self.settings.agents.iter().any(|a| {
+                a.id.eq_ignore_ascii_case(&candidate_id)
+                    || a.name.eq_ignore_ascii_case(&candidate_name)
+            });
+            if !collides {
+                return (candidate_id, candidate_name);
+            }
+        }
+        (format!("{prefix}-extra"), format!("{short} · 新实例"))
+    }
+
+    /// Switches the selected provider in `+ 添加 Agent -> 新建多开实例`, refreshing suggested ID
+    /// (and display name when empty or still holding an auto-generated suggestion).
+    pub fn select_new_instance_provider(&mut self, provider: MultiInstanceProvider) {
+        let prev = self.settings.new_instance_draft.provider;
+        let (prev_id, prev_name) = self.suggest_next_instance_identity(prev);
+        let (next_id, next_name) = self.suggest_next_instance_identity(provider);
+
+        let cur_name = self
+            .settings
+            .new_instance_draft
+            .display_name_edit
+            .text
+            .trim()
+            .to_owned();
+        let cur_id = self
+            .settings
+            .new_instance_draft
+            .instance_id_edit
+            .text
+            .trim()
+            .to_owned();
+
+        self.settings.new_instance_draft.provider = provider;
+        self.settings.new_instance_draft.account_binding = AgentAccountBinding::FollowActive {};
+        self.settings.new_instance_draft.account_menu_open = false;
+        self.settings.new_instance_draft.error = None;
+
+        if cur_name == prev_name {
+            self.settings
+                .new_instance_draft
+                .display_name_edit
+                .replace_text(&next_name);
+        }
+        if cur_id.is_empty()
+            || cur_id == prev_id
+            || cur_id.starts_with(&format!("{}-", prev.slug_prefix()))
+        {
+            self.settings
+                .new_instance_draft
+                .instance_id_edit
+                .replace_text(&next_id);
+        }
+        if self.settings.new_instance_draft.accent_color.is_none() {
+            self.settings.new_instance_draft.accent_color = self.pick_unused_accent_color();
+        }
+    }
+
+    /// 1-click `+ 多开` shortcut from any Agent detail header: opens `+ 添加 Agent` on the
+    /// `新建多开实例` tab pre-filled with the matching provider, non-colliding display name &
+    /// instance ID, and an unused accent color.
+    pub fn start_multi_instance_from_agent(&mut self, source_instance_id: &str) {
+        let provider = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == source_instance_id)
+            .and_then(MultiInstanceProvider::from_agent)
+            .unwrap_or(MultiInstanceProvider::Claude);
+        let (suggested_id, suggested_name) = self.suggest_next_instance_identity(provider);
+        let accent = self.pick_unused_accent_color();
+
+        let mut draft = NewInstanceDraft::for_provider(provider);
+        draft.display_name_edit.replace_text(&suggested_name);
+        draft.instance_id_edit.replace_text(&suggested_id);
+        draft.accent_color = accent;
+
+        self.settings.new_instance_draft = draft;
+        self.settings.add_agent_tab = AddAgentTab::NewInstance;
+        self.select_agent_pane(AgentPaneSelection::AddAgent);
+    }
+
+    pub fn add_new_instance_env_row(&mut self) {
+        let id = self.settings.new_instance_draft.next_env_id;
+        self.settings.new_instance_draft.next_env_id = id.saturating_add(1);
         self.settings
-            .new_claude_draft
+            .new_instance_draft
             .env_rows
             .push(SecretKvRow::new(id, "", "", false, false));
     }
 
-    pub fn remove_new_claude_env_row(&mut self, row_id: u64) {
+    pub fn remove_new_instance_env_row(&mut self, row_id: u64) {
         self.settings
-            .new_claude_draft
+            .new_instance_draft
             .env_rows
             .retain(|r| r.id != row_id);
     }
 
-    pub fn toggle_new_claude_env_secret(&mut self, row_id: u64) {
+    pub fn toggle_new_instance_env_secret(&mut self, row_id: u64) {
         if let Some(row) = self
             .settings
-            .new_claude_draft
+            .new_instance_draft
             .env_rows
             .iter_mut()
             .find(|r| r.id == row_id)
@@ -7329,41 +7492,96 @@ impl DesktopState {
         }
     }
 
-    pub fn save_new_claude_instance(&mut self) {
+    pub fn save_new_agent_instance(&mut self) {
+        let provider = self.settings.new_instance_draft.provider;
         let display_name = self
             .settings
-            .new_claude_draft
+            .new_instance_draft
             .display_name_edit
             .text
             .trim()
             .to_owned();
         if display_name.is_empty() {
-            self.settings.new_claude_draft.error =
-                Some("请填写实例显示名称（如 Claude · GLM）".into());
+            self.settings.new_instance_draft.error = Some(format!(
+                "请填写实例显示名称（如 {} · 工作）",
+                provider.short_name()
+            ));
             return;
         }
+        let raw_id = self
+            .settings
+            .new_instance_draft
+            .instance_id_edit
+            .text
+            .trim()
+            .to_ascii_lowercase();
+        let instance_id = if raw_id.is_empty() {
+            let derived = derive_skill_slug(&display_name);
+            let candidate = if derived.is_empty() {
+                self.suggest_next_instance_identity(provider).0
+            } else if derived.starts_with(provider.slug_prefix()) {
+                derived
+            } else {
+                format!("{}-{derived}", provider.slug_prefix())
+            };
+            if self
+                .settings
+                .agents
+                .iter()
+                .any(|a| a.id.eq_ignore_ascii_case(&candidate))
+            {
+                self.suggest_next_instance_identity(provider).0
+            } else {
+                candidate
+            }
+        } else {
+            if !is_valid_instance_slug(&raw_id) {
+                self.settings.new_instance_draft.error = Some(
+                    "实例 ID 仅支持小写英文字母、数字、连字符（-）与下划线（_），且需以字母或数字开头"
+                        .into(),
+                );
+                return;
+            }
+            if self
+                .settings
+                .agents
+                .iter()
+                .any(|a| a.id.eq_ignore_ascii_case(&raw_id))
+            {
+                self.settings.new_instance_draft.error =
+                    Some(format!("实例 ID「{raw_id}」已存在，请更换其他 ID"));
+                return;
+            }
+            raw_id
+        };
+
         let binary_path = self
             .settings
-            .new_claude_draft
+            .new_instance_draft
             .binary_path_edit
             .text
             .trim()
             .to_owned();
         let config_dir = self
             .settings
-            .new_claude_draft
+            .new_instance_draft
             .config_dir_edit
             .text
             .trim()
             .to_owned();
-        let args = split_cli_args(&self.settings.new_claude_draft.args_edit.text);
-        let accent_color = self.settings.new_claude_draft.accent_color.clone();
-        let account_binding = self.settings.new_claude_draft.account_binding.clone();
+        let args = split_cli_args(&self.settings.new_instance_draft.args_edit.text);
+        let accent_color = self.settings.new_instance_draft.accent_color.clone();
+        let account_family = provider.account_family();
+        let account_binding = if account_family.is_some() {
+            self.settings.new_instance_draft.account_binding.clone()
+        } else {
+            AgentAccountBinding::FollowActive {}
+        };
 
         let mut env_map = BTreeMap::new();
         let mut secret_env_map = serde_json::Map::new();
         let mut secret_keys = Vec::new();
-        for row in &self.settings.new_claude_draft.env_rows {
+        for row in &self.settings.new_instance_draft.env_rows {
             let k = row.key_edit.text.trim();
             if k.is_empty() {
                 continue;
@@ -7378,75 +7596,75 @@ impl DesktopState {
                 env_map.insert(k.to_owned(), v.to_owned());
             }
         }
-        self.settings.new_claude_draft.error = None;
+        self.settings.new_instance_draft.error = None;
 
         if !self.live_mode {
-            let slug = derive_skill_slug(&display_name);
-            let id = format!(
-                "claude-{}",
-                if slug.is_empty() {
-                    format!("{}", self.settings.agents.len() + 1)
-                } else {
-                    slug
-                }
-            );
-            let auth_summary =
-                self.describe_account_binding_summary(AccountFamily::Claude, &account_binding);
+            let template = self
+                .settings
+                .agents
+                .iter()
+                .find(|a| MultiInstanceProvider::from_agent(a) == Some(provider))
+                .cloned();
+            let auth_summary = account_family
+                .and_then(|fam| self.describe_account_binding_summary(fam, &account_binding))
+                .or_else(|| {
+                    if config_dir.is_empty() {
+                        Some("就绪".into())
+                    } else {
+                        Some(format!("独立目录 · {config_dir}"))
+                    }
+                });
+            let models = template
+                .as_ref()
+                .map(|t| {
+                    t.models
+                        .iter()
+                        .filter(|m| !m.is_custom)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| sample_fallback_models_for_provider(provider));
+            let default_model_id = template
+                .as_ref()
+                .and_then(|t| t.default_model_id.clone())
+                .or_else(|| models.first().map(|m| m.id.clone()));
+            let resolved_bin = if !binary_path.is_empty() {
+                Some(binary_path.clone())
+            } else {
+                template
+                    .as_ref()
+                    .and_then(|t| t.resolved_binary_path.clone())
+                    .or_else(|| Some(format!("/usr/local/bin/{}", provider.slug_prefix())))
+            };
+            let version = template.as_ref().and_then(|t| t.version.clone());
+
             let item = AgentConfigItem {
-                id: id.clone(),
-                agent_id: "claude".into(),
+                id: instance_id.clone(),
+                agent_id: provider.agent_id().into(),
                 name: display_name.clone(),
                 installed: true,
                 enabled: true,
                 origin: Some(AgentInstanceOrigin::Custom),
-                version: Some("2.1.76".into()),
+                version,
                 status_message: Some("就绪".into()),
                 auth_summary,
                 accent_color,
-                preset_id: None,
+                preset_id: provider.preset_id().map(str::to_owned),
                 registry_id: None,
                 registry_version: None,
                 custom_models: Vec::new(),
                 hidden_models: Vec::new(),
                 customized: true,
-                account_family: Some(AccountFamily::Claude),
+                account_family,
                 account_binding,
-                resolved_binary_path: Some("/usr/local/bin/claude".into()),
+                resolved_binary_path: resolved_bin.clone(),
                 has_api_key: false,
                 install_hint: None,
                 binary_path: binary_path.clone(),
-                config_dir: if config_dir.is_empty() {
-                    "~/.claude".into()
-                } else {
-                    config_dir.clone()
-                },
-                default_model_id: Some("claude-sonnet-4-5".into()),
-                models: vec![
-                    AgentModelItem {
-                        id: "claude-sonnet-4-5".into(),
-                        display_name: "Claude Sonnet 4.5".into(),
-                        is_default: true,
-                        enabled: true,
-                        is_custom: false,
-                        context_window: Some(200),
-                        efforts: crate::state::sample_effort_options(&[
-                            "low", "medium", "high", "xhigh", "max",
-                        ]),
-                        default_effort: Some("high".into()),
-                    },
-                    AgentModelItem {
-                        id: "claude-opus-4-1".into(),
-                        display_name: "Claude Opus 4.1".into(),
-                        is_default: false,
-                        enabled: true,
-                        is_custom: false,
-                        context_window: Some(200),
-                        efforts: crate::state::sample_effort_options(&[
-                            "low", "medium", "high", "xhigh", "max",
-                        ]),
-                        default_effort: Some("high".into()),
-                    },
-                ],
+                config_dir: config_dir.clone(),
+                default_model_id,
+                models,
                 config_summary: Some(AgentConfigSummary {
                     command: (!binary_path.is_empty()).then_some(binary_path),
                     args,
@@ -7456,13 +7674,13 @@ impl DesktopState {
                     has_api_key: false,
                     auth_method_id: None,
                     live_only: false,
-                    resolved_binary_path: Some("/usr/local/bin/claude".into()),
+                    resolved_binary_path: resolved_bin,
                 }),
             };
             self.settings.agents.push(item);
-            self.settings.new_claude_draft = NewClaudeInstanceDraft::default();
-            self.sync_sample_agent_to_store(&id);
-            self.select_agent_pane(AgentPaneSelection::Agent(id));
+            self.settings.new_instance_draft = NewInstanceDraft::default();
+            self.sync_sample_agent_to_store(&instance_id);
+            self.select_agent_pane(AgentPaneSelection::Agent(instance_id));
             self.show_toast(format!("已创建实例「{display_name}」"));
             return;
         }
@@ -7470,7 +7688,12 @@ impl DesktopState {
         let mut cfg = serde_json::Map::new();
         cfg.insert("displayName".into(), serde_json::json!(display_name));
         cfg.insert("enabled".into(), serde_json::json!(true));
-        cfg.insert("accountBinding".into(), serde_json::json!(account_binding));
+        if let Some(preset_id) = provider.preset_id() {
+            cfg.insert("presetId".into(), serde_json::json!(preset_id));
+        }
+        if account_family.is_some() {
+            cfg.insert("accountBinding".into(), serde_json::json!(account_binding));
+        }
         if let Some(color) = accent_color {
             cfg.insert("accentColor".into(), serde_json::json!(color));
         }
@@ -7492,12 +7715,12 @@ impl DesktopState {
                 serde_json::Value::Object(secret_env_map),
             );
         }
-        self.settings.new_claude_draft = NewClaudeInstanceDraft::default();
+        self.settings.new_instance_draft = NewInstanceDraft::default();
         let host_id = self.settings_target_host_id();
         self.send_bridge(BridgeCommand::AgentConfigure {
             host_id,
-            instance_id: None,
-            agent_id: "claude".into(),
+            instance_id: Some(instance_id),
+            agent_id: provider.agent_id().into(),
             display_name: Some(display_name),
             config: serde_json::Value::Object(cfg),
             silent: false,
@@ -8218,6 +8441,118 @@ pub fn effort_short_label<'a>(value: &'a str, fallback: &'a str) -> &'a str {
                 value
             }
         }
+    }
+}
+
+fn is_valid_instance_slug(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+}
+
+fn sample_fallback_models_for_provider(provider: MultiInstanceProvider) -> Vec<AgentModelItem> {
+    match provider {
+        MultiInstanceProvider::Claude => vec![
+            AgentModelItem {
+                id: "claude-sonnet-4-5".into(),
+                display_name: "Claude Sonnet 4.5".into(),
+                is_default: true,
+                enabled: true,
+                is_custom: false,
+                context_window: Some(200),
+                efforts: crate::state::sample_effort_options(&[
+                    "low", "medium", "high", "xhigh", "max",
+                ]),
+                default_effort: Some("high".into()),
+            },
+            AgentModelItem {
+                id: "claude-opus-4-1".into(),
+                display_name: "Claude Opus 4.1".into(),
+                is_default: false,
+                enabled: true,
+                is_custom: false,
+                context_window: Some(200),
+                efforts: crate::state::sample_effort_options(&[
+                    "low", "medium", "high", "xhigh", "max",
+                ]),
+                default_effort: Some("high".into()),
+            },
+        ],
+        MultiInstanceProvider::Antigravity => vec![
+            AgentModelItem {
+                id: "gemini-3.1-pro".into(),
+                display_name: "Gemini 3.1 Pro".into(),
+                is_default: true,
+                enabled: true,
+                is_custom: false,
+                context_window: Some(1000),
+                efforts: crate::state::sample_effort_options(&["low", "medium", "high"]),
+                default_effort: Some("high".into()),
+            },
+            AgentModelItem {
+                id: "claude-sonnet-4.6".into(),
+                display_name: "Claude Sonnet 4.6".into(),
+                is_default: false,
+                enabled: true,
+                is_custom: false,
+                context_window: Some(200),
+                efforts: crate::state::sample_effort_options(&["low", "medium", "high"]),
+                default_effort: Some("medium".into()),
+            },
+        ],
+        MultiInstanceProvider::OpenCode => vec![
+            AgentModelItem {
+                id: "deepseek/deepseek-v4-pro".into(),
+                display_name: "DeepSeek V4 Pro".into(),
+                is_default: true,
+                enabled: true,
+                is_custom: false,
+                context_window: Some(256),
+                efforts: crate::state::sample_effort_options(&["none", "low", "high", "max"]),
+                default_effort: Some("high".into()),
+            },
+            AgentModelItem {
+                id: "opencode/big-pickle".into(),
+                display_name: "Big Pickle".into(),
+                is_default: false,
+                enabled: true,
+                is_custom: false,
+                context_window: Some(128),
+                efforts: Vec::new(),
+                default_effort: None,
+            },
+        ],
+        MultiInstanceProvider::Codex => vec![
+            AgentModelItem {
+                id: "gpt-5.4".into(),
+                display_name: "GPT-5.4".into(),
+                is_default: true,
+                enabled: true,
+                is_custom: false,
+                context_window: Some(256),
+                efforts: crate::state::sample_effort_options(&[
+                    "none", "minimal", "low", "medium", "high", "xhigh",
+                ]),
+                default_effort: Some("medium".into()),
+            },
+            AgentModelItem {
+                id: "gpt-5.4-mini".into(),
+                display_name: "GPT-5.4 Mini".into(),
+                is_default: false,
+                enabled: true,
+                is_custom: false,
+                context_window: Some(256),
+                efforts: crate::state::sample_effort_options(&[
+                    "none", "minimal", "low", "medium", "high",
+                ]),
+                default_effort: Some("medium".into()),
+            },
+        ],
     }
 }
 

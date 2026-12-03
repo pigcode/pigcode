@@ -1,9 +1,9 @@
 //! Unified thin-stroke monochrome SVG icons and official Agent brand marks for Pigcode desktop
 //! (zero emoji icons, zero square backing tiles behind brand icons).
 
-use rune::{Color, El, Icon, icon};
+use rune::{Color, El, Icon, TextStyle, el, icon, text};
 
-use crate::ui::theme::{PigcodeTheme, hex_rgb};
+use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 
 /// File summary / link: open externally (`SquareArrowOutUpRight`)
 pub static EXTERNAL_LINK: Icon = Icon {
@@ -626,4 +626,175 @@ pub fn agent_brand_icon(
     } else {
         icon(&BOT, size).color(t.text_primary)
     }
+}
+
+/// Canonical protocol-free base brand name used for stripping redundant prefixes when deriving
+/// compact T3-style corner badge initials.
+#[must_use]
+pub const fn brand_base_name(brand: Option<AgentBrand>) -> &'static str {
+    match brand {
+        Some(AgentBrand::Claude) => "Claude Code",
+        Some(AgentBrand::Codex) => "Codex",
+        Some(AgentBrand::Antigravity) => "Antigravity",
+        Some(AgentBrand::Gemini) => "Gemini CLI",
+        Some(AgentBrand::OpenCode) => "OpenCode",
+        Some(AgentBrand::Cursor) => "Cursor",
+        Some(AgentBrand::Grok) => "Grok",
+        Some(AgentBrand::Pi) => "Pi",
+        Some(AgentBrand::Fx) => "Fx",
+        Some(AgentBrand::Kiro) => "Kiro",
+        None => "",
+    }
+}
+
+/// Derives a crisp 1-character corner badge initial for a multi-instance Agent by stripping its
+/// leading brand prefix and separators (`·`, `-`, `/`, `:`, spaces), e.g.:
+/// - `"Claude · GLM"` -> `"G"`
+/// - `"Claude Work"` -> `"W"`
+/// - `"OpenCode · 公司"` -> `"公"`
+/// - `"Antigravity · 个人"` -> `"个"`
+/// - `"Codex 2"` -> `"2"`
+#[must_use]
+pub fn instance_badge_initials(display_name: &str, brand_base: &str) -> String {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        return "?".into();
+    }
+
+    fn strip_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+        let p = prefix.trim();
+        if p.is_empty() {
+            return None;
+        }
+        let s_chars: Vec<(usize, char)> = s.char_indices().collect();
+        let p_chars: Vec<char> = p.chars().collect();
+        if s_chars.len() < p_chars.len() {
+            return None;
+        }
+        for (idx, pc) in p_chars.iter().enumerate() {
+            let sc = s_chars[idx].1;
+            if !sc.to_lowercase().eq(pc.to_lowercase()) {
+                return None;
+            }
+        }
+        let next_byte = if p_chars.len() < s_chars.len() {
+            s_chars[p_chars.len()].0
+        } else {
+            s.len()
+        };
+        Some(&s[next_byte..])
+    }
+
+    let mut remainder = trimmed;
+    let base_trimmed = brand_base.trim();
+    let first_word = base_trimmed.split_whitespace().next().unwrap_or("");
+    for candidate in [base_trimmed, first_word] {
+        if !candidate.is_empty()
+            && let Some(rest) = strip_ci_prefix(trimmed, candidate)
+        {
+            remainder = rest;
+            break;
+        }
+    }
+
+    let cleaned = remainder.trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '·' | '•' | '-' | '—' | '–' | '/' | ':' | '：' | '_' | '(' | ')'
+            )
+    });
+    let pick_from = if cleaned.is_empty() { trimmed } else { cleaned };
+    let ch = pick_from
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .or_else(|| pick_from.chars().find(|c| !c.is_whitespace()))
+        .unwrap_or('?');
+    ch.to_uppercase().collect()
+}
+
+/// Returns whether an Agent instance icon should display the T3-style corner accent & initials
+/// badge (`same_brand_count > 1 || accent_color.is_some()`).
+#[must_use]
+pub fn should_show_instance_badge(same_brand_count: usize, accent_color: Option<&str>) -> bool {
+    same_brand_count > 1 || accent_color.is_some_and(|c| !c.trim().is_empty())
+}
+
+/// Renders an Agent instance icon with an optional T3 Code-style bottom-right corner accent &
+/// initials badge when multiple instances share a brand or an explicit accent color is set.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn agent_instance_icon(
+    agent_id: &str,
+    instance_id: Option<&str>,
+    display_name: &str,
+    accent_color: Option<&str>,
+    show_badge: bool,
+    size: f32,
+    cutout_bg: Color,
+    t: &PigcodeTheme,
+) -> El {
+    let base = agent_brand_icon(agent_id, instance_id, display_name, size, t);
+    if !show_badge {
+        return base;
+    }
+
+    let brand = detect_agent_brand(agent_id, instance_id, display_name);
+    let initial = instance_badge_initials(display_name, brand_base_name(brand));
+
+    let (badge_fill, badge_fg) = accent_color
+        .and_then(parse_hex_rgb)
+        .map(|(r, g, b)| {
+            let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+            let fg = if luma > 175.0 {
+                hex_rgb(0x11, 0x11, 0x11)
+            } else {
+                Color::WHITE
+            };
+            (hex_rgb(r, g, b), fg)
+        })
+        .unwrap_or_else(|| {
+            let neutral = if t.dark {
+                hex_rgb(0x3D, 0x42, 0x4E)
+            } else {
+                hex_rgb(0xE3, 0xE6, 0xEC)
+            };
+            (neutral, t.text_primary)
+        });
+
+    let badge_d = (size * 0.62).clamp(10.0, 14.0);
+    let font_sz = (badge_d * 0.60).clamp(6.5, 8.5);
+    let badge_style = TextStyle::new(font_sz, 650.0)
+        .family(t.ty_small.family)
+        .lh(font_sz);
+
+    let badge = el()
+        .size(badge_d, badge_d)
+        .radius(badge_d * 0.5)
+        .center()
+        .fill(badge_fill)
+        .border(1.5, cutout_bg)
+        .pin(None, None, Some(-2.5), Some(-2.5))
+        .a11y_hidden()
+        .child(text(initial).font(badge_style).color(badge_fg));
+
+    el().size(size, size).center().child(base).child(badge)
+}
+
+/// Counts how many instances in an iterator belong to the same recognized brand (or same driver
+/// `agent_id` when unrecognized) as `(target_agent_id, target_instance_id, target_name)`.
+#[must_use]
+pub fn count_same_brand<'a>(
+    target_agent_id: &str,
+    target_instance_id: Option<&str>,
+    target_name: &str,
+    all: impl IntoIterator<Item = (&'a str, Option<&'a str>, &'a str)>,
+) -> usize {
+    let target_brand = detect_agent_brand(target_agent_id, target_instance_id, target_name);
+    all.into_iter()
+        .filter(|(aid, iid, name)| match target_brand {
+            Some(b) => detect_agent_brand(aid, *iid, name) == Some(b),
+            None => aid.eq_ignore_ascii_case(target_agent_id),
+        })
+        .count()
 }

@@ -51,10 +51,21 @@ pub fn build_composer_agent_selector(
         ),
     };
 
-    let selected_accent = selected_agent
-        .and_then(|inst| inst.accent_color.as_deref())
-        .and_then(parse_hex_rgb)
-        .map(|(r, g, b)| hex_rgb(r, g, b));
+    let enabled_options = state.enabled_composer_agent_options();
+    let selected_accent_hex = selected_agent.and_then(|inst| inst.accent_color.as_deref());
+    let chip_same_brand = icons::count_same_brand(
+        chip_agent_id,
+        chip_instance_id,
+        chip_agent_name,
+        enabled_options.iter().map(|a| {
+            (
+                a.agent_id.as_str(),
+                Some(a.id.as_str()),
+                a.display_name.as_str(),
+            )
+        }),
+    );
+    let chip_show_badge = icons::should_show_instance_badge(chip_same_brand, selected_accent_hex);
     let selected_account_label =
         selected_agent.and_then(|inst| state.resolve_effective_account_label(inst));
 
@@ -94,22 +105,16 @@ pub fn build_composer_agent_selector(
                 tx.focus_when_shown("model-picker-search-input", false);
             }
         })
-        .child(icons::agent_brand_icon(
+        .child(icons::agent_instance_icon(
             chip_agent_id,
             chip_instance_id,
             chip_agent_name,
-            14.5,
+            selected_accent_hex,
+            chip_show_badge,
+            15.0,
+            if open { t.selected } else { t.content_bg },
             t,
         ));
-    if let Some(ac) = selected_accent {
-        chip = chip.child(
-            el().key("composer-agent-accent-dot")
-                .size(6.0, 6.0)
-                .radius(3.0)
-                .fill(ac)
-                .a11y_hidden(),
-        );
-    }
     chip = chip.child(
         text(state.selected_agent_label.clone())
             .font(t.ty_caption)
@@ -227,14 +232,35 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         let selected = active_tab == inst.id;
         let is_current = state.selected_instance_id.as_deref() == Some(inst.id.as_str());
         let tab_id = inst.id.clone();
-        let accent_dot = inst
-            .accent_color
-            .as_deref()
-            .and_then(parse_hex_rgb)
-            .map(|(r, g, b)| hex_rgb(r, g, b));
+        let same_brand_count = icons::count_same_brand(
+            &inst.agent_id,
+            Some(&inst.id),
+            &inst.display_name,
+            options.iter().map(|a| {
+                (
+                    a.agent_id.as_str(),
+                    Some(a.id.as_str()),
+                    a.display_name.as_str(),
+                )
+            }),
+        );
+        let show_badge =
+            icons::should_show_instance_badge(same_brand_count, inst.accent_color.as_deref());
+        let cutout_bg = if selected { t.selected } else { t.field_bg };
 
-        let mut brand_el =
-            icons::agent_brand_icon(&inst.agent_id, Some(&inst.id), &inst.display_name, 19.0, t);
+        let mut brand_el = icons::agent_instance_icon(
+            &inst.agent_id,
+            Some(&inst.id),
+            &inst.display_name,
+            inst.accent_color.as_deref(),
+            show_badge,
+            19.0,
+            cutout_bg,
+            t,
+        );
+        if show_badge {
+            brand_el = brand_el.key(format!("model-rail-accent-{}", inst.id));
+        }
         if !inst.available {
             brand_el = brand_el.opacity(0.48);
         }
@@ -243,7 +269,8 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             .key(format!("model-rail-agent-{}", inst.id))
             .role("tab")
             .label(inst.display_name.clone())
-            .size(32.0, 32.0)
+            .help(inst.display_name.clone())
+            .size(34.0, 34.0)
             .radius(8.0)
             .center()
             .cursor(t.interactive_cursor())
@@ -258,32 +285,20 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             })
             .child(brand_el);
 
-        if let Some(ac) = accent_dot {
-            tab_btn = tab_btn.child(
-                el().key(format!("model-rail-accent-{}", inst.id))
-                    .size(7.0, 7.0)
-                    .radius(3.5)
-                    .fill(ac)
-                    .border(1.5, if selected { t.selected } else { t.field_bg })
-                    .pin(Some(2.0), Some(2.0), None, None)
-                    .a11y_hidden(),
-            );
-        }
-
         if is_current {
             tab_btn = tab_btn.child(
-                el().size(7.0, 7.0)
-                    .radius(3.5)
+                el().size(6.5, 6.5)
+                    .radius(3.25)
                     .fill(t.success)
-                    .border(1.5, if selected { t.selected } else { t.field_bg })
-                    .pin(None, None, Some(3.0), Some(3.0))
+                    .border(1.5, cutout_bg)
+                    .pin(Some(2.0), Some(2.0), None, None)
                     .a11y_hidden(),
             );
         }
         if !selected {
             tab_btn = tab_btn.hover(t.hover).press(t.selected);
         }
-        rail = rail.child(tab_btn);
+        rail = rail.child(instant_interactive(tab_btn));
     }
 
     // --- Right pane: Search header + scrollable Model rows ---
@@ -518,11 +533,33 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 });
 
             if active_tab == FAVORITES_TAB {
-                row_el = row_el.child(icons::agent_brand_icon(
+                let fav_inst = options.iter().find(|a| a.id == item.instance_id);
+                let fav_accent = fav_inst.and_then(|a| a.accent_color.as_deref());
+                let fav_same = icons::count_same_brand(
                     &item.agent_id,
                     Some(&item.instance_id),
                     &item.instance_name,
-                    15.0,
+                    options.iter().map(|a| {
+                        (
+                            a.agent_id.as_str(),
+                            Some(a.id.as_str()),
+                            a.display_name.as_str(),
+                        )
+                    }),
+                );
+                let fav_badge = icons::should_show_instance_badge(fav_same, fav_accent);
+                row_el = row_el.child(icons::agent_instance_icon(
+                    &item.agent_id,
+                    Some(&item.instance_id),
+                    &item.instance_name,
+                    fav_accent,
+                    fav_badge,
+                    16.0,
+                    if is_current {
+                        t.selected
+                    } else {
+                        t.elevated_bg
+                    },
                     t,
                 ));
             }

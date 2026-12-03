@@ -2377,12 +2377,70 @@ fn scene_rfc06_agents_add_light(s: &mut DesktopState) {
         entry.local_cli_detected = true;
     }
     s.select_agent_pane(crate::state::AgentPaneSelection::AddAgent);
-    s.settings.add_agent_tab = crate::state::AddAgentTab::RecommendedAndRegistry;
+    s.settings.add_agent_tab = crate::state::AddAgentTab::OfficialRegistry;
 }
 
 fn scene_rfc06_agents_add_dark(s: &mut DesktopState) {
     scene_rfc06_agents_add_light(s);
     s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_t3mi_agents_list_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Agents);
+    s.select_agent_pane(crate::state::AgentPaneSelection::Agent(
+        "opencode-company".into(),
+    ));
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_t3mi_agents_list_dark(s: &mut DesktopState) {
+    scene_t3mi_agents_list_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_t3mi_add_instance_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Agents);
+    s.start_multi_instance_from_agent("opencode");
+    s.settings
+        .new_instance_draft
+        .display_name_edit
+        .replace_text("OpenCode · 个人");
+    s.settings
+        .new_instance_draft
+        .instance_id_edit
+        .replace_text("opencode-personal");
+    s.settings
+        .new_instance_draft
+        .config_dir_edit
+        .replace_text("~/.opencode-personal");
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_t3mi_add_instance_dark(s: &mut DesktopState) {
+    scene_t3mi_add_instance_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_t3mi_model_picker_opencode_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.select_composer_agent_keep_open("opencode", Some("deepseek/deepseek-v4-pro".into()));
+    s.agent_picker_open = true;
+    s.model_picker_tab = "opencode".into();
+    s.model_picker_permission_open = false;
+    s.selected_effort = Some("high".into());
+}
+
+fn scene_t3mi_model_picker_opencode_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    s.select_composer_agent_keep_open("opencode", Some("deepseek/deepseek-v4-pro".into()));
+    s.agent_picker_open = true;
+    s.model_picker_tab = "opencode".into();
+    s.model_picker_permission_open = false;
+    s.selected_effort = Some("high".into());
 }
 
 fn scene_rfc06_model_picker_accounts_light(s: &mut DesktopState) {
@@ -2609,6 +2667,18 @@ fn main() {
         (
             "effort-agents-antigravity-dark",
             scene_effort_agents_antigravity_dark,
+        ),
+        ("t3mi-agents-list-light", scene_t3mi_agents_list_light),
+        ("t3mi-agents-list-dark", scene_t3mi_agents_list_dark),
+        ("t3mi-add-instance-light", scene_t3mi_add_instance_light),
+        ("t3mi-add-instance-dark", scene_t3mi_add_instance_dark),
+        (
+            "t3mi-model-picker-opencode-light",
+            scene_t3mi_model_picker_opencode_light,
+        ),
+        (
+            "t3mi-model-picker-opencode-dark",
+            scene_t3mi_model_picker_opencode_dark,
         ),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
@@ -10670,6 +10740,11 @@ new file mode 100644
             s.select_agent_pane(crate::state::AgentPaneSelection::AddAgent);
         });
         rt.frame(0.1);
+        assert!(rt.find("new-instance-form").is_some());
+        rt.update(|s, _| {
+            s.settings.add_agent_tab = crate::state::AddAgentTab::OfficialRegistry;
+        });
+        rt.frame(0.1);
         assert!(rt.find("settings-acp-registry-group").is_some());
 
         rt.update(|s, _| {
@@ -11683,7 +11758,7 @@ new file mode 100644
     #[test]
     fn rfc06_settings_master_detail_accounts_models_and_picker_sync_headless() {
         use crate::host_bridge::open_external_https_url;
-        use crate::state::{AddAgentTab, AgentPaneSelection, NewInstanceKind};
+        use crate::state::{AddAgentTab, AgentPaneSelection, MultiInstanceProvider};
         use pigcode_protocol::{AccountFamily, AgentAccountBinding};
 
         // 1. Live boot starts completely clean (zero fake accounts/agents/registry/probes) and
@@ -11891,10 +11966,10 @@ new file mode 100644
 
         // Empty model list exposes quiet `探测并获取模型` CTA.
         rt.update(|s, _| {
-            if let Some(g) = s.settings.agents.iter_mut().find(|a| a.id == "gemini-cli") {
-                g.models.clear();
+            if let Some(c) = s.settings.agents.iter_mut().find(|a| a.id == "codex") {
+                c.models.clear();
             }
-            s.select_agent_pane(AgentPaneSelection::Agent("gemini-cli".into()));
+            s.select_agent_pane(AgentPaneSelection::Agent("codex".into()));
         });
         rt.frame(0.445);
         assert!(rt.find("agent-models-probe-empty").is_some());
@@ -11910,7 +11985,7 @@ new file mode 100644
             "command palette must include OpenAccounts action"
         );
 
-        // 5. Model Picker sync: accent dot, bound account label, hidden model excluded, favorites synced.
+        // 5. Model Picker sync: accent badge, bound account label, hidden model excluded, favorites synced.
         rt.update(|s, _| {
             s.nav = crate::state::PrimaryNav::Home;
             s.agent_picker_open = true;
@@ -11933,25 +12008,23 @@ new file mode 100644
             "disabled Agent instance must be excluded from Model Picker"
         );
 
-        // 6. `+ 添加 Agent`: Recommended + Registry + New Claude Instance form.
+        // 6. `+ 添加 Agent`: Official Registry + T3 New Multi-Instance form.
         rt.update(|s, _| {
             s.open_settings(SettingsSection::Agents);
             s.select_agent_pane(AgentPaneSelection::AddAgent);
-            s.settings.add_agent_tab = AddAgentTab::RecommendedAndRegistry;
+            s.settings.add_agent_tab = AddAgentTab::OfficialRegistry;
         });
         rt.frame(0.55);
-        assert!(rt.find("add-agent-recommended-group").is_some());
-        assert!(rt.find("recommended-agent-antigravity").is_some());
         assert!(rt.find("settings-acp-registry-group").is_some());
 
         rt.update(|s, _| {
-            s.settings.add_agent_tab = AddAgentTab::NewOrCustom;
-            s.settings.new_instance_kind = NewInstanceKind::ClaudeInstance;
+            s.settings.add_agent_tab = AddAgentTab::NewInstance;
+            s.select_new_instance_provider(MultiInstanceProvider::Claude);
             s.settings
-                .new_claude_draft
+                .new_instance_draft
                 .display_name_edit
                 .replace_text("Claude · Team");
-            s.save_new_claude_instance();
+            s.save_new_agent_instance();
         });
         rt.frame(0.6);
         assert!(
@@ -12080,15 +12153,20 @@ new file mode 100644
         //    to this gateway with accentColor + customModels + hiddenModels.
         rt.update(|s, _| {
             s.select_account(AccountFamily::Claude, Some(glm_id.clone()));
+            s.select_new_instance_provider(crate::state::MultiInstanceProvider::Claude);
             s.settings
-                .new_claude_draft
+                .new_instance_draft
                 .display_name_edit
                 .replace_text("Claude Live GLM");
-            s.settings.new_claude_draft.account_binding = AgentAccountBinding::Pinned {
+            s.settings
+                .new_instance_draft
+                .instance_id_edit
+                .replace_text("claude-live-glm");
+            s.settings.new_instance_draft.account_binding = AgentAccountBinding::Pinned {
                 account_id: glm_id.clone(),
             };
-            s.settings.new_claude_draft.accent_color = Some("#2563EB".into());
-            s.save_new_claude_instance();
+            s.settings.new_instance_draft.accent_color = Some("#2563EB".into());
+            s.save_new_agent_instance();
         });
         assert!(
             poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
@@ -12657,5 +12735,198 @@ new file mode 100644
             Some("high"),
             "legacy leveled ID must extract canonical effort level"
         );
+    }
+
+    #[test]
+    fn t3mi_instance_badge_initials_and_multi_instance_creator_headless() {
+        use crate::state::{AddAgentTab, AgentPaneSelection, MultiInstanceProvider};
+        use crate::ui::icons::{instance_badge_initials, should_show_instance_badge};
+
+        // 1. Corner badge initials & show/hide predicate.
+        assert_eq!(instance_badge_initials("Claude · GLM", "Claude Code"), "G");
+        assert_eq!(instance_badge_initials("Claude Work", "Claude Code"), "W");
+        assert_eq!(instance_badge_initials("OpenCode · 公司", "OpenCode"), "公");
+        assert_eq!(
+            instance_badge_initials("Antigravity · 个人", "Antigravity"),
+            "个"
+        );
+        assert_eq!(instance_badge_initials("Codex 2", "Codex"), "2");
+
+        assert!(!should_show_instance_badge(1, None));
+        assert!(should_show_instance_badge(2, None));
+        assert!(should_show_instance_badge(1, Some("#2563EB")));
+
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected key `{key}` in desktop UI"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        // 2. Zero Gemini CLI and zero `(ACP)` suffix in sample agents and registry.
+        assert!(
+            !rt.state
+                .settings
+                .agents
+                .iter()
+                .any(|a| a.id.contains("gemini") || a.name.contains("Gemini CLI")),
+            "Gemini CLI must be removed from built-in sample agents"
+        );
+        assert!(
+            !rt.state
+                .settings
+                .agents
+                .iter()
+                .any(|a| a.name.contains("(ACP)")),
+            "built-in Agent display names must never carry (ACP) suffix"
+        );
+        assert!(
+            !rt.state
+                .settings
+                .acp_registry_entries
+                .iter()
+                .any(|e| e.name.contains("(ACP)") || e.id == "gemini-cli"),
+            "sample registry entries must not contain Gemini CLI or (ACP) suffix"
+        );
+
+        // 3. AutoDiscovered default `opencode` has `+ 多开` and NO delete button; `opencode-company`
+        //    (Custom) has both `+ 多开` and `删除`.
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Agents);
+            s.select_agent_pane(AgentPaneSelection::Agent("opencode".into()));
+        });
+        rt.frame(0.05);
+        assert!(rt.find("agent-detail-duplicate-opencode").is_some());
+        assert!(
+            rt.find("agent-delete-opencode").is_none(),
+            "AutoDiscovered default instance must not expose delete button"
+        );
+
+        rt.update(|s, _| {
+            s.select_agent_pane(AgentPaneSelection::Agent("opencode-company".into()));
+        });
+        rt.frame(0.1);
+        assert!(rt.find("agent-detail-duplicate-opencode-company").is_some());
+        assert!(
+            rt.find("agent-delete-opencode-company").is_some(),
+            "Custom multi-instance must expose delete button"
+        );
+
+        // 4. Clicking `+ 多开` on `opencode` opens `新建多开实例` pre-filled with OpenCode,
+        //    `OpenCode · 2`, `opencode-2`, and an unused accent color; creating it adds the instance.
+        rt.update(|s, _| {
+            s.select_agent_pane(AgentPaneSelection::Agent("opencode".into()));
+        });
+        rt.frame(0.12);
+        tap(&mut rt, "agent-detail-duplicate-opencode");
+        rt.frame(0.15);
+        assert_eq!(
+            rt.state.settings.agent_pane_selection,
+            AgentPaneSelection::AddAgent
+        );
+        assert_eq!(rt.state.settings.add_agent_tab, AddAgentTab::NewInstance);
+        assert_eq!(
+            rt.state.settings.new_instance_draft.provider,
+            MultiInstanceProvider::OpenCode
+        );
+        assert_eq!(
+            rt.state.settings.new_instance_draft.display_name_edit.text,
+            "OpenCode · 2"
+        );
+        assert_eq!(
+            rt.state.settings.new_instance_draft.instance_id_edit.text,
+            "opencode-2"
+        );
+        let picked_accent = rt
+            .state
+            .settings
+            .new_instance_draft
+            .accent_color
+            .clone()
+            .expect("multi-instance duplicate must pre-pick an unused accent color");
+        assert!(
+            !rt.state.settings.agents.iter().any(|a| {
+                a.accent_color
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&picked_accent))
+            }),
+            "pre-picked accent color `{picked_accent}` must not collide with existing instances"
+        );
+        assert!(rt.find("new-instance-identity-preview").is_some());
+        assert!(rt.find("new-instance-provider-claude").is_some());
+        assert!(rt.find("new-instance-provider-antigravity").is_some());
+        assert!(rt.find("new-instance-provider-opencode").is_some());
+        assert!(rt.find("new-instance-provider-codex").is_some());
+        assert!(
+            rt.find("new-instance-account-trigger").is_none(),
+            "OpenCode has no account pool and must not render account binding dropdown"
+        );
+
+        // Save the new OpenCode multi-instance via button click.
+        tap(&mut rt, "new-instance-save");
+        rt.frame(0.2);
+        assert!(
+            rt.state
+                .settings
+                .agents
+                .iter()
+                .any(|a| a.id == "opencode-2" && a.name == "OpenCode · 2"),
+            "saving new multi-instance must add `opencode-2` alongside existing OpenCode instances"
+        );
+
+        // 5. Model Picker left rail renders corner-badged multi-instances and clean singletons.
+        rt.update(|s, _| {
+            s.nav = crate::state::PrimaryNav::Home;
+            s.agent_picker_open = true;
+            s.model_picker_tab = "opencode".into();
+            s.select_composer_agent_keep_open("opencode", Some("deepseek/deepseek-v4-pro".into()));
+        });
+        rt.frame(0.25);
+        for k in [
+            "model-rail-accent-claude",
+            "model-rail-accent-claude-glm",
+            "model-rail-accent-opencode",
+            "model-rail-accent-opencode-company",
+            "model-rail-accent-opencode-2",
+        ] {
+            assert!(
+                rt.find(k).is_some(),
+                "multi-instance rail item must render corner badge key `{k}`"
+            );
+        }
+        assert!(
+            rt.find("model-rail-accent-codex").is_none(),
+            "single-instance Codex with no accent color must not show corner badge"
+        );
+        assert!(
+            rt.find("model-rail-accent-antigravity").is_none(),
+            "single-instance Antigravity with no accent color must not show corner badge"
+        );
+        for k in [
+            "model-effort-default",
+            "model-effort-none",
+            "model-effort-low",
+            "model-effort-high",
+            "model-effort-max",
+        ] {
+            assert!(
+                rt.find(k).is_some(),
+                "OpenCode deepseek/deepseek-v4-pro must render effort stop `{k}`"
+            );
+        }
+
+        // Switching to `opencode/big-pickle` hides the effort bar completely.
+        rt.update(|s, _| {
+            s.select_composer_agent_keep_open("opencode", Some("opencode/big-pickle".into()));
+        });
+        rt.frame(0.3);
+        assert!(rt.find("model-effort-control").is_none());
     }
 }

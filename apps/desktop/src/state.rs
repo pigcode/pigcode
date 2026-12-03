@@ -1015,20 +1015,152 @@ impl Default for AgentPaneSelection {
     }
 }
 
-/// Top tab inside `+ 添加 Agent` view.
+/// Top tab inside `+ 添加 Agent` view (T3 Code multi-instance creator + Registry + Custom ACP).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AddAgentTab {
     #[default]
-    RecommendedAndRegistry,
-    NewOrCustom,
+    NewInstance,
+    OfficialRegistry,
+    CustomCommand,
 }
 
-/// Sub-selector inside `+ 添加 Agent -> 新建实例 / 自定义 ACP`.
+/// First-class Agent provider types supported by the T3 multi-instance creator (`新建多开实例`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum NewInstanceKind {
+pub enum MultiInstanceProvider {
     #[default]
-    ClaudeInstance,
-    CustomAcp,
+    Claude,
+    Antigravity,
+    OpenCode,
+    Codex,
+}
+
+impl MultiInstanceProvider {
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Antigravity, Self::OpenCode, Self::Codex];
+
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
+            Self::Codex => "Codex",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
+            Self::Codex => "Codex",
+        }
+    }
+
+    #[must_use]
+    pub const fn agent_id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Antigravity | Self::OpenCode | Self::Codex => "acp",
+        }
+    }
+
+    #[must_use]
+    pub const fn preset_id(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => None,
+            Self::Antigravity => Some("antigravity-acp"),
+            Self::OpenCode => Some("opencode-acp"),
+            Self::Codex => Some("codex-acp"),
+        }
+    }
+
+    #[must_use]
+    pub const fn slug_prefix(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+            Self::OpenCode => "opencode",
+            Self::Codex => "codex",
+        }
+    }
+
+    #[must_use]
+    pub const fn brand_id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+            Self::OpenCode => "opencode",
+            Self::Codex => "codex",
+        }
+    }
+
+    #[must_use]
+    pub const fn account_family(self) -> Option<AccountFamily> {
+        match self {
+            Self::Claude => Some(AccountFamily::Claude),
+            Self::Codex => Some(AccountFamily::Codex),
+            Self::Antigravity | Self::OpenCode => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn config_dir_hint(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Claude => (
+                "CLAUDE_CONFIG_DIR",
+                "可选：独立 CLAUDE_CONFIG_DIR（留空跟随账号池配置）",
+            ),
+            Self::Codex => ("CODEX_HOME", "可选：独立 CODEX_HOME（留空跟随账号池配置）"),
+            Self::OpenCode => (
+                "OPENCODE_CONFIG_DIR",
+                "可选：独立 OPENCODE_CONFIG_DIR（隔离模型与提供商配置）",
+            ),
+            Self::Antigravity => (
+                "--gemini-dir",
+                "可选：独立 --gemini-dir 目录（隔离登录态与会话配置）",
+            ),
+        }
+    }
+
+    #[must_use]
+    pub const fn binary_placeholder(self) -> &'static str {
+        match self {
+            Self::Claude => "留空使用默认 claude",
+            Self::Antigravity => "留空使用默认 agy",
+            Self::OpenCode => "留空使用默认 opencode",
+            Self::Codex => "留空使用默认 codex-acp",
+        }
+    }
+
+    #[must_use]
+    pub fn from_agent(agent: &AgentConfigItem) -> Option<Self> {
+        if agent.agent_id.eq_ignore_ascii_case("claude") {
+            return Some(Self::Claude);
+        }
+        if let Some(pid) = agent.preset_id.as_deref() {
+            let p = pid.to_ascii_lowercase();
+            if p.contains("antigravity") || p.contains("agy") {
+                return Some(Self::Antigravity);
+            }
+            if p.contains("opencode") {
+                return Some(Self::OpenCode);
+            }
+            if p.contains("codex") {
+                return Some(Self::Codex);
+            }
+            if p.contains("claude") {
+                return Some(Self::Claude);
+            }
+        }
+        match crate::ui::icons::detect_agent_brand(&agent.agent_id, Some(&agent.id), &agent.name) {
+            Some(crate::ui::icons::AgentBrand::Claude) => Some(Self::Claude),
+            Some(crate::ui::icons::AgentBrand::Antigravity) => Some(Self::Antigravity),
+            Some(crate::ui::icons::AgentBrand::OpenCode) => Some(Self::OpenCode),
+            Some(crate::ui::icons::AgentBrand::Codex) => Some(Self::Codex),
+            _ => None,
+        }
+    }
 }
 
 /// Inline `cc-switch`-inspired API Gateway editor draft inside an Account Pool view.
@@ -1143,9 +1275,11 @@ impl Default for AgentDetailDraft {
     }
 }
 
-/// Draft form for creating a new multi-instance Claude Code profile in `+ 添加 Agent`.
-pub struct NewClaudeInstanceDraft {
+/// Draft form for creating a new T3-style multi-instance Agent profile in `+ 添加 Agent`.
+pub struct NewInstanceDraft {
+    pub provider: MultiInstanceProvider,
     pub display_name_edit: TextEdit,
+    pub instance_id_edit: TextEdit,
     pub account_binding: AgentAccountBinding,
     pub account_menu_open: bool,
     pub accent_color: Option<String>,
@@ -1157,13 +1291,25 @@ pub struct NewClaudeInstanceDraft {
     pub error: Option<String>,
 }
 
-impl Default for NewClaudeInstanceDraft {
+impl NewInstanceDraft {
+    #[must_use]
+    pub fn for_provider(provider: MultiInstanceProvider) -> Self {
+        Self {
+            provider,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for NewInstanceDraft {
     fn default() -> Self {
         Self {
+            provider: MultiInstanceProvider::Claude,
             display_name_edit: TextEdit::new(""),
+            instance_id_edit: TextEdit::new(""),
             account_binding: AgentAccountBinding::FollowActive {},
             account_menu_open: false,
-            accent_color: Some("#2563EB".into()),
+            accent_color: None,
             binary_path_edit: TextEdit::new(""),
             config_dir_edit: TextEdit::new(""),
             args_edit: TextEdit::new(""),
@@ -1477,8 +1623,7 @@ pub struct SettingsState {
     pub agent_detail: AgentDetailDraft,
     pub agent_binding_menu_open: bool,
     pub add_agent_tab: AddAgentTab,
-    pub new_instance_kind: NewInstanceKind,
-    pub new_claude_draft: NewClaudeInstanceDraft,
+    pub new_instance_draft: NewInstanceDraft,
     pub pending_select_agent_id: Option<String>,
     pub pending_probe_agent_id: Option<String>,
     pub pending_confirm_delete_agent_id: Option<String>,
@@ -1579,7 +1724,7 @@ impl SettingsState {
         let sample_registry = vec![
             AcpRegistryEntry {
                 id: "codex-acp".into(),
-                name: "Codex CLI (ACP)".into(),
+                name: "Codex".into(),
                 version: "0.9.4".into(),
                 description: "OpenAI Codex 官方 ACP 协议适配，支持多模态与会话恢复".into(),
                 repository: Some("https://github.com/zed-industries/codex-acp".into()),
@@ -1592,7 +1737,7 @@ impl SettingsState {
             },
             AcpRegistryEntry {
                 id: "claude-agent-acp".into(),
-                name: "Claude Agent (ACP)".into(),
+                name: "Claude Code".into(),
                 version: "0.14.2".into(),
                 description: "Anthropic Claude Code 官方 ACP 适配器，支持 HTTP MCP 与工具审批"
                     .into(),
@@ -1605,11 +1750,11 @@ impl SettingsState {
                 local_cli_detected: false,
             },
             AcpRegistryEntry {
-                id: "gemini-cli".into(),
-                name: "Gemini CLI (ACP)".into(),
-                version: "0.22.0".into(),
-                description: "Google Gemini CLI 原生 ACP 模式，支持大上下文代码库分析".into(),
-                repository: Some("https://github.com/google-gemini/gemini-cli".into()),
+                id: "kiro-cli".into(),
+                name: "Kiro".into(),
+                version: "0.8.0".into(),
+                description: "规范驱动开发 Agent，支持 ACP 协议接入与项目上下文检索".into(),
+                repository: Some("https://github.com/kirodotdev/kiro-cli".into()),
                 homepage: None,
                 distribution_kind: AcpDistributionKind::Npx,
                 installed_instance_id: None,
@@ -1619,7 +1764,7 @@ impl SettingsState {
             },
             AcpRegistryEntry {
                 id: "goose-acp".into(),
-                name: "Goose (ACP)".into(),
+                name: "Goose".into(),
                 version: "1.3.0".into(),
                 description: "开源本地编码 Agent，支持 Python / uvx 隔离分发".into(),
                 repository: None,
@@ -2166,7 +2311,7 @@ impl SettingsState {
                 version: Some("0.9.4".into()),
                 status_message: Some("握手就绪".into()),
                 auth_summary: Some("系统默认 · dev@pigcode.dev (Plus)".into()),
-                accent_color: Some("#16A34A".into()),
+                accent_color: None,
                 preset_id: Some("codex-acp".into()),
                 registry_id: Some("codex-acp".into()),
                 registry_version: Some("0.9.3".into()),
@@ -2220,7 +2365,7 @@ impl SettingsState {
             AgentConfigItem {
                 id: "antigravity".into(),
                 agent_id: "acp".into(),
-                name: "Antigravity (ACP)".into(),
+                name: "Antigravity".into(),
                 installed: true,
                 enabled: true,
                 origin: Some(AgentInstanceOrigin::AutoDiscovered),
@@ -2476,62 +2621,72 @@ impl SettingsState {
                 }),
             },
             AgentConfigItem {
-                id: "gemini-cli".into(),
+                id: "opencode-company".into(),
                 agent_id: "acp".into(),
-                name: "Gemini CLI".into(),
+                name: "OpenCode · 公司".into(),
                 installed: true,
                 enabled: true,
-                origin: Some(AgentInstanceOrigin::AutoDiscovered),
-                version: Some("0.3.8".into()),
-                status_message: Some("已自动发现本机 CLI".into()),
+                origin: Some(AgentInstanceOrigin::Custom),
+                version: Some("2.4.1".into()),
+                status_message: Some("独立配置目录".into()),
                 auth_summary: None,
-                accent_color: None,
-                preset_id: Some("gemini-acp".into()),
+                accent_color: Some("#16A34A".into()),
+                preset_id: Some("opencode-acp".into()),
                 registry_id: None,
                 registry_version: None,
                 custom_models: Vec::new(),
                 hidden_models: Vec::new(),
-                customized: false,
+                customized: true,
                 account_family: None,
                 account_binding: AgentAccountBinding::FollowActive {},
-                resolved_binary_path: Some("/opt/homebrew/bin/gemini".into()),
+                resolved_binary_path: Some("/opt/homebrew/bin/opencode".into()),
                 has_api_key: false,
                 install_hint: None,
-                binary_path: "gemini".into(),
-                config_dir: "~/.gemini".into(),
-                default_model_id: Some("gemini-2.5-pro".into()),
+                binary_path: "opencode".into(),
+                config_dir: "~/.config/opencode-company".into(),
+                default_model_id: Some("deepseek/deepseek-v4-pro".into()),
                 models: vec![
                     AgentModelItem {
-                        id: "gemini-2.5-pro".into(),
-                        display_name: "Gemini 2.5 Pro".into(),
+                        id: "deepseek/deepseek-v4-pro".into(),
+                        display_name: "DeepSeek V4 Pro".into(),
                         is_default: true,
                         enabled: true,
                         is_custom: false,
-                        context_window: Some(1000),
+                        context_window: Some(200),
+                        efforts: sample_effort_options(&["none", "low", "high", "max"]),
+                        default_effort: Some("high".into()),
+                    },
+                    AgentModelItem {
+                        id: "opencode/big-pickle".into(),
+                        display_name: "Big Pickle".into(),
+                        is_default: false,
+                        enabled: true,
+                        is_custom: false,
+                        context_window: Some(200),
                         efforts: Vec::new(),
                         default_effort: None,
                     },
                     AgentModelItem {
-                        id: "gemini-2.5-flash".into(),
-                        display_name: "Gemini 2.5 Flash".into(),
+                        id: "opencode-go/glm-5.3".into(),
+                        display_name: "GLM 5.3".into(),
                         is_default: false,
                         enabled: true,
                         is_custom: false,
-                        context_window: Some(1000),
-                        efforts: Vec::new(),
-                        default_effort: None,
+                        context_window: Some(200),
+                        efforts: sample_effort_options(&["low", "medium", "high"]),
+                        default_effort: Some("high".into()),
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
-                    command: Some("gemini".into()),
-                    args: vec!["--acp".into()],
-                    config_dir: None,
+                    command: Some("opencode".into()),
+                    args: vec!["acp".into()],
+                    config_dir: Some("~/.config/opencode-company".into()),
                     env: BTreeMap::new(),
                     secret_env_keys: Vec::new(),
                     has_api_key: false,
                     auth_method_id: None,
                     live_only: false,
-                    resolved_binary_path: Some("/opt/homebrew/bin/gemini".into()),
+                    resolved_binary_path: Some("/opt/homebrew/bin/opencode".into()),
                 }),
             },
         ];
@@ -2557,9 +2712,8 @@ impl SettingsState {
             account_pool: sample_account_pool,
             agent_detail: detail_draft,
             agent_binding_menu_open: false,
-            add_agent_tab: AddAgentTab::RecommendedAndRegistry,
-            new_instance_kind: NewInstanceKind::ClaudeInstance,
-            new_claude_draft: NewClaudeInstanceDraft::default(),
+            add_agent_tab: AddAgentTab::NewInstance,
+            new_instance_draft: NewInstanceDraft::default(),
             pending_select_agent_id: None,
             pending_probe_agent_id: None,
             pending_confirm_delete_agent_id: None,
@@ -3715,7 +3869,7 @@ impl DesktopState {
         settings.agent_detail = AgentDetailDraft::default();
         settings.agent_pane_selection = AgentPaneSelection::AddAgent;
         settings.agent_binding_menu_open = false;
-        settings.new_claude_draft = NewClaudeInstanceDraft::default();
+        settings.new_instance_draft = NewInstanceDraft::default();
         settings.pending_select_agent_id = None;
         settings.pending_probe_agent_id = None;
         settings.pending_confirm_delete_agent_id = None;
@@ -4868,7 +5022,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             version: Some("0.9.4".into()),
             status_message: Some("握手就绪".into()),
             auth_summary: Some("系统默认 · dev@pigcode.dev (Plus)".into()),
-            accent_color: Some("#16A34A".into()),
+            accent_color: None,
             preset_id: Some("codex-acp".into()),
             registry_id: Some("codex-acp".into()),
             registry_version: Some("0.9.3".into()),
@@ -4901,7 +5055,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
         AgentInstanceOption {
             id: "antigravity".into(),
             agent_id: "acp".into(),
-            display_name: "Antigravity (ACP)".into(),
+            display_name: "Antigravity".into(),
             available: true,
             enabled: true,
             origin: Some(AgentInstanceOrigin::AutoDiscovered),
@@ -5077,41 +5231,48 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             config_summary: None,
         },
         AgentInstanceOption {
-            id: "gemini-cli".into(),
+            id: "opencode-company".into(),
             agent_id: "acp".into(),
-            display_name: "Gemini CLI".into(),
+            display_name: "OpenCode · 公司".into(),
             available: true,
             enabled: true,
-            origin: Some(AgentInstanceOrigin::AutoDiscovered),
-            version: Some("0.3.8".into()),
-            status_message: Some("已自动发现本机 CLI".into()),
+            origin: Some(AgentInstanceOrigin::Custom),
+            version: Some("2.4.1".into()),
+            status_message: Some("独立配置目录".into()),
             auth_summary: None,
-            accent_color: None,
-            preset_id: Some("gemini-acp".into()),
+            accent_color: Some("#16A34A".into()),
+            preset_id: Some("opencode-acp".into()),
             registry_id: None,
             registry_version: None,
             models: vec![
                 AgentModelOption {
-                    id: "gemini-2.5-pro".into(),
-                    display_name: "Gemini 2.5 Pro".into(),
-                    context_window: Some(1000),
+                    id: "deepseek/deepseek-v4-pro".into(),
+                    display_name: "DeepSeek V4 Pro".into(),
+                    context_window: Some(200),
+                    efforts: sample_effort_options(&["none", "low", "high", "max"]),
+                    default_effort: Some("high".into()),
+                },
+                AgentModelOption {
+                    id: "opencode/big-pickle".into(),
+                    display_name: "Big Pickle".into(),
+                    context_window: Some(200),
                     efforts: Vec::new(),
                     default_effort: None,
                 },
                 AgentModelOption {
-                    id: "gemini-2.5-flash".into(),
-                    display_name: "Gemini 2.5 Flash".into(),
-                    context_window: Some(1000),
-                    efforts: Vec::new(),
-                    default_effort: None,
+                    id: "opencode-go/glm-5.3".into(),
+                    display_name: "GLM 5.3".into(),
+                    context_window: Some(200),
+                    efforts: sample_effort_options(&["low", "medium", "high"]),
+                    default_effort: Some("high".into()),
                 },
             ],
-            default_model_id: Some("gemini-2.5-pro".into()),
+            default_model_id: Some("deepseek/deepseek-v4-pro".into()),
             custom_models: Vec::new(),
             hidden_models: Vec::new(),
             supported_permission_modes: all_perms,
             supports_plan_mode: false,
-            customized: false,
+            customized: true,
             account_family: None,
             account_binding: AgentAccountBinding::FollowActive {},
             config_summary: None,

@@ -150,7 +150,7 @@ pub fn builtin_acp_presets() -> Vec<AcpAgentPreset> {
     vec![
         AcpAgentPreset {
             id: "claude-acp".to_owned(),
-            display_name: "Claude Code (ACP)".to_owned(),
+            display_name: "Claude Code".to_owned(),
             binary_candidates: vec!["claude-agent-acp".to_owned()],
             default_args: Vec::new(),
             auth_method_id: None,
@@ -159,7 +159,7 @@ pub fn builtin_acp_presets() -> Vec<AcpAgentPreset> {
         },
         AcpAgentPreset {
             id: "codex-acp".to_owned(),
-            display_name: "Codex (ACP)".to_owned(),
+            display_name: "Codex".to_owned(),
             binary_candidates: vec!["codex-acp".to_owned()],
             default_args: Vec::new(),
             auth_method_id: None,
@@ -167,17 +167,8 @@ pub fn builtin_acp_presets() -> Vec<AcpAgentPreset> {
             live_only_default: false,
         },
         AcpAgentPreset {
-            id: "gemini-acp".to_owned(),
-            display_name: "Gemini CLI (ACP)".to_owned(),
-            binary_candidates: vec!["gemini".to_owned()],
-            default_args: vec!["--acp".to_owned()],
-            auth_method_id: None,
-            api_key_env: Some("GEMINI_API_KEY".to_owned()),
-            live_only_default: false,
-        },
-        AcpAgentPreset {
             id: "opencode-acp".to_owned(),
-            display_name: "OpenCode (ACP)".to_owned(),
+            display_name: "OpenCode".to_owned(),
             binary_candidates: vec!["opencode".to_owned()],
             default_args: vec!["acp".to_owned()],
             auth_method_id: None,
@@ -186,7 +177,7 @@ pub fn builtin_acp_presets() -> Vec<AcpAgentPreset> {
         },
         AcpAgentPreset {
             id: "goose-acp".to_owned(),
-            display_name: "Goose (ACP)".to_owned(),
+            display_name: "Goose".to_owned(),
             binary_candidates: vec!["goose".to_owned()],
             default_args: vec!["acp".to_owned()],
             auth_method_id: None,
@@ -195,7 +186,7 @@ pub fn builtin_acp_presets() -> Vec<AcpAgentPreset> {
         },
         AcpAgentPreset {
             id: "antigravity-acp".to_owned(),
-            display_name: "Antigravity (ACP)".to_owned(),
+            display_name: "Antigravity".to_owned(),
             binary_candidates: vec!["agy".to_owned()],
             default_args: vec!["acp".to_owned()],
             auth_method_id: None,
@@ -204,7 +195,7 @@ pub fn builtin_acp_presets() -> Vec<AcpAgentPreset> {
         },
         AcpAgentPreset {
             id: "kiro-acp".to_owned(),
-            display_name: "Kiro (ACP)".to_owned(),
+            display_name: "Kiro".to_owned(),
             binary_candidates: vec!["kiro-cli".to_owned()],
             default_args: vec!["acp".to_owned()],
             auth_method_id: None,
@@ -221,7 +212,6 @@ pub fn find_acp_preset(id: &str) -> Option<AcpAgentPreset> {
     let canonical = match normalized.as_str() {
         "claude-acp" | "claude-agent-acp" => "claude-acp",
         "codex-acp" | "codex" => "codex-acp",
-        "gemini-acp" | "gemini" => "gemini-acp",
         "opencode-acp" | "opencode" | "opencode-v2" => "opencode-acp",
         "goose-acp" | "goose" => "goose-acp",
         "antigravity-acp" | "antigravity" | "google-antigravity" | "agy" => "antigravity-acp",
@@ -307,12 +297,19 @@ pub fn resolve_acp_launch(config: &AgentLaunchConfig) -> Result<ResolvedAcpLaunc
     };
 
     let mut args = Vec::new();
-    if !custom.args.is_empty() {
+    if !config.launch_args.is_empty() {
+        if !custom.args.is_empty()
+            && custom.args != config.launch_args
+            && !config.launch_args.starts_with(&custom.args)
+        {
+            args.extend(custom.args.iter().cloned());
+        }
+        args.extend(config.launch_args.iter().cloned());
+    } else if !custom.args.is_empty() {
         args.extend(custom.args.iter().cloned());
     } else if used_preset_binary && let Some(ref p) = preset {
         args.extend(p.default_args.iter().cloned());
     }
-    args.extend(config.launch_args.iter().cloned());
 
     for arg in &args {
         validate_no_nul(arg, "launch argument")?;

@@ -665,7 +665,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             || state.settings.appearance_open_menu.is_some()
             || state.settings.add_agent_menu_open
             || state.settings.agent_binding_menu_open
-            || state.settings.new_claude_draft.account_menu_open
+            || state.settings.new_instance_draft.account_menu_open
             || state.settings.default_host_menu_open
             || state.settings.mcp_project_menu_open
             || state.settings.skills_project_menu_open
@@ -680,7 +680,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.settings.appearance_open_menu = None;
             state.settings.add_agent_menu_open = false;
             state.settings.agent_binding_menu_open = false;
-            state.settings.new_claude_draft.account_menu_open = false;
+            state.settings.new_instance_draft.account_menu_open = false;
             state.settings.default_host_menu_open = false;
             state.settings.mcp_project_menu_open = false;
             state.settings.skills_project_menu_open = false;

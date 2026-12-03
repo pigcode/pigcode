@@ -8,9 +8,9 @@
 //!    - `agy` (Google Antigravity CLI): runs `<program> models` (`8s` timeout) parsing exact
 //!      2-column `<model_id>\t<Display Name>` TSV lines.
 //! 2. **Generic ACP Session Discovery fallback** (Registry `antigravity-acp` / `agy_acp_server.par`,
-//!    `codex-acp`, `claude-acp`, `gemini-acp`, `goose-acp`, `kiro-acp`, OpenCode/Antigravity
+//!    `codex-acp`, `claude-acp`, `goose-acp`, `kiro-acp`, OpenCode/Antigravity
 //!    fallback if CLI failed, custom ACP):
-//!    - Runs inside a fresh RAII temporary working directory with a hard `6s` total timeout (`3s`
+//!    - Runs inside a fresh RAII temporary working directory with a hard `8s` total timeout (`4s`
 //!      for `initialize`), tracked via [`ProcessTreeRegistry`].
 //!    - Sends `initialize` -> `session/new` (retrying once with `authenticate` ONLY when `-32000`
 //!      and `auth_method_id` is explicitly configured; failing fast otherwise), collects any
@@ -55,11 +55,11 @@ pub const OPENCODE_CLI_MODELS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for the `agy models` CLI fast-path (`8s`).
 pub const AGY_CLI_MODELS_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Hard total timeout for generic ACP `initialize` + `session/new` model discovery (`6s`).
-pub const ACP_SESSION_DISCOVERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(6);
+/// Hard total timeout for generic ACP `initialize` + `session/new` model discovery (`8s`).
+pub const ACP_SESSION_DISCOVERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Sub-timeout for the initial `initialize` handshake during generic ACP model discovery (`3s`).
-pub const ACP_SESSION_DISCOVERY_INIT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Sub-timeout for the initial `initialize` handshake during generic ACP model discovery (`4s`).
+pub const ACP_SESSION_DISCOVERY_INIT_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Grace period for best-effort `session/delete` or `session/close` cleanup (`500ms`).
 const SESSION_DISPOSE_GRACE: Duration = Duration::from_millis(500);
@@ -2126,7 +2126,7 @@ for line in sys.stdin:
 
         let launch = ResolvedAcpLaunch {
             preset_id: Some("opencode-acp".to_owned()),
-            display_name: "OpenCode (ACP)".to_owned(),
+            display_name: "OpenCode".to_owned(),
             program: mock_opencode,
             args: vec!["acp".to_owned()],
             env: BTreeMap::new(),

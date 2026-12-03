@@ -333,20 +333,27 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut instances = load_stored_instances(inner)?;
+        let requested_preset = if agent_id == ACP_ADAPTER_ID {
+            extract_preset_id(&Value::Object(parsed_patch.extra_patch.clone()))
+                .and_then(|pid| find_acp_preset(&pid))
+                .or_else(|| find_acp_preset(&instance_id).filter(|p| p.id == instance_id))
+        } else {
+            None
+        };
         let existing_record = instances
             .iter()
             .find(|item| item.instance_id == instance_id)
             .cloned()
             .or_else(|| {
-                // If configuring an auto-discovered preset for the first time, seed from the preset
-                // so partial patches (e.g. toggling `enabled` or setting `accentColor`) preserve its launch command!
-                if agent_id == ACP_ADAPTER_ID {
-                    find_acp_preset(&instance_id)
-                        .filter(|p| p.id == instance_id)
-                        .map(|preset| stored_record_from_preset(&preset))
-                } else {
-                    None
-                }
+                // Seed newly configured preset slots AND new multi-instances referencing a
+                // built-in `presetId` (e.g. `opencode-work` with `presetId: "opencode-acp"`)
+                // so callers get the preset's binary & `default_args` automatically unless they
+                // explicitly supply `command`/`args`.
+                requested_preset.as_ref().map(|preset| {
+                    let mut seeded = stored_record_from_preset(preset);
+                    seeded.instance_id = instance_id.clone();
+                    seeded
+                })
             });
 
         let existing_secret_slot = existing_record
@@ -486,6 +493,11 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
                 merged_extra.insert(k, v);
             }
         }
+        // Normalize `presetId` to the canonical built-in preset ID when referenced by alias.
+        if let Some(ref preset) = requested_preset {
+            merged_extra.insert("presetId".to_owned(), Value::String(preset.id.clone()));
+            merged_extra.remove("preset");
+        }
 
         let display_name = match (top_display_name, parsed_patch.display_name) {
             (Some(name), _) => Some(name),
@@ -536,15 +548,10 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
             FieldPatch::Clear => Vec::new(),
             FieldPatch::Set(args) => args,
         };
-        if parsed_patch.args_updated {
-            if launch_args.is_empty() {
-                merged_extra.remove("args");
-            } else {
-                merged_extra.insert(
-                    "args".to_owned(),
-                    Value::Array(launch_args.iter().cloned().map(Value::String).collect()),
-                );
-            }
+        // Store launch arguments exclusively in `stored.launch_args` (never duplicating them into
+        // `extra["args"]`, which would concatenate duplicate subcommands such as `acp acp`).
+        if parsed_patch.args_updated || !launch_args.is_empty() {
+            merged_extra.remove("args");
         }
 
         let env = match parsed_patch.env {
@@ -618,9 +625,11 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
                 .then_with(|| a.instance_id.cmp(&b.instance_id))
         });
 
-        // If re-adding or configuring a previously dismissed preset, remove it from `dismissedPresets`.
-        let preset_to_undismiss = extract_preset_id(&record.extra)
-            .or_else(|| find_acp_preset(&record.instance_id).map(|p| p.id));
+        // If re-adding or configuring a previously dismissed default preset slot, remove it from
+        // `dismissedPresets` (extra multi-instances with distinct IDs never alter default dismissal).
+        let preset_to_undismiss = find_acp_preset(&record.instance_id)
+            .filter(|p| p.id == record.instance_id)
+            .map(|p| p.id);
         let mut dismissed = load_dismissed_presets(inner)?;
         let dismissed_changed = preset_to_undismiss
             .as_deref()
@@ -728,17 +737,15 @@ pub(crate) fn delete_agent_instance_inner(
 
         let removed = pos.map(|idx| instances.remove(idx));
 
-        // Determine whether this deletion should record a dismissed preset (auto-discovered preset
-        // that is NOT a Registry-installed instance).
+        // Determine whether this deletion should record a dismissed preset (ONLY when deleting the
+        // auto-discovered default preset slot itself, i.e. `instance_id == preset.id`, and NOT a
+        // Registry-installed instance or extra multi-instance such as `opencode-work`).
         let is_registry = removed
             .as_ref()
             .and_then(|r| extract_installed_registry_info(&r.instance_id, &r.extra))
             .is_some();
         let dismiss_preset_id = if !is_builtin_default && !is_registry {
-            removed
-                .as_ref()
-                .and_then(|r| extract_preset_id(&r.extra))
-                .or_else(|| preset_match.map(|p| p.id))
+            preset_match.map(|p| p.id)
         } else {
             None
         };
@@ -939,6 +946,21 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
         }
 
         let parsed_patch = parse_agent_config_patch(draft_map)?;
+        let requested_preset = if target_agent == ACP_ADAPTER_ID {
+            extract_preset_id(&Value::Object(parsed_patch.extra_patch.clone()))
+                .and_then(|pid| find_acp_preset(&pid))
+        } else {
+            None
+        };
+        let existing_record = existing_record.or_else(|| {
+            requested_preset.as_ref().map(|preset| {
+                let mut seeded = stored_record_from_preset(preset);
+                if let Some(ref inst_id) = requested_instance_id {
+                    seeded.instance_id = inst_id.clone();
+                }
+                seeded
+            })
+        });
 
         let mut merged_extra = existing_record
             .as_ref()
@@ -951,6 +973,11 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
             } else {
                 merged_extra.insert(k, v);
             }
+        }
+        // Normalize `presetId` to the canonical built-in preset ID when referenced by alias.
+        if let Some(ref preset) = requested_preset {
+            merged_extra.insert("presetId".to_owned(), Value::String(preset.id.clone()));
+            merged_extra.remove("preset");
         }
 
         let binary_path = parsed_patch
@@ -969,7 +996,7 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
                 }
             }
         }
-        let launch_args = match parsed_patch.launch_args {
+        let mut launch_args = match parsed_patch.launch_args {
             FieldPatch::Keep => existing_record
                 .as_ref()
                 .map(|r| r.launch_args.clone())
@@ -977,6 +1004,9 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
             FieldPatch::Clear => Vec::new(),
             FieldPatch::Set(args) => args,
         };
+        if parsed_patch.args_updated || !launch_args.is_empty() {
+            merged_extra.remove("args");
+        }
         let config_dir = parsed_patch
             .config_dir
             .apply(existing_record.as_ref().and_then(|r| r.config_dir.clone()));
@@ -1007,7 +1037,15 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
         }
 
         if let Some(ref dir) = config_dir {
-            apply_instance_config_dir_env(&mut env, family, &target_agent, dir);
+            apply_instance_config_dir(
+                &mut env,
+                &mut launch_args,
+                family,
+                &target_agent,
+                binary_path.as_deref(),
+                &extra_value,
+                dir,
+            );
         }
 
         let instance_plain_env = match parsed_patch.env {
@@ -1401,9 +1439,9 @@ pub(crate) async fn collect_agent_instances(
         if is_builtin_default_claude_id(&entry.instance_id) && entry.agent_id == CLAUDE_ADAPTER_ID {
             has_default_claude = true;
         }
-        if let Some(pid) = extract_preset_id(&entry.extra) {
-            covered_preset_ids.insert(pid);
-        }
+        // Only suppress auto-discovery of `preset.id` when the default preset slot itself
+        // (`entry.instance_id == preset.id`) is stored; extra multi-instances (e.g.
+        // `opencode-work` with `extra.presetId == "opencode-acp"`) MUST coexist side-by-side!
         if find_acp_preset(&entry.instance_id).is_some_and(|p| p.id == entry.instance_id) {
             covered_preset_ids.insert(entry.instance_id.clone());
         }
@@ -1542,7 +1580,8 @@ pub(crate) async fn collect_agent_instances(
                 continue;
             };
 
-            let transient = stored_record_from_preset(&preset);
+            let mut transient = stored_record_from_preset(&preset);
+            transient.binary_path = Some(found_path.clone());
             let (launch_cfg, acct_ctx) = match build_launch_config_with_account(inner, &transient) {
                 Ok(pair) => pair,
                 Err(_) => (default_launch_config(inner, &preset.id), None),
@@ -1552,7 +1591,10 @@ pub(crate) async fn collect_agent_instances(
             let acp_adapter = std::sync::Arc::clone(&acp_adapter);
 
             pending_probes.push(Box::pin(async move {
-                let models = match acp_adapter.list_models(&launch_cfg).await {
+                let (det_res, models_res) =
+                    tokio::join!(acp_adapter.detect(&launch_cfg), acp_adapter.list_models(&launch_cfg));
+                let version = det_res.ok().and_then(|det| det.version);
+                let models = match models_res {
                     Ok(models) => models,
                     Err(err) => {
                         warn!(
@@ -1575,7 +1617,7 @@ pub(crate) async fn collect_agent_instances(
                     available: true,
                     enabled: true,
                     origin: Some(AgentInstanceOrigin::AutoDiscovered),
-                    version: None,
+                    version,
                     status_message: Some("已自动发现本机 CLI".to_owned()),
                     auth_summary,
                     accent_color: None,
@@ -1676,7 +1718,7 @@ pub(crate) fn resolve_agent_instance(
         });
     }
 
-    // Auto-discovered built-in ACP preset (e.g. `opencode-acp`, `gemini-acp`, `codex-acp`).
+    // Auto-discovered built-in ACP preset (e.g. `opencode-acp`, `antigravity-acp`, `codex-acp`).
     if registry.contains(ACP_ADAPTER_ID)
         && let Some(preset) = find_acp_preset(trimmed).filter(|p| p.id == trimmed)
     {
@@ -1882,6 +1924,10 @@ fn enrich_option_from_stored(
             .map(|p| p.id)
     });
 
+    let is_default_preset_slot = preset_id
+        .as_deref()
+        .is_some_and(|pid| pid == stored.instance_id);
+
     if let Some(info) = registry_info {
         option.origin = Some(AgentInstanceOrigin::Registry);
         option.registry_id = Some(info.registry_id);
@@ -1892,7 +1938,7 @@ fn enrich_option_from_stored(
     {
         option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
         option.customized = true;
-    } else if preset_id.is_some() {
+    } else if is_default_preset_slot {
         option.origin = Some(AgentInstanceOrigin::AutoDiscovered);
         option.customized = true;
     } else {
@@ -2095,10 +2141,19 @@ fn build_launch_config_with_account(
         .as_ref()
         .map(|ctx| ctx.env.clone())
         .unwrap_or_default();
+    let mut launch_args = stored.launch_args.clone();
 
     // 2. Instance-level manual `configDir` override (if explicitly configured).
     if let Some(ref dir) = stored.config_dir {
-        apply_instance_config_dir_env(&mut env, family, &stored.agent_id, dir);
+        apply_instance_config_dir(
+            &mut env,
+            &mut launch_args,
+            family,
+            &stored.agent_id,
+            stored.binary_path.as_deref(),
+            &stored.extra,
+            dir,
+        );
     }
 
     // 3. Instance-level plain `env`.
@@ -2128,7 +2183,7 @@ fn build_launch_config_with_account(
     let cfg = AgentLaunchConfig {
         instance_id: Some(stored.instance_id.clone()),
         binary_path: stored.binary_path.clone(),
-        launch_args: stored.launch_args.clone(),
+        launch_args,
         env,
         api_key,
         effective_path: inner.deps.effective_path.clone(),
@@ -2139,27 +2194,88 @@ fn build_launch_config_with_account(
     Ok((cfg, acct_ctx))
 }
 
-pub(crate) fn apply_instance_config_dir_env(
+fn command_stem_lowercase(binary_path: Option<&std::path::Path>, extra: &Value) -> Option<String> {
+    let raw = binary_path
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            extra
+                .as_object()
+                .and_then(|obj| obj.get("command"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })?;
+    let file_name = raw.rsplit(['/', '\\']).next()?.trim().to_ascii_lowercase();
+    let stem = file_name
+        .strip_suffix(".exe")
+        .or_else(|| file_name.strip_suffix(".cmd"))
+        .or_else(|| file_name.strip_suffix(".bat"))
+        .or_else(|| file_name.strip_suffix(".sh"))
+        .unwrap_or(&file_name);
+    (!stem.is_empty()).then(|| stem.to_owned())
+}
+
+fn has_gemini_dir_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let lower = arg.trim().to_ascii_lowercase();
+        lower == "--gemini-dir"
+            || lower == "--gemini_dir"
+            || lower.starts_with("--gemini-dir=")
+            || lower.starts_with("--gemini_dir=")
+    })
+}
+
+/// Applies per-instance `configDir` isolation onto `env` and/or `launch_args`:
+/// - Claude (`claude` / `claude-acp`) -> `CLAUDE_CONFIG_DIR=<dir>`
+/// - Codex (`codex-acp`) -> `CODEX_HOME=<dir>`
+/// - OpenCode (`opencode-acp` or command stem `opencode`/`opencode2`) -> `OPENCODE_CONFIG_DIR=<dir>`
+/// - Antigravity (`antigravity-acp` or command stem `agy`) -> `["--gemini-dir", "<dir>"]` in
+///   `launch_args` (only when `--gemini-dir` / `--gemini_dir` is not already present).
+pub(crate) fn apply_instance_config_dir(
     env: &mut BTreeMap<String, String>,
+    launch_args: &mut Vec<String>,
     family: Option<AccountFamily>,
     agent_id: &str,
+    binary_path: Option<&std::path::Path>,
+    extra: &Value,
     dir: &std::path::Path,
 ) {
     let dir_str = dir.to_string_lossy().trim().to_owned();
     if dir_str.is_empty() {
         return;
     }
+
+    let preset_id = extract_preset_id(extra).map(|s| s.to_ascii_lowercase());
+    let cmd_stem = command_stem_lowercase(binary_path, extra);
+
     match family {
         Some(AccountFamily::Claude) => {
             env.insert("CLAUDE_CONFIG_DIR".to_owned(), dir_str);
+            return;
         }
         Some(AccountFamily::Codex) => {
             env.insert("CODEX_HOME".to_owned(), dir_str);
+            return;
         }
         None if agent_id == CLAUDE_ADAPTER_ID => {
             env.insert("CLAUDE_CONFIG_DIR".to_owned(), dir_str);
+            return;
         }
         None => {}
+    }
+
+    if preset_id.as_deref() == Some("opencode-acp")
+        || matches!(cmd_stem.as_deref(), Some("opencode" | "opencode2"))
+    {
+        env.insert("OPENCODE_CONFIG_DIR".to_owned(), dir_str);
+    } else if (preset_id.as_deref() == Some("antigravity-acp")
+        || matches!(cmd_stem.as_deref(), Some("agy")))
+        && !has_gemini_dir_flag(launch_args)
+    {
+        launch_args.push("--gemini-dir".to_owned());
+        launch_args.push(dir_str);
     }
 }
 
@@ -2168,19 +2284,6 @@ pub(crate) fn stored_record_from_preset(preset: &AcpAgentPreset) -> StoredAgentI
     extra.insert("presetId".to_owned(), Value::String(preset.id.clone()));
     if let Some(cmd) = preset.binary_candidates.first() {
         extra.insert("command".to_owned(), Value::String(cmd.clone()));
-    }
-    if !preset.default_args.is_empty() {
-        extra.insert(
-            "args".to_owned(),
-            Value::Array(
-                preset
-                    .default_args
-                    .iter()
-                    .cloned()
-                    .map(Value::String)
-                    .collect(),
-            ),
-        );
     }
     if let Some(ref auth) = preset.auth_method_id {
         extra.insert("authMethodId".to_owned(), Value::String(auth.clone()));
@@ -2263,7 +2366,6 @@ pub(crate) fn registry_matches_preset(registry_id: &str, preset_id: &str) -> boo
             reg.as_str(),
             "antigravity-acp" | "antigravity" | "google-antigravity" | "agy"
         ),
-        "gemini-acp" => matches!(reg.as_str(), "gemini" | "gemini-cli" | "gemini-acp"),
         "goose-acp" => matches!(reg.as_str(), "goose" | "goose-acp"),
         "kiro-acp" => matches!(reg.as_str(), "kiro" | "kiro-cli" | "kiro-acp"),
         _ => reg == preset_id,

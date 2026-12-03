@@ -959,16 +959,68 @@ async fn defaults_catalog_presets_and_detection() {
     assert!(features.mcp_http);
 
     let presets = builtin_acp_presets();
-    assert!(presets.len() >= 5);
+    assert_eq!(presets.len(), 6);
+    assert!(
+        presets.iter().all(|p| !p.display_name.contains("(ACP)")),
+        "built-in ACP presets must use clean protocol-free display names: {presets:?}"
+    );
+    assert!(
+        !presets.iter().any(|p| p.id == "gemini-acp"),
+        "gemini-acp must be removed from built-in presets"
+    );
+    assert!(find_acp_preset("gemini").is_none());
+    assert!(find_acp_preset("gemini-acp").is_none());
     assert_eq!(
         find_acp_preset("claude-acp")
             .expect("claude-acp preset")
             .binary_candidates,
         vec!["claude-agent-acp".to_owned()]
     );
-    let gemini_preset = find_acp_preset("gemini").expect("gemini alias");
-    assert_eq!(gemini_preset.id, "gemini-acp");
-    assert_eq!(gemini_preset.default_args, vec!["--acp".to_owned()]);
+    let opencode_preset = find_acp_preset("opencode").expect("opencode alias");
+    assert_eq!(opencode_preset.id, "opencode-acp");
+    assert_eq!(opencode_preset.display_name, "OpenCode");
+    assert_eq!(opencode_preset.default_args, vec!["acp".to_owned()]);
+    let agy_preset = find_acp_preset("agy").expect("agy alias");
+    assert_eq!(agy_preset.id, "antigravity-acp");
+    assert_eq!(agy_preset.display_name, "Antigravity");
+    assert_eq!(agy_preset.default_args, vec!["acp".to_owned()]);
+
+    // Duplicate-args regression: identical or prefix-matching `extra["args"]` + `launch_args`
+    // must NEVER concatenate into `["acp", "acp"]`!
+    let dedup_same_cfg = AgentLaunchConfig {
+        binary_path: Some(python_executable()),
+        launch_args: vec!["acp".to_owned()],
+        extra: json!({
+            "presetId": "opencode-acp",
+            "args": ["acp"],
+        }),
+        ..AgentLaunchConfig::default()
+    };
+    let dedup_same = resolve_acp_launch(&dedup_same_cfg).expect("resolve dedup same args");
+    assert_eq!(dedup_same.args, vec!["acp".to_owned()]);
+
+    let dedup_prefix_cfg = AgentLaunchConfig {
+        binary_path: Some(python_executable()),
+        launch_args: vec![
+            "acp".to_owned(),
+            "--gemini-dir".to_owned(),
+            "/tmp/agy-work".to_owned(),
+        ],
+        extra: json!({
+            "presetId": "antigravity-acp",
+            "args": ["acp"],
+        }),
+        ..AgentLaunchConfig::default()
+    };
+    let dedup_prefix = resolve_acp_launch(&dedup_prefix_cfg).expect("resolve dedup prefix args");
+    assert_eq!(
+        dedup_prefix.args,
+        vec![
+            "acp".to_owned(),
+            "--gemini-dir".to_owned(),
+            "/tmp/agy-work".to_owned(),
+        ]
+    );
 
     // Custom config resolution with api_key_env injection
     let cfg = AgentLaunchConfig {

@@ -57,7 +57,7 @@ use pigcode_protocol::{
     SkillSummary, ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -3612,46 +3612,6 @@ fn pick_native_folder_with_prompt(prompt: &str) -> Option<PathBuf> {
             Some(PathBuf::from(s))
         }
     }
-}
-
-/// Builds a JSON config value suitable for `agent.configure` with optional fields.
-#[must_use]
-pub fn build_agent_configure_payload(
-    binary_path: Option<&str>,
-    default_model_id: Option<&str>,
-    api_key: Option<&str>,
-    preset_id: Option<&str>,
-    custom_models: &[String],
-) -> Value {
-    let mut obj = serde_json::Map::new();
-    if let Some(bin) = binary_path
-        && !bin.trim().is_empty()
-    {
-        obj.insert("binaryPath".into(), json!(bin.trim()));
-    }
-    if let Some(model) = default_model_id
-        && !model.trim().is_empty()
-    {
-        obj.insert("defaultModelId".into(), json!(model.trim()));
-    }
-    if let Some(key) = api_key
-        && !key.trim().is_empty()
-    {
-        obj.insert("apiKey".into(), json!(key.trim()));
-    }
-    if let Some(preset) = preset_id
-        && !preset.trim().is_empty()
-    {
-        obj.insert("presetId".into(), json!(preset.trim()));
-    }
-    if !custom_models.is_empty() {
-        let models: Vec<Value> = custom_models
-            .iter()
-            .map(|id| json!({ "id": id, "displayName": id }))
-            .collect();
-        obj.insert("models".into(), Value::Array(models));
-    }
-    Value::Object(obj)
 }
 
 /// Formats an ISO-8601 RFC3339 timestamp string into a concise Chinese relative label.

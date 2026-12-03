@@ -1,13 +1,13 @@
-//! Focused `Settings → Agent` Master-Detail view (RFC 06 §4.2 + v3.1), strictly following
-//! `agents/desktop-settings-style.md`:
+//! Focused `Settings → Agent` Master-Detail view (RFC 06 §4.2 + T3 Code Multi-Instance UX),
+//! strictly following `agents/desktop-settings-style.md`:
 //! - Flat hairline layout on unified `content_bg`, zero outer card boxes or nested bordered cards.
 //! - Left Master pane (`w(236.0)` + `0.5px` vertical hairline): scrollable `我的 Agent` concrete
-//!   instances (zero ghost `ACP Agent`) + pinned `+ 添加 Agent` footer.
+//!   instances with T3-style corner-badged icons + pinned `+ 添加 Agent` footer.
 //! - Right Detail pane with 2 modes:
-//!   1. `Agent(id)` -> header + `使用账号` dropdown (cross-links to `Settings → 账号`) + `外观与标识`
-//!      (6-color accents) + T3 `模型管理` (`★` favorite / `👁` hide / inline filter / custom models)
-//!      + unified `启动与环境` + collapsible `高级选项`.
-//!   2. `AddAgent` -> fixed-`ty_caption` tabs (`推荐与官方目录` | `新建实例 / 自定义 ACP`).
+//!   1. `Agent(id)` -> header (with `探测` + `+ 多开` + Switch + `重置默认`/`卸载`/`删除`) +
+//!      `使用账号` dropdown + `外观与标识` + T3 `模型管理` + unified `启动与环境` (including
+//!      `独立配置目录 (configDir)` for all providers) + collapsible ACP `高级选项`.
+//!   2. `AddAgent` -> 3 fixed-`ty_caption` tabs (`新建多开实例` | `官方 ACP 目录` | `自定义命令`).
 
 use pigcode_protocol::{
     AccountFamily, AcpDistributionKind, AcpProbeResult, AcpRegistryEntry, AgentAccountBinding,
@@ -18,7 +18,7 @@ use rune_kit::{Placement, Switch, TextInput, popover, scrim};
 
 use crate::state::{
     AGENT_ACCENT_PALETTE, AddAgentTab, AgentConfigItem, AgentPaneSelection, DesktopState,
-    NewInstanceKind, SecretKvRow,
+    MultiInstanceProvider, SecretKvRow,
 };
 use crate::state_sync::effort_short_label;
 use crate::ui::icons;
@@ -237,18 +237,35 @@ fn build_master_agent_row(
         (t.text_muted.alpha(0.55), "未安装".to_owned())
     };
 
-    let accent_dot = agent
-        .accent_color
-        .as_deref()
-        .and_then(parse_hex_rgb)
-        .map(|(r, g, b)| hex_rgb(r, g, b));
+    let same_brand_count = icons::count_same_brand(
+        &agent.agent_id,
+        Some(&agent.id),
+        &agent.name,
+        state
+            .settings
+            .agents
+            .iter()
+            .map(|a| (a.agent_id.as_str(), Some(a.id.as_str()), a.name.as_str())),
+    );
+    let show_badge =
+        icons::should_show_instance_badge(same_brand_count, agent.accent_color.as_deref());
+    let cutout_bg = if selected { t.selected } else { t.content_bg };
 
-    let mut brand = icons::agent_brand_icon(&agent.agent_id, Some(&agent.id), &agent.name, 16.0, t);
+    let mut brand = icons::agent_instance_icon(
+        &agent.agent_id,
+        Some(&agent.id),
+        &agent.name,
+        agent.accent_color.as_deref(),
+        show_badge,
+        18.0,
+        cutout_bg,
+        t,
+    );
     if !agent.enabled {
         brand = brand.opacity(0.48);
     }
 
-    let mut name_row = row().w_full().min_w(0.0).gap(5.0).center_y().child(
+    let name_row = row().w_full().min_w(0.0).gap(5.0).center_y().child(
         text(agent.name.clone())
             .font(if selected { t.ty_ui_medium } else { t.ty_ui })
             .color(if agent.enabled {
@@ -260,9 +277,6 @@ fn build_master_agent_row(
             .shrink()
             .min_w(0.0),
     );
-    if let Some(ac) = accent_dot {
-        name_row = name_row.child(el().size(6.0, 6.0).radius(3.0).fill(ac).a11y_hidden());
-    }
 
     let select_id = agent.id.clone();
     let mut r = row()
@@ -348,10 +362,25 @@ fn build_agent_detail_pane(
     let cursor = t.interactive_cursor();
     let is_builtin = matches!(agent.origin, Some(AgentInstanceOrigin::BuiltinDefault))
         || matches!(agent.id.as_str(), "claude" | "claude-default");
+    let is_autodiscovered =
+        !is_builtin && matches!(agent.origin, Some(AgentInstanceOrigin::AutoDiscovered));
     let is_registry =
         matches!(agent.origin, Some(AgentInstanceOrigin::Registry)) || agent.registry_id.is_some();
     let probing = state.settings.agent_probing_ids.contains(&agent.id);
     let probe = state.settings.agent_probes.get(&agent.id);
+
+    let same_brand_count = icons::count_same_brand(
+        &agent.agent_id,
+        Some(&agent.id),
+        &agent.name,
+        state
+            .settings
+            .agents
+            .iter()
+            .map(|a| (a.agent_id.as_str(), Some(a.id.as_str()), a.name.as_str())),
+    );
+    let show_badge =
+        icons::should_show_instance_badge(same_brand_count, agent.accent_color.as_deref());
 
     let origin_label = match agent.origin {
         Some(AgentInstanceOrigin::BuiltinDefault) => "内置默认",
@@ -402,6 +431,7 @@ fn build_agent_detail_pane(
     }
 
     let id_probe = agent.id.clone();
+    let id_dup = agent.id.clone();
     let id_toggle = agent.id.clone();
     let id_delete = agent.id.clone();
     let id_delete_confirm = agent.id.clone();
@@ -418,6 +448,14 @@ fn build_agent_detail_pane(
             t,
             move |s| s.probe_agent_instance(&id_probe),
         ))
+        .child(pill_secondary_btn(
+            format!("agent-detail-duplicate-{}", agent.id),
+            "多开",
+            Some(&icons::PLUS),
+            false,
+            t,
+            move |s| s.start_multi_instance_from_agent(&id_dup),
+        ))
         .child(
             Switch::new(agent.enabled)
                 .flat()
@@ -428,11 +466,11 @@ fn build_agent_detail_pane(
                 .key(format!("agent-enable-switch-{}", agent.id)),
         );
 
-    if is_builtin {
+    if is_builtin || is_autodiscovered {
         if agent.customized {
             header_actions = header_actions.child(quiet_text_btn(
                 format!("agent-reset-{}", agent.id),
-                "恢复默认",
+                "重置默认",
                 t.text_secondary,
                 t,
                 move |s| s.reset_or_delete_agent(&id_delete, false),
@@ -474,11 +512,14 @@ fn build_agent_detail_pane(
         .w_full()
         .center_y()
         .gap(12.0)
-        .child(icons::agent_brand_icon(
+        .child(icons::agent_instance_icon(
             &agent.agent_id,
             Some(&agent.id),
             &agent.name,
-            24.0,
+            agent.accent_color.as_deref(),
+            show_badge,
+            26.0,
+            t.content_bg,
             t,
         ))
         .child(
@@ -810,7 +851,7 @@ fn build_agent_identity_section(
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "标识色",
-            "多实例并行时在侧栏与模型选择器左侧栏以 6px 圆点区分",
+            "多开并行时作为图标右下角徽标色，在侧栏、消息栏与模型选择器中区分实例",
             dots,
             t,
         ))
@@ -1269,37 +1310,12 @@ fn build_agent_launch_section(
         ));
     }
 
-    let adv_open = draft.advanced_open;
-    let adv_toggle = instant_interactive(
-        row()
-            .key("agent-detail-advanced-toggle")
-            .role("button")
-            .cursor(cursor)
-            .w_full()
-            .h(40.0)
-            .gap(6.0)
-            .center_y()
-            .radius(6.0)
-            .hover(t.hover)
-            .on_press(|s: &mut DesktopState| {
-                s.settings.agent_detail.advanced_open = !s.settings.agent_detail.advanced_open;
-            })
-            .child(
-                icon(
-                    if adv_open {
-                        &icons::CHEVRON_DOWN
-                    } else {
-                        &icons::CHEVRON_RIGHT
-                    },
-                    12.0,
-                )
-                .color(t.text_muted),
-            )
-            .child(
-                text("高级选项（配置目录覆盖与 ACP 协议参数）")
-                    .font(t.ty_caption)
-                    .color(t.text_secondary),
-            ),
+    let config_dir_hint = MultiInstanceProvider::from_agent(agent).map_or(
+        (
+            "configDir",
+            "可选：独立配置目录，实现多实例配置与登录态隔离",
+        ),
+        MultiInstanceProvider::config_dir_hint,
     );
 
     let mut group = col()
@@ -1317,7 +1333,7 @@ fn build_agent_launch_section(
                 "可执行路径"
             },
             if is_acp {
-                "ACP 可执行文件名或绝对路径（如 codex-acp、npx）"
+                "ACP 可执行文件名或绝对路径（如 opencode、agy、codex-acp）"
             } else {
                 "留空将自动从系统 PATH 解析 claude 可执行文件"
             },
@@ -1327,7 +1343,7 @@ fn build_agent_launch_section(
                 &draft.command_edit,
                 "可执行路径",
                 if is_acp {
-                    "例如 codex-acp 或 /usr/local/bin/my-agent"
+                    "例如 opencode 或 /usr/local/bin/my-agent"
                 } else {
                     "默认：claude"
                 },
@@ -1352,26 +1368,59 @@ fn build_agent_launch_section(
             t,
         ))
         .child(hairline(t.hairline).w_full())
-        .child(env_table)
-        .child(hairline(t.hairline).w_full())
-        .child(adv_toggle);
-
-    if adv_open {
-        group = group.child(settings_flat_row(
-            "配置目录覆盖（configDir）",
-            "可选：显式覆盖该实例的 CLAUDE_CONFIG_DIR / CODEX_HOME，优先级高于账号池",
+        .child(settings_flat_row(
+            format!("独立配置目录（{}）", config_dir_hint.0),
+            config_dir_hint.1,
             settings_field_input(
                 Some(260.0),
                 8.0,
                 &draft.config_dir_edit,
-                "配置目录覆盖",
-                "留空跟随账号池配置",
+                "独立配置目录",
+                "留空使用默认配置目录",
                 t,
                 |s| &mut s.settings.agent_detail.config_dir_edit,
             ),
             t,
-        ));
-        if is_acp {
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(env_table);
+
+    if is_acp {
+        let adv_open = draft.advanced_open;
+        let adv_toggle = instant_interactive(
+            row()
+                .key("agent-detail-advanced-toggle")
+                .role("button")
+                .cursor(cursor)
+                .w_full()
+                .h(40.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| {
+                    s.settings.agent_detail.advanced_open = !s.settings.agent_detail.advanced_open;
+                })
+                .child(
+                    icon(
+                        if adv_open {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        12.0,
+                    )
+                    .color(t.text_muted),
+                )
+                .child(
+                    text("高级选项（ACP 协议与认证参数）")
+                        .font(t.ty_caption)
+                        .color(t.text_secondary),
+                ),
+        );
+        group = group.child(hairline(t.hairline).w_full()).child(adv_toggle);
+
+        if adv_open {
             let mut auth_control = col().w(260.0).gap(6.0).child(settings_field_input(
                 Some(260.0),
                 8.0,
@@ -1409,7 +1458,6 @@ fn build_agent_launch_section(
             }
 
             group = group
-                .child(hairline(t.hairline).w_full())
                 .child(settings_flat_row(
                     "认证方式 ID（authMethodId）",
                     "支持从上方探测结果中一键点选 ACP 认证方式",
@@ -1479,24 +1527,30 @@ fn build_agent_launch_section(
 }
 
 // ---------------------------------------------------------------------------
-// Right Pane Mode 3: Unified `+ 添加 Agent` View
+// Right Pane Mode 3: Unified `+ 添加 Agent` View (T3 Multi-Instance + Registry + Custom)
 // ---------------------------------------------------------------------------
 
 fn build_add_agent_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let tab_bar = build_inline_choice_pill(
         "add-agent-tab-bar",
         &[
-            ("推荐与官方目录", AddAgentTab::RecommendedAndRegistry),
-            ("新建实例 / 自定义 ACP", AddAgentTab::NewOrCustom),
+            ("新建多开实例", AddAgentTab::NewInstance),
+            ("官方 ACP 目录", AddAgentTab::OfficialRegistry),
+            ("自定义命令", AddAgentTab::CustomCommand),
         ],
         state.settings.add_agent_tab,
         t,
         |s, tab| {
             s.settings.add_agent_tab = tab;
-            if tab == AddAgentTab::NewOrCustom
-                && s.settings.new_instance_kind == NewInstanceKind::CustomAcp
-            {
+            if tab == AddAgentTab::CustomCommand {
                 s.settings.custom_acp.open = true;
+            }
+            if tab == AddAgentTab::OfficialRegistry
+                && s.live_mode
+                && s.settings.acp_registry_entries.is_empty()
+                && !s.settings.acp_registry_loading
+            {
+                s.refresh_acp_registry(false);
             }
         },
     );
@@ -1518,20 +1572,18 @@ fn build_add_agent_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
                         .color(t.text_primary),
                 )
                 .child(
-                    text("从官方目录一键安装，或创建独立账号与标识色的多实例 Agent")
+                    text("创建多开实例或从官方目录一键安装")
                         .font(t.ty_caption)
-                        .color(t.text_secondary),
+                        .color(t.text_secondary)
+                        .wrap(),
                 ),
         )
         .child(tab_bar);
 
     let content = match state.settings.add_agent_tab {
-        AddAgentTab::RecommendedAndRegistry => col()
-            .w_full()
-            .gap(22.0)
-            .child(build_recommended_agents_group(state, t))
-            .child(build_acp_registry_group(state, t)),
-        AddAgentTab::NewOrCustom => build_new_or_custom_tab(state, t, layer),
+        AddAgentTab::NewInstance => build_new_instance_form(state, t, layer),
+        AddAgentTab::OfficialRegistry => build_acp_registry_group(state, t),
+        AddAgentTab::CustomCommand => build_inline_custom_acp_form(state, t),
     };
 
     col()
@@ -1542,396 +1594,107 @@ fn build_add_agent_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
         .child(content)
 }
 
-fn build_recommended_agents_group(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let mut group = col()
-        .key("add-agent-recommended-group")
-        .w_full()
-        .child(settings_group_header("推荐 Agent", None, t));
+fn build_new_instance_form(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+    let cursor = t.interactive_cursor();
+    let draft = &state.settings.new_instance_draft;
+    let provider = draft.provider;
+    let (cfg_env_label, cfg_desc) = provider.config_dir_hint();
 
-    // 1. Claude Code New Instance
-    group = group.child(
-        row()
-            .key("recommended-agent-claude-new")
-            .w_full()
-            .min_h(56.0)
-            .py(11.0)
-            .gap(12.0)
+    // 1. 4-Provider selector pills (`Claude Code`, `Antigravity`, `OpenCode`, `Codex`)
+    let mut provider_pills = row().key("new-instance-provider-bar").gap(8.0).flex_wrap();
+    for p in MultiInstanceProvider::ALL {
+        let active = p == provider;
+        let mut pill = row()
+            .key(format!("new-instance-provider-{}", p.slug_prefix()))
+            .role("button")
+            .label(format!("选择基础 Agent {}", p.display_name()))
+            .cursor(cursor)
+            .h(34.0)
+            .px(12.0)
+            .gap(7.0)
             .center_y()
+            .radius(8.0)
+            .fill(if active { t.selected } else { t.content_bg })
+            .border(0.5, if active { t.control_border } else { t.hairline })
+            .on_press(move |s: &mut DesktopState| {
+                s.select_new_instance_provider(p);
+            })
             .child(icons::agent_brand_icon(
-                "claude",
-                Some("claude"),
-                "Claude Code",
-                18.0,
+                p.agent_id(),
+                Some(p.brand_id()),
+                p.display_name(),
+                15.0,
                 t,
             ))
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .child(
-                                text("Claude Code 新实例")
-                                    .font(t.ty_ui_medium)
-                                    .color(t.text_primary),
-                            )
-                            .child(quiet_badge("多实例并行", t.text_secondary, t)),
-                    )
-                    .child(
-                        text("绑定独立 Claude 账号或 GLM / MiniMax 供应商，并分配专属标识色")
-                            .font(t.ty_caption)
-                            .color(t.text_muted),
-                    ),
-            )
-            .child(pill_secondary_btn(
-                "recommended-create-claude",
-                "创建实例",
-                Some(&icons::PLUS),
-                false,
-                t,
-                |s| {
-                    s.settings.add_agent_tab = AddAgentTab::NewOrCustom;
-                    s.settings.new_instance_kind = NewInstanceKind::ClaudeInstance;
-                },
-            )),
-    );
-
-    // 2..6: Curated ACP recommended agents
-    struct RecSpec {
-        key: &'static str,
-        name: &'static str,
-        desc: &'static str,
-        brand_id: &'static str,
-        registry_ids: &'static [&'static str],
-        preset_id: &'static str,
-    }
-    const RECS: &[RecSpec] = &[
-        RecSpec {
-            key: "codex",
-            name: "Codex",
-            desc: "OpenAI Codex 官方 ACP 桥接，共享 Codex 账号池",
-            brand_id: "codex",
-            registry_ids: &["codex-acp", "codex"],
-            preset_id: "codex-acp",
-        },
-        RecSpec {
-            key: "opencode",
-            name: "OpenCode",
-            desc: "开源终端代码 Agent，原生支持 ACP 协议",
-            brand_id: "opencode",
-            registry_ids: &["opencode", "opencode-acp"],
-            preset_id: "opencode-acp",
-        },
-        RecSpec {
-            key: "antigravity",
-            name: "Antigravity (ACP)",
-            desc: "Google Antigravity CLI 原生 ACP 模式（agy acp）",
-            brand_id: "antigravity",
-            registry_ids: &["antigravity-acp", "antigravity", "google-antigravity"],
-            preset_id: "antigravity-acp",
-        },
-        RecSpec {
-            key: "gemini",
-            name: "Gemini CLI",
-            desc: "Google Gemini CLI 原生 ACP 模式，支持大上下文分析",
-            brand_id: "gemini-cli",
-            registry_ids: &["gemini-cli", "gemini", "gemini-acp"],
-            preset_id: "gemini-acp",
-        },
-        RecSpec {
-            key: "goose",
-            name: "Goose",
-            desc: "Block 开源本地编码 Agent，支持多模型扩展",
-            brand_id: "goose",
-            registry_ids: &["goose-acp", "goose"],
-            preset_id: "goose-acp",
-        },
-        RecSpec {
-            key: "kiro",
-            name: "Kiro",
-            desc: "规范驱动开发 Agent，支持 ACP 协议接入",
-            brand_id: "kiro",
-            registry_ids: &["kiro-cli", "kiro-acp", "kiro"],
-            preset_id: "kiro-acp",
-        },
-    ];
-
-    for rec in RECS {
-        group = group.child(hairline(t.hairline).w_full());
-        let reg_entry = state.settings.acp_registry_entries.iter().find(|e| {
-            rec.registry_ids
-                .iter()
-                .any(|rid| e.id.eq_ignore_ascii_case(rid))
-        });
-        let existing_agent = state.settings.agents.iter().find(|a| {
-            a.id.eq_ignore_ascii_case(rec.key)
-                || a.id.eq_ignore_ascii_case(rec.preset_id)
-                || a.preset_id
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(rec.preset_id))
-                || a.registry_id.as_deref().is_some_and(|r| {
-                    rec.registry_ids
-                        .iter()
-                        .any(|rid| r.eq_ignore_ascii_case(rid))
-                })
-        });
-
-        let local_cli_bridge = rec.key == "codex"
-            && reg_entry.is_some_and(|e| e.local_cli_detected && e.installed_instance_id.is_none())
-            && existing_agent.is_none();
-
-        let mut title_line = row()
-            .gap(6.0)
-            .center_y()
-            .flex_wrap()
-            .child(text(rec.name).font(t.ty_ui_medium).color(t.text_primary));
-        if local_cli_bridge {
-            title_line = title_line.child(quiet_badge("本机已检测到 Codex CLI", t.success, t));
-        } else if existing_agent.is_some() {
-            title_line = title_line.child(quiet_badge("已添加到我的 Agent", t.text_muted, t));
-        }
-
-        let action = if let Some(inst) = existing_agent {
-            let iid = inst.id.clone();
-            quiet_text_btn(
-                format!("recommended-open-{}", rec.key),
-                "查看配置 →",
-                t.text_secondary,
-                t,
-                move |s| s.select_agent_pane(AgentPaneSelection::Agent(iid.clone())),
-            )
-        } else if let Some(entry) = reg_entry {
-            let busy = state
-                .settings
-                .acp_registry_installing_ids
-                .contains(&entry.id);
-            let reg_id = entry.id.clone();
-            let reg_name = entry.name.clone();
-            if busy {
-                text("安装中…").font(t.ty_caption).color(t.text_muted)
-            } else if local_cli_bridge {
-                pill_primary_btn(
-                    format!("recommended-install-{}", rec.key),
-                    "一键安装 ACP 桥接",
-                    t,
-                    move |s| s.install_acp_registry_entry(&reg_id, Some(reg_name.clone()), None),
-                )
+            .child(text(p.display_name()).font(t.ty_caption).color(if active {
+                t.text_primary
             } else {
-                pill_secondary_btn(
-                    format!("recommended-install-{}", rec.key),
-                    "安装",
-                    Some(&icons::DOWNLOAD),
-                    false,
-                    t,
-                    move |s| s.install_acp_registry_entry(&reg_id, Some(reg_name.clone()), None),
-                )
-            }
-        } else {
-            let pid = rec.preset_id;
-            let name = rec.name;
-            pill_secondary_btn(
-                format!("recommended-preset-{}", rec.key),
-                "添加预设",
-                Some(&icons::PLUS),
-                false,
-                t,
-                move |s| s.add_acp_preset_agent(pid, name),
-            )
-        };
-
-        group = group.child(
-            row()
-                .key(format!("recommended-agent-{}", rec.key))
-                .w_full()
-                .min_h(56.0)
-                .py(11.0)
-                .gap(12.0)
-                .center_y()
-                .child(icons::agent_brand_icon(
-                    "acp",
-                    Some(rec.brand_id),
-                    rec.name,
-                    18.0,
-                    t,
-                ))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(title_line)
-                        .child(text(rec.desc).font(t.ty_caption).color(t.text_muted)),
-                )
-                .child(action),
-        );
+                t.text_secondary
+            }));
+        if !active {
+            pill = pill.hover(t.hover).press(t.selected);
+        }
+        provider_pills = provider_pills.child(instant_interactive(pill));
     }
 
-    group
-}
-
-fn build_new_or_custom_tab(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    let kind_bar = build_inline_choice_pill(
-        "add-agent-kind-bar",
-        &[
-            ("Claude Code 新实例", NewInstanceKind::ClaudeInstance),
-            ("自定义 ACP Agent", NewInstanceKind::CustomAcp),
-        ],
-        state.settings.new_instance_kind,
-        t,
-        |s, kind| {
-            s.settings.new_instance_kind = kind;
-            if kind == NewInstanceKind::CustomAcp {
-                s.settings.custom_acp.open = true;
-            }
-        },
-    );
-
-    let form = match state.settings.new_instance_kind {
-        NewInstanceKind::ClaudeInstance => build_new_claude_instance_form(state, t, layer),
-        NewInstanceKind::CustomAcp => build_inline_custom_acp_form(state, t),
+    // 2. Live T3 corner-badged icon preview strip (updates immediately on name / color edits)
+    let preview_name = if draft.display_name_edit.text.trim().is_empty() {
+        format!("{} · 公司", provider.short_name())
+    } else {
+        draft.display_name_edit.text.trim().to_owned()
     };
-
-    col()
-        .key("add-agent-new-or-custom")
+    let preview_id = if draft.instance_id_edit.text.trim().is_empty() {
+        format!("{}-work", provider.slug_prefix())
+    } else {
+        draft.instance_id_edit.text.trim().to_ascii_lowercase()
+    };
+    let preview_strip = row()
+        .key("new-instance-identity-preview")
         .w_full()
-        .gap(16.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(10.0)
-                .child(text("实例类型").font(t.ty_caption).color(t.text_secondary))
-                .child(kind_bar),
-        )
-        .child(form)
-}
-
-fn build_new_claude_instance_form(
-    state: &DesktopState,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
-    let cursor = t.interactive_cursor();
-    let draft = &state.settings.new_claude_draft;
-    let fam_state = state
-        .settings
-        .account_pool
-        .families
-        .get(&AccountFamily::Claude);
-    let active_pool_label = fam_state
-        .and_then(|f| {
-            f.active_account_id.as_deref().and_then(|aid| {
-                f.accounts
-                    .iter()
-                    .find(|a| a.id == aid)
-                    .map(|a| a.label.clone())
-            })
-        })
-        .unwrap_or_else(|| "系统默认".into());
-
-    let binding_label = match &draft.account_binding {
-        AgentAccountBinding::FollowActive {} => {
-            format!("跟随账号池默认（当前：{active_pool_label}）")
-        }
-        AgentAccountBinding::Pinned { account_id } => fam_state
-            .and_then(|f| f.accounts.iter().find(|a| a.id == *account_id))
-            .map(|a| a.label.clone())
-            .unwrap_or_else(|| account_id.clone()),
-    };
-
-    let open = draft.account_menu_open;
-    let mut acct_trigger = row()
-        .key("new-claude-account-trigger")
-        .role("button")
-        .cursor(cursor)
-        .h(32.0)
         .px(12.0)
-        .gap(8.0)
+        .py(10.0)
+        .gap(12.0)
         .center_y()
-        .radius(16.0)
-        .fill(if open { t.selected } else { t.content_bg })
-        .border(0.5, t.control_border)
-        .on_press(|s: &mut DesktopState| {
-            s.settings.new_claude_draft.account_menu_open =
-                !s.settings.new_claude_draft.account_menu_open;
-        })
-        .child(
-            text(binding_label)
-                .font(t.ty_caption)
-                .color(t.text_primary)
-                .truncate()
-                .max_w(220.0),
-        )
-        .child(icon(&icons::CHEVRON_DOWN, 11.5).color(t.text_muted));
-    if !open {
-        acct_trigger = acct_trigger.hover(t.hover).press(t.selected);
-    }
-
-    if open {
-        let mut menu = col()
-            .key("new-claude-account-popover")
-            .w(268.0)
-            .padding(6.0)
-            .gap(2.0);
-        let follow_sel = matches!(draft.account_binding, AgentAccountBinding::FollowActive {});
-        menu = menu.child(build_account_binding_option(
-            "new-claude-bind-follow".into(),
-            format!("跟随账号池默认（当前：{active_pool_label}）"),
-            None,
-            follow_sel,
+        .radius(8.0)
+        .fill(t.field_bg)
+        .child(icons::agent_instance_icon(
+            provider.agent_id(),
+            Some(provider.brand_id()),
+            &preview_name,
+            draft.accent_color.as_deref(),
+            true,
+            26.0,
+            t.field_bg,
             t,
-            |s| {
-                s.settings.new_claude_draft.account_binding = AgentAccountBinding::FollowActive {};
-                s.settings.new_claude_draft.account_menu_open = false;
-            },
-        ));
-        if let Some(f) = fam_state
-            && !f.accounts.is_empty()
-        {
-            menu = menu.child(hairline(t.hairline).w_full().my(3.0));
-            for acct in &f.accounts {
-                let pinned = matches!(
-                    &draft.account_binding,
-                    AgentAccountBinding::Pinned { account_id } if account_id == &acct.id
-                );
-                let aid = acct.id.clone();
-                let tag = match acct.kind {
-                    AgentAccountKind::IsolatedOauth => "隔离登录",
-                    AgentAccountKind::ApiGateway => "API 供应商",
-                };
-                menu = menu.child(build_account_binding_option(
-                    format!("new-claude-bind-{}", acct.id),
-                    acct.label.clone(),
-                    Some(tag),
-                    pinned,
-                    t,
-                    move |s| {
-                        s.settings.new_claude_draft.account_binding = AgentAccountBinding::Pinned {
-                            account_id: aid.clone(),
-                        };
-                        s.settings.new_claude_draft.account_menu_open = false;
-                    },
-                ));
-            }
-        }
-        layer.push(scrim("new-claude-account-scrim", |s: &mut DesktopState| {
-            s.settings.new_claude_draft.account_menu_open = false;
-        }));
-        let surface = popover::raised(&t.kit, menu, 10.0).on_press(|_: &mut DesktopState| {});
-        layer.push(popover::anchored(
-            &t.kit,
-            surface,
-            "new-claude-account-trigger",
-            Placement::BottomEnd,
-            6.0,
-        ));
-    }
+        ))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(
+                            text(preview_name)
+                                .font(t.ty_ui_medium)
+                                .color(t.text_primary)
+                                .truncate(),
+                        )
+                        .child(quiet_badge(preview_id, t.text_muted, t)),
+                )
+                .child(
+                    text("实时预览 · 多开实例将在侧栏、消息栏与模型选择器中展示右下角标识徽章")
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .truncate(),
+                ),
+        );
 
+    // 3. 6-color accent dots
     let mut dots = row().gap(8.0).center_y();
     for &(hex, label) in AGENT_ACCENT_PALETTE {
         let selected = draft
@@ -1943,7 +1706,7 @@ fn build_new_claude_instance_form(
             .unwrap_or(t.primary_bg);
         let hex_owned = hex.to_owned();
         let mut ring = el()
-            .key(format!("new-claude-accent-{hex}"))
+            .key(format!("new-instance-accent-{hex}"))
             .role("button")
             .label(format!("选择{label}色标识"))
             .cursor(cursor)
@@ -1959,7 +1722,7 @@ fn build_new_claude_instance_form(
                 },
             )
             .on_press(move |s: &mut DesktopState| {
-                s.settings.new_claude_draft.accent_color = Some(hex_owned.clone());
+                s.settings.new_instance_draft.accent_color = Some(hex_owned.clone());
             })
             .child(el().size(14.0, 14.0).radius(7.0).fill(fill_color));
         if !selected {
@@ -1969,14 +1732,15 @@ fn build_new_claude_instance_form(
     }
     if draft.accent_color.is_some() {
         dots = dots.child(quiet_text_btn(
-            "new-claude-accent-clear",
+            "new-instance-accent-clear",
             "清除",
             t.text_muted,
             t,
-            |s| s.settings.new_claude_draft.accent_color = None,
+            |s| s.settings.new_instance_draft.accent_color = None,
         ));
     }
 
+    // 4. Optional env / secretEnv table
     let mut env_section = col().w_full().py(10.0).gap(8.0).child(
         row()
             .w_full()
@@ -1988,93 +1752,247 @@ fn build_new_claude_instance_form(
                     .grow(1.0),
             )
             .child(quiet_text_btn(
-                "new-claude-add-env",
+                "new-instance-add-env",
                 "+ 添加变量",
                 t.text_secondary,
                 t,
-                |s| s.add_new_claude_env_row(),
+                |s| s.add_new_instance_env_row(),
             )),
     );
     for (idx, kv) in draft.env_rows.iter().enumerate() {
         env_section = env_section.child(build_env_kv_row(
-            "new-claude-env",
+            "new-instance-env",
             idx,
             kv,
             t,
-            |s, i| &mut s.settings.new_claude_draft.env_rows[i].key_edit,
-            |s, i| &mut s.settings.new_claude_draft.env_rows[i].value_edit,
-            |s, id| s.toggle_new_claude_env_secret(id),
+            |s, i| &mut s.settings.new_instance_draft.env_rows[i].key_edit,
+            |s, i| &mut s.settings.new_instance_draft.env_rows[i].value_edit,
+            |s, id| s.toggle_new_instance_env_secret(id),
             |_s, _id| {},
-            |s, id| s.remove_new_claude_env_row(id),
+            |s, id| s.remove_new_instance_env_row(id),
         ));
     }
 
     let mut form = col()
-        .key("new-claude-instance-form")
+        .key("new-instance-form")
         .w_full()
-        .child(settings_group_header("新建 Claude Code 实例", None, t))
+        .child(settings_group_header("新建多开实例", None, t))
+        .child(
+            col()
+                .w_full()
+                .py(12.0)
+                .gap(10.0)
+                .child(provider_pills)
+                .child(preview_strip),
+        )
+        .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
-            "实例名称",
-            "例如 Claude · GLM 或 Claude · 公司账号",
+            "显示名称",
+            format!(
+                "例如 {} · 公司、{} · 个人（首字将作为图标角标文字）",
+                provider.short_name(),
+                provider.short_name()
+            ),
             settings_field_input(
                 Some(260.0),
                 8.0,
                 &draft.display_name_edit,
-                "实例名称",
-                "Claude · GLM",
+                "实例显示名称",
+                format!("{} · 公司", provider.short_name()),
                 t,
-                |s| &mut s.settings.new_claude_draft.display_name_edit,
+                |s| &mut s.settings.new_instance_draft.display_name_edit,
             ),
             t,
         ))
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
-            "使用账号",
-            "可绑定到 Claude 账号池中的任意隔离登录或第三方 API 供应商",
-            instant_interactive(acct_trigger),
+            "实例 ID",
+            "全局唯一标识，已自动推荐不冲突的 slug，可自由修改",
+            settings_field_input(
+                Some(260.0),
+                8.0,
+                &draft.instance_id_edit,
+                "实例 ID",
+                format!("{}-2", provider.slug_prefix()),
+                t,
+                |s| &mut s.settings.new_instance_draft.instance_id_edit,
+            ),
             t,
         ))
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "标识色",
-            "在侧栏与模型选择器中快速区分多个 Claude 实例",
+            "作为图标右下角徽章配色，多实例并行时一目了然",
             dots,
             t,
-        ))
+        ));
+
+    // 5. Conditional Account Binding row (for Claude & Codex families)
+    if let Some(family) = provider.account_family() {
+        let fam_state = state.settings.account_pool.families.get(&family);
+        let active_pool_label = fam_state
+            .and_then(|f| {
+                f.active_account_id.as_deref().and_then(|aid| {
+                    f.accounts
+                        .iter()
+                        .find(|a| a.id == aid)
+                        .map(|a| a.label.clone())
+                })
+            })
+            .unwrap_or_else(|| "系统默认".into());
+
+        let binding_label = match &draft.account_binding {
+            AgentAccountBinding::FollowActive {} => {
+                format!("跟随账号池默认（当前：{active_pool_label}）")
+            }
+            AgentAccountBinding::Pinned { account_id } => fam_state
+                .and_then(|f| f.accounts.iter().find(|a| a.id == *account_id))
+                .map(|a| a.label.clone())
+                .unwrap_or_else(|| account_id.clone()),
+        };
+
+        let open = draft.account_menu_open;
+        let mut acct_trigger = row()
+            .key("new-instance-account-trigger")
+            .role("button")
+            .cursor(cursor)
+            .h(32.0)
+            .px(12.0)
+            .gap(8.0)
+            .center_y()
+            .radius(16.0)
+            .fill(if open { t.selected } else { t.content_bg })
+            .border(0.5, t.control_border)
+            .on_press(|s: &mut DesktopState| {
+                s.settings.new_instance_draft.account_menu_open =
+                    !s.settings.new_instance_draft.account_menu_open;
+            })
+            .child(
+                text(binding_label)
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .truncate()
+                    .max_w(220.0),
+            )
+            .child(icon(&icons::CHEVRON_DOWN, 11.5).color(t.text_muted));
+        if !open {
+            acct_trigger = acct_trigger.hover(t.hover).press(t.selected);
+        }
+
+        if open {
+            let mut menu = col()
+                .key("new-instance-account-popover")
+                .w(268.0)
+                .padding(6.0)
+                .gap(2.0);
+            let follow_sel = matches!(draft.account_binding, AgentAccountBinding::FollowActive {});
+            menu = menu.child(build_account_binding_option(
+                "new-instance-bind-follow".into(),
+                format!("跟随账号池默认（当前：{active_pool_label}）"),
+                None,
+                follow_sel,
+                t,
+                |s| {
+                    s.settings.new_instance_draft.account_binding =
+                        AgentAccountBinding::FollowActive {};
+                    s.settings.new_instance_draft.account_menu_open = false;
+                },
+            ));
+            if let Some(f) = fam_state
+                && !f.accounts.is_empty()
+            {
+                menu = menu.child(hairline(t.hairline).w_full().my(3.0));
+                for acct in &f.accounts {
+                    let pinned = matches!(
+                        &draft.account_binding,
+                        AgentAccountBinding::Pinned { account_id } if account_id == &acct.id
+                    );
+                    let aid = acct.id.clone();
+                    let tag = match acct.kind {
+                        AgentAccountKind::IsolatedOauth => "隔离登录",
+                        AgentAccountKind::ApiGateway => "API 供应商",
+                    };
+                    menu = menu.child(build_account_binding_option(
+                        format!("new-instance-bind-{}", acct.id),
+                        acct.label.clone(),
+                        Some(tag),
+                        pinned,
+                        t,
+                        move |s| {
+                            s.settings.new_instance_draft.account_binding =
+                                AgentAccountBinding::Pinned {
+                                    account_id: aid.clone(),
+                                };
+                            s.settings.new_instance_draft.account_menu_open = false;
+                        },
+                    ));
+                }
+            }
+            layer.push(scrim(
+                "new-instance-account-scrim",
+                |s: &mut DesktopState| {
+                    s.settings.new_instance_draft.account_menu_open = false;
+                },
+            ));
+            let surface = popover::raised(&t.kit, menu, 10.0).on_press(|_: &mut DesktopState| {});
+            layer.push(popover::anchored(
+                &t.kit,
+                surface,
+                "new-instance-account-trigger",
+                Placement::BottomEnd,
+                6.0,
+            ));
+        }
+
+        let family_label = match family {
+            AccountFamily::Claude => "Claude",
+            AccountFamily::Codex => "Codex",
+        };
+        form = form
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
+                "使用账号",
+                format!("绑定到 {family_label} 账号池中的任意隔离登录或第三方 API 供应商"),
+                instant_interactive(acct_trigger),
+                t,
+            ));
+    }
+
+    form = form
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
-            "可执行路径（可选）",
-            "留空使用系统 PATH 中的 claude CLI",
+            format!("独立配置目录（{cfg_env_label}）"),
+            cfg_desc,
             settings_field_input(
                 Some(260.0),
                 8.0,
-                &draft.binary_path_edit,
-                "可执行路径",
-                "留空使用默认 claude",
+                &draft.config_dir_edit,
+                "独立配置目录",
+                format!("例如 ~/.{}-work（留空使用默认）", provider.slug_prefix()),
                 t,
-                |s| &mut s.settings.new_claude_draft.binary_path_edit,
+                |s| &mut s.settings.new_instance_draft.config_dir_edit,
             ),
             t,
         ))
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
-            "配置目录覆盖（可选）",
-            "仅在需要覆盖账号池目录时填写",
+            "可执行路径（可选）",
+            "留空将自动使用对应预设的可执行文件",
             settings_field_input(
                 Some(260.0),
                 8.0,
-                &draft.config_dir_edit,
-                "配置目录覆盖",
-                "留空跟随绑定账号",
+                &draft.binary_path_edit,
+                "可执行路径",
+                provider.binary_placeholder(),
                 t,
-                |s| &mut s.settings.new_claude_draft.config_dir_edit,
+                |s| &mut s.settings.new_instance_draft.binary_path_edit,
             ),
             t,
         ))
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "启动参数（可选）",
-            "附加 CLI 参数，空格分隔",
+            "留空沿用预设默认参数；填写时按空格分隔",
             settings_field_input(
                 Some(260.0),
                 8.0,
@@ -2082,7 +2000,7 @@ fn build_new_claude_instance_form(
                 "启动参数",
                 "可选",
                 t,
-                |s| &mut s.settings.new_claude_draft.args_edit,
+                |s| &mut s.settings.new_instance_draft.args_edit,
             ),
             t,
         ))
@@ -2108,10 +2026,10 @@ fn build_new_claude_instance_form(
                 .pt(12.0)
                 .justify_end()
                 .child(pill_primary_btn(
-                    "new-claude-instance-save",
+                    "new-instance-save",
                     "创建实例",
                     t,
-                    |s| s.save_new_claude_instance(),
+                    |s| s.save_new_agent_instance(),
                 )),
         )
 }

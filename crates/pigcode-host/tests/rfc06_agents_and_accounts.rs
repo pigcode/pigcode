@@ -263,10 +263,14 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
 async fn auto_discovers_local_acp_presets_supports_dismiss_and_reconfigure() {
     let fixture = Rfc06Fixture::new(None).await;
 
-    // Place mock `opencode` and `gemini` executables in the isolated PATH.
+    // Place mock `opencode`, `agy`, and `gemini` executables in the isolated PATH.
+    // `opencode` and `agy` must auto-discover with clean protocol-free names + versions, while
+    // `gemini` must NOT auto-discover because `gemini-acp` was removed from built-in presets.
     let opencode_bin = fixture.bin_dir.join("opencode");
+    let agy_bin = fixture.bin_dir.join("agy");
     let gemini_bin = fixture.bin_dir.join("gemini");
     write_executable(&opencode_bin, "#!/bin/sh\necho opencode 1.2.3\n");
+    write_executable(&agy_bin, "#!/bin/sh\necho agy 0.9.0\n");
     write_executable(&gemini_bin, "#!/bin/sh\necho gemini 0.9.0\n");
 
     let discovered: AgentListResult =
@@ -277,7 +281,9 @@ async fn auto_discovers_local_acp_presets_supports_dismiss_and_reconfigure() {
         .find(|i| i.id == "opencode-acp")
         .expect("opencode-acp should be auto-discovered");
     assert_eq!(oc.origin, Some(AgentInstanceOrigin::AutoDiscovered));
+    assert_eq!(oc.display_name, "OpenCode");
     assert_eq!(oc.preset_id.as_deref(), Some("opencode-acp"));
+    assert_eq!(oc.version.as_deref(), Some("opencode 1.2.3"));
     assert!(oc.available);
     assert_eq!(
         oc.config_summary
@@ -285,9 +291,17 @@ async fn auto_discovers_local_acp_presets_supports_dismiss_and_reconfigure() {
             .and_then(|c| c.resolved_binary_path.as_deref()),
         Some(opencode_bin.to_string_lossy().as_ref())
     );
+    let agy = discovered
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity-acp")
+        .expect("antigravity-acp should be auto-discovered");
+    assert_eq!(agy.origin, Some(AgentInstanceOrigin::AutoDiscovered));
+    assert_eq!(agy.display_name, "Antigravity");
+    assert_eq!(agy.version.as_deref(), Some("agy 0.9.0"));
     assert!(
-        discovered.instances.iter().any(|i| i.id == "gemini-acp"),
-        "gemini-acp should be auto-discovered"
+        !discovered.instances.iter().any(|i| i.id == "gemini-acp"),
+        "gemini-acp must NOT be auto-discovered even when `gemini` is in PATH"
     );
 
     // Deleting an auto-discovered preset dismisses it into `agents.dismissedPresets`.
@@ -1189,6 +1203,8 @@ exit 0
         .find(|i| i.id == "opencode-acp")
         .expect("opencode-acp should be auto-discovered");
     assert_eq!(oc.origin, Some(AgentInstanceOrigin::AutoDiscovered));
+    assert_eq!(oc.display_name, "OpenCode");
+    assert_eq!(oc.version.as_deref(), Some("opencode 2.4.1"));
     let oc_ids: Vec<&str> = oc.models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(
         oc_ids,
@@ -1210,7 +1226,8 @@ exit 0
         .find(|i| i.id == "antigravity-acp")
         .expect("antigravity-acp should be auto-discovered");
     assert_eq!(agy.origin, Some(AgentInstanceOrigin::AutoDiscovered));
-    assert_eq!(agy.display_name, "Antigravity (ACP)");
+    assert_eq!(agy.display_name, "Antigravity");
+    assert_eq!(agy.version.as_deref(), Some("agy 1.5.23"));
     let agy_ids: Vec<&str> = agy.models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(agy_ids, vec!["gemini-2.5-pro", "claude-sonnet-4-5"]);
     assert_eq!(agy.models[0].display_name, "Gemini 2.5 Pro");
@@ -1330,5 +1347,687 @@ exit 0
     );
 
     mobile.shutdown().await;
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+fn resolve_python3_for_test() -> PathBuf {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("python3");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("/usr/bin/python3")
+}
+
+#[cfg(unix)]
+fn write_python_wrapper(bin_path: &std::path::Path, py_path: &std::path::Path, py_source: &str) {
+    fs::write(py_path, py_source).expect("write python mock script");
+    let python = resolve_python3_for_test();
+    let wrapper = format!(
+        "#!/bin/sh\nexec \"{}\" -u \"{}\" \"$@\"\n",
+        python.display(),
+        py_path.display()
+    );
+    write_executable(bin_path, &wrapper);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_auto_discovery_passes_single_acp_arg_and_discovers_per_model_efforts() {
+    let fixture = Rfc06Fixture::new(None).await;
+    let invocations_log = fixture._temp_dir.path().join("opencode-invocations.jsonl");
+    let opencode_py = fixture._temp_dir.path().join("mock_opencode.py");
+    let opencode_bin = fixture.bin_dir.join("opencode");
+
+    write_python_wrapper(
+        &opencode_bin,
+        &opencode_py,
+        &format!(
+            r#"import json
+import os
+import sys
+
+log_path = r"{}"
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "argv": sys.argv[1:],
+        "opencode_config_dir": os.environ.get("OPENCODE_CONFIG_DIR"),
+    }}) + "\n")
+
+if sys.argv[1:] == ["--version"]:
+    print("opencode 2.5.0")
+    sys.exit(0)
+
+if sys.argv[1:] != ["acp"]:
+    sys.stderr.write(f"unexpected opencode args: {{sys.argv[1:]}}\n")
+    sys.exit(2)
+
+MODEL_OPTS = [
+    {{"value": "opencode/big-pickle", "name": "Big Pickle"}},
+    {{"value": "deepseek/deepseek-v4-pro", "name": "DeepSeek V4 Pro"}},
+]
+EFFORTS = {{
+    "opencode/big-pickle": None,
+    "deepseek/deepseek-v4-pro": ("high", ["default", "none", "low", "high", "max"]),
+}}
+
+def build_opts(current_model):
+    opts = [{{
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "currentValue": current_model,
+        "options": MODEL_OPTS,
+    }}]
+    eff = EFFORTS.get(current_model)
+    if eff is not None:
+        cur, levels = eff
+        opts.append({{
+            "id": "effort",
+            "name": "Reasoning Effort",
+            "category": "thought_level",
+            "currentValue": cur,
+            "options": [{{"value": v, "name": v}} for v in levels],
+        }})
+    return opts
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    req_id = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "opencode", "version": "2.5.0"}},
+                "agentCapabilities": {{"sessionCapabilities": {{"delete": {{}}}}}},
+                "authMethods": [],
+            }},
+        }}
+    elif method == "session/new":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": "oc-session-1",
+                "configOptions": build_opts("opencode/big-pickle"),
+            }},
+        }}
+    elif method == "session/set_config_option":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "configOptions": build_opts(params.get("value", "")),
+            }},
+        }}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            invocations_log.display()
+        ),
+    );
+
+    let listed: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    let oc = listed
+        .instances
+        .iter()
+        .find(|i| i.id == "opencode-acp")
+        .expect("opencode-acp should be auto-discovered");
+    assert_eq!(oc.display_name, "OpenCode");
+    assert_eq!(oc.origin, Some(AgentInstanceOrigin::AutoDiscovered));
+    assert_eq!(oc.version.as_deref(), Some("opencode 2.5.0"));
+    assert_eq!(oc.models.len(), 2);
+
+    let big_pickle = oc
+        .models
+        .iter()
+        .find(|m| m.id == "opencode/big-pickle")
+        .expect("opencode/big-pickle discovered");
+    assert!(
+        big_pickle.efforts.is_empty(),
+        "big-pickle should have no reasoning effort options"
+    );
+
+    let deepseek = oc
+        .models
+        .iter()
+        .find(|m| m.id == "deepseek/deepseek-v4-pro")
+        .expect("deepseek/deepseek-v4-pro discovered");
+    let effort_vals: Vec<&str> = deepseek.efforts.iter().map(|e| e.value.as_str()).collect();
+    assert_eq!(effort_vals, vec!["none", "low", "high", "max"]);
+    assert_eq!(deepseek.default_effort.as_deref(), Some("high"));
+
+    let raw_log = fs::read_to_string(&invocations_log).expect("read opencode invocations log");
+    let entries: Vec<Value> = raw_log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse invocation entry"))
+        .collect();
+    let acp_calls: Vec<&Value> = entries
+        .iter()
+        .filter(|e| {
+            e["argv"]
+                .as_array()
+                .is_some_and(|arr| arr.first().and_then(Value::as_str) == Some("acp"))
+        })
+        .collect();
+    assert!(
+        !acp_calls.is_empty(),
+        "expected at least one `opencode acp` invocation, got {entries:?}"
+    );
+    for call in acp_calls {
+        assert_eq!(
+            call["argv"],
+            json!(["acp"]),
+            "opencode ACP invocation must receive single `[\"acp\"]`, never duplicated `acp acp`"
+        );
+    }
+
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t3_code_multi_instance_coexistence_config_dir_isolation_and_delete_preserves_preset() {
+    let fixture = Rfc06Fixture::new(None).await;
+    let oc_log = fixture._temp_dir.path().join("oc-multi.jsonl");
+    let agy_log = fixture._temp_dir.path().join("agy-multi.jsonl");
+    let oc_work_dir = fixture._temp_dir.path().join("oc-work-cfg");
+    let agy_work_dir = fixture._temp_dir.path().join("agy-work-cfg");
+    let agy_override_dir = fixture._temp_dir.path().join("agy-explicit-override");
+    fs::create_dir_all(&oc_work_dir).expect("create oc_work_dir");
+    fs::create_dir_all(&agy_work_dir).expect("create agy_work_dir");
+    fs::create_dir_all(&agy_override_dir).expect("create agy_override_dir");
+
+    let opencode_py = fixture._temp_dir.path().join("mock_opencode_multi.py");
+    let opencode_bin = fixture.bin_dir.join("opencode");
+    write_python_wrapper(
+        &opencode_bin,
+        &opencode_py,
+        &format!(
+            r#"import json
+import os
+import sys
+
+log_path = r"{}"
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "argv": sys.argv[1:],
+        "opencode_config_dir": os.environ.get("OPENCODE_CONFIG_DIR"),
+    }}) + "\n")
+
+if sys.argv[1:] == ["--version"]:
+    print("opencode 2.6.0")
+    sys.exit(0)
+
+if sys.argv[1:] == ["models"]:
+    print("opencode/big-pickle")
+    sys.exit(0)
+
+if sys.argv[1:] != ["acp"]:
+    sys.stderr.write(f"invalid opencode argv: {{sys.argv[1:]}}\n")
+    sys.exit(2)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    req_id = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "opencode", "version": "2.6.0"}},
+                "agentCapabilities": {{"sessionCapabilities": {{"delete": {{}}}}}},
+                "authMethods": [],
+            }},
+        }}
+    elif method == "session/new":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": "oc-multi-1",
+                "configOptions": [{{
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "currentValue": "opencode/big-pickle",
+                    "options": [{{"value": "opencode/big-pickle", "name": "Big Pickle"}}],
+                }}],
+            }},
+        }}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            oc_log.display()
+        ),
+    );
+
+    let agy_py = fixture._temp_dir.path().join("mock_agy_multi.py");
+    let agy_bin = fixture.bin_dir.join("agy");
+    write_python_wrapper(
+        &agy_bin,
+        &agy_py,
+        &format!(
+            r#"import json
+import sys
+
+log_path = r"{}"
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"argv": sys.argv[1:]}}) + "\n")
+
+if sys.argv[1:] == ["--version"]:
+    print("agy 1.8.0")
+    sys.exit(0)
+
+if sys.argv[1:] == ["models"]:
+    print("gemini-2.5-pro\tGemini 2.5 Pro")
+    sys.exit(0)
+
+args = sys.argv[1:]
+if not args or args[0] != "acp":
+    sys.stderr.write(f"expected leading acp subcommand, got {{args}}\n")
+    sys.exit(2)
+if args.count("acp") != 1:
+    sys.stderr.write(f"duplicate acp subcommand: {{args}}\n")
+    sys.exit(2)
+gemini_dir_count = sum(1 for a in args if a in ("--gemini-dir", "--gemini_dir") or a.startswith("--gemini-dir=") or a.startswith("--gemini_dir="))
+if gemini_dir_count > 1:
+    sys.stderr.write(f"duplicate --gemini-dir flag: {{args}}\n")
+    sys.exit(2)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    req_id = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "agy", "version": "1.8.0"}},
+                "agentCapabilities": {{"sessionCapabilities": {{"delete": {{}}}}}},
+                "authMethods": [],
+            }},
+        }}
+    elif method == "session/new":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": "agy-multi-1",
+                "models": {{
+                    "availableModels": [{{"modelId": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"}}],
+                }},
+            }},
+        }}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            agy_log.display()
+        ),
+    );
+
+    // 1. Create `opencode-work` & `antigravity-work` multi-instances referencing built-in presets
+    //    without manually specifying `command` or `args` — Host must auto-seed both cleanly!
+    let oc_work_res: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(
+            serde_json::to_value(AgentConfigureParams {
+                agent_id: "acp".to_owned(),
+                instance_id: Some("opencode-work".to_owned()),
+                display_name: Some("OpenCode · 公司".to_owned()),
+                config: json!({
+                    "presetId": "opencode-acp",
+                    "accentColor": "#22C55E",
+                    "configDir": oc_work_dir.to_string_lossy(),
+                }),
+            })
+            .expect("oc-work params"),
+        ),
+    )
+    .await;
+    assert_eq!(oc_work_res.instance.id, "opencode-work");
+    assert_eq!(oc_work_res.instance.display_name, "OpenCode · 公司");
+    assert_eq!(
+        oc_work_res.instance.origin,
+        Some(AgentInstanceOrigin::Custom)
+    );
+    assert_eq!(
+        oc_work_res.instance.preset_id.as_deref(),
+        Some("opencode-acp")
+    );
+    assert_eq!(
+        oc_work_res.instance.accent_color.as_deref(),
+        Some("#22C55E")
+    );
+    assert_eq!(
+        oc_work_res
+            .instance
+            .config_summary
+            .as_ref()
+            .and_then(|c| c.command.as_deref()),
+        Some("opencode")
+    );
+    assert_eq!(
+        oc_work_res
+            .instance
+            .config_summary
+            .as_ref()
+            .map(|c| c.args.clone()),
+        Some(vec!["acp".to_owned()])
+    );
+
+    let agy_work_res: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(
+            serde_json::to_value(AgentConfigureParams {
+                agent_id: "acp".to_owned(),
+                instance_id: Some("antigravity-work".to_owned()),
+                display_name: Some("Antigravity · Work".to_owned()),
+                config: json!({
+                    "presetId": "antigravity-acp",
+                    "accentColor": "#8B5CF6",
+                    "configDir": agy_work_dir.to_string_lossy(),
+                }),
+            })
+            .expect("agy-work params"),
+        ),
+    )
+    .await;
+    assert_eq!(agy_work_res.instance.id, "antigravity-work");
+    assert_eq!(agy_work_res.instance.display_name, "Antigravity · Work");
+    assert_eq!(
+        agy_work_res.instance.origin,
+        Some(AgentInstanceOrigin::Custom)
+    );
+    assert_eq!(
+        agy_work_res.instance.preset_id.as_deref(),
+        Some("antigravity-acp")
+    );
+    assert_eq!(
+        agy_work_res
+            .instance
+            .config_summary
+            .as_ref()
+            .and_then(|c| c.command.as_deref()),
+        Some("agy")
+    );
+    assert_eq!(
+        agy_work_res
+            .instance
+            .config_summary
+            .as_ref()
+            .map(|c| c.args.clone()),
+        Some(vec!["acp".to_owned()])
+    );
+
+    // 2. Desktop `agent.list` keeps BOTH auto-discovered defaults AND custom multi-instances side by side.
+    let listed: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    let oc_default = listed
+        .instances
+        .iter()
+        .find(|i| i.id == "opencode-acp")
+        .expect("default opencode-acp must coexist alongside opencode-work");
+    assert_eq!(oc_default.origin, Some(AgentInstanceOrigin::AutoDiscovered));
+    assert_eq!(oc_default.display_name, "OpenCode");
+
+    let oc_work = listed
+        .instances
+        .iter()
+        .find(|i| i.id == "opencode-work")
+        .expect("opencode-work must appear in agent.list");
+    assert_eq!(oc_work.origin, Some(AgentInstanceOrigin::Custom));
+    assert_eq!(oc_work.display_name, "OpenCode · 公司");
+    assert_eq!(oc_work.preset_id.as_deref(), Some("opencode-acp"));
+    assert_eq!(
+        oc_work
+            .config_summary
+            .as_ref()
+            .and_then(|c| c.config_dir.as_deref()),
+        Some(oc_work_dir.to_string_lossy().as_ref())
+    );
+
+    let agy_default = listed
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity-acp")
+        .expect("default antigravity-acp must coexist alongside antigravity-work");
+    assert_eq!(
+        agy_default.origin,
+        Some(AgentInstanceOrigin::AutoDiscovered)
+    );
+    assert_eq!(agy_default.display_name, "Antigravity");
+
+    let agy_work = listed
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity-work")
+        .expect("antigravity-work must appear in agent.list");
+    assert_eq!(agy_work.origin, Some(AgentInstanceOrigin::Custom));
+    assert_eq!(agy_work.display_name, "Antigravity · Work");
+    assert_eq!(agy_work.preset_id.as_deref(), Some("antigravity-acp"));
+
+    // 3. `agent.probe` spawns `opencode-work` with `OPENCODE_CONFIG_DIR` + single `["acp"]`,
+    //    and `antigravity-work` with `["acp", "--gemini-dir", <dir>]`.
+    let oc_probe: AgentProbeResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_PROBE,
+        Some(
+            serde_json::to_value(AgentProbeParams {
+                instance_id: Some("opencode-work".to_owned()),
+                agent_id: None,
+                draft_config: None,
+            })
+            .expect("oc probe params"),
+        ),
+    )
+    .await;
+    assert!(
+        oc_probe.probe.ok,
+        "opencode-work probe should succeed: {:?}",
+        oc_probe.probe
+    );
+
+    let agy_probe: AgentProbeResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_PROBE,
+        Some(
+            serde_json::to_value(AgentProbeParams {
+                instance_id: Some("antigravity-work".to_owned()),
+                agent_id: None,
+                draft_config: None,
+            })
+            .expect("agy probe params"),
+        ),
+    )
+    .await;
+    assert!(
+        agy_probe.probe.ok,
+        "antigravity-work probe should succeed: {:?}",
+        agy_probe.probe
+    );
+
+    // Draft probe with explicit `--gemini-dir` in `args` + `configDir` must NOT duplicate `--gemini-dir`.
+    let agy_draft_probe: AgentProbeResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_PROBE,
+        Some(
+            serde_json::to_value(AgentProbeParams {
+                instance_id: None,
+                agent_id: Some("acp".to_owned()),
+                draft_config: Some(json!({
+                    "presetId": "antigravity-acp",
+                    "args": ["acp", "--gemini-dir", agy_override_dir.to_string_lossy()],
+                    "configDir": agy_work_dir.to_string_lossy(),
+                })),
+            })
+            .expect("agy draft probe params"),
+        ),
+    )
+    .await;
+    assert!(
+        agy_draft_probe.probe.ok,
+        "antigravity draft probe with explicit --gemini-dir must succeed without duplicate flag: {:?}",
+        agy_draft_probe.probe
+    );
+
+    let oc_entries: Vec<Value> = fs::read_to_string(&oc_log)
+        .expect("read oc log")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse oc log entry"))
+        .collect();
+    assert!(
+        oc_entries.iter().any(|e| {
+            e["argv"] == json!(["acp"])
+                && e["opencode_config_dir"].as_str() == Some(oc_work_dir.to_string_lossy().as_ref())
+        }),
+        "expected opencode-work spawn with argv=[\"acp\"] and OPENCODE_CONFIG_DIR={}, got {oc_entries:?}",
+        oc_work_dir.display()
+    );
+
+    let agy_entries: Vec<Value> = fs::read_to_string(&agy_log)
+        .expect("read agy log")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse agy log entry"))
+        .collect();
+    assert!(
+        agy_entries.iter().any(|e| {
+            e["argv"] == json!(["acp", "--gemini-dir", agy_work_dir.to_string_lossy()])
+        }),
+        "expected antigravity-work spawn with argv=[\"acp\", \"--gemini-dir\", {}], got {agy_entries:?}",
+        agy_work_dir.display()
+    );
+    assert!(
+        agy_entries.iter().any(|e| {
+            e["argv"] == json!(["acp", "--gemini-dir", agy_override_dir.to_string_lossy()])
+        }),
+        "expected draft probe spawn preserving explicit --gemini-dir without duplicate, got {agy_entries:?}"
+    );
+
+    // 4. Mobile `load_mobile_agent_instances` also keeps all 4 instances and applies configDir isolation!
+    let master_key = MasterKey::from_bytes([0x42; 32]);
+    let isolated_path = OsString::from(fixture.bin_dir.as_os_str());
+    let sync_cfg = InstanceSyncConfig {
+        settings_store: fixture.settings_store.clone(),
+        secret_store: AgentSecretStore::in_profile_dir(&fixture.profile_path, master_key.clone()),
+        capability_secret_store: CapabilitySecretStore::in_profile_dir(
+            &fixture.profile_path,
+            master_key,
+        ),
+        profile_dir: fixture.profile_path.clone(),
+        effective_path: Some(isolated_path),
+        account_manager: None,
+    };
+    let mobile_instances = load_mobile_agent_instances(&sync_cfg);
+    for expected_id in [
+        "opencode-acp",
+        "opencode-work",
+        "antigravity-acp",
+        "antigravity-work",
+    ] {
+        assert!(
+            mobile_instances.iter().any(|i| i.id == expected_id),
+            "Mobile instances must contain `{expected_id}`, got {:?}",
+            mobile_instances.iter().map(|i| &i.id).collect::<Vec<_>>()
+        );
+    }
+    let mob_oc_work = mobile_instances
+        .iter()
+        .find(|i| i.id == "opencode-work")
+        .expect("mobile opencode-work");
+    assert_eq!(mob_oc_work.launch_config.launch_args, vec!["acp"]);
+    assert_eq!(
+        mob_oc_work
+            .launch_config
+            .env
+            .get("OPENCODE_CONFIG_DIR")
+            .map(String::as_str),
+        Some(oc_work_dir.to_string_lossy().as_ref())
+    );
+    let mob_agy_work = mobile_instances
+        .iter()
+        .find(|i| i.id == "antigravity-work")
+        .expect("mobile antigravity-work");
+    assert_eq!(
+        mob_agy_work.launch_config.launch_args,
+        vec![
+            "acp".to_owned(),
+            "--gemini-dir".to_owned(),
+            agy_work_dir.to_string_lossy().into_owned(),
+        ]
+    );
+
+    // 5. Deleting `opencode-work` MUST delete only `opencode-work` and MUST NOT dismiss `opencode-acp`!
+    let del: AgentDeleteResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_DELETE,
+        Some(
+            serde_json::to_value(AgentDeleteParams {
+                instance_id: "opencode-work".to_owned(),
+                remove_registry_files: false,
+            })
+            .expect("delete opencode-work params"),
+        ),
+    )
+    .await;
+    assert!(del.deleted);
+
+    let dismissed_after: Vec<String> = fixture
+        .settings_store
+        .load()
+        .expect("load settings")
+        .document
+        .get_typed("agents.dismissedPresets")
+        .expect("decode dismissedPresets")
+        .unwrap_or_default();
+    assert!(
+        !dismissed_after.iter().any(|id| id == "opencode-acp"),
+        "deleting extra multi-instance `opencode-work` must NEVER add `opencode-acp` to dismissedPresets: {dismissed_after:?}"
+    );
+
+    let after_del: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    assert!(
+        !after_del.instances.iter().any(|i| i.id == "opencode-work"),
+        "deleted opencode-work must be removed"
+    );
+    assert!(
+        after_del.instances.iter().any(|i| i.id == "opencode-acp"),
+        "default opencode-acp must remain visible after deleting opencode-work"
+    );
+
     fixture.shutdown().await;
 }
