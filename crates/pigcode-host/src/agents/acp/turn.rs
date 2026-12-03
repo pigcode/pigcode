@@ -6,9 +6,11 @@
 //! (`available_commands_update`), mode transitions (`current_mode_update`), and config options
 //! (`config_option_update`), while gracefully ignoring any unknown update variants.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use pigcode_protocol::{AgentModelOption, DeltaKind, PermissionMode, PlanStep, PlanStepStatus};
+use pigcode_protocol::{
+    AgentModelOption, DeltaKind, ModelEffortOption, PermissionMode, PlanStep, PlanStepStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::debug;
@@ -52,6 +54,20 @@ pub struct AcpModeDescriptor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
+
+/// Raw ACP model descriptor advertised in legacy `session/new` `models.availableModels`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAvailableModel {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+}
+
+/// Ordered canonical reasoning effort levels shared across Antigravity, OpenCode, Claude, and ACP.
+pub const CANONICAL_EFFORT_LEVELS: &[&str] =
+    &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// Result of normalizing a single ACP `session/update` notification.
 #[derive(Debug, Default)]
@@ -584,43 +600,386 @@ fn parse_config_choice(choice: &Value) -> Option<AcpConfigOptionChoice> {
     })
 }
 
-/// Extracts [`AgentModelOption`] entries from ACP `configOptions` with `category == "model"` or
-/// `id == "model"`.
+/// Returns a clean human-readable display label for a reasoning effort level value.
 #[must_use]
-pub fn extract_models_from_config_options(options: &[AcpConfigOption]) -> Vec<AgentModelOption> {
-    let mut models = Vec::new();
-    for opt in options {
-        let is_model_opt = opt
-            .category
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("model"))
-            || opt.id.eq_ignore_ascii_case("model");
-        if !is_model_opt {
-            continue;
-        }
-        for choice in &opt.options {
-            models.push(AgentModelOption {
-                id: choice.value.clone(),
-                display_name: choice.name.clone(),
-                context_window: None,
-            });
-        }
+pub fn effort_display_label(value: &str) -> String {
+    let trimmed = value.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "none" => "None".to_owned(),
+        "minimal" => "Minimal".to_owned(),
+        "low" => "Low".to_owned(),
+        "medium" => "Medium".to_owned(),
+        "high" => "High".to_owned(),
+        "xhigh" | "x-high" | "extra_high" | "extra-high" => "Extra High".to_owned(),
+        "max" => "Max".to_owned(),
+        _ => trimmed
+            .split(['_', '-', ' '])
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let mut chars = part.chars();
+                match chars.next() {
+                    Some(first) => {
+                        let mut word = first.to_uppercase().collect::<String>();
+                        word.push_str(&chars.as_str().to_ascii_lowercase());
+                        word
+                    }
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
     }
-    models
 }
 
-/// Extracts [`AgentModelOption`] entries from legacy `session/new` `models.availableModels`
-/// alongside modern `configOptions`.
+/// Returns the canonical ordering rank of an effort level (`0..7` for canonical levels,
+/// `CANONICAL_EFFORT_LEVELS.len()` for custom levels).
 #[must_use]
-pub fn extract_models_from_session_result(
-    result: &Value,
-    config_options: &[AcpConfigOption],
-) -> Vec<AgentModelOption> {
-    let from_config = extract_models_from_config_options(config_options);
-    if !from_config.is_empty() {
-        return from_config;
+pub fn canonical_effort_rank(value: &str) -> usize {
+    let lower = value.trim().to_ascii_lowercase();
+    CANONICAL_EFFORT_LEVELS
+        .iter()
+        .position(|&lvl| lvl == lower)
+        .unwrap_or(CANONICAL_EFFORT_LEVELS.len())
+}
+
+/// Deduplicates (case-insensitively) and orders `efforts` according to [`CANONICAL_EFFORT_LEVELS`],
+/// preserving relative order for non-canonical levels.
+pub fn sort_model_efforts(efforts: &mut Vec<ModelEffortOption>) {
+    let mut seen = HashSet::new();
+    efforts.retain(|opt| seen.insert(opt.value.to_ascii_lowercase()));
+    efforts.sort_by_key(|opt| canonical_effort_rank(&opt.value));
+}
+
+/// Parses a level-suffixed model ID (`<family>-<level>` or `<family>:<level>`) where `<level>`
+/// is one of [`CANONICAL_EFFORT_LEVELS`], returning `(family_id, separator, canonical_level)`.
+#[must_use]
+pub fn parse_antigravity_level_model_id(id: &str) -> Option<(String, char, String)> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for sep in [':', '-'] {
+        if let Some((family, raw_level)) = trimmed.rsplit_once(sep) {
+            let family = family.trim();
+            let level = raw_level.trim().to_ascii_lowercase();
+            if !family.is_empty() && CANONICAL_EFFORT_LEVELS.contains(&level.as_str()) {
+                return Some((family.to_owned(), sep, level));
+            }
+        }
+    }
+    None
+}
+
+fn level_display_aliases(level: &str) -> &'static [&'static str] {
+    match level {
+        "none" => &["none"],
+        "minimal" => &["minimal", "min"],
+        "low" => &["low"],
+        "medium" => &["medium", "med"],
+        "high" => &["high"],
+        "xhigh" => &["xhigh", "x-high", "extra high", "extra-high", "extra_high"],
+        "max" => &["max", "maximum"],
+        _ => &[],
+    }
+}
+
+fn strip_effort_suffix_from_display_name(display_name: &str, level: &str) -> String {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let aliases = level_display_aliases(level);
+
+    if let Some((head, tail)) = trimmed.rsplit_once(':') {
+        let tail_lower = tail.trim().to_ascii_lowercase();
+        if tail_lower == level || aliases.contains(&tail_lower.as_str()) {
+            let head_trimmed = head.trim();
+            if !head_trimmed.is_empty() {
+                return head_trimmed.to_owned();
+            }
+        }
     }
 
+    if let Some(without_close) = trimmed.strip_suffix(')')
+        && let Some((head, inside)) = without_close.rsplit_once('(')
+    {
+        let inside_lower = inside.trim().to_ascii_lowercase();
+        if inside_lower == level || aliases.contains(&inside_lower.as_str()) {
+            let head_trimmed = head.trim();
+            if !head_trimmed.is_empty() {
+                return head_trimmed.to_owned();
+            }
+        }
+    }
+
+    trimmed.to_owned()
+}
+
+/// Collapses flat level-suffixed model catalogs (Antigravity `<family>-<level>` and gateway
+/// `<family>:<level>`) into clean model family entries with ordered per-model [`ModelEffortOption`]
+/// lists:
+/// - `<family>-<level>` collapses when `>= 2` distinct canonical levels exist AND `<family>` is
+///   NOT itself present as a standalone model.
+/// - `<family>:<level>` collapses when `>= 2` distinct canonical levels exist even if a bare
+///   `<family>` entry is also present.
+#[must_use]
+pub fn collapse_antigravity_models(raw_models: Vec<AgentModelOption>) -> Vec<AgentModelOption> {
+    if raw_models.is_empty() {
+        return raw_models;
+    }
+
+    let exact_ids: HashSet<String> = raw_models
+        .iter()
+        .map(|m| m.id.trim().to_ascii_lowercase())
+        .collect();
+
+    // Group distinct levels by `(family_lower, sep)`.
+    let mut colon_levels: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut dash_levels: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for m in &raw_models {
+        if let Some((family, sep, level)) = parse_antigravity_level_model_id(&m.id) {
+            let key = family.to_ascii_lowercase();
+            match sep {
+                ':' => {
+                    colon_levels.entry(key).or_default().insert(level);
+                }
+                '-' => {
+                    dash_levels.entry(key).or_default().insert(level);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let collapsible_colon: HashSet<String> = colon_levels
+        .into_iter()
+        .filter(|(_, levels)| levels.len() >= 2)
+        .map(|(k, _)| k)
+        .collect();
+    let collapsible_dash: HashSet<String> = dash_levels
+        .into_iter()
+        .filter(|(k, levels)| levels.len() >= 2 && !exact_ids.contains(k))
+        .map(|(k, _)| k)
+        .collect();
+
+    if collapsible_colon.is_empty() && collapsible_dash.is_empty() {
+        return raw_models;
+    }
+
+    struct CollapsedFamily {
+        id: String,
+        display_name: String,
+        has_bare_base: bool,
+        context_window: Option<u32>,
+        levels: Vec<String>,
+        first_level: Option<String>,
+        bare_default_effort: Option<String>,
+    }
+
+    let mut families: HashMap<String, CollapsedFamily> = HashMap::new();
+    // Pre-pass: gather complete metadata for every collapsible family.
+    for m in &raw_models {
+        let lower_id = m.id.trim().to_ascii_lowercase();
+        if collapsible_colon.contains(&lower_id) {
+            let entry = families
+                .entry(lower_id.clone())
+                .or_insert_with(|| CollapsedFamily {
+                    id: m.id.trim().to_owned(),
+                    display_name: m.display_name.trim().to_owned(),
+                    has_bare_base: true,
+                    context_window: m.context_window,
+                    levels: Vec::new(),
+                    first_level: None,
+                    bare_default_effort: m.default_effort.clone(),
+                });
+            entry.id = m.id.trim().to_owned();
+            entry.display_name = m.display_name.trim().to_owned();
+            entry.has_bare_base = true;
+            if entry.context_window.is_none() {
+                entry.context_window = m.context_window;
+            }
+            if entry.bare_default_effort.is_none() {
+                entry.bare_default_effort = m.default_effort.clone();
+            }
+            continue;
+        }
+
+        if let Some((family, sep, level)) = parse_antigravity_level_model_id(&m.id) {
+            let key = family.to_ascii_lowercase();
+            let matches = (sep == ':' && collapsible_colon.contains(&key))
+                || (sep == '-' && collapsible_dash.contains(&key));
+            if matches {
+                let stripped = strip_effort_suffix_from_display_name(&m.display_name, &level);
+                let display_name = if stripped.is_empty() {
+                    family.clone()
+                } else {
+                    stripped
+                };
+                let entry = families.entry(key).or_insert_with(|| CollapsedFamily {
+                    id: family.clone(),
+                    display_name,
+                    has_bare_base: false,
+                    context_window: m.context_window,
+                    levels: Vec::new(),
+                    first_level: None,
+                    bare_default_effort: None,
+                });
+                if entry.context_window.is_none() {
+                    entry.context_window = m.context_window;
+                }
+                if entry.first_level.is_none() {
+                    entry.first_level = Some(level.clone());
+                }
+                if !entry.levels.iter().any(|existing| existing == &level) {
+                    entry.levels.push(level);
+                }
+            }
+        }
+    }
+
+    // Emit models preserving first-occurrence order.
+    let mut out = Vec::with_capacity(raw_models.len());
+    let mut emitted_families: HashSet<String> = HashSet::new();
+    let mut emitted_ids: HashSet<String> = HashSet::new();
+
+    for m in raw_models {
+        let lower_id = m.id.trim().to_ascii_lowercase();
+        let collapsed_key = if collapsible_colon.contains(&lower_id) {
+            Some(lower_id.clone())
+        } else if let Some((family, sep, _)) = parse_antigravity_level_model_id(&m.id) {
+            let key = family.to_ascii_lowercase();
+            let matches = (sep == ':' && collapsible_colon.contains(&key))
+                || (sep == '-' && collapsible_dash.contains(&key));
+            matches.then_some(key)
+        } else {
+            None
+        };
+
+        if let Some(key) = collapsed_key {
+            if emitted_families.insert(key.clone())
+                && let Some(fam) = families.remove(&key)
+            {
+                let mut efforts: Vec<ModelEffortOption> = fam
+                    .levels
+                    .into_iter()
+                    .map(|lvl| ModelEffortOption {
+                        label: effort_display_label(&lvl),
+                        value: lvl,
+                    })
+                    .collect();
+                sort_model_efforts(&mut efforts);
+                let default_effort = if fam.has_bare_base {
+                    fam.bare_default_effort
+                } else {
+                    fam.first_level
+                };
+                if emitted_ids.insert(fam.id.to_ascii_lowercase()) {
+                    out.push(AgentModelOption {
+                        id: fam.id,
+                        display_name: fam.display_name,
+                        context_window: fam.context_window,
+                        efforts,
+                        default_effort,
+                    });
+                }
+            }
+        } else if emitted_ids.insert(lower_id) {
+            out.push(m);
+        }
+    }
+
+    out
+}
+
+/// Finds the ACP `configOptions` entry representing model selection (`category == "model"`
+/// preferred, falling back to `id == "model"`).
+#[must_use]
+pub fn find_model_config_option(options: &[AcpConfigOption]) -> Option<&AcpConfigOption> {
+    options
+        .iter()
+        .find(|opt| {
+            opt.category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+        })
+        .or_else(|| {
+            options
+                .iter()
+                .find(|opt| opt.id.eq_ignore_ascii_case("model"))
+        })
+}
+
+/// Finds the ACP `configOptions` entry representing reasoning effort / thinking depth
+/// (`category == "thought_level"` preferred, falling back to `id` in
+/// `["thought_level", "effort", "reasoning_effort", "reasoningEffort"]`).
+#[must_use]
+pub fn find_thought_level_config_option(options: &[AcpConfigOption]) -> Option<&AcpConfigOption> {
+    options
+        .iter()
+        .find(|opt| {
+            opt.category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("thought_level"))
+        })
+        .or_else(|| {
+            options.iter().find(|opt| {
+                opt.id.eq_ignore_ascii_case("thought_level")
+                    || opt.id.eq_ignore_ascii_case("effort")
+                    || opt.id.eq_ignore_ascii_case("reasoning_effort")
+                    || opt.id.eq_ignore_ascii_case("reasoningEffort")
+            })
+        })
+}
+
+/// Extracts selectable effort choices and active default effort from an ACP `thought_level`
+/// [`AcpConfigOption`], filtering out any `"default"` sentinel choice while preserving order.
+#[must_use]
+pub fn extract_efforts_from_thought_level_option(
+    opt: &AcpConfigOption,
+) -> (Vec<ModelEffortOption>, Option<String>) {
+    let mut efforts = Vec::new();
+    let mut seen = HashSet::new();
+
+    for choice in &opt.options {
+        let val = choice.value.trim();
+        if val.is_empty() || val.eq_ignore_ascii_case("default") {
+            continue;
+        }
+        if !seen.insert(val.to_ascii_lowercase()) {
+            continue;
+        }
+        let raw_name = choice.name.trim();
+        let label = if !raw_name.is_empty() && !raw_name.eq_ignore_ascii_case(val) {
+            raw_name.to_owned()
+        } else {
+            effort_display_label(val)
+        };
+        efforts.push(ModelEffortOption {
+            value: val.to_owned(),
+            label,
+        });
+    }
+
+    let default_effort = opt
+        .current_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+        .map(|v| {
+            efforts
+                .iter()
+                .find(|e| e.value.eq_ignore_ascii_case(v))
+                .map(|e| e.value.clone())
+                .unwrap_or_else(|| v.to_owned())
+        });
+
+    (efforts, default_effort)
+}
+
+/// Parses raw ACP `models.availableModels` descriptors from a `session/new` / `session/resume` /
+/// `session/load` result.
+#[must_use]
+pub fn parse_available_models(result: &Value) -> Vec<AcpAvailableModel> {
     let Some(raw_models) = result
         .get("models")
         .and_then(|m| m.get("availableModels"))
@@ -640,7 +999,7 @@ pub fn extract_models_from_session_result(
         else {
             continue;
         };
-        let display_name = item
+        let name = item
             .get("name")
             .or_else(|| item.get("displayName"))
             .and_then(Value::as_str)
@@ -652,12 +1011,197 @@ pub fn extract_models_from_session_result(
             .get("contextWindow")
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok());
-        models.push(AgentModelOption {
+        models.push(AcpAvailableModel {
             id: id.to_owned(),
-            display_name,
+            name,
             context_window,
         });
     }
+    models
+}
+
+/// Returns `true` when `result["models"]["availableModels"]` already encodes multi-level model
+/// families (such as Antigravity `<family>-<level>` or `<family>:<level>`) whose per-model
+/// `efforts` can be derived statically without per-model `session/set_config_option` probing.
+#[must_use]
+pub fn available_models_supply_family_efforts(result: &Value) -> bool {
+    let raw: Vec<AgentModelOption> = parse_available_models(result)
+        .into_iter()
+        .map(|m| AgentModelOption {
+            id: m.id,
+            display_name: m.name,
+            context_window: m.context_window,
+            efforts: Vec::new(),
+            default_effort: None,
+        })
+        .collect();
+    collapse_antigravity_models(raw)
+        .into_iter()
+        .any(|m| !m.efforts.is_empty())
+}
+
+fn apply_live_thought_level_to_active_model(
+    models: &mut [AgentModelOption],
+    active_model_id: Option<&str>,
+    thought_opt: Option<&AcpConfigOption>,
+) {
+    let Some(opt) = thought_opt else {
+        return;
+    };
+    let (live_efforts, live_default) = extract_efforts_from_thought_level_option(opt);
+    let active_trimmed = active_model_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let target_idx = if let Some(active) = active_trimmed {
+        models
+            .iter()
+            .position(|m| m.id.eq_ignore_ascii_case(active))
+            .or_else(|| {
+                parse_antigravity_level_model_id(active).and_then(|(family, _, _)| {
+                    models
+                        .iter()
+                        .position(|m| m.id.eq_ignore_ascii_case(&family))
+                })
+            })
+    } else if models.len() == 1 {
+        Some(0)
+    } else {
+        None
+    };
+
+    if let Some(idx) = target_idx {
+        models[idx].efforts = live_efforts;
+        models[idx].default_effort = live_default;
+    }
+}
+
+/// Extracts [`AgentModelOption`] entries from ACP `configOptions` with `category == "model"` or
+/// `id == "model"`, collapsing any gateway `:<level>` choices and attaching live `thought_level`
+/// efforts onto the currently active model.
+#[must_use]
+pub fn extract_models_from_config_options(options: &[AcpConfigOption]) -> Vec<AgentModelOption> {
+    let mut raw_models = Vec::new();
+    let mut active_model_id: Option<String> = None;
+
+    for opt in options {
+        let is_model_opt = opt
+            .category
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+            || opt.id.eq_ignore_ascii_case("model");
+        if !is_model_opt {
+            continue;
+        }
+        if active_model_id.is_none() {
+            active_model_id = opt
+                .current_value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+        }
+        for choice in &opt.options {
+            raw_models.push(AgentModelOption {
+                id: choice.value.clone(),
+                display_name: choice.name.clone(),
+                context_window: None,
+                efforts: Vec::new(),
+                default_effort: None,
+            });
+        }
+    }
+
+    let mut models = collapse_antigravity_models(raw_models);
+    let thought_opt = find_thought_level_config_option(options);
+    apply_live_thought_level_to_active_model(&mut models, active_model_id.as_deref(), thought_opt);
+    models
+}
+
+/// Extracts [`AgentModelOption`] entries from ACP `session/new` `configOptions` (`model` +
+/// `thought_level`) merged with `models.availableModels` (deriving family `efforts` from
+/// `availableModels`, collapsing gateway `:<level>` choices, and giving live `thought_level`
+/// precedence for the currently active model).
+#[must_use]
+pub fn extract_models_from_session_result(
+    result: &Value,
+    config_options: &[AcpConfigOption],
+) -> Vec<AgentModelOption> {
+    let raw_available = parse_available_models(result);
+    let exact_ctx_by_id: HashMap<String, u32> = raw_available
+        .iter()
+        .filter_map(|m| m.context_window.map(|ctx| (m.id.to_ascii_lowercase(), ctx)))
+        .collect();
+    let available_as_options: Vec<AgentModelOption> = raw_available
+        .into_iter()
+        .map(|m| AgentModelOption {
+            id: m.id,
+            display_name: m.name,
+            context_window: m.context_window,
+            efforts: Vec::new(),
+            default_effort: None,
+        })
+        .collect();
+    let collapsed_available = collapse_antigravity_models(available_as_options);
+
+    let thought_opt = find_thought_level_config_option(config_options);
+    let model_opt = find_model_config_option(config_options);
+
+    if let Some(m_opt) = model_opt
+        && !m_opt.options.is_empty()
+    {
+        let raw_config_models: Vec<AgentModelOption> = m_opt
+            .options
+            .iter()
+            .map(|choice| AgentModelOption {
+                id: choice.value.clone(),
+                display_name: choice.name.clone(),
+                context_window: exact_ctx_by_id
+                    .get(&choice.value.to_ascii_lowercase())
+                    .copied(),
+                efforts: Vec::new(),
+                default_effort: None,
+            })
+            .collect();
+        let mut models = collapse_antigravity_models(raw_config_models);
+
+        // Attach family efforts & context windows derived from `models.availableModels`.
+        let family_meta_by_id: HashMap<String, &AgentModelOption> = collapsed_available
+            .iter()
+            .map(|m| (m.id.to_ascii_lowercase(), m))
+            .collect();
+        for model in &mut models {
+            if let Some(fam) = family_meta_by_id.get(&model.id.to_ascii_lowercase()) {
+                if model.efforts.is_empty() && !fam.efforts.is_empty() {
+                    model.efforts = fam.efforts.clone();
+                }
+                if model.default_effort.is_none() && fam.default_effort.is_some() {
+                    model.default_effort = fam.default_effort.clone();
+                }
+                if model.context_window.is_none() && fam.context_window.is_some() {
+                    model.context_window = fam.context_window;
+                }
+            }
+        }
+
+        // Live `thought_level` configOption takes precedence for the currently active model.
+        let active_model_id = m_opt
+            .current_value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        apply_live_thought_level_to_active_model(&mut models, active_model_id, thought_opt);
+        return models;
+    }
+
+    // No `model` configOption: use collapsed `models.availableModels` directly, applying live
+    // `thought_level` (if present) onto `models.currentModelId`.
+    let mut models = collapsed_available;
+    let current_model_id = result
+        .get("models")
+        .and_then(|m| m.get("currentModelId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    apply_live_thought_level_to_active_model(&mut models, current_model_id, thought_opt);
     models
 }
 

@@ -74,8 +74,37 @@ String formatAgentDisplayName(String? agentId) {
     'codex' => 'Codex',
     'gemini' || 'gemini-cli' => 'Gemini CLI',
     'opencode' => 'OpenCode',
+    'antigravity' || 'agy' => 'Antigravity',
     _ => raw,
   };
+}
+
+/// Concise Chinese label for a per-model [ModelEffortOption].
+String modelEffortLabel(ModelEffortOption option) {
+  return switch (option.value.trim().toLowerCase()) {
+    'none' => '关',
+    'minimal' => '极低',
+    'low' => '低',
+    'medium' => '中',
+    'high' => '高',
+    'xhigh' => '超高',
+    'max' => '最高',
+    _ => option.label.trim().isNotEmpty ? option.label.trim() : option.value,
+  };
+}
+
+/// Normalizes an optional reasoning effort value before RPC submission.
+///
+/// Blank strings and literal `'default'` normalize to `null` so the Host uses
+/// the model's default effort level.
+String? normalizeEffortValue(String? raw) {
+  final trimmed = raw?.trim();
+  if (trimmed == null ||
+      trimmed.isEmpty ||
+      trimmed.toLowerCase() == 'default') {
+    return null;
+  }
+  return trimmed;
 }
 
 /// Canonical Chinese display label for [RunStatus].

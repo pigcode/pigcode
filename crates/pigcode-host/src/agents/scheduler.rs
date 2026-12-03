@@ -575,11 +575,19 @@ impl RunScheduler {
                     agent_id: agent_id.clone(),
                 })?;
 
+        let normalized_effort = request.effort.and_then(|value| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
         let policy = ExecutionPolicySnapshot {
             permission_mode: request.permission_mode.unwrap_or(thread.permission_mode),
             plan_mode: request.plan_mode.unwrap_or(thread.plan_mode),
             model_id: request.model_id.or_else(|| thread.last_model_id.clone()),
-            effort: request.effort,
+            effort: normalized_effort,
         };
 
         let workspace_path = self

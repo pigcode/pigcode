@@ -1169,8 +1169,20 @@
             "null"
           ]
         },
+        "defaultEffort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "displayName": {
           "type": "string"
+        },
+        "efforts": {
+          "items": {
+            "$ref": "#/$defs/ModelEffortOption"
+          },
+          "type": "array"
         },
         "id": {
           "type": "string"
@@ -3074,6 +3086,22 @@
       ],
       "type": "object"
     },
+    "ModelEffortOption": {
+      "description": "Selectable reasoning effort level supported by a specific model.",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "value"
+      ],
+      "type": "object"
+    },
     "NoiseMsg0Payload": {
       "description": "Encrypted payload carried inside Noise IK handshake msg 0.",
       "oneOf": [
@@ -4554,6 +4582,12 @@
         "commandId": {
           "$ref": "#/$defs/CommandId"
         },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "instanceId": {
           "type": [
             "string",
@@ -5254,6 +5288,12 @@
         },
         "commandId": {
           "$ref": "#/$defs/CommandId"
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "instanceId": {
           "type": "string"
@@ -6820,6 +6860,9 @@
     "mobilePairPayload": {
       "$ref": "#/$defs/MobilePairPayload"
     },
+    "modelEffortOption": {
+      "$ref": "#/$defs/ModelEffortOption"
+    },
     "noiseMsg0Payload": {
       "$ref": "#/$defs/NoiseMsg0Payload"
     },
@@ -7281,6 +7324,7 @@
     "mcpUpsertParams",
     "mcpUpsertResult",
     "mobilePairPayload",
+    "modelEffortOption",
     "noiseMsg0Payload",
     "noiseMsg1Payload",
     "noticeLevel",

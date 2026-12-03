@@ -266,8 +266,73 @@ def handle_session_new(req_id, params):
                 {"modelId": "legacy-pro", "name": "Legacy Pro"},
             ],
         }
+    elif SCENARIO == "effort_policy":
+        result["configOptions"] = build_effort_policy_config("gemini-4-neon", "high")
+    elif SCENARIO == "flat_variant_effort":
+        result["models"] = {
+            "currentModelId": "gpt-5:low",
+            "availableModels": [
+                {"modelId": "gpt-5:low", "name": "GPT-5:low"},
+                {"modelId": "gpt-5:high", "name": "GPT-5:high"},
+                {"modelId": "gpt-5-max", "name": "GPT-5 (Max)"},
+            ],
+        }
 
     send_result(req_id, result)
+
+effort_state = {"model": "gemini-4-neon", "thought_level": "high"}
+
+def build_effort_policy_config(model_id, thought_level):
+    opts = [
+        {
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "currentValue": "default",
+            "options": [
+                {"value": "default", "name": "Default"},
+                {"value": "bypassPermissions", "name": "Full Access"},
+            ],
+        },
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "currentValue": model_id,
+            "options": [
+                {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+                {"value": "gemini-pro-orchestrator", "name": "Gemini Pro Orchestrator"},
+            ],
+        },
+    ]
+    if model_id == "gemini-4-neon":
+        opts.append({
+            "id": "thought_level",
+            "name": "Thinking Depth",
+            "category": "thought_level",
+            "currentValue": thought_level,
+            "options": [
+                {"value": "default", "name": "Default"},
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+                {"value": "xhigh", "name": "Extra High"},
+            ],
+        })
+    elif model_id == "claude-opus-5-5":
+        opts.append({
+            "id": "thought_level",
+            "name": "Thinking Depth",
+            "category": "thought_level",
+            "currentValue": thought_level,
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+            ],
+        })
+    return opts
 
 def handle_session_resume(req_id, params):
     sid = (params or {}).get("sessionId", "")
@@ -296,8 +361,26 @@ def handle_session_load(req_id, params):
     send_result(req_id, {"sessionId": sid})
 
 def handle_set_config_option(req_id, params):
-    if SCENARIO == "legacy_config":
+    if SCENARIO in ("legacy_config", "flat_variant_effort"):
         send_error(req_id, -32601, "Method not found: session/set_config_option")
+        return
+    if SCENARIO == "effort_policy":
+        cfg_id = (params or {}).get("configId", "")
+        val = (params or {}).get("value", "")
+        if cfg_id == "model":
+            effort_state["model"] = val
+            # Switching model resets thought_level back to that model's default ("high"), matching agy acp!
+            effort_state["thought_level"] = "high"
+        elif cfg_id == "thought_level":
+            effort_state["thought_level"] = val
+        send_result(
+            req_id,
+            {
+                "configOptions": build_effort_policy_config(
+                    effort_state["model"], effort_state["thought_level"]
+                )
+            },
+        )
         return
     send_result(req_id, {})
 
@@ -872,6 +955,7 @@ async fn defaults_catalog_presets_and_detection() {
     assert!(features.interactive_questions);
     assert!(features.graceful_interrupt);
     assert!(features.session_resume);
+    assert!(features.effort_levels);
     assert!(features.mcp_http);
 
     let presets = builtin_acp_presets();
@@ -882,10 +966,9 @@ async fn defaults_catalog_presets_and_detection() {
             .binary_candidates,
         vec!["claude-agent-acp".to_owned()]
     );
-    assert_eq!(
-        find_acp_preset("gemini").expect("gemini alias").id,
-        "gemini-acp"
-    );
+    let gemini_preset = find_acp_preset("gemini").expect("gemini alias");
+    assert_eq!(gemini_preset.id, "gemini-acp");
+    assert_eq!(gemini_preset.default_args, vec!["--acp".to_owned()]);
 
     // Custom config resolution with api_key_env injection
     let cfg = AgentLaunchConfig {
@@ -2785,4 +2868,225 @@ async fn acp_session_dispatches_extensions_and_emits_skipped_mcp_transport_notic
     assert!(!servers.iter().any(|s| s["name"] == "remote-http-only"));
 
     adapter.dispose(&handle.session_id).await.expect("dispose");
+}
+
+// ---------------------------------------------------------------------------
+// 11. ACP Runtime Reasoning Effort Policy (model-first ordering, unsupported
+//     skip, `"default"` reset, legacy leveled model normalization, flat fallback)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn acp_effort_policy_ordering_legacy_normalization_and_flat_variant_fallback() {
+    // Part A: `effort_policy` server supporting dynamic per-model `thought_level` configOptions.
+    let fixture = MockAcpFixture::new();
+    let adapter = AcpAdapter::new();
+    let cfg = fixture.launch_config("effort_policy", &[]);
+
+    // 1. Legacy leveled `model_id` (`gemini-4-neon-xhigh`, `effort: None`) normalizes to
+    //    `model = "gemini-4-neon"` FIRST, then `thought_level = "xhigh"`!
+    let legacy_policy = ExecutionPolicySnapshot::new(PermissionMode::FullAccess, false)
+        .with_model(Some("gemini-4-neon-xhigh".to_owned()));
+    let h = adapter
+        .create_session(make_create_req(
+            &fixture,
+            cfg.clone(),
+            None,
+            legacy_policy.clone(),
+        ))
+        .await
+        .expect("create_session with legacy leveled model");
+
+    let extract_set_cfg = |f: &MockAcpFixture| -> Vec<(String, String)> {
+        f.read_logged_messages()
+            .into_iter()
+            .filter(|e| e["msg"]["method"] == "session/set_config_option")
+            .map(|e| {
+                (
+                    e["msg"]["params"]["configId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    e["msg"]["params"]["value"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            })
+            .collect()
+    };
+
+    let calls_1 = extract_set_cfg(&fixture);
+    assert_eq!(
+        calls_1,
+        vec![
+            ("mode".to_owned(), "bypassPermissions".to_owned()),
+            ("model".to_owned(), "gemini-4-neon".to_owned()),
+            ("thought_level".to_owned(), "xhigh".to_owned()),
+        ],
+        "must apply model BEFORE thought_level and normalize legacy leveled ID"
+    );
+
+    // 2. Clearing `effort` to `None` on `gemini-4-neon` (which offers `"default"` while current is
+    //    `"xhigh"`) resets `thought_level` back to `"default"`.
+    let reset_policy = ExecutionPolicySnapshot::new(PermissionMode::FullAccess, false)
+        .with_model(Some("gemini-4-neon".to_owned()))
+        .with_effort(None);
+    let (_ctrl1, cancel1) = CancelSignal::channel();
+    let sink1 = CollectingSink::new();
+    let _ = adapter
+        .send(
+            make_send_req(
+                &fixture,
+                h.session_id.clone(),
+                h.native_session_id.clone(),
+                "reset effort",
+                reset_policy,
+                cancel1,
+                Arc::new(DenyAllInteractions),
+            ),
+            sink1,
+        )
+        .await
+        .expect("turn 1 reset effort");
+
+    let calls_2 = extract_set_cfg(&fixture);
+    assert_eq!(
+        calls_2.last(),
+        Some(&("thought_level".to_owned(), "default".to_owned())),
+        "clearing effort on model with explicit `default` choice must reset thought_level"
+    );
+
+    // 3. Switching to `claude-opus-5-5` with `effort = Some("xhigh")` (unsupported by Opus, which
+    //    only offers `[low, medium, high]`) switches model cleanly and skips `thought_level`!
+    let unsupported_policy = ExecutionPolicySnapshot::new(PermissionMode::FullAccess, false)
+        .with_model(Some("claude-opus-5-5".to_owned()))
+        .with_effort(Some("xhigh".to_owned()));
+    let (_ctrl2, cancel2) = CancelSignal::channel();
+    let sink2 = CollectingSink::new();
+    let _ = adapter
+        .send(
+            make_send_req(
+                &fixture,
+                h.session_id.clone(),
+                h.native_session_id.clone(),
+                "unsupported xhigh on opus",
+                unsupported_policy,
+                cancel2,
+                Arc::new(DenyAllInteractions),
+            ),
+            sink2,
+        )
+        .await
+        .expect("turn 2 unsupported effort skip");
+
+    let calls_3 = extract_set_cfg(&fixture);
+    assert_eq!(
+        &calls_3[calls_2.len()..],
+        &[("model".to_owned(), "claude-opus-5-5".to_owned())],
+        "unsupported effort for target model must be skipped cleanly without error"
+    );
+
+    // 4. Switching back to `gemini-4-neon` with `effort = Some("low")` applies `model` FIRST,
+    //    refreshes config_options, and THEN applies `thought_level = "low"`!
+    let switch_back_policy = ExecutionPolicySnapshot::new(PermissionMode::FullAccess, false)
+        .with_model(Some("gemini-4-neon".to_owned()))
+        .with_effort(Some("low".to_owned()));
+    let (_ctrl3, cancel3) = CancelSignal::channel();
+    let sink3 = CollectingSink::new();
+    let _ = adapter
+        .send(
+            make_send_req(
+                &fixture,
+                h.session_id.clone(),
+                h.native_session_id.clone(),
+                "switch back with low",
+                switch_back_policy,
+                cancel3,
+                Arc::new(DenyAllInteractions),
+            ),
+            sink3,
+        )
+        .await
+        .expect("turn 3 model switch + re-apply effort");
+
+    let calls_4 = extract_set_cfg(&fixture);
+    assert_eq!(
+        &calls_4[calls_3.len()..],
+        &[
+            ("model".to_owned(), "gemini-4-neon".to_owned()),
+            ("thought_level".to_owned(), "low".to_owned()),
+        ],
+        "switching model must re-apply effort AFTER model switch"
+    );
+
+    adapter.dispose(&h.session_id).await.expect("dispose");
+
+    // Part B: Legacy `flat_variant_effort` server with NO `thought_level` configOption and flat
+    //         `<family>:<level>` / `<family>-<level>` entries in `models.availableModels`.
+    let flat_fixture = MockAcpFixture::new();
+    let flat_cfg = flat_fixture.launch_config("flat_variant_effort", &[]);
+    let flat_policy_1 = ExecutionPolicySnapshot::new(PermissionMode::FullAccess, false)
+        .with_model(Some("gpt-5".to_owned()))
+        .with_effort(Some("high".to_owned()));
+    let h_flat = adapter
+        .create_session(make_create_req(
+            &flat_fixture,
+            flat_cfg.clone(),
+            None,
+            flat_policy_1,
+        ))
+        .await
+        .expect("create flat_variant_effort session");
+
+    let extract_set_model = |f: &MockAcpFixture| -> Vec<String> {
+        f.read_logged_messages()
+            .into_iter()
+            .filter(|e| e["msg"]["method"] == "session/set_model")
+            .map(|e| {
+                e["msg"]["params"]["modelId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        extract_set_model(&flat_fixture),
+        vec!["gpt-5:high".to_owned()],
+        "flat-variant fallback should resolve `gpt-5` + `high` to `gpt-5:high`"
+    );
+
+    // Changing effort on the same family (`gpt-5` + `max`) resolves to `gpt-5-max`!
+    let flat_policy_2 = ExecutionPolicySnapshot::new(PermissionMode::FullAccess, false)
+        .with_model(Some("gpt-5".to_owned()))
+        .with_effort(Some("max".to_owned()));
+    let (_ctrl4, cancel4) = CancelSignal::channel();
+    let sink4 = CollectingSink::new();
+    let _ = adapter
+        .send(
+            make_send_req(
+                &flat_fixture,
+                h_flat.session_id.clone(),
+                h_flat.native_session_id.clone(),
+                "flat switch to max",
+                flat_policy_2,
+                cancel4,
+                Arc::new(DenyAllInteractions),
+            ),
+            sink4,
+        )
+        .await
+        .expect("flat turn 2");
+
+    assert_eq!(
+        extract_set_model(&flat_fixture),
+        vec!["gpt-5:high".to_owned(), "gpt-5-max".to_owned()],
+        "effort change on flat-variant server must apply `<mid>-<eff>` fallback"
+    );
+
+    adapter
+        .dispose(&h_flat.session_id)
+        .await
+        .expect("dispose flat");
 }

@@ -277,6 +277,7 @@ pub(crate) async fn thread_create(inner: &DesktopRpcInner, params: Option<Value>
     start_req.agent_id = Some(resolved_agent.agent_id);
     start_req.instance_id = Some(resolved_agent.instance_id);
     start_req.model_id = parsed.model_id.or(resolved_agent.default_model_id);
+    start_req.effort = normalize_effort_param(parsed.effort);
     start_req.permission_mode = Some(parsed.permission_mode);
     start_req.plan_mode = Some(plan_mode);
     start_req.launch_config = Some(resolved_agent.launch_config);
@@ -593,6 +594,17 @@ async fn reconstruct_thread_create_replay(
         receipt,
         thread,
         run_id,
+    })
+}
+
+fn normalize_effort_param(raw: Option<String>) -> Option<String> {
+    raw.and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
     })
 }
 

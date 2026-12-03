@@ -588,6 +588,14 @@ pub enum ThreadEventPayload {
     Unknown,
 }
 
+/// Selectable reasoning effort level supported by a specific model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelEffortOption {
+    pub value: String,
+    pub label: String,
+}
+
 /// Model option offered by a configured agent instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -596,6 +604,10 @@ pub struct AgentModelOption {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<ModelEffortOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
 }
 
 const fn default_true() -> bool {

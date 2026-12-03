@@ -784,6 +784,91 @@ void main() {
         throwsFormatException,
       );
     });
+
+    test('ModelEffortOption, AgentModelOption efforts, and effort RPC params roundtrip cleanly', () {
+      _expectRoundtrip<ModelEffortOption>(
+        name: 'ModelEffortOption',
+        expected: const <String, Object?>{
+          'value': 'xhigh',
+          'label': 'Extra High',
+        },
+        fromJson: ModelEffortOption.fromJson,
+        toJson: (v) => v.toJson(),
+      );
+
+      _expectRoundtrip<AgentModelOption>(
+        name: 'AgentModelOption/withEfforts',
+        expected: const <String, Object?>{
+          'id': 'gemini-4-neon',
+          'displayName': 'Gemini 4 Neon',
+          'efforts': <Object?>[
+            <String, Object?>{'value': 'low', 'label': 'Low'},
+            <String, Object?>{'value': 'medium', 'label': 'Medium'},
+            <String, Object?>{'value': 'high', 'label': 'High'},
+            <String, Object?>{'value': 'xhigh', 'label': 'Extra High'},
+          ],
+          'defaultEffort': 'medium',
+        },
+        fromJson: AgentModelOption.fromJson,
+        toJson: (v) => v.toJson(),
+      );
+
+      final bareModel = AgentModelOption.fromJson(const <String, Object?>{
+        'id': 'gemini-pro-orchestrator',
+        'displayName': 'Orchestrator (Carbon)',
+      });
+      expect(bareModel.efforts, isEmpty);
+      expect(bareModel.defaultEffort, isNull);
+      expect(bareModel.toJson().containsKey('efforts'), isFalse);
+      expect(bareModel.toJson().containsKey('defaultEffort'), isFalse);
+
+      _expectRoundtrip<ThreadCreateParams>(
+        name: 'ThreadCreateParams/withEffort',
+        expected: const <String, Object?>{
+          'commandId': 'cmd-effort-1',
+          'projectId': 'proj-1',
+          'instanceId': 'antigravity-acp',
+          'modelId': 'gemini-4-neon',
+          'effort': 'xhigh',
+          'permissionMode': 'full-access',
+          'text': 'Run full diagnostics',
+        },
+        fromJson: ThreadCreateParams.fromJson,
+        toJson: (v) => v.toJson(),
+      );
+
+      final createNoEffort = ThreadCreateParams.fromJson(const <String, Object?>{
+        'commandId': 'cmd-effort-2',
+        'projectId': 'proj-1',
+        'instanceId': 'antigravity-acp',
+        'permissionMode': 'full-access',
+        'text': 'No effort specified',
+      });
+      expect(createNoEffort.effort, isNull);
+      expect(createNoEffort.toJson().containsKey('effort'), isFalse);
+
+      _expectRoundtrip<RunStartParams>(
+        name: 'RunStartParams/withEffort',
+        expected: const <String, Object?>{
+          'commandId': 'cmd-run-effort-1',
+          'threadId': 'th-1',
+          'text': 'Continue analysis',
+          'instanceId': 'claude-default',
+          'modelId': 'claude-opus-5-5',
+          'effort': 'high',
+        },
+        fromJson: RunStartParams.fromJson,
+        toJson: (v) => v.toJson(),
+      );
+
+      final runNoEffort = RunStartParams.fromJson(const <String, Object?>{
+        'commandId': 'cmd-run-effort-2',
+        'threadId': 'th-1',
+        'text': 'Continue default',
+      });
+      expect(runNoEffort.effort, isNull);
+      expect(runNoEffort.toJson().containsKey('effort'), isFalse);
+    });
   });
 
   group('relay-v1.json cross-language contract', () {

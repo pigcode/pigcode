@@ -24,6 +24,8 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
   ProjectId? _selectedProjectId;
   String? _selectedInstanceId;
   String? _selectedModelId;
+  String? _selectedEffort;
+  final Map<String, String?> _modelEffortPrefs = <String, String?>{};
   PermissionMode _permissionMode = PermissionMode.fullAccess;
   bool _planMode = false;
 
@@ -89,6 +91,78 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
     return options.instances.first;
   }
 
+  static String _effortPrefKey(String instanceId, String modelId) =>
+      '$instanceId::$modelId';
+
+  static String? _matchModelEffort(AgentModelOption model, String? raw) {
+    final normalized = normalizeEffortValue(raw);
+    if (normalized == null) {
+      return null;
+    }
+    final lower = normalized.toLowerCase();
+    for (final option in model.efforts) {
+      if (option.value.toLowerCase() == lower) {
+        return option.value;
+      }
+    }
+    return null;
+  }
+
+  AgentModelOption? _currentModel(AgentInstanceOption? instance) {
+    if (instance == null || instance.models.isEmpty) {
+      return null;
+    }
+    final targetId = _selectedModelId ?? instance.defaultModelId;
+    if (targetId != null) {
+      for (final model in instance.models) {
+        if (model.id == targetId) {
+          return model;
+        }
+      }
+    }
+    return instance.models.first;
+  }
+
+  void _saveEffortPref(AgentInstanceOption? instance) {
+    final model = _currentModel(instance);
+    if (instance == null || model == null || model.efforts.isEmpty) {
+      return;
+    }
+    _modelEffortPrefs[_effortPrefKey(instance.id, model.id)] =
+        _matchModelEffort(model, _selectedEffort);
+  }
+
+  void _reconcileEffortForModel(
+    AgentInstanceOption? instance, {
+    bool preserveIfValid = true,
+  }) {
+    final model = _currentModel(instance);
+    if (instance == null || model == null || model.efforts.isEmpty) {
+      _selectedEffort = null;
+      return;
+    }
+    final prefKey = _effortPrefKey(instance.id, model.id);
+    if (_modelEffortPrefs.containsKey(prefKey)) {
+      _selectedEffort = _matchModelEffort(model, _modelEffortPrefs[prefKey]);
+      return;
+    }
+    if (preserveIfValid) {
+      final matched = _matchModelEffort(model, _selectedEffort);
+      if (matched != null) {
+        _selectedEffort = matched;
+        return;
+      }
+    }
+    _selectedEffort = null;
+  }
+
+  String? _effectiveSelectedEffort(AgentModelOption? model) {
+    if (model == null || model.efforts.isEmpty) {
+      return null;
+    }
+    return _matchModelEffort(model, _selectedEffort);
+  }
+
   void _syncFieldsForInstance(AgentInstanceOption instance) {
     if (instance.models.isEmpty) {
       _selectedModelId = instance.defaultModelId;
@@ -96,6 +170,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
         !instance.models.any((m) => m.id == _selectedModelId)) {
       _selectedModelId = instance.defaultModelId ?? instance.models.first.id;
     }
+    _reconcileEffortForModel(instance);
 
     final supported = instance.supportedPermissionModes;
     if (supported.isNotEmpty && !supported.contains(_permissionMode)) {
@@ -127,12 +202,17 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
     if (projectId == null || instanceId == null || text.isEmpty) {
       return;
     }
+    final currentInstance = _currentInstance(
+      ref.read(sidebarProvider).draftOptions,
+    );
+    final currentModel = _currentModel(currentInstance);
     final result = await ref
         .read(sidebarProvider.notifier)
         .createThread(
           projectId: projectId,
           instanceId: instanceId,
           modelId: _selectedModelId,
+          effort: _effectiveSelectedEffort(currentModel),
           permissionMode: _permissionMode,
           planMode: _planMode,
           text: text,
@@ -151,6 +231,8 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
     final instances = options?.instances ?? const <AgentInstanceOption>[];
     final currentInstance = _currentInstance(options);
     final models = currentInstance?.models ?? const <AgentModelOption>[];
+    final currentModel = _currentModel(currentInstance);
+    final efforts = currentModel?.efforts ?? const <ModelEffortOption>[];
     final permissionChoices =
         (currentInstance != null &&
             currentInstance.supportedPermissionModes.isNotEmpty)
@@ -295,6 +377,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                             (i) => i.id == value,
                           );
                           setState(() {
+                            _saveEffortPref(currentInstance);
                             _selectedInstanceId = value;
                             _syncFieldsForInstance(matched);
                           });
@@ -323,7 +406,29 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                               .toList(growable: false),
                           onChanged: (value) {
                             setState(() {
+                              _saveEffortPref(currentInstance);
                               _selectedModelId = value;
+                              _reconcileEffortForModel(currentInstance);
+                            });
+                          },
+                        ),
+                      ],
+                      if (efforts.isNotEmpty) ...<Widget>[
+                        const PigcodeHairline(),
+                        _EffortPickerRow(
+                          options: efforts,
+                          selectedValue: _effectiveSelectedEffort(currentModel),
+                          onSelected: (next) {
+                            setState(() {
+                              _selectedEffort = next;
+                              if (currentInstance != null &&
+                                  currentModel != null) {
+                                _modelEffortPrefs[_effortPrefKey(
+                                      currentInstance.id,
+                                      currentModel.id,
+                                    )] =
+                                    next;
+                              }
                             });
                           },
                         ),
@@ -518,21 +623,7 @@ class _SheetDropdownRow<T> extends StatelessWidget {
           const SizedBox(width: 12),
           Expanded(
             flex: 5,
-            child: DropdownButtonFormField<T>(
-              key: fieldKey,
-              initialValue: value,
-              isExpanded: true,
-              dropdownColor: c.elevated,
-              icon: Icon(
-                Icons.keyboard_arrow_down_rounded,
-                size: 18,
-                color: c.textMuted,
-              ),
-              style: TextStyle(
-                fontSize: 13.5,
-                fontWeight: FontWeight.w400,
-                color: c.textPrimary,
-              ),
+            child: InputDecorator(
               decoration: InputDecoration(
                 isDense: true,
                 filled: true,
@@ -554,11 +645,132 @@ class _SheetDropdownRow<T> extends StatelessWidget {
                   borderSide: BorderSide(color: c.focusBorder, width: 0.9),
                 ),
               ),
-              items: items,
-              onChanged: onChanged,
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<T>(
+                  key: fieldKey,
+                  value: value,
+                  isDense: true,
+                  isExpanded: true,
+                  dropdownColor: c.elevated,
+                  icon: Icon(
+                    Icons.keyboard_arrow_down_rounded,
+                    size: 18,
+                    color: c.textMuted,
+                  ),
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w400,
+                    color: c.textPrimary,
+                  ),
+                  items: items,
+                  onChanged: onChanged,
+                ),
+              ),
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _EffortPickerRow extends StatelessWidget {
+  const _EffortPickerRow({
+    required this.options,
+    required this.selectedValue,
+    required this.onSelected,
+  });
+
+  final List<ModelEffortOption> options;
+  final String? selectedValue;
+  final ValueChanged<String?> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PigcodeColors.of(context);
+    return Padding(
+      key: const ValueKey<String>('new-thread-effort-row'),
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            '思考深度',
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+              color: c.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: <Widget>[
+              _EffortOptionPill(
+                key: const ValueKey<String>('new-thread-effort-default'),
+                label: '默认',
+                selected: selectedValue == null,
+                onTap: () => onSelected(null),
+              ),
+              for (final option in options)
+                _EffortOptionPill(
+                  key: ValueKey<String>('new-thread-effort-${option.value}'),
+                  label: modelEffortLabel(option),
+                  selected:
+                      selectedValue != null &&
+                      selectedValue!.toLowerCase() ==
+                          option.value.toLowerCase(),
+                  onTap: () => onSelected(option.value),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _EffortOptionPill extends StatelessWidget {
+  const _EffortOptionPill({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PigcodeColors.of(context);
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(999),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+          decoration: BoxDecoration(
+            color: selected ? c.primaryBg : c.field,
+            borderRadius: BorderRadius.circular(999),
+            border: selected
+                ? null
+                : Border.all(color: c.controlBorder, width: 0.5),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w500,
+              color: selected ? c.primaryFg : c.textSecondary,
+            ),
+          ),
+        ),
       ),
     );
   }

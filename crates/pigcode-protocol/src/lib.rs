@@ -51,12 +51,13 @@ pub use domain::{
     CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES,
     DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary,
     ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile, McpProbeSummary,
-    McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport, NoticeLevel,
-    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
-    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
-    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
-    SystemDefaultAccountSummary, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
-    ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary, sanitize_host_paths_for_mobile,
+    McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
+    ModelEffortOption, NoticeLevel, PendingRequestKind, PendingRequestView, PermissionMode,
+    PlanStep, PlanStepStatus, ProjectId, ProjectSummary, QuestionAnswer, QuestionItem,
+    QuestionOption, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
+    SkillRef, SkillScope, SkillSource, SkillSummary, SystemDefaultAccountSummary, ThreadEvent,
+    ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
+    WorktreeSummary, sanitize_host_paths_for_mobile,
 };
 pub use framing::{FrameReassembler, FramingError, encode_frames, encode_frames_for_role};
 pub use methods::{authorize_method, is_method_allowed};
@@ -163,6 +164,86 @@ mod tests {
         assert_eq!(
             authorize_method(DeviceRole::Mobile, methods::desktop_only::ATTACHMENT_READ),
             Err(ErrorCode::Forbidden)
+        );
+    }
+
+    #[test]
+    fn model_efforts_and_run_effort_roundtrip_with_backward_compat() {
+        // Legacy AgentModelOption without efforts/defaultEffort decodes and omits empty fields.
+        let legacy_model: AgentModelOption = serde_json::from_str(
+            r#"{"id":"claude-sonnet-4-5","displayName":"Claude Sonnet 4.5","contextWindow":200000}"#,
+        )
+        .expect("decode legacy model");
+        assert!(legacy_model.efforts.is_empty());
+        assert_eq!(legacy_model.default_effort, None);
+        let legacy_json = serde_json::to_string(&legacy_model).expect("encode legacy model");
+        assert!(!legacy_json.contains("efforts"));
+        assert!(!legacy_json.contains("defaultEffort"));
+
+        // Model with per-model efforts + defaultEffort roundtrips in camelCase.
+        let model = AgentModelOption {
+            id: "gemini-4-neon".into(),
+            display_name: "Gemini 4 Neon".into(),
+            context_window: None,
+            efforts: vec![
+                ModelEffortOption {
+                    value: "low".into(),
+                    label: "Low".into(),
+                },
+                ModelEffortOption {
+                    value: "xhigh".into(),
+                    label: "Extra High".into(),
+                },
+            ],
+            default_effort: Some("high".into()),
+        };
+        let encoded = serde_json::to_value(&model).expect("encode model");
+        assert_eq!(encoded["efforts"][0]["value"], "low");
+        assert_eq!(encoded["efforts"][1]["label"], "Extra High");
+        assert_eq!(encoded["defaultEffort"], "high");
+        assert_eq!(
+            serde_json::from_value::<AgentModelOption>(encoded).expect("decode model"),
+            model
+        );
+
+        // ThreadCreateParams and RunStartParams carry optional effort and omit when None.
+        let create = methods::ThreadCreateParams {
+            command_id: CommandId("cmd_1".into()),
+            project_id: ProjectId("proj_1".into()),
+            worktree_id: None,
+            instance_id: "antigravity-acp".into(),
+            model_id: Some("gemini-4-neon".into()),
+            effort: Some("xhigh".into()),
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: None,
+            text: "Hello".into(),
+            attachment_ids: Vec::new(),
+            skill_refs: Vec::new(),
+        };
+        let create_val = serde_json::to_value(&create).expect("encode ThreadCreateParams");
+        assert_eq!(create_val["effort"], "xhigh");
+        assert_eq!(
+            serde_json::from_value::<methods::ThreadCreateParams>(create_val).expect("decode"),
+            create
+        );
+
+        let run_none = methods::RunStartParams {
+            command_id: CommandId("cmd_2".into()),
+            thread_id: ThreadId("th_1".into()),
+            text: "Next".into(),
+            instance_id: None,
+            model_id: None,
+            effort: None,
+            permission_mode: None,
+            plan_mode: None,
+            attachment_ids: Vec::new(),
+            skill_refs: Vec::new(),
+        };
+        let run_val = serde_json::to_value(&run_none).expect("encode RunStartParams");
+        assert!(run_val.get("effort").is_none());
+        assert_eq!(
+            serde_json::from_value::<methods::RunStartParams>(run_val).expect("decode"),
+            run_none
         );
     }
 

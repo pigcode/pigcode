@@ -60,17 +60,19 @@ pub(crate) async fn handle_run_start(
         return rpc_err(id, ErrorCode::InvalidParams, "modelId must not be empty");
     }
 
-    let fingerprint = compute_request_fingerprint(
-        shared::RUN_START,
-        &json!({
-            "threadId": parsed.thread_id.0,
-            "text": parsed.text,
-            "instanceId": parsed.instance_id,
-            "modelId": parsed.model_id,
-            "permissionMode": parsed.permission_mode,
-            "planMode": parsed.plan_mode,
-        }),
-    );
+    let effort = normalize_effort_param(parsed.effort);
+    let mut fp_payload = json!({
+        "threadId": parsed.thread_id.0,
+        "text": parsed.text,
+        "instanceId": parsed.instance_id,
+        "modelId": parsed.model_id,
+        "permissionMode": parsed.permission_mode,
+        "planMode": parsed.plan_mode,
+    });
+    if let Some(ref eff) = effort {
+        fp_payload["effort"] = json!(eff);
+    }
+    let fingerprint = compute_request_fingerprint(shared::RUN_START, &fp_payload);
 
     let inner = dispatcher.inner();
     let _cmd_guard = inner.inflight_commands.lock(&parsed.command_id).await;
@@ -126,7 +128,7 @@ pub(crate) async fn handle_run_start(
             model_id: parsed.model_id,
             permission_mode: parsed.permission_mode,
             plan_mode: parsed.plan_mode,
-            effort: None,
+            effort,
             launch_config,
             workspace_path: None,
             enable_checkpoints: None,
@@ -156,6 +158,17 @@ pub(crate) async fn handle_run_start(
         status: started.initial_status,
     };
     rpc_ok(id, &result)
+}
+
+fn normalize_effort_param(raw: Option<String>) -> Option<String> {
+    raw.and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
 }
 
 async fn replay_run_start_receipt(

@@ -487,5 +487,106 @@ void main() {
         expect(container.read(threadProvider).errorMessage, isNull);
       },
     );
+
+    test(
+      'forwards normalized reasoning effort on run.start and omits default/blank values',
+      () async {
+        final store = InMemorySecureStore();
+        final hostKey = await testHostKeyPair(seedByte: 55);
+        final hostId = await hostKey.fingerprintHex();
+        final transport = FakeRpcTransport();
+        final capturedParams = <RunStartParams>[];
+
+        transport.onRequest = (req, t) {
+          switch (req.method) {
+            case RpcMethods.hostStatus:
+              t.respondSuccess(
+                req.id,
+                HostStatusResult(
+                  hostId: hostId,
+                  hostName: '测试主机',
+                  protocolVersion: 1,
+                  runtime: 'pigcode-host',
+                  activeRuns: 0,
+                  pendingRequests: 0,
+                ).toJson(),
+              );
+            case RpcMethods.threadSubscribe:
+              t.respondSuccess(
+                req.id,
+                const ThreadSubscribeResult(
+                  latestSeq: 0,
+                  hasMore: false,
+                  events: <ThreadEvent>[],
+                ).toJson(),
+              );
+            case RpcMethods.threadUnsubscribe:
+              t.respondSuccess(
+                req.id,
+                const ThreadUnsubscribeResult(unsubscribed: true).toJson(),
+              );
+            case RpcMethods.runStart:
+              final params = RunStartParams.fromJson(
+                req.params! as Map<String, Object?>,
+              );
+              capturedParams.add(params);
+              t.respondSuccess(
+                req.id,
+                RunStartResult(
+                  receipt: CommandReceipt(
+                    commandId: params.commandId,
+                    createdAt: fixedTestNow.toIso8601String(),
+                    result: const <String, Object?>{'runId': 'run-effort'},
+                  ),
+                  runId: 'run-effort-${capturedParams.length}',
+                  status: RunStatus.running,
+                ).toJson(),
+              );
+          }
+        };
+
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) => FakeHostConnectionDriver(transport: transport),
+        );
+
+        final container = ProviderContainer(
+          overrides: <Override>[
+            secureStoreProvider.overrideWithValue(store),
+            connectionDriverFactoryProvider.overrideWithValue(factory),
+            uuidGeneratorProvider.overrideWithValue(() => 'uuid-effort-run'),
+            clockProvider.overrideWithValue(() => fixedTestNow),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostId,
+              hostName: '测试主机',
+              hostPublicKey: hostKey.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'tok-effort',
+            );
+        await container.read(connectionProvider.notifier).connectToHost(hostId);
+
+        final notifier = container.read(threadProvider.notifier);
+        await notifier.openThread('th-effort');
+
+        await notifier.sendMessage(
+          '深度排查竞态问题',
+          modelId: 'gemini-4-neon',
+          effort: ' xhigh ',
+        );
+        await notifier.sendMessage('普通追问', effort: 'default');
+        await notifier.sendMessage('空白 effort', effort: '   ');
+
+        expect(capturedParams, hasLength(3));
+        expect(capturedParams[0].modelId, equals('gemini-4-neon'));
+        expect(capturedParams[0].effort, equals('xhigh'));
+        expect(capturedParams[1].effort, isNull);
+        expect(capturedParams[2].effort, isNull);
+      },
+    );
   });
 }

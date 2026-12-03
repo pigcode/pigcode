@@ -1344,25 +1344,33 @@ final class AgentInstanceOption {
 final class AgentModelOption {
   const AgentModelOption({
     this.contextWindow,
+    this.defaultEffort,
     required this.displayName,
+    this.efforts = const <ModelEffortOption>[],
     required this.id,
   });
 
   factory AgentModelOption.fromJson(Map<String, Object?> json) {
     return AgentModelOption(
       contextWindow: readOptionalJsonInt(json, 'contextWindow'),
+      defaultEffort: readOptionalJsonString(json, 'defaultEffort'),
       displayName: readJsonString(json, 'displayName'),
+      efforts: readOptionalJsonList<ModelEffortOption>(json, 'efforts', (item) => ModelEffortOption.fromJson(coerceJsonObject(item, 'efforts'))) ?? const <ModelEffortOption>[],
       id: readJsonString(json, 'id'),
     );
   }
 
   final int? contextWindow;
+  final String? defaultEffort;
   final String displayName;
+  final List<ModelEffortOption> efforts;
   final String id;
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (contextWindow != null) 'contextWindow': contextWindow,
+        if (defaultEffort != null) 'defaultEffort': defaultEffort,
         'displayName': displayName,
+        if (efforts.isNotEmpty) 'efforts': efforts.map((item) => item.toJson()).toList(),
         'id': id,
       };
 
@@ -1371,18 +1379,22 @@ final class AgentModelOption {
       identical(this, other) ||
       (other is AgentModelOption &&
           contextWindow == other.contextWindow &&
+          defaultEffort == other.defaultEffort &&
           displayName == other.displayName &&
+          jsonDeepEquals(efforts, other.efforts) &&
           id == other.id);
 
   @override
   int get hashCode => Object.hash(
         contextWindow.hashCode,
+        defaultEffort.hashCode,
         displayName.hashCode,
+        jsonDeepHash(efforts),
         id.hashCode,
       );
 
   @override
-  String toString() => 'AgentModelOption(contextWindow: $contextWindow, displayName: $displayName, id: $id)';
+  String toString() => 'AgentModelOption(contextWindow: $contextWindow, defaultEffort: $defaultEffort, displayName: $displayName, efforts: $efforts, id: $id)';
 }
 
 /// Tool approval details presented to the user.
@@ -2020,6 +2032,45 @@ final class McpToolSummary {
 
   @override
   String toString() => 'McpToolSummary(description: $description, name: $name)';
+}
+
+/// Selectable reasoning effort level supported by a specific model.
+final class ModelEffortOption {
+  const ModelEffortOption({
+    required this.label,
+    required this.value,
+  });
+
+  factory ModelEffortOption.fromJson(Map<String, Object?> json) {
+    return ModelEffortOption(
+      label: readJsonString(json, 'label'),
+      value: readJsonString(json, 'value'),
+    );
+  }
+
+  final String label;
+  final String value;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'label': label,
+        'value': value,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ModelEffortOption &&
+          label == other.label &&
+          value == other.value);
+
+  @override
+  int get hashCode => Object.hash(
+        label.hashCode,
+        value.hashCode,
+      );
+
+  @override
+  String toString() => 'ModelEffortOption(label: $label, value: $value)';
 }
 
 /// View of a pending approval or question request.

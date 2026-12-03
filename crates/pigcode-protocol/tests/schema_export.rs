@@ -122,6 +122,8 @@ fn draft_2020_12_schema_is_deterministic_forward_compatible_and_complete() {
         "RunSummary",
         "ThreadEvent",
         "ThreadEventPayload",
+        "ModelEffortOption",
+        "AgentModelOption",
         "PendingRequestView",
         "HostEvent",
         "HostStatusResult",

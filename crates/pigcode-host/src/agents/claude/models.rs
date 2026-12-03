@@ -6,12 +6,13 @@ use std::collections::HashSet;
 use std::process::Stdio;
 use std::time::Duration;
 
-use pigcode_protocol::AgentModelOption;
+use pigcode_protocol::{AgentModelOption, ModelEffortOption};
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tracing::debug;
 use uuid::Uuid;
 
+use crate::agents::acp::turn::{effort_display_label, sort_model_efforts};
 use crate::agents::adapter::{AgentError, AgentLaunchConfig, AgentSlashCommand};
 use crate::agents::claude::detect::{BinaryResolution, resolve_claude_binary};
 use crate::agents::claude::launch::{
@@ -35,6 +36,7 @@ pub struct FallbackModelSpec {
     pub id: &'static str,
     pub display_name: &'static str,
     pub context_window: Option<u32>,
+    pub efforts: &'static [&'static str],
 }
 
 /// Canonical fallback Claude model list (`default`, `opus`, `sonnet`, `haiku`) per RFC 02 §5.2.
@@ -43,21 +45,25 @@ pub const CLAUDE_FALLBACK_MODELS: &[FallbackModelSpec] = &[
         id: "default",
         display_name: "Default (Claude Code)",
         context_window: None,
+        efforts: &[],
     },
     FallbackModelSpec {
         id: "opus",
         display_name: "Claude Opus",
         context_window: Some(200_000),
+        efforts: &["low", "medium", "high"],
     },
     FallbackModelSpec {
         id: "sonnet",
         display_name: "Claude Sonnet",
         context_window: Some(200_000),
+        efforts: &["low", "medium", "high"],
     },
     FallbackModelSpec {
         id: "haiku",
         display_name: "Claude Haiku",
         context_window: Some(200_000),
+        efforts: &[],
     },
 ];
 
@@ -70,6 +76,15 @@ pub fn fallback_models() -> Vec<AgentModelOption> {
             id: spec.id.to_owned(),
             display_name: spec.display_name.to_owned(),
             context_window: spec.context_window,
+            efforts: spec
+                .efforts
+                .iter()
+                .map(|&lvl| ModelEffortOption {
+                    value: lvl.to_owned(),
+                    label: effort_display_label(lvl),
+                })
+                .collect(),
+            default_effort: None,
         })
         .collect()
 }
@@ -374,6 +389,8 @@ fn parse_single_model(entry: &Value) -> Option<AgentModelOption> {
             id: id_str.to_owned(),
             display_name: id_str.to_owned(),
             context_window: None,
+            efforts: Vec::new(),
+            default_effort: None,
         });
     }
 
@@ -400,11 +417,98 @@ fn parse_single_model(entry: &Value) -> Option<AgentModelOption> {
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
 
+    let (efforts, default_effort) = parse_claude_model_efforts(obj);
+
     Some(AgentModelOption {
         id: id.to_owned(),
         display_name: display_name.to_owned(),
         context_window,
+        efforts,
+        default_effort,
     })
+}
+
+fn parse_claude_model_efforts(
+    obj: &serde_json::Map<String, Value>,
+) -> (Vec<ModelEffortOption>, Option<String>) {
+    let supports_effort = obj
+        .get("supportsEffort")
+        .or_else(|| obj.get("supports_effort"))
+        .and_then(Value::as_bool);
+    if supports_effort == Some(false) {
+        return (Vec::new(), None);
+    }
+
+    let mut efforts = Vec::new();
+    if let Some(levels) = obj
+        .get("supportedEffortLevels")
+        .or_else(|| obj.get("supported_effort_levels"))
+        .and_then(Value::as_array)
+    {
+        for item in levels {
+            if let Some(raw) = item.as_str() {
+                let val = raw.trim();
+                if val.is_empty() || val.eq_ignore_ascii_case("default") {
+                    continue;
+                }
+                let canonical_val = val.to_ascii_lowercase();
+                efforts.push(ModelEffortOption {
+                    label: effort_display_label(&canonical_val),
+                    value: canonical_val,
+                });
+            } else if let Some(level_obj) = item.as_object()
+                && let Some(raw_val) = level_obj
+                    .get("value")
+                    .or_else(|| level_obj.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            {
+                let canonical_val = raw_val.to_ascii_lowercase();
+                let label = level_obj
+                    .get("label")
+                    .or_else(|| level_obj.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&canonical_val))
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| effort_display_label(&canonical_val));
+                efforts.push(ModelEffortOption {
+                    value: canonical_val,
+                    label,
+                });
+            }
+        }
+    }
+
+    if efforts.is_empty() && supports_effort == Some(true) {
+        for lvl in ["low", "medium", "high"] {
+            efforts.push(ModelEffortOption {
+                value: lvl.to_owned(),
+                label: effort_display_label(lvl),
+            });
+        }
+    }
+
+    sort_model_efforts(&mut efforts);
+
+    let default_effort = obj
+        .get("defaultEffort")
+        .or_else(|| obj.get("default_effort"))
+        .or_else(|| obj.get("defaultEffortLevel"))
+        .or_else(|| obj.get("default_effort_level"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        .map(|raw| {
+            efforts
+                .iter()
+                .find(|e| e.value.eq_ignore_ascii_case(raw))
+                .map(|e| e.value.clone())
+                .unwrap_or_else(|| raw.to_ascii_lowercase())
+        });
+
+    (efforts, default_effort)
 }
 
 fn extract_commands_from_value(payload: &Value) -> Vec<AgentSlashCommand> {
@@ -464,19 +568,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_models_contain_canonical_four_tiers() {
+    fn fallback_models_contain_canonical_four_tiers_with_per_model_efforts() {
         let models = fallback_models();
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["default", "opus", "sonnet", "haiku"]);
+
+        assert!(models[0].efforts.is_empty());
+        let expected: Vec<&str> = vec!["low", "medium", "high"];
+        assert_eq!(
+            models[1]
+                .efforts
+                .iter()
+                .map(|e| e.value.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            models[2]
+                .efforts
+                .iter()
+                .map(|e| e.value.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(models[3].efforts.is_empty());
     }
 
     #[test]
-    fn parses_initialize_models_and_commands() {
+    fn parses_initialize_models_efforts_and_commands() {
         let payload = json!({
             "models": [
-                { "value": "default", "displayName": "Default (recommended)" },
-                { "value": "claude-sonnet-4-5", "displayName": "Sonnet 4.5", "contextWindow": 200000 },
-                { "id": "claude-opus-4-1", "display_name": "Opus 4.1", "context_window": 200000 },
+                {
+                    "value": "default",
+                    "displayName": "Default (recommended)",
+                    "supportsEffort": true,
+                    "supportedEffortLevels": ["max", "low", "high", "medium", "xhigh"],
+                    "defaultEffort": "high"
+                },
+                {
+                    "value": "claude-sonnet-4-5",
+                    "displayName": "Sonnet 4.5",
+                    "contextWindow": 200000,
+                    "supportsEffort": true,
+                    "supportedEffortLevels": ["low", "medium", "high"]
+                },
+                {
+                    "id": "claude-haiku-4-5",
+                    "display_name": "Haiku 4.5",
+                    "context_window": 200000,
+                    "supportsEffort": false,
+                    "supportedEffortLevels": ["low", "high"]
+                },
+                {
+                    "id": "claude-opus-4-1",
+                    "display_name": "Opus 4.1",
+                    "context_window": 200000,
+                    "supportsEffort": true
+                },
                 { "value": "claude-sonnet-4-5", "displayName": "Duplicate" }
             ],
             "commands": [
@@ -486,11 +634,51 @@ mod tests {
         });
 
         let parsed = parse_initialize_response(&payload);
-        assert_eq!(parsed.models.len(), 3);
+        assert_eq!(parsed.models.len(), 4);
+
         assert_eq!(parsed.models[0].id, "default");
+        assert_eq!(
+            parsed.models[0]
+                .efforts
+                .iter()
+                .map(|e| (e.value.as_str(), e.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
+                ("xhigh", "Extra High"),
+                ("max", "Max"),
+            ]
+        );
+        assert_eq!(parsed.models[0].default_effort.as_deref(), Some("high"));
+
         assert_eq!(parsed.models[1].id, "claude-sonnet-4-5");
         assert_eq!(parsed.models[1].context_window, Some(200_000));
-        assert_eq!(parsed.models[2].id, "claude-opus-4-1");
+        assert_eq!(
+            parsed.models[1]
+                .efforts
+                .iter()
+                .map(|e| e.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high"]
+        );
+
+        assert_eq!(parsed.models[2].id, "claude-haiku-4-5");
+        assert!(
+            parsed.models[2].efforts.is_empty(),
+            "supportsEffort=false must always yield empty efforts"
+        );
+
+        assert_eq!(parsed.models[3].id, "claude-opus-4-1");
+        assert_eq!(
+            parsed.models[3]
+                .efforts
+                .iter()
+                .map(|e| e.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high"]
+        );
 
         assert_eq!(parsed.commands.len(), 2);
         assert_eq!(parsed.commands[0].name, "compact");

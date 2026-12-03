@@ -243,5 +243,254 @@ void main() {
         expect(find.text('编写端到端回归测试'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'NewThreadSheet updates per-model thinking depth dynamically and forwards effort in thread.create',
+      (tester) async {
+        final store = InMemorySecureStore();
+        final hostKey = await testHostKeyPair(seedByte: 84);
+        final hostId = await hostKey.fingerprintHex();
+        final transport = FakeRpcTransport();
+        ThreadCreateParams? createdParams;
+
+        const antigravityDraftOptions = ThreadDraftOptionsResult(
+          defaultInstanceId: 'antigravity-acp',
+          instances: <AgentInstanceOption>[
+            AgentInstanceOption(
+              id: 'antigravity-acp',
+              agentId: 'antigravity',
+              displayName: 'Antigravity (ACP)',
+              available: true,
+              defaultModelId: 'gemini-4-neon',
+              supportsPlanMode: false,
+              models: <AgentModelOption>[
+                AgentModelOption(
+                  id: 'gemini-4-neon',
+                  displayName: 'Gemini 4 Neon',
+                  defaultEffort: 'medium',
+                  efforts: <ModelEffortOption>[
+                    ModelEffortOption(value: 'low', label: 'Low'),
+                    ModelEffortOption(value: 'medium', label: 'Medium'),
+                    ModelEffortOption(value: 'high', label: 'High'),
+                    ModelEffortOption(value: 'xhigh', label: 'Extra High'),
+                  ],
+                ),
+                AgentModelOption(
+                  id: 'claude-opus-5-5',
+                  displayName: 'Claude Opus 5.5',
+                  efforts: <ModelEffortOption>[
+                    ModelEffortOption(value: 'low', label: 'Low'),
+                    ModelEffortOption(value: 'medium', label: 'Medium'),
+                    ModelEffortOption(value: 'high', label: 'High'),
+                  ],
+                ),
+                AgentModelOption(
+                  id: 'gemini-pro-orchestrator',
+                  displayName: 'Orchestrator (Carbon)',
+                ),
+              ],
+              supportedPermissionModes: <PermissionMode>[
+                PermissionMode.fullAccess,
+                PermissionMode.approvalRequired,
+              ],
+            ),
+          ],
+        );
+
+        transport.onRequest = (req, t) {
+          switch (req.method) {
+            case RpcMethods.hostStatus:
+              t.respondSuccess(
+                req.id,
+                HostStatusResult(
+                  hostId: hostId,
+                  hostName: '开发主机',
+                  protocolVersion: 1,
+                  runtime: 'pigcode-host',
+                  activeRuns: 0,
+                  pendingRequests: 0,
+                ).toJson(),
+              );
+            case RpcMethods.projectList:
+              t.respondSuccess(
+                req.id,
+                ProjectListResult(
+                  projects: <ProjectSummary>[
+                    buildTestProject(id: 'proj-1', name: 'Pigcode 主仓'),
+                  ],
+                ).toJson(),
+              );
+            case RpcMethods.threadList:
+              t.respondSuccess(
+                req.id,
+                const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
+              );
+            case RpcMethods.threadDraftOptions:
+              t.respondSuccess(req.id, antigravityDraftOptions.toJson());
+            case RpcMethods.threadCreate:
+              createdParams = ThreadCreateParams.fromJson(
+                req.params! as Map<String, Object?>,
+              );
+              final created = buildTestThread(
+                id: 'th-effort-1',
+                hostId: hostId,
+                projectId: createdParams!.projectId,
+                title: createdParams!.text,
+                status: ThreadStatus.running,
+              );
+              t.respondSuccess(
+                req.id,
+                ThreadCreateResult(
+                  receipt: CommandReceipt(
+                    commandId: createdParams!.commandId,
+                    createdAt: fixedTestNow.toIso8601String(),
+                    result: const <String, Object?>{'ok': true},
+                  ),
+                  runId: 'run-effort-1',
+                  thread: created,
+                ).toJson(),
+              );
+            case RpcMethods.threadSubscribe:
+              t.respondSuccess(
+                req.id,
+                const ThreadSubscribeResult(
+                  events: <ThreadEvent>[],
+                  hasMore: false,
+                  latestSeq: 0,
+                ).toJson(),
+              );
+            case RpcMethods.threadUnsubscribe:
+              t.respondSuccess(
+                req.id,
+                const ThreadUnsubscribeResult(unsubscribed: true).toJson(),
+              );
+          }
+        };
+
+        final factory = FakeHostConnectionDriverFactory(
+          driverBuilder: (_) => FakeHostConnectionDriver(
+            transport: transport,
+            connectChannel: TransportChannel.lan,
+          ),
+        );
+
+        final container = ProviderContainer(
+          overrides: <Override>[
+            secureStoreProvider.overrideWithValue(store),
+            connectionDriverFactoryProvider.overrideWithValue(factory),
+            uuidGeneratorProvider.overrideWithValue(() => 'uuid-effort-create'),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(hostProfilesProvider.notifier)
+            .savePairedHost(
+              hostId: hostId,
+              hostName: '开发主机',
+              hostPublicKey: hostKey.publicKeyBase64Url,
+              relayUrl: 'wss://relay.example.com/ws/v1/connect',
+              relayToken: 'tok-ui-effort',
+            );
+        await container.read(connectionProvider.notifier).connectToHost(hostId);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const MaterialApp(home: SidebarPage()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('sidebar-new-thread-fab')),
+        );
+        await tester.pumpAndSettle();
+
+        // Gemini 4 Neon shows 默认 + 低/中/高/超高.
+        expect(
+          find.byKey(const ValueKey<String>('new-thread-effort-row')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('new-thread-effort-xhigh')),
+          findsOneWidget,
+        );
+
+        // Select xhigh on Gemini 4 Neon.
+        await tester.tap(
+          find.byKey(const ValueKey<String>('new-thread-effort-xhigh')),
+        );
+        await tester.pumpAndSettle();
+
+        // Switch model to Claude Opus 5.5 -> xhigh disappears and effort resets to 默认.
+        await tester.tap(
+          find.byKey(const ValueKey<String>('new-thread-model-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Claude Opus 5.5').last);
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey<String>('new-thread-effort-row')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('new-thread-effort-high')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('new-thread-effort-xhigh')),
+          findsNothing,
+        );
+
+        // Switch model to Orchestrator (Carbon) -> effort row is completely omitted.
+        await tester.tap(
+          find.byKey(const ValueKey<String>('new-thread-model-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Orchestrator (Carbon)').last);
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey<String>('new-thread-effort-row')),
+          findsNothing,
+        );
+
+        // Switch back to Gemini 4 Neon -> saved xhigh preference is restored and submitted.
+        await tester.tap(
+          find.byKey(const ValueKey<String>('new-thread-model-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Gemini 4 Neon').last);
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey<String>('new-thread-effort-xhigh')),
+          findsOneWidget,
+        );
+
+        final promptField = find.byKey(
+          const ValueKey<String>('new-thread-prompt-input'),
+        );
+        await tester.ensureVisible(promptField);
+        await tester.pumpAndSettle();
+        await tester.enterText(promptField, '使用超高思考深度做架构评审');
+        await tester.pumpAndSettle();
+
+        final submitButton = find.byKey(
+          const ValueKey<String>('new-thread-submit-button'),
+        );
+        await tester.ensureVisible(submitButton);
+        await tester.pumpAndSettle();
+        await tester.tap(submitButton);
+        await tester.pumpAndSettle();
+
+        expect(createdParams, isNotNull);
+        expect(createdParams!.instanceId, equals('antigravity-acp'));
+        expect(createdParams!.modelId, equals('gemini-4-neon'));
+        expect(createdParams!.effort, equals('xhigh'));
+      },
+    );
   });
 }

@@ -498,6 +498,7 @@ async fn agent_configure_partial_patch_validation_disabled_guard_and_builtin_res
                 worktree_id: None,
                 instance_id: "claude".to_owned(),
                 model_id: None,
+                effort: None,
                 permission_mode: PermissionMode::ApprovalRequired,
                 plan_mode: None,
                 text: "Hello".to_owned(),

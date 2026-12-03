@@ -26,12 +26,13 @@ use crate::domain::{
     CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES,
     DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary,
     ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile, McpProbeSummary,
-    McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport, NoticeLevel,
-    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
-    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
-    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
-    SystemDefaultAccountSummary, ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus,
-    ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
+    McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
+    ModelEffortOption, NoticeLevel, PendingRequestKind, PendingRequestView, PermissionMode,
+    PlanStep, PlanStepStatus, ProjectId, ProjectSummary, QuestionAnswer, QuestionItem,
+    QuestionOption, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
+    SkillRef, SkillScope, SkillSource, SkillSummary, SystemDefaultAccountSummary, ThreadEvent,
+    ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
+    WorktreeSummary,
 };
 use crate::framing::FRAGMENT_MARKER;
 use crate::methods::{
@@ -222,6 +223,7 @@ struct ProtocolV1Schema {
     pending_request_view: PendingRequestView,
     thread_event: ThreadEvent,
     thread_event_payload: ThreadEventPayload,
+    model_effort_option: ModelEffortOption,
     agent_model_option: AgentModelOption,
     agent_instance_origin: AgentInstanceOrigin,
     account_family: AccountFamily,
@@ -738,6 +740,7 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "PendingRequestView"
         | "ThreadEvent"
         | "ThreadEventPayload"
+        | "ModelEffortOption"
         | "AgentModelOption"
         | "AgentInstanceOrigin"
         | "AccountFamily"

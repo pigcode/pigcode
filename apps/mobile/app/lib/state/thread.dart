@@ -427,6 +427,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     String text, {
     String? instanceId,
     String? modelId,
+    String? effort,
     PermissionMode? permissionMode,
     bool? planMode,
   }) async {
@@ -453,6 +454,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
           text: trimmed,
           instanceId: instanceId,
           modelId: modelId,
+          effort: normalizeEffortValue(effort),
           permissionMode: permissionMode,
           planMode: planMode,
         ),

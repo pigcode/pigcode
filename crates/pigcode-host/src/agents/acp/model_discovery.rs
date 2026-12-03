@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use pigcode_protocol::AgentModelOption;
+use pigcode_protocol::{AgentModelOption, ModelEffortOption};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -36,11 +36,13 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agents::acp::catalog::ResolvedAcpLaunch;
-use crate::agents::acp::connection::ACP_AUTH_REQUIRED;
+use crate::agents::acp::connection::{ACP_AUTH_REQUIRED, JSONRPC_METHOD_NOT_FOUND};
 use crate::agents::acp::session::{ACP_PROTOCOL_VERSION, parse_initialize_result};
 use crate::agents::acp::turn::{
-    AcpConfigOption, extract_metadata_update, extract_models_from_session_result,
-    parse_config_options,
+    AcpConfigOption, available_models_supply_family_efforts, collapse_antigravity_models,
+    effort_display_label, extract_efforts_from_thought_level_option, extract_metadata_update,
+    extract_models_from_session_result, find_model_config_option, find_thought_level_config_option,
+    parse_config_options, sort_model_efforts,
 };
 use crate::agents::process_tree::{
     ProcessTreeRegistry, TrackedProcessRecord, capture_process_record, configure_isolated_command,
@@ -61,6 +63,18 @@ pub const ACP_SESSION_DISCOVERY_INIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Grace period for best-effort `session/delete` or `session/close` cleanup (`500ms`).
 const SESSION_DISPOSE_GRACE: Duration = Duration::from_millis(500);
+
+/// Maximum number of models probed via `session/set_config_option` during ephemeral discovery.
+const MAX_EFFORT_SWEEP_MODELS: usize = 64;
+
+/// Total wall-clock budget for per-model `session/set_config_option` effort discovery (`2.5s`).
+const EFFORT_SWEEP_TOTAL_BUDGET: Duration = Duration::from_millis(2_500);
+
+/// Per-call timeout for a single `session/set_config_option` probe during discovery (`400ms`).
+const EFFORT_SWEEP_PER_CALL_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// Minimum remaining discovery budget required to attempt per-model effort sweeping (`1s`).
+const EFFORT_SWEEP_MIN_REMAINING_BUDGET: Duration = Duration::from_secs(1);
 
 /// Grace period after dropping `stdin` before escalating to process-tree termination.
 const STDIN_EOF_GRACE: Duration = Duration::from_millis(150);
@@ -141,53 +155,78 @@ pub fn classify_cli_fast_path(program: &Path) -> Option<CliModelFastPath> {
     }
 }
 
-/// Discovers selectable models for a resolved ACP launch using a CLI fast-path when available
-/// (`opencode models` / `agy models`), falling back to a bounded ephemeral ACP `initialize` ->
-/// `session/new` -> `session/delete`/`session/close` handshake.
+/// Discovers selectable models for a resolved ACP launch:
+/// - `opencode` / `opencode2`: tries disposable ACP session discovery FIRST (capturing pretty
+///   display names and exact per-model `thought_level` efforts via bounded `session/set_config_option`
+///   probing + `session/delete`), falling back cleanly to `<program> models` CLI if ACP fails or
+///   times out.
+/// - `agy` (Antigravity CLI): runs `<program> models` CLI fast-path FIRST (collapsing level-suffixed
+///   rows into model families with per-model efforts), falling back to ACP session discovery.
+/// - All other ACP launches: runs bounded ephemeral ACP `initialize` -> `session/new` -> optional
+///   per-model effort sweep -> `session/delete`/`session/close`.
 pub async fn discover_acp_models(
     launch: &ResolvedAcpLaunch,
     profile_dir: Option<&Path>,
 ) -> Vec<AgentModelOption> {
-    if let Some(flavor) = classify_cli_fast_path(&launch.program) {
-        let cli_models = match flavor {
-            CliModelFastPath::OpenCode => {
-                run_cli_models_fast_path(
-                    launch,
-                    profile_dir,
-                    OPENCODE_CLI_MODELS_TIMEOUT,
-                    "opencode-models",
-                    parse_opencode_models_output,
-                )
-                .await
+    match classify_cli_fast_path(&launch.program) {
+        Some(CliModelFastPath::OpenCode) => {
+            let acp_models = discover_models_via_acp_session(
+                launch,
+                profile_dir,
+                ACP_SESSION_DISCOVERY_TOTAL_TIMEOUT,
+                ACP_SESSION_DISCOVERY_INIT_TIMEOUT,
+            )
+            .await;
+            if !acp_models.is_empty() {
+                return acp_models;
             }
-            CliModelFastPath::Antigravity => {
-                run_cli_models_fast_path(
-                    launch,
-                    profile_dir,
-                    AGY_CLI_MODELS_TIMEOUT,
-                    "agy-models",
-                    parse_agy_models_output,
-                )
-                .await
-            }
-        };
-        if !cli_models.is_empty() {
-            return cli_models;
+            debug!(
+                program = %launch.program.display(),
+                "OpenCode ACP session discovery returned empty; falling back to CLI `models`"
+            );
+            run_cli_models_fast_path(
+                launch,
+                profile_dir,
+                OPENCODE_CLI_MODELS_TIMEOUT,
+                "opencode-models",
+                parse_opencode_models_output,
+            )
+            .await
         }
-        debug!(
-            program = %launch.program.display(),
-            ?flavor,
-            "CLI models fast-path returned empty; falling back to generic ACP session discovery"
-        );
+        Some(CliModelFastPath::Antigravity) => {
+            let cli_models = run_cli_models_fast_path(
+                launch,
+                profile_dir,
+                AGY_CLI_MODELS_TIMEOUT,
+                "agy-models",
+                parse_agy_models_output,
+            )
+            .await;
+            if !cli_models.is_empty() {
+                return cli_models;
+            }
+            debug!(
+                program = %launch.program.display(),
+                "agy CLI models fast-path returned empty; falling back to generic ACP session discovery"
+            );
+            discover_models_via_acp_session(
+                launch,
+                profile_dir,
+                ACP_SESSION_DISCOVERY_TOTAL_TIMEOUT,
+                ACP_SESSION_DISCOVERY_INIT_TIMEOUT,
+            )
+            .await
+        }
+        None => {
+            discover_models_via_acp_session(
+                launch,
+                profile_dir,
+                ACP_SESSION_DISCOVERY_TOTAL_TIMEOUT,
+                ACP_SESSION_DISCOVERY_INIT_TIMEOUT,
+            )
+            .await
+        }
     }
-
-    discover_models_via_acp_session(
-        launch,
-        profile_dir,
-        ACP_SESSION_DISCOVERY_TOTAL_TIMEOUT,
-        ACP_SESSION_DISCOVERY_INIT_TIMEOUT,
-    )
-    .await
 }
 
 /// Parses `opencode models` output supporting BOTH:
@@ -223,6 +262,7 @@ pub fn parse_opencode_models_output(raw: &str) -> Vec<AgentModelOption> {
 
         let mut display_name = model_id.clone();
         let mut context_window = annotation_ctx;
+        let mut efforts: Vec<ModelEffortOption> = Vec::new();
 
         // Look ahead for an optional OpenCode 1.x `--verbose` JSON metadata block.
         let mut next_idx = i + 1;
@@ -243,6 +283,7 @@ pub fn parse_opencode_models_output(raw: &str) -> Vec<AgentModelOption> {
                 if let Some(ctx) = extract_opencode_context_window(&meta) {
                     context_window = Some(ctx);
                 }
+                efforts = extract_opencode_variants(&meta);
             }
             i = after_block;
         } else {
@@ -254,6 +295,8 @@ pub fn parse_opencode_models_output(raw: &str) -> Vec<AgentModelOption> {
                 id: model_id,
                 display_name,
                 context_window,
+                efforts,
+                default_effort: None,
             });
         }
     }
@@ -263,7 +306,8 @@ pub fn parse_opencode_models_output(raw: &str) -> Vec<AgentModelOption> {
 
 /// Parses `agy models` output matching exact 2-column `<model_id>\t<Display Name>` TSV lines
 /// (ignoring non-TSV status banners such as `Fetching available models...`), deduplicating by
-/// `id` while preserving output order.
+/// `id` and collapsing `<family>-<level>` / `<family>:<level>` rows into clean model families
+/// with ordered per-model `efforts` and `default_effort`.
 #[must_use]
 pub fn parse_agy_models_output(raw: &str) -> Vec<AgentModelOption> {
     let mut models = Vec::new();
@@ -296,11 +340,13 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<AgentModelOption> {
                 id: id.to_owned(),
                 display_name: display_name.to_owned(),
                 context_window: None,
+                efforts: Vec::new(),
+                default_effort: None,
             });
         }
     }
 
-    models
+    collapse_antigravity_models(models)
 }
 
 /// Runs `<launch.program> models` with Windows shim unwrapping, isolated process groups,
@@ -642,19 +688,127 @@ pub async fn discover_models_via_acp_session(
         if config_options.is_empty() && !streamed_config_options.is_empty() {
             config_options = streamed_config_options.clone();
         }
-        let discovered = dedup_models(extract_models_from_session_result(
+        let mut discovered = dedup_models(extract_models_from_session_result(
             &session_res,
             &config_options,
         ));
 
-        // Step 3: Cleanly dispose the ephemeral session via `session/delete` (preferred) or
-        // `session/close` when advertised by `initialize`.
-        if let Some(session_id) = session_res
+        let session_id = session_res
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        // Step 2b: Optional bounded per-model `session/set_config_option` sweep to discover exact
+        // per-model `thought_level` / `effort` choices (e.g. OpenCode v2 `opencode acp`) when:
+        // - `configOptions` advertises a `model` selector with >1 models
+        // - `models.availableModels` did NOT already supply family efforts (e.g. Antigravity)
+        // - `configOptions` choices did NOT already collapse from gateway `:<level>` entries
+        // - remaining wall-clock budget > 1s (reserving grace for `session/delete`/`session/close`).
+        let mut next_req_id: u64 = 10;
+        if let Some(ref sid) = session_id
+            && let Some(model_opt) = find_model_config_option(&config_options)
+            && discovered.len() > 1
+            && !available_models_supply_family_efforts(&session_res)
+            && !(discovered.iter().any(|m| !m.efforts.is_empty())
+                && model_opt.options.len() > discovered.len())
+            && remaining_budget(deadline) > EFFORT_SWEEP_MIN_REMAINING_BUDGET
         {
+            let model_config_id = model_opt.id.clone();
+            let initial_active = model_opt
+                .current_value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+            let dispose_reserve = deadline
+                .checked_sub(SESSION_DISPOSE_GRACE)
+                .unwrap_or(deadline);
+            let sweep_deadline = (Instant::now() + EFFORT_SWEEP_TOTAL_BUDGET).min(dispose_reserve);
+            let mut probed = 0usize;
+            let mut consecutive_errors = 0usize;
+
+            for model in &mut discovered {
+                if probed >= MAX_EFFORT_SWEEP_MODELS {
+                    break;
+                }
+                if initial_active.as_deref() == Some(model.id.to_ascii_lowercase().as_str()) {
+                    continue;
+                }
+                let call_budget =
+                    remaining_budget(sweep_deadline).min(EFFORT_SWEEP_PER_CALL_TIMEOUT);
+                if call_budget.is_zero() {
+                    break;
+                }
+
+                let req_id = next_req_id;
+                next_req_id = next_req_id.saturating_add(1);
+                probed += 1;
+                streamed_config_options.clear();
+
+                let set_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": sid,
+                        "configId": model_config_id,
+                        "value": model.id,
+                    }
+                });
+                if write_ndjson_frame(&mut stdin, &set_req).await.is_err() {
+                    break;
+                }
+
+                match tokio::time::timeout(
+                    call_budget,
+                    read_rpc_response(&mut reader, req_id, &mut streamed_config_options),
+                )
+                .await
+                {
+                    Ok(Ok(RpcOutcome::Result(res))) => {
+                        consecutive_errors = 0;
+                        let mut updated_opts = res
+                            .get("configOptions")
+                            .map(parse_config_options)
+                            .unwrap_or_default();
+                        if updated_opts.is_empty() && !streamed_config_options.is_empty() {
+                            updated_opts = streamed_config_options.clone();
+                        }
+                        if updated_opts.is_empty() {
+                            // Server does not report updated configOptions on model switch.
+                            break;
+                        }
+                        if let Some(thought_opt) = find_thought_level_config_option(&updated_opts) {
+                            let (efforts, default_effort) =
+                                extract_efforts_from_thought_level_option(thought_opt);
+                            model.efforts = efforts;
+                            model.default_effort = default_effort;
+                        } else {
+                            model.efforts.clear();
+                            model.default_effort = None;
+                        }
+                    }
+                    Ok(Ok(RpcOutcome::Error { code, .. })) if code == JSONRPC_METHOD_NOT_FOUND => {
+                        break;
+                    }
+                    Ok(Ok(RpcOutcome::Error { .. })) => {
+                        consecutive_errors += 1;
+                        if consecutive_errors >= 3 {
+                            break;
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Step 3: Cleanly dispose the ephemeral session via `session/delete` (preferred) or
+        // `session/close` when advertised by `initialize`.
+        if let Some(ref sid) = session_id {
             let dispose_method = if init_info.capabilities.delete_session {
                 Some("session/delete")
             } else if init_info.capabilities.close_session {
@@ -663,18 +817,23 @@ pub async fn discover_models_via_acp_session(
                 None
             };
             if let Some(method) = dispose_method {
+                let dispose_req_id = next_req_id;
                 let dispose_req = json!({
                     "jsonrpc": "2.0",
-                    "id": 5,
+                    "id": dispose_req_id,
                     "method": method,
-                    "params": { "sessionId": session_id }
+                    "params": { "sessionId": sid }
                 });
                 if write_ndjson_frame(&mut stdin, &dispose_req).await.is_ok() {
                     let wait_budget = remaining_budget(deadline).min(SESSION_DISPOSE_GRACE);
                     if !wait_budget.is_zero() {
                         let _dispose_reply = tokio::time::timeout(
                             wait_budget,
-                            read_rpc_response(&mut reader, 5, &mut streamed_config_options),
+                            read_rpc_response(
+                                &mut reader,
+                                dispose_req_id,
+                                &mut streamed_config_options,
+                            ),
                         )
                         .await;
                     }
@@ -1029,6 +1188,25 @@ fn extract_opencode_context_window(meta: &Value) -> Option<u32> {
         .filter(|&v| v > 0)
 }
 
+fn extract_opencode_variants(meta: &Value) -> Vec<ModelEffortOption> {
+    let Some(variants) = meta.get("variants").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut efforts = Vec::with_capacity(variants.len());
+    for key in variants.keys() {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            continue;
+        }
+        efforts.push(ModelEffortOption {
+            value: trimmed.to_owned(),
+            label: effort_display_label(trimmed),
+        });
+    }
+    sort_model_efforts(&mut efforts);
+    efforts
+}
+
 fn collect_json_block(lines: &[&str], start: usize) -> (String, usize) {
     let mut out = String::new();
     let mut depth = 0i32;
@@ -1116,6 +1294,10 @@ opencode/big-pickle
     "output": 16384
   },
   "variants": {
+    "default": {},
+    "max": { "reasoning": "max" },
+    "low": { "reasoning": "low" },
+    "xhigh": { "reasoning": "xhigh" },
     "fast": { "reasoning": false }
   }
 }
@@ -1136,23 +1318,270 @@ Warning: skipping deprecated provider https://example.com/api
         assert_eq!(models[2].context_window, Some(128_000));
         assert_eq!(models[3].display_name, "Big Pickle");
         assert_eq!(models[3].context_window, Some(200_000));
+        assert_eq!(
+            models[3]
+                .efforts
+                .iter()
+                .map(|e| (e.value.as_str(), e.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("low", "Low"),
+                ("xhigh", "Extra High"),
+                ("max", "Max"),
+                ("fast", "Fast"),
+            ]
+        );
     }
 
     #[test]
-    fn parse_agy_models_parses_strict_two_column_tsv_and_ignores_banners() {
+    fn parse_agy_models_collapses_20_lines_into_8_families_with_exact_efforts() {
         let output = "\x1b[2mFetching available models...\x1b[0m\n\
 ID\tName\n\
-gemini-2.5-pro\tGemini 2.5 Pro\n\
-claude-sonnet-4-5\tClaude Sonnet 4.5 (Thinking)\n\
-gemini-2.5-pro\tGemini 2.5 Pro Duplicate\n\
+gemini-4-neon-high\tGemini 4 Neon (High)\n\
+gemini-4-neon-xhigh\tGemini 4 Neon (Extra High)\n\
+gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
+gemini-4-neon-low\tGemini 4 Neon (Low)\n\
+gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n\
+gemini-4-carbon-high\tGemini 4 Carbon (High)\n\
+gemini-4-carbon-low\tGemini 4 Carbon (Low)\n\
+gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n\
+gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n\
+gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n\
+gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n\
+gemini-pro-orchestrator-neon\tGemini Pro Orchestrator Neon\n\
+gemini-pro-orchestrator\tGemini Pro Orchestrator\n\
+gemini-pro-orchestrator-argon\tGemini Pro Orchestrator Argon\n\
+claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
+claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n\
+claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n\
+claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n\
+claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n\
+claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n\
 not-a-tsv-line\n\
 too\tmany\tcolumns\n";
+
         let models = parse_agy_models_output(output);
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "gemini-2.5-pro");
-        assert_eq!(models[0].display_name, "Gemini 2.5 Pro");
-        assert_eq!(models[1].id, "claude-sonnet-4-5");
-        assert_eq!(models[1].display_name, "Claude Sonnet 4.5 (Thinking)");
+        assert_eq!(models.len(), 8);
+
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-pro-orchestrator-neon",
+                "gemini-pro-orchestrator",
+                "gemini-pro-orchestrator-argon",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+            ]
+        );
+
+        fn effort_vals(m: &AgentModelOption) -> Vec<&str> {
+            m.efforts.iter().map(|e| e.value.as_str()).collect()
+        }
+
+        assert_eq!(models[0].display_name, "Gemini 4 Neon");
+        assert_eq!(
+            effort_vals(&models[0]),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(models[0].efforts[3].label, "Extra High");
+        assert_eq!(models[0].default_effort.as_deref(), Some("high"));
+
+        assert_eq!(models[1].display_name, "Gemini 4 Carbon");
+        assert_eq!(effort_vals(&models[1]), vec!["low", "medium", "high"]);
+        assert_eq!(models[1].default_effort.as_deref(), Some("medium"));
+
+        assert_eq!(models[2].display_name, "Gemini 4 Hydrogen");
+        assert_eq!(
+            effort_vals(&models[2]),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(models[2].default_effort.as_deref(), Some("high"));
+
+        // Standalone orchestrator models keep zero efforts and no default_effort.
+        for orch in &models[3..6] {
+            assert!(orch.efforts.is_empty());
+            assert_eq!(orch.default_effort, None);
+        }
+
+        assert_eq!(models[6].display_name, "Claude Opus 5.5");
+        assert_eq!(effort_vals(&models[6]), vec!["low", "medium", "high"]);
+        assert_eq!(models[6].default_effort.as_deref(), Some("high"));
+
+        assert_eq!(models[7].display_name, "Claude Sonnet 5.5");
+        assert_eq!(effort_vals(&models[7]), vec!["low", "medium", "high"]);
+        assert_eq!(models[7].default_effort.as_deref(), Some("high"));
+
+        // Edge cases: single-level `qwen-max` stays standalone; bare + `-level` does not collapse;
+        // bare + `:level` DOES collapse into a single family entry.
+        let edge_raw = vec![
+            AgentModelOption {
+                id: "qwen-max".into(),
+                display_name: "Qwen Max".into(),
+                context_window: None,
+                efforts: Vec::new(),
+                default_effort: None,
+            },
+            AgentModelOption {
+                id: "alpha".into(),
+                display_name: "Alpha".into(),
+                context_window: None,
+                efforts: Vec::new(),
+                default_effort: None,
+            },
+            AgentModelOption {
+                id: "alpha-low".into(),
+                display_name: "Alpha (Low)".into(),
+                context_window: None,
+                efforts: Vec::new(),
+                default_effort: None,
+            },
+            AgentModelOption {
+                id: "alpha-high".into(),
+                display_name: "Alpha (High)".into(),
+                context_window: None,
+                efforts: Vec::new(),
+                default_effort: None,
+            },
+            AgentModelOption {
+                id: "beta".into(),
+                display_name: "Beta".into(),
+                context_window: Some(128_000),
+                efforts: Vec::new(),
+                default_effort: None,
+            },
+            AgentModelOption {
+                id: "beta:high".into(),
+                display_name: "Beta:high".into(),
+                context_window: None,
+                efforts: Vec::new(),
+                default_effort: None,
+            },
+            AgentModelOption {
+                id: "beta:low".into(),
+                display_name: "Beta:low".into(),
+                context_window: None,
+                efforts: Vec::new(),
+                default_effort: None,
+            },
+        ];
+        let collapsed = collapse_antigravity_models(edge_raw);
+        let edge_ids: Vec<&str> = collapsed.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            edge_ids,
+            vec!["qwen-max", "alpha", "alpha-low", "alpha-high", "beta"]
+        );
+        assert!(collapsed[0].efforts.is_empty());
+        assert_eq!(effort_vals(&collapsed[4]), vec!["low", "high"]);
+        assert_eq!(collapsed[4].context_window, Some(128_000));
+        assert_eq!(collapsed[4].default_effort, None);
+    }
+
+    #[test]
+    fn extract_models_from_session_result_merges_config_options_available_models_and_thought_level()
+    {
+        let session_result = json!({
+            "sessionId": "sess-agy-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                        { "value": "claude-opus-5-5", "name": "Claude Opus 5.5" },
+                        { "value": "gemini-pro-orchestrator", "name": "Gemini Pro Orchestrator" }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "name": "Thinking Depth",
+                    "category": "thought_level",
+                    "currentValue": "xhigh",
+                    "options": [
+                        { "value": "default", "name": "Default" },
+                        { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" },
+                        { "value": "xhigh", "name": "Extra High" }
+                    ]
+                }
+            ],
+            "models": {
+                "currentModelId": "gemini-4-neon",
+                "availableModels": [
+                    { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)", "contextWindow": 1000000 },
+                    { "modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)" },
+                    { "modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)", "contextWindow": 200000 },
+                    { "modelId": "claude-opus-5-5-medium", "name": "Claude Opus 5.5 (Medium)" },
+                    { "modelId": "claude-opus-5-5-low", "name": "Claude Opus 5.5 (Low)" },
+                    { "modelId": "gemini-pro-orchestrator", "name": "Gemini Pro Orchestrator" }
+                ]
+            }
+        });
+        let config_options = parse_config_options(&session_result["configOptions"]);
+        let models = extract_models_from_session_result(&session_result, &config_options);
+
+        assert_eq!(models.len(), 3);
+        // Live `thought_level` (4 levels, excluding "default", default_effort = "xhigh") takes
+        // precedence over the 2-level subset in `availableModels` for the active model!
+        assert_eq!(models[0].id, "gemini-4-neon");
+        assert_eq!(models[0].context_window, Some(1_000_000));
+        assert_eq!(
+            models[0]
+                .efforts
+                .iter()
+                .map(|e| e.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(models[0].default_effort.as_deref(), Some("xhigh"));
+
+        // Non-active family derives its exact per-model efforts from `availableModels`.
+        assert_eq!(models[1].id, "claude-opus-5-5");
+        assert_eq!(models[1].context_window, Some(200_000));
+        assert_eq!(
+            models[1]
+                .efforts
+                .iter()
+                .map(|e| e.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high"]
+        );
+        assert_eq!(models[1].default_effort.as_deref(), Some("high"));
+
+        // Standalone model has empty efforts.
+        assert_eq!(models[2].id, "gemini-pro-orchestrator");
+        assert!(models[2].efforts.is_empty());
+
+        // Legacy `availableModels`-only response (no `configOptions[model]`) also collapses cleanly.
+        let legacy_only = json!({
+            "models": {
+                "availableModels": [
+                    { "modelId": "gpt-5:high", "name": "GPT-5:high" },
+                    { "modelId": "gpt-5:low", "name": "GPT-5:low" },
+                    { "modelId": "haiku", "name": "Haiku" }
+                ]
+            }
+        });
+        let legacy_models = extract_models_from_session_result(&legacy_only, &[]);
+        assert_eq!(legacy_models.len(), 2);
+        assert_eq!(legacy_models[0].id, "gpt-5");
+        assert_eq!(legacy_models[0].display_name, "GPT-5");
+        assert_eq!(
+            legacy_models[0]
+                .efforts
+                .iter()
+                .map(|e| e.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "high"]
+        );
+        assert_eq!(legacy_models[1].id, "haiku");
+        assert!(legacy_models[1].efforts.is_empty());
     }
 
     #[test]
@@ -1397,17 +1826,25 @@ exit 1
             ..AgentLaunchConfig::default()
         };
 
-        // 1. Positive discovery + cache hit (no second subprocess invocation).
+        // 1. Positive discovery (OpenCode tries ACP first, falls back to `models` CLI) + cache hit.
         let first = adapter.list_models(&cfg).await.expect("first list_models");
         assert_eq!(first.len(), 2);
         assert_eq!(first[0].id, "anthropic/claude-sonnet-4-5");
-        let second = adapter.list_models(&cfg).await.expect("cached list_models");
-        assert_eq!(second, first);
-        let calls = fs::read_to_string(&count_file)
+        let calls_after_first = fs::read_to_string(&count_file)
             .unwrap_or_default()
             .lines()
             .count();
-        assert_eq!(calls, 1, "second call should hit positive TTL cache");
+        assert!(calls_after_first >= 1);
+        let second = adapter.list_models(&cfg).await.expect("cached list_models");
+        assert_eq!(second, first);
+        let calls_after_second = fs::read_to_string(&count_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            calls_after_second, calls_after_first,
+            "second call should hit positive TTL cache without respawning"
+        );
 
         // 2. Explicit invalidation forces a fresh discovery.
         adapter.invalidate_model_cache(Some(&cfg));
@@ -1415,11 +1852,14 @@ exit 1
             .list_models(&cfg)
             .await
             .expect("re-probed list_models");
-        let calls = fs::read_to_string(&count_file)
+        let calls_after_third = fs::read_to_string(&count_file)
             .unwrap_or_default()
             .lines()
             .count();
-        assert_eq!(calls, 2, "invalidate_model_cache must trigger re-probe");
+        assert!(
+            calls_after_third > calls_after_second,
+            "invalidate_model_cache must trigger re-probe"
+        );
 
         // 3. Changing env/account fingerprint automatically misses cache and caches negative result.
         fs::write(&count_file, "").unwrap();
@@ -1575,5 +2015,183 @@ for line in sys.stdin:
         );
 
         adapter.dispose(&handle.session_id).await.expect("dispose");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_acp_session_discovery_sweeps_per_model_efforts_and_deletes_session() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let calls_log = dir.path().join("opencode-sweep.log");
+        let mock_opencode = dir.path().join("opencode");
+        fs::write(
+            &mock_opencode,
+            format!(
+                r#"#!/usr/bin/env python3
+import json
+import sys
+
+log_path = r"{}"
+if len(sys.argv) > 1 and sys.argv[1] == "models":
+    print("fallback/should-not-be-used")
+    sys.exit(0)
+
+MODEL_OPTS = [
+    {{"value": "opencode/big-pickle", "name": "Big Pickle"}},
+    {{"value": "deepseek/deepseek-v4-pro", "name": "DeepSeek V4 Pro"}},
+    {{"value": "flint/flint-40b-free", "name": "Flint 40B Free"}},
+]
+
+EFFORTS_BY_MODEL = {{
+    "opencode/big-pickle": None,
+    "deepseek/deepseek-v4-pro": ("high", ["default", "none", "low", "high", "max"]),
+    "flint/flint-40b-free": ("medium", ["low", "medium", "high", "xhigh", "max"]),
+}}
+
+def build_config_options(current_model):
+    opts = [
+        {{
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "currentValue": current_model,
+            "options": MODEL_OPTS,
+        }}
+    ]
+    eff = EFFORTS_BY_MODEL.get(current_model)
+    if eff is not None:
+        cur_eff, levels = eff
+        opts.append({{
+            "id": "effort",
+            "name": "Reasoning Effort",
+            "category": "thought_level",
+            "currentValue": cur_eff,
+            "options": [{{"value": v, "name": v}} for v in levels],
+        }})
+    return opts
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {{}}
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(f"{{method}}:{{params.get('configId', '')}}={{params.get('value', '')}}\n")
+
+    if method == "initialize":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "opencode", "version": "2.4.1"}},
+                "agentCapabilities": {{"sessionCapabilities": {{"delete": {{}}}}}},
+                "authMethods": [],
+            }},
+        }}
+    elif method == "session/new":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": "oc-ephemeral-1",
+                "configOptions": build_config_options("opencode/big-pickle"),
+            }},
+        }}
+    elif method == "session/set_config_option":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "configOptions": build_config_options(params.get("value", "")),
+            }},
+        }}
+    elif method == "session/delete":
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}
+
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_opencode, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let launch = ResolvedAcpLaunch {
+            preset_id: Some("opencode-acp".to_owned()),
+            display_name: "OpenCode (ACP)".to_owned(),
+            program: mock_opencode,
+            args: vec!["acp".to_owned()],
+            env: BTreeMap::new(),
+            effective_path: None,
+            auth_method_id: None,
+            live_only_override: None,
+            mcp_stdio_fallback: None,
+            extra_mcp_servers: Vec::new(),
+            static_models: Vec::new(),
+            static_commands: Vec::new(),
+        };
+
+        let models = discover_acp_models(&launch, Some(dir.path())).await;
+        assert_eq!(models.len(), 3);
+
+        assert_eq!(models[0].id, "opencode/big-pickle");
+        assert_eq!(models[0].display_name, "Big Pickle");
+        assert!(models[0].efforts.is_empty());
+
+        assert_eq!(models[1].id, "deepseek/deepseek-v4-pro");
+        assert_eq!(models[1].display_name, "DeepSeek V4 Pro");
+        assert_eq!(
+            models[1]
+                .efforts
+                .iter()
+                .map(|e| e.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["none", "low", "high", "max"]
+        );
+        assert_eq!(models[1].default_effort.as_deref(), Some("high"));
+
+        assert_eq!(models[2].id, "flint/flint-40b-free");
+        assert_eq!(models[2].display_name, "Flint 40B Free");
+        assert_eq!(
+            models[2]
+                .efforts
+                .iter()
+                .map(|e| (e.value.as_str(), e.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
+                ("xhigh", "Extra High"),
+                ("max", "Max"),
+            ]
+        );
+        assert_eq!(models[2].default_effort.as_deref(), Some("medium"));
+
+        let calls = fs::read_to_string(&calls_log).unwrap_or_default();
+        assert!(
+            calls.contains("session/set_config_option:model=deepseek/deepseek-v4-pro"),
+            "expected set_config_option sweep for deepseek: {calls}"
+        );
+        assert!(
+            calls.contains("session/set_config_option:model=flint/flint-40b-free"),
+            "expected set_config_option sweep for flint: {calls}"
+        );
+        assert!(
+            !calls.contains("session/set_config_option:model=opencode/big-pickle"),
+            "initial active model from session/new does not need redundant re-probing: {calls}"
+        );
+        assert!(
+            calls.contains("session/delete"),
+            "expected ephemeral OpenCode session cleanup via session/delete: {calls}"
+        );
     }
 }

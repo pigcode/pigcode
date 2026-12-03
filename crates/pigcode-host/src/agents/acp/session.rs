@@ -36,9 +36,10 @@ use crate::agents::acp::permissions::{
     handle_permission_request,
 };
 use crate::agents::acp::turn::{
-    AcpConfigOption, AcpModeDescriptor, TurnNormalizer, extract_metadata_update,
-    extract_models_from_config_options, extract_models_from_session_result, parse_available_modes,
-    parse_config_options,
+    AcpAvailableModel, AcpConfigOption, AcpModeDescriptor, TurnNormalizer, extract_metadata_update,
+    extract_models_from_config_options, extract_models_from_session_result,
+    find_model_config_option, find_thought_level_config_option, parse_antigravity_level_model_id,
+    parse_available_models, parse_available_modes, parse_config_options,
 };
 use crate::agents::adapter::{
     AgentError, AgentEvent, AgentInteractionHandler, AgentSlashCommand, DEFAULT_IMAGE_ONLY_PROMPT,
@@ -191,6 +192,57 @@ impl AcpMetadataCache {
         );
     }
 
+    /// Updates cached models from a partial live `config_option_update` / `session/set_config_option`
+    /// reply while preserving previously discovered per-model `efforts` / `default_effort` /
+    /// `context_window` on non-active models so mid-session model switches never erase catalog efforts.
+    pub fn update_models_merging_cached_efforts(
+        &self,
+        continuation_key: &str,
+        config_fingerprint: String,
+        mut models: Vec<AgentModelOption>,
+        active_model_id: Option<&str>,
+    ) {
+        if models.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(continuation_key.to_owned()).or_default();
+        if let Some(existing) = entry.models_entry.as_ref()
+            && existing.fetched_at.elapsed() < existing.ttl
+            && existing.config_fingerprint.as_deref() == Some(config_fingerprint.as_str())
+        {
+            let prev_by_id: HashMap<String, &AgentModelOption> = existing
+                .models
+                .iter()
+                .map(|m| (m.id.to_ascii_lowercase(), m))
+                .collect();
+            for model in &mut models {
+                let is_active =
+                    active_model_id.is_some_and(|active| active.eq_ignore_ascii_case(&model.id));
+                if let Some(prev) = prev_by_id.get(&model.id.to_ascii_lowercase()) {
+                    if !is_active && model.efforts.is_empty() && !prev.efforts.is_empty() {
+                        model.efforts = prev.efforts.clone();
+                        if model.default_effort.is_none() {
+                            model.default_effort = prev.default_effort.clone();
+                        }
+                    }
+                    if model.context_window.is_none() && prev.context_window.is_some() {
+                        model.context_window = prev.context_window;
+                    }
+                }
+            }
+        }
+        entry.models_entry = Some(CachedModelsEntry {
+            models,
+            config_fingerprint: Some(config_fingerprint),
+            fetched_at: Instant::now(),
+            ttl: MODEL_CACHE_POSITIVE_TTL,
+        });
+    }
+
     /// Stores a positive (non-empty) or negative (empty) model discovery result with an explicit
     /// `config_fingerprint` and `ttl`.
     pub fn store_discovered_models(
@@ -307,6 +359,7 @@ struct ActiveTurnRoute {
 struct SessionMutableState {
     config_options: Vec<AcpConfigOption>,
     available_modes: Vec<AcpModeDescriptor>,
+    available_models: Vec<AcpAvailableModel>,
     current_mode_id: Option<String>,
     applied_policy: Option<ExecutionPolicySnapshot>,
     config_option_unsupported: bool,
@@ -342,6 +395,7 @@ impl SessionRouter {
             state: Mutex::new(SessionMutableState {
                 config_options: Vec::new(),
                 available_modes: Vec::new(),
+                available_models: Vec::new(),
                 current_mode_id: None,
                 applied_policy: None,
                 config_option_unsupported: false,
@@ -394,10 +448,17 @@ impl SessionRouter {
                 .update_commands(&self.continuation_key, cmds);
         }
         if let Some(mdls) = models {
-            self.metadata_cache.update_models_for_fingerprint(
+            let active_model_id = config_options
+                .as_deref()
+                .and_then(find_model_config_option)
+                .and_then(|o| o.current_value.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            self.metadata_cache.update_models_merging_cached_efforts(
                 &self.continuation_key,
                 self.model_config_fingerprint.clone(),
                 mdls,
+                active_model_id,
             );
         }
         if config_options.is_some() || current_mode_id.is_some() {
@@ -886,12 +947,13 @@ impl AcpSession {
             (created_id, res)
         };
 
-        // 4. Populate session config options, modes, and model catalog from session response.
+        // 4. Populate session config options, modes, raw available models, and model catalog.
         let config_options = session_result
             .get("configOptions")
             .map(parse_config_options)
             .unwrap_or_default();
         let available_modes = parse_available_modes(&session_result);
+        let available_models = parse_available_models(&session_result);
         let current_mode_id = session_result
             .get("modes")
             .and_then(|m| m.get("currentModeId"))
@@ -899,6 +961,15 @@ impl AcpSession {
             .map(ToOwned::to_owned);
         let discovered_models =
             extract_models_from_session_result(&session_result, &config_options);
+        let active_model_id = find_model_config_option(&config_options)
+            .and_then(|o| o.current_value.clone())
+            .or_else(|| {
+                session_result
+                    .get("models")
+                    .and_then(|m| m.get("currentModelId"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
 
         {
             let mut guard = router
@@ -911,15 +982,19 @@ impl AcpSession {
             if !available_modes.is_empty() {
                 guard.available_modes = available_modes;
             }
+            if !available_models.is_empty() {
+                guard.available_models = available_models;
+            }
             if current_mode_id.is_some() {
                 guard.current_mode_id = current_mode_id;
             }
         }
         if !discovered_models.is_empty() {
-            params.metadata_cache.update_models_for_fingerprint(
+            params.metadata_cache.update_models_merging_cached_efforts(
                 &params.continuation_key,
                 params.model_config_fingerprint,
                 discovered_models,
+                active_model_id.as_deref(),
             );
         }
 
@@ -971,43 +1046,63 @@ impl AcpSession {
         self.connection.force_terminate().await;
     }
 
-    /// Applies `policy` (`plan_mode`, `permission_mode`, `model_id`) via `session/set_config_option`,
-    /// gracefully degrading to `session/set_mode` / `session/set_model` when unsupported (`-32601`).
+    /// Applies `policy` (`plan_mode`, `permission_mode`, `model_id`, `effort`) via
+    /// `session/set_config_option`, gracefully degrading to `session/set_mode` / `session/set_model`
+    /// when unsupported (`-32601`).
+    ///
+    /// Ordering guarantee: `model` is ALWAYS applied BEFORE `effort` (`thought_level`) because
+    /// switching models in ACP servers (e.g. `agy acp`, `opencode acp`) refreshes the available
+    /// `thought_level` choices and resets `thought_level` back to the new model's default.
     pub async fn apply_policy(
         &self,
         policy: &ExecutionPolicySnapshot,
         deadline: Option<Instant>,
     ) -> Result<(), AgentError> {
-        let (need_mode_update, need_model_update, config_options, available_modes) = {
+        let (prev_policy, config_options, available_modes, available_models) = {
             let guard = self
                 .router
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mode_changed = match guard.applied_policy.as_ref() {
-                None => true,
-                Some(prev) => {
-                    prev.permission_mode != policy.permission_mode
-                        || prev.plan_mode != policy.plan_mode
-                }
-            };
-            let model_changed = policy.model_id.is_some()
-                && guard
-                    .applied_policy
-                    .as_ref()
-                    .and_then(|p| p.model_id.as_deref())
-                    != policy.model_id.as_deref();
             (
-                mode_changed,
-                model_changed,
+                guard.applied_policy.clone(),
                 guard.config_options.clone(),
                 guard.available_modes.clone(),
+                guard.available_models.clone(),
             )
+        };
+
+        let raw_effort = normalize_effort_value(policy.effort.as_deref());
+        let (effective_model_id, effective_effort) = normalize_policy_model_and_effort(
+            policy.model_id.as_deref(),
+            raw_effort,
+            &config_options,
+        );
+        let effective_policy = ExecutionPolicySnapshot {
+            permission_mode: policy.permission_mode,
+            plan_mode: policy.plan_mode,
+            model_id: effective_model_id,
+            effort: effective_effort,
+        };
+
+        let need_mode_update = match prev_policy.as_ref() {
+            None => true,
+            Some(prev) => {
+                prev.permission_mode != effective_policy.permission_mode
+                    || prev.plan_mode != effective_policy.plan_mode
+            }
+        };
+        let model_changed = effective_policy.model_id.is_some()
+            && prev_policy.as_ref().and_then(|p| p.model_id.as_deref())
+                != effective_policy.model_id.as_deref();
+        let effort_changed = match prev_policy.as_ref() {
+            None => effective_policy.effort.is_some(),
+            Some(prev) => prev.effort != effective_policy.effort,
         };
 
         if need_mode_update {
             let (mode_config_id, target_mode_id) =
-                resolve_target_mode_id(policy, &config_options, &available_modes);
+                resolve_target_mode_id(&effective_policy, &config_options, &available_modes);
             self.apply_config_or_legacy(
                 &mode_config_id,
                 &target_mode_id,
@@ -1018,17 +1113,162 @@ impl AcpSession {
             .await?;
         }
 
-        if need_model_update && let Some(ref model_id) = policy.model_id {
-            let model_config_id = find_config_option_id(&config_options, "model")
+        let mut applied_flat_variant = false;
+        if model_changed && let Some(ref model_id) = effective_policy.model_id {
+            let current_config_options = {
+                let guard = self
+                    .router
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.config_options.clone()
+            };
+            let model_config_id = find_config_option_id(&current_config_options, "model")
                 .unwrap_or_else(|| "model".to_owned());
-            self.apply_config_or_legacy(
-                &model_config_id,
-                model_id,
-                "session/set_model",
-                "modelId",
-                deadline,
-            )
-            .await?;
+            let has_thought_level =
+                find_thought_level_config_option(&current_config_options).is_some();
+            let has_exact_model =
+                find_model_config_option(&current_config_options).is_some_and(|opt| {
+                    opt.options
+                        .iter()
+                        .any(|c| c.value.eq_ignore_ascii_case(model_id))
+                }) || available_models
+                    .iter()
+                    .any(|m| m.id.eq_ignore_ascii_case(model_id));
+
+            // If this server exposes flat `<family>:<level>` / `<family>-<level>` variants without
+            // a standalone `<family>` entry or `thought_level` option, apply the concrete variant
+            // directly instead of issuing a bogus bare model ID first.
+            if !has_thought_level
+                && !has_exact_model
+                && let Some(ref eff) = effective_policy.effort
+                && let Some(flat_id) = find_flat_variant_model_id(
+                    model_id,
+                    eff,
+                    &current_config_options,
+                    &available_models,
+                )
+            {
+                self.apply_config_or_legacy(
+                    &model_config_id,
+                    &flat_id,
+                    "session/set_model",
+                    "modelId",
+                    deadline,
+                )
+                .await?;
+                applied_flat_variant = true;
+            } else {
+                self.apply_config_or_legacy(
+                    &model_config_id,
+                    model_id,
+                    "session/set_model",
+                    "modelId",
+                    deadline,
+                )
+                .await?;
+            }
+        }
+
+        if !applied_flat_variant
+            && (effort_changed || (model_changed && effective_policy.effort.is_some()))
+        {
+            let (fresh_config_options, fresh_available_models) = {
+                let guard = self
+                    .router
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                (guard.config_options.clone(), guard.available_models.clone())
+            };
+
+            if let Some(thought_opt) = find_thought_level_config_option(&fresh_config_options) {
+                match effective_policy.effort.as_deref() {
+                    Some(eff) => {
+                        if thought_opt.options.is_empty() {
+                            self.apply_thought_level_config_option(&thought_opt.id, eff, deadline)
+                                .await?;
+                        } else if let Some(matched) = thought_opt
+                            .options
+                            .iter()
+                            .find(|c| c.value.eq_ignore_ascii_case(eff))
+                        {
+                            self.apply_thought_level_config_option(
+                                &thought_opt.id,
+                                &matched.value,
+                                deadline,
+                            )
+                            .await?;
+                        } else {
+                            debug!(
+                                session_id = %self.session_id,
+                                config_id = %thought_opt.id,
+                                requested_effort = eff,
+                                "skipping unsupported effort level for active ACP model"
+                            );
+                        }
+                    }
+                    None => {
+                        if let Some(default_choice) = thought_opt
+                            .options
+                            .iter()
+                            .find(|c| c.value.eq_ignore_ascii_case("default"))
+                            && !thought_opt
+                                .current_value
+                                .as_deref()
+                                .is_some_and(|v| v.eq_ignore_ascii_case("default"))
+                        {
+                            self.apply_thought_level_config_option(
+                                &thought_opt.id,
+                                &default_choice.value,
+                                deadline,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            } else if let Some(mid) = effective_policy.model_id.as_deref() {
+                if let Some(eff) = effective_policy.effort.as_deref() {
+                    if let Some(flat_id) = find_flat_variant_model_id(
+                        mid,
+                        eff,
+                        &fresh_config_options,
+                        &fresh_available_models,
+                    ) {
+                        let model_config_id = find_config_option_id(&fresh_config_options, "model")
+                            .unwrap_or_else(|| "model".to_owned());
+                        self.apply_config_or_legacy(
+                            &model_config_id,
+                            &flat_id,
+                            "session/set_model",
+                            "modelId",
+                            deadline,
+                        )
+                        .await?;
+                    }
+                } else if effort_changed
+                    && !model_changed
+                    && (fresh_available_models
+                        .iter()
+                        .any(|m| m.id.eq_ignore_ascii_case(mid))
+                        || find_model_config_option(&fresh_config_options).is_some_and(|opt| {
+                            opt.options
+                                .iter()
+                                .any(|c| c.value.eq_ignore_ascii_case(mid))
+                        }))
+                {
+                    let model_config_id = find_config_option_id(&fresh_config_options, "model")
+                        .unwrap_or_else(|| "model".to_owned());
+                    self.apply_config_or_legacy(
+                        &model_config_id,
+                        mid,
+                        "session/set_model",
+                        "modelId",
+                        deadline,
+                    )
+                    .await?;
+                }
+            }
         }
 
         let mut guard = self
@@ -1036,8 +1276,88 @@ impl AcpSession {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.applied_policy = Some(policy.clone());
+        guard.applied_policy = Some(effective_policy);
         Ok(())
+    }
+
+    async fn apply_thought_level_config_option(
+        &self,
+        config_id: &str,
+        value: &str,
+        deadline: Option<Instant>,
+    ) -> Result<(), AgentError> {
+        let unsupported = {
+            let guard = self
+                .router
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.config_option_unsupported
+        };
+        if unsupported {
+            return Ok(());
+        }
+
+        let timeout = match deadline {
+            Some(dl) => Some(remaining_timeout(dl, "session/set_config_option")?),
+            None => Some(self.timeouts.setup),
+        };
+        match self
+            .connection
+            .request(
+                "session/set_config_option",
+                json!({
+                    "sessionId": self.native_session_id,
+                    "configId": config_id,
+                    "value": value,
+                }),
+                timeout,
+            )
+            .await
+        {
+            Ok(res) => {
+                if let Some(raw_opts) = res.get("configOptions") {
+                    let parsed = parse_config_options(raw_opts);
+                    let models = extract_models_from_config_options(&parsed);
+                    self.router.apply_metadata_from_update(
+                        None,
+                        if models.is_empty() {
+                            None
+                        } else {
+                            Some(models)
+                        },
+                        Some(parsed),
+                        None,
+                    );
+                }
+                Ok(())
+            }
+            Err(ConnectionError::Rpc(rpc_err)) if rpc_err.code == JSONRPC_METHOD_NOT_FOUND => {
+                debug!(
+                    session_id = %self.session_id,
+                    config_id,
+                    "ACP agent returned -32601 for thought_level session/set_config_option; skipping"
+                );
+                let mut guard = self
+                    .router
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.config_option_unsupported = true;
+                Ok(())
+            }
+            Err(ConnectionError::Rpc(rpc_err)) if rpc_err.code == JSONRPC_INVALID_PARAMS => {
+                debug!(
+                    session_id = %self.session_id,
+                    config_id,
+                    value,
+                    message = %rpc_err.message,
+                    "ACP agent rejected thought_level value with -32602; skipping gracefully"
+                );
+                Ok(())
+            }
+            Err(err) => Err(err.into_agent_error(Some(self.native_session_id.clone()))),
+        }
     }
 
     async fn apply_config_or_legacy(
@@ -1980,6 +2300,78 @@ fn has_capability_flag(val: Option<&Value>) -> bool {
         Some(Value::Object(_)) => true,
         _ => false,
     }
+}
+
+fn normalize_effort_value(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        .map(ToOwned::to_owned)
+}
+
+/// Normalizes a legacy level-suffixed `model_id` (e.g. `gemini-4-neon-high`) onto the canonical
+/// model family (`gemini-4-neon`) + `effort` (`Some("high")`) when `config_options[model]` lists
+/// the family rather than the leveled ID (Orca `antigravityListedFamilySelection`).
+fn normalize_policy_model_and_effort(
+    raw_model_id: Option<&str>,
+    raw_effort: Option<String>,
+    config_options: &[AcpConfigOption],
+) -> (Option<String>, Option<String>) {
+    let model_id = raw_model_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if let Some(ref mid) = model_id
+        && let Some(model_opt) = find_model_config_option(config_options)
+        && !model_opt
+            .options
+            .iter()
+            .any(|c| c.value.eq_ignore_ascii_case(mid))
+        && let Some((family, _sep, level)) = parse_antigravity_level_model_id(mid)
+        && let Some(found_family) = model_opt
+            .options
+            .iter()
+            .find(|c| c.value.eq_ignore_ascii_case(&family))
+    {
+        return (Some(found_family.value.clone()), raw_effort.or(Some(level)));
+    }
+
+    (model_id, raw_effort)
+}
+
+/// Finds a concrete flat variant model ID (`<model>:<effort>` or `<model>-<effort>`, case-insensitive)
+/// in `available_models` or `config_options[model]` for servers that do not expose a `thought_level`
+/// configOption.
+fn find_flat_variant_model_id(
+    base_model_id: &str,
+    effort: &str,
+    config_options: &[AcpConfigOption],
+    available_models: &[AcpAvailableModel],
+) -> Option<String> {
+    let candidates = [
+        format!("{base_model_id}:{effort}"),
+        format!("{base_model_id}-{effort}"),
+    ];
+    for cand in &candidates {
+        if let Some(found) = available_models
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(cand))
+        {
+            return Some(found.id.clone());
+        }
+    }
+    if let Some(model_opt) = find_model_config_option(config_options) {
+        for cand in &candidates {
+            if let Some(found) = model_opt
+                .options
+                .iter()
+                .find(|c| c.value.eq_ignore_ascii_case(cand))
+            {
+                return Some(found.value.clone());
+            }
+        }
+    }
+    None
 }
 
 fn find_config_option_id(options: &[AcpConfigOption], category: &str) -> Option<String> {

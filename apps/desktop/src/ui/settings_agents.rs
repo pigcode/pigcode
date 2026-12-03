@@ -20,6 +20,7 @@ use crate::state::{
     AGENT_ACCENT_PALETTE, AddAgentTab, AgentConfigItem, AgentPaneSelection, DesktopState,
     NewInstanceKind, SecretKvRow,
 };
+use crate::state_sync::effort_short_label;
 use crate::ui::icons;
 use crate::ui::settings::{
     build_inline_choice_pill, instant_interactive, pill_primary_btn, pill_secondary_btn,
@@ -1016,6 +1017,14 @@ fn build_agent_models_section(
             }
             if let Some(ctx_k) = m.context_window {
                 meta_parts.push(format!("{ctx_k}K 上下文"));
+            }
+            if !m.efforts.is_empty() {
+                let levels: Vec<&str> = m
+                    .efforts
+                    .iter()
+                    .map(|opt| effort_short_label(&opt.value, &opt.label))
+                    .collect();
+                meta_parts.push(format!("思考深度：{}", levels.join(" / ")));
             }
 
             let star_btn = instant_interactive(

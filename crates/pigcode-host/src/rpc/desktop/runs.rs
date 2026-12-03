@@ -138,6 +138,7 @@ pub(crate) async fn run_start(inner: &DesktopRpcInner, params: Option<Value>) ->
     req.agent_id = Some(resolved_agent.agent_id);
     req.instance_id = Some(resolved_agent.instance_id);
     req.model_id = parsed.model_id.or(resolved_agent.default_model_id);
+    req.effort = normalize_effort_param(parsed.effort);
     req.permission_mode = parsed.permission_mode;
     req.plan_mode = parsed.plan_mode;
     req.launch_config = Some(resolved_agent.launch_config);
@@ -290,6 +291,17 @@ pub(crate) async fn run_answer_question(
         .map_err(map_approval_error)?;
 
     encode_result(&RunAnswerQuestionResult { state })
+}
+
+fn normalize_effort_param(raw: Option<String>) -> Option<String> {
+    raw.and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
 }
 
 async fn reconstruct_run_start_replay(

@@ -1503,12 +1503,25 @@ impl DesktopState {
             .cloned();
 
         if let Some(inst) = chosen {
-            let is_visible_model = |mid: &str| !inst.hidden_models.iter().any(|h| h == mid);
+            let is_visible_model = |mid: &str| {
+                !mid.eq_ignore_ascii_case("default") && !inst.hidden_models.iter().any(|h| h == mid)
+            };
+            let mut normalized_effort: Option<String> = None;
             let model_id = self
                 .selected_model_id
                 .as_deref()
-                .filter(|mid| is_visible_model(mid) && inst.models.iter().any(|m| m.id == *mid))
-                .map(ToOwned::to_owned)
+                .and_then(|mid| {
+                    if is_visible_model(mid) && inst.models.iter().any(|m| m.id == mid) {
+                        return Some(mid.to_owned());
+                    }
+                    if let Some((base_id, eff_val)) =
+                        resolve_legacy_leveled_model(&inst, mid, &is_visible_model)
+                    {
+                        normalized_effort = Some(eff_val);
+                        return Some(base_id);
+                    }
+                    None
+                })
                 .or_else(|| {
                     inst.default_model_id
                         .as_deref()
@@ -1524,6 +1537,13 @@ impl DesktopState {
             self.selected_instance_id = Some(inst.id.clone());
             self.selected_model_id = model_id.clone();
             self.selected_agent_label = format_agent_chip_label(&inst, model_id.as_deref());
+            if let (Some(mid), Some(eff)) = (model_id.as_ref(), normalized_effort) {
+                self.selected_effort = Some(eff.clone());
+                self.model_effort_prefs
+                    .insert((inst.id.clone(), mid.clone()), Some(eff));
+            } else {
+                self.reconcile_selected_effort_for_current_model(true);
+            }
         }
     }
 
@@ -1879,20 +1899,54 @@ impl DesktopState {
     /// matching `pigcode/pigcode-electron` `ModelPicker` (so effort/Plan/permission can be tuned
     /// right in the footer before dismissing with Esc or clicking outside).
     pub fn select_composer_agent_keep_open(&mut self, instance_id: &str, model_id: Option<String>) {
+        // Save the outgoing model's effort preference before switching (only if it supported efforts).
+        if let (Some(old_inst), Some(old_model)) = (
+            self.selected_composer_agent(),
+            self.selected_composer_model(),
+        ) && !old_model.efforts.is_empty()
+        {
+            let old_key = (old_inst.id.clone(), old_model.id.clone());
+            let old_eff = self.effective_selected_effort();
+            self.model_effort_prefs.insert(old_key, old_eff);
+        }
+
         self.selected_instance_id = Some(instance_id.to_owned());
         self.selected_model_id = model_id.clone();
+        let mut normalized_effort: Option<String> = None;
         if let Some(inst) = self
             .composer_agent_options()
             .iter()
             .find(|a| a.id == instance_id)
             .cloned()
         {
+            let is_visible_model = |mid: &str| {
+                !mid.eq_ignore_ascii_case("default") && !inst.hidden_models.iter().any(|h| h == mid)
+            };
             let eff_model = model_id
+                .map(|mid| {
+                    if inst.models.iter().any(|m| m.id == mid) {
+                        return mid;
+                    }
+                    if let Some((base_id, eff_val)) =
+                        resolve_legacy_leveled_model(&inst, &mid, &is_visible_model)
+                    {
+                        normalized_effort = Some(eff_val);
+                        return base_id;
+                    }
+                    mid
+                })
                 .or_else(|| inst.default_model_id.clone())
                 .or_else(|| inst.models.first().map(|m| m.id.clone()));
             self.selected_model_id = eff_model.clone();
             self.selected_agent_label = format_agent_chip_label(&inst, eff_model.as_deref());
+            if let (Some(mid), Some(eff)) = (eff_model.as_ref(), normalized_effort) {
+                self.selected_effort = Some(eff.clone());
+                self.model_effort_prefs
+                    .insert((inst.id.clone(), mid.clone()), Some(eff));
+                return;
+            }
         }
+        self.reconcile_selected_effort_for_current_model(true);
     }
 
     /// Resolves the currently selected Agent instance metadata for rendering brand icons & controls.
@@ -1904,6 +1958,123 @@ impl DesktopState {
             .and_then(|id| opts.iter().find(|a| a.id == id && a.enabled))
             .or_else(|| opts.iter().find(|a| a.enabled))
             .or_else(|| opts.first())
+    }
+
+    /// Resolves the active `AgentModelOption` for `(selected_instance_id, selected_model_id)`,
+    /// falling back to the instance's default model or first visible model.
+    #[must_use]
+    pub fn selected_composer_model(&self) -> Option<&AgentModelOption> {
+        let inst = self.selected_composer_agent()?;
+        let is_visible = |mid: &str| {
+            !mid.eq_ignore_ascii_case("default") && !inst.hidden_models.iter().any(|h| h == mid)
+        };
+        self.selected_model_id
+            .as_deref()
+            .and_then(|mid| {
+                inst.models
+                    .iter()
+                    .find(|m| m.id == mid && is_visible(&m.id))
+            })
+            .or_else(|| {
+                inst.default_model_id.as_deref().and_then(|mid| {
+                    inst.models
+                        .iter()
+                        .find(|m| m.id == mid && is_visible(&m.id))
+                })
+            })
+            .or_else(|| inst.models.iter().find(|m| is_visible(&m.id)))
+    }
+
+    /// Returns the effective canonical reasoning effort value for the current Composer model
+    /// (`None` when the model does not support efforts, when set to `默认`, or if the current value
+    /// is unsupported by this model).
+    #[must_use]
+    pub fn effective_selected_effort(&self) -> Option<String> {
+        let model = self.selected_composer_model()?;
+        if model.efforts.is_empty() {
+            return None;
+        }
+        let raw = self.selected_effort.as_deref()?.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("default") {
+            return None;
+        }
+        model
+            .efforts
+            .iter()
+            .find(|opt| opt.value.eq_ignore_ascii_case(raw))
+            .map(|opt| opt.value.clone())
+    }
+
+    /// Updates the active reasoning effort and records the preference for the current model.
+    pub fn set_composer_effort(&mut self, next: Option<String>) {
+        let Some((iid, mid, efforts)) = self.selected_composer_agent().and_then(|inst| {
+            self.selected_composer_model()
+                .map(|m| (inst.id.clone(), m.id.clone(), m.efforts.clone()))
+        }) else {
+            self.selected_effort = None;
+            return;
+        };
+        if efforts.is_empty() {
+            self.selected_effort = None;
+            return;
+        }
+        let canonical = next.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+                return None;
+            }
+            efforts
+                .iter()
+                .find(|opt| opt.value.eq_ignore_ascii_case(trimmed))
+                .map(|opt| opt.value.clone())
+        });
+        self.selected_effort = canonical.clone();
+        self.model_effort_prefs.insert((iid, mid), canonical);
+    }
+
+    /// Reconciles `selected_effort` against the currently selected model's `efforts`:
+    /// - Empty `efforts` -> `None`.
+    /// - Valid saved per-model preference in `model_effort_prefs` -> restore it.
+    /// - Else if `preserve_if_valid` and current `selected_effort` is valid for this model -> keep.
+    /// - Else -> `None` (`默认`).
+    pub fn reconcile_selected_effort_for_current_model(&mut self, preserve_if_valid: bool) {
+        let Some((iid, mid, efforts)) = self.selected_composer_agent().and_then(|inst| {
+            self.selected_composer_model()
+                .map(|m| (inst.id.clone(), m.id.clone(), m.efforts.clone()))
+        }) else {
+            self.selected_effort = None;
+            return;
+        };
+        if efforts.is_empty() {
+            self.selected_effort = None;
+            return;
+        }
+        if let Some(saved) = self.model_effort_prefs.get(&(iid, mid)) {
+            match saved {
+                None => {
+                    self.selected_effort = None;
+                    return;
+                }
+                Some(v) => {
+                    if let Some(matched) =
+                        efforts.iter().find(|opt| opt.value.eq_ignore_ascii_case(v))
+                    {
+                        self.selected_effort = Some(matched.value.clone());
+                        return;
+                    }
+                }
+            }
+        }
+        if preserve_if_valid
+            && let Some(cur) = self.selected_effort.as_deref()
+            && let Some(matched) = efforts
+                .iter()
+                .find(|opt| opt.value.eq_ignore_ascii_case(cur.trim()))
+        {
+            self.selected_effort = Some(matched.value.clone());
+            return;
+        }
+        self.selected_effort = None;
     }
 
     /// Returns the owning host metadata when viewing a thread whose Host is currently offline.
@@ -2368,6 +2539,7 @@ impl DesktopState {
                     .selected_instance_id
                     .clone()
                     .unwrap_or_else(|| "claude".into());
+                let effort = self.effective_selected_effort();
                 self.send_bridge(BridgeCommand::ThreadCreate {
                     local_send_id: local_id,
                     host_id: HostId(host_id),
@@ -2375,6 +2547,7 @@ impl DesktopState {
                     worktree_id: self.selected_worktree_id.clone().map(WorktreeId),
                     instance_id,
                     model_id: self.selected_model_id.clone(),
+                    effort,
                     permission_mode: self.selected_permission_mode,
                     plan_mode: self.selected_plan_mode,
                     text,
@@ -2414,6 +2587,7 @@ impl DesktopState {
                 });
                 let row_key = format!("u-local-{local_id}");
                 self.launch_sent_bubble(&row_key, false, tx);
+                let effort = self.effective_selected_effort();
                 self.send_bridge(BridgeCommand::RunStart {
                     local_send_id: local_id,
                     host_id: th.host_id,
@@ -2421,6 +2595,7 @@ impl DesktopState {
                     text,
                     instance_id: self.selected_instance_id.clone(),
                     model_id: self.selected_model_id.clone(),
+                    effort,
                     permission_mode: Some(self.selected_permission_mode),
                     plan_mode: Some(self.selected_plan_mode),
                     images: upload_images,
@@ -6583,6 +6758,8 @@ impl DesktopState {
                         enabled: true,
                         is_custom: true,
                         context_window: None,
+                        efforts: Vec::new(),
+                        default_effort: None,
                     });
                 }
                 a.customized = true;
@@ -7252,6 +7429,10 @@ impl DesktopState {
                         enabled: true,
                         is_custom: false,
                         context_window: Some(200),
+                        efforts: crate::state::sample_effort_options(&[
+                            "low", "medium", "high", "xhigh", "max",
+                        ]),
+                        default_effort: Some("high".into()),
                     },
                     AgentModelItem {
                         id: "claude-opus-4-1".into(),
@@ -7260,6 +7441,10 @@ impl DesktopState {
                         enabled: true,
                         is_custom: false,
                         context_window: Some(200),
+                        efforts: crate::state::sample_effort_options(&[
+                            "low", "medium", "high", "xhigh", "max",
+                        ]),
+                        default_effort: Some("high".into()),
                     },
                 ],
                 config_summary: Some(AgentConfigSummary {
@@ -7550,6 +7735,8 @@ fn config_item_to_agent_option(item: &AgentConfigItem) -> AgentInstanceOption {
                 id: m.id.clone(),
                 display_name: m.display_name.clone(),
                 context_window: m.context_window,
+                efforts: m.efforts.clone(),
+                default_effort: m.default_effort.clone(),
             })
             .collect(),
         default_model_id: item.default_model_id.clone(),
@@ -7652,6 +7839,8 @@ fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
                 enabled: !hidden,
                 is_custom,
                 context_window: m.context_window,
+                efforts: m.efforts.clone(),
+                default_effort: m.default_effort.clone(),
             }
         })
         .collect();
@@ -8008,4 +8197,57 @@ fn extract_html_title(html: &str) -> Option<String> {
     }
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     Some(collapsed.chars().take(80).collect())
+}
+
+/// Concise localized Chinese label for a canonical reasoning effort level, falling back to the
+/// provider's `label` (or raw `value`) for custom provider-defined effort levels.
+#[must_use]
+pub fn effort_short_label<'a>(value: &'a str, fallback: &'a str) -> &'a str {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" => "关",
+        "minimal" => "极低",
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "超高",
+        "max" => "最高",
+        _ => {
+            if !fallback.trim().is_empty() {
+                fallback
+            } else {
+                value
+            }
+        }
+    }
+}
+
+fn split_legacy_leveled_model_id(raw: &str) -> Option<(&str, &str)> {
+    const LEVELS: &[&str] = &["xhigh", "minimal", "medium", "none", "low", "high", "max"];
+    let trimmed = raw.trim();
+    for sep in [':', '-'] {
+        if let Some((base, suffix)) = trimmed.rsplit_once(sep)
+            && !base.is_empty()
+            && LEVELS.iter().any(|lvl| suffix.eq_ignore_ascii_case(lvl))
+        {
+            return Some((base, suffix));
+        }
+    }
+    None
+}
+
+fn resolve_legacy_leveled_model(
+    inst: &AgentInstanceOption,
+    requested_model_id: &str,
+    is_visible: &dyn Fn(&str) -> bool,
+) -> Option<(String, String)> {
+    let (base_id, level) = split_legacy_leveled_model_id(requested_model_id)?;
+    let base_model = inst
+        .models
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(base_id) && is_visible(&m.id))?;
+    let matched_effort = base_model
+        .efforts
+        .iter()
+        .find(|opt| opt.value.eq_ignore_ascii_case(level))?;
+    Some((base_model.id.clone(), matched_effort.value.clone()))
 }

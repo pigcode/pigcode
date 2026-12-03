@@ -36,9 +36,10 @@ pub use pigcode_protocol::{
     AccountAuthState, AccountFamily, AccountFamilyState, AccountSignInPhase, AcpAuthMethodSummary,
     AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult, AcpRegistryEntry,
     AgentAccountBinding, AgentAccountKind, AgentAccountSummary, AgentConfigSummary,
-    AgentInstanceOrigin, AttachmentId, CapabilityChangeKind, ImageAttachmentRef, McpDiscoveredFile,
-    McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
-    SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary, SystemDefaultAccountSummary,
+    AgentInstanceOrigin, AgentModelOption, AttachmentId, CapabilityChangeKind, ImageAttachmentRef,
+    McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
+    McpToolSummary, McpTransport, ModelEffortOption, SkillDetail, SkillRef, SkillScope,
+    SkillSource, SkillSummary, SystemDefaultAccountSummary,
 };
 pub use remote::{
     RemoteClientError, RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,

@@ -170,7 +170,7 @@ pub fn builtin_acp_presets() -> Vec<AcpAgentPreset> {
             id: "gemini-acp".to_owned(),
             display_name: "Gemini CLI (ACP)".to_owned(),
             binary_candidates: vec!["gemini".to_owned()],
-            default_args: vec!["--experimental-acp".to_owned()],
+            default_args: vec!["--acp".to_owned()],
             auth_method_id: None,
             api_key_env: Some("GEMINI_API_KEY".to_owned()),
             live_only_default: false,

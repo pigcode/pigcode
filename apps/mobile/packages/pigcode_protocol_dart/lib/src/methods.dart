@@ -3419,6 +3419,7 @@ final class RunStartParams {
   const RunStartParams({
     this.attachmentIds = const <AttachmentId>[],
     required this.commandId,
+    this.effort,
     this.instanceId,
     this.modelId,
     this.permissionMode,
@@ -3432,6 +3433,7 @@ final class RunStartParams {
     return RunStartParams(
       attachmentIds: readOptionalJsonList<AttachmentId>(json, 'attachmentIds', (item) => coerceJsonString(item, 'attachmentIds')) ?? const <AttachmentId>[],
       commandId: readJsonString(json, 'commandId'),
+      effort: readOptionalJsonString(json, 'effort'),
       instanceId: readOptionalJsonString(json, 'instanceId'),
       modelId: readOptionalJsonString(json, 'modelId'),
       permissionMode: readOptionalJsonEnum(json, 'permissionMode', PermissionMode.fromJson),
@@ -3444,6 +3446,7 @@ final class RunStartParams {
 
   final List<AttachmentId> attachmentIds;
   final CommandId commandId;
+  final String? effort;
   final String? instanceId;
   final String? modelId;
   final PermissionMode? permissionMode;
@@ -3455,6 +3458,7 @@ final class RunStartParams {
   Map<String, Object?> toJson() => <String, Object?>{
         if (attachmentIds.isNotEmpty) 'attachmentIds': attachmentIds,
         'commandId': commandId,
+        if (effort != null) 'effort': effort,
         if (instanceId != null) 'instanceId': instanceId,
         if (modelId != null) 'modelId': modelId,
         if (permissionMode case final value?) 'permissionMode': value.toJson(),
@@ -3470,6 +3474,7 @@ final class RunStartParams {
       (other is RunStartParams &&
           jsonDeepEquals(attachmentIds, other.attachmentIds) &&
           commandId == other.commandId &&
+          effort == other.effort &&
           instanceId == other.instanceId &&
           modelId == other.modelId &&
           permissionMode == other.permissionMode &&
@@ -3482,6 +3487,7 @@ final class RunStartParams {
   int get hashCode => Object.hash(
         jsonDeepHash(attachmentIds),
         commandId.hashCode,
+        effort.hashCode,
         instanceId.hashCode,
         modelId.hashCode,
         permissionMode.hashCode,
@@ -3492,7 +3498,7 @@ final class RunStartParams {
       );
 
   @override
-  String toString() => 'RunStartParams(attachmentIds: $attachmentIds, commandId: $commandId, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, skillRefs: $skillRefs, text: $text, threadId: $threadId)';
+  String toString() => 'RunStartParams(attachmentIds: $attachmentIds, commandId: $commandId, effort: $effort, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, skillRefs: $skillRefs, text: $text, threadId: $threadId)';
 }
 
 final class RunStartResult {
@@ -4039,6 +4045,7 @@ final class ThreadCreateParams {
   const ThreadCreateParams({
     this.attachmentIds = const <AttachmentId>[],
     required this.commandId,
+    this.effort,
     required this.instanceId,
     this.modelId,
     required this.permissionMode,
@@ -4053,6 +4060,7 @@ final class ThreadCreateParams {
     return ThreadCreateParams(
       attachmentIds: readOptionalJsonList<AttachmentId>(json, 'attachmentIds', (item) => coerceJsonString(item, 'attachmentIds')) ?? const <AttachmentId>[],
       commandId: readJsonString(json, 'commandId'),
+      effort: readOptionalJsonString(json, 'effort'),
       instanceId: readJsonString(json, 'instanceId'),
       modelId: readOptionalJsonString(json, 'modelId'),
       permissionMode: PermissionMode.fromJson(readJsonString(json, 'permissionMode')),
@@ -4066,6 +4074,7 @@ final class ThreadCreateParams {
 
   final List<AttachmentId> attachmentIds;
   final CommandId commandId;
+  final String? effort;
   final String instanceId;
   final String? modelId;
   final PermissionMode permissionMode;
@@ -4078,6 +4087,7 @@ final class ThreadCreateParams {
   Map<String, Object?> toJson() => <String, Object?>{
         if (attachmentIds.isNotEmpty) 'attachmentIds': attachmentIds,
         'commandId': commandId,
+        if (effort != null) 'effort': effort,
         'instanceId': instanceId,
         if (modelId != null) 'modelId': modelId,
         'permissionMode': permissionMode.toJson(),
@@ -4094,6 +4104,7 @@ final class ThreadCreateParams {
       (other is ThreadCreateParams &&
           jsonDeepEquals(attachmentIds, other.attachmentIds) &&
           commandId == other.commandId &&
+          effort == other.effort &&
           instanceId == other.instanceId &&
           modelId == other.modelId &&
           permissionMode == other.permissionMode &&
@@ -4107,6 +4118,7 @@ final class ThreadCreateParams {
   int get hashCode => Object.hash(
         jsonDeepHash(attachmentIds),
         commandId.hashCode,
+        effort.hashCode,
         instanceId.hashCode,
         modelId.hashCode,
         permissionMode.hashCode,
@@ -4118,7 +4130,7 @@ final class ThreadCreateParams {
       );
 
   @override
-  String toString() => 'ThreadCreateParams(attachmentIds: $attachmentIds, commandId: $commandId, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, projectId: $projectId, skillRefs: $skillRefs, text: $text, worktreeId: $worktreeId)';
+  String toString() => 'ThreadCreateParams(attachmentIds: $attachmentIds, commandId: $commandId, effort: $effort, instanceId: $instanceId, modelId: $modelId, permissionMode: $permissionMode, planMode: $planMode, projectId: $projectId, skillRefs: $skillRefs, text: $text, worktreeId: $worktreeId)';
 }
 
 final class ThreadCreateResult {

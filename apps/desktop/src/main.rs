@@ -299,46 +299,63 @@ fn enrich_model_picker_sample(s: &mut DesktopState) {
 
     let mut agents = s.composer_agent_options().to_vec();
     if let Some(oc) = agents.iter_mut().find(|a| a.id == "opencode") {
+        let low_med_high = || crate::state::sample_effort_options(&["low", "medium", "high"]);
         oc.models = vec![
             AgentModelOption {
                 id: "big-pickle".into(),
                 display_name: "Big Pickle".into(),
                 context_window: Some(200),
+                efforts: low_med_high(),
+                default_effort: None,
             },
             AgentModelOption {
                 id: "glm-5".into(),
                 display_name: "GLM-5".into(),
                 context_window: Some(200),
+                efforts: low_med_high(),
+                default_effort: None,
             },
             AgentModelOption {
                 id: "glm-5-1".into(),
                 display_name: "GLM-5.1".into(),
                 context_window: Some(256),
+                efforts: low_med_high(),
+                default_effort: None,
             },
             AgentModelOption {
                 id: "deepseek-r1".into(),
                 display_name: "DeepSeek R1".into(),
                 context_window: Some(128),
+                efforts: crate::state::sample_effort_options(&["none", "low", "high", "max"]),
+                default_effort: None,
             },
             AgentModelOption {
                 id: "deepseek-v3-2".into(),
                 display_name: "DeepSeek V3.2".into(),
                 context_window: Some(128),
+                efforts: Vec::new(),
+                default_effort: None,
             },
             AgentModelOption {
                 id: "deepseek-v4-1-flash".into(),
                 display_name: "DeepSeek V4.1 Flash Free".into(),
                 context_window: Some(128),
+                efforts: Vec::new(),
+                default_effort: None,
             },
             AgentModelOption {
                 id: "qwen-3-coder".into(),
                 display_name: "Qwen 3 Coder".into(),
                 context_window: Some(256),
+                efforts: low_med_high(),
+                default_effort: None,
             },
             AgentModelOption {
                 id: "kimi-k2-5".into(),
                 display_name: "Kimi K2.5".into(),
                 context_window: Some(256),
+                efforts: low_med_high(),
+                default_effort: None,
             },
         ];
         oc.default_model_id = Some("big-pickle".into());
@@ -2278,7 +2295,8 @@ fn scene_rfc06v2_agents_dark(s: &mut DesktopState) {
 
 fn scene_rfc06v2_model_picker_light(s: &mut DesktopState) {
     scene_active_thread_light(s);
-    s.select_composer_agent_keep_open("antigravity", Some("gemini-4-neon-high".into()));
+    s.select_composer_agent_keep_open("antigravity", Some("gemini-4-neon".into()));
+    s.set_composer_effort(Some("high".into()));
     s.agent_picker_open = true;
     s.model_picker_tab = "antigravity".into();
     s.model_picker_permission_open = false;
@@ -2286,10 +2304,60 @@ fn scene_rfc06v2_model_picker_light(s: &mut DesktopState) {
 
 fn scene_rfc06v2_model_picker_dark(s: &mut DesktopState) {
     scene_active_thread_dark(s);
-    s.select_composer_agent_keep_open("antigravity", Some("gemini-4-neon-high".into()));
+    s.select_composer_agent_keep_open("antigravity", Some("gemini-4-neon".into()));
+    s.set_composer_effort(Some("high".into()));
     s.agent_picker_open = true;
     s.model_picker_tab = "antigravity".into();
     s.model_picker_permission_open = false;
+}
+
+fn scene_effort_picker_neon_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.select_composer_agent_keep_open("antigravity", Some("gemini-4-neon".into()));
+    s.set_composer_effort(Some("xhigh".into()));
+    s.agent_picker_open = true;
+    s.model_picker_tab = "antigravity".into();
+    s.model_picker_permission_open = false;
+}
+
+fn scene_effort_picker_neon_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    s.select_composer_agent_keep_open("antigravity", Some("gemini-4-neon".into()));
+    s.set_composer_effort(Some("xhigh".into()));
+    s.agent_picker_open = true;
+    s.model_picker_tab = "antigravity".into();
+    s.model_picker_permission_open = false;
+}
+
+fn scene_effort_picker_orchestrator_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.select_composer_agent_keep_open("antigravity", Some("gemini-pro-orchestrator".into()));
+    s.agent_picker_open = true;
+    s.model_picker_tab = "antigravity".into();
+    s.model_picker_permission_open = false;
+}
+
+fn scene_effort_picker_orchestrator_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    s.select_composer_agent_keep_open("antigravity", Some("gemini-pro-orchestrator".into()));
+    s.agent_picker_open = true;
+    s.model_picker_tab = "antigravity".into();
+    s.model_picker_permission_open = false;
+}
+
+fn scene_effort_agents_antigravity_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Agents);
+    s.select_agent_pane(crate::state::AgentPaneSelection::Agent(
+        "antigravity".into(),
+    ));
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_effort_agents_antigravity_dark(s: &mut DesktopState) {
+    scene_effort_agents_antigravity_light(s);
+    s.theme_mode = ThemeMode::Dark;
 }
 
 fn scene_rfc06_agents_add_light(s: &mut DesktopState) {
@@ -2524,6 +2592,24 @@ fn main() {
             scene_rfc06v2_model_picker_light,
         ),
         ("rfc06v2-model-picker-dark", scene_rfc06v2_model_picker_dark),
+        ("effort-picker-neon-light", scene_effort_picker_neon_light),
+        ("effort-picker-neon-dark", scene_effort_picker_neon_dark),
+        (
+            "effort-picker-orchestrator-light",
+            scene_effort_picker_orchestrator_light,
+        ),
+        (
+            "effort-picker-orchestrator-dark",
+            scene_effort_picker_orchestrator_dark,
+        ),
+        (
+            "effort-agents-antigravity-light",
+            scene_effort_agents_antigravity_light,
+        ),
+        (
+            "effort-agents-antigravity-dark",
+            scene_effort_agents_antigravity_dark,
+        ),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
         let mut changed = s.poll_runtime();
@@ -3502,6 +3588,8 @@ mod tests {
                     id: "mock-v1".into(),
                     display_name: "Mock V1".into(),
                     context_window: Some(128_000),
+                    efforts: Vec::new(),
+                    default_effort: None,
                 }])
             })
         }
@@ -12203,6 +12291,8 @@ new file mode 100644
                 id: "claude-sonnet-4-6".into(),
                 display_name: "Claude Sonnet 4.6".into(),
                 context_window: Some(200_000),
+                efforts: Vec::new(),
+                default_effort: None,
             }],
             default_model_id: Some("claude-sonnet-4-6".into()),
             custom_models: vec![],
@@ -12436,6 +12526,136 @@ new file mode 100644
         assert!(
             s.settings.account_pool.active_login.is_some(),
             "Failed should keep active_login visible so the user can inspect the error"
+        );
+    }
+
+    #[test]
+    fn rfc06_dynamic_per_model_thinking_depth_follows_selected_model_and_legacy_normalization() {
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+        let tap = |rt: &mut Runtime<DesktopState>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected key `{key}` in model picker"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        // 1. Open Model Picker on Antigravity -> select `gemini-4-neon`: 5 stops (`默认`..`超高`).
+        rt.update(|s, _| {
+            s.agent_picker_open = true;
+            s.model_picker_tab = "antigravity".into();
+            s.select_composer_agent_keep_open("antigravity", Some("gemini-4-neon".into()));
+        });
+        rt.frame(0.1);
+        assert!(rt.find("model-effort-control").is_some());
+        for k in [
+            "model-effort-default",
+            "model-effort-low",
+            "model-effort-medium",
+            "model-effort-high",
+            "model-effort-xhigh",
+        ] {
+            assert!(
+                rt.find(k).is_some(),
+                "gemini-4-neon must render effort stop `{k}`"
+            );
+        }
+        assert!(rt.find("model-effort-max").is_none());
+
+        // Pick `xhigh` on `gemini-4-neon`.
+        tap(&mut rt, "model-effort-xhigh");
+        rt.frame(0.15);
+        assert_eq!(rt.state.selected_effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            rt.state.effective_selected_effort().as_deref(),
+            Some("xhigh")
+        );
+
+        // 2. Switch to `claude-opus-5-5`: stops become `[默认, 低, 中, 高]` (no `xhigh`), effort -> None.
+        rt.update(|s, _| {
+            s.select_composer_agent_keep_open("antigravity", Some("claude-opus-5-5".into()));
+        });
+        rt.frame(0.2);
+        assert!(rt.find("model-effort-control").is_some());
+        assert!(rt.find("model-effort-default").is_some());
+        assert!(rt.find("model-effort-low").is_some());
+        assert!(rt.find("model-effort-medium").is_some());
+        assert!(rt.find("model-effort-high").is_some());
+        assert!(
+            rt.find("model-effort-xhigh").is_none(),
+            "claude-opus-5-5 must not show xhigh"
+        );
+        assert_eq!(
+            rt.state.selected_effort, None,
+            "switching from xhigh to a 3-level model must reconcile selected_effort to None"
+        );
+
+        // 3. Switch to `gemini-pro-orchestrator`: hides `model-effort-control` completely & clears effort.
+        rt.update(|s, _| {
+            s.select_composer_agent_keep_open(
+                "antigravity",
+                Some("gemini-pro-orchestrator".into()),
+            );
+        });
+        rt.frame(0.25);
+        assert!(
+            rt.find("model-effort-control").is_none(),
+            "Orchestrator (Carbon) has no efforts and must omit model-effort-control"
+        );
+        assert_eq!(rt.state.selected_effort, None);
+        assert_eq!(rt.state.effective_selected_effort(), None);
+
+        // 4. Switch back to `gemini-4-neon`: restores saved `xhigh` preference!
+        rt.update(|s, _| {
+            s.select_composer_agent_keep_open("antigravity", Some("gemini-4-neon".into()));
+        });
+        rt.frame(0.3);
+        assert_eq!(
+            rt.state.selected_effort.as_deref(),
+            Some("xhigh"),
+            "returning to gemini-4-neon must restore saved xhigh preference"
+        );
+        assert!(rt.find("model-effort-xhigh").is_some());
+
+        // 5. OpenCode varied per-model efforts: `deepseek/deepseek-v4-pro` vs `opencode/big-pickle`.
+        rt.update(|s, _| {
+            s.model_picker_tab = "opencode".into();
+            s.select_composer_agent_keep_open("opencode", Some("deepseek/deepseek-v4-pro".into()));
+        });
+        rt.frame(0.35);
+        assert!(rt.find("model-effort-none").is_some());
+        assert!(rt.find("model-effort-low").is_some());
+        assert!(rt.find("model-effort-high").is_some());
+        assert!(rt.find("model-effort-max").is_some());
+        assert!(rt.find("model-effort-medium").is_none());
+
+        rt.update(|s, _| {
+            s.select_composer_agent_keep_open("opencode", Some("opencode/big-pickle".into()));
+        });
+        rt.frame(0.4);
+        assert!(rt.find("model-effort-control").is_none());
+        assert_eq!(rt.state.selected_effort, None);
+
+        // 6. Legacy leveled Antigravity ID (`gemini-4-neon-high`) normalizes to `gemini-4-neon` + `high`.
+        rt.update(|s, _| {
+            s.model_effort_prefs.clear();
+            s.selected_effort = None;
+            s.select_composer_agent_keep_open("antigravity", Some("gemini-4-neon-high".into()));
+        });
+        assert_eq!(
+            rt.state.selected_model_id.as_deref(),
+            Some("gemini-4-neon"),
+            "legacy leveled ID must normalize to base family ID"
+        );
+        assert_eq!(
+            rt.state.selected_effort.as_deref(),
+            Some("high"),
+            "legacy leveled ID must extract canonical effort level"
         );
     }
 }

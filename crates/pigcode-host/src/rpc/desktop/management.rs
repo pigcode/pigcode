@@ -1908,6 +1908,8 @@ fn enrich_option_from_stored(
                 id: custom_id.clone(),
                 display_name: custom_id.clone(),
                 context_window: None,
+                efforts: Vec::new(),
+                default_effort: None,
             });
         }
     }

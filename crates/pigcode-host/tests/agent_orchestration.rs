@@ -161,6 +161,8 @@ impl AgentAdapter for MockAdapter {
                 id: "mock-model-v1".to_owned(),
                 display_name: "Mock Model v1".to_owned(),
                 context_window: Some(200_000),
+                efforts: Vec::new(),
+                default_effort: None,
             }])
         })
     }

@@ -72,7 +72,12 @@ pub use session::{
     MODEL_CACHE_NEGATIVE_TTL, MODEL_CACHE_POSITIVE_TTL, build_acp_prompt_blocks,
 };
 pub use turn::{
-    AcpConfigOption, AcpConfigOptionChoice, AcpModeDescriptor, NormalizedUpdate, TurnNormalizer,
+    AcpAvailableModel, AcpConfigOption, AcpConfigOptionChoice, AcpModeDescriptor,
+    CANONICAL_EFFORT_LEVELS, NormalizedUpdate, TurnNormalizer, collapse_antigravity_models,
+    effort_display_label, extract_efforts_from_thought_level_option,
+    extract_models_from_config_options, extract_models_from_session_result,
+    find_model_config_option, find_thought_level_config_option, parse_antigravity_level_model_id,
+    parse_available_models,
 };
 
 /// Canonical adapter identifier registered in [`crate::agents::AgentRegistry`].
@@ -272,7 +277,7 @@ impl AgentAdapter for AcpAdapter {
             session_resume: true,
             session_fork: true,
             model_selection: true,
-            effort_levels: false,
+            effort_levels: true,
             mcp_http: true,
         }
     }

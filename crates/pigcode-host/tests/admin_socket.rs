@@ -523,11 +523,15 @@ impl AgentAdapter for MockDesktopAdapter {
                     id: "mock-sonnet".to_owned(),
                     display_name: "Mock Sonnet".to_owned(),
                     context_window: Some(200_000),
+                    efforts: Vec::new(),
+                    default_effort: None,
                 },
                 AgentModelOption {
                     id: "mock-opus".to_owned(),
                     display_name: "Mock Opus".to_owned(),
                     context_window: Some(200_000),
+                    efforts: Vec::new(),
+                    default_effort: None,
                 },
             ])
         })
@@ -1767,6 +1771,7 @@ async fn desktop_rpc_projects_worktrees_and_checkpoints_full_lifecycle() {
                 worktree_id: None,
                 instance_id: "mock".to_owned(),
                 model_id: Some("mock-sonnet".to_owned()),
+                effort: None,
                 permission_mode: PermissionMode::FullAccess,
                 plan_mode: Some(false),
                 text: "Initial checkpoint workflow".to_owned(),
@@ -2001,6 +2006,7 @@ async fn desktop_rpc_projects_worktrees_and_checkpoints_full_lifecycle() {
                 worktree_id: None,
                 instance_id: "mock".to_owned(),
                 model_id: None,
+                effort: None,
                 permission_mode: PermissionMode::FullAccess,
                 plan_mode: Some(false),
                 text: "Worktree checkpoint thread".to_owned(),
@@ -2293,6 +2299,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
         worktree_id: None,
         instance_id: "mock-work".to_owned(),
         model_id: None,
+        effort: None,
         permission_mode: PermissionMode::ApprovalRequired,
         plan_mode: Some(false),
         text: "Hello desktop world".to_owned(),
@@ -2433,6 +2440,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
                 text: "APPROVAL_TEST".to_owned(),
                 instance_id: None,
                 model_id: None,
+                effort: None,
                 permission_mode: Some(PermissionMode::ApprovalRequired),
                 plan_mode: None,
                 attachment_ids: Vec::new(),
@@ -2454,6 +2462,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
                 text: "APPROVAL_TEST".to_owned(),
                 instance_id: None,
                 model_id: None,
+                effort: None,
                 permission_mode: Some(PermissionMode::ApprovalRequired),
                 plan_mode: None,
                 attachment_ids: Vec::new(),
@@ -2564,6 +2573,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
                 text: "QUESTION_TEST".to_owned(),
                 instance_id: None,
                 model_id: None,
+                effort: None,
                 permission_mode: None,
                 plan_mode: None,
                 attachment_ids: Vec::new(),
@@ -2626,6 +2636,7 @@ async fn desktop_rpc_threads_runs_approvals_questions_idempotency_and_events() {
                 text: "SLOW_INTERRUPT".to_owned(),
                 instance_id: None,
                 model_id: None,
+                effort: None,
                 permission_mode: None,
                 plan_mode: None,
                 attachment_ids: Vec::new(),
@@ -3127,6 +3138,7 @@ async fn desktop_rpc_ready_session_over_lan_noise_pushes_unredacted_notification
                 worktree_id: None,
                 instance_id: "mock".to_owned(),
                 model_id: None,
+                effort: None,
                 permission_mode: PermissionMode::FullAccess,
                 plan_mode: Some(false),
                 text: "Initial seed".to_owned(),
@@ -3179,6 +3191,7 @@ async fn desktop_rpc_ready_session_over_lan_noise_pushes_unredacted_notification
                 text: "stream-over-lan".to_owned(),
                 instance_id: None,
                 model_id: None,
+                effort: None,
                 permission_mode: None,
                 plan_mode: None,
                 attachment_ids: Vec::new(),
@@ -3284,6 +3297,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
                 worktree_id: Some(managed.worktree.id.clone()),
                 instance_id: "mock".to_owned(),
                 model_id: None,
+                effort: None,
                 permission_mode: PermissionMode::FullAccess,
                 plan_mode: Some(false),
                 text: "Run inside managed worktree".to_owned(),
@@ -3349,6 +3363,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
                 worktree_id: Some(ext_wt.id.clone()),
                 instance_id: "mock".to_owned(),
                 model_id: None,
+                effort: None,
                 permission_mode: PermissionMode::FullAccess,
                 plan_mode: Some(false),
                 text: "Run inside external worktree".to_owned(),
@@ -3373,6 +3388,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
                 worktree_id: Some(WorktreeId("   ".to_owned())),
                 instance_id: "mock".to_owned(),
                 model_id: None,
+                effort: None,
                 permission_mode: PermissionMode::FullAccess,
                 plan_mode: Some(false),
                 text: "bad empty worktree".to_owned(),
@@ -3395,6 +3411,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
                 worktree_id: Some(WorktreeId("wt_does_not_exist".to_owned())),
                 instance_id: "mock".to_owned(),
                 model_id: None,
+                effort: None,
                 permission_mode: PermissionMode::FullAccess,
                 plan_mode: Some(false),
                 text: "bad missing worktree".to_owned(),
@@ -3417,6 +3434,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
                 worktree_id: Some(managed.worktree.id.clone()),
                 instance_id: "mock".to_owned(),
                 model_id: None,
+                effort: None,
                 permission_mode: PermissionMode::FullAccess,
                 plan_mode: Some(false),
                 text: "bad cross-project worktree".to_owned(),
@@ -3465,6 +3483,7 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
                 worktree_id: Some(disposable.worktree.id.clone()),
                 instance_id: "mock".to_owned(),
                 model_id: None,
+                effort: None,
                 permission_mode: PermissionMode::FullAccess,
                 plan_mode: Some(false),
                 text: "bad deleted worktree".to_owned(),
@@ -3476,6 +3495,126 @@ async fn desktop_rpc_thread_create_binds_managed_and_external_worktrees() {
     )
     .await;
     assert_eq!(deleted_err, ErrorCode::Conflict);
+
+    fixture.dispatcher.shutdown();
+    fixture.transport.shutdown(None).await;
+    fixture.scheduler.shutdown().await;
+    fixture.storage.shutdown().await.expect("shutdown db");
+}
+
+#[tokio::test]
+async fn desktop_thread_create_and_run_start_forward_normalized_effort_to_policy() {
+    let repo_dir = init_temp_git_repo();
+    let fixture = build_test_host_fixture().await;
+    let dispatcher = &fixture.dispatcher;
+
+    let proj: ProjectAddResult = call_ok(
+        dispatcher,
+        desktop_only::PROJECT_ADD,
+        Some(
+            serde_json::to_value(ProjectAddParams {
+                root_path: repo_dir.path().to_string_lossy().into_owned(),
+                name: Some("Effort Repo".to_owned()),
+            })
+            .expect("project.add params"),
+        ),
+    )
+    .await;
+
+    // 1. `thread.create` trims `effort` and forwards it into `ExecutionPolicySnapshot.effort`.
+    let created: ThreadCreateResult = call_ok(
+        dispatcher,
+        shared::THREAD_CREATE,
+        Some(
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId(Uuid::new_v4().to_string()),
+                project_id: proj.project.id.clone(),
+                worktree_id: None,
+                instance_id: "mock".to_owned(),
+                model_id: Some("mock-opus".to_owned()),
+                effort: Some("  xhigh  ".to_owned()),
+                permission_mode: PermissionMode::FullAccess,
+                plan_mode: Some(false),
+                text: "Initial effort test".to_owned(),
+                attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
+            })
+            .expect("thread.create params"),
+        ),
+    )
+    .await;
+    let create_report = timeout(
+        Duration::from_secs(5),
+        fixture.scheduler.wait_for_run(&created.run_id),
+    )
+    .await
+    .expect("wait create run")
+    .expect("create run report");
+    assert_eq!(create_report.status, RunStatus::Completed);
+    assert_eq!(create_report.policy.model_id.as_deref(), Some("mock-opus"));
+    assert_eq!(create_report.policy.effort.as_deref(), Some("xhigh"));
+
+    // 2. `run.start` forwards explicit `effort` (`"low"`).
+    let run_low: RunStartResult = call_ok(
+        dispatcher,
+        shared::RUN_START,
+        Some(
+            serde_json::to_value(RunStartParams {
+                command_id: CommandId(Uuid::new_v4().to_string()),
+                thread_id: created.thread.id.clone(),
+                text: "Follow-up low effort".to_owned(),
+                instance_id: Some("mock".to_owned()),
+                model_id: Some("mock-sonnet".to_owned()),
+                effort: Some("low".to_owned()),
+                permission_mode: None,
+                plan_mode: None,
+                attachment_ids: Vec::new(),
+                skill_refs: Vec::new(),
+            })
+            .expect("run.start low"),
+        ),
+    )
+    .await;
+    let low_report = timeout(
+        Duration::from_secs(5),
+        fixture.scheduler.wait_for_run(&run_low.run_id),
+    )
+    .await
+    .expect("wait low run")
+    .expect("low report");
+    assert_eq!(low_report.policy.effort.as_deref(), Some("low"));
+
+    // 3. `run.start` normalizes literal `"default"` and whitespace-only effort to `None`.
+    for raw_effort in [Some("default".to_owned()), Some("   ".to_owned())] {
+        let run_res: RunStartResult = call_ok(
+            dispatcher,
+            shared::RUN_START,
+            Some(
+                serde_json::to_value(RunStartParams {
+                    command_id: CommandId(Uuid::new_v4().to_string()),
+                    thread_id: created.thread.id.clone(),
+                    text: "Follow-up default effort".to_owned(),
+                    instance_id: Some("mock".to_owned()),
+                    model_id: None,
+                    effort: raw_effort,
+                    permission_mode: None,
+                    plan_mode: None,
+                    attachment_ids: Vec::new(),
+                    skill_refs: Vec::new(),
+                })
+                .expect("run.start default"),
+            ),
+        )
+        .await;
+        let report = timeout(
+            Duration::from_secs(5),
+            fixture.scheduler.wait_for_run(&run_res.run_id),
+        )
+        .await
+        .expect("wait default run")
+        .expect("default report");
+        assert_eq!(report.policy.effort, None);
+    }
 
     fixture.dispatcher.shutdown();
     fixture.transport.shutdown(None).await;

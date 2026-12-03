@@ -11,8 +11,9 @@ use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, t
 use rune_kit::{Placement, TextInput, popover, scrim};
 
 use crate::state::{DesktopState, SettingsSection};
-use crate::state_sync::permission_mode_label;
+use crate::state_sync::{effort_short_label, permission_mode_label};
 use crate::ui::icons;
+use crate::ui::settings::instant_interactive;
 use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 
 pub const FAVORITES_TAB: &str = "__favorites__";
@@ -126,9 +127,18 @@ pub fn build_composer_agent_selector(
         );
     }
 
-    if let Some(eff) = state.selected_effort.as_deref() {
+    if let Some(eff) = state.effective_selected_effort() {
+        let fallback_label = state
+            .selected_composer_model()
+            .and_then(|m| {
+                m.efforts
+                    .iter()
+                    .find(|opt| opt.value.eq_ignore_ascii_case(&eff))
+                    .map(|opt| opt.label.as_str())
+            })
+            .unwrap_or(eff.as_str());
         chip = chip.child(
-            text(effort_short_label(eff))
+            text(effort_short_label(&eff, fallback_label).to_owned())
                 .font(t.ty_small)
                 .color(t.text_muted),
         );
@@ -617,7 +627,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
 
     let frame = col()
         .key("model-picker-popover")
-        .w(456.0)
+        .w(492.0)
         .h(344.0)
         .clip_rounded(11.0)
         .on_key_preview(handle_model_picker_key)
@@ -653,51 +663,91 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
 }
 
 fn build_picker_footer(state: &DesktopState, t: &PigcodeTheme) -> El {
-    // Left: quiet inline reasoning effort segmented control (默认 / 低 / 中 / 高)
-    let effort_stops: [(Option<&'static str>, &'static str); 4] = [
-        (None, "默认"),
-        (Some("low"), "低"),
-        (Some("medium"), "中"),
-        (Some("high"), "高"),
-    ];
-    let mut effort_bar = row()
-        .key("model-effort-control")
-        .padding(2.0)
-        .gap(1.0)
-        .center_y()
-        .radius(7.0)
-        .fill(t.content_bg)
-        .border(0.5, t.control_border);
-    for (val, label) in effort_stops {
-        let active = state.selected_effort.as_deref() == val;
-        let next_val = val.map(ToOwned::to_owned);
-        let seg_key = format!("model-effort-{}", val.unwrap_or("default"));
-        let mut seg = el()
-            .key(seg_key)
+    // Left: dynamic per-model reasoning effort selector (omitted cleanly when the selected model
+    // exposes no `efforts`, matching Orca's per-model thinking depth UX).
+    let model_efforts = state
+        .selected_composer_model()
+        .map_or(&[][..], |m| m.efforts.as_slice());
+    let effective_effort = state.effective_selected_effort();
+
+    let effort_control = if model_efforts.is_empty() {
+        None
+    } else {
+        let stop_px = if model_efforts.len() >= 5 { 6.0 } else { 7.0 };
+        let mut effort_bar = row()
+            .key("model-effort-control")
+            .padding(2.0)
+            .gap(1.0)
+            .center_y()
+            .radius(7.0)
+            .fill(t.content_bg)
+            .border(0.5, t.control_border);
+
+        let default_active = effective_effort.is_none();
+        let mut default_seg = el()
+            .key("model-effort-default")
             .role("button")
+            .label("思考深度：默认")
             .h(20.0)
-            .px(7.0)
+            .px(stop_px)
             .radius(5.0)
             .center()
             .cursor(t.interactive_cursor())
-            .fill(if active {
+            .fill(if default_active {
                 t.selected
             } else {
                 Color::TRANSPARENT
             })
-            .on_press(move |s: &mut DesktopState| {
-                s.selected_effort = next_val.clone();
+            .on_press(|s: &mut DesktopState| {
+                s.set_composer_effort(None);
             })
-            .child(text(label).font(t.ty_small).color(if active {
+            .child(text("默认").font(t.ty_small).color(if default_active {
                 t.text_primary
             } else {
                 t.text_muted
             }));
-        if !active {
-            seg = seg.hover(t.hover);
+        if !default_active {
+            default_seg = default_seg.hover(t.hover);
         }
-        effort_bar = effort_bar.child(seg);
-    }
+        effort_bar = effort_bar.child(instant_interactive(default_seg));
+
+        for opt in model_efforts {
+            let active = effective_effort
+                .as_deref()
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(&opt.value));
+            let next_val = Some(opt.value.clone());
+            let label = effort_short_label(&opt.value, &opt.label).to_owned();
+            let seg_key = format!("model-effort-{}", opt.value.to_ascii_lowercase());
+            let mut seg = el()
+                .key(seg_key)
+                .role("button")
+                .label(format!("思考深度：{label}"))
+                .h(20.0)
+                .px(stop_px)
+                .radius(5.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .fill(if active {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    s.set_composer_effort(next_val.clone());
+                })
+                .child(text(label).font(t.ty_small).color(if active {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                }));
+            if !active {
+                seg = seg.hover(t.hover);
+            }
+            effort_bar = effort_bar.child(instant_interactive(seg));
+        }
+
+        Some(effort_bar)
+    };
 
     // Right: Plan toggle + Permission mode switcher
     let plan_on = state.selected_plan_mode;
@@ -795,7 +845,7 @@ fn build_picker_footer(state: &DesktopState, t: &PigcodeTheme) -> El {
         .gap(8.0)
         .center_y()
         .fill(t.field_bg)
-        .child(effort_bar)
+        .children(effort_control)
         .child(el().grow(1.0))
         .child(row().gap(4.0).center_y().child(plan_btn).child(perm_btn))
 }
@@ -1093,13 +1143,4 @@ fn select_picker_row_at(state: &mut DesktopState, idx: usize) -> bool {
     };
     state.select_composer_agent_keep_open(&chosen.instance_id, chosen.model_id.clone());
     true
-}
-
-fn effort_short_label(effort: &str) -> &'static str {
-    match effort {
-        "low" => "低",
-        "medium" => "中",
-        "high" => "高",
-        _ => "默认",
-    }
 }

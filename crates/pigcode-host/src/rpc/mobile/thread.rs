@@ -73,18 +73,20 @@ pub(crate) async fn handle_thread_create(
     }
 
     let plan_mode = parsed.plan_mode.unwrap_or(false);
-    let fingerprint = compute_request_fingerprint(
-        shared::THREAD_CREATE,
-        &json!({
-            "projectId": parsed.project_id.0,
-            "worktreeId": parsed.worktree_id.as_ref().map(|w| w.0.as_str()),
-            "instanceId": parsed.instance_id,
-            "modelId": parsed.model_id,
-            "permissionMode": parsed.permission_mode,
-            "planMode": plan_mode,
-            "text": parsed.text,
-        }),
-    );
+    let effort = normalize_effort_param(parsed.effort);
+    let mut fp_payload = json!({
+        "projectId": parsed.project_id.0,
+        "worktreeId": parsed.worktree_id.as_ref().map(|w| w.0.as_str()),
+        "instanceId": parsed.instance_id,
+        "modelId": parsed.model_id,
+        "permissionMode": parsed.permission_mode,
+        "planMode": plan_mode,
+        "text": parsed.text,
+    });
+    if let Some(ref eff) = effort {
+        fp_payload["effort"] = json!(eff);
+    }
+    let fingerprint = compute_request_fingerprint(shared::THREAD_CREATE, &fp_payload);
 
     let inner = dispatcher.inner();
     let _cmd_guard = inner.inflight_commands.lock(&parsed.command_id).await;
@@ -187,7 +189,7 @@ pub(crate) async fn handle_thread_create(
             model_id: parsed.model_id,
             permission_mode: Some(parsed.permission_mode),
             plan_mode: Some(plan_mode),
-            effort: None,
+            effort,
             launch_config: Some(resolved.launch_config),
             workspace_path: None,
             enable_checkpoints: None,
@@ -482,6 +484,17 @@ pub(crate) async fn handle_thread_events(
         has_more: page.has_more,
     };
     rpc_ok(id, &result)
+}
+
+fn normalize_effort_param(raw: Option<String>) -> Option<String> {
+    raw.and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
 }
 
 fn derive_thread_title(text: &str) -> String {

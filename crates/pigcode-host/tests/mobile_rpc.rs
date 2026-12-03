@@ -98,11 +98,15 @@ impl MockAdapter {
                     id: "mock-sonnet".to_owned(),
                     display_name: "Mock Sonnet".to_owned(),
                     context_window: Some(200_000),
+                    efforts: Vec::new(),
+                    default_effort: None,
                 },
                 AgentModelOption {
                     id: "mock-opus".to_owned(),
                     display_name: "Mock Opus".to_owned(),
                     context_window: Some(200_000),
+                    efforts: Vec::new(),
+                    default_effort: None,
                 },
             ],
             send_fn,
@@ -2138,6 +2142,111 @@ async fn noise_ik_ready_session_handler_emits_only_standard_jsonrpc_2_0_frames()
         session_res.is_ok(),
         "session exited cleanly: {session_res:?}"
     );
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn mobile_thread_create_and_run_start_forward_normalized_effort_to_policy() {
+    let env = MobileTestEnv::new(simple_echo_adapter(), None, None).await;
+    let project = env
+        .seed_project(
+            "Mobile Effort Repo",
+            env.workspace_dir.to_str().expect("utf8"),
+        )
+        .await;
+
+    // 1. Mobile `thread.create` forwards trimmed `effort` into `ExecutionPolicySnapshot.effort`.
+    let created: ThreadCreateResult = serde_json::from_value(
+        env.call_ok(
+            shared::THREAD_CREATE,
+            Some(json!({
+                "commandId": "cmd-mob-effort-1",
+                "projectId": project.id.0,
+                "instanceId": "claude",
+                "modelId": "mock-opus",
+                "effort": "  xhigh  ",
+                "permissionMode": "full-access",
+                "planMode": false,
+                "text": "Mobile effort test"
+            })),
+        )
+        .await,
+    )
+    .expect("decode ThreadCreateResult");
+    let create_report = timeout(
+        Duration::from_secs(5),
+        env.scheduler.wait_for_run(&created.run_id),
+    )
+    .await
+    .expect("wait mobile create run")
+    .expect("create run report");
+    assert_eq!(create_report.status, RunStatus::Completed);
+    assert_eq!(create_report.policy.effort.as_deref(), Some("xhigh"));
+
+    // 2. Reusing same `commandId` with a different `effort` triggers `COMMAND_ID_CONFLICT`.
+    let conflict = env
+        .call_err(
+            shared::THREAD_CREATE,
+            Some(json!({
+                "commandId": "cmd-mob-effort-1",
+                "projectId": project.id.0,
+                "instanceId": "claude",
+                "modelId": "mock-opus",
+                "effort": "low",
+                "permissionMode": "full-access",
+                "planMode": false,
+                "text": "Mobile effort test"
+            })),
+        )
+        .await;
+    assert_eq!(conflict.error.code, ErrorCode::CommandIdConflict);
+
+    // 3. Mobile `run.start` forwards `"high"` and normalizes `"default"` / whitespace to `None`.
+    let run_high: RunStartResult = serde_json::from_value(
+        env.call_ok(
+            shared::RUN_START,
+            Some(json!({
+                "commandId": "cmd-mob-effort-2",
+                "threadId": created.thread.id.0,
+                "text": "Follow-up high",
+                "modelId": "mock-sonnet",
+                "effort": "high"
+            })),
+        )
+        .await,
+    )
+    .expect("decode RunStartResult");
+    let high_report = timeout(
+        Duration::from_secs(5),
+        env.scheduler.wait_for_run(&run_high.run_id),
+    )
+    .await
+    .expect("wait mobile high run")
+    .expect("high report");
+    assert_eq!(high_report.policy.effort.as_deref(), Some("high"));
+
+    let run_default: RunStartResult = serde_json::from_value(
+        env.call_ok(
+            shared::RUN_START,
+            Some(json!({
+                "commandId": "cmd-mob-effort-3",
+                "threadId": created.thread.id.0,
+                "text": "Follow-up default",
+                "effort": "default"
+            })),
+        )
+        .await,
+    )
+    .expect("decode RunStartResult default");
+    let default_report = timeout(
+        Duration::from_secs(5),
+        env.scheduler.wait_for_run(&run_default.run_id),
+    )
+    .await
+    .expect("wait mobile default run")
+    .expect("default report");
+    assert_eq!(default_report.policy.effort, None);
 
     env.shutdown().await;
 }
