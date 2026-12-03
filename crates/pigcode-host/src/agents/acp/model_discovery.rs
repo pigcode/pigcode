@@ -48,6 +48,7 @@ use crate::agents::process_tree::{
     ProcessTreeRegistry, TrackedProcessRecord, capture_process_record, configure_isolated_command,
     resolve_windows_shim_command, terminate_process_tree,
 };
+use crate::config::{ensure_private_dir, write_private_file_atomic};
 
 /// Timeout for the `opencode models` CLI fast-path (`5s`).
 pub const OPENCODE_CLI_MODELS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -132,6 +133,16 @@ pub fn compute_launch_model_fingerprint(
     if let Some(fp) = account_fingerprint {
         hasher.update(fp.as_bytes());
     }
+    hasher.update([5]);
+    if !launch.env_remove.is_empty() {
+        let mut sorted_remove = launch.env_remove.clone();
+        sorted_remove.sort();
+        sorted_remove.dedup();
+        for key in sorted_remove {
+            hasher.update(key.as_bytes());
+            hasher.update([0]);
+        }
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -153,6 +164,42 @@ pub fn classify_cli_fast_path(program: &Path) -> Option<CliModelFastPath> {
         "agy" => Some(CliModelFastPath::Antigravity),
         _ => None,
     }
+}
+
+fn isolated_antigravity_gemini_home(launch: &ResolvedAcpLaunch) -> Option<PathBuf> {
+    if let Some(val) = launch
+        .env
+        .get("GEMINI_HOME")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(val));
+    }
+
+    let mut iter = launch.args.iter();
+    while let Some(arg) = iter.next() {
+        let trimmed = arg.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "--gemini-dir" || lower == "--gemini_dir" {
+            if let Some(next) = iter
+                .next()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(PathBuf::from(next));
+            }
+        } else if let Some(rest) = trimmed
+            .strip_prefix("--gemini-dir=")
+            .or_else(|| trimmed.strip_prefix("--gemini_dir="))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(PathBuf::from(rest));
+        }
+    }
+    None
 }
 
 /// Discovers selectable models for a resolved ACP launch:
@@ -194,6 +241,111 @@ pub async fn discover_acp_models(
             .await
         }
         Some(CliModelFastPath::Antigravity) => {
+            if let Some(gemini_home) = isolated_antigravity_gemini_home(launch) {
+                let auth_type = launch
+                    .auth_method_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if launch
+                            .env
+                            .get("GEMINI_API_KEY")
+                            .is_some_and(|v| !v.trim().is_empty())
+                        {
+                            "gemini-api-key"
+                        } else if launch
+                            .env
+                            .get("GOOGLE_API_KEY")
+                            .is_some_and(|v| !v.trim().is_empty())
+                        {
+                            "agent-platform"
+                        } else {
+                            "oauth-personal"
+                        }
+                    });
+                if auth_type.eq_ignore_ascii_case("oauth-personal")
+                    || auth_type.eq_ignore_ascii_case("oauth-business")
+                {
+                    let token_path = gemini_home
+                        .join("antigravity-acp")
+                        .join("antigravity-oauth-token");
+                    let Ok(token_bytes) = fs::read(&token_path) else {
+                        // CRITICAL: never fall back to global OS keychain when an isolated
+                        // Antigravity OAuth instance (`oauth-personal` or `oauth-business`) has
+                        // not yet logged in!
+                        return Vec::new();
+                    };
+                    if token_bytes.is_empty() {
+                        return Vec::new();
+                    }
+
+                    // For `oauth-personal`, run `agy models` inside an isolated RAII temp HOME
+                    // carrying ONLY this instance's token (0o600 on Unix, auto-deleted on drop)
+                    // with `GEMINI_HOME=<temp>/.gemini` + `SSH_CONNECTION` forcing file storage
+                    // instead of either the original `GEMINI_HOME` or the global OS keychain!
+                    if auth_type.eq_ignore_ascii_case("oauth-personal")
+                        && let Ok(temp_home) = TempDiscoveryDir::create()
+                    {
+                        let temp_gemini_dir = temp_home.path().join(".gemini");
+                        let cli_token_dir = temp_gemini_dir.join("antigravity-cli");
+                        let cli_token_path = cli_token_dir.join("antigravity-oauth-token");
+                        if ensure_private_dir(&cli_token_dir).is_ok()
+                            && write_private_file_atomic(&cli_token_path, &token_bytes).is_ok()
+                        {
+                            let mut cli_launch = launch.clone();
+                            let temp_home_str = temp_home.path().to_string_lossy().into_owned();
+                            let temp_gemini_str = temp_gemini_dir.to_string_lossy().into_owned();
+                            cli_launch
+                                .env
+                                .insert("HOME".to_owned(), temp_home_str.clone());
+                            cli_launch
+                                .env
+                                .insert("USERPROFILE".to_owned(), temp_home_str);
+                            cli_launch
+                                .env
+                                .insert("GEMINI_HOME".to_owned(), temp_gemini_str);
+                            cli_launch.env.insert(
+                                "SSH_CONNECTION".to_owned(),
+                                "127.0.0.1 0 127.0.0.1 0".to_owned(),
+                            );
+                            cli_launch
+                                .env
+                                .insert("AGY_ACP_FORCE_FILE_STORAGE".to_owned(), "1".to_owned());
+                            let cli_models = run_cli_models_fast_path(
+                                &cli_launch,
+                                profile_dir,
+                                AGY_CLI_MODELS_TIMEOUT,
+                                "agy-models",
+                                parse_agy_models_output,
+                            )
+                            .await;
+                            if !cli_models.is_empty() {
+                                return cli_models;
+                            }
+                        }
+                    }
+
+                    return discover_models_via_acp_session(
+                        launch,
+                        profile_dir,
+                        ACP_SESSION_DISCOVERY_TOTAL_TIMEOUT,
+                        ACP_SESSION_DISCOVERY_INIT_TIMEOUT,
+                    )
+                    .await;
+                }
+
+                // Isolated `gemini-api-key` or `agent-platform`: discover models directly over the
+                // isolated ACP session (never probing global keychain via `agy models`).
+                return discover_models_via_acp_session(
+                    launch,
+                    profile_dir,
+                    ACP_SESSION_DISCOVERY_TOTAL_TIMEOUT,
+                    ACP_SESSION_DISCOVERY_INIT_TIMEOUT,
+                )
+                .await;
+            }
+
             let cli_models = run_cli_models_fast_path(
                 launch,
                 profile_dir,
@@ -376,6 +528,9 @@ where
     {
         cmd.env("PATH", eff_path);
     }
+    for k in &launch.env_remove {
+        cmd.env_remove(k);
+    }
     for (k, v) in &launch.env {
         cmd.env(k, v);
     }
@@ -499,6 +654,9 @@ pub async fn discover_models_via_acp_session(
         && !eff_path.is_empty()
     {
         cmd.env("PATH", eff_path);
+    }
+    for k in &launch.env_remove {
+        cmd.env_remove(k);
     }
     for (k, v) in &launch.env {
         cmd.env(k, v);
@@ -1723,6 +1881,7 @@ for line in sys.stdin:
                 program: mock_acp.clone(),
                 args: Vec::new(),
                 env,
+                env_remove: Vec::new(),
                 effective_path: None,
                 auth_method_id: None,
                 live_only_override: None,
@@ -2130,6 +2289,7 @@ for line in sys.stdin:
             program: mock_opencode,
             args: vec!["acp".to_owned()],
             env: BTreeMap::new(),
+            env_remove: Vec::new(),
             effective_path: None,
             auth_method_id: None,
             live_only_override: None,

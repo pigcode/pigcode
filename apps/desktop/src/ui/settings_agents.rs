@@ -1,24 +1,26 @@
-//! Focused `Settings → Agent` Master-Detail view (RFC 06 §4.2 + T3 Code Multi-Instance UX),
+//! Focused `Settings → Agent` Master-Detail view (T3 Code Multi-Instance + Per-Instance Auth),
 //! strictly following `agents/desktop-settings-style.md`:
 //! - Flat hairline layout on unified `content_bg`, zero outer card boxes or nested bordered cards.
 //! - Left Master pane (`w(236.0)` + `0.5px` vertical hairline): scrollable `我的 Agent` concrete
 //!   instances with T3-style corner-badged icons + pinned `+ 添加 Agent` footer.
 //! - Right Detail pane with 2 modes:
 //!   1. `Agent(id)` -> header (with `探测` + `+ 多开` + Switch + `重置默认`/`卸载`/`删除`) +
-//!      `使用账号` dropdown + `外观与标识` + T3 `模型管理` + unified `启动与环境` (including
-//!      `独立配置目录 (configDir)` for all providers) + collapsible ACP `高级选项`.
+//!      `认证与登录` (per-instance OAuth / device-code / API Key & gateway) + `外观与标识` + T3
+//!      `模型管理` + unified `启动与环境` (`configDir` + Codex `shadowHome`) + collapsible ACP `高级选项`.
 //!   2. `AddAgent` -> 3 fixed-`ty_caption` tabs (`新建多开实例` | `官方 ACP 目录` | `自定义命令`).
 
 use pigcode_protocol::{
-    AccountFamily, AcpDistributionKind, AcpProbeResult, AcpRegistryEntry, AgentAccountBinding,
-    AgentAccountKind, AgentInstanceOrigin,
+    AcpDistributionKind, AcpProbeResult, AcpRegistryEntry, AgentAuthPhase, AgentAuthState,
+    AgentInstanceOrigin,
 };
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, el, hairline, icon, row, text};
-use rune_kit::{Placement, Switch, TextInput, popover, scrim};
+use rune_kit::{Switch, TextInput};
 
+use crate::host_bridge::open_external_https_url;
 use crate::state::{
-    AGENT_ACCENT_PALETTE, AddAgentTab, AgentConfigItem, AgentPaneSelection, DesktopState,
-    MultiInstanceProvider, SecretKvRow,
+    AGENT_ACCENT_PALETTE, AddAgentTab, AgentAuthFlowUiState, AgentConfigItem, AgentPaneSelection,
+    AntigravityAuthMode, CLAUDE_GATEWAY_PRESETS, ClaudeAuthMode, CodexAuthMode,
+    CodexCreateAuthMode, DesktopState, MultiInstanceProvider, SecretKvRow,
 };
 use crate::state_sync::effort_short_label;
 use crate::ui::icons;
@@ -29,11 +31,11 @@ use crate::ui::settings::{
 };
 use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 
-pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, _layer: &mut Vec<El>) -> El {
     let left_pane = build_master_pane(state, t);
     let right_content = match &state.settings.agent_pane_selection {
-        AgentPaneSelection::Agent(id) => build_agent_detail_pane(state, id, t, layer),
-        AgentPaneSelection::AddAgent => build_add_agent_pane(state, t, layer),
+        AgentPaneSelection::Agent(id) => build_agent_detail_pane(state, id, t),
+        AgentPaneSelection::AddAgent => build_add_agent_pane(state, t),
     };
 
     let right_pane = col()
@@ -75,7 +77,7 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .gap(3.0)
                 .child(text("Agent").font(t.ty_page_title).color(t.text_primary))
                 .child(
-                    text("管理已安装的 Agent 实例、模型偏好、默认账号绑定与官方 ACP 目录")
+                    text("管理已安装的 Agent 实例、独立登录凭证、模型偏好与官方 ACP 目录")
                         .font(t.ty_caption)
                         .color(t.text_secondary),
                 ),
@@ -88,7 +90,6 @@ pub fn build_agents_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             t,
             |s| {
                 s.refresh_settings_agents();
-                s.refresh_account_pool();
             },
         ));
 
@@ -220,6 +221,11 @@ fn build_master_agent_row(
         (t.text_muted.alpha(0.45), "已停用".to_owned())
     } else if probing {
         (t.warning, "正在探测…".to_owned())
+    } else if matches!(
+        agent.auth_state,
+        Some(AgentAuthState::Unauthenticated | AgentAuthState::NeedsReauth)
+    ) {
+        (t.warning, "未登录".to_owned())
     } else if let Some(p) = probe {
         if p.ok {
             (t.success, format!("就绪 · {}ms", p.latency_ms))
@@ -335,12 +341,7 @@ fn build_master_agent_row(
 // Right Pane Mode 2: Selected Agent Instance Detail
 // ---------------------------------------------------------------------------
 
-fn build_agent_detail_pane(
-    state: &DesktopState,
-    instance_id: &str,
-    t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
+fn build_agent_detail_pane(state: &DesktopState, instance_id: &str, t: &PigcodeTheme) -> El {
     let Some(agent) = state.settings.agents.iter().find(|a| a.id == instance_id) else {
         return col()
             .key("settings-agent-detail-empty")
@@ -405,13 +406,20 @@ fn build_agent_detail_pane(
             (t.danger, "探测失败".to_owned())
         }
     } else if agent.installed {
-        (
-            t.success,
-            agent
-                .status_message
-                .clone()
-                .unwrap_or_else(|| "已检测到可执行文件".to_owned()),
-        )
+        if matches!(
+            agent.auth_state,
+            Some(AgentAuthState::Unauthenticated | AgentAuthState::NeedsReauth)
+        ) {
+            (t.warning, "未登录".to_owned())
+        } else {
+            (
+                t.success,
+                agent
+                    .status_message
+                    .clone()
+                    .unwrap_or_else(|| "已检测到可执行文件".to_owned()),
+            )
+        }
     } else {
         (t.text_muted.alpha(0.55), "未安装".to_owned())
     };
@@ -563,11 +571,9 @@ fn build_agent_detail_pane(
         );
     }
 
-    // Section 1: Account Binding (only for Claude & Codex families)
-    if let Some(family) = agent.account_family {
-        page = page.child(build_agent_account_binding_section(
-            state, agent, family, t, layer,
-        ));
+    // Section 1: Per-Instance Auth & Sign-In (`认证与登录` for Antigravity, Claude, Codex)
+    if let Some(auth_section) = build_agent_auth_section(state, agent, t, cursor) {
+        page = page.child(auth_section);
     }
 
     // Section 2: Appearance & Identity (display name + 6-color accent dots)
@@ -582,199 +588,986 @@ fn build_agent_detail_pane(
     page
 }
 
-fn build_agent_account_binding_section(
+fn build_agent_auth_section(
     state: &DesktopState,
     agent: &AgentConfigItem,
-    family: AccountFamily,
     t: &PigcodeTheme,
-    layer: &mut Vec<El>,
-) -> El {
-    let fam_state = state.settings.account_pool.families.get(&family);
-    let active_pool_label = fam_state
-        .and_then(|f| {
-            f.active_account_id.as_deref().and_then(|aid| {
-                f.accounts
-                    .iter()
-                    .find(|a| a.id == aid)
-                    .map(|a| a.label.clone())
-            })
-        })
-        .unwrap_or_else(|| "系统默认".into());
+    cursor: rune::Cursor,
+) -> Option<El> {
+    let provider = MultiInstanceProvider::from_agent(agent)?;
+    if !matches!(
+        provider,
+        MultiInstanceProvider::Antigravity
+            | MultiInstanceProvider::Claude
+            | MultiInstanceProvider::Codex
+    ) {
+        return None;
+    }
 
-    let current_binding_label = match &agent.account_binding {
-        AgentAccountBinding::FollowActive {} => {
-            format!("跟随账号池默认（当前：{active_pool_label}）")
-        }
-        AgentAccountBinding::Pinned { account_id } => fam_state
-            .and_then(|f| f.accounts.iter().find(|a| a.id == *account_id))
-            .map(|a| a.label.clone())
-            .unwrap_or_else(|| format!("固定账号（{account_id}）")),
+    let draft = &state.settings.agent_detail;
+    let iid = agent.id.clone();
+    let busy = state.settings.agent_auth_busy_id.as_deref() == Some(agent.id.as_str());
+    let active_flow = state
+        .settings
+        .agent_auth_flow
+        .as_ref()
+        .filter(|f| f.instance_id == agent.id);
+    let flow_in_progress = active_flow.is_some_and(|f| {
+        matches!(
+            f.phase,
+            AgentAuthPhase::Starting
+                | AgentAuthPhase::AwaitingBrowser
+                | AgentAuthPhase::AwaitingCode
+                | AgentAuthPhase::Verifying
+        )
+    });
+    let existing_secrets: &[String] = agent
+        .config_summary
+        .as_ref()
+        .map(|s| s.secret_env_keys.as_slice())
+        .unwrap_or(&[]);
+
+    let (auth_dot, auth_desc) = match agent.auth_state {
+        Some(AgentAuthState::Authenticated) => (
+            t.success,
+            agent
+                .auth_summary
+                .clone()
+                .unwrap_or_else(|| "已完成登录".into()),
+        ),
+        Some(AgentAuthState::Configured) => (
+            t.success,
+            agent
+                .auth_summary
+                .clone()
+                .unwrap_or_else(|| "凭证已配置".into()),
+        ),
+        Some(AgentAuthState::NeedsReauth) => (
+            t.warning,
+            agent
+                .auth_summary
+                .clone()
+                .unwrap_or_else(|| "登录已过期，请重新登录".into()),
+        ),
+        Some(AgentAuthState::Unauthenticated) => (
+            t.warning,
+            agent
+                .auth_summary
+                .clone()
+                .unwrap_or_else(|| "未登录".into()),
+        ),
+        _ => (
+            t.text_muted.alpha(0.6),
+            agent
+                .auth_summary
+                .clone()
+                .unwrap_or_else(|| "尚未检测到登录状态".into()),
+        ),
     };
 
-    let desc = agent
-        .auth_summary
-        .clone()
-        .unwrap_or_else(|| format!("当前生效：{active_pool_label}"));
+    let mut section = col()
+        .key("settings-agent-auth-section")
+        .w_full()
+        .child(settings_group_header("认证与登录", None, t));
 
-    let open = state.settings.agent_binding_menu_open;
-    let mut trigger = row()
-        .key("agent-account-binding-trigger")
-        .role("button")
-        .label("选择此 Agent 使用的账号")
-        .cursor(t.interactive_cursor())
-        .h(32.0)
-        .px(12.0)
-        .gap(8.0)
-        .center_y()
-        .radius(16.0)
-        .fill(if open { t.selected } else { t.content_bg })
-        .border(0.5, t.control_border)
-        .on_press(|s: &mut DesktopState| {
-            s.settings.agent_binding_menu_open = !s.settings.agent_binding_menu_open;
-        })
-        .child(
-            text(current_binding_label)
-                .font(t.ty_caption)
-                .color(t.text_primary)
-                .truncate()
-                .max_w(220.0),
-        )
-        .child(icon(&icons::CHEVRON_DOWN, 11.5).color(t.text_muted));
-    if !open {
-        trigger = trigger.hover(t.hover).press(t.selected);
-    }
-
-    if open {
-        let inst_id = agent.id.clone();
-        let follow_selected = matches!(agent.account_binding, AgentAccountBinding::FollowActive {});
-        let mut menu = col()
-            .key("agent-account-binding-popover")
-            .w(268.0)
-            .padding(6.0)
-            .gap(2.0);
-
-        let id_follow = inst_id.clone();
-        menu = menu.child(build_account_binding_option(
-            "agent-bind-follow-active".into(),
-            format!("跟随账号池默认（当前：{active_pool_label}）"),
-            None,
-            follow_selected,
-            t,
-            move |s| s.set_agent_account_binding(&id_follow, AgentAccountBinding::FollowActive {}),
-        ));
-
-        if let Some(f) = fam_state
-            && !f.accounts.is_empty()
-        {
-            menu = menu.child(hairline(t.hairline).w_full().my(3.0));
-            for acct in &f.accounts {
-                let pinned = matches!(
-                    &agent.account_binding,
-                    AgentAccountBinding::Pinned { account_id } if account_id == &acct.id
-                );
-                let id_pin = inst_id.clone();
-                let acct_id = acct.id.clone();
-                let tag = match acct.kind {
-                    AgentAccountKind::IsolatedOauth => "隔离登录",
-                    AgentAccountKind::ApiGateway => "API 供应商",
-                };
-                menu = menu.child(build_account_binding_option(
-                    format!("agent-bind-acct-{}", acct.id),
-                    acct.label.clone(),
-                    Some(tag),
-                    pinned,
+    match provider {
+        MultiInstanceProvider::Antigravity => {
+            let iid_mode = iid.clone();
+            let mode_bar = build_inline_choice_pill(
+                "agent-auth-mode-antigravity",
+                &[
+                    ("Google 账号", AntigravityAuthMode::OAuthPersonal),
+                    ("Gemini API Key", AntigravityAuthMode::GeminiApiKey),
+                    ("Agent Platform", AntigravityAuthMode::AgentPlatform),
+                ],
+                draft.antigravity_auth_mode,
+                t,
+                move |s, mode| s.set_agent_antigravity_auth_mode(&iid_mode, mode),
+            );
+            section = section
+                .child(settings_flat_row(
+                    "认证方式",
+                    "选择此 Antigravity 实例的独立认证模式",
+                    mode_bar,
                     t,
-                    move |s| {
-                        s.set_agent_account_binding(
-                            &id_pin,
-                            AgentAccountBinding::Pinned {
-                                account_id: acct_id.clone(),
+                ))
+                .child(hairline(t.hairline).w_full());
+
+            match draft.antigravity_auth_mode {
+                AntigravityAuthMode::OAuthPersonal => {
+                    let is_isolated = !agent.config_dir.trim().is_empty();
+                    let is_authed = matches!(agent.auth_state, Some(AgentAuthState::Authenticated));
+                    let mut actions = row().gap(8.0).center_y();
+                    if busy {
+                        actions =
+                            actions.child(text("处理中…").font(t.ty_caption).color(t.text_muted));
+                    } else if flow_in_progress {
+                        actions = actions
+                            .child(text("登录进行中").font(t.ty_caption).color(t.text_muted));
+                    } else if !is_isolated {
+                        let iid_start = iid.clone();
+                        if is_authed {
+                            actions = actions.child(pill_secondary_btn(
+                                "agent-auth-start-btn",
+                                "切换为独立目录登录",
+                                None,
+                                false,
+                                t,
+                                move |s| s.start_agent_auth(&iid_start),
+                            ));
+                        } else {
+                            actions = actions.child(pill_primary_btn(
+                                "agent-auth-start-btn",
+                                "使用 Google 登录",
+                                t,
+                                move |s| s.start_agent_auth(&iid_start),
+                            ));
+                        }
+                    } else if is_authed {
+                        let iid_relogin = iid.clone();
+                        let iid_logout = iid.clone();
+                        actions = actions
+                            .child(pill_secondary_btn(
+                                "agent-auth-start-btn",
+                                "重新登录",
+                                None,
+                                false,
+                                t,
+                                move |s| s.start_agent_auth(&iid_relogin),
+                            ))
+                            .child(quiet_text_btn(
+                                "agent-auth-logout-btn",
+                                "退出登录",
+                                t.danger,
+                                t,
+                                move |s| s.logout_agent_auth(&iid_logout),
+                            ));
+                    } else {
+                        let iid_start = iid.clone();
+                        actions = actions.child(pill_primary_btn(
+                            "agent-auth-start-btn",
+                            "使用 Google 登录",
+                            t,
+                            move |s| s.start_agent_auth(&iid_start),
+                        ));
+                    }
+
+                    section = section.child(
+                        row()
+                            .key("agent-auth-status-row")
+                            .w_full()
+                            .min_h(56.0)
+                            .py(11.0)
+                            .gap(16.0)
+                            .center_y()
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .gap(3.0)
+                                    .child(
+                                        text("登录状态").font(t.ty_ui_medium).color(t.text_primary),
+                                    )
+                                    .child(status_dot_label(
+                                        Some(auth_dot),
+                                        auth_desc,
+                                        t.text_secondary,
+                                        t,
+                                    )),
+                            )
+                            .child(actions),
+                    );
+                    if let Some(flow) = active_flow {
+                        section = section
+                            .child(hairline(t.hairline).w_full())
+                            .child(build_active_auth_flow_strip(provider, flow, t));
+                    }
+                }
+                AntigravityAuthMode::GeminiApiKey => {
+                    let has_key = existing_secrets
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case("GEMINI_API_KEY"));
+                    let iid_save = iid.clone();
+                    let right = row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(settings_secure_field_input(
+                            Some(240.0),
+                            8.0,
+                            &draft.auth_api_key_edit,
+                            "GEMINI_API_KEY",
+                            if has_key {
+                                "已加密保存，留空保持不变"
+                            } else {
+                                "粘贴 GEMINI_API_KEY…"
                             },
+                            t,
+                            |s| &mut s.settings.agent_detail.auth_api_key_edit,
+                        ))
+                        .child(pill_primary_btn(
+                            "agent-auth-save-btn",
+                            "保存",
+                            t,
+                            move |s| s.save_agent_antigravity_auth_config(&iid_save),
+                        ));
+                    section = section.child(settings_flat_row(
+                        "GEMINI_API_KEY",
+                        "使用 local:v1 加密保存在本机，自动隔离到此实例目录",
+                        right,
+                        t,
+                    ));
+                }
+                AntigravityAuthMode::AgentPlatform => {
+                    let has_key = existing_secrets
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case("GOOGLE_API_KEY"));
+                    let iid_save = iid.clone();
+                    section = section
+                        .child(settings_flat_row(
+                            "GOOGLE_API_KEY（可选）",
+                            "加密保存为该实例的 GOOGLE_API_KEY",
+                            settings_secure_field_input(
+                                Some(260.0),
+                                8.0,
+                                &draft.auth_api_key_edit,
+                                "GOOGLE_API_KEY",
+                                if has_key {
+                                    "已加密保存，留空保持不变"
+                                } else {
+                                    "可选：粘贴 GOOGLE_API_KEY…"
+                                },
+                                t,
+                                |s| &mut s.settings.agent_detail.auth_api_key_edit,
+                            ),
+                            t,
+                        ))
+                        .child(hairline(t.hairline).w_full())
+                        .child(settings_flat_row(
+                            "GCP Project",
+                            "Enterprise / Vertex AI 项目 ID",
+                            settings_field_input(
+                                Some(260.0),
+                                8.0,
+                                &draft.gcp_project_edit,
+                                "GCP Project",
+                                "例如 my-gcp-project",
+                                t,
+                                |s| &mut s.settings.agent_detail.gcp_project_edit,
+                            ),
+                            t,
+                        ))
+                        .child(hairline(t.hairline).w_full())
+                        .child(settings_flat_row(
+                            "GCP Location",
+                            "Vertex AI 区域（如 us-central1、global）",
+                            settings_field_input(
+                                Some(260.0),
+                                8.0,
+                                &draft.gcp_location_edit,
+                                "GCP Location",
+                                "例如 us-central1",
+                                t,
+                                |s| &mut s.settings.agent_detail.gcp_location_edit,
+                            ),
+                            t,
+                        ))
+                        .child(
+                            row()
+                                .w_full()
+                                .pt(10.0)
+                                .justify_end()
+                                .child(pill_primary_btn(
+                                    "agent-auth-save-btn",
+                                    "保存",
+                                    t,
+                                    move |s| s.save_agent_antigravity_auth_config(&iid_save),
+                                )),
                         );
-                    },
-                ));
+                }
             }
         }
+        MultiInstanceProvider::Claude => {
+            let iid_mode = iid.clone();
+            let mode_bar = build_inline_choice_pill(
+                "agent-auth-mode-claude",
+                &[
+                    ("OAuth 登录", ClaudeAuthMode::OAuth),
+                    ("API Key / 网关", ClaudeAuthMode::ApiKeyGateway),
+                ],
+                draft.claude_auth_mode,
+                t,
+                move |s, mode| s.select_detail_claude_auth_mode(&iid_mode, mode),
+            );
+            section = section
+                .child(settings_flat_row(
+                    "认证方式",
+                    "独立管理此 Claude 实例的 OAuth 会话或 API 网关凭证",
+                    mode_bar,
+                    t,
+                ))
+                .child(hairline(t.hairline).w_full());
 
-        layer.push(scrim(
-            "agent-account-binding-scrim",
-            |s: &mut DesktopState| {
-                s.settings.agent_binding_menu_open = false;
-            },
-        ));
-        let surface = popover::raised(&t.kit, menu, 10.0).on_press(|_: &mut DesktopState| {});
-        layer.push(popover::anchored(
-            &t.kit,
-            surface,
-            "agent-account-binding-trigger",
-            Placement::BottomEnd,
-            6.0,
-        ));
+            match draft.claude_auth_mode {
+                ClaudeAuthMode::OAuth => {
+                    let is_authed = matches!(agent.auth_state, Some(AgentAuthState::Authenticated));
+                    let mut actions = row().gap(8.0).center_y();
+                    if busy {
+                        actions =
+                            actions.child(text("处理中…").font(t.ty_caption).color(t.text_muted));
+                    } else if flow_in_progress {
+                        actions = actions
+                            .child(text("登录进行中").font(t.ty_caption).color(t.text_muted));
+                    } else if is_authed {
+                        let iid_start = iid.clone();
+                        actions = actions.child(pill_secondary_btn(
+                            "agent-auth-start-btn",
+                            "重新登录",
+                            None,
+                            false,
+                            t,
+                            move |s| s.start_agent_auth(&iid_start),
+                        ));
+                        if agent.can_sign_out || !agent.config_dir.trim().is_empty() {
+                            let iid_logout = iid.clone();
+                            actions = actions.child(quiet_text_btn(
+                                "agent-auth-logout-btn",
+                                "退出登录",
+                                t.danger,
+                                t,
+                                move |s| s.logout_agent_auth(&iid_logout),
+                            ));
+                        }
+                    } else {
+                        let iid_start = iid.clone();
+                        actions = actions.child(pill_primary_btn(
+                            "agent-auth-start-btn",
+                            "登录",
+                            t,
+                            move |s| s.start_agent_auth(&iid_start),
+                        ));
+                    }
+                    section = section.child(
+                        row()
+                            .key("agent-auth-status-row")
+                            .w_full()
+                            .min_h(56.0)
+                            .py(11.0)
+                            .gap(16.0)
+                            .center_y()
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .gap(3.0)
+                                    .child(
+                                        text("登录状态").font(t.ty_ui_medium).color(t.text_primary),
+                                    )
+                                    .child(status_dot_label(
+                                        Some(auth_dot),
+                                        auth_desc,
+                                        t.text_secondary,
+                                        t,
+                                    )),
+                            )
+                            .child(actions),
+                    );
+                    if let Some(flow) = active_flow {
+                        section = section
+                            .child(hairline(t.hairline).w_full())
+                            .child(build_active_auth_flow_strip(provider, flow, t));
+                    }
+                }
+                ClaudeAuthMode::ApiKeyGateway => {
+                    let has_key = existing_secrets.iter().any(|k| {
+                        k.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN")
+                            || k.eq_ignore_ascii_case("ANTHROPIC_API_KEY")
+                    });
+                    let iid_save = iid.clone();
+                    section = section
+                        .child(
+                            col()
+                                .w_full()
+                                .py(11.0)
+                                .gap(8.0)
+                                .child(text("快捷预设").font(t.ty_ui_medium).color(t.text_primary))
+                                .child(build_claude_preset_pills(
+                                    "agent-detail-claude-preset",
+                                    &draft.claude_gateway_preset,
+                                    t,
+                                    cursor,
+                                    |s, id| s.apply_detail_claude_gateway_preset(id),
+                                )),
+                        )
+                        .child(hairline(t.hairline).w_full())
+                        .child(settings_flat_row(
+                            "Base URL（ANTHROPIC_BASE_URL）",
+                            "第三方兼容端点地址，留空使用 Anthropic 官方接口",
+                            settings_field_input(
+                                Some(260.0),
+                                8.0,
+                                &draft.auth_base_url_edit,
+                                "Base URL",
+                                "留空使用官方地址",
+                                t,
+                                |s| &mut s.settings.agent_detail.auth_base_url_edit,
+                            ),
+                            t,
+                        ))
+                        .child(hairline(t.hairline).w_full())
+                        .child(settings_flat_row(
+                            "API Key",
+                            "加密存储为 ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY",
+                            settings_secure_field_input(
+                                Some(260.0),
+                                8.0,
+                                &draft.auth_api_key_edit,
+                                "API Key",
+                                if has_key {
+                                    "已加密保存，留空保持不变"
+                                } else {
+                                    "粘贴 API Key…"
+                                },
+                                t,
+                                |s| &mut s.settings.agent_detail.auth_api_key_edit,
+                            ),
+                            t,
+                        ))
+                        .child(
+                            row()
+                                .w_full()
+                                .pt(10.0)
+                                .justify_end()
+                                .child(pill_primary_btn(
+                                    "agent-auth-save-btn",
+                                    "保存",
+                                    t,
+                                    move |s| s.save_agent_claude_gateway_config(&iid_save),
+                                )),
+                        );
+                }
+            }
+        }
+        MultiInstanceProvider::Codex => {
+            let iid_mode = iid.clone();
+            let mode_bar = build_inline_choice_pill(
+                "agent-auth-mode-codex",
+                &[
+                    ("ChatGPT 登录", CodexAuthMode::ChatGpt),
+                    ("API Key / 网关", CodexAuthMode::ApiKeyGateway),
+                ],
+                draft.codex_auth_mode,
+                t,
+                move |s, mode| s.select_detail_codex_auth_mode(&iid_mode, mode),
+            );
+            section = section
+                .child(settings_flat_row(
+                    "认证方式",
+                    "选择此 Codex 实例使用 ChatGPT 登录或独立 API Key",
+                    mode_bar,
+                    t,
+                ))
+                .child(hairline(t.hairline).w_full());
+
+            match draft.codex_auth_mode {
+                CodexAuthMode::ChatGpt => {
+                    let is_authed = matches!(agent.auth_state, Some(AgentAuthState::Authenticated));
+                    let mut actions = row().gap(8.0).center_y();
+                    if busy {
+                        actions =
+                            actions.child(text("处理中…").font(t.ty_caption).color(t.text_muted));
+                    } else if flow_in_progress {
+                        actions = actions
+                            .child(text("登录进行中").font(t.ty_caption).color(t.text_muted));
+                    } else if is_authed {
+                        let iid_start = iid.clone();
+                        actions = actions.child(pill_secondary_btn(
+                            "agent-auth-start-btn",
+                            "重新登录",
+                            None,
+                            false,
+                            t,
+                            move |s| s.start_agent_auth(&iid_start),
+                        ));
+                        if agent.can_sign_out
+                            || !agent.config_dir.trim().is_empty()
+                            || agent.shadow_home.is_some()
+                        {
+                            let iid_logout = iid.clone();
+                            actions = actions.child(quiet_text_btn(
+                                "agent-auth-logout-btn",
+                                "退出登录",
+                                t.danger,
+                                t,
+                                move |s| s.logout_agent_auth(&iid_logout),
+                            ));
+                        }
+                    } else {
+                        let iid_start = iid.clone();
+                        actions = actions.child(pill_primary_btn(
+                            "agent-auth-start-btn",
+                            "登录",
+                            t,
+                            move |s| s.start_agent_auth(&iid_start),
+                        ));
+                    }
+                    section = section.child(
+                        row()
+                            .key("agent-auth-status-row")
+                            .w_full()
+                            .min_h(56.0)
+                            .py(11.0)
+                            .gap(16.0)
+                            .center_y()
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .gap(3.0)
+                                    .child(
+                                        text("登录状态").font(t.ty_ui_medium).color(t.text_primary),
+                                    )
+                                    .child(status_dot_label(
+                                        Some(auth_dot),
+                                        auth_desc,
+                                        t.text_secondary,
+                                        t,
+                                    )),
+                            )
+                            .child(actions),
+                    );
+                    if let Some(flow) = active_flow {
+                        section = section
+                            .child(hairline(t.hairline).w_full())
+                            .child(build_active_auth_flow_strip(provider, flow, t));
+                    }
+                }
+                CodexAuthMode::ApiKeyGateway => {
+                    let has_key = existing_secrets
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case("OPENAI_API_KEY"));
+                    let iid_save = iid.clone();
+                    section = section
+                        .child(settings_flat_row(
+                            "Base URL（OPENAI_BASE_URL）",
+                            "可选：兼容 OpenAI 协议的网关地址",
+                            settings_field_input(
+                                Some(260.0),
+                                8.0,
+                                &draft.auth_base_url_edit,
+                                "Base URL",
+                                "留空使用 OpenAI 官方地址",
+                                t,
+                                |s| &mut s.settings.agent_detail.auth_base_url_edit,
+                            ),
+                            t,
+                        ))
+                        .child(hairline(t.hairline).w_full())
+                        .child(settings_flat_row(
+                            "API Key（OPENAI_API_KEY）",
+                            "加密存储为此实例的 OPENAI_API_KEY",
+                            settings_secure_field_input(
+                                Some(260.0),
+                                8.0,
+                                &draft.auth_api_key_edit,
+                                "OPENAI_API_KEY",
+                                if has_key {
+                                    "已加密保存，留空保持不变"
+                                } else {
+                                    "粘贴 OPENAI_API_KEY…"
+                                },
+                                t,
+                                |s| &mut s.settings.agent_detail.auth_api_key_edit,
+                            ),
+                            t,
+                        ))
+                        .child(
+                            row()
+                                .w_full()
+                                .pt(10.0)
+                                .justify_end()
+                                .child(pill_primary_btn(
+                                    "agent-auth-save-btn",
+                                    "保存",
+                                    t,
+                                    move |s| s.save_agent_codex_gateway_config(&iid_save),
+                                )),
+                        );
+                }
+            }
+        }
+        MultiInstanceProvider::OpenCode => return None,
     }
 
-    let manage_link = quiet_text_btn(
-        "agent-manage-account-pool",
-        "管理账号池 →",
-        t.text_secondary,
-        t,
-        move |s| s.open_account_pool(family),
-    );
+    if let Some(err) = &draft.auth_error {
+        section = section.child(
+            row()
+                .w_full()
+                .pt(8.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::ALERT_CIRCLE, 13.0).color(t.danger))
+                .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap()),
+        );
+    }
 
-    col()
-        .key("settings-agent-account-section")
-        .w_full()
-        .child(settings_group_header("账号与认证", Some(manage_link), t))
-        .child(settings_flat_row(
-            "使用账号",
-            desc,
-            instant_interactive(trigger),
-            t,
-        ))
+    Some(section)
 }
 
-fn build_account_binding_option(
-    key: String,
-    label: String,
-    badge: Option<&'static str>,
-    selected: bool,
+fn build_active_auth_flow_strip(
+    provider: MultiInstanceProvider,
+    flow: &AgentAuthFlowUiState,
     t: &PigcodeTheme,
-    on_press: impl Fn(&mut DesktopState) + 'static,
 ) -> El {
-    let mut opt = row()
-        .key(key)
-        .role("button")
-        .cursor(t.interactive_cursor())
+    let mut strip = col()
+        .key("agent-auth-flow-panel")
         .w_full()
-        .min_h(32.0)
-        .px(10.0)
-        .py(5.0)
-        .gap(8.0)
-        .center_y()
-        .radius(6.0)
-        .fill(if selected {
-            t.selected
-        } else {
-            Color::TRANSPARENT
-        })
-        .on_press(on_press)
-        .child(
-            text(label)
-                .font(if selected { t.ty_ui_medium } else { t.ty_ui })
-                .color(t.text_primary)
-                .truncate()
+        .py(12.0)
+        .gap(10.0);
+
+    match flow.phase {
+        AgentAuthPhase::Starting => {
+            let label = match provider {
+                MultiInstanceProvider::Antigravity => "正在启动 Antigravity 隔离登录…",
+                MultiInstanceProvider::Codex => "正在启动 Codex 登录会话…",
+                _ => "正在启动隔离登录会话…",
+            };
+            strip = strip.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(12.0)
+                    .child(el().grow(1.0).child(status_dot_label(
+                        Some(t.warning),
+                        label,
+                        t.text_secondary,
+                        t,
+                    )))
+                    .child(quiet_text_btn(
+                        "agent-auth-cancel-btn",
+                        "取消",
+                        t.text_secondary,
+                        t,
+                        |s| s.cancel_agent_auth(),
+                    )),
+            );
+        }
+        AgentAuthPhase::AwaitingCode => {
+            let mut action_row = row().w_full().gap(8.0).center_y().flex_wrap();
+            if let Some(url) = flow.auth_url.clone() {
+                let open_url = url.clone();
+                let copy_url = url;
+                action_row = action_row
+                    .child(pill_primary_btn(
+                        "agent-auth-open-url-btn",
+                        "打开 Google 登录页",
+                        t,
+                        move |s| {
+                            if let Err(err) = open_external_https_url(&open_url) {
+                                s.show_toast(err);
+                            }
+                        },
+                    ))
+                    .child(instant_interactive(
+                        row()
+                            .key("agent-auth-copy-url-btn")
+                            .role("button")
+                            .cursor(t.interactive_cursor())
+                            .h(30.0)
+                            .px(12.0)
+                            .gap(6.0)
+                            .center_y()
+                            .radius(15.0)
+                            .fill(t.content_bg)
+                            .border(0.5, t.control_border)
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                                tx.copy(&copy_url);
+                                s.show_toast("已复制登录链接");
+                            })
+                            .child(icon(&icons::COPY, 12.0).color(t.text_secondary))
+                            .child(text("复制链接").font(t.ty_caption).color(t.text_primary)),
+                    ));
+            }
+            action_row = action_row.child(el().grow(1.0)).child(quiet_text_btn(
+                "agent-auth-cancel-btn",
+                "取消",
+                t.text_secondary,
+                t,
+                |s| s.cancel_agent_auth(),
+            ));
+
+            let code_input = el()
+                .h(34.0)
+                .px(10.0)
+                .radius(8.0)
+                .center_y()
                 .grow(1.0)
                 .shrink()
-                .min_w(0.0),
-        );
-    if let Some(tag) = badge {
-        opt = opt.child(quiet_badge(tag, t.text_muted, t));
+                .min_w(0.0)
+                .fill(t.content_bg)
+                .border(0.5, t.control_border)
+                .child(
+                    TextInput::new(&flow.code_input)
+                        .plain()
+                        .label("粘贴授权码或回调链接")
+                        .placeholder("粘贴浏览器页面显示的授权码或完整回调链接…")
+                        .text_style(t.ty_caption)
+                        .height(28.0)
+                        .width(None)
+                        .on_edit(
+                            |s: &mut DesktopState| match s.settings.agent_auth_flow.as_mut() {
+                                Some(f) => &mut f.code_input,
+                                None => &mut s.settings.agent_auth_scratch_edit,
+                            },
+                        )
+                        .on_key(|s: &mut DesktopState, ev: &KeyEvent, _tx: &mut Tx| {
+                            if ev.key == Key::Enter && !ev.mods.shift {
+                                s.submit_agent_auth_code();
+                                return true;
+                            }
+                            false
+                        })
+                        .build(&t.kit)
+                        .key("agent-auth-code-input"),
+                );
+
+            strip = strip.child(action_row).child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(code_input)
+                    .child(pill_primary_btn(
+                        "agent-auth-submit-code-btn",
+                        if flow.submitting {
+                            "提交中…"
+                        } else {
+                            "提交完成登录"
+                        },
+                        t,
+                        |s| s.submit_agent_auth_code(),
+                    )),
+            );
+            if let Some(err) = &flow.error {
+                strip = strip.child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::ALERT_CIRCLE, 13.0).color(t.danger))
+                        .child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap()),
+                );
+            }
+        }
+        AgentAuthPhase::AwaitingBrowser => {
+            let msg = flow
+                .message
+                .clone()
+                .unwrap_or_else(|| "请在浏览器完成授权，完成后会自动同步状态".into());
+            let mut action_row = row().w_full().gap(8.0).center_y().flex_wrap();
+            if let Some(url) = flow.auth_url.clone() {
+                let open_url = url.clone();
+                let copy_url = url;
+                action_row = action_row
+                    .child(pill_primary_btn(
+                        "agent-auth-open-url-btn",
+                        "打开登录页",
+                        t,
+                        move |s| {
+                            if let Err(err) = open_external_https_url(&open_url) {
+                                s.show_toast(err);
+                            }
+                        },
+                    ))
+                    .child(instant_interactive(
+                        row()
+                            .key("agent-auth-copy-url-btn")
+                            .role("button")
+                            .cursor(t.interactive_cursor())
+                            .h(30.0)
+                            .px(12.0)
+                            .gap(6.0)
+                            .center_y()
+                            .radius(15.0)
+                            .fill(t.content_bg)
+                            .border(0.5, t.control_border)
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                                tx.copy(&copy_url);
+                                s.show_toast("已复制登录链接");
+                            })
+                            .child(icon(&icons::COPY, 12.0).color(t.text_secondary))
+                            .child(text("复制链接").font(t.ty_caption).color(t.text_primary)),
+                    ));
+            }
+            if let Some(code) = flow.user_code.clone() {
+                let copy_code = code.clone();
+                action_row = action_row
+                    .child(
+                        el().key("agent-auth-user-code")
+                            .px(10.0)
+                            .py(5.0)
+                            .radius(6.0)
+                            .fill(t.field_bg)
+                            .child(text(code).font(t.ty_mono).color(t.text_primary)),
+                    )
+                    .child(instant_interactive(
+                        row()
+                            .key("agent-auth-copy-code-btn")
+                            .role("button")
+                            .cursor(t.interactive_cursor())
+                            .h(30.0)
+                            .px(12.0)
+                            .gap(6.0)
+                            .center_y()
+                            .radius(15.0)
+                            .fill(t.content_bg)
+                            .border(0.5, t.control_border)
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                                tx.copy(&copy_code);
+                                s.show_toast("已复制设备码");
+                            })
+                            .child(icon(&icons::COPY, 12.0).color(t.text_secondary))
+                            .child(text("复制设备码").font(t.ty_caption).color(t.text_primary)),
+                    ));
+            }
+            action_row = action_row.child(el().grow(1.0)).child(quiet_text_btn(
+                "agent-auth-cancel-btn",
+                "取消",
+                t.text_secondary,
+                t,
+                |s| s.cancel_agent_auth(),
+            ));
+
+            strip = strip
+                .child(status_dot_label(Some(t.warning), msg, t.text_secondary, t))
+                .child(action_row);
+        }
+        AgentAuthPhase::Verifying => {
+            strip = strip.child(status_dot_label(
+                Some(t.warning),
+                "正在验证授权并刷新模型列表…",
+                t.text_secondary,
+                t,
+            ));
+        }
+        AgentAuthPhase::Succeeded => {
+            let msg = match provider {
+                MultiInstanceProvider::Antigravity => "已完成 Google 登录，模型列表已刷新",
+                _ => "已完成登录，模型列表已刷新",
+            };
+            strip = strip.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(12.0)
+                    .child(el().grow(1.0).child(status_dot_label(
+                        Some(t.success),
+                        msg,
+                        t.success,
+                        t,
+                    )))
+                    .child(quiet_text_btn(
+                        "agent-auth-dismiss-btn",
+                        "关闭",
+                        t.text_secondary,
+                        t,
+                        |s| s.dismiss_agent_auth_flow(),
+                    )),
+            );
+        }
+        AgentAuthPhase::Failed | AgentAuthPhase::Cancelled => {
+            let is_failed = flow.phase == AgentAuthPhase::Failed;
+            let dot = if is_failed { t.danger } else { t.text_muted };
+            let msg = flow
+                .error
+                .clone()
+                .or_else(|| flow.message.clone())
+                .unwrap_or_else(|| {
+                    if is_failed {
+                        "登录失败，请重试".into()
+                    } else {
+                        "已取消登录".into()
+                    }
+                });
+            let retry_id = flow.instance_id.clone();
+            strip = strip.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(el().grow(1.0).shrink().min_w(0.0).child(status_dot_label(
+                        Some(dot),
+                        msg,
+                        if is_failed {
+                            t.danger
+                        } else {
+                            t.text_secondary
+                        },
+                        t,
+                    )))
+                    .child(pill_secondary_btn(
+                        "agent-auth-retry-btn",
+                        "重试",
+                        None,
+                        false,
+                        t,
+                        move |s| s.start_agent_auth(&retry_id),
+                    ))
+                    .child(quiet_text_btn(
+                        "agent-auth-dismiss-btn",
+                        "关闭",
+                        t.text_secondary,
+                        t,
+                        |s| s.dismiss_agent_auth_flow(),
+                    )),
+            );
+        }
     }
-    if selected {
-        opt = opt.child(icon(&icons::CHECK, 12.5).color(t.text_primary));
-    } else {
-        opt = opt.hover(t.hover);
+
+    strip
+}
+
+fn build_claude_preset_pills(
+    key_prefix: &'static str,
+    selected_id: &str,
+    t: &PigcodeTheme,
+    cursor: rune::Cursor,
+    on_pick: fn(&mut DesktopState, &'static str),
+) -> El {
+    let mut bar = row().key(format!("{key_prefix}-bar")).gap(6.0).flex_wrap();
+    for &(id, label, _, _) in CLAUDE_GATEWAY_PRESETS {
+        let active = selected_id.eq_ignore_ascii_case(id);
+        let mut pill = el()
+            .key(format!("{key_prefix}-{id}"))
+            .role("button")
+            .label(format!("选择 {label} 预设"))
+            .cursor(cursor)
+            .h(26.0)
+            .px(10.0)
+            .center()
+            .radius(13.0)
+            .fill(if active { t.selected } else { t.content_bg })
+            .border(0.5, if active { t.control_border } else { t.hairline })
+            .on_press(move |s: &mut DesktopState| on_pick(s, id))
+            .child(text(label).font(t.ty_caption).color(if active {
+                t.text_primary
+            } else {
+                t.text_secondary
+            }));
+        if !active {
+            pill = pill.hover(t.hover).press(t.selected);
+        }
+        bar = bar.child(instant_interactive(pill));
     }
-    instant_interactive(opt)
+    bar
 }
 
 fn build_agent_identity_section(
@@ -1310,7 +2103,8 @@ fn build_agent_launch_section(
         ));
     }
 
-    let config_dir_hint = MultiInstanceProvider::from_agent(agent).map_or(
+    let provider = MultiInstanceProvider::from_agent(agent);
+    let config_dir_hint = provider.map_or(
         (
             "configDir",
             "可选：独立配置目录，实现多实例配置与登录态隔离",
@@ -1376,14 +2170,34 @@ fn build_agent_launch_section(
                 8.0,
                 &draft.config_dir_edit,
                 "独立配置目录",
-                "留空使用默认配置目录",
+                "留空则使用本机默认目录",
                 t,
                 |s| &mut s.settings.agent_detail.config_dir_edit,
             ),
             t,
-        ))
-        .child(hairline(t.hairline).w_full())
-        .child(env_table);
+        ));
+
+    if provider == Some(MultiInstanceProvider::Codex) {
+        group = group.child(hairline(t.hairline).w_full()).child(
+            settings_flat_row(
+                "Shadow Home 路径",
+                "共享主目录会话历史与 Skills，仅隔离登录凭证",
+                settings_field_input(
+                    Some(260.0),
+                    8.0,
+                    &draft.shadow_home_edit,
+                    "Shadow Home 路径",
+                    "留空则不启用 Shadow Home",
+                    t,
+                    |s| &mut s.settings.agent_detail.shadow_home_edit,
+                ),
+                t,
+            )
+            .key("agent-detail-shadow-home-row"),
+        );
+    }
+
+    group = group.child(hairline(t.hairline).w_full()).child(env_table);
 
     if is_acp {
         let adv_open = draft.advanced_open;
@@ -1502,7 +2316,7 @@ fn build_agent_launch_section(
         .child(if dirty {
             status_dot_label(Some(t.warning), "有未保存的配置更改", t.text_secondary, t)
         } else {
-            text("启用、账号绑定、标识色与模型偏好均立即生效")
+            text("启用、认证配置、标识色与模型偏好均立即生效")
                 .font(t.ty_small)
                 .color(t.text_muted)
         })
@@ -1530,7 +2344,7 @@ fn build_agent_launch_section(
 // Right Pane Mode 3: Unified `+ 添加 Agent` View (T3 Multi-Instance + Registry + Custom)
 // ---------------------------------------------------------------------------
 
-fn build_add_agent_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+fn build_add_agent_pane(state: &DesktopState, t: &PigcodeTheme) -> El {
     let tab_bar = build_inline_choice_pill(
         "add-agent-tab-bar",
         &[
@@ -1581,7 +2395,7 @@ fn build_add_agent_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
         .child(tab_bar);
 
     let content = match state.settings.add_agent_tab {
-        AddAgentTab::NewInstance => build_new_instance_form(state, t, layer),
+        AddAgentTab::NewInstance => build_new_instance_form(state, t),
         AddAgentTab::OfficialRegistry => build_acp_registry_group(state, t),
         AddAgentTab::CustomCommand => build_inline_custom_acp_form(state, t),
     };
@@ -1594,11 +2408,11 @@ fn build_add_agent_pane(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<
         .child(content)
 }
 
-fn build_new_instance_form(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
+fn build_new_instance_form(state: &DesktopState, t: &PigcodeTheme) -> El {
     let cursor = t.interactive_cursor();
     let draft = &state.settings.new_instance_draft;
     let provider = draft.provider;
-    let (cfg_env_label, cfg_desc) = provider.config_dir_hint();
+    let (cfg_env_label, _) = provider.config_dir_hint();
 
     // 1. 4-Provider selector pills (`Claude Code`, `Antigravity`, `OpenCode`, `Codex`)
     let mut provider_pills = row().key("new-instance-provider-bar").gap(8.0).flex_wrap();
@@ -1789,8 +2603,7 @@ fn build_new_instance_form(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .child(settings_flat_row(
             "显示名称",
             format!(
-                "例如 {} · 公司、{} · 个人（首字将作为图标角标文字）",
-                provider.short_name(),
+                "例如 {} · 公司（首字将作为图标角标）",
                 provider.short_name()
             ),
             settings_field_input(
@@ -1827,185 +2640,368 @@ fn build_new_instance_form(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
             t,
         ));
 
-    // 5. Conditional Account Binding row (for Claude & Codex families)
-    if let Some(family) = provider.account_family() {
-        let fam_state = state.settings.account_pool.families.get(&family);
-        let active_pool_label = fam_state
-            .and_then(|f| {
-                f.active_account_id.as_deref().and_then(|aid| {
-                    f.accounts
-                        .iter()
-                        .find(|a| a.id == aid)
-                        .map(|a| a.label.clone())
-                })
-            })
-            .unwrap_or_else(|| "系统默认".into());
-
-        let binding_label = match &draft.account_binding {
-            AgentAccountBinding::FollowActive {} => {
-                format!("跟随账号池默认（当前：{active_pool_label}）")
-            }
-            AgentAccountBinding::Pinned { account_id } => fam_state
-                .and_then(|f| f.accounts.iter().find(|a| a.id == *account_id))
-                .map(|a| a.label.clone())
-                .unwrap_or_else(|| account_id.clone()),
-        };
-
-        let open = draft.account_menu_open;
-        let mut acct_trigger = row()
-            .key("new-instance-account-trigger")
-            .role("button")
-            .cursor(cursor)
-            .h(32.0)
-            .px(12.0)
-            .gap(8.0)
-            .center_y()
-            .radius(16.0)
-            .fill(if open { t.selected } else { t.content_bg })
-            .border(0.5, t.control_border)
-            .on_press(|s: &mut DesktopState| {
-                s.settings.new_instance_draft.account_menu_open =
-                    !s.settings.new_instance_draft.account_menu_open;
-            })
-            .child(
-                text(binding_label)
-                    .font(t.ty_caption)
-                    .color(t.text_primary)
-                    .truncate()
-                    .max_w(220.0),
-            )
-            .child(icon(&icons::CHEVRON_DOWN, 11.5).color(t.text_muted));
-        if !open {
-            acct_trigger = acct_trigger.hover(t.hover).press(t.selected);
-        }
-
-        if open {
-            let mut menu = col()
-                .key("new-instance-account-popover")
-                .w(268.0)
-                .padding(6.0)
-                .gap(2.0);
-            let follow_sel = matches!(draft.account_binding, AgentAccountBinding::FollowActive {});
-            menu = menu.child(build_account_binding_option(
-                "new-instance-bind-follow".into(),
-                format!("跟随账号池默认（当前：{active_pool_label}）"),
-                None,
-                follow_sel,
+    // 5. Per-Instance Auth Mode selector + conditional credential fields
+    match provider {
+        MultiInstanceProvider::Antigravity => {
+            let mode_bar = build_inline_choice_pill(
+                "new-instance-auth-mode-bar",
+                &[
+                    ("Google 账号", AntigravityAuthMode::OAuthPersonal),
+                    ("Gemini API Key", AntigravityAuthMode::GeminiApiKey),
+                    ("Agent Platform", AntigravityAuthMode::AgentPlatform),
+                ],
+                draft.antigravity_auth_mode,
                 t,
-                |s| {
-                    s.settings.new_instance_draft.account_binding =
-                        AgentAccountBinding::FollowActive {};
-                    s.settings.new_instance_draft.account_menu_open = false;
+                |s, mode| {
+                    s.settings.new_instance_draft.antigravity_auth_mode = mode;
+                    s.settings.new_instance_draft.error = None;
                 },
-            ));
-            if let Some(f) = fam_state
-                && !f.accounts.is_empty()
-            {
-                menu = menu.child(hairline(t.hairline).w_full().my(3.0));
-                for acct in &f.accounts {
-                    let pinned = matches!(
-                        &draft.account_binding,
-                        AgentAccountBinding::Pinned { account_id } if account_id == &acct.id
-                    );
-                    let aid = acct.id.clone();
-                    let tag = match acct.kind {
-                        AgentAccountKind::IsolatedOauth => "隔离登录",
-                        AgentAccountKind::ApiGateway => "API 供应商",
-                    };
-                    menu = menu.child(build_account_binding_option(
-                        format!("new-instance-bind-{}", acct.id),
-                        acct.label.clone(),
-                        Some(tag),
-                        pinned,
-                        t,
-                        move |s| {
-                            s.settings.new_instance_draft.account_binding =
-                                AgentAccountBinding::Pinned {
-                                    account_id: aid.clone(),
-                                };
-                            s.settings.new_instance_draft.account_menu_open = false;
-                        },
-                    ));
+            );
+            let mode_desc = match draft.antigravity_auth_mode {
+                AntigravityAuthMode::OAuthPersonal => {
+                    "使用应用内隔离目录独立登录 Google 账号，不与本机默认账号串号"
+                }
+                AntigravityAuthMode::GeminiApiKey => {
+                    "为该实例配置独立 GEMINI_API_KEY（以 local:v1: 加密存储）"
+                }
+                AntigravityAuthMode::AgentPlatform => {
+                    "为该实例配置 GOOGLE_API_KEY 与 Google Cloud 项目参数"
+                }
+            };
+            form = form
+                .child(hairline(t.hairline).w_full())
+                .child(settings_flat_row("认证方式", mode_desc, mode_bar, t));
+
+            match draft.antigravity_auth_mode {
+                AntigravityAuthMode::OAuthPersonal => {}
+                AntigravityAuthMode::GeminiApiKey => {
+                    form = form
+                        .child(hairline(t.hairline).w_full())
+                        .child(settings_flat_row(
+                            "GEMINI_API_KEY",
+                            "仅作用于该实例，创建后可随时在详情页更新",
+                            settings_secure_field_input(
+                                Some(260.0),
+                                8.0,
+                                &draft.auth_api_key_edit,
+                                "GEMINI_API_KEY",
+                                "AIza...",
+                                t,
+                                |s| &mut s.settings.new_instance_draft.auth_api_key_edit,
+                            )
+                            .key("new-instance-api-key-input"),
+                            t,
+                        ));
+                }
+                AntigravityAuthMode::AgentPlatform => {
+                    form = form
+                        .child(hairline(t.hairline).w_full())
+                        .child(settings_flat_row(
+                            "GOOGLE_API_KEY",
+                            "仅作用于该实例（以 local:v1: 加密存储）",
+                            settings_secure_field_input(
+                                Some(260.0),
+                                8.0,
+                                &draft.auth_api_key_edit,
+                                "GOOGLE_API_KEY",
+                                "AIza...",
+                                t,
+                                |s| &mut s.settings.new_instance_draft.auth_api_key_edit,
+                            )
+                            .key("new-instance-api-key-input"),
+                            t,
+                        ))
+                        .child(hairline(t.hairline).w_full())
+                        .child(settings_flat_row(
+                            "GCP Project（可选）",
+                            "可选：写入 GOOGLE_CLOUD_PROJECT",
+                            settings_field_input(
+                                Some(260.0),
+                                8.0,
+                                &draft.gcp_project_edit,
+                                "GCP Project",
+                                "my-gcp-project",
+                                t,
+                                |s| &mut s.settings.new_instance_draft.gcp_project_edit,
+                            )
+                            .key("new-instance-gcp-project-input"),
+                            t,
+                        ))
+                        .child(hairline(t.hairline).w_full())
+                        .child(settings_flat_row(
+                            "GCP Location（可选）",
+                            "可选：写入 GOOGLE_CLOUD_LOCATION（如 us-central1）",
+                            settings_field_input(
+                                Some(260.0),
+                                8.0,
+                                &draft.gcp_location_edit,
+                                "GCP Location",
+                                "us-central1",
+                                t,
+                                |s| &mut s.settings.new_instance_draft.gcp_location_edit,
+                            )
+                            .key("new-instance-gcp-location-input"),
+                            t,
+                        ));
                 }
             }
-            layer.push(scrim(
-                "new-instance-account-scrim",
-                |s: &mut DesktopState| {
-                    s.settings.new_instance_draft.account_menu_open = false;
-                },
-            ));
-            let surface = popover::raised(&t.kit, menu, 10.0).on_press(|_: &mut DesktopState| {});
-            layer.push(popover::anchored(
-                &t.kit,
-                surface,
-                "new-instance-account-trigger",
-                Placement::BottomEnd,
-                6.0,
-            ));
         }
-
-        let family_label = match family {
-            AccountFamily::Claude => "Claude",
-            AccountFamily::Codex => "Codex",
-        };
-        form = form
-            .child(hairline(t.hairline).w_full())
-            .child(settings_flat_row(
-                "使用账号",
-                format!("绑定到 {family_label} 账号池中的任意隔离登录或第三方 API 供应商"),
-                instant_interactive(acct_trigger),
+        MultiInstanceProvider::Claude => {
+            let mode_bar = build_inline_choice_pill(
+                "new-instance-auth-mode-bar",
+                &[
+                    ("OAuth 登录", ClaudeAuthMode::OAuth),
+                    ("API Key / 网关", ClaudeAuthMode::ApiKeyGateway),
+                ],
+                draft.claude_auth_mode,
                 t,
-            ));
+                |s, mode| {
+                    s.settings.new_instance_draft.claude_auth_mode = mode;
+                    s.settings.new_instance_draft.error = None;
+                },
+            );
+            let mode_desc = match draft.claude_auth_mode {
+                ClaudeAuthMode::OAuth => {
+                    "使用应用内隔离 CLAUDE_CONFIG_DIR 独立 OAuth 登录，不干扰本机默认配置"
+                }
+                ClaudeAuthMode::ApiKeyGateway => {
+                    "为该实例配置专属 Anthropic API Key 或兼容网关地址"
+                }
+            };
+            form = form
+                .child(hairline(t.hairline).w_full())
+                .child(settings_flat_row("认证方式", mode_desc, mode_bar, t));
+
+            if draft.claude_auth_mode == ClaudeAuthMode::ApiKeyGateway {
+                let active_preset = CLAUDE_GATEWAY_PRESETS
+                    .iter()
+                    .find(|&&(id, _, _, _)| id.eq_ignore_ascii_case(&draft.claude_gateway_preset))
+                    .copied()
+                    .unwrap_or(CLAUDE_GATEWAY_PRESETS[0]);
+                form = form
+                    .child(hairline(t.hairline).w_full())
+                    .child(
+                        col()
+                            .w_full()
+                            .py(10.0)
+                            .gap(8.0)
+                            .child(
+                                text("常用网关预设")
+                                    .font(t.ty_caption)
+                                    .color(t.text_secondary),
+                            )
+                            .child(build_claude_preset_pills(
+                                "new-instance-claude-preset",
+                                &draft.claude_gateway_preset,
+                                t,
+                                cursor,
+                                |s, id| s.apply_new_instance_claude_preset(id),
+                            )),
+                    )
+                    .child(hairline(t.hairline).w_full())
+                    .child(settings_flat_row(
+                        "Base URL（可选）",
+                        "留空使用 Anthropic 官方端点；使用兼容网关时填入完整地址",
+                        settings_field_input(
+                            Some(260.0),
+                            8.0,
+                            &draft.auth_base_url_edit,
+                            "Base URL",
+                            if active_preset.2.is_empty() {
+                                "https://api.anthropic.com"
+                            } else {
+                                active_preset.2
+                            },
+                            t,
+                            |s| &mut s.settings.new_instance_draft.auth_base_url_edit,
+                        )
+                        .key("new-instance-base-url-input"),
+                        t,
+                    ))
+                    .child(hairline(t.hairline).w_full())
+                    .child(settings_flat_row(
+                        "API Key",
+                        format!("以 local:v1: 加密写入该实例（{}）", active_preset.3),
+                        settings_secure_field_input(
+                            Some(260.0),
+                            8.0,
+                            &draft.auth_api_key_edit,
+                            "API Key",
+                            "sk-...",
+                            t,
+                            |s| &mut s.settings.new_instance_draft.auth_api_key_edit,
+                        )
+                        .key("new-instance-api-key-input"),
+                        t,
+                    ));
+            }
+        }
+        MultiInstanceProvider::Codex => {
+            let mode_bar = build_inline_choice_pill(
+                "new-instance-auth-mode-bar",
+                &[
+                    ("ChatGPT（共享会话）", CodexCreateAuthMode::ChatGptShared),
+                    ("ChatGPT（完全独立）", CodexCreateAuthMode::ChatGptIsolated),
+                    ("API Key / 网关", CodexCreateAuthMode::ApiKeyGateway),
+                ],
+                draft.codex_auth_mode,
+                t,
+                |s, mode| {
+                    s.settings.new_instance_draft.codex_auth_mode = mode;
+                    s.settings.new_instance_draft.error = None;
+                },
+            );
+            let mode_desc = match draft.codex_auth_mode {
+                CodexCreateAuthMode::ChatGptShared => {
+                    "自动启用独立 Shadow Home：隔离登录态，同时共享本机 ~/.codex 会话与配置"
+                }
+                CodexCreateAuthMode::ChatGptIsolated => {
+                    "使用完全独立 CODEX_HOME，与本机 ~/.codex 会话、技能与登录态完全隔离"
+                }
+                CodexCreateAuthMode::ApiKeyGateway => {
+                    "为该实例配置专属 OPENAI_API_KEY 或兼容网关地址"
+                }
+            };
+            form = form
+                .child(hairline(t.hairline).w_full())
+                .child(settings_flat_row("认证方式", mode_desc, mode_bar, t));
+
+            if draft.codex_auth_mode == CodexCreateAuthMode::ApiKeyGateway {
+                form = form
+                    .child(hairline(t.hairline).w_full())
+                    .child(settings_flat_row(
+                        "Base URL（可选）",
+                        "留空使用 OpenAI 官方端点；使用兼容网关时填入完整地址",
+                        settings_field_input(
+                            Some(260.0),
+                            8.0,
+                            &draft.auth_base_url_edit,
+                            "Base URL",
+                            "https://api.openai.com/v1",
+                            t,
+                            |s| &mut s.settings.new_instance_draft.auth_base_url_edit,
+                        )
+                        .key("new-instance-base-url-input"),
+                        t,
+                    ))
+                    .child(hairline(t.hairline).w_full())
+                    .child(settings_flat_row(
+                        "OPENAI_API_KEY",
+                        "仅作用于该实例（以 local:v1: 加密存储）",
+                        settings_secure_field_input(
+                            Some(260.0),
+                            8.0,
+                            &draft.auth_api_key_edit,
+                            "OPENAI_API_KEY",
+                            "sk-...",
+                            t,
+                            |s| &mut s.settings.new_instance_draft.auth_api_key_edit,
+                        )
+                        .key("new-instance-api-key-input"),
+                        t,
+                    ));
+            }
+        }
+        MultiInstanceProvider::OpenCode => {
+            form = form
+                .child(hairline(t.hairline).w_full())
+                .child(settings_flat_row(
+                    "认证方式",
+                    "OpenCode 通过独立配置目录隔离模型配置与服务凭证",
+                    quiet_badge("独立配置目录", t.text_secondary, t),
+                    t,
+                ));
+        }
     }
+
+    let adv_open = draft.advanced_open;
+    let adv_toggle = instant_interactive(
+        row()
+            .key("new-instance-advanced-toggle")
+            .role("button")
+            .cursor(cursor)
+            .w_full()
+            .py(10.0)
+            .gap(6.0)
+            .center_y()
+            .radius(6.0)
+            .hover(t.hover)
+            .on_press(|s: &mut DesktopState| {
+                s.settings.new_instance_draft.advanced_open =
+                    !s.settings.new_instance_draft.advanced_open;
+            })
+            .child(
+                icon(
+                    if adv_open {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    12.0,
+                )
+                .color(t.text_muted),
+            )
+            .child(
+                text("高级启动选项（可执行路径、启动参数、附加环境变量）")
+                    .font(t.ty_caption)
+                    .color(t.text_secondary),
+            ),
+    );
 
     form = form
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             format!("独立配置目录（{cfg_env_label}）"),
-            cfg_desc,
+            "留空将自动创建应用内隔离目录，也可指定自定义路径",
             settings_field_input(
                 Some(260.0),
                 8.0,
                 &draft.config_dir_edit,
                 "独立配置目录",
-                format!("例如 ~/.{}-work（留空使用默认）", provider.slug_prefix()),
+                "留空将自动创建应用内隔离目录",
                 t,
                 |s| &mut s.settings.new_instance_draft.config_dir_edit,
             ),
             t,
         ))
         .child(hairline(t.hairline).w_full())
-        .child(settings_flat_row(
-            "可执行路径（可选）",
-            "留空将自动使用对应预设的可执行文件",
-            settings_field_input(
-                Some(260.0),
-                8.0,
-                &draft.binary_path_edit,
-                "可执行路径",
-                provider.binary_placeholder(),
+        .child(adv_toggle);
+
+    if adv_open {
+        form = form
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
+                "可执行路径（可选）",
+                "留空将自动使用对应预设的可执行文件",
+                settings_field_input(
+                    Some(260.0),
+                    8.0,
+                    &draft.binary_path_edit,
+                    "可执行路径",
+                    provider.binary_placeholder(),
+                    t,
+                    |s| &mut s.settings.new_instance_draft.binary_path_edit,
+                ),
                 t,
-                |s| &mut s.settings.new_instance_draft.binary_path_edit,
-            ),
-            t,
-        ))
-        .child(hairline(t.hairline).w_full())
-        .child(settings_flat_row(
-            "启动参数（可选）",
-            "留空沿用预设默认参数；填写时按空格分隔",
-            settings_field_input(
-                Some(260.0),
-                8.0,
-                &draft.args_edit,
-                "启动参数",
-                "可选",
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(settings_flat_row(
+                "启动参数（可选）",
+                "留空沿用预设默认参数；填写时按空格分隔",
+                settings_field_input(
+                    Some(260.0),
+                    8.0,
+                    &draft.args_edit,
+                    "启动参数",
+                    "可选",
+                    t,
+                    |s| &mut s.settings.new_instance_draft.args_edit,
+                ),
                 t,
-                |s| &mut s.settings.new_instance_draft.args_edit,
-            ),
-            t,
-        ))
-        .child(hairline(t.hairline).w_full())
-        .child(env_section);
+            ))
+            .child(hairline(t.hairline).w_full())
+            .child(env_section);
+    }
 
     if let Some(err) = &draft.error {
         form = form.child(
@@ -2019,19 +3015,33 @@ fn build_new_instance_form(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         );
     }
 
-    form.child(hairline(t.hairline).w_full())
-        .child(
-            row()
-                .w_full()
-                .pt(12.0)
-                .justify_end()
-                .child(pill_primary_btn(
-                    "new-instance-save",
-                    "创建实例",
-                    t,
-                    |s| s.save_new_agent_instance(),
-                )),
-        )
+    let mut actions_row = row().w_full().pt(12.0).gap(8.0).center_y().justify_end();
+    if draft.supports_immediate_oauth() {
+        actions_row = actions_row
+            .child(pill_secondary_btn(
+                "new-instance-save-only",
+                "仅创建实例",
+                None,
+                false,
+                t,
+                |s| s.save_new_agent_instance_with_auth(false),
+            ))
+            .child(pill_primary_btn(
+                "new-instance-save",
+                "创建并立即登录",
+                t,
+                |s| s.save_new_agent_instance_with_auth(true),
+            ));
+    } else {
+        actions_row = actions_row.child(pill_primary_btn(
+            "new-instance-save",
+            "创建实例",
+            t,
+            |s| s.save_new_agent_instance_with_auth(false),
+        ));
+    }
+
+    form.child(hairline(t.hairline).w_full()).child(actions_row)
 }
 
 fn build_inline_custom_acp_form(state: &DesktopState, t: &PigcodeTheme) -> El {

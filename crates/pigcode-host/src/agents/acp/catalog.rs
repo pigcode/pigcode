@@ -135,6 +135,7 @@ pub struct ResolvedAcpLaunch {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    pub env_remove: Vec<String>,
     pub effective_path: Option<OsString>,
     pub auth_method_id: Option<String>,
     pub live_only_override: Option<bool>,
@@ -389,12 +390,21 @@ pub fn resolve_acp_launch(config: &AgentLaunchConfig) -> Result<ResolvedAcpLaunc
         }
     }
 
+    let mut env_remove = Vec::with_capacity(config.env_remove.len());
+    for key in &config.env_remove {
+        validate_no_nul(key, "envRemove key")?;
+        if !key.trim().is_empty() && !env_remove.iter().any(|k| k == key) {
+            env_remove.push(key.clone());
+        }
+    }
+
     Ok(ResolvedAcpLaunch {
         preset_id: preset.map(|p| p.id),
         display_name,
         program,
         args,
         env,
+        env_remove,
         effective_path: Some(search_path),
         auth_method_id,
         live_only_override,
@@ -446,6 +456,9 @@ async fn probe_binary_version(resolved: &ResolvedAcpLaunch, timeout: Duration) -
 
     if let Some(ref path) = resolved.effective_path {
         cmd.env("PATH", path);
+    }
+    for k in &resolved.env_remove {
+        cmd.env_remove(k);
     }
     for (k, v) in &resolved.env {
         cmd.env(k, v);

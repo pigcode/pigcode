@@ -1552,7 +1552,6 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
         )
         .child(host_picker)
         .child(el().h(4.0))
-        .child(sec_row(SettingsSection::Accounts, &icons::USER_ACCOUNT))
         .child(sec_row(SettingsSection::Agents, &icons::BOT))
         .child(sec_row(SettingsSection::Mcp, &icons::PLUG))
         .child(sec_row(SettingsSection::Skills, &icons::SPARK))

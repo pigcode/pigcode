@@ -170,14 +170,11 @@ abstract final class DesktopOnlyRpcMethods {
   static const String acpRegistryList = 'acp.registry.list';
   static const String acpRegistryInstall = 'acp.registry.install';
   static const String acpRegistryUninstall = 'acp.registry.uninstall';
-  static const String accountList = 'account.list';
-  static const String accountSelect = 'account.select';
-  static const String accountSignInStart = 'account.signInStart';
-  static const String accountSignInStatus = 'account.signInStatus';
-  static const String accountSignInCancel = 'account.signInCancel';
-  static const String accountUpsertApiGateway = 'account.upsertApiGateway';
-  static const String accountRename = 'account.rename';
-  static const String accountDelete = 'account.delete';
+  static const String agentAuthStart = 'agent.authStart';
+  static const String agentAuthStatus = 'agent.authStatus';
+  static const String agentAuthRespond = 'agent.authRespond';
+  static const String agentAuthCancel = 'agent.authCancel';
+  static const String agentAuthLogout = 'agent.authLogout';
 
   /// Full list of Desktop-only methods.
   static const List<String> all = <String>[
@@ -219,14 +216,11 @@ abstract final class DesktopOnlyRpcMethods {
     'acp.registry.list',
     'acp.registry.install',
     'acp.registry.uninstall',
-    'account.list',
-    'account.select',
-    'account.signInStart',
-    'account.signInStatus',
-    'account.signInCancel',
-    'account.upsertApiGateway',
-    'account.rename',
-    'account.delete',
+    'agent.authStart',
+    'agent.authStatus',
+    'agent.authRespond',
+    'agent.authCancel',
+    'agent.authLogout',
   ];
 }
 

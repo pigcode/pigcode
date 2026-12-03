@@ -285,13 +285,6 @@ pub static BOT: Icon = Icon {
     body: r#"<path d="M12 8V4H8" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/><rect x="4" y="8" width="16" height="12" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.65"/><path d="M2 14H4M20 14H22M9 13V15M15 13V15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>"#,
 };
 
-/// Settings sidebar: AI provider accounts (`账号`, Lucide UserRound style)
-pub static USER_ACCOUNT: Icon = Icon {
-    name: "pigcode-user-account",
-    view: 24.0,
-    body: r#"<circle cx="12" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="1.65"/><path d="M4.5 20C4.5 16.4 7.8 14 12 14C16.2 14 19.5 16.4 19.5 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>"#,
-};
-
 pub static CHECK: Icon = Icon {
     name: "pigcode-check",
     view: 24.0,

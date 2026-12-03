@@ -1439,14 +1439,11 @@ async fn cross_host_noise_ik_m3_mcp_skills_acp_registry_and_mobile_isolation_e2e
         desktop_only::ACP_REGISTRY_LIST,
         desktop_only::ACP_REGISTRY_INSTALL,
         desktop_only::ACP_REGISTRY_UNINSTALL,
-        desktop_only::ACCOUNT_LIST,
-        desktop_only::ACCOUNT_SELECT,
-        desktop_only::ACCOUNT_SIGN_IN_START,
-        desktop_only::ACCOUNT_SIGN_IN_STATUS,
-        desktop_only::ACCOUNT_SIGN_IN_CANCEL,
-        desktop_only::ACCOUNT_UPSERT_API_GATEWAY,
-        desktop_only::ACCOUNT_RENAME,
-        desktop_only::ACCOUNT_DELETE,
+        desktop_only::AGENT_AUTH_START,
+        desktop_only::AGENT_AUTH_STATUS,
+        desktop_only::AGENT_AUTH_RESPOND,
+        desktop_only::AGENT_AUTH_CANCEL,
+        desktop_only::AGENT_AUTH_LOGOUT,
     ];
     for method in forbidden_methods {
         match mobile.call_raw(method, Some(json!({}))).await {

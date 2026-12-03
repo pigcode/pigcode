@@ -373,6 +373,9 @@ pub fn build_claude_command(
     {
         cmd.env("PATH", effective_path);
     }
+    for key in &config.env_remove {
+        cmd.env_remove(key);
+    }
     for (key, value) in build_claude_env(config) {
         cmd.env(key, value);
     }

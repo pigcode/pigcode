@@ -4,20 +4,22 @@ use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures_util::future::join_all;
 use pigcode_protocol::PROTOCOL_VERSION;
 use pigcode_protocol::domain::{
-    AccountFamily, AcpProbeCapabilities, AcpProbeResult, AgentAccountBinding, AgentConfigSummary,
-    AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, CapabilityChangeKind, HostEvent,
+    AcpProbeCapabilities, AcpProbeResult, AgentAuthPhase, AgentConfigSummary, AgentInstanceOption,
+    AgentInstanceOrigin, AgentModelOption, CapabilityChangeKind, HostEvent,
 };
 use pigcode_protocol::methods::{
-    AgentConfigureParams, AgentConfigureResult, AgentDeleteParams, AgentDeleteResult,
-    AgentListResult, AgentProbeParams, AgentProbeResult, DevicesRevokeParams, HostSetNameParams,
-    HostStatusResult, PairingCancelParams, PairingConfirmParams, PairingStartParams,
-    RelayAcknowledgeParams, RelayAcknowledgeResult, RelayTestAndSaveParams,
+    AgentAuthCancelParams, AgentAuthLogoutParams, AgentAuthRespondParams, AgentAuthStartParams,
+    AgentAuthStatusParams, AgentConfigureParams, AgentConfigureResult, AgentDeleteParams,
+    AgentDeleteResult, AgentListResult, AgentProbeParams, AgentProbeResult, DevicesRevokeParams,
+    HostSetNameParams, HostStatusResult, PairingCancelParams, PairingConfirmParams,
+    PairingStartParams, RelayAcknowledgeParams, RelayAcknowledgeResult, RelayTestAndSaveParams,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde::{Deserialize, Serialize};
@@ -32,10 +34,12 @@ use crate::agents::claude::CLAUDE_ADAPTER_ID;
 use crate::agents::claude::detect::detect_claude;
 use crate::agents::claude::models::probe_claude_initialize;
 use crate::agents::{AgentAdapter, AgentDetection, AgentLaunchConfig, build_instance_option};
-use crate::capabilities::accounts::find_executable_in_path;
+use crate::capabilities::instance_auth::find_executable_in_path;
 use crate::capabilities::{
-    InstalledRegistryAgent, InstalledRegistryInfo, ResolvedAccountContext,
-    extract_installed_registry_info,
+    InstalledRegistryAgent, InstalledRegistryInfo, InstanceAuthStartTarget,
+    InstanceLaunchAuthInput, InstanceLogoutTarget, InstanceProviderKind,
+    ResolvedInstanceLaunchAuth, detect_instance_provider, expand_tilde_path,
+    extract_installed_registry_info, remove_managed_instance_dir_safely,
 };
 use crate::rpc::desktop::{
     CallContext, DesktopRpcInner, RpcResult, decode_optional_params, decode_required_params,
@@ -71,6 +75,15 @@ pub struct StoredAgentInstanceConfig {
     pub binary_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<PathBuf>,
+    /// Optional Codex Shadow Home path sharing sessions/config while keeping `auth.json` isolated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_home: Option<PathBuf>,
+    /// Optional Antigravity Enterprise/Vertex GCP project ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_project: Option<String>,
+    /// Optional Antigravity Enterprise/Vertex GCP location.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_location: Option<String>,
     #[serde(default)]
     pub launch_args: Vec<String>,
     #[serde(default)]
@@ -81,8 +94,6 @@ pub struct StoredAgentInstanceConfig {
     pub custom_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_models: Vec<String>,
-    #[serde(default)]
-    pub account_binding: AgentAccountBinding,
     /// Slot ID under `<profileDir>/agents/.secrets/<slot_id>` holding the `local:v1:`-sealed API key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_slot_id: Option<String>,
@@ -536,9 +547,23 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
             }
         }
 
-        let config_dir = parsed_patch
+        let mut config_dir = parsed_patch
             .config_dir
             .apply(existing_record.as_ref().and_then(|r| r.config_dir.clone()));
+
+        let mut shadow_home = parsed_patch
+            .shadow_home
+            .apply(existing_record.as_ref().and_then(|r| r.shadow_home.clone()));
+
+        let gcp_project = parsed_patch
+            .gcp_project
+            .apply(existing_record.as_ref().and_then(|r| r.gcp_project.clone()));
+
+        let gcp_location = parsed_patch.gcp_location.apply(
+            existing_record
+                .as_ref()
+                .and_then(|r| r.gcp_location.clone()),
+        );
 
         let launch_args = match parsed_patch.launch_args {
             FieldPatch::Keep => existing_record
@@ -562,6 +587,67 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
             FieldPatch::Clear => BTreeMap::new(),
             FieldPatch::Set(map) => map,
         };
+
+        let extra_value = Value::Object(merged_extra);
+        let provider = detect_instance_provider(
+            &agent_id,
+            &instance_id,
+            extract_preset_id(&extra_value).as_deref(),
+            binary_path.as_deref(),
+            &extra_value,
+        );
+
+        // Auto-allocate Host-managed isolated directories under `<profileDir>/instances/<provider>/<slug>`
+        // when requested via `isolatedProfile: true`, Codex `useShadowHome: true`, or when switching
+        // Antigravity to non-personal auth modes / API keys without an explicit `configDir`.
+        if parsed_patch.isolated_profile == Some(true) && config_dir.is_none() {
+            config_dir = Some(
+                inner
+                    .deps
+                    .instance_auth
+                    .allocate_instance_dir(provider, &instance_id),
+            );
+        }
+        if parsed_patch.use_shadow_home == Some(true)
+            && provider == InstanceProviderKind::Codex
+            && shadow_home.is_none()
+        {
+            shadow_home = Some(
+                inner
+                    .deps
+                    .instance_auth
+                    .allocate_instance_dir(InstanceProviderKind::Codex, &instance_id),
+            );
+        }
+        if provider == InstanceProviderKind::Antigravity && config_dir.is_none() {
+            let auth_method = extra_value
+                .as_object()
+                .and_then(|o| o.get("authMethodId"))
+                .and_then(Value::as_str)
+                .map(str::trim);
+            let non_personal_mode = matches!(
+                auth_method,
+                Some("gemini-api-key" | "agent-platform" | "oauth-business")
+            );
+            let has_google_secret_key = secret_env_keys
+                .iter()
+                .any(|k| k == "GEMINI_API_KEY" || k == "GOOGLE_API_KEY")
+                || env
+                    .get("GEMINI_API_KEY")
+                    .is_some_and(|v| !v.trim().is_empty())
+                || env
+                    .get("GOOGLE_API_KEY")
+                    .is_some_and(|v| !v.trim().is_empty())
+                || secret_slot_id.is_some();
+            if non_personal_mode || has_google_secret_key {
+                config_dir = Some(
+                    inner
+                        .deps
+                        .instance_auth
+                        .allocate_instance_dir(InstanceProviderKind::Antigravity, &instance_id),
+                );
+            }
+        }
 
         let default_model_id = parsed_patch.default_model_id.apply(
             existing_record
@@ -587,13 +673,6 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
             FieldPatch::Set(list) => list,
         };
 
-        let account_binding = parsed_patch.account_binding.unwrap_or_else(|| {
-            existing_record
-                .as_ref()
-                .map(|r| r.account_binding.clone())
-                .unwrap_or_default()
-        });
-
         let record = StoredAgentInstanceConfig {
             instance_id: instance_id.clone(),
             agent_id: agent_id.clone(),
@@ -602,16 +681,18 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
             accent_color,
             binary_path,
             config_dir,
+            shadow_home,
+            gcp_project,
+            gcp_location,
             launch_args,
             env,
             default_model_id,
             custom_models,
             hidden_models,
-            account_binding,
             secret_slot_id,
             secret_env_slot_id,
             secret_env_keys,
-            extra: Value::Object(merged_extra),
+            extra: extra_value,
         };
 
         if let Some(slot) = instances.iter_mut().find(|i| i.instance_id == instance_id) {
@@ -663,11 +744,16 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
         record
     };
 
-    let (launch_cfg, acct_ctx) = build_launch_config_with_account(inner, &stored)?;
+    let (launch_cfg, resolved_auth) = build_launch_config_with_auth(inner, &stored)?;
     adapter.invalidate_model_cache(Some(&launch_cfg));
-    let option =
-        build_probed_stored_option_inner(inner, adapter.as_ref(), &stored, &launch_cfg, acct_ctx)
-            .await;
+    let option = build_probed_stored_option_inner(
+        inner,
+        adapter.as_ref(),
+        &stored,
+        &launch_cfg,
+        Some(resolved_auth),
+    )
+    .await;
 
     inner.emit_host_event(HostEvent::CapabilitiesChanged {
         kind: CapabilityChangeKind::Agents,
@@ -678,12 +764,13 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
 }
 
 /// `agent.delete` — resets custom overrides on built-in `claude`, dismisses auto-discovered
-/// presets into `agents.dismissedPresets`, or deletes custom/registry instances with secret &
-/// optional file cleanup (RFC 06 §4.4).
+/// presets into `agents.dismissedPresets`, or deletes custom/registry instances with secret,
+/// managed isolated directory, and optional registry file cleanup.
 pub(crate) async fn agent_delete(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
     let parsed: AgentDeleteParams = decode_required_params(params)?;
     let (deleted, removed_registry_files) =
-        delete_agent_instance_inner(inner, &parsed.instance_id, parsed.remove_registry_files)?;
+        delete_agent_instance_inner(inner, &parsed.instance_id, parsed.remove_registry_files)
+            .await?;
     encode_result(&AgentDeleteResult {
         deleted,
         removed_registry_files,
@@ -691,7 +778,7 @@ pub(crate) async fn agent_delete(inner: &DesktopRpcInner, params: Option<Value>)
 }
 
 /// Shared deletion helper used by both `agent.delete` and `acp.registry.uninstall`.
-pub(crate) fn delete_agent_instance_inner(
+pub(crate) async fn delete_agent_instance_inner(
     inner: &DesktopRpcInner,
     raw_instance_id: &str,
     remove_registry_files: bool,
@@ -713,6 +800,13 @@ pub(crate) fn delete_agent_instance_inner(
             format!("agent instance `{instance_id}` has active or queued runs"),
         ));
     }
+
+    // Cancel any in-flight per-instance auth login before removing files/config.
+    inner
+        .deps
+        .instance_auth
+        .cancel_all_for_instance(instance_id)
+        .await;
 
     let is_builtin_default = is_builtin_default_claude_id(instance_id);
     let preset_match = find_acp_preset(instance_id).filter(|p| p.id == instance_id);
@@ -812,6 +906,27 @@ pub(crate) fn delete_agent_instance_inner(
             );
         }
 
+        if !is_builtin_default {
+            for managed_dir in [
+                removed.config_dir.as_deref(),
+                removed.shadow_home.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Err(err) =
+                    remove_managed_instance_dir_safely(&inner.deps.profile_dir, managed_dir)
+                {
+                    warn!(
+                        instance_id,
+                        dir = %managed_dir.display(),
+                        error = %err,
+                        "failed to remove Host-managed isolated directory for deleted agent instance"
+                    );
+                }
+            }
+        }
+
         if remove_registry_files
             && let Some(info) =
                 extract_installed_registry_info(&removed.instance_id, &removed.extra)
@@ -834,6 +949,10 @@ pub(crate) fn delete_agent_instance_inner(
         return Ok((false, false));
     }
 
+    if let Some(acp_adapter) = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID) {
+        acp_adapter.invalidate_model_cache(None);
+    }
+
     inner.emit_host_event(HostEvent::CapabilitiesChanged {
         kind: CapabilityChangeKind::Agents,
         project_id: None,
@@ -842,45 +961,298 @@ pub(crate) fn delete_agent_instance_inner(
     Ok((true, removed_registry_files))
 }
 
-/// Resets any Agent instances pinned to a deleted `account_id` back to `FollowActive {}`.
-pub(crate) fn unbind_deleted_account_from_instances(
-    inner: &DesktopRpcInner,
-    deleted_account_id: &str,
-) -> Result<(), RpcError> {
-    let _lock = inner
-        .agent_config_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut instances = load_stored_instances(inner)?;
-    let mut changed = false;
-    for inst in &mut instances {
-        if matches!(
-            &inst.account_binding,
-            AgentAccountBinding::Pinned { account_id } if account_id == deleted_account_id
-        ) {
-            inst.account_binding = AgentAccountBinding::FollowActive {};
-            changed = true;
-        }
+// ---------------------------------------------------------------------------
+// Per-Instance Agent Authentication RPC Handlers (Desktop-only)
+// ---------------------------------------------------------------------------
+
+/// `agent.authStart` — starts an interactive per-instance sign-in flow (Antigravity isolated
+/// `SSH_CONNECTION` Google OAuth with callback code, Claude OAuth, or Codex OAuth).
+pub(crate) async fn agent_auth_start(
+    inner: &Arc<DesktopRpcInner>,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: AgentAuthStartParams = decode_required_params(params)?;
+    let instance_id = parsed.instance_id.trim().to_owned();
+    if instance_id.is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "instanceId must not be empty",
+        ));
     }
-    if changed {
-        let (save_res, _) = inner
-            .deps
-            .settings_store
-            .update(|doc| doc.set_typed(KEY_AGENT_INSTANCES, &instances))
-            .map_err(|err| {
+
+    let (target, persisted_allocation) = {
+        let _lock = inner
+            .agent_config_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut instances = load_stored_instances(inner)?;
+        let existing_pos = instances
+            .iter()
+            .position(|item| item.instance_id == instance_id);
+
+        let mut record = if let Some(pos) = existing_pos {
+            instances[pos].clone()
+        } else if let Some(preset) = find_acp_preset(&instance_id).filter(|p| p.id == instance_id) {
+            stored_record_from_preset(&preset)
+        } else if is_builtin_default_claude_id(&instance_id) {
+            StoredAgentInstanceConfig {
+                instance_id: instance_id.clone(),
+                agent_id: CLAUDE_ADAPTER_ID.to_owned(),
+                display_name: None,
+                enabled: true,
+                accent_color: None,
+                binary_path: None,
+                config_dir: None,
+                shadow_home: None,
+                gcp_project: None,
+                gcp_location: None,
+                launch_args: Vec::new(),
+                env: BTreeMap::new(),
+                default_model_id: None,
+                custom_models: Vec::new(),
+                hidden_models: Vec::new(),
+                secret_slot_id: None,
+                secret_env_slot_id: None,
+                secret_env_keys: Vec::new(),
+                extra: Value::Object(Map::new()),
+            }
+        } else {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                format!("agent instance `{instance_id}` not found"),
+            ));
+        };
+
+        let provider = detect_instance_provider(
+            &record.agent_id,
+            &record.instance_id,
+            extract_preset_id(&record.extra).as_deref(),
+            record.binary_path.as_deref(),
+            &record.extra,
+        );
+
+        let mut persisted = false;
+        // Clicking sign-in on an un-isolated Antigravity instance auto-allocates and persists an
+        // isolated profile directory under `<profileDir>/instances/antigravity/<slug>` first!
+        if provider == InstanceProviderKind::Antigravity && record.config_dir.is_none() {
+            record.config_dir = Some(
+                inner
+                    .deps
+                    .instance_auth
+                    .allocate_instance_dir(InstanceProviderKind::Antigravity, &record.instance_id),
+            );
+            if let Some(pos) = existing_pos {
+                instances[pos] = record.clone();
+            } else {
+                instances.push(record.clone());
+                instances.sort_by(|a, b| {
+                    a.agent_id
+                        .cmp(&b.agent_id)
+                        .then_with(|| a.instance_id.cmp(&b.instance_id))
+                });
+            }
+            let (save_res, _) = inner
+                .deps
+                .settings_store
+                .update(|doc| doc.set_typed(KEY_AGENT_INSTANCES, &instances))
+                .map_err(|err| {
+                    RpcError::new(
+                        ErrorCode::InternalError,
+                        format!("failed to persist allocated Antigravity configDir: {err}"),
+                    )
+                })?;
+            save_res.map_err(|err| {
                 RpcError::new(
                     ErrorCode::InternalError,
-                    format!("failed to persist unbound agent instances: {err}"),
+                    format!("failed to serialize allocated Antigravity configDir: {err}"),
                 )
             })?;
-        save_res.map_err(|err| {
-            RpcError::new(
-                ErrorCode::InternalError,
-                format!("failed to serialize unbound agent instances: {err}"),
-            )
-        })?;
+            persisted = true;
+        }
+
+        let auth_method_id = record
+            .extra
+            .as_object()
+            .and_then(|o| o.get("authMethodId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let target = InstanceAuthStartTarget {
+            instance_id: record.instance_id,
+            agent_id: record.agent_id,
+            provider,
+            binary_path: record.binary_path,
+            config_dir: record.config_dir,
+            shadow_home: record.shadow_home,
+            auth_method_id,
+            gcp_project: record.gcp_project,
+            gcp_location: record.gcp_location,
+        };
+        (target, persisted)
+    };
+
+    if persisted_allocation {
+        if let Some(acp_adapter) = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID) {
+            acp_adapter.invalidate_model_cache(None);
+        }
+        inner.emit_host_event(HostEvent::CapabilitiesChanged {
+            kind: CapabilityChangeKind::Agents,
+            project_id: None,
+        });
     }
-    Ok(())
+
+    let inner_cb = Arc::clone(inner);
+    let result = inner
+        .deps
+        .instance_auth
+        .start_auth(
+            target,
+            Some(Arc::new(move |_inst_id| {
+                if let Some(acp_adapter) = inner_cb.deps.scheduler.registry().get(ACP_ADAPTER_ID) {
+                    acp_adapter.invalidate_model_cache(None);
+                }
+                inner_cb.emit_host_event(HostEvent::CapabilitiesChanged {
+                    kind: CapabilityChangeKind::Agents,
+                    project_id: None,
+                });
+            })),
+        )
+        .await
+        .map_err(super::capabilities::map_instance_auth_error)?;
+    encode_result(&result)
+}
+
+/// `agent.authStatus` — polls the current phase/URL/outcome of a per-instance login session.
+pub(crate) fn agent_auth_status(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: AgentAuthStatusParams = decode_required_params(params)?;
+    let result = inner
+        .deps
+        .instance_auth
+        .auth_status(&parsed.login_session_id)
+        .map_err(super::capabilities::map_instance_auth_error)?;
+    encode_result(&result)
+}
+
+/// `agent.authRespond` — submits a validated authorization code or callback URL to a pending
+/// Antigravity isolated login session.
+pub(crate) async fn agent_auth_respond(
+    inner: &DesktopRpcInner,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: AgentAuthRespondParams = decode_required_params(params)?;
+    let result = inner
+        .deps
+        .instance_auth
+        .respond_auth(&parsed.login_session_id, &parsed.code)
+        .await
+        .map_err(super::capabilities::map_instance_auth_error)?;
+    if result.phase == AgentAuthPhase::Succeeded
+        && let Some(acp_adapter) = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID)
+    {
+        acp_adapter.invalidate_model_cache(None);
+    }
+    encode_result(&result)
+}
+
+/// `agent.authCancel` — cancels a running per-instance login session and terminates its subprocess.
+pub(crate) async fn agent_auth_cancel(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: AgentAuthCancelParams = decode_required_params(params)?;
+    let result = inner
+        .deps
+        .instance_auth
+        .cancel_auth(&parsed.login_session_id)
+        .await
+        .map_err(super::capabilities::map_instance_auth_error)?;
+    encode_result(&result)
+}
+
+/// `agent.authLogout` — clears isolated auth token/credential files for a single Agent instance
+/// and immediately busts cached models & broadcasts `CapabilityChangeKind::Agents`.
+pub(crate) async fn agent_auth_logout(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: AgentAuthLogoutParams = decode_required_params(params)?;
+    let instance_id = parsed.instance_id.trim().to_owned();
+    if instance_id.is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "instanceId must not be empty",
+        ));
+    }
+
+    let target = {
+        let _lock = inner
+            .agent_config_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let instances = load_stored_instances(inner)?;
+        let record = instances
+            .into_iter()
+            .find(|item| item.instance_id == instance_id)
+            .or_else(|| {
+                find_acp_preset(&instance_id)
+                    .filter(|p| p.id == instance_id)
+                    .map(|p| stored_record_from_preset(&p))
+            })
+            .or_else(|| {
+                is_builtin_default_claude_id(&instance_id).then(|| StoredAgentInstanceConfig {
+                    instance_id: instance_id.clone(),
+                    agent_id: CLAUDE_ADAPTER_ID.to_owned(),
+                    display_name: None,
+                    enabled: true,
+                    accent_color: None,
+                    binary_path: None,
+                    config_dir: None,
+                    shadow_home: None,
+                    gcp_project: None,
+                    gcp_location: None,
+                    launch_args: Vec::new(),
+                    env: BTreeMap::new(),
+                    default_model_id: None,
+                    custom_models: Vec::new(),
+                    hidden_models: Vec::new(),
+                    secret_slot_id: None,
+                    secret_env_slot_id: None,
+                    secret_env_keys: Vec::new(),
+                    extra: Value::Object(Map::new()),
+                })
+            })
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("agent instance `{instance_id}` not found"),
+                )
+            })?;
+        let provider = detect_instance_provider(
+            &record.agent_id,
+            &record.instance_id,
+            extract_preset_id(&record.extra).as_deref(),
+            record.binary_path.as_deref(),
+            &record.extra,
+        );
+        InstanceLogoutTarget {
+            instance_id: record.instance_id,
+            provider,
+            config_dir: record.config_dir,
+            shadow_home: record.shadow_home,
+        }
+    };
+
+    let result = inner
+        .deps
+        .instance_auth
+        .logout_instance(&target)
+        .await
+        .map_err(super::capabilities::map_instance_auth_error)?;
+
+    if let Some(acp_adapter) = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID) {
+        acp_adapter.invalidate_model_cache(None);
+    }
+    inner.emit_host_event(HostEvent::CapabilitiesChanged {
+        kind: CapabilityChangeKind::Agents,
+        project_id: None,
+    });
+    encode_result(&result)
 }
 
 /// `agent.probe` — executes a live probe against BOTH Claude Code and ACP instances (either saved
@@ -996,7 +1368,7 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
                 }
             }
         }
-        let mut launch_args = match parsed_patch.launch_args {
+        let launch_args = match parsed_patch.launch_args {
             FieldPatch::Keep => existing_record
                 .as_ref()
                 .map(|r| r.launch_args.clone())
@@ -1010,43 +1382,19 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
         let config_dir = parsed_patch
             .config_dir
             .apply(existing_record.as_ref().and_then(|r| r.config_dir.clone()));
-        let account_binding = parsed_patch.account_binding.unwrap_or_else(|| {
+        let shadow_home = parsed_patch
+            .shadow_home
+            .apply(existing_record.as_ref().and_then(|r| r.shadow_home.clone()));
+        let gcp_project = parsed_patch
+            .gcp_project
+            .apply(existing_record.as_ref().and_then(|r| r.gcp_project.clone()));
+        let gcp_location = parsed_patch.gcp_location.apply(
             existing_record
                 .as_ref()
-                .map(|r| r.account_binding.clone())
-                .unwrap_or_default()
-        });
-
-        let extra_value = Value::Object(merged_extra);
-        let family = infer_account_family(
-            &target_agent,
-            requested_instance_id.as_deref().unwrap_or(""),
-            &extra_value,
+                .and_then(|r| r.gcp_location.clone()),
         );
 
-        let mut env = BTreeMap::new();
-        let mut account_fingerprint = None;
-        if let Some(fam) = family {
-            let acct_ctx = inner
-                .deps
-                .account_manager
-                .resolve_runtime_context(fam, &account_binding)
-                .map_err(super::capabilities::map_account_error)?;
-            env.extend(acct_ctx.env);
-            account_fingerprint = Some(acct_ctx.account_fingerprint);
-        }
-
-        if let Some(ref dir) = config_dir {
-            apply_instance_config_dir(
-                &mut env,
-                &mut launch_args,
-                family,
-                &target_agent,
-                binary_path.as_deref(),
-                &extra_value,
-                dir,
-            );
-        }
+        let extra_value = Value::Object(merged_extra);
 
         let instance_plain_env = match parsed_patch.env {
             FieldPatch::Keep => existing_record
@@ -1056,7 +1404,6 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
             FieldPatch::Clear => BTreeMap::new(),
             FieldPatch::Set(map) => map,
         };
-        env.extend(instance_plain_env);
 
         // Preserve existing sealed `secretEnv` unless overridden or cleared in `draftConfig.secretEnv`.
         let existing_secret_env = match existing_record
@@ -1070,11 +1417,9 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
                 .unwrap_or_default(),
             None => BTreeMap::new(),
         };
-        match parsed_patch.secret_env_update {
-            SecretEnvUpdate::Preserve => {
-                env.extend(existing_secret_env);
-            }
-            SecretEnvUpdate::Clear => {}
+        let effective_secret_env = match parsed_patch.secret_env_update {
+            SecretEnvUpdate::Preserve => existing_secret_env,
+            SecretEnvUpdate::Clear => BTreeMap::new(),
             SecretEnvUpdate::Patch(patch) => {
                 let mut merged = existing_secret_env;
                 for (k, maybe_v) in patch {
@@ -1087,9 +1432,9 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
                         }
                     }
                 }
-                env.extend(merged);
+                merged
             }
-        }
+        };
 
         let api_key = match parsed_patch.api_key_update {
             ApiKeyUpdate::Set(k) => Some(k),
@@ -1109,15 +1454,39 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
             },
         };
 
+        let resolved_auth = inner
+            .deps
+            .instance_auth
+            .resolve_instance_launch(&InstanceLaunchAuthInput {
+                agent_id: &target_agent,
+                instance_id: requested_instance_id.as_deref().unwrap_or(&target_agent),
+                binary_path: binary_path.as_deref(),
+                launch_args: &launch_args,
+                config_dir: config_dir.as_deref(),
+                shadow_home: shadow_home.as_deref(),
+                gcp_project: gcp_project.as_deref(),
+                gcp_location: gcp_location.as_deref(),
+                plain_env: &instance_plain_env,
+                secret_env: &effective_secret_env,
+                legacy_api_key: api_key.as_deref(),
+                extra: &extra_value,
+            })
+            .map_err(super::capabilities::map_instance_auth_error)?;
+
         let cfg = AgentLaunchConfig {
             instance_id: requested_instance_id.clone(),
             binary_path,
-            launch_args,
-            env,
-            api_key,
+            launch_args: resolved_auth.launch_args,
+            env: resolved_auth.env,
+            env_remove: resolved_auth.env_remove,
+            api_key: if resolved_auth.suppress_legacy_api_key {
+                None
+            } else {
+                api_key
+            },
             effective_path: inner.deps.effective_path.clone(),
             profile_dir: Some(inner.deps.profile_dir.clone()),
-            account_fingerprint,
+            account_fingerprint: Some(resolved_auth.auth_fingerprint),
             extra: extra_value,
         };
         (target_agent, cfg)
@@ -1346,6 +1715,9 @@ pub(crate) fn upsert_registry_installed_instance(
             accent_color: existing.as_ref().and_then(|e| e.accent_color.clone()),
             binary_path: Some(installed.command.clone()),
             config_dir: existing.as_ref().and_then(|e| e.config_dir.clone()),
+            shadow_home: existing.as_ref().and_then(|e| e.shadow_home.clone()),
+            gcp_project: existing.as_ref().and_then(|e| e.gcp_project.clone()),
+            gcp_location: existing.as_ref().and_then(|e| e.gcp_location.clone()),
             launch_args: installed.args.clone(),
             env,
             default_model_id: existing.as_ref().and_then(|e| e.default_model_id.clone()),
@@ -1356,10 +1728,6 @@ pub(crate) fn upsert_registry_installed_instance(
             hidden_models: existing
                 .as_ref()
                 .map(|e| e.hidden_models.clone())
-                .unwrap_or_default(),
-            account_binding: existing
-                .as_ref()
-                .map(|e| e.account_binding.clone())
                 .unwrap_or_default(),
             secret_slot_id: existing.as_ref().and_then(|e| e.secret_slot_id.clone()),
             secret_env_slot_id: existing.as_ref().and_then(|e| e.secret_env_slot_id.clone()),
@@ -1401,7 +1769,7 @@ pub(crate) fn upsert_registry_installed_instance(
         record
     };
 
-    let (launch_cfg, _) = build_launch_config_with_account(inner, &stored)?;
+    let (launch_cfg, _) = build_launch_config_with_auth(inner, &stored)?;
     Ok((stored, launch_cfg))
 }
 
@@ -1452,7 +1820,7 @@ pub(crate) async fn collect_agent_instances(
         let Some(adapter) = registry.get(&entry.agent_id) else {
             continue;
         };
-        let (launch_cfg, acct_ctx) = match build_launch_config_with_account(inner, &entry) {
+        let (launch_cfg, resolved_auth) = match build_launch_config_with_auth(inner, &entry) {
             Ok(pair) => pair,
             Err(err) => {
                 warn!(
@@ -1478,8 +1846,14 @@ pub(crate) async fn collect_agent_instances(
             }
         };
         pending_probes.push(Box::pin(async move {
-            build_probed_stored_option_inner(inner, adapter.as_ref(), &entry, &launch_cfg, acct_ctx)
-                .await
+            build_probed_stored_option_inner(
+                inner,
+                adapter.as_ref(),
+                &entry,
+                &launch_cfg,
+                Some(resolved_auth),
+            )
+            .await
         }));
     }
 
@@ -1492,15 +1866,32 @@ pub(crate) async fn collect_agent_instances(
             if has_default_claude {
                 continue;
             }
-            let acct_ctx = inner
+            let empty_env = BTreeMap::new();
+            let empty_extra = Value::Object(Map::new());
+            let resolved_auth = inner
                 .deps
-                .account_manager
-                .resolve_runtime_context(
-                    AccountFamily::Claude,
-                    &AgentAccountBinding::FollowActive {},
-                )
+                .instance_auth
+                .resolve_instance_launch(&InstanceLaunchAuthInput {
+                    agent_id: CLAUDE_ADAPTER_ID,
+                    instance_id: CLAUDE_ADAPTER_ID,
+                    binary_path: None,
+                    launch_args: &[],
+                    config_dir: None,
+                    shadow_home: None,
+                    gcp_project: None,
+                    gcp_location: None,
+                    plain_env: &empty_env,
+                    secret_env: &empty_env,
+                    legacy_api_key: None,
+                    extra: &empty_extra,
+                })
                 .ok();
-            let launch_cfg = default_claude_launch_config(inner, acct_ctx.as_ref());
+            let mut launch_cfg = default_launch_config(inner, CLAUDE_ADAPTER_ID);
+            if let Some(ref auth) = resolved_auth {
+                launch_cfg.env = auth.env.clone();
+                launch_cfg.env_remove = auth.env_remove.clone();
+                launch_cfg.account_fingerprint = Some(auth.auth_fingerprint.clone());
+            }
             pending_probes.push(Box::pin(async move {
                 let (mut option, detection) = probe_adapter_option_with_detection(
                     adapter.as_ref(),
@@ -1512,12 +1903,18 @@ pub(crate) async fn collect_agent_instances(
                 .await;
                 option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
                 option.customized = false;
-                option.account_family = Some(AccountFamily::Claude);
-                option.account_binding = AgentAccountBinding::FollowActive {};
-                if let Some(ref ctx) = acct_ctx
-                    && let Some(ref auth_sum) = ctx.auth_summary
-                {
-                    option.auth_summary = Some(auth_sum.clone());
+                if let Some(auth) = resolved_auth {
+                    let refined = inner.deps.instance_auth.refine_inspection_with_probe(
+                        auth.provider,
+                        auth.inspection,
+                        false,
+                        detection.auth.as_ref(),
+                        !option.models.is_empty(),
+                    );
+                    option.auth_state = Some(refined.auth_state);
+                    option.auth_summary = refined.auth_summary;
+                    option.can_sign_in = refined.can_sign_in;
+                    option.can_sign_out = refined.can_sign_out;
                 }
                 option.config_summary = Some(AgentConfigSummary {
                     resolved_binary_path: detection
@@ -1582,12 +1979,11 @@ pub(crate) async fn collect_agent_instances(
 
             let mut transient = stored_record_from_preset(&preset);
             transient.binary_path = Some(found_path.clone());
-            let (launch_cfg, acct_ctx) = match build_launch_config_with_account(inner, &transient) {
-                Ok(pair) => pair,
+            let (launch_cfg, resolved_auth) = match build_launch_config_with_auth(inner, &transient)
+            {
+                Ok((cfg, auth)) => (cfg, Some(auth)),
                 Err(_) => (default_launch_config(inner, &preset.id), None),
             };
-            let account_family = infer_account_family_for_preset(&preset.id);
-            let auth_summary = acct_ctx.and_then(|ctx| ctx.auth_summary);
             let acp_adapter = std::sync::Arc::clone(&acp_adapter);
 
             pending_probes.push(Box::pin(async move {
@@ -1610,6 +2006,16 @@ pub(crate) async fn collect_agent_instances(
                     .find(|m| !m.id.eq_ignore_ascii_case("default"))
                     .map(|m| m.id.clone());
 
+                let refined_auth = resolved_auth.map(|auth| {
+                    inner.deps.instance_auth.refine_inspection_with_probe(
+                        auth.provider,
+                        auth.inspection,
+                        false,
+                        None,
+                        !models.is_empty(),
+                    )
+                });
+
                 AgentInstanceOption {
                     id: preset.id.clone(),
                     agent_id: ACP_ADAPTER_ID.to_owned(),
@@ -1619,7 +2025,10 @@ pub(crate) async fn collect_agent_instances(
                     origin: Some(AgentInstanceOrigin::AutoDiscovered),
                     version,
                     status_message: Some("已自动发现本机 CLI".to_owned()),
-                    auth_summary,
+                    auth_state: refined_auth.as_ref().map(|a| a.auth_state),
+                    auth_summary: refined_auth.as_ref().and_then(|a| a.auth_summary.clone()),
+                    can_sign_in: refined_auth.as_ref().is_some_and(|a| a.can_sign_in),
+                    can_sign_out: refined_auth.as_ref().is_some_and(|a| a.can_sign_out),
                     accent_color: None,
                     preset_id: Some(preset.id.clone()),
                     registry_id: None,
@@ -1629,8 +2038,6 @@ pub(crate) async fn collect_agent_instances(
                     custom_models: Vec::new(),
                     hidden_models: Vec::new(),
                     customized: false,
-                    account_family,
-                    account_binding: AgentAccountBinding::FollowActive {},
                     supported_permission_modes: acp_adapter.execution_modes(),
                     supports_plan_mode: acp_adapter.features().plan_mode,
                     config_summary: Some(AgentConfigSummary {
@@ -1641,6 +2048,9 @@ pub(crate) async fn collect_agent_instances(
                         auth_method_id: preset.auth_method_id.clone(),
                         live_only: preset.live_only_default,
                         config_dir: None,
+                        shadow_home: None,
+                        gcp_project: None,
+                        gcp_location: None,
                         has_api_key: false,
                         resolved_binary_path: Some(found_path.to_string_lossy().into_owned()),
                     }),
@@ -1708,7 +2118,7 @@ pub(crate) fn resolve_agent_instance(
                 format!("agent adapter `{}` is not registered", entry.agent_id),
             ));
         }
-        let (launch_config, _) = build_launch_config_with_account(inner, &entry)?;
+        let (launch_config, _) = build_launch_config_with_auth(inner, &entry)?;
         return Ok(ResolvedAgentInstance {
             agent_id: entry.agent_id,
             instance_id: entry.instance_id,
@@ -1723,7 +2133,7 @@ pub(crate) fn resolve_agent_instance(
         && let Some(preset) = find_acp_preset(trimmed).filter(|p| p.id == trimmed)
     {
         let transient = stored_record_from_preset(&preset);
-        let (launch_config, _) = build_launch_config_with_account(inner, &transient)?;
+        let (launch_config, _) = build_launch_config_with_auth(inner, &transient)?;
         return Ok(ResolvedAgentInstance {
             agent_id: ACP_ADAPTER_ID.to_owned(),
             instance_id: preset.id,
@@ -1734,19 +2144,34 @@ pub(crate) fn resolve_agent_instance(
     }
 
     if registry.contains(trimmed) {
-        let launch_config = if trimmed == CLAUDE_ADAPTER_ID {
-            let acct_ctx = inner
-                .deps
-                .account_manager
-                .resolve_runtime_context(
-                    AccountFamily::Claude,
-                    &AgentAccountBinding::FollowActive {},
-                )
-                .ok();
-            default_claude_launch_config(inner, acct_ctx.as_ref())
-        } else {
-            default_launch_config(inner, trimmed)
-        };
+        let mut launch_config = default_launch_config(inner, trimmed);
+        if trimmed == CLAUDE_ADAPTER_ID {
+            let empty_env = BTreeMap::new();
+            let empty_extra = Value::Object(Map::new());
+            if let Ok(resolved) =
+                inner
+                    .deps
+                    .instance_auth
+                    .resolve_instance_launch(&InstanceLaunchAuthInput {
+                        agent_id: CLAUDE_ADAPTER_ID,
+                        instance_id: CLAUDE_ADAPTER_ID,
+                        binary_path: None,
+                        launch_args: &[],
+                        config_dir: None,
+                        shadow_home: None,
+                        gcp_project: None,
+                        gcp_location: None,
+                        plain_env: &empty_env,
+                        secret_env: &empty_env,
+                        legacy_api_key: None,
+                        extra: &empty_extra,
+                    })
+            {
+                launch_config.env = resolved.env;
+                launch_config.env_remove = resolved.env_remove;
+                launch_config.account_fingerprint = Some(resolved.auth_fingerprint);
+            }
+        }
         return Ok(ResolvedAgentInstance {
             agent_id: trimmed.to_owned(),
             instance_id: trimmed.to_owned(),
@@ -1842,6 +2267,26 @@ pub(crate) fn build_agent_config_summary(
         .map(|p| p.to_string_lossy().trim().to_owned())
         .filter(|s| !s.is_empty());
 
+    let shadow_home = stored
+        .shadow_home
+        .as_ref()
+        .map(|p| p.to_string_lossy().trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let gcp_project = stored
+        .gcp_project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let gcp_location = stored
+        .gcp_location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     let has_api_key = stored
         .secret_slot_id
         .as_deref()
@@ -1855,6 +2300,9 @@ pub(crate) fn build_agent_config_summary(
         auth_method_id,
         live_only,
         config_dir,
+        shadow_home,
+        gcp_project,
+        gcp_location,
         has_api_key,
         resolved_binary_path,
     }
@@ -1866,23 +2314,18 @@ pub(crate) async fn build_probed_stored_option(
     stored: &StoredAgentInstanceConfig,
     launch_cfg: &AgentLaunchConfig,
 ) -> AgentInstanceOption {
-    let family = infer_account_family(&stored.agent_id, &stored.instance_id, &stored.extra);
-    let acct_ctx = family.and_then(|fam| {
-        inner
-            .deps
-            .account_manager
-            .resolve_runtime_context(fam, &stored.account_binding)
-            .ok()
-    });
-    build_probed_stored_option_inner(inner, adapter, stored, launch_cfg, acct_ctx).await
+    let resolved_auth = build_launch_config_with_auth(inner, stored)
+        .ok()
+        .map(|(_, auth)| auth);
+    build_probed_stored_option_inner(inner, adapter, stored, launch_cfg, resolved_auth).await
 }
 
 async fn build_probed_stored_option_inner(
-    _inner: &DesktopRpcInner,
+    inner: &DesktopRpcInner,
     adapter: &dyn AgentAdapter,
     stored: &StoredAgentInstanceConfig,
     launch_cfg: &AgentLaunchConfig,
-    acct_ctx: Option<ResolvedAccountContext>,
+    resolved_auth: Option<ResolvedInstanceLaunchAuth>,
 ) -> AgentInstanceOption {
     let (mut option, detection) = probe_adapter_option_with_detection(
         adapter,
@@ -1892,13 +2335,23 @@ async fn build_probed_stored_option_inner(
         launch_cfg,
     )
     .await;
+    let is_isolated = stored.config_dir.is_some() || stored.shadow_home.is_some();
+    let refined_inspection = resolved_auth.map(|auth| {
+        inner.deps.instance_auth.refine_inspection_with_probe(
+            auth.provider,
+            auth.inspection,
+            is_isolated,
+            detection.auth.as_ref(),
+            !option.models.is_empty(),
+        )
+    });
     enrich_option_from_stored(
         &mut option,
         stored,
         detection
             .binary_path
             .map(|p| p.to_string_lossy().into_owned()),
-        acct_ctx.as_ref(),
+        refined_inspection.as_ref(),
     );
     option
 }
@@ -1907,15 +2360,12 @@ fn enrich_option_from_stored(
     option: &mut AgentInstanceOption,
     stored: &StoredAgentInstanceConfig,
     resolved_binary_path: Option<String>,
-    acct_ctx: Option<&ResolvedAccountContext>,
+    inspection: Option<&crate::capabilities::InstanceAuthInspection>,
 ) {
     option.enabled = stored.enabled;
     option.accent_color = stored.accent_color.clone();
     option.custom_models = stored.custom_models.clone();
     option.hidden_models = stored.hidden_models.clone();
-    option.account_family =
-        infer_account_family(&stored.agent_id, &stored.instance_id, &stored.extra);
-    option.account_binding = stored.account_binding.clone();
 
     let registry_info = extract_installed_registry_info(&stored.instance_id, &stored.extra);
     let preset_id = extract_preset_id(&stored.extra).or_else(|| {
@@ -1971,10 +2421,11 @@ fn enrich_option_from_stored(
                 .map(|m| m.id.clone())
         });
 
-    if let Some(ctx) = acct_ctx
-        && let Some(ref auth_sum) = ctx.auth_summary
-    {
-        option.auth_summary = Some(auth_sum.clone());
+    if let Some(auth) = inspection {
+        option.auth_state = Some(auth.auth_state);
+        option.auth_summary = auth.auth_summary.clone();
+        option.can_sign_in = auth.can_sign_in;
+        option.can_sign_out = auth.can_sign_out;
     }
 
     option.config_summary = Some(build_agent_config_summary(stored, resolved_binary_path));
@@ -2080,6 +2531,7 @@ fn default_launch_config(inner: &DesktopRpcInner, instance_id: &str) -> AgentLau
         binary_path: None,
         launch_args: Vec::new(),
         env: BTreeMap::new(),
+        env_remove: Vec::new(),
         api_key: None,
         effective_path: inner.deps.effective_path.clone(),
         profile_dir: Some(inner.deps.profile_dir.clone()),
@@ -2088,27 +2540,10 @@ fn default_launch_config(inner: &DesktopRpcInner, instance_id: &str) -> AgentLau
     }
 }
 
-fn default_claude_launch_config(
-    inner: &DesktopRpcInner,
-    acct_ctx: Option<&ResolvedAccountContext>,
-) -> AgentLaunchConfig {
-    AgentLaunchConfig {
-        instance_id: Some(CLAUDE_ADAPTER_ID.to_owned()),
-        binary_path: None,
-        launch_args: Vec::new(),
-        env: acct_ctx.map(|c| c.env.clone()).unwrap_or_default(),
-        api_key: None,
-        effective_path: inner.deps.effective_path.clone(),
-        profile_dir: Some(inner.deps.profile_dir.clone()),
-        account_fingerprint: acct_ctx.map(|c| c.account_fingerprint.clone()),
-        extra: Value::Object(Map::new()),
-    }
-}
-
-fn build_launch_config_with_account(
+fn build_launch_config_with_auth(
     inner: &DesktopRpcInner,
     stored: &StoredAgentInstanceConfig,
-) -> Result<(AgentLaunchConfig, Option<ResolvedAccountContext>), RpcError> {
+) -> Result<(AgentLaunchConfig, ResolvedInstanceLaunchAuth), RpcError> {
     let api_key = match &stored.secret_slot_id {
         Some(slot_id) => inner
             .deps
@@ -2124,46 +2559,8 @@ fn build_launch_config_with_account(
         None => None,
     };
 
-    // 1. Effective Account Pool context (lowest layer; overridden by explicit instance config).
-    let family = infer_account_family(&stored.agent_id, &stored.instance_id, &stored.extra);
-    let acct_ctx = match family {
-        Some(fam) => Some(
-            inner
-                .deps
-                .account_manager
-                .resolve_runtime_context(fam, &stored.account_binding)
-                .map_err(super::capabilities::map_account_error)?,
-        ),
-        None => None,
-    };
-
-    let mut env = acct_ctx
-        .as_ref()
-        .map(|ctx| ctx.env.clone())
-        .unwrap_or_default();
-    let mut launch_args = stored.launch_args.clone();
-
-    // 2. Instance-level manual `configDir` override (if explicitly configured).
-    if let Some(ref dir) = stored.config_dir {
-        apply_instance_config_dir(
-            &mut env,
-            &mut launch_args,
-            family,
-            &stored.agent_id,
-            stored.binary_path.as_deref(),
-            &stored.extra,
-            dir,
-        );
-    }
-
-    // 3. Instance-level plain `env`.
-    for (k, v) in &stored.env {
-        env.insert(k.clone(), v.clone());
-    }
-
-    // 4. Instance-level sealed `secretEnv`.
-    if let Some(slot_id) = stored.secret_env_slot_id.as_deref() {
-        let secret_env = inner
+    let secret_env = match stored.secret_env_slot_id.as_deref() {
+        Some(slot_id) => inner
             .deps
             .capability_secret_store
             .unseal_map(slot_id)
@@ -2172,111 +2569,46 @@ fn build_launch_config_with_account(
                     ErrorCode::InternalError,
                     format!("failed to unseal agent secretEnv slot `{slot_id}`: {err}"),
                 )
-            })?;
-        for (k, v) in secret_env {
-            env.insert(k, v);
-        }
-    }
+            })?,
+        None => BTreeMap::new(),
+    };
 
-    let account_fingerprint = acct_ctx.as_ref().map(|ctx| ctx.account_fingerprint.clone());
+    let resolved = inner
+        .deps
+        .instance_auth
+        .resolve_instance_launch(&InstanceLaunchAuthInput {
+            agent_id: &stored.agent_id,
+            instance_id: &stored.instance_id,
+            binary_path: stored.binary_path.as_deref(),
+            launch_args: &stored.launch_args,
+            config_dir: stored.config_dir.as_deref(),
+            shadow_home: stored.shadow_home.as_deref(),
+            gcp_project: stored.gcp_project.as_deref(),
+            gcp_location: stored.gcp_location.as_deref(),
+            plain_env: &stored.env,
+            secret_env: &secret_env,
+            legacy_api_key: api_key.as_deref(),
+            extra: &stored.extra,
+        })
+        .map_err(super::capabilities::map_instance_auth_error)?;
 
     let cfg = AgentLaunchConfig {
         instance_id: Some(stored.instance_id.clone()),
         binary_path: stored.binary_path.clone(),
-        launch_args,
-        env,
-        api_key,
+        launch_args: resolved.launch_args.clone(),
+        env: resolved.env.clone(),
+        env_remove: resolved.env_remove.clone(),
+        api_key: if resolved.suppress_legacy_api_key {
+            None
+        } else {
+            api_key
+        },
         effective_path: inner.deps.effective_path.clone(),
         profile_dir: Some(inner.deps.profile_dir.clone()),
-        account_fingerprint,
+        account_fingerprint: Some(resolved.auth_fingerprint.clone()),
         extra: stored.extra.clone(),
     };
-    Ok((cfg, acct_ctx))
-}
-
-fn command_stem_lowercase(binary_path: Option<&std::path::Path>, extra: &Value) -> Option<String> {
-    let raw = binary_path
-        .map(|p| p.to_string_lossy().into_owned())
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            extra
-                .as_object()
-                .and_then(|obj| obj.get("command"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        })?;
-    let file_name = raw.rsplit(['/', '\\']).next()?.trim().to_ascii_lowercase();
-    let stem = file_name
-        .strip_suffix(".exe")
-        .or_else(|| file_name.strip_suffix(".cmd"))
-        .or_else(|| file_name.strip_suffix(".bat"))
-        .or_else(|| file_name.strip_suffix(".sh"))
-        .unwrap_or(&file_name);
-    (!stem.is_empty()).then(|| stem.to_owned())
-}
-
-fn has_gemini_dir_flag(args: &[String]) -> bool {
-    args.iter().any(|arg| {
-        let lower = arg.trim().to_ascii_lowercase();
-        lower == "--gemini-dir"
-            || lower == "--gemini_dir"
-            || lower.starts_with("--gemini-dir=")
-            || lower.starts_with("--gemini_dir=")
-    })
-}
-
-/// Applies per-instance `configDir` isolation onto `env` and/or `launch_args`:
-/// - Claude (`claude` / `claude-acp`) -> `CLAUDE_CONFIG_DIR=<dir>`
-/// - Codex (`codex-acp`) -> `CODEX_HOME=<dir>`
-/// - OpenCode (`opencode-acp` or command stem `opencode`/`opencode2`) -> `OPENCODE_CONFIG_DIR=<dir>`
-/// - Antigravity (`antigravity-acp` or command stem `agy`) -> `["--gemini-dir", "<dir>"]` in
-///   `launch_args` (only when `--gemini-dir` / `--gemini_dir` is not already present).
-pub(crate) fn apply_instance_config_dir(
-    env: &mut BTreeMap<String, String>,
-    launch_args: &mut Vec<String>,
-    family: Option<AccountFamily>,
-    agent_id: &str,
-    binary_path: Option<&std::path::Path>,
-    extra: &Value,
-    dir: &std::path::Path,
-) {
-    let dir_str = dir.to_string_lossy().trim().to_owned();
-    if dir_str.is_empty() {
-        return;
-    }
-
-    let preset_id = extract_preset_id(extra).map(|s| s.to_ascii_lowercase());
-    let cmd_stem = command_stem_lowercase(binary_path, extra);
-
-    match family {
-        Some(AccountFamily::Claude) => {
-            env.insert("CLAUDE_CONFIG_DIR".to_owned(), dir_str);
-            return;
-        }
-        Some(AccountFamily::Codex) => {
-            env.insert("CODEX_HOME".to_owned(), dir_str);
-            return;
-        }
-        None if agent_id == CLAUDE_ADAPTER_ID => {
-            env.insert("CLAUDE_CONFIG_DIR".to_owned(), dir_str);
-            return;
-        }
-        None => {}
-    }
-
-    if preset_id.as_deref() == Some("opencode-acp")
-        || matches!(cmd_stem.as_deref(), Some("opencode" | "opencode2"))
-    {
-        env.insert("OPENCODE_CONFIG_DIR".to_owned(), dir_str);
-    } else if (preset_id.as_deref() == Some("antigravity-acp")
-        || matches!(cmd_stem.as_deref(), Some("agy")))
-        && !has_gemini_dir_flag(launch_args)
-    {
-        launch_args.push("--gemini-dir".to_owned());
-        launch_args.push(dir_str);
-    }
+    Ok((cfg, resolved))
 }
 
 pub(crate) fn stored_record_from_preset(preset: &AcpAgentPreset) -> StoredAgentInstanceConfig {
@@ -2300,12 +2632,14 @@ pub(crate) fn stored_record_from_preset(preset: &AcpAgentPreset) -> StoredAgentI
         accent_color: None,
         binary_path: preset.binary_candidates.first().map(PathBuf::from),
         config_dir: None,
+        shadow_home: None,
+        gcp_project: None,
+        gcp_location: None,
         launch_args: preset.default_args.clone(),
         env: BTreeMap::new(),
         default_model_id: None,
         custom_models: Vec::new(),
         hidden_models: Vec::new(),
-        account_binding: AgentAccountBinding::FollowActive {},
         secret_slot_id: None,
         secret_env_slot_id: None,
         secret_env_keys: Vec::new(),
@@ -2372,61 +2706,6 @@ pub(crate) fn registry_matches_preset(registry_id: &str, preset_id: &str) -> boo
     }
 }
 
-fn infer_account_family_for_preset(preset_id: &str) -> Option<AccountFamily> {
-    let lower = preset_id.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "claude-acp" | "claude-agent-acp" | "claude" => Some(AccountFamily::Claude),
-        "codex-acp" | "codex" => Some(AccountFamily::Codex),
-        _ if lower.starts_with("codex-")
-            || lower.starts_with("acp-codex")
-            || lower.contains("codex-acp") =>
-        {
-            Some(AccountFamily::Codex)
-        }
-        _ if lower.starts_with("claude-")
-            || lower.starts_with("acp-claude")
-            || lower.contains("claude-agent-acp") =>
-        {
-            Some(AccountFamily::Claude)
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn infer_account_family(
-    agent_id: &str,
-    instance_id: &str,
-    extra: &Value,
-) -> Option<AccountFamily> {
-    if agent_id == CLAUDE_ADAPTER_ID {
-        return Some(AccountFamily::Claude);
-    }
-    if let Some(pid) = extract_preset_id(extra)
-        && let Some(fam) = infer_account_family_for_preset(&pid)
-    {
-        return Some(fam);
-    }
-    if let Some(info) = extract_installed_registry_info(instance_id, extra)
-        && let Some(fam) = infer_account_family_for_preset(&info.registry_id)
-    {
-        return Some(fam);
-    }
-    if let Some(cmd) = extra
-        .as_object()
-        .and_then(|obj| obj.get("command"))
-        .and_then(Value::as_str)
-    {
-        let base = std::path::Path::new(cmd)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(cmd);
-        if let Some(fam) = infer_account_family_for_preset(base) {
-            return Some(fam);
-        }
-    }
-    infer_account_family_for_preset(instance_id)
-}
-
 enum FieldPatch<T> {
     Keep,
     Clear,
@@ -2462,13 +2741,17 @@ struct ParsedAgentConfigPatch {
     binary_path: FieldPatch<PathBuf>,
     command_updated: bool,
     config_dir: FieldPatch<PathBuf>,
+    shadow_home: FieldPatch<PathBuf>,
+    gcp_project: FieldPatch<String>,
+    gcp_location: FieldPatch<String>,
+    isolated_profile: Option<bool>,
+    use_shadow_home: Option<bool>,
     launch_args: FieldPatch<Vec<String>>,
     args_updated: bool,
     env: FieldPatch<BTreeMap<String, String>>,
     default_model_id: FieldPatch<String>,
     custom_models: FieldPatch<Vec<String>>,
     hidden_models: FieldPatch<Vec<String>>,
-    account_binding: Option<AgentAccountBinding>,
     api_key_update: ApiKeyUpdate,
     secret_env_update: SecretEnvUpdate,
     extra_patch: Map<String, Value>,
@@ -2541,7 +2824,72 @@ fn parse_agent_config_patch(map: &Map<String, Value>) -> Result<ParsedAgentConfi
 
     let config_dir = match extra.remove("configDir") {
         None => FieldPatch::Keep,
-        Some(val) => parse_optional_path_patch("config.configDir", val)?,
+        Some(val) => parse_optional_expanded_path_patch("config.configDir", val)?,
+    };
+
+    let shadow_home = match extra.remove("shadowHome") {
+        None => FieldPatch::Keep,
+        Some(val) => parse_optional_expanded_path_patch("config.shadowHome", val)?,
+    };
+
+    let gcp_project = match extra.remove("gcpProject") {
+        None => FieldPatch::Keep,
+        Some(Value::Null) => FieldPatch::Clear,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                FieldPatch::Clear
+            } else {
+                FieldPatch::Set(trimmed.to_owned())
+            }
+        }
+        Some(_) => {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "config.gcpProject must be a string or null",
+            ));
+        }
+    };
+
+    let gcp_location = match extra.remove("gcpLocation") {
+        None => FieldPatch::Keep,
+        Some(Value::Null) => FieldPatch::Clear,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                FieldPatch::Clear
+            } else {
+                FieldPatch::Set(trimmed.to_owned())
+            }
+        }
+        Some(_) => {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "config.gcpLocation must be a string or null",
+            ));
+        }
+    };
+
+    let isolated_profile = match extra.remove("isolatedProfile") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(b),
+        Some(_) => {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "config.isolatedProfile must be a boolean",
+            ));
+        }
+    };
+
+    let use_shadow_home = match extra.remove("useShadowHome") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(b),
+        Some(_) => {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "config.useShadowHome must be a boolean",
+            ));
+        }
     };
 
     // Accept either `launchArgs` or ACP `args`.
@@ -2627,19 +2975,8 @@ fn parse_agent_config_patch(map: &Map<String, Value>) -> Result<ParsedAgentConfi
         }
     };
 
-    let account_binding = match extra.remove("accountBinding") {
-        None => None,
-        Some(Value::Null) => Some(AgentAccountBinding::FollowActive {}),
-        Some(val) => {
-            let binding: AgentAccountBinding = serde_json::from_value(val).map_err(|err| {
-                RpcError::new(
-                    ErrorCode::InvalidParams,
-                    format!("invalid config.accountBinding: {err}"),
-                )
-            })?;
-            Some(binding)
-        }
-    };
+    // Silently strip legacy `accountBinding` key if passed by older clients.
+    extra.remove("accountBinding");
 
     let api_key_update = match extra.remove("apiKey") {
         None => ApiKeyUpdate::Preserve,
@@ -2713,17 +3050,42 @@ fn parse_agent_config_patch(map: &Map<String, Value>) -> Result<ParsedAgentConfi
         binary_path,
         command_updated,
         config_dir,
+        shadow_home,
+        gcp_project,
+        gcp_location,
+        isolated_profile,
+        use_shadow_home,
         launch_args,
         args_updated,
         env,
         default_model_id,
         custom_models,
         hidden_models,
-        account_binding,
         api_key_update,
         secret_env_update,
         extra_patch: extra,
     })
+}
+
+fn parse_optional_expanded_path_patch(
+    field: &str,
+    val: Value,
+) -> Result<FieldPatch<PathBuf>, RpcError> {
+    match val {
+        Value::Null => Ok(FieldPatch::Clear),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(FieldPatch::Clear)
+            } else {
+                Ok(FieldPatch::Set(expand_tilde_path(trimmed)))
+            }
+        }
+        _ => Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("{field} must be a string or null"),
+        )),
+    }
 }
 
 fn parse_optional_path_patch(field: &str, val: Value) -> Result<FieldPatch<PathBuf>, RpcError> {

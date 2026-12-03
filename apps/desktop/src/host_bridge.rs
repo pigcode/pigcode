@@ -19,42 +19,39 @@ use pigcode_host::rpc::RoleRpcDispatcher;
 use pigcode_host::settings::SettingsStore;
 use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
 use pigcode_protocol::methods::{
-    AccountDeleteParams, AccountDeleteResult, AccountListParams, AccountListResult,
-    AccountRenameParams, AccountRenameResult, AccountSelectParams, AccountSelectResult,
-    AccountSignInCancelParams, AccountSignInCancelResult, AccountSignInStartParams,
-    AccountSignInStatusParams, AccountUpsertApiGatewayParams, AccountUpsertApiGatewayResult,
     AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
     AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
-    AgentConfigureParams, AgentConfigureResult, AgentDeleteParams, AgentDeleteResult,
-    AgentListResult, AgentProbeParams, AgentProbeResult, AttachmentReadParams,
-    AttachmentReadResult, AttachmentUploadParams, AttachmentUploadResult, CheckpointCreateParams,
-    CheckpointCreateResult, CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams,
-    CheckpointListResult, CheckpointRestoreParams, CheckpointRestoreResult, DevicesListResult,
-    DevicesRevokeParams, HostSetNameParams, HostSetNameResult, HostStatusResult, McpDeleteParams,
-    McpDeleteResult, McpImportParams, McpImportResult, McpListParams, McpListResult,
-    McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult, McpUpsertParams,
-    McpUpsertResult, PairingCancelParams, PairingConfirmParams, PairingConfirmResult,
-    PairingStartParams, PairingStartResult, PairingViewResult, ProjectAddParams, ProjectAddResult,
-    ProjectListResult, ProjectRemoveParams, RelayClearResult, RelayTestAndSaveParams,
-    RelayTestAndSaveResult, RelayViewResult, RunAnswerQuestionParams, RunInterruptParams,
-    RunRespondApprovalParams, RunStartParams, RunStartResult, SkillDeleteParams, SkillDeleteResult,
-    SkillImportParams, SkillImportResult, SkillListParams, SkillListResult, SkillReadParams,
-    SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
-    ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsResult, ThreadEventsParams,
-    ThreadEventsResult, ThreadListParams, ThreadListResult, ThreadSubscribeParams,
-    ThreadSubscribeResult, ThreadUpdateParams, WorktreeCreateParams, WorktreeCreateResult,
-    WorktreeListParams, WorktreeListResult, desktop_only, shared,
+    AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
+    AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentConfigureParams,
+    AgentConfigureResult, AgentDeleteParams, AgentDeleteResult, AgentListResult, AgentProbeParams,
+    AgentProbeResult, AttachmentReadParams, AttachmentReadResult, AttachmentUploadParams,
+    AttachmentUploadResult, CheckpointCreateParams, CheckpointCreateResult, CheckpointDiffParams,
+    CheckpointDiffResult, CheckpointListParams, CheckpointListResult, CheckpointRestoreParams,
+    CheckpointRestoreResult, DevicesListResult, DevicesRevokeParams, HostSetNameParams,
+    HostSetNameResult, HostStatusResult, McpDeleteParams, McpDeleteResult, McpImportParams,
+    McpImportResult, McpListParams, McpListResult, McpProbeParams, McpProbeResult, McpToggleParams,
+    McpToggleResult, McpUpsertParams, McpUpsertResult, PairingCancelParams, PairingConfirmParams,
+    PairingConfirmResult, PairingStartParams, PairingStartResult, PairingViewResult,
+    ProjectAddParams, ProjectAddResult, ProjectListResult, ProjectRemoveParams, RelayClearResult,
+    RelayTestAndSaveParams, RelayTestAndSaveResult, RelayViewResult, RunAnswerQuestionParams,
+    RunInterruptParams, RunRespondApprovalParams, RunStartParams, RunStartResult,
+    SkillDeleteParams, SkillDeleteResult, SkillImportParams, SkillImportResult, SkillListParams,
+    SkillListResult, SkillReadParams, SkillReadResult, SkillToggleParams, SkillToggleResult,
+    SkillUpsertParams, SkillUpsertResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult, ThreadListParams,
+    ThreadListResult, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams,
+    WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
+    desktop_only, shared,
 };
 use pigcode_protocol::noise::{StaticKeypair, StaticPrivateKey};
 use pigcode_protocol::pairing::{DesktopPairPayload, TransportChannel};
 use pigcode_protocol::rpc::{RpcMessage, RpcRequest};
 use pigcode_protocol::{
-    AccountFamily, AccountFamilyState, AccountSignInPhase, AccountSignInStatusResult,
-    AcpProbeResult, AgentAccountSummary, AgentInstanceOption, ApprovalDecision, AttachmentId,
-    CheckpointId, CheckpointSummary, CommandId, DeviceId, DeviceRole, DeviceSummary, HostEvent,
-    HostId, HostSummary, McpProbeSummary, McpServerEntry, PROTOCOL_VERSION, PermissionMode,
-    ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId, SkillDetail, SkillRef,
-    SkillSummary, ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
+    AcpProbeResult, AgentAuthPhase, AgentAuthStatusResult, AgentInstanceOption, ApprovalDecision,
+    AttachmentId, CheckpointId, CheckpointSummary, CommandId, DeviceId, DeviceRole, DeviceSummary,
+    HostEvent, HostId, HostSummary, McpProbeSummary, McpServerEntry, PROTOCOL_VERSION,
+    PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId, SkillDetail,
+    SkillRef, SkillSummary, ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -103,7 +100,6 @@ pub struct HostHydrationPayload {
     pub project_git_info: HashMap<ProjectId, (bool, Option<String>)>,
     pub agents: Vec<AgentInstanceOption>,
     pub default_instance_id: Option<String>,
-    pub account_families: Vec<AccountFamilyState>,
     pub relay_view: Option<RelayViewResult>,
     pub pairing_view: Option<PairingViewResult>,
     pub devices: Vec<DeviceSummary>,
@@ -267,38 +263,22 @@ pub enum BridgeCommand {
         params: AgentProbeParams,
         is_draft: bool,
     },
-    AccountList {
+    AgentAuthStart {
         host_id: HostId,
-        family: Option<AccountFamily>,
+        instance_id: String,
     },
-    AccountSelect {
+    AgentAuthRespond {
         host_id: HostId,
-        family: AccountFamily,
-        account_id: Option<String>,
+        login_session_id: String,
+        code: String,
     },
-    AccountSignInStart {
-        host_id: HostId,
-        params: AccountSignInStartParams,
-    },
-    AccountSignInStatus {
+    AgentAuthCancel {
         host_id: HostId,
         login_session_id: String,
     },
-    AccountSignInCancel {
+    AgentAuthLogout {
         host_id: HostId,
-        login_session_id: String,
-    },
-    AccountUpsertApiGateway {
-        host_id: HostId,
-        params: Box<AccountUpsertApiGatewayParams>,
-    },
-    AccountRename {
-        host_id: HostId,
-        params: AccountRenameParams,
-    },
-    AccountDelete {
-        host_id: HostId,
-        account_id: String,
+        instance_id: String,
     },
     AcpRegistryList {
         host_id: HostId,
@@ -522,27 +502,22 @@ pub enum BridgeEvent {
         is_draft: bool,
         result: Result<AcpProbeResult, String>,
     },
-    AccountListLoaded {
+    AgentAuthUpdated {
         host_id: HostId,
-        result: Result<Vec<AccountFamilyState>, String>,
+        instance_id: Option<String>,
+        login_session_id: Option<String>,
+        from_respond: bool,
+        result: Result<Box<AgentAuthStatusResult>, String>,
     },
-    AccountFamilyUpdated {
-        host_id: HostId,
-        family_state: Box<AccountFamilyState>,
-        toast: Option<String>,
-    },
-    AccountSignInUpdated {
-        host_id: HostId,
-        result: Result<Box<AccountSignInStatusResult>, String>,
-    },
-    AccountSignInCancelled {
+    AgentAuthCancelled {
         host_id: HostId,
         login_session_id: String,
         cancelled: bool,
     },
-    AccountRenamed {
+    AgentAuthLoggedOut {
         host_id: HostId,
-        account: Box<AgentAccountSummary>,
+        instance_id: String,
+        result: Result<AgentAuthLogoutResult, String>,
     },
     AcpRegistryLoaded {
         host_id: HostId,
@@ -649,6 +624,23 @@ pub struct HostBridge {
 }
 
 impl HostBridge {
+    /// Creates an in-memory channel-backed `HostBridge` for deterministic state-machine unit tests
+    /// that inspect emitted [`BridgeCommand`]s without booting a real Host runtime.
+    #[cfg(test)]
+    #[must_use]
+    pub fn mock_channel() -> (Self, tokio_mpsc::UnboundedReceiver<BridgeCommand>) {
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (_event_tx, event_rx) = mpsc::channel();
+        (
+            Self {
+                cmd_tx,
+                event_rx,
+                worker: None,
+            },
+            cmd_rx,
+        )
+    }
+
     /// Boots the embedded production `HostRuntime` using resolved platform `profileDir` and
     /// current machine hostname.
     #[must_use]
@@ -1771,220 +1763,110 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 }),
             }
         }
-        BridgeCommand::AccountList { host_id, family } => {
-            let result: Result<Vec<AccountFamilyState>, String> = dispatch_typed(
-                ctx,
-                &host_id,
-                desktop_only::ACCOUNT_LIST,
-                Some(&AccountListParams { family }),
-            )
-            .await
-            .map(|r: AccountListResult| r.families);
-            ctx.emitter
-                .send(BridgeEvent::AccountListLoaded { host_id, result });
-        }
-        BridgeCommand::AccountSelect {
+        BridgeCommand::AgentAuthStart {
             host_id,
-            family,
-            account_id,
+            instance_id,
         } => {
-            let res: Result<AccountSelectResult, String> = dispatch_typed(
+            let res: Result<AgentAuthStatusResult, String> = dispatch_typed(
                 ctx,
                 &host_id,
-                desktop_only::ACCOUNT_SELECT,
-                Some(&AccountSelectParams {
-                    family,
-                    account_id: account_id.clone(),
+                desktop_only::AGENT_AUTH_START,
+                Some(&AgentAuthStartParams {
+                    instance_id: instance_id.clone(),
                 }),
-            )
-            .await;
-            match res {
-                Ok(selected) => {
-                    let active_label = selected
-                        .family_state
-                        .active_account_id
-                        .as_deref()
-                        .and_then(|aid| {
-                            selected
-                                .family_state
-                                .accounts
-                                .iter()
-                                .find(|a| a.id == aid)
-                                .map(|a| a.label.clone())
-                        })
-                        .unwrap_or_else(|| "系统默认".into());
-                    ctx.emitter.send(BridgeEvent::AccountFamilyUpdated {
-                        host_id: host_id.clone(),
-                        family_state: Box::new(selected.family_state),
-                        toast: Some(format!("已切换默认账号为「{active_label}」")),
-                    });
-                    spawn_agent_list_refresh(ctx, &host_id, false);
-                }
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("切换默认账号失败: {err}"))),
-            }
-        }
-        BridgeCommand::AccountSignInStart { host_id, params } => {
-            let res: Result<AccountSignInStatusResult, String> = dispatch_typed(
-                ctx,
-                &host_id,
-                desktop_only::ACCOUNT_SIGN_IN_START,
-                Some(&params),
             )
             .await;
             match res {
                 Ok(status) => {
                     let session_id = status.login_session_id.clone();
-                    let should_poll = matches!(
-                        status.phase,
-                        AccountSignInPhase::Starting | AccountSignInPhase::AwaitingBrowser
-                    );
-                    let succeeded = status.phase == AccountSignInPhase::Succeeded;
-                    ctx.emitter.send(BridgeEvent::AccountSignInUpdated {
+                    let should_poll = agent_auth_phase_needs_poll(status.phase);
+                    let succeeded = status.phase == AgentAuthPhase::Succeeded;
+                    ctx.emitter.send(BridgeEvent::AgentAuthUpdated {
                         host_id: host_id.clone(),
+                        instance_id: Some(instance_id),
+                        login_session_id: Some(session_id.clone()),
+                        from_respond: false,
                         result: Ok(Box::new(status)),
                     });
                     if succeeded {
-                        spawn_account_and_agent_refresh(ctx, &host_id);
-                    } else if should_poll && let Ok(target) = resolve_rpc_target(ctx, &host_id) {
-                        if let Some(prev) = ctx.oauth_poll_tasks.remove(&session_id) {
-                            prev.abort();
-                        }
-                        ctx.oauth_poll_tasks
-                            .retain(|_, handle| !handle.is_finished());
-                        let emitter = ctx.emitter.clone();
-                        let hid = host_id.clone();
-                        let sid = session_id.clone();
-                        let handle = tokio::spawn(async move {
-                            loop {
-                                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                                let poll_res = target
-                                    .call_typed::<_, AccountSignInStatusResult>(
-                                        desktop_only::ACCOUNT_SIGN_IN_STATUS,
-                                        Some(&AccountSignInStatusParams {
-                                            login_session_id: sid.clone(),
-                                        }),
-                                    )
-                                    .await;
-                                match poll_res {
-                                    Ok(st) => {
-                                        let terminal = !matches!(
-                                            st.phase,
-                                            AccountSignInPhase::Starting
-                                                | AccountSignInPhase::AwaitingBrowser
-                                        );
-                                        let ok_done = st.phase == AccountSignInPhase::Succeeded;
-                                        emitter.send(BridgeEvent::AccountSignInUpdated {
-                                            host_id: hid.clone(),
-                                            result: Ok(Box::new(st)),
-                                        });
-                                        if ok_done {
-                                            if let Ok(accts) = target
-                                                .call_typed::<_, AccountListResult>(
-                                                    desktop_only::ACCOUNT_LIST,
-                                                    Some(&AccountListParams { family: None }),
-                                                )
-                                                .await
-                                            {
-                                                emitter.send(BridgeEvent::AccountListLoaded {
-                                                    host_id: hid.clone(),
-                                                    result: Ok(accts.families),
-                                                });
-                                            }
-                                            if let Ok(agents) = target
-                                                .call_typed::<Value, AgentListResult>(
-                                                    desktop_only::AGENT_LIST,
-                                                    None,
-                                                )
-                                                .await
-                                            {
-                                                emitter.send(BridgeEvent::AgentsUpdated {
-                                                    host_id: hid.clone(),
-                                                    instances: agents.instances,
-                                                });
-                                            }
-                                        }
-                                        if terminal {
-                                            break;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        emitter.send(BridgeEvent::AccountSignInUpdated {
-                                            host_id: hid,
-                                            result: Err(err),
-                                        });
-                                        break;
-                                    }
-                                }
-                            }
-                        });
-                        ctx.oauth_poll_tasks.insert(session_id, handle);
+                        spawn_agent_list_refresh(ctx, &host_id, false);
+                    } else if should_poll {
+                        spawn_agent_auth_poll(ctx, &host_id, session_id);
                     }
                 }
-                Err(err) => ctx.emitter.send(BridgeEvent::AccountSignInUpdated {
+                Err(err) => ctx.emitter.send(BridgeEvent::AgentAuthUpdated {
                     host_id,
+                    instance_id: Some(instance_id),
+                    login_session_id: None,
+                    from_respond: false,
                     result: Err(err),
                 }),
             }
         }
-        BridgeCommand::AccountSignInStatus {
+        BridgeCommand::AgentAuthRespond {
             host_id,
             login_session_id,
+            code,
         } => {
-            let res: Result<AccountSignInStatusResult, String> = dispatch_typed(
+            let res: Result<AgentAuthStatusResult, String> = dispatch_typed(
                 ctx,
                 &host_id,
-                desktop_only::ACCOUNT_SIGN_IN_STATUS,
-                Some(&AccountSignInStatusParams {
+                desktop_only::AGENT_AUTH_RESPOND,
+                Some(&AgentAuthRespondParams {
                     login_session_id: login_session_id.clone(),
+                    code,
                 }),
             )
             .await;
             match res {
                 Ok(status) => {
-                    let terminal = !matches!(
-                        status.phase,
-                        AccountSignInPhase::Starting | AccountSignInPhase::AwaitingBrowser
-                    );
-                    let ok_done = status.phase == AccountSignInPhase::Succeeded;
-                    if terminal && let Some(handle) = ctx.oauth_poll_tasks.remove(&login_session_id)
-                    {
-                        handle.abort();
-                    }
-                    ctx.emitter.send(BridgeEvent::AccountSignInUpdated {
+                    let should_poll = agent_auth_phase_needs_poll(status.phase);
+                    let ok_done = status.phase == AgentAuthPhase::Succeeded;
+                    let inst_id = status.instance_id.clone();
+                    ctx.emitter.send(BridgeEvent::AgentAuthUpdated {
                         host_id: host_id.clone(),
+                        instance_id: Some(inst_id),
+                        login_session_id: Some(login_session_id.clone()),
+                        from_respond: true,
                         result: Ok(Box::new(status)),
                     });
                     if ok_done {
-                        spawn_account_and_agent_refresh(ctx, &host_id);
+                        if let Some(handle) = ctx.oauth_poll_tasks.remove(&login_session_id) {
+                            handle.abort();
+                        }
+                        spawn_agent_list_refresh(ctx, &host_id, false);
+                    } else if should_poll {
+                        spawn_agent_auth_poll(ctx, &host_id, login_session_id);
                     }
                 }
-                Err(err) => ctx.emitter.send(BridgeEvent::AccountSignInUpdated {
+                Err(err) => ctx.emitter.send(BridgeEvent::AgentAuthUpdated {
                     host_id,
+                    instance_id: None,
+                    login_session_id: Some(login_session_id),
+                    from_respond: true,
                     result: Err(err),
                 }),
             }
         }
-        BridgeCommand::AccountSignInCancel {
+        BridgeCommand::AgentAuthCancel {
             host_id,
             login_session_id,
         } => {
             if let Some(handle) = ctx.oauth_poll_tasks.remove(&login_session_id) {
                 handle.abort();
             }
-            let res: Result<AccountSignInCancelResult, String> = dispatch_typed(
+            let res: Result<AgentAuthCancelResult, String> = dispatch_typed(
                 ctx,
                 &host_id,
-                desktop_only::ACCOUNT_SIGN_IN_CANCEL,
-                Some(&AccountSignInCancelParams {
+                desktop_only::AGENT_AUTH_CANCEL,
+                Some(&AgentAuthCancelParams {
                     login_session_id: login_session_id.clone(),
                 }),
             )
             .await;
             match res {
                 Ok(cancelled) => {
-                    ctx.emitter.send(BridgeEvent::AccountSignInCancelled {
+                    ctx.emitter.send(BridgeEvent::AgentAuthCancelled {
                         host_id: host_id.clone(),
                         login_session_id,
                         cancelled: cancelled.cancelled,
@@ -1998,71 +1880,27 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                     .send(BridgeEvent::Error(format!("取消登录失败: {err}"))),
             }
         }
-        BridgeCommand::AccountUpsertApiGateway { host_id, params } => {
-            let res: Result<AccountUpsertApiGatewayResult, String> = dispatch_typed(
-                ctx,
-                &host_id,
-                desktop_only::ACCOUNT_UPSERT_API_GATEWAY,
-                Some(params.as_ref()),
-            )
-            .await;
-            match res {
-                Ok(saved) => {
-                    let label = saved.account.label.clone();
-                    ctx.emitter.send(BridgeEvent::AccountFamilyUpdated {
-                        host_id: host_id.clone(),
-                        family_state: Box::new(saved.family_state),
-                        toast: Some(format!("已保存 API 供应商「{label}」")),
-                    });
-                    spawn_agent_list_refresh(ctx, &host_id, false);
-                }
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("保存 API 供应商失败: {err}"))),
-            }
-        }
-        BridgeCommand::AccountRename { host_id, params } => {
-            let res: Result<AccountRenameResult, String> =
-                dispatch_typed(ctx, &host_id, desktop_only::ACCOUNT_RENAME, Some(&params)).await;
-            match res {
-                Ok(renamed) => {
-                    let label = renamed.account.label.clone();
-                    ctx.emitter.send(BridgeEvent::AccountRenamed {
-                        host_id: host_id.clone(),
-                        account: Box::new(renamed.account),
-                    });
-                    ctx.emitter
-                        .send(BridgeEvent::Toast(format!("已重命名为「{label}」")));
-                    spawn_account_and_agent_refresh(ctx, &host_id);
-                }
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("重命名账号失败: {err}"))),
-            }
-        }
-        BridgeCommand::AccountDelete {
+        BridgeCommand::AgentAuthLogout {
             host_id,
-            account_id,
+            instance_id,
         } => {
-            let res: Result<AccountDeleteResult, String> = dispatch_typed(
+            let res: Result<AgentAuthLogoutResult, String> = dispatch_typed(
                 ctx,
                 &host_id,
-                desktop_only::ACCOUNT_DELETE,
-                Some(&AccountDeleteParams { account_id }),
+                desktop_only::AGENT_AUTH_LOGOUT,
+                Some(&AgentAuthLogoutParams {
+                    instance_id: instance_id.clone(),
+                }),
             )
             .await;
-            match res {
-                Ok(deleted) => {
-                    ctx.emitter.send(BridgeEvent::AccountFamilyUpdated {
-                        host_id: host_id.clone(),
-                        family_state: Box::new(deleted.family_state),
-                        toast: Some("已删除账号".into()),
-                    });
-                    spawn_agent_list_refresh(ctx, &host_id, false);
-                }
-                Err(err) => ctx
-                    .emitter
-                    .send(BridgeEvent::Error(format!("删除账号失败: {err}"))),
+            let ok = res.is_ok();
+            ctx.emitter.send(BridgeEvent::AgentAuthLoggedOut {
+                host_id: host_id.clone(),
+                instance_id,
+                result: res,
+            });
+            if ok {
+                spawn_agent_list_refresh(ctx, &host_id, false);
             }
         }
         BridgeCommand::AcpRegistryList {
@@ -3121,14 +2959,6 @@ async fn hydrate_local_host(
                 instances: Vec::new(),
                 default_instance_id: None,
             });
-    let account_families = local_call::<_, AccountListResult>(
-        rpc,
-        desktop_only::ACCOUNT_LIST,
-        Some(&AccountListParams { family: None }),
-    )
-    .await
-    .map(|r| r.families)
-    .unwrap_or_default();
     let relay_view = local_call::<Value, RelayViewResult>(rpc, desktop_only::RELAY_VIEW, None)
         .await
         .ok();
@@ -3198,7 +3028,6 @@ async fn hydrate_local_host(
         project_git_info,
         agents: draft.instances,
         default_instance_id: draft.default_instance_id,
-        account_families,
         relay_view,
         pairing_view,
         devices,
@@ -3234,14 +3063,6 @@ async fn hydrate_remote_host(session: &RemoteRpcSession) -> Result<HostHydration
             instances: Vec::new(),
             default_instance_id: None,
         });
-    let account_families = session
-        .call_typed::<_, AccountListResult>(
-            desktop_only::ACCOUNT_LIST,
-            Some(&AccountListParams { family: None }),
-        )
-        .await
-        .map(|r| r.families)
-        .unwrap_or_default();
     let relay_view = session
         .call_typed::<Value, RelayViewResult>(desktop_only::RELAY_VIEW, None)
         .await
@@ -3312,7 +3133,6 @@ async fn hydrate_remote_host(session: &RemoteRpcSession) -> Result<HostHydration
         project_git_info,
         agents: draft.instances,
         default_instance_id: draft.default_instance_id,
-        account_families,
         relay_view,
         pairing_view,
         devices,
@@ -3350,37 +3170,80 @@ fn spawn_agent_list_refresh(ctx: &BridgeContext, host_id: &HostId, notify_toast:
     }
 }
 
-fn spawn_account_and_agent_refresh(ctx: &BridgeContext, host_id: &HostId) {
-    if let Ok(target) = resolve_rpc_target(ctx, host_id) {
-        let emitter = ctx.emitter.clone();
-        let hid = host_id.clone();
-        let gen_counter = Arc::clone(&ctx.agent_list_gen);
-        let my_gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        drop(tokio::spawn(async move {
-            if let Ok(accts) = target
-                .call_typed::<_, AccountListResult>(
-                    desktop_only::ACCOUNT_LIST,
-                    Some(&AccountListParams { family: None }),
-                )
-                .await
-            {
-                emitter.send(BridgeEvent::AccountListLoaded {
-                    host_id: hid.clone(),
-                    result: Ok(accts.families),
-                });
-            }
-            if let Ok(list) = target
-                .call_typed::<Value, AgentListResult>(desktop_only::AGENT_LIST, None)
-                .await
-                && gen_counter.load(Ordering::SeqCst) == my_gen
-            {
-                emitter.send(BridgeEvent::AgentsUpdated {
-                    host_id: hid,
-                    instances: list.instances,
-                });
-            }
-        }));
+const fn agent_auth_phase_needs_poll(phase: AgentAuthPhase) -> bool {
+    matches!(
+        phase,
+        AgentAuthPhase::Starting | AgentAuthPhase::AwaitingBrowser | AgentAuthPhase::Verifying
+    )
+}
+
+fn spawn_agent_auth_poll(ctx: &mut BridgeContext, host_id: &HostId, session_id: String) {
+    let Ok(target) = resolve_rpc_target(ctx, host_id) else {
+        return;
+    };
+    if let Some(prev) = ctx.oauth_poll_tasks.remove(&session_id) {
+        prev.abort();
     }
+    ctx.oauth_poll_tasks
+        .retain(|_, handle| !handle.is_finished());
+    let emitter = ctx.emitter.clone();
+    let hid = host_id.clone();
+    let sid = session_id.clone();
+    let gen_counter = Arc::clone(&ctx.agent_list_gen);
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            let poll_res = target
+                .call_typed::<_, AgentAuthStatusResult>(
+                    desktop_only::AGENT_AUTH_STATUS,
+                    Some(&AgentAuthStatusParams {
+                        login_session_id: sid.clone(),
+                    }),
+                )
+                .await;
+            match poll_res {
+                Ok(st) => {
+                    let keep_polling = agent_auth_phase_needs_poll(st.phase);
+                    let ok_done = st.phase == AgentAuthPhase::Succeeded;
+                    let inst_id = st.instance_id.clone();
+                    emitter.send(BridgeEvent::AgentAuthUpdated {
+                        host_id: hid.clone(),
+                        instance_id: Some(inst_id),
+                        login_session_id: Some(sid.clone()),
+                        from_respond: false,
+                        result: Ok(Box::new(st)),
+                    });
+                    if ok_done {
+                        let my_gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        if let Ok(agents) = target
+                            .call_typed::<Value, AgentListResult>(desktop_only::AGENT_LIST, None)
+                            .await
+                            && gen_counter.load(Ordering::SeqCst) == my_gen
+                        {
+                            emitter.send(BridgeEvent::AgentsUpdated {
+                                host_id: hid.clone(),
+                                instances: agents.instances,
+                            });
+                        }
+                    }
+                    if !keep_polling {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    emitter.send(BridgeEvent::AgentAuthUpdated {
+                        host_id: hid,
+                        instance_id: None,
+                        login_session_id: Some(sid),
+                        from_respond: false,
+                        result: Err(err),
+                    });
+                    break;
+                }
+            }
+        }
+    });
+    ctx.oauth_poll_tasks.insert(session_id, handle);
 }
 
 /// Validates that `raw` is a strict `https://` URL safe to pass directly to OS URL openers

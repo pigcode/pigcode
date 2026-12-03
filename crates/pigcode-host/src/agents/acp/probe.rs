@@ -63,6 +63,8 @@ pub struct AcpProbeCommand {
     pub cwd: Option<PathBuf>,
     /// Child-process-only environment variables (including unsealed secret env entries).
     pub env: BTreeMap<String, String>,
+    /// Ambient host environment variable names stripped from the probe subprocess before `env`.
+    pub env_remove: Vec<String>,
     /// Optional augmented `PATH` overriding the process `PATH`.
     pub effective_path: Option<OsString>,
     /// Optional Host `profileDir` for registering the probe subprocess in `agent-processes.json`.
@@ -84,6 +86,7 @@ impl AcpProbeCommand {
             args: resolved.args,
             cwd,
             env: resolved.env,
+            env_remove: resolved.env_remove,
             effective_path: resolved.effective_path,
             profile_dir: config.profile_dir.clone(),
             timeout,
@@ -163,6 +166,9 @@ pub async fn probe_acp_command(spec: &AcpProbeCommand) -> AcpProbeResult {
         .kill_on_drop(true);
     configure_isolated_command(&mut cmd);
     cmd.env("PATH", &search_path);
+    for k in &spec.env_remove {
+        cmd.env_remove(k);
+    }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
@@ -844,6 +850,7 @@ for raw in sys.stdin:
             args: vec![script.to_string_lossy().into_owned()],
             cwd: Some(dir.path().to_path_buf()),
             env: BTreeMap::from([("PROBE_MODE".to_owned(), "ok".to_owned())]),
+            env_remove: Vec::new(),
             effective_path: None,
             profile_dir: Some(profile_dir.clone()),
             timeout: Some(Duration::from_secs(5)),
@@ -908,6 +915,7 @@ for raw in sys.stdin:
                     gc_pid_file.to_string_lossy().into_owned(),
                 ),
             ]),
+            env_remove: Vec::new(),
             effective_path: None,
             profile_dir: Some(profile_dir.clone()),
             timeout: Some(Duration::from_millis(600)),
@@ -958,6 +966,7 @@ for raw in sys.stdin:
             args: vec![script.to_string_lossy().into_owned()],
             cwd: Some(dir.path().to_path_buf()),
             env: BTreeMap::from([("PROBE_MODE".to_owned(), "crash_stderr".to_owned())]),
+            env_remove: Vec::new(),
             effective_path: None,
             profile_dir: None,
             timeout: Some(Duration::from_secs(5)),
@@ -996,6 +1005,7 @@ for raw in sys.stdin:
             args: vec![script.to_string_lossy().into_owned()],
             cwd: Some(dir.path().to_path_buf()),
             env: BTreeMap::from([("PROBE_MODE".to_owned(), "rpc_error".to_owned())]),
+            env_remove: Vec::new(),
             effective_path: None,
             profile_dir: None,
             timeout: Some(Duration::from_secs(5)),

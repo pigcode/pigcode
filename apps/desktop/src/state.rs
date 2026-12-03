@@ -19,15 +19,13 @@ use pigcode_client::ClientStore;
 use pigcode_host::{HostConfig, HostRuntime};
 use pigcode_protocol::methods::{PairingStartResult, PairingViewResult, RelayViewResult};
 use pigcode_protocol::{
-    AccountAuthState, AccountFamily, AccountFamilyState, AccountSignInStatusResult,
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
-    AcpRegistryEntry, AgentAccountBinding, AgentAccountKind, AgentAccountSummary,
-    AgentConfigSummary, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, DeviceSummary,
-    HostEvent, HostId, HostSummary, McpDiscoveredFile, McpProbeSummary, McpServerEntry,
-    McpServerScope, McpServerSource, McpToolSummary, McpTransport, ModelEffortOption,
-    PROTOCOL_VERSION, PermissionMode, ProjectId, ProjectSummary, SkillRef, SkillScope, SkillSource,
-    SkillSummary, SystemDefaultAccountSummary, ThreadId, ThreadStatus, ThreadSummary, WorktreeId,
-    WorktreeStatus, WorktreeSummary,
+    AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
+    AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, DeviceSummary, HostEvent, HostId,
+    HostSummary, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
+    McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, PROTOCOL_VERSION,
+    PermissionMode, ProjectId, ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary,
+    ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
 };
 use rune::{Anim, Curve, Easing, Image, ImageCache, Ime, Live, PointerPress, Spring, TextEdit, Tx};
 use rune_kit::ImageZoom;
@@ -165,7 +163,6 @@ pub enum SettingsSection {
     Appearance,
     Mobile,
     RemoteHosts,
-    Accounts,
     #[default]
     Agents,
     Mcp,
@@ -181,7 +178,6 @@ impl SettingsSection {
             Self::Appearance => "外观",
             Self::Mobile => "手机端",
             Self::RemoteHosts => "远程主机",
-            Self::Accounts => "账号",
             Self::Agents => "Agent",
             Self::Mcp => "MCP",
             Self::Skills => "Skills",
@@ -971,7 +967,7 @@ pub(crate) fn sample_effort_options(levels: &[&str]) -> Vec<ModelEffortOption> {
         .collect()
 }
 
-/// Concrete Agent instance item inside Settings -> Agent (RFC 06).
+/// Concrete Agent instance item inside Settings -> Agent (T3 Code per-instance model).
 #[derive(Debug, Clone)]
 pub struct AgentConfigItem {
     pub id: String,
@@ -982,7 +978,10 @@ pub struct AgentConfigItem {
     pub origin: Option<AgentInstanceOrigin>,
     pub version: Option<String>,
     pub status_message: Option<String>,
+    pub auth_state: Option<AgentAuthState>,
     pub auth_summary: Option<String>,
+    pub can_sign_in: bool,
+    pub can_sign_out: bool,
     pub accent_color: Option<String>,
     pub preset_id: Option<String>,
     pub registry_id: Option<String>,
@@ -990,13 +989,14 @@ pub struct AgentConfigItem {
     pub custom_models: Vec<String>,
     pub hidden_models: Vec<String>,
     pub customized: bool,
-    pub account_family: Option<AccountFamily>,
-    pub account_binding: AgentAccountBinding,
     pub resolved_binary_path: Option<String>,
     pub has_api_key: bool,
     pub install_hint: Option<String>,
     pub binary_path: String,
     pub config_dir: String,
+    pub shadow_home: Option<String>,
+    pub gcp_project: Option<String>,
+    pub gcp_location: Option<String>,
     pub default_model_id: Option<String>,
     pub models: Vec<AgentModelItem>,
     pub config_summary: Option<AgentConfigSummary>,
@@ -1096,25 +1096,19 @@ impl MultiInstanceProvider {
     }
 
     #[must_use]
-    pub const fn account_family(self) -> Option<AccountFamily> {
-        match self {
-            Self::Claude => Some(AccountFamily::Claude),
-            Self::Codex => Some(AccountFamily::Codex),
-            Self::Antigravity | Self::OpenCode => None,
-        }
-    }
-
-    #[must_use]
     pub const fn config_dir_hint(self) -> (&'static str, &'static str) {
         match self {
             Self::Claude => (
                 "CLAUDE_CONFIG_DIR",
-                "可选：独立 CLAUDE_CONFIG_DIR（留空跟随账号池配置）",
+                "可选：独立 CLAUDE_CONFIG_DIR（留空则使用本机默认目录）",
             ),
-            Self::Codex => ("CODEX_HOME", "可选：独立 CODEX_HOME（留空跟随账号池配置）"),
+            Self::Codex => (
+                "CODEX_HOME",
+                "可选：独立 CODEX_HOME（留空则使用本机默认目录）",
+            ),
             Self::OpenCode => (
                 "OPENCODE_CONFIG_DIR",
-                "可选：独立 OPENCODE_CONFIG_DIR（隔离模型与提供商配置）",
+                "可选：独立 OPENCODE_CONFIG_DIR（隔离模型与服务配置）",
             ),
             Self::Antigravity => (
                 "--gemini-dir",
@@ -1163,87 +1157,199 @@ impl MultiInstanceProvider {
     }
 }
 
-/// Inline `cc-switch`-inspired API Gateway editor draft inside an Account Pool view.
-pub struct ApiGatewayDraft {
-    pub open: bool,
-    pub family: AccountFamily,
-    pub editing_account_id: Option<String>,
-    pub has_existing_api_key: bool,
-    pub provider_preset: String,
-    pub label_edit: TextEdit,
-    pub base_url_edit: TextEdit,
-    pub api_key_edit: TextEdit,
-    pub auth_env_var_edit: TextEdit,
-    pub sonnet_model_edit: TextEdit,
-    pub opus_model_edit: TextEdit,
-    pub haiku_model_edit: TextEdit,
-    pub advanced_models_open: bool,
-    pub error: Option<String>,
+/// Antigravity per-instance authentication method (maps directly to `authMethodId`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AntigravityAuthMode {
+    #[default]
+    OAuthPersonal,
+    GeminiApiKey,
+    AgentPlatform,
 }
 
-impl Default for ApiGatewayDraft {
-    fn default() -> Self {
-        Self {
-            open: false,
-            family: AccountFamily::Claude,
-            editing_account_id: None,
-            has_existing_api_key: false,
-            provider_preset: "glm".into(),
-            label_edit: TextEdit::new(""),
-            base_url_edit: TextEdit::new(""),
-            api_key_edit: TextEdit::new(""),
-            auth_env_var_edit: TextEdit::new("ANTHROPIC_AUTH_TOKEN"),
-            sonnet_model_edit: TextEdit::new(""),
-            opus_model_edit: TextEdit::new(""),
-            haiku_model_edit: TextEdit::new(""),
-            advanced_models_open: false,
-            error: None,
+impl AntigravityAuthMode {
+    #[must_use]
+    pub const fn auth_method_id(self) -> &'static str {
+        match self {
+            Self::OAuthPersonal => "oauth-personal",
+            Self::GeminiApiKey => "gemini-api-key",
+            Self::AgentPlatform => "agent-platform",
+        }
+    }
+
+    #[must_use]
+    pub fn from_method_id(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).unwrap_or_default() {
+            "gemini-api-key" => Self::GeminiApiKey,
+            "agent-platform" => Self::AgentPlatform,
+            _ => Self::OAuthPersonal,
         }
     }
 }
 
-/// Inline rename state for an existing account row in an Account Pool.
-pub struct RenameAccountDraft {
-    pub account_id: String,
-    pub label_edit: TextEdit,
+/// Claude Code per-instance authentication mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClaudeAuthMode {
+    #[default]
+    OAuth,
+    ApiKeyGateway,
 }
 
-/// UI state for the Claude & Codex AI Provider Account Pools (RFC 06 §4.2).
-pub struct AccountPoolUiState {
-    pub families: BTreeMap<AccountFamily, AccountFamilyState>,
-    pub loading: bool,
+/// Codex per-instance authentication mode in detail view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodexAuthMode {
+    #[default]
+    ChatGpt,
+    ApiKeyGateway,
+}
+
+/// Codex per-instance authentication & isolation mode in `+ 添加 Agent -> 新建多开实例`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodexCreateAuthMode {
+    #[default]
+    ChatGptShared,
+    ChatGptIsolated,
+    ApiKeyGateway,
+}
+
+/// Curated Claude API Key / Gateway quick presets `(id, label, default_base_url, secret_env_key)`.
+pub const CLAUDE_GATEWAY_PRESETS: &[(&str, &str, &str, &str)] = &[
+    ("anthropic", "Anthropic", "", "ANTHROPIC_API_KEY"),
+    (
+        "openrouter",
+        "OpenRouter",
+        "https://openrouter.ai/api",
+        "ANTHROPIC_AUTH_TOKEN",
+    ),
+    (
+        "deepseek",
+        "DeepSeek",
+        "https://api.deepseek.com/anthropic",
+        "ANTHROPIC_AUTH_TOKEN",
+    ),
+    (
+        "glm",
+        "智谱",
+        "https://open.bigmodel.cn/api/anthropic",
+        "ANTHROPIC_AUTH_TOKEN",
+    ),
+    (
+        "minimax",
+        "MiniMax",
+        "https://api.minimaxi.com/anthropic",
+        "ANTHROPIC_AUTH_TOKEN",
+    ),
+    (
+        "kimi",
+        "Kimi",
+        "https://api.moonshot.cn/anthropic",
+        "ANTHROPIC_AUTH_TOKEN",
+    ),
+    ("custom", "自定义", "", "ANTHROPIC_AUTH_TOKEN"),
+];
+
+/// Infers the matching Claude gateway preset ID from a saved `ANTHROPIC_BASE_URL` and secret keys.
+#[must_use]
+pub fn detect_claude_gateway_preset(base_url: &str, secret_keys: &[String]) -> &'static str {
+    let url = base_url.trim().to_ascii_lowercase();
+    if url.is_empty() {
+        if secret_keys
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case("ANTHROPIC_API_KEY"))
+        {
+            return "anthropic";
+        }
+        return "custom";
+    }
+    if url.contains("openrouter.ai") {
+        "openrouter"
+    } else if url.contains("deepseek.com") {
+        "deepseek"
+    } else if url.contains("bigmodel.cn") || url.contains("zhipu") {
+        "glm"
+    } else if url.contains("minimaxi.com") || url.contains("minimax") {
+        "minimax"
+    } else if url.contains("moonshot.cn") || url.contains("kimi") {
+        "kimi"
+    } else {
+        "custom"
+    }
+}
+
+/// Active per-instance interactive sign-in flow state (`agent.authStart` -> `authRespond` / polling).
+pub struct AgentAuthFlowUiState {
+    pub instance_id: String,
+    pub login_session_id: String,
+    pub phase: AgentAuthPhase,
+    pub auth_url: Option<String>,
+    pub user_code: Option<String>,
+    pub message: Option<String>,
+    pub code_input: TextEdit,
+    pub submitting: bool,
+    /// Set when the user cancels while `agent.authStart` is still in-flight (`login_session_id`
+    /// empty) so the returning session is immediately cancelled on the Host and never resurrects.
+    pub cancel_requested: bool,
     pub error: Option<String>,
-    pub active_login: Option<AccountSignInStatusResult>,
-    pub api_gateway_draft: ApiGatewayDraft,
-    pub rename_draft: Option<RenameAccountDraft>,
-    /// Non-panicking scratch target for queued IME/focus callbacks if `rename_draft` is closed mid-edit.
-    pub rename_scratch_edit: TextEdit,
-    pub pending_delete_account_id: Option<String>,
 }
 
-impl Default for AccountPoolUiState {
-    fn default() -> Self {
+impl AgentAuthFlowUiState {
+    #[must_use]
+    pub fn starting(instance_id: impl Into<String>) -> Self {
         Self {
-            families: BTreeMap::new(),
-            loading: false,
+            instance_id: instance_id.into(),
+            login_session_id: String::new(),
+            phase: AgentAuthPhase::Starting,
+            auth_url: None,
+            user_code: None,
+            message: None,
+            code_input: TextEdit::new(""),
+            submitting: false,
+            cancel_requested: false,
             error: None,
-            active_login: None,
-            api_gateway_draft: ApiGatewayDraft::default(),
-            rename_draft: None,
-            rename_scratch_edit: TextEdit::new(""),
-            pending_delete_account_id: None,
+        }
+    }
+
+    pub fn apply_status(&mut self, status: &AgentAuthStatusResult) {
+        self.instance_id.clone_from(&status.instance_id);
+        if !status.login_session_id.is_empty() {
+            self.login_session_id.clone_from(&status.login_session_id);
+        }
+        self.phase = status.phase;
+        if status.auth_url.is_some() {
+            self.auth_url.clone_from(&status.auth_url);
+        }
+        if status.user_code.is_some() {
+            self.user_code.clone_from(&status.user_code);
+        }
+        self.message.clone_from(&status.message);
+        if !matches!(status.phase, AgentAuthPhase::Verifying) {
+            self.submitting = false;
+        }
+        if status.phase == AgentAuthPhase::Failed {
+            self.error = status.message.clone().or_else(|| Some("登录失败".into()));
+        } else {
+            self.error = None;
         }
     }
 }
 
-/// Inline editable detail draft for the currently selected Agent instance (launch, env & naming).
+/// Inline editable detail draft for the currently selected Agent instance (auth, launch, env & naming).
 pub struct AgentDetailDraft {
     pub instance_id: String,
     pub display_name_edit: TextEdit,
     pub command_edit: TextEdit,
     pub args_edit: TextEdit,
     pub config_dir_edit: TextEdit,
+    pub shadow_home_edit: TextEdit,
     pub auth_method_edit: TextEdit,
+    pub antigravity_auth_mode: AntigravityAuthMode,
+    pub claude_auth_mode: ClaudeAuthMode,
+    pub codex_auth_mode: CodexAuthMode,
+    pub claude_gateway_preset: String,
+    pub auth_base_url_edit: TextEdit,
+    pub auth_api_key_edit: TextEdit,
+    pub gcp_project_edit: TextEdit,
+    pub gcp_location_edit: TextEdit,
+    pub auth_error: Option<String>,
     pub live_only: bool,
     pub env_rows: Vec<SecretKvRow>,
     pub original_secret_env_keys: Vec<String>,
@@ -1262,7 +1368,17 @@ impl Default for AgentDetailDraft {
             command_edit: TextEdit::new(""),
             args_edit: TextEdit::new(""),
             config_dir_edit: TextEdit::new(""),
+            shadow_home_edit: TextEdit::new(""),
             auth_method_edit: TextEdit::new(""),
+            antigravity_auth_mode: AntigravityAuthMode::OAuthPersonal,
+            claude_auth_mode: ClaudeAuthMode::OAuth,
+            codex_auth_mode: CodexAuthMode::ChatGpt,
+            claude_gateway_preset: "anthropic".into(),
+            auth_base_url_edit: TextEdit::new(""),
+            auth_api_key_edit: TextEdit::new(""),
+            gcp_project_edit: TextEdit::new(""),
+            gcp_location_edit: TextEdit::new(""),
+            auth_error: None,
             live_only: false,
             env_rows: Vec::new(),
             original_secret_env_keys: Vec::new(),
@@ -1280,14 +1396,21 @@ pub struct NewInstanceDraft {
     pub provider: MultiInstanceProvider,
     pub display_name_edit: TextEdit,
     pub instance_id_edit: TextEdit,
-    pub account_binding: AgentAccountBinding,
-    pub account_menu_open: bool,
+    pub antigravity_auth_mode: AntigravityAuthMode,
+    pub claude_auth_mode: ClaudeAuthMode,
+    pub codex_auth_mode: CodexCreateAuthMode,
+    pub claude_gateway_preset: String,
+    pub auth_base_url_edit: TextEdit,
+    pub auth_api_key_edit: TextEdit,
+    pub gcp_project_edit: TextEdit,
+    pub gcp_location_edit: TextEdit,
     pub accent_color: Option<String>,
     pub binary_path_edit: TextEdit,
     pub config_dir_edit: TextEdit,
     pub args_edit: TextEdit,
     pub env_rows: Vec<SecretKvRow>,
     pub next_env_id: u64,
+    pub advanced_open: bool,
     pub error: Option<String>,
 }
 
@@ -1299,6 +1422,24 @@ impl NewInstanceDraft {
             ..Self::default()
         }
     }
+
+    #[must_use]
+    pub const fn supports_immediate_oauth(&self) -> bool {
+        match self.provider {
+            MultiInstanceProvider::Claude => matches!(self.claude_auth_mode, ClaudeAuthMode::OAuth),
+            MultiInstanceProvider::Antigravity => {
+                matches!(
+                    self.antigravity_auth_mode,
+                    AntigravityAuthMode::OAuthPersonal
+                )
+            }
+            MultiInstanceProvider::Codex => matches!(
+                self.codex_auth_mode,
+                CodexCreateAuthMode::ChatGptShared | CodexCreateAuthMode::ChatGptIsolated
+            ),
+            MultiInstanceProvider::OpenCode => false,
+        }
+    }
 }
 
 impl Default for NewInstanceDraft {
@@ -1307,14 +1448,21 @@ impl Default for NewInstanceDraft {
             provider: MultiInstanceProvider::Claude,
             display_name_edit: TextEdit::new(""),
             instance_id_edit: TextEdit::new(""),
-            account_binding: AgentAccountBinding::FollowActive {},
-            account_menu_open: false,
+            antigravity_auth_mode: AntigravityAuthMode::OAuthPersonal,
+            claude_auth_mode: ClaudeAuthMode::OAuth,
+            codex_auth_mode: CodexCreateAuthMode::ChatGptShared,
+            claude_gateway_preset: "anthropic".into(),
+            auth_base_url_edit: TextEdit::new(""),
+            auth_api_key_edit: TextEdit::new(""),
+            gcp_project_edit: TextEdit::new(""),
+            gcp_location_edit: TextEdit::new(""),
             accent_color: None,
             binary_path_edit: TextEdit::new(""),
             config_dir_edit: TextEdit::new(""),
             args_edit: TextEdit::new(""),
             env_rows: vec![SecretKvRow::new(1, "", "", false, false)],
             next_env_id: 2,
+            advanced_open: false,
             error: None,
         }
     }
@@ -1617,11 +1765,16 @@ pub struct SettingsState {
     pub search_edit: TextEdit,
     pub active_host_id: String,
     pub selected_agent_idx: usize,
-    pub selected_account_family: AccountFamily,
     pub agent_pane_selection: AgentPaneSelection,
-    pub account_pool: AccountPoolUiState,
+    pub agent_auth_flow: Option<AgentAuthFlowUiState>,
+    /// Non-panicking scratch target for queued IME/focus callbacks if `agent_auth_flow` closes mid-edit.
+    pub agent_auth_scratch_edit: TextEdit,
+    pub agent_auth_busy_id: Option<String>,
+    /// Instance IDs whose `agent.authStart` was cancelled before `login_session_id` returned (covers
+    /// even the case where the user also dismissed the cancelled panel before `authStart` resolved).
+    pub pending_cancel_auth_instances: HashSet<String>,
+    pub pending_auto_auth_instance_id: Option<String>,
     pub agent_detail: AgentDetailDraft,
-    pub agent_binding_menu_open: bool,
     pub add_agent_tab: AddAgentTab,
     pub new_instance_draft: NewInstanceDraft,
     pub pending_select_agent_id: Option<String>,
@@ -2065,101 +2218,6 @@ impl SettingsState {
             },
         ];
 
-        let mut sample_account_families = BTreeMap::new();
-        sample_account_families.insert(
-            AccountFamily::Claude,
-            AccountFamilyState {
-                family: AccountFamily::Claude,
-                active_account_id: None,
-                system_default: SystemDefaultAccountSummary {
-                    family: AccountFamily::Claude,
-                    available: true,
-                    auth_state: AccountAuthState::Authenticated,
-                    email: Some("dev@pigcode.dev".into()),
-                    plan: Some("Max".into()),
-                    detail: Some("沿用本机 ~/.claude 登录态".into()),
-                    config_dir_hint: Some("~/.claude".into()),
-                },
-                accounts: vec![
-                    AgentAccountSummary {
-                        id: "acct_claude_work".into(),
-                        family: AccountFamily::Claude,
-                        kind: AgentAccountKind::IsolatedOauth,
-                        label: "公司账号".into(),
-                        auth_state: AccountAuthState::Authenticated,
-                        email: Some("work@acme.io".into()),
-                        plan: Some("Team".into()),
-                        provider_preset: None,
-                        base_url: None,
-                        auth_env_var: None,
-                        has_api_key: false,
-                        model_overrides: BTreeMap::new(),
-                        detail: Some("独立隔离配置目录".into()),
-                        created_at_ms: 1_764_700_000_000,
-                        updated_at_ms: Some(1_764_740_000_000),
-                    },
-                    AgentAccountSummary {
-                        id: "acct_claude_glm".into(),
-                        family: AccountFamily::Claude,
-                        kind: AgentAccountKind::ApiGateway,
-                        label: "GLM-5.2".into(),
-                        auth_state: AccountAuthState::Configured,
-                        email: None,
-                        plan: None,
-                        provider_preset: Some("glm".into()),
-                        base_url: Some("https://open.bigmodel.cn/api/anthropic".into()),
-                        auth_env_var: Some("ANTHROPIC_AUTH_TOKEN".into()),
-                        has_api_key: true,
-                        model_overrides: BTreeMap::from([
-                            ("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), "glm-5".into()),
-                            ("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), "glm-5".into()),
-                            ("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), "glm-4.5-air".into()),
-                        ]),
-                        detail: Some("GLM Coding Plan 兼容端点".into()),
-                        created_at_ms: 1_764_710_000_000,
-                        updated_at_ms: Some(1_764_750_000_000),
-                    },
-                ],
-            },
-        );
-        sample_account_families.insert(
-            AccountFamily::Codex,
-            AccountFamilyState {
-                family: AccountFamily::Codex,
-                active_account_id: None,
-                system_default: SystemDefaultAccountSummary {
-                    family: AccountFamily::Codex,
-                    available: true,
-                    auth_state: AccountAuthState::Authenticated,
-                    email: Some("dev@pigcode.dev".into()),
-                    plan: Some("Plus".into()),
-                    detail: Some("沿用本机 ~/.codex 登录态".into()),
-                    config_dir_hint: Some("~/.codex".into()),
-                },
-                accounts: vec![AgentAccountSummary {
-                    id: "acct_codex_openai".into(),
-                    family: AccountFamily::Codex,
-                    kind: AgentAccountKind::ApiGateway,
-                    label: "OpenAI API Key".into(),
-                    auth_state: AccountAuthState::Configured,
-                    email: None,
-                    plan: None,
-                    provider_preset: Some("openai".into()),
-                    base_url: Some("https://api.openai.com/v1".into()),
-                    auth_env_var: Some("OPENAI_API_KEY".into()),
-                    has_api_key: true,
-                    model_overrides: BTreeMap::new(),
-                    detail: Some("独立 API Key 计费".into()),
-                    created_at_ms: 1_764_720_000_000,
-                    updated_at_ms: Some(1_764_750_000_000),
-                }],
-            },
-        );
-        let sample_account_pool = AccountPoolUiState {
-            families: sample_account_families,
-            ..AccountPoolUiState::default()
-        };
-
         let sample_agents = vec![
             AgentConfigItem {
                 id: "claude".into(),
@@ -2170,7 +2228,10 @@ impl SettingsState {
                 origin: Some(AgentInstanceOrigin::BuiltinDefault),
                 version: Some("2.1.76".into()),
                 status_message: Some("就绪".into()),
-                auth_summary: Some("系统默认 · dev@pigcode.dev (Max)".into()),
+                auth_state: Some(AgentAuthState::Authenticated),
+                auth_summary: Some("已登录 · dev@pigcode.dev (Max)".into()),
+                can_sign_in: true,
+                can_sign_out: false,
                 accent_color: None,
                 preset_id: None,
                 registry_id: None,
@@ -2178,13 +2239,14 @@ impl SettingsState {
                 custom_models: Vec::new(),
                 hidden_models: Vec::new(),
                 customized: false,
-                account_family: Some(AccountFamily::Claude),
-                account_binding: AgentAccountBinding::FollowActive {},
                 resolved_binary_path: Some("/usr/local/bin/claude".into()),
                 has_api_key: false,
                 install_hint: None,
                 binary_path: String::new(),
-                config_dir: "~/.claude".into(),
+                config_dir: String::new(),
+                shadow_home: None,
+                gcp_project: None,
+                gcp_location: None,
                 default_model_id: Some("claude-sonnet-4-5".into()),
                 models: vec![
                     AgentModelItem {
@@ -2222,6 +2284,9 @@ impl SettingsState {
                     command: None,
                     args: Vec::new(),
                     config_dir: None,
+                    shadow_home: None,
+                    gcp_project: None,
+                    gcp_location: None,
                     env: BTreeMap::new(),
                     secret_env_keys: Vec::new(),
                     has_api_key: false,
@@ -2239,7 +2304,10 @@ impl SettingsState {
                 origin: Some(AgentInstanceOrigin::Custom),
                 version: Some("2.1.76".into()),
                 status_message: Some("就绪".into()),
-                auth_summary: Some("API 供应商 · GLM-5.2".into()),
+                auth_state: Some(AgentAuthState::Configured),
+                auth_summary: Some("API 网关 · 智谱".into()),
+                can_sign_in: false,
+                can_sign_out: false,
                 accent_color: Some("#2563EB".into()),
                 preset_id: None,
                 registry_id: None,
@@ -2247,15 +2315,14 @@ impl SettingsState {
                 custom_models: vec!["glm-5".into()],
                 hidden_models: vec!["claude-haiku-3-5".into()],
                 customized: true,
-                account_family: Some(AccountFamily::Claude),
-                account_binding: AgentAccountBinding::Pinned {
-                    account_id: "acct_claude_glm".into(),
-                },
                 resolved_binary_path: Some("/usr/local/bin/claude".into()),
-                has_api_key: false,
+                has_api_key: true,
                 install_hint: None,
                 binary_path: String::new(),
-                config_dir: "~/.claude".into(),
+                config_dir: "~/.pigcode/instances/claude/claude-glm".into(),
+                shadow_home: None,
+                gcp_project: None,
+                gcp_location: None,
                 default_model_id: Some("glm-5".into()),
                 models: vec![
                     AgentModelItem {
@@ -2292,9 +2359,15 @@ impl SettingsState {
                 config_summary: Some(AgentConfigSummary {
                     command: None,
                     args: Vec::new(),
-                    config_dir: None,
-                    env: BTreeMap::new(),
-                    secret_env_keys: Vec::new(),
+                    config_dir: Some("~/.pigcode/instances/claude/claude-glm".into()),
+                    shadow_home: None,
+                    gcp_project: None,
+                    gcp_location: None,
+                    env: BTreeMap::from([(
+                        "ANTHROPIC_BASE_URL".into(),
+                        "https://open.bigmodel.cn/api/anthropic".into(),
+                    )]),
+                    secret_env_keys: vec!["ANTHROPIC_AUTH_TOKEN".into()],
                     has_api_key: false,
                     auth_method_id: None,
                     live_only: false,
@@ -2310,7 +2383,10 @@ impl SettingsState {
                 origin: Some(AgentInstanceOrigin::Registry),
                 version: Some("0.9.4".into()),
                 status_message: Some("握手就绪".into()),
-                auth_summary: Some("系统默认 · dev@pigcode.dev (Plus)".into()),
+                auth_state: Some(AgentAuthState::Authenticated),
+                auth_summary: Some("已登录 · ChatGPT (Plus)".into()),
+                can_sign_in: true,
+                can_sign_out: true,
                 accent_color: None,
                 preset_id: Some("codex-acp".into()),
                 registry_id: Some("codex-acp".into()),
@@ -2318,13 +2394,14 @@ impl SettingsState {
                 custom_models: Vec::new(),
                 hidden_models: Vec::new(),
                 customized: true,
-                account_family: Some(AccountFamily::Codex),
-                account_binding: AgentAccountBinding::FollowActive {},
                 resolved_binary_path: Some("~/.pigcode/acp-registry/codex-acp/codex-acp".into()),
                 has_api_key: false,
                 install_hint: None,
                 binary_path: "codex-acp".into(),
-                config_dir: "~/.codex".into(),
+                config_dir: String::new(),
+                shadow_home: Some("~/.pigcode/instances/codex/codex".into()),
+                gcp_project: None,
+                gcp_location: None,
                 default_model_id: Some("gpt-5.3-codex".into()),
                 models: vec![
                     AgentModelItem {
@@ -2352,10 +2429,13 @@ impl SettingsState {
                     command: Some("codex-acp".into()),
                     args: Vec::new(),
                     config_dir: None,
+                    shadow_home: Some("~/.pigcode/instances/codex/codex".into()),
+                    gcp_project: None,
+                    gcp_location: None,
                     env: BTreeMap::new(),
-                    secret_env_keys: vec!["OPENAI_API_KEY".into()],
+                    secret_env_keys: Vec::new(),
                     has_api_key: false,
-                    auth_method_id: Some("openai-api-key".into()),
+                    auth_method_id: None,
                     live_only: false,
                     resolved_binary_path: Some(
                         "~/.pigcode/acp-registry/codex-acp/codex-acp".into(),
@@ -2371,7 +2451,10 @@ impl SettingsState {
                 origin: Some(AgentInstanceOrigin::AutoDiscovered),
                 version: Some("1.5.23".into()),
                 status_message: Some("已自动发现本机 agy CLI".into()),
-                auth_summary: None,
+                auth_state: Some(AgentAuthState::Authenticated),
+                auth_summary: Some("沿用本机 agy 登录".into()),
+                can_sign_in: true,
+                can_sign_out: false,
                 accent_color: None,
                 preset_id: Some("antigravity-acp".into()),
                 registry_id: None,
@@ -2379,13 +2462,14 @@ impl SettingsState {
                 custom_models: Vec::new(),
                 hidden_models: Vec::new(),
                 customized: false,
-                account_family: None,
-                account_binding: AgentAccountBinding::FollowActive {},
                 resolved_binary_path: Some("/usr/local/bin/agy".into()),
                 has_api_key: false,
                 install_hint: None,
                 binary_path: "agy".into(),
-                config_dir: "~/.gemini/antigravity".into(),
+                config_dir: String::new(),
+                shadow_home: None,
+                gcp_project: None,
+                gcp_location: None,
                 default_model_id: Some("gemini-4-neon".into()),
                 models: vec![
                     AgentModelItem {
@@ -2473,10 +2557,13 @@ impl SettingsState {
                     command: Some("agy".into()),
                     args: vec!["acp".into()],
                     config_dir: None,
+                    shadow_home: None,
+                    gcp_project: None,
+                    gcp_location: None,
                     env: BTreeMap::new(),
                     secret_env_keys: Vec::new(),
                     has_api_key: false,
-                    auth_method_id: None,
+                    auth_method_id: Some("oauth-personal".into()),
                     live_only: false,
                     resolved_binary_path: Some("/usr/local/bin/agy".into()),
                 }),
@@ -2490,7 +2577,10 @@ impl SettingsState {
                 origin: Some(AgentInstanceOrigin::AutoDiscovered),
                 version: Some("2.4.1".into()),
                 status_message: Some("已自动发现本机 CLI".into()),
+                auth_state: Some(AgentAuthState::Configured),
                 auth_summary: None,
+                can_sign_in: false,
+                can_sign_out: false,
                 accent_color: None,
                 preset_id: Some("opencode-acp".into()),
                 registry_id: None,
@@ -2498,13 +2588,14 @@ impl SettingsState {
                 custom_models: Vec::new(),
                 hidden_models: Vec::new(),
                 customized: false,
-                account_family: None,
-                account_binding: AgentAccountBinding::FollowActive {},
                 resolved_binary_path: Some("/opt/homebrew/bin/opencode".into()),
                 has_api_key: false,
                 install_hint: None,
                 binary_path: "opencode".into(),
-                config_dir: "~/.config/opencode".into(),
+                config_dir: String::new(),
+                shadow_home: None,
+                gcp_project: None,
+                gcp_location: None,
                 default_model_id: Some("deepseek/deepseek-v4-pro".into()),
                 models: vec![
                     AgentModelItem {
@@ -2612,6 +2703,9 @@ impl SettingsState {
                     command: Some("opencode".into()),
                     args: vec!["acp".into()],
                     config_dir: None,
+                    shadow_home: None,
+                    gcp_project: None,
+                    gcp_location: None,
                     env: BTreeMap::new(),
                     secret_env_keys: Vec::new(),
                     has_api_key: false,
@@ -2629,7 +2723,10 @@ impl SettingsState {
                 origin: Some(AgentInstanceOrigin::Custom),
                 version: Some("2.4.1".into()),
                 status_message: Some("独立配置目录".into()),
+                auth_state: Some(AgentAuthState::Configured),
                 auth_summary: None,
+                can_sign_in: false,
+                can_sign_out: false,
                 accent_color: Some("#16A34A".into()),
                 preset_id: Some("opencode-acp".into()),
                 registry_id: None,
@@ -2637,13 +2734,14 @@ impl SettingsState {
                 custom_models: Vec::new(),
                 hidden_models: Vec::new(),
                 customized: true,
-                account_family: None,
-                account_binding: AgentAccountBinding::FollowActive {},
                 resolved_binary_path: Some("/opt/homebrew/bin/opencode".into()),
                 has_api_key: false,
                 install_hint: None,
                 binary_path: "opencode".into(),
                 config_dir: "~/.config/opencode-company".into(),
+                shadow_home: None,
+                gcp_project: None,
+                gcp_location: None,
                 default_model_id: Some("deepseek/deepseek-v4-pro".into()),
                 models: vec![
                     AgentModelItem {
@@ -2681,6 +2779,9 @@ impl SettingsState {
                     command: Some("opencode".into()),
                     args: vec!["acp".into()],
                     config_dir: Some("~/.config/opencode-company".into()),
+                    shadow_home: None,
+                    gcp_project: None,
+                    gcp_location: None,
                     env: BTreeMap::new(),
                     secret_env_keys: Vec::new(),
                     has_api_key: false,
@@ -2707,11 +2808,13 @@ impl SettingsState {
             search_edit: TextEdit::new(""),
             active_host_id: "host_local".into(),
             selected_agent_idx: 0,
-            selected_account_family: AccountFamily::Claude,
             agent_pane_selection: AgentPaneSelection::Agent("claude".into()),
-            account_pool: sample_account_pool,
+            agent_auth_flow: None,
+            agent_auth_scratch_edit: TextEdit::new(""),
+            agent_auth_busy_id: None,
+            pending_cancel_auth_instances: HashSet::new(),
+            pending_auto_auth_instance_id: None,
             agent_detail: detail_draft,
-            agent_binding_menu_open: false,
             add_agent_tab: AddAgentTab::NewInstance,
             new_instance_draft: NewInstanceDraft::default(),
             pending_select_agent_id: None,
@@ -3181,9 +3284,6 @@ pub struct DesktopState {
     pub local_profile_dir: Option<PathBuf>,
     pub local_host_error: Option<String>,
     pub host_colors: HashMap<String, HostDotColor>,
-    /// Per-host hydrated Account Pool states (`host_id -> family -> state`), preventing cross-host
-    /// bleed between Settings host selection and active Composer / Model Picker host context.
-    pub host_account_families: HashMap<String, BTreeMap<AccountFamily, AccountFamilyState>>,
     pub composer: ComposerState,
     // Bottom terminal drawer multi-tab state (matching legacy `terminal-drawer.tsx`)
     pub bottom_terminals: Vec<BottomTerminalTab>,
@@ -3691,7 +3791,6 @@ impl Default for DesktopState {
             local_profile_dir: None,
             local_host_error: None,
             host_colors: HashMap::new(),
-            host_account_families: HashMap::new(),
             composer,
             bottom_terminals: vec![BottomTerminalTab {
                 seq: 1,
@@ -3849,10 +3948,6 @@ impl Default for DesktopState {
             toast_message: None,
             toast_expires_at: None,
         };
-        state.host_account_families.insert(
-            state.selected_host_id.clone(),
-            state.settings.account_pool.families.clone(),
-        );
         state.sync_composer_thread_mentions();
         state
     }
@@ -3865,10 +3960,12 @@ impl DesktopState {
     pub fn new_live() -> Self {
         let mut settings = SettingsState::sample();
         settings.agents.clear();
-        settings.account_pool = AccountPoolUiState::default();
+        settings.agent_auth_flow = None;
+        settings.agent_auth_busy_id = None;
+        settings.pending_cancel_auth_instances.clear();
+        settings.pending_auto_auth_instance_id = None;
         settings.agent_detail = AgentDetailDraft::default();
         settings.agent_pane_selection = AgentPaneSelection::AddAgent;
-        settings.agent_binding_menu_open = false;
         settings.new_instance_draft = NewInstanceDraft::default();
         settings.pending_select_agent_id = None;
         settings.pending_probe_agent_id = None;
@@ -3901,7 +3998,6 @@ impl DesktopState {
             local_profile_dir: None,
             local_host_error: None,
             host_colors: HashMap::new(),
-            host_account_families: HashMap::new(),
             composer,
             bottom_terminals: vec![BottomTerminalTab {
                 seq: 1,
@@ -4499,12 +4595,6 @@ impl DesktopState {
         self.refresh_settings_section_data(section);
     }
 
-    /// Opens the dedicated `Settings → 账号` section focused on `family` and refreshes its pool.
-    pub fn open_account_pool(&mut self, family: AccountFamily) {
-        self.select_account_family(family);
-        self.open_settings(SettingsSection::Accounts);
-    }
-
     pub fn open_command_palette(&mut self, tx: &mut Tx) {
         self.palette.open = true;
         self.palette.selected = 0;
@@ -4925,7 +5015,10 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             origin: Some(AgentInstanceOrigin::BuiltinDefault),
             version: Some("2.1.76".into()),
             status_message: Some("就绪".into()),
-            auth_summary: Some("系统默认 · dev@pigcode.dev (Max)".into()),
+            auth_state: Some(AgentAuthState::Authenticated),
+            auth_summary: Some("已登录 · dev@pigcode.dev (Max)".into()),
+            can_sign_in: true,
+            can_sign_out: false,
             accent_color: None,
             preset_id: None,
             registry_id: None,
@@ -4959,8 +5052,6 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             supported_permission_modes: all_perms.clone(),
             supports_plan_mode: true,
             customized: false,
-            account_family: Some(AccountFamily::Claude),
-            account_binding: AgentAccountBinding::FollowActive {},
             config_summary: None,
         },
         AgentInstanceOption {
@@ -4972,7 +5063,10 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             origin: Some(AgentInstanceOrigin::Custom),
             version: Some("2.1.76".into()),
             status_message: Some("就绪".into()),
-            auth_summary: Some("API 供应商 · GLM-5.2".into()),
+            auth_state: Some(AgentAuthState::Configured),
+            auth_summary: Some("API 网关 · 智谱".into()),
+            can_sign_in: false,
+            can_sign_out: false,
             accent_color: Some("#2563EB".into()),
             preset_id: None,
             registry_id: None,
@@ -5006,10 +5100,6 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             supported_permission_modes: all_perms.clone(),
             supports_plan_mode: true,
             customized: true,
-            account_family: Some(AccountFamily::Claude),
-            account_binding: AgentAccountBinding::Pinned {
-                account_id: "acct_claude_glm".into(),
-            },
             config_summary: None,
         },
         AgentInstanceOption {
@@ -5021,7 +5111,10 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             origin: Some(AgentInstanceOrigin::Registry),
             version: Some("0.9.4".into()),
             status_message: Some("握手就绪".into()),
-            auth_summary: Some("系统默认 · dev@pigcode.dev (Plus)".into()),
+            auth_state: Some(AgentAuthState::Authenticated),
+            auth_summary: Some("已登录 · ChatGPT (Plus)".into()),
+            can_sign_in: true,
+            can_sign_out: true,
             accent_color: None,
             preset_id: Some("codex-acp".into()),
             registry_id: Some("codex-acp".into()),
@@ -5048,8 +5141,6 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             supported_permission_modes: all_perms.clone(),
             supports_plan_mode: true,
             customized: true,
-            account_family: Some(AccountFamily::Codex),
-            account_binding: AgentAccountBinding::FollowActive {},
             config_summary: None,
         },
         AgentInstanceOption {
@@ -5061,7 +5152,10 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             origin: Some(AgentInstanceOrigin::AutoDiscovered),
             version: Some("1.5.23".into()),
             status_message: Some("已自动发现本机 agy CLI".into()),
-            auth_summary: None,
+            auth_state: Some(AgentAuthState::Authenticated),
+            auth_summary: Some("沿用本机 agy 登录".into()),
+            can_sign_in: true,
+            can_sign_out: false,
             accent_color: None,
             preset_id: Some("antigravity-acp".into()),
             registry_id: None,
@@ -5130,8 +5224,6 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             supported_permission_modes: all_perms.clone(),
             supports_plan_mode: true,
             customized: false,
-            account_family: None,
-            account_binding: AgentAccountBinding::FollowActive {},
             config_summary: None,
         },
         AgentInstanceOption {
@@ -5143,7 +5235,10 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             origin: Some(AgentInstanceOrigin::AutoDiscovered),
             version: Some("2.4.1".into()),
             status_message: Some("已自动发现本机 CLI".into()),
+            auth_state: Some(AgentAuthState::Configured),
             auth_summary: None,
+            can_sign_in: false,
+            can_sign_out: false,
             accent_color: None,
             preset_id: Some("opencode-acp".into()),
             registry_id: None,
@@ -5226,8 +5321,6 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             supported_permission_modes: all_perms.clone(),
             supports_plan_mode: false,
             customized: false,
-            account_family: None,
-            account_binding: AgentAccountBinding::FollowActive {},
             config_summary: None,
         },
         AgentInstanceOption {
@@ -5239,7 +5332,10 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             origin: Some(AgentInstanceOrigin::Custom),
             version: Some("2.4.1".into()),
             status_message: Some("独立配置目录".into()),
+            auth_state: Some(AgentAuthState::Configured),
             auth_summary: None,
+            can_sign_in: false,
+            can_sign_out: false,
             accent_color: Some("#16A34A".into()),
             preset_id: Some("opencode-acp".into()),
             registry_id: None,
@@ -5273,8 +5369,6 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             supported_permission_modes: all_perms,
             supports_plan_mode: false,
             customized: true,
-            account_family: None,
-            account_binding: AgentAccountBinding::FollowActive {},
             config_summary: None,
         },
     ]

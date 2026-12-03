@@ -800,6 +800,7 @@ impl MockAcpFixture {
                 self.script_path.to_string_lossy().into_owned(),
             ],
             env,
+            env_remove: Vec::new(),
             api_key: None,
             effective_path: None,
             profile_dir: Some(self.profile_dir.clone()),

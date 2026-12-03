@@ -1,14 +1,15 @@
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
-//! RFC 06 Stage 1 integration tests:
+//! Per-instance Agent management & authentication integration tests (T3 Code multi-instance model):
 //! - Zero phantom `ACP Agent` default & legacy bare `"acp"` placeholder filtering
 //! - Fast `PATH` auto-discovery of `builtin_acp_presets()`, `agent.delete` dismissal, and re-enable
 //! - Lossless partial-patch `agent.configure`, `#RRGGBB` validation, `customModels` & `"default"`
 //!   filtering, `enabled: false` blocking `thread.create`, built-in `"claude"` reset vs reject
-//! - Account Pool RPCs (`account.*`), secret sealing, instance pinning, unbind-on-delete,
-//!   unified `agent.probe` for Claude carrying Account Pool env, and Mobile path sanitization.
+//! - Per-instance auth RPCs (`agent.authStart`, `agent.authStatus`, `agent.authRespond`,
+//!   `agent.authCancel`, `agent.authLogout`), Antigravity `SSH_CONNECTION` isolated OAuth +
+//!   unauthenticated model isolation + API Key mode, Claude isolated OAuth & API Gateway guard,
+//!   Codex Shadow Home, and Mobile path redaction & sync.
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
@@ -19,7 +20,10 @@ use pigcode_host::agents::acp::AcpAdapter;
 use pigcode_host::agents::claude::ClaudeAdapter;
 use pigcode_host::agents::process_tree::ProcessTreeRegistry;
 use pigcode_host::agents::{AgentAdapter, AgentRegistry, RunScheduler, SchedulerConfig};
-use pigcode_host::capabilities::{AccountManager, AccountScanRoots, CapabilitySecretStore};
+use pigcode_host::capabilities::{
+    ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_OAUTH_TOKEN_FILE, ANTIGRAVITY_SSH_CONNECTION_TRICK,
+    CapabilitySecretStore, InstanceAuthManager, InstanceScanRoots,
+};
 use pigcode_host::config::HostConfig;
 use pigcode_host::crypto::{AgentSecretStore, MasterKey};
 use pigcode_host::git::{CheckpointEngine, GitCli};
@@ -34,14 +38,12 @@ use pigcode_host::transport::{
 };
 use pigcode_protocol::TransportChannel;
 use pigcode_protocol::domain::{
-    AccountFamily, AccountSignInPhase, AgentAccountBinding, AgentInstanceOrigin, CommandId,
+    AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentInstanceOrigin, CommandId,
     DeviceId, DevicePlatform, DeviceRole, PermissionMode,
 };
 use pigcode_protocol::methods::{
-    AccountDeleteParams, AccountDeleteResult, AccountListParams, AccountListResult,
-    AccountRenameParams, AccountRenameResult, AccountSelectParams, AccountSelectResult,
-    AccountSignInStartParams, AccountSignInStartResult, AccountSignInStatusParams,
-    AccountUpsertApiGatewayParams, AccountUpsertApiGatewayResult, AgentConfigureParams,
+    AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
+    AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentConfigureParams,
     AgentConfigureResult, AgentDeleteParams, AgentDeleteResult, AgentListResult, AgentProbeParams,
     AgentProbeResult, ProjectAddParams, ProjectAddResult, ThreadCreateParams,
     ThreadDraftOptionsResult, desktop_only, shared,
@@ -140,17 +142,17 @@ impl Rfc06Fixture {
         // Isolate PATH strictly to our temp `bin_dir` so host-machine CLIs never leak into tests.
         let isolated_path = OsString::from(bin_dir.as_os_str());
         deps.effective_path = Some(isolated_path.clone());
-        deps.account_manager = AccountManager::with_scan_roots(
+        deps.instance_auth = InstanceAuthManager::with_scan_roots(
             profile_path.clone(),
-            settings_store.clone(),
-            master_key,
             ProcessTreeRegistry::new(&profile_path),
             Some(isolated_path),
-            AccountScanRoots {
+            InstanceScanRoots {
                 claude_native_dir: Some(temp_dir.path().join("empty-claude")),
                 codex_native_dir: Some(temp_dir.path().join("empty-codex")),
+                gemini_native_dir: Some(temp_dir.path().join("empty-gemini")),
                 claude_cli_override: mock_claude_cli,
                 codex_cli_override: None,
+                agy_cli_override: None,
             },
         );
 
@@ -228,8 +230,8 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
     assert_eq!(claude.id, "claude");
     assert_eq!(claude.origin, Some(AgentInstanceOrigin::BuiltinDefault));
     assert!(!claude.customized);
-    assert_eq!(claude.account_family, Some(AccountFamily::Claude));
-    assert_eq!(claude.account_binding, AgentAccountBinding::FollowActive {});
+    assert!(claude.can_sign_in);
+    assert!(!claude.can_sign_out);
     assert!(!initial.instances.iter().any(|i| i.id == "acp"));
 
     // Inject a legacy bare `acp` placeholder without command/presetId into `settings.json`.
@@ -571,10 +573,960 @@ async fn agent_configure_partial_patch_validation_disabled_guard_and_builtin_res
 
 #[cfg(unix)]
 #[tokio::test]
-async fn account_pool_rpcs_claude_probe_env_injection_unbind_and_mobile_redaction() {
-    let temp_probe_dir = TempDir::new().expect("probe dir");
-    let env_dump_path = temp_probe_dir.path().join("claude-probe-env.txt");
-    let mock_claude = temp_probe_dir.path().join("mock-claude.sh");
+async fn antigravity_isolated_oauth_full_lifecycle_ssh_trick_model_isolation_and_logout() {
+    let fixture = Rfc06Fixture::new(None).await;
+    let agy_log = fixture._temp_dir.path().join("agy-auth-lifecycle.jsonl");
+    let agy_py = fixture._temp_dir.path().join("mock_agy_auth.py");
+    let agy_bin = fixture.bin_dir.join("agy");
+
+    write_python_wrapper(
+        &agy_bin,
+        &agy_py,
+        &format!(
+            r#"import json
+import os
+import pathlib
+import sys
+
+log_path = r"{}"
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "argv": sys.argv[1:],
+        "gemini_home": os.environ.get("GEMINI_HOME"),
+        "ssh_connection": os.environ.get("SSH_CONNECTION"),
+        "force_file_storage": os.environ.get("AGY_ACP_FORCE_FILE_STORAGE"),
+        "disable_auto_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
+        "display": os.environ.get("DISPLAY"),
+        "gemini_api_key": os.environ.get("GEMINI_API_KEY"),
+        "home": os.environ.get("HOME"),
+    }}) + "\n")
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("agy 2.0.0")
+    sys.exit(0)
+
+if args == ["models"]:
+    home = os.environ.get("HOME", "")
+    gemini_home = os.environ.get("GEMINI_HOME", "")
+    expected_gemini_home = str(pathlib.Path(home) / ".gemini")
+    # Real `agy models` may read `GEMINI_HOME` ahead of `$HOME/.gemini`; assert it points
+    # strictly to the isolated temp HOME's `.gemini` dir (never the original configDir!).
+    tok_file = pathlib.Path(gemini_home) / "antigravity-cli" / "antigravity-oauth-token"
+    if (
+        os.environ.get("SSH_CONNECTION") == "127.0.0.1 0 127.0.0.1 0"
+        and os.environ.get("AGY_ACP_FORCE_FILE_STORAGE") == "1"
+        and gemini_home == expected_gemini_home
+        and tok_file.is_file()
+        and tok_file.read_text(encoding="utf-8").strip() == "tok-work-1"
+    ):
+        print("gemini-2.5-pro\tGemini 2.5 Pro")
+        print("gemini-2.5-flash\tGemini 2.5 Flash")
+    else:
+        # Simulates global macOS Keychain models that MUST NEVER leak into an unauthenticated isolated profile!
+        print("leaked-global-model\tLeaked Global Model")
+    sys.exit(0)
+
+if "--login" in args:
+    if os.environ.get("SSH_CONNECTION") != "127.0.0.1 0 127.0.0.1 0":
+        sys.stderr.write("missing SSH_CONNECTION trick\n")
+        sys.exit(2)
+    if os.environ.get("AGY_ACP_FORCE_FILE_STORAGE") != "1":
+        sys.stderr.write("missing AGY_ACP_FORCE_FILE_STORAGE\n")
+        sys.exit(2)
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        sys.stderr.write("DISPLAY/WAYLAND_DISPLAY must be stripped\n")
+        sys.exit(2)
+    gemini_dir = None
+    app_data_dir = None
+    for idx, tok in enumerate(args):
+        if tok == "--gemini-dir" and idx + 1 < len(args):
+            gemini_dir = args[idx + 1]
+        elif tok == "--app-data-dir" and idx + 1 < len(args):
+            app_data_dir = args[idx + 1]
+    if not gemini_dir or app_data_dir != "antigravity-acp":
+        sys.stderr.write(f"missing --gemini-dir / --app-data-dir: {{args}}\n")
+        sys.exit(2)
+
+    print(
+        "Open URL: https://accounts.google.com/o/oauth2/auth"
+        "?client_id=agy&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback"
+        "&response_type=code&state=agy-state-42",
+        flush=True,
+    )
+    resp_line = sys.stdin.readline().strip()
+    if "4%2F0ValidCode" not in resp_line and "4/0ValidCode" not in resp_line:
+        sys.stderr.write(f"unexpected auth code response: {{resp_line}}\n")
+        sys.exit(3)
+
+    tok_dst = pathlib.Path(gemini_dir) / app_data_dir / "antigravity-oauth-token"
+    tok_dst.parent.mkdir(parents=True, exist_ok=True)
+    tok_dst.write_text("tok-work-1", encoding="utf-8")
+    print("Login succeeded", flush=True)
+    sys.exit(0)
+
+# Standard ACP session handshake
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    req_id = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "agy", "version": "2.0.0"}},
+                "agentCapabilities": {{"sessionCapabilities": {{"delete": {{}}}}}},
+                "authMethods": [],
+            }},
+        }}
+    elif method == "session/new":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": "agy-sess-1",
+                "models": {{"availableModels": [{{"modelId": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"}}]}},
+            }},
+        }}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            agy_log.display()
+        ),
+    );
+
+    // 1. Create `antigravity-work` with `isolatedProfile: true` and Vertex GCP metadata.
+    let created: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(
+            serde_json::to_value(AgentConfigureParams {
+                agent_id: "acp".to_owned(),
+                instance_id: Some("antigravity-work".to_owned()),
+                display_name: Some("Antigravity · Work".to_owned()),
+                config: json!({
+                    "presetId": "antigravity-acp",
+                    "accentColor": "#22C55E",
+                    "isolatedProfile": true,
+                    "gcpProject": "my-vertex-proj",
+                    "gcpLocation": "us-central1",
+                }),
+            })
+            .expect("configure params"),
+        ),
+    )
+    .await;
+
+    let allocated_dir = PathBuf::from(
+        created
+            .instance
+            .config_summary
+            .as_ref()
+            .and_then(|c| c.config_dir.as_deref())
+            .expect("isolatedProfile: true must auto-allocate configDir"),
+    );
+    assert!(
+        allocated_dir.starts_with(fixture.profile_path.join("instances/antigravity")),
+        "expected managed dir under <profileDir>/instances/antigravity, got {}",
+        allocated_dir.display()
+    );
+    assert_eq!(
+        created
+            .instance
+            .config_summary
+            .as_ref()
+            .and_then(|c| c.gcp_project.as_deref()),
+        Some("my-vertex-proj")
+    );
+    assert_eq!(
+        created
+            .instance
+            .config_summary
+            .as_ref()
+            .and_then(|c| c.gcp_location.as_deref()),
+        Some("us-central1")
+    );
+
+    // Verify `antigravity-acp/settings.json` was atomically written with `auth.type` + `gcp`.
+    let agy_settings: Value = serde_json::from_str(
+        &fs::read_to_string(
+            allocated_dir
+                .join(ANTIGRAVITY_APP_DATA_DIR)
+                .join("settings.json"),
+        )
+        .expect("read antigravity settings.json"),
+    )
+    .expect("parse antigravity settings.json");
+    assert_eq!(agy_settings["auth"]["type"], "oauth-personal");
+    assert_eq!(agy_settings["gcp"]["project"], "my-vertex-proj");
+    assert_eq!(agy_settings["gcp"]["location"], "us-central1");
+
+    // 2. CRITICAL: Before login, `antigravity-work` MUST report `Unauthenticated` with EMPTY models
+    //    (NEVER leaking `leaked-global-model` from global macOS Keychain!), while default
+    //    un-isolated `antigravity-acp` still works normally.
+    assert_eq!(
+        created.instance.auth_state,
+        Some(AgentAuthState::Unauthenticated)
+    );
+    assert!(created.instance.can_sign_in);
+    assert!(!created.instance.can_sign_out);
+    assert!(
+        created.instance.models.is_empty(),
+        "unauthenticated isolated Antigravity must NOT leak global keychain models: {:?}",
+        created.instance.models
+    );
+
+    let before_login: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    let default_agy = before_login
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity-acp")
+        .expect("default antigravity-acp coexists");
+    assert_eq!(
+        default_agy.auth_summary.as_deref(),
+        Some("沿用本机 agy 登录")
+    );
+    assert_eq!(default_agy.auth_state, Some(AgentAuthState::Authenticated));
+    assert!(default_agy.can_sign_in);
+    assert!(!default_agy.can_sign_out);
+    let work_before = before_login
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity-work")
+        .expect("antigravity-work listed");
+    assert!(work_before.models.is_empty());
+
+    // 3. `agent.authStart` captures the validated Google OAuth URL -> `AwaitingCode`.
+    let started: AgentAuthStatusResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_AUTH_START,
+        Some(
+            serde_json::to_value(AgentAuthStartParams {
+                instance_id: "antigravity-work".to_owned(),
+            })
+            .expect("authStart params"),
+        ),
+    )
+    .await;
+    assert_eq!(started.instance_id, "antigravity-work");
+    assert_eq!(started.phase, AgentAuthPhase::AwaitingCode);
+    assert!(
+        started
+            .auth_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://accounts.google.com/o/oauth2/auth?")),
+        "expected validated Google OAuth URL, got {:?}",
+        started.auth_url
+    );
+
+    // 4. Reject invalid `agent.authRespond` inputs (mismatched state & newline injection).
+    assert_eq!(
+        call_err(
+            &fixture.dispatcher,
+            desktop_only::AGENT_AUTH_RESPOND,
+            Some(
+                serde_json::to_value(AgentAuthRespondParams {
+                    login_session_id: started.login_session_id.clone(),
+                    code:
+                        "https://antigravity.google/oauth-callback?code=4%2F0ValidCode&state=WRONG"
+                            .to_owned(),
+                })
+                .expect("bad state params"),
+            ),
+        )
+        .await,
+        ErrorCode::InvalidParams
+    );
+    assert_eq!(
+        call_err(
+            &fixture.dispatcher,
+            desktop_only::AGENT_AUTH_RESPOND,
+            Some(
+                serde_json::to_value(AgentAuthRespondParams {
+                    login_session_id: started.login_session_id.clone(),
+                    code: "4/0ValidCode\ninjected".to_owned(),
+                })
+                .expect("newline params"),
+            ),
+        )
+        .await,
+        ErrorCode::InvalidParams
+    );
+
+    // 5. Submit valid callback URL -> `Succeeded` + isolated token persisted + models unlocked!
+    let completed: AgentAuthStatusResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_AUTH_RESPOND,
+        Some(
+            serde_json::to_value(AgentAuthRespondParams {
+                login_session_id: started.login_session_id.clone(),
+                code: "https://antigravity.google/oauth-callback?code=4%2F0ValidCode&state=agy-state-42"
+                    .to_owned(),
+            })
+            .expect("respond params"),
+        ),
+    )
+    .await;
+    assert_eq!(completed.phase, AgentAuthPhase::Succeeded);
+    assert_eq!(completed.auth_state, Some(AgentAuthState::Authenticated));
+    assert!(
+        allocated_dir
+            .join(ANTIGRAVITY_APP_DATA_DIR)
+            .join(ANTIGRAVITY_OAUTH_TOKEN_FILE)
+            .is_file(),
+        "isolated antigravity-oauth-token must be written inside configDir"
+    );
+
+    let after_login: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    let work_after = after_login
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity-work")
+        .expect("antigravity-work after login");
+    assert_eq!(work_after.auth_state, Some(AgentAuthState::Authenticated));
+    assert!(work_after.can_sign_out);
+    let model_ids: Vec<&str> = work_after.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        model_ids,
+        vec!["gemini-2.5-pro", "gemini-2.5-flash"],
+        "authenticated isolated Antigravity must discover models using ONLY its staged token"
+    );
+    let lifecycle_logs: Vec<Value> = fs::read_to_string(&agy_log)
+        .expect("read agy lifecycle log")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse lifecycle log entry"))
+        .collect();
+    let allocated_str = allocated_dir.to_string_lossy();
+    assert!(
+        lifecycle_logs.iter().any(|entry| {
+            let is_models = entry["argv"] == json!(["models"]);
+            let is_isolated_ssh =
+                entry["ssh_connection"].as_str() == Some(ANTIGRAVITY_SSH_CONNECTION_TRICK);
+            let home = entry["home"].as_str().unwrap_or_default();
+            let gemini_home = entry["gemini_home"].as_str().unwrap_or_default();
+            is_models
+                && is_isolated_ssh
+                && !home.is_empty()
+                && gemini_home != allocated_str.as_ref()
+                && gemini_home == format!("{home}/.gemini")
+        }),
+        "isolated `agy models` fast-path must point GEMINI_HOME to `<temp_home>/.gemini`, got {lifecycle_logs:?}"
+    );
+
+    // 6. `agent.authLogout` removes the isolated token and immediately invalidates cached models!
+    let logged_out: AgentAuthLogoutResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_AUTH_LOGOUT,
+        Some(
+            serde_json::to_value(AgentAuthLogoutParams {
+                instance_id: "antigravity-work".to_owned(),
+            })
+            .expect("logout params"),
+        ),
+    )
+    .await;
+    assert!(logged_out.logged_out);
+    assert_eq!(logged_out.auth_state, AgentAuthState::Unauthenticated);
+    assert!(
+        !allocated_dir
+            .join(ANTIGRAVITY_APP_DATA_DIR)
+            .join(ANTIGRAVITY_OAUTH_TOKEN_FILE)
+            .exists()
+    );
+
+    let after_logout: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    let work_logged_out = after_logout
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity-work")
+        .expect("antigravity-work after logout");
+    assert_eq!(
+        work_logged_out.auth_state,
+        Some(AgentAuthState::Unauthenticated)
+    );
+    assert!(!work_logged_out.can_sign_out);
+    assert!(
+        work_logged_out.models.is_empty(),
+        "logout must immediately bust cached models and avoid global keychain fallback"
+    );
+
+    // 7. `agent.delete` cleans up Host-managed `<profileDir>/instances/antigravity/antigravity-work`.
+    let del: AgentDeleteResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_DELETE,
+        Some(
+            serde_json::to_value(AgentDeleteParams {
+                instance_id: "antigravity-work".to_owned(),
+                remove_registry_files: false,
+            })
+            .expect("delete params"),
+        ),
+    )
+    .await;
+    assert!(del.deleted);
+    assert!(
+        !allocated_dir.exists(),
+        "Host-managed isolated directory must be removed when deleting custom instance"
+    );
+
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_api_key_mode_and_default_sign_in_auto_allocation() {
+    let fixture = Rfc06Fixture::new(None).await;
+    let agy_log = fixture._temp_dir.path().join("agy-apikey.jsonl");
+    let agy_py = fixture._temp_dir.path().join("mock_agy_apikey.py");
+    let agy_bin = fixture.bin_dir.join("agy");
+
+    write_python_wrapper(
+        &agy_bin,
+        &agy_py,
+        &format!(
+            r#"import json
+import os
+import sys
+
+log_path = r"{}"
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "argv": sys.argv[1:],
+        "gemini_home": os.environ.get("GEMINI_HOME"),
+        "ssh_connection": os.environ.get("SSH_CONNECTION"),
+        "gemini_api_key": os.environ.get("GEMINI_API_KEY"),
+    }}) + "\n")
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("agy 2.0.1")
+    sys.exit(0)
+if args == ["models"]:
+    print("should-not-use-cli-models\tShould Not Use CLI Models")
+    sys.exit(0)
+if "--login" in args:
+    print(
+        "https://accounts.google.com/o/oauth2/auth"
+        "?client_id=agy&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback"
+        "&response_type=code&state=default-state-1",
+        flush=True,
+    )
+    sys.stdin.readline()
+    sys.exit(0)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    req_id = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "agy", "version": "2.0.1"}},
+                "agentCapabilities": {{"sessionCapabilities": {{"delete": {{}}}}}},
+                "authMethods": [],
+            }},
+        }}
+    elif method == "session/new":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": "agy-key-sess",
+                "models": {{"availableModels": [{{"modelId": "gemini-2.5-pro-api", "name": "Gemini 2.5 Pro API"}}]}},
+            }},
+        }}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            agy_log.display()
+        ),
+    );
+
+    // 1. Configure `antigravity-api` with `authMethodId: "gemini-api-key"` + `secretEnv.GEMINI_API_KEY`
+    //    WITHOUT specifying `configDir` — Host must auto-allocate an isolated profile, write
+    //    `settings.json` without plaintext keys, omit `SSH_CONNECTION`, and discover via ACP session!
+    let configured: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(
+            serde_json::to_value(AgentConfigureParams {
+                agent_id: "acp".to_owned(),
+                instance_id: Some("antigravity-api".to_owned()),
+                display_name: Some("Antigravity · API Key".to_owned()),
+                config: json!({
+                    "presetId": "antigravity-acp",
+                    "authMethodId": "gemini-api-key",
+                    "secretEnv": {
+                        "GEMINI_API_KEY": "gk-super-secret-999"
+                    }
+                }),
+            })
+            .expect("configure api key params"),
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        configured.instance.auth_state,
+        Some(AgentAuthState::Configured)
+    );
+    assert!(!configured.instance.can_sign_in);
+    assert!(!configured.instance.can_sign_out);
+    let api_dir = PathBuf::from(
+        configured
+            .instance
+            .config_summary
+            .as_ref()
+            .and_then(|c| c.config_dir.as_deref())
+            .expect("gemini-api-key mode must auto-allocate configDir"),
+    );
+    let settings_raw =
+        fs::read_to_string(api_dir.join(ANTIGRAVITY_APP_DATA_DIR).join("settings.json"))
+            .expect("read api key settings.json");
+    assert!(
+        !settings_raw.contains("gk-super-secret-999"),
+        "settings.json must NEVER contain plaintext API key: {settings_raw}"
+    );
+    let settings_json: Value = serde_json::from_str(&settings_raw).expect("parse settings.json");
+    assert_eq!(settings_json["auth"]["type"], "gemini-api-key");
+
+    let model_ids: Vec<&str> = configured
+        .instance
+        .models
+        .iter()
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(
+        model_ids,
+        vec!["gemini-2.5-pro-api"],
+        "gemini-api-key mode must discover models via isolated ACP session (not global `agy models`)"
+    );
+
+    let log_entries: Vec<Value> = fs::read_to_string(&agy_log)
+        .expect("read agy log")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse log line"))
+        .collect();
+    assert!(
+        log_entries.iter().any(|e| {
+            e["gemini_api_key"].as_str() == Some("gk-super-secret-999")
+                && e["ssh_connection"].is_null()
+                && e["gemini_home"].as_str() == Some(api_dir.to_string_lossy().as_ref())
+        }),
+        "expected ACP spawn with GEMINI_API_KEY and no SSH_CONNECTION, got {log_entries:?}"
+    );
+
+    // 2. Clicking `agent.authStart` on default un-isolated `antigravity-acp` auto-allocates &
+    //    persists an isolated `configDir`, then returns `AwaitingCode`; cancelling cleans up!
+    let started: AgentAuthStatusResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_AUTH_START,
+        Some(
+            serde_json::to_value(AgentAuthStartParams {
+                instance_id: "antigravity-acp".to_owned(),
+            })
+            .expect("default authStart params"),
+        ),
+    )
+    .await;
+    assert_eq!(started.phase, AgentAuthPhase::AwaitingCode);
+    let cancelled: AgentAuthCancelResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_AUTH_CANCEL,
+        Some(
+            serde_json::to_value(AgentAuthCancelParams {
+                login_session_id: started.login_session_id.clone(),
+            })
+            .expect("cancel params"),
+        ),
+    )
+    .await;
+    assert!(cancelled.cancelled);
+
+    let after_default_start: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    let default_agy = after_default_start
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity-acp")
+        .expect("antigravity-acp persisted");
+    assert!(
+        default_agy
+            .config_summary
+            .as_ref()
+            .and_then(|c| c.config_dir.as_deref())
+            .is_some_and(|p| p.contains("instances/antigravity/antigravity-acp")),
+        "signing in on default antigravity-acp must persist auto-allocated isolated configDir: {:?}",
+        default_agy.config_summary
+    );
+
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_mode_switch_strips_stale_api_keys_oauth_business_parity_and_builtin_claude_logout()
+ {
+    let fixture = Rfc06Fixture::new(None).await;
+    let agy_log = fixture._temp_dir.path().join("agy-mode-switch.jsonl");
+    let agy_py = fixture._temp_dir.path().join("mock_agy_switch.py");
+    let agy_bin = fixture.bin_dir.join("agy");
+
+    write_python_wrapper(
+        &agy_bin,
+        &agy_py,
+        &format!(
+            r#"import json
+import os
+import sys
+
+log_path = r"{}"
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "argv": sys.argv[1:],
+        "gemini_home": os.environ.get("GEMINI_HOME"),
+        "ssh_connection": os.environ.get("SSH_CONNECTION"),
+        "force_file_storage": os.environ.get("AGY_ACP_FORCE_FILE_STORAGE"),
+        "gemini_api_key": os.environ.get("GEMINI_API_KEY"),
+        "google_api_key": os.environ.get("GOOGLE_API_KEY"),
+        "api_key": os.environ.get("ANTHROPIC_API_KEY"),
+    }}) + "\n")
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("agy 2.0.2")
+    sys.exit(0)
+if args == ["models"]:
+    print("leaked-cli-models\tLeaked CLI Models")
+    sys.exit(0)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    req_id = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "agy", "version": "2.0.2"}},
+                "agentCapabilities": {{"sessionCapabilities": {{"delete": {{}}}}}},
+                "authMethods": [],
+            }},
+        }}
+    elif method == "session/new":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": "agy-switch-sess",
+                "models": {{"availableModels": [{{"modelId": "gemini-2.5-enterprise", "name": "Gemini 2.5 Enterprise"}}]}},
+            }},
+        }}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            agy_log.display()
+        ),
+    );
+
+    let read_acp_logs = |path: &PathBuf| -> Vec<Value> {
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).expect("parse log entry"))
+            .filter(|e| {
+                e["argv"]
+                    .as_array()
+                    .is_some_and(|a| a.first().and_then(Value::as_str) == Some("acp"))
+            })
+            .collect()
+    };
+
+    // 0. Un-customized built-in `claude`: `agent.authLogout` must return `InvalidParams` (never `NotFound`),
+    //    matching `agent.authStart` semantics.
+    assert_eq!(
+        call_err(
+            &fixture.dispatcher,
+            desktop_only::AGENT_AUTH_LOGOUT,
+            Some(
+                serde_json::to_value(AgentAuthLogoutParams {
+                    instance_id: "claude".to_owned(),
+                })
+                .expect("claude logout params"),
+            ),
+        )
+        .await,
+        ErrorCode::InvalidParams
+    );
+
+    // 1. Configure `antigravity-switch` in `gemini-api-key` mode with BOTH GEMINI_API_KEY and
+    //    GOOGLE_API_KEY in `secretEnv` -> only GEMINI_API_KEY reaches the ACP child process.
+    let cfg_api: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(
+            serde_json::to_value(AgentConfigureParams {
+                agent_id: "acp".to_owned(),
+                instance_id: Some("antigravity-switch".to_owned()),
+                display_name: Some("Antigravity · Switch".to_owned()),
+                config: json!({
+                    "presetId": "antigravity-acp",
+                    "authMethodId": "gemini-api-key",
+                    "secretEnv": {
+                        "GEMINI_API_KEY": "gk-gemini-stale",
+                        "GOOGLE_API_KEY": "gk-platform-stale"
+                    }
+                }),
+            })
+            .expect("configure gemini-api-key"),
+        ),
+    )
+    .await;
+    let switch_dir = PathBuf::from(
+        cfg_api
+            .instance
+            .config_summary
+            .as_ref()
+            .and_then(|c| c.config_dir.as_deref())
+            .expect("configDir allocated"),
+    );
+    let _probe_api: AgentProbeResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_PROBE,
+        Some(
+            serde_json::to_value(AgentProbeParams {
+                instance_id: Some("antigravity-switch".to_owned()),
+                agent_id: None,
+                draft_config: None,
+            })
+            .expect("probe api"),
+        ),
+    )
+    .await;
+    let api_logs = read_acp_logs(&agy_log);
+    let last_api = api_logs.last().expect("api probe log");
+    assert_eq!(last_api["gemini_api_key"].as_str(), Some("gk-gemini-stale"));
+    assert!(last_api["google_api_key"].is_null());
+    assert!(last_api["ssh_connection"].is_null());
+    assert!(last_api["force_file_storage"].is_null());
+
+    // 2. Switch to `oauth-personal` WITHOUT clearing `secretEnv`: stale keys MUST be stripped,
+    //    `SSH_CONNECTION` + `AGY_ACP_FORCE_FILE_STORAGE=1` MUST be injected, and models MUST stay
+    //    empty while unauthenticated!
+    fs::write(&agy_log, "").expect("reset agy log");
+    let cfg_personal: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(
+            serde_json::to_value(AgentConfigureParams {
+                agent_id: "acp".to_owned(),
+                instance_id: Some("antigravity-switch".to_owned()),
+                display_name: None,
+                config: json!({
+                    "authMethodId": "oauth-personal",
+                }),
+            })
+            .expect("switch to oauth-personal"),
+        ),
+    )
+    .await;
+    assert_eq!(
+        cfg_personal.instance.auth_state,
+        Some(AgentAuthState::Unauthenticated)
+    );
+    assert!(
+        cfg_personal.instance.models.is_empty(),
+        "unauthenticated oauth-personal must return empty models: {:?}",
+        cfg_personal.instance.models
+    );
+    let _probe_personal: AgentProbeResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_PROBE,
+        Some(
+            serde_json::to_value(AgentProbeParams {
+                instance_id: Some("antigravity-switch".to_owned()),
+                agent_id: None,
+                draft_config: None,
+            })
+            .expect("probe personal"),
+        ),
+    )
+    .await;
+    let personal_logs = read_acp_logs(&agy_log);
+    let last_personal = personal_logs.last().expect("personal probe log");
+    assert!(last_personal["gemini_api_key"].is_null());
+    assert!(last_personal["google_api_key"].is_null());
+    assert_eq!(
+        last_personal["ssh_connection"].as_str(),
+        Some(ANTIGRAVITY_SSH_CONNECTION_TRICK)
+    );
+    assert_eq!(last_personal["force_file_storage"].as_str(), Some("1"));
+
+    // 3. Switch to `oauth-business` WITHOUT clearing `secretEnv`:
+    //    (a) Before login (no token file): models MUST be empty (anti-keychain-leak guard) and
+    //        ACP subprocess receives `SSH_CONNECTION` + `AGY_ACP_FORCE_FILE_STORAGE=1` with zero API keys.
+    fs::write(&agy_log, "").expect("reset agy log");
+    let cfg_biz: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(
+            serde_json::to_value(AgentConfigureParams {
+                agent_id: "acp".to_owned(),
+                instance_id: Some("antigravity-switch".to_owned()),
+                display_name: None,
+                config: json!({
+                    "authMethodId": "oauth-business",
+                    "gcpProject": "corp-vertex",
+                }),
+            })
+            .expect("switch to oauth-business"),
+        ),
+    )
+    .await;
+    assert!(
+        cfg_biz.instance.models.is_empty(),
+        "unauthenticated oauth-business must NOT leak global keychain models: {:?}",
+        cfg_biz.instance.models
+    );
+    let _probe_biz: AgentProbeResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_PROBE,
+        Some(
+            serde_json::to_value(AgentProbeParams {
+                instance_id: Some("antigravity-switch".to_owned()),
+                agent_id: None,
+                draft_config: None,
+            })
+            .expect("probe biz"),
+        ),
+    )
+    .await;
+    let biz_logs = read_acp_logs(&agy_log);
+    let last_biz = biz_logs.last().expect("biz probe log");
+    assert!(last_biz["gemini_api_key"].is_null());
+    assert!(last_biz["google_api_key"].is_null());
+    assert_eq!(
+        last_biz["ssh_connection"].as_str(),
+        Some(ANTIGRAVITY_SSH_CONNECTION_TRICK)
+    );
+    assert_eq!(last_biz["force_file_storage"].as_str(), Some("1"));
+
+    //    (b) Once isolated `antigravity-oauth-token` exists, `oauth-business` discovers models
+    //        via isolated ACP session (NOT `agy models`), preserving file-storage isolation!
+    fs::write(&agy_log, "").expect("reset agy log");
+    let biz_tok = switch_dir
+        .join(ANTIGRAVITY_APP_DATA_DIR)
+        .join(ANTIGRAVITY_OAUTH_TOKEN_FILE);
+    fs::write(&biz_tok, "tok-biz-1").expect("write oauth-business token");
+    let listed_biz: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    let biz_inst = listed_biz
+        .instances
+        .iter()
+        .find(|i| i.id == "antigravity-switch")
+        .expect("antigravity-switch listed");
+    assert_eq!(biz_inst.auth_state, Some(AgentAuthState::Authenticated));
+    let biz_model_ids: Vec<&str> = biz_inst.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        biz_model_ids,
+        vec!["gemini-2.5-enterprise"],
+        "authenticated oauth-business must discover models over isolated ACP session (not `agy models`)"
+    );
+
+    // 4. Switch to `agent-platform`: keeps GOOGLE_API_KEY, strips GEMINI_API_KEY & SSH trick.
+    fs::write(&agy_log, "").expect("reset agy log");
+    let _cfg_plat: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(
+            serde_json::to_value(AgentConfigureParams {
+                agent_id: "acp".to_owned(),
+                instance_id: Some("antigravity-switch".to_owned()),
+                display_name: None,
+                config: json!({
+                    "authMethodId": "agent-platform",
+                }),
+            })
+            .expect("switch to agent-platform"),
+        ),
+    )
+    .await;
+    let _probe_plat: AgentProbeResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_PROBE,
+        Some(
+            serde_json::to_value(AgentProbeParams {
+                instance_id: Some("antigravity-switch".to_owned()),
+                agent_id: None,
+                draft_config: None,
+            })
+            .expect("probe platform"),
+        ),
+    )
+    .await;
+    let plat_logs = read_acp_logs(&agy_log);
+    let last_plat = plat_logs.last().expect("platform probe log");
+    assert!(last_plat["gemini_api_key"].is_null());
+    assert_eq!(
+        last_plat["google_api_key"].as_str(),
+        Some("gk-platform-stale")
+    );
+    assert!(last_plat["ssh_connection"].is_null());
+    assert!(last_plat["force_file_storage"].is_null());
+
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_and_codex_per_instance_isolated_oauth_shadow_home_and_api_gateway() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let profile_path = temp_dir.path().join("profile");
+    let bin_dir = temp_dir.path().join("bin");
+    let native_claude_dir = temp_dir.path().join("native-claude");
+    let native_codex_dir = temp_dir.path().join("native-codex");
+    fs::create_dir_all(&profile_path).expect("profile dir");
+    fs::create_dir_all(&bin_dir).expect("bin dir");
+    fs::create_dir_all(native_claude_dir.join("skills")).expect("claude skills");
+    fs::write(native_claude_dir.join("CLAUDE.md"), "# Native Claude\n").expect("CLAUDE.md");
+    fs::create_dir_all(native_codex_dir.join("sessions")).expect("codex sessions");
+    fs::write(native_codex_dir.join("config.toml"), "model = \"gpt-5\"\n").expect("config.toml");
+    fs::write(
+        native_codex_dir.join("auth.json"),
+        r#"{"OPENAI_API_KEY":"native-key-do-not-touch"}"#,
+    )
+    .expect("native codex auth.json");
+
+    let claude_probe_dump = temp_dir.path().join("claude-probe-env.txt");
+    let mock_claude = bin_dir.join("claude");
     write_executable(
         &mock_claude,
         &format!(
@@ -583,11 +1535,20 @@ if [ "$1" = "--version" ]; then
   echo "2.1.250 (Claude Code)"
   exit 0
 fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  echo "Open https://claude.ai/oauth/authorize?state=claude-work-1"
+  mkdir -p "$CLAUDE_CONFIG_DIR"
+  printf '{{"token":"isolated-claude-token"}}\n' > "$CLAUDE_CONFIG_DIR/.credentials.json"
+  exit 0
+fi
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  if [ -n "$CLAUDE_CONFIG_DIR" ] && [ -f "$CLAUDE_CONFIG_DIR/.credentials.json" ]; then
+    echo '{{"loggedIn":true,"authMethod":"oauth","subscriptionType":"max","email":"work@example.com"}}'
+    exit 0
+  fi
   echo '{{"loggedIn":false}}'
   exit 1
 fi
-# Handle single control_request(initialize) on stdin and dump received account env.
 printf "BASE=%s\nTOKEN=%s\nAPIKEY=<%s>\nCFGDIR=%s\n" \
   "$ANTHROPIC_BASE_URL" "$ANTHROPIC_AUTH_TOKEN" "$ANTHROPIC_API_KEY" "$CLAUDE_CONFIG_DIR" \
   > "{}"
@@ -597,230 +1558,34 @@ req_id="${{after%%\"*}}"
 printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"models":[{{"value":"glm-4.7","displayName":"GLM 4.7"}}]}}}}}}\n' "$req_id"
 exit 0
 "#,
-            env_dump_path.display()
+            claude_probe_dump.display()
         ),
     );
 
-    let fixture = Rfc06Fixture::new(Some(mock_claude.clone())).await;
-
-    // 1. `account.list` returns both Claude and Codex families.
-    let listed: AccountListResult = call_ok(
-        &fixture.dispatcher,
-        desktop_only::ACCOUNT_LIST,
-        Some(serde_json::to_value(AccountListParams { family: None }).expect("params")),
-    )
-    .await;
-    assert_eq!(listed.families.len(), 2);
-
-    // 2. Create a GLM Coding API Gateway account via `account.upsertApiGateway`.
-    let upserted: AccountUpsertApiGatewayResult = call_ok(
-        &fixture.dispatcher,
-        desktop_only::ACCOUNT_UPSERT_API_GATEWAY,
-        Some(
-            serde_json::to_value(AccountUpsertApiGatewayParams {
-                family: AccountFamily::Claude,
-                account_id: None,
-                label: "GLM Coding".to_owned(),
-                provider_preset: Some("glm-coding".to_owned()),
-                base_url: Some("https://open.bigmodel.cn/api/anthropic".to_owned()),
-                api_key: Some("glm-secret-token-789".to_owned()),
-                auth_env_var: Some("ANTHROPIC_AUTH_TOKEN".to_owned()),
-                model_overrides: BTreeMap::from([(
-                    "ANTHROPIC_MODEL".to_owned(),
-                    "glm-4.7".to_owned(),
-                )]),
-            })
-            .expect("params"),
-        ),
-    )
-    .await;
-    let gw_id = upserted.account.id.clone();
-    assert!(upserted.account.has_api_key);
-    assert_eq!(
-        upserted.account.provider_preset.as_deref(),
-        Some("glm-coding")
-    );
-
-    // Plaintext secret MUST NOT appear in `settings.json`.
-    let raw_settings =
-        fs::read_to_string(fixture.profile_path.join("settings.json")).expect("read settings.json");
-    assert!(!raw_settings.contains("glm-secret-token-789"));
-
-    // 3. Select and rename the account.
-    let selected: AccountSelectResult = call_ok(
-        &fixture.dispatcher,
-        desktop_only::ACCOUNT_SELECT,
-        Some(
-            serde_json::to_value(AccountSelectParams {
-                family: AccountFamily::Claude,
-                account_id: Some(gw_id.clone()),
-            })
-            .expect("params"),
-        ),
-    )
-    .await;
-    assert_eq!(
-        selected.family_state.active_account_id.as_deref(),
-        Some(gw_id.as_str())
-    );
-
-    let renamed: AccountRenameResult = call_ok(
-        &fixture.dispatcher,
-        desktop_only::ACCOUNT_RENAME,
-        Some(
-            serde_json::to_value(AccountRenameParams {
-                account_id: gw_id.clone(),
-                label: "GLM 团队版".to_owned(),
-            })
-            .expect("params"),
-        ),
-    )
-    .await;
-    assert_eq!(renamed.account.label, "GLM 团队版");
-
-    // 4. Configure a pinned Claude instance pointing at our mock Claude binary.
-    let pinned_cfg: AgentConfigureResult = call_ok(
-        &fixture.dispatcher,
-        desktop_only::AGENT_CONFIGURE,
-        Some(
-            serde_json::to_value(AgentConfigureParams {
-                agent_id: "claude".to_owned(),
-                instance_id: Some("claude-glm".to_owned()),
-                display_name: Some("Claude GLM".to_owned()),
-                config: json!({
-                    "binaryPath": mock_claude.to_string_lossy().to_string(),
-                    "accountBinding": {
-                        "mode": "pinned",
-                        "accountId": gw_id
-                    }
-                }),
-            })
-            .expect("params"),
-        ),
-    )
-    .await;
-    assert!(pinned_cfg.instance.available);
-    assert_eq!(
-        pinned_cfg.instance.account_binding,
-        AgentAccountBinding::Pinned {
-            account_id: gw_id.clone()
-        }
-    );
-    assert_eq!(
-        pinned_cfg.instance.version.as_deref(),
-        Some("2.1.250 (Claude Code)")
-    );
-
-    // 5. Unified `agent.probe` on Claude instance succeeds AND injects Account Pool env!
-    let probed: AgentProbeResult = call_ok(
-        &fixture.dispatcher,
-        desktop_only::AGENT_PROBE,
-        Some(
-            serde_json::to_value(AgentProbeParams {
-                instance_id: Some("claude-glm".to_owned()),
-                agent_id: None,
-                draft_config: None,
-            })
-            .expect("params"),
-        ),
-    )
-    .await;
-    assert!(
-        probed.probe.ok,
-        "Claude agent.probe should succeed: {:?}",
-        probed.probe
-    );
-    assert_eq!(
-        probed.probe.protocol_version.as_deref(),
-        Some("claude-stream-json")
-    );
-    let dumped = fs::read_to_string(&env_dump_path).expect("read dumped env");
-    assert!(
-        dumped.contains("BASE=https://open.bigmodel.cn/api/anthropic"),
-        "expected ANTHROPIC_BASE_URL in probe env, got:\n{dumped}"
-    );
-    assert!(
-        dumped.contains("TOKEN=glm-secret-token-789"),
-        "expected ANTHROPIC_AUTH_TOKEN in probe env, got:\n{dumped}"
-    );
-    assert!(
-        dumped.contains("APIKEY=<>"),
-        "expected empty ANTHROPIC_API_KEY guard in probe env, got:\n{dumped}"
-    );
-    assert!(
-        dumped.contains(&format!("accounts/claude/{gw_id}/home")),
-        "expected isolated CLAUDE_CONFIG_DIR in probe env, got:\n{dumped}"
-    );
-
-    // 6. Verify Mobile redaction strips `configSummary` and host paths in `statusMessage`.
-    let mut dirty = pinned_cfg.instance.clone();
-    dirty.status_message = Some(format!(
-        "failed running {} with /Users/alice/.claude/settings.json",
-        mock_claude.display()
-    ));
-    let mobile_view = dirty.for_role(DeviceRole::Mobile);
-    assert!(mobile_view.config_summary.is_none());
-    let msg = mobile_view.status_message.as_deref().unwrap_or("");
-    assert!(!msg.contains("/Users/alice"));
-    assert!(!msg.contains(&mock_claude.to_string_lossy().to_string()));
-
-    // 7. Deleting the gateway account automatically unbinds `claude-glm` back to `FollowActive`.
-    let deleted: AccountDeleteResult = call_ok(
-        &fixture.dispatcher,
-        desktop_only::ACCOUNT_DELETE,
-        Some(
-            serde_json::to_value(AccountDeleteParams {
-                account_id: gw_id.clone(),
-            })
-            .expect("params"),
-        ),
-    )
-    .await;
-    assert!(deleted.deleted);
-    assert_eq!(deleted.family_state.active_account_id, None);
-
-    let after_del: AgentListResult =
-        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
-    let glm_inst = after_del
-        .instances
-        .iter()
-        .find(|i| i.id == "claude-glm")
-        .expect("claude-glm remains configured");
-    assert_eq!(
-        glm_inst.account_binding,
-        AgentAccountBinding::FollowActive {}
-    );
-
-    fixture.shutdown().await;
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn mobile_instance_sync_carries_account_pool_config_dir_and_async_oauth_updates() {
-    let temp_dir = TempDir::new().expect("temp dir");
-    let profile_path = temp_dir.path().join("profile");
-    let bin_dir = temp_dir.path().join("bin");
-    fs::create_dir_all(&profile_path).expect("profile dir");
-    fs::create_dir_all(&bin_dir).expect("bin dir");
-
-    // Mock Claude CLI that succeeds OAuth login asynchronously after emitting an https:// URL.
-    let mock_claude = temp_dir.path().join("mock-claude-oauth.sh");
+    let mock_codex = bin_dir.join("codex");
     write_executable(
-        &mock_claude,
+        &mock_codex,
         r#"#!/bin/sh
-if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
-  echo "Open https://claude.ai/oauth/authorize?state=mobile-sync"
-  sleep 0.15
-  printf '{"accessToken":"tok"}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
+if [ "$1" = "login" ] && [ "$2" = "status" ]; then
+  [ -f "$CODEX_HOME/auth.json" ] && exit 0 || exit 1
+fi
+if [ "$1" = "login" ]; then
+  echo "Open https://auth.openai.com/authorize?state=codex-1"
+  mkdir -p "$CODEX_HOME"
+  printf '{"tokens":{"access_token":"tok-codex-work"}}\n' > "$CODEX_HOME/auth.json"
   exit 0
 fi
-if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
-  if [ -f "$CLAUDE_CONFIG_DIR/.credentials.json" ]; then
-    echo '{"loggedIn":true,"authMethod":"oauth","subscriptionType":"max","email":"mob@example.com"}'
-    exit 0
-  fi
-  echo '{"loggedIn":false}'
-  exit 1
+exit 0
+"#,
+    );
+
+    let mock_codex_acp = bin_dir.join("codex-acp");
+    write_executable(
+        &mock_codex_acp,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "codex-acp 0.4.0"
+  exit 0
 fi
 exit 0
 "#,
@@ -828,7 +1593,7 @@ exit 0
 
     let settings_store = SettingsStore::in_profile_dir(&profile_path);
     let master_key = MasterKey::from_bytes([0x51; 32]);
-    let storage = StorageHandle::open(profile_path.join("pigcode.db")).expect("open sqlite db");
+    let storage = StorageHandle::open(profile_path.join("pigcode.db")).expect("open sqlite");
     let checkpoints = CheckpointEngine::new(GitCli::new());
     let registry = AgentRegistry::new();
     registry.register(Arc::new(ClaudeAdapter::new()) as Arc<dyn AgentAdapter>);
@@ -837,7 +1602,7 @@ exit 0
     let transport = Arc::new(
         TransportService::start(
             TransportConfig {
-                default_host_name: "Mobile Sync Host".to_owned(),
+                default_host_name: "Per-Instance Auth Test Host".to_owned(),
                 lan: None,
                 handshake_step_timeout: Duration::from_secs(5),
                 ..TransportConfig::default()
@@ -849,7 +1614,6 @@ exit 0
         .await
         .expect("start transport"),
     );
-
     let scheduler = RunScheduler::new(
         storage.clone(),
         checkpoints,
@@ -863,8 +1627,6 @@ exit 0
 
     let mut host_config = HostConfig::local_default();
     host_config.profile_dir = profile_path.clone();
-    host_config.runtime = "mobile-sync-test".to_owned();
-
     let isolated_path = OsString::from(bin_dir.as_os_str());
     let mut deps = DesktopRpcDeps::from_host_components(
         &host_config,
@@ -875,37 +1637,37 @@ exit 0
         master_key.clone(),
     );
     deps.effective_path = Some(isolated_path.clone());
-    let account_manager = AccountManager::with_scan_roots(
+    let instance_auth = InstanceAuthManager::with_scan_roots(
         profile_path.clone(),
-        settings_store.clone(),
-        master_key.clone(),
         ProcessTreeRegistry::new(&profile_path),
         Some(isolated_path.clone()),
-        AccountScanRoots {
-            claude_native_dir: Some(temp_dir.path().join("empty-claude")),
-            codex_native_dir: Some(temp_dir.path().join("empty-codex")),
-            claude_cli_override: Some(mock_claude),
-            codex_cli_override: None,
+        InstanceScanRoots {
+            claude_native_dir: Some(native_claude_dir.clone()),
+            codex_native_dir: Some(native_codex_dir.clone()),
+            gemini_native_dir: Some(temp_dir.path().join("empty-gemini")),
+            claude_cli_override: Some(mock_claude.clone()),
+            codex_cli_override: Some(mock_codex.clone()),
+            agy_cli_override: None,
         },
     );
-    deps.account_manager = account_manager.clone();
+    deps.instance_auth = instance_auth.clone();
     let desktop = DesktopRpcDispatcher::new(deps);
 
-    let instance_sync = InstanceSyncConfig {
+    let sync_cfg = InstanceSyncConfig {
         settings_store: settings_store.clone(),
         secret_store: AgentSecretStore::in_profile_dir(&profile_path, master_key.clone()),
         capability_secret_store: CapabilitySecretStore::in_profile_dir(&profile_path, master_key),
         profile_dir: profile_path.clone(),
         effective_path: Some(isolated_path),
-        account_manager: Some(account_manager),
+        instance_auth: Some(instance_auth),
     };
     let mobile = MobileRpcDispatcher::new(
         storage.clone(),
         scheduler.clone(),
         Arc::clone(transport.device_store()),
         MobileRpcConfig {
-            runtime_name: "mobile-sync-test".to_owned(),
-            instances: load_mobile_agent_instances(&instance_sync),
+            runtime_name: "per-instance-mobile".to_owned(),
+            instances: load_mobile_agent_instances(&sync_cfg),
             ..MobileRpcConfig::default()
         },
     );
@@ -913,221 +1675,329 @@ exit 0
         desktop,
         mobile.clone(),
         &scheduler,
-        Some(instance_sync.clone()),
+        Some(sync_cfg.clone()),
     );
 
-    // 1. Default host (empty `agents.instances`) synthesizes `claude` with System Default fingerprint
-    //    and NEVER exposes phantom `acp` in Mobile `thread.draftOptions`!
-    let peer = AuthenticatedPeer {
-        connection_id: Uuid::new_v4(),
-        device_id: DeviceId("mob-sync-1".to_owned()),
-        device_name: "Test Phone".to_owned(),
-        role: DeviceRole::Mobile,
-        platform: DevicePlatform::Ios,
-        channel: TransportChannel::Relay,
-        protocol_version: pigcode_protocol::PROTOCOL_VERSION,
-        capabilities: vec!["status".to_owned()],
-    };
-    let _notif_rx = mobile.connect_channel(peer.clone(), 32).await;
-    let draft_reply = mobile
-        .dispatch(
-            &peer,
-            RpcRequest::new("draft-1", shared::THREAD_DRAFT_OPTIONS, None),
-        )
-        .await;
-    let draft: ThreadDraftOptionsResult = match draft_reply {
-        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("draftOptions"),
-        other => panic!("expected Success for mobile thread.draftOptions, got {other:?}"),
-    };
-    assert!(
-        draft.instances.iter().any(|i| i.id == "claude"),
-        "Mobile draftOptions should include default claude: {:?}",
-        draft.instances
-    );
-    assert!(
-        !draft.instances.iter().any(|i| i.id == "acp"),
-        "Mobile draftOptions must NEVER expose phantom acp: {:?}",
-        draft.instances
-    );
-
-    let initial_fp = mobile
-        .instances()
-        .into_iter()
-        .find(|i| i.id == "claude")
-        .expect("synced default claude")
-        .launch_config
-        .account_fingerprint
-        .expect("default claude must carry account_fingerprint");
-
-    // 2. Create & select a Claude API Gateway account via RoleRpcDispatcher -> Mobile's default
-    //    unpersisted `claude` instance immediately picks up gateway env + rotated fingerprint!
-    let upsert_reply = role_dispatcher
+    // 1. Claude API Gateway instance (`ANTHROPIC_AUTH_TOKEN` + `ANTHROPIC_BASE_URL` -> auto `ANTHROPIC_API_KEY=""`).
+    let glm_reply = role_dispatcher
         .dispatch_local(RpcRequest::new(
-            "gw-1",
-            desktop_only::ACCOUNT_UPSERT_API_GATEWAY,
+            "cfg-glm",
+            desktop_only::AGENT_CONFIGURE,
             Some(
-                serde_json::to_value(AccountUpsertApiGatewayParams {
-                    family: AccountFamily::Claude,
-                    account_id: None,
-                    label: "GLM Mobile".to_owned(),
-                    provider_preset: Some("glm-coding".to_owned()),
-                    base_url: Some("https://open.bigmodel.cn/api/anthropic".to_owned()),
-                    api_key: Some("mob-glm-secret".to_owned()),
-                    auth_env_var: Some("ANTHROPIC_AUTH_TOKEN".to_owned()),
-                    model_overrides: BTreeMap::new(),
+                serde_json::to_value(AgentConfigureParams {
+                    agent_id: "claude".to_owned(),
+                    instance_id: Some("claude-glm".to_owned()),
+                    display_name: Some("Claude · GLM".to_owned()),
+                    config: json!({
+                        "isolatedProfile": true,
+                        "accentColor": "#2563EB",
+                        "env": {
+                            "ANTHROPIC_BASE_URL": "https://open.bigmodel.cn/api/anthropic"
+                        },
+                        "secretEnv": {
+                            "ANTHROPIC_AUTH_TOKEN": "glm-secret-token"
+                        }
+                    }),
                 })
-                .expect("params"),
+                .expect("glm params"),
             ),
         ))
         .await;
-    let gw: AccountUpsertApiGatewayResult = match upsert_reply {
-        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("upsert result"),
-        other => panic!("expected Success for upsert, got {other:?}"),
+    let glm_res: AgentConfigureResult = match glm_reply {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("decode glm"),
+        other => panic!("expected success configuring claude-glm, got {other:?}"),
     };
+    assert_eq!(
+        glm_res.instance.auth_state,
+        Some(AgentAuthState::Configured)
+    );
+    assert!(!glm_res.instance.can_sign_in);
 
-    let _ = role_dispatcher
+    let probe_reply = role_dispatcher
         .dispatch_local(RpcRequest::new(
-            "sel-1",
-            desktop_only::ACCOUNT_SELECT,
+            "probe-glm",
+            desktop_only::AGENT_PROBE,
             Some(
-                serde_json::to_value(AccountSelectParams {
-                    family: AccountFamily::Claude,
-                    account_id: Some(gw.account.id.clone()),
+                serde_json::to_value(AgentProbeParams {
+                    instance_id: Some("claude-glm".to_owned()),
+                    agent_id: None,
+                    draft_config: None,
                 })
-                .expect("params"),
+                .expect("probe params"),
+            ),
+        ))
+        .await;
+    let probe_res: AgentProbeResult = match probe_reply {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("decode probe"),
+        other => panic!("expected success probing claude-glm, got {other:?}"),
+    };
+    assert!(
+        probe_res.probe.ok,
+        "claude-glm probe must succeed: {:?}",
+        probe_res.probe
+    );
+    let dumped = fs::read_to_string(&claude_probe_dump).expect("read claude probe dump");
+    assert!(dumped.contains("BASE=https://open.bigmodel.cn/api/anthropic"));
+    assert!(dumped.contains("TOKEN=glm-secret-token"));
+    assert!(
+        dumped.contains("APIKEY=<>"),
+        "Claude gateway must inject empty ANTHROPIC_API_KEY=\"\" guard: {dumped}"
+    );
+    assert!(
+        dumped.contains("instances/claude/claude-glm"),
+        "Claude gateway must pass isolated CLAUDE_CONFIG_DIR: {dumped}"
+    );
+
+    // 2. Claude isolated OAuth instance (`agent.authStart` -> `Succeeded` -> `agent.authLogout`).
+    let _claude_work = role_dispatcher
+        .dispatch_local(RpcRequest::new(
+            "cfg-claude-work",
+            desktop_only::AGENT_CONFIGURE,
+            Some(
+                serde_json::to_value(AgentConfigureParams {
+                    agent_id: "claude".to_owned(),
+                    instance_id: Some("claude-work".to_owned()),
+                    display_name: Some("Claude · Work".to_owned()),
+                    config: json!({
+                        "isolatedProfile": true,
+                    }),
+                })
+                .expect("claude-work params"),
             ),
         ))
         .await;
 
-    let synced_after_gw = mobile
-        .instances()
-        .into_iter()
-        .find(|i| i.id == "claude")
-        .expect("synced claude after gateway select");
-    assert_eq!(
-        synced_after_gw
-            .launch_config
-            .env
-            .get("ANTHROPIC_BASE_URL")
-            .map(String::as_str),
-        Some("https://open.bigmodel.cn/api/anthropic")
+    let claude_start_reply = role_dispatcher
+        .dispatch_local(RpcRequest::new(
+            "auth-claude-start",
+            desktop_only::AGENT_AUTH_START,
+            Some(
+                serde_json::to_value(AgentAuthStartParams {
+                    instance_id: "claude-work".to_owned(),
+                })
+                .expect("authStart params"),
+            ),
+        ))
+        .await;
+    let claude_started: AgentAuthStatusResult = match claude_start_reply {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("decode authStart"),
+        other => panic!("expected claude-work authStart success, got {other:?}"),
+    };
+    let mut claude_succeeded = claude_started.phase == AgentAuthPhase::Succeeded;
+    for _ in 0..40 {
+        if claude_succeeded {
+            break;
+        }
+        let st_reply = role_dispatcher
+            .dispatch_local(RpcRequest::new(
+                "auth-claude-status",
+                desktop_only::AGENT_AUTH_STATUS,
+                Some(
+                    serde_json::to_value(AgentAuthStatusParams {
+                        login_session_id: claude_started.login_session_id.clone(),
+                    })
+                    .expect("status params"),
+                ),
+            ))
+            .await;
+        if let RpcMessage::Success(ok) = st_reply
+            && let Ok(st) = serde_json::from_value::<AgentAuthStatusResult>(ok.result)
+            && st.phase == AgentAuthPhase::Succeeded
+        {
+            claude_succeeded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        claude_succeeded,
+        "claude-work isolated OAuth login must succeed"
     );
-    assert_eq!(
-        synced_after_gw
-            .launch_config
-            .env
-            .get("ANTHROPIC_AUTH_TOKEN")
-            .map(String::as_str),
-        Some("mob-glm-secret")
+
+    let claude_logout_reply = role_dispatcher
+        .dispatch_local(RpcRequest::new(
+            "auth-claude-logout",
+            desktop_only::AGENT_AUTH_LOGOUT,
+            Some(
+                serde_json::to_value(AgentAuthLogoutParams {
+                    instance_id: "claude-work".to_owned(),
+                })
+                .expect("logout params"),
+            ),
+        ))
+        .await;
+    let claude_logout: AgentAuthLogoutResult = match claude_logout_reply {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("decode logout"),
+        other => panic!("expected claude-work logout success, got {other:?}"),
+    };
+    assert!(claude_logout.logged_out);
+    assert_eq!(claude_logout.auth_state, AgentAuthState::Unauthenticated);
+
+    // 3. Codex Shadow Home instance (`useShadowHome: true` -> symlinked sessions + private auth.json).
+    let codex_cfg_reply = role_dispatcher
+        .dispatch_local(RpcRequest::new(
+            "cfg-codex-work",
+            desktop_only::AGENT_CONFIGURE,
+            Some(
+                serde_json::to_value(AgentConfigureParams {
+                    agent_id: "acp".to_owned(),
+                    instance_id: Some("codex-work".to_owned()),
+                    display_name: Some("Codex · Work".to_owned()),
+                    config: json!({
+                        "presetId": "codex-acp",
+                        "useShadowHome": true,
+                    }),
+                })
+                .expect("codex-work params"),
+            ),
+        ))
+        .await;
+    let codex_res: AgentConfigureResult = match codex_cfg_reply {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("decode codex-work"),
+        other => panic!("expected codex-work configure success, got {other:?}"),
+    };
+    let shadow_dir = PathBuf::from(
+        codex_res
+            .instance
+            .config_summary
+            .as_ref()
+            .and_then(|c| c.shadow_home.as_deref())
+            .expect("useShadowHome: true must auto-allocate shadowHome"),
     );
+    assert!(shadow_dir.starts_with(profile_path.join("instances/codex")));
+    assert!(
+        fs::symlink_metadata(shadow_dir.join("sessions"))
+            .expect("sessions symlink")
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        !shadow_dir.join("auth.json").exists(),
+        "shadow home must not inherit native auth.json before login"
+    );
+
+    let codex_start_reply = role_dispatcher
+        .dispatch_local(RpcRequest::new(
+            "auth-codex-start",
+            desktop_only::AGENT_AUTH_START,
+            Some(
+                serde_json::to_value(AgentAuthStartParams {
+                    instance_id: "codex-work".to_owned(),
+                })
+                .expect("codex authStart params"),
+            ),
+        ))
+        .await;
+    let codex_started: AgentAuthStatusResult = match codex_start_reply {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("decode codex start"),
+        other => panic!("expected codex authStart success, got {other:?}"),
+    };
+    let mut codex_succeeded = codex_started.phase == AgentAuthPhase::Succeeded;
+    for _ in 0..40 {
+        if codex_succeeded {
+            break;
+        }
+        let st_reply = role_dispatcher
+            .dispatch_local(RpcRequest::new(
+                "auth-codex-status",
+                desktop_only::AGENT_AUTH_STATUS,
+                Some(
+                    serde_json::to_value(AgentAuthStatusParams {
+                        login_session_id: codex_started.login_session_id.clone(),
+                    })
+                    .expect("codex status params"),
+                ),
+            ))
+            .await;
+        if let RpcMessage::Success(ok) = st_reply
+            && let Ok(st) = serde_json::from_value::<AgentAuthStatusResult>(ok.result)
+            && st.phase == AgentAuthPhase::Succeeded
+        {
+            codex_succeeded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(codex_succeeded, "codex-work shadow home login must succeed");
+    assert!(shadow_dir.join("auth.json").is_file());
+
+    // Logout removes shadow home `auth.json` while keeping native `~/.codex/auth.json` untouched!
+    let codex_logout_reply = role_dispatcher
+        .dispatch_local(RpcRequest::new(
+            "auth-codex-logout",
+            desktop_only::AGENT_AUTH_LOGOUT,
+            Some(
+                serde_json::to_value(AgentAuthLogoutParams {
+                    instance_id: "codex-work".to_owned(),
+                })
+                .expect("codex logout params"),
+            ),
+        ))
+        .await;
+    let codex_logout: AgentAuthLogoutResult = match codex_logout_reply {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("decode codex logout"),
+        other => panic!("expected codex logout success, got {other:?}"),
+    };
+    assert!(codex_logout.logged_out);
+    assert!(!shadow_dir.join("auth.json").exists());
+    assert!(
+        native_codex_dir.join("auth.json").is_file(),
+        "native Codex auth.json must NEVER be touched by shadow-home logout"
+    );
+
+    // 4. Verify Mobile catalog sync carries isolated env + fingerprints without leaking host paths!
+    let synced_mobile = load_mobile_agent_instances(&sync_cfg);
+    let mob_glm = synced_mobile
+        .iter()
+        .find(|i| i.id == "claude-glm")
+        .expect("mobile claude-glm");
     assert_eq!(
-        synced_after_gw
+        mob_glm
             .launch_config
             .env
             .get("ANTHROPIC_API_KEY")
             .map(String::as_str),
         Some("")
     );
-    let gw_fp = synced_after_gw
-        .launch_config
-        .account_fingerprint
-        .clone()
-        .expect("gateway account_fingerprint");
-    assert_ne!(gw_fp, initial_fp);
+    assert!(mob_glm.launch_config.account_fingerprint.is_some());
 
-    // 3. Verify `configDir` override and legacy bare `"acp"` filtering in `load_mobile_agent_instances`.
-    let custom_cfg_dir = temp_dir.path().join("custom-claude-cfg");
-    let _ = role_dispatcher
-        .dispatch_local(RpcRequest::new(
-            "cfg-1",
-            desktop_only::AGENT_CONFIGURE,
-            Some(
-                serde_json::to_value(AgentConfigureParams {
-                    agent_id: "claude".to_owned(),
-                    instance_id: Some("claude-custom-dir".to_owned()),
-                    display_name: Some("Claude Custom Dir".to_owned()),
-                    config: json!({
-                        "configDir": custom_cfg_dir.to_string_lossy().to_string(),
-                        "defaultModelId": "default"
-                    }),
-                })
-                .expect("params"),
-            ),
-        ))
-        .await;
-    let custom_synced = mobile
-        .instances()
-        .into_iter()
-        .find(|i| i.id == "claude-custom-dir")
-        .expect("claude-custom-dir synced");
+    let mob_codex = synced_mobile
+        .iter()
+        .find(|i| i.id == "codex-work")
+        .expect("mobile codex-work");
     assert_eq!(
-        custom_synced
+        mob_codex
             .launch_config
             .env
-            .get("CLAUDE_CONFIG_DIR")
+            .get("CODEX_HOME")
             .map(String::as_str),
-        Some(custom_cfg_dir.to_string_lossy().as_ref()),
-        "instance configDir must layer above Account Pool CLAUDE_CONFIG_DIR"
+        Some(shadow_dir.to_string_lossy().as_ref())
     );
-    assert_eq!(custom_synced.default_model_id, None);
 
-    // 4. Start async OAuth login via `account.signInStart`; once it finishes in the background and
-    //    emits `CapabilitiesChanged::Agents`, the Desktop->Mobile event bridge MUST automatically
-    //    re-sync Mobile's instance catalog with the newly activated OAuth account!
-    let start_reply = role_dispatcher
-        .dispatch_local(RpcRequest::new(
-            "oauth-1",
-            desktop_only::ACCOUNT_SIGN_IN_START,
-            Some(
-                serde_json::to_value(AccountSignInStartParams {
-                    family: AccountFamily::Claude,
-                    account_id: None,
-                    label: Some("OAuth Mobile".to_owned()),
-                })
-                .expect("params"),
-            ),
-        ))
-        .await;
-    let started: AccountSignInStartResult = match start_reply {
-        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("signInStart"),
-        other => panic!("expected Success for signInStart, got {other:?}"),
+    let mobile_peer = AuthenticatedPeer {
+        connection_id: Uuid::new_v4(),
+        device_id: DeviceId("mob-auth-1".to_owned()),
+        device_name: "Phone".to_owned(),
+        role: DeviceRole::Mobile,
+        platform: DevicePlatform::Ios,
+        channel: TransportChannel::Relay,
+        protocol_version: pigcode_protocol::PROTOCOL_VERSION,
+        capabilities: vec!["status".to_owned()],
     };
-
-    // Wait for background login completion and event-bridge re-sync.
-    let mut synced_oauth = false;
-    for _ in 0..60 {
-        let status_reply = role_dispatcher
-            .dispatch_local(RpcRequest::new(
-                "oauth-st",
-                desktop_only::ACCOUNT_SIGN_IN_STATUS,
-                Some(
-                    serde_json::to_value(AccountSignInStatusParams {
-                        login_session_id: started.login_session_id.clone(),
-                    })
-                    .expect("params"),
-                ),
-            ))
-            .await;
-        if let RpcMessage::Success(ok) = status_reply
-            && let Ok(st) = serde_json::from_value::<AccountSignInStartResult>(ok.result)
-            && st.phase == AccountSignInPhase::Succeeded
-            && let Some(claude) = mobile.instances().into_iter().find(|i| i.id == "claude")
-            && claude
-                .launch_config
-                .env
-                .get("CLAUDE_CONFIG_DIR")
-                .is_some_and(|dir| dir.contains(&started.account_id))
-            && claude.launch_config.account_fingerprint.as_deref() != Some(gw_fp.as_str())
-        {
-            synced_oauth = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let draft_reply = mobile
+        .dispatch(
+            &mobile_peer,
+            RpcRequest::new("mob-draft", shared::THREAD_DRAFT_OPTIONS, None),
+        )
+        .await;
+    let raw_draft = serde_json::to_string(&draft_reply).expect("serialize mobile draft");
     assert!(
-        synced_oauth,
-        "Mobile instance catalog must auto-resync after async OAuth signInStart completion; current={:?}",
-        mobile.instances()
+        !raw_draft.contains(&profile_path.to_string_lossy().to_string()),
+        "Mobile thread.draftOptions must never leak host profile_path: {raw_draft}"
+    );
+    assert!(
+        !raw_draft.contains("glm-secret-token"),
+        "Mobile thread.draftOptions must never leak sealed secrets: {raw_draft}"
     );
 
     role_dispatcher.shutdown().await;
@@ -1237,17 +2107,17 @@ exit 0
     //    both auto-discovered presets with zero host binary path leakage.
     let master_key = MasterKey::from_bytes([0x42; 32]);
     let isolated_path = OsString::from(fixture.bin_dir.as_os_str());
-    let account_manager = AccountManager::with_scan_roots(
+    let instance_auth = InstanceAuthManager::with_scan_roots(
         fixture.profile_path.clone(),
-        fixture.settings_store.clone(),
-        master_key.clone(),
         ProcessTreeRegistry::new(&fixture.profile_path),
         Some(isolated_path.clone()),
-        AccountScanRoots {
+        InstanceScanRoots {
             claude_native_dir: Some(fixture._temp_dir.path().join("empty-claude")),
             codex_native_dir: Some(fixture._temp_dir.path().join("empty-codex")),
+            gemini_native_dir: Some(fixture._temp_dir.path().join("empty-gemini")),
             claude_cli_override: None,
             codex_cli_override: None,
+            agy_cli_override: None,
         },
     );
     let sync_cfg = InstanceSyncConfig {
@@ -1259,7 +2129,7 @@ exit 0
         ),
         profile_dir: fixture.profile_path.clone(),
         effective_path: Some(isolated_path),
-        account_manager: Some(account_manager),
+        instance_auth: Some(instance_auth),
     };
     let mobile = MobileRpcDispatcher::new(
         fixture.storage.clone(),
@@ -1925,14 +2795,28 @@ for raw in sys.stdin:
         .collect();
     assert!(
         agy_entries.iter().any(|e| {
-            e["argv"] == json!(["acp", "--gemini-dir", agy_work_dir.to_string_lossy()])
+            e["argv"]
+                == json!([
+                    "acp",
+                    "--gemini-dir",
+                    agy_work_dir.to_string_lossy(),
+                    "--app-data-dir",
+                    ANTIGRAVITY_APP_DATA_DIR
+                ])
         }),
-        "expected antigravity-work spawn with argv=[\"acp\", \"--gemini-dir\", {}], got {agy_entries:?}",
+        "expected antigravity-work spawn with argv=[\"acp\", \"--gemini-dir\", {}, \"--app-data-dir\", \"antigravity-acp\"], got {agy_entries:?}",
         agy_work_dir.display()
     );
     assert!(
         agy_entries.iter().any(|e| {
-            e["argv"] == json!(["acp", "--gemini-dir", agy_override_dir.to_string_lossy()])
+            e["argv"]
+                == json!([
+                    "acp",
+                    "--gemini-dir",
+                    agy_override_dir.to_string_lossy(),
+                    "--app-data-dir",
+                    ANTIGRAVITY_APP_DATA_DIR
+                ])
         }),
         "expected draft probe spawn preserving explicit --gemini-dir without duplicate, got {agy_entries:?}"
     );
@@ -1949,7 +2833,7 @@ for raw in sys.stdin:
         ),
         profile_dir: fixture.profile_path.clone(),
         effective_path: Some(isolated_path),
-        account_manager: None,
+        instance_auth: None,
     };
     let mobile_instances = load_mobile_agent_instances(&sync_cfg);
     for expected_id in [
@@ -1987,7 +2871,33 @@ for raw in sys.stdin:
             "acp".to_owned(),
             "--gemini-dir".to_owned(),
             agy_work_dir.to_string_lossy().into_owned(),
+            "--app-data-dir".to_owned(),
+            ANTIGRAVITY_APP_DATA_DIR.to_owned(),
         ]
+    );
+    assert_eq!(
+        mob_agy_work
+            .launch_config
+            .env
+            .get("SSH_CONNECTION")
+            .map(String::as_str),
+        Some(ANTIGRAVITY_SSH_CONNECTION_TRICK)
+    );
+    assert_eq!(
+        mob_agy_work
+            .launch_config
+            .env
+            .get("AGY_ACP_FORCE_FILE_STORAGE")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(
+        mob_agy_work
+            .launch_config
+            .env_remove
+            .iter()
+            .any(|k| k == "GEMINI_API_KEY"),
+        "isolated Antigravity launch_config must strip ambient GEMINI_API_KEY"
     );
 
     // 5. Deleting `opencode-work` MUST delete only `opencode-work` and MUST NOT dismiss `opencode-acp`!

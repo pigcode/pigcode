@@ -10,23 +10,20 @@ use std::time::{Duration, Instant};
 
 use pigcode_client::{HostChannel, ThreadTimeline};
 use pigcode_protocol::methods::{
-    AccountRenameParams, AccountSignInStartParams, AccountUpsertApiGatewayParams,
     AcpRegistryInstallParams, AcpRegistryUninstallParams, AgentProbeParams, McpImportParams,
     McpToggleParams, McpUpsertParams, SkillDeleteParams, SkillImportParams, SkillToggleParams,
     SkillUpsertParams,
 };
 use pigcode_protocol::pairing::DesktopPairPayload;
 use pigcode_protocol::{
-    AccountAuthState, AccountFamily, AccountFamilyState, AccountSignInPhase,
-    AccountSignInStatusResult, AcpAuthMethodSummary, AcpProbeCapabilities, AcpProbeResult,
-    AgentAccountBinding, AgentAccountKind, AgentAccountSummary, AgentConfigSummary,
-    AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
+    AcpAuthMethodSummary, AcpProbeCapabilities, AcpProbeResult, AgentAuthPhase, AgentAuthState,
+    AgentConfigSummary, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
     ApprovalDecision as ProtoApprovalDecision, CapabilityChangeKind, CheckpointId,
     CheckpointPhase as ProtoCheckpointPhase, DESKTOP_MAX_IMAGE_BYTES, DeviceRole, HostEvent,
     HostId, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource, McpToolSummary,
     McpTransport, PermissionMode, ProjectId, QuestionAnswer, RunId, SkillDetail, SkillRef,
-    SkillScope, SkillSource, SkillSummary, SystemDefaultAccountSummary, ThreadEventPayload,
-    ThreadId, ThreadStatus, WorktreeId, WorktreeStatus,
+    SkillScope, SkillSource, SkillSummary, ThreadEventPayload, ThreadId, ThreadStatus, WorktreeId,
+    WorktreeStatus,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
@@ -38,15 +35,16 @@ use crate::host_bridge::{
     format_relative_timestamp,
 };
 use crate::state::{
-    AGENT_ACCENT_PALETTE, AccountPoolUiState, ActivePairingState, AddAgentTab, AgentConfigItem,
-    AgentDetailDraft, AgentModelItem, AgentPaneSelection, ApiGatewayDraft, AppearanceFontSizeField,
-    AppearanceHexField, CheckpointItem, CheckpointPhase, CustomAcpDraft, DesktopState, HomeView,
-    HostUiMeta, ImageLightboxState, LocalPreviewProbeStatus, McpEditorDraft, McpImportDraft,
-    McpModal, McpTransportChoice, MultiInstanceProvider, NewInstanceDraft, OptimisticUserMessage,
-    PrimaryNav, ProjectUiItem, RemoteHostDialog, RemotePairingBanner, RenameAccountDraft,
-    SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow, SettingsSection, SkillEditorDraft,
-    SkillImportDraft, ThreadDisplay, TurnCheckpointDiff, WorkbenchDiffScope, WorkbenchTab,
-    WorkbenchTabKind, schedule_label_for_mins,
+    AGENT_ACCENT_PALETTE, ActivePairingState, AddAgentTab, AgentAuthFlowUiState, AgentConfigItem,
+    AgentDetailDraft, AgentModelItem, AgentPaneSelection, AntigravityAuthMode,
+    AppearanceFontSizeField, AppearanceHexField, CLAUDE_GATEWAY_PRESETS, CheckpointItem,
+    CheckpointPhase, ClaudeAuthMode, CodexAuthMode, CodexCreateAuthMode, CustomAcpDraft,
+    DesktopState, HomeView, HostUiMeta, ImageLightboxState, LocalPreviewProbeStatus,
+    McpEditorDraft, McpImportDraft, McpModal, McpTransportChoice, MultiInstanceProvider,
+    NewInstanceDraft, OptimisticUserMessage, PrimaryNav, ProjectUiItem, RemoteHostDialog,
+    RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow, SettingsSection,
+    SkillEditorDraft, SkillImportDraft, ThreadDisplay, TurnCheckpointDiff, WorkbenchDiffScope,
+    WorkbenchTab, WorkbenchTabKind, detect_claude_gateway_preset, schedule_label_for_mins,
 };
 use crate::ui::theme::{
     AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
@@ -92,11 +90,11 @@ impl DesktopState {
         self.copied_feedback_expires_at = None;
         self.home_view = HomeView::NewThread;
         self.settings.agents.clear();
-        self.host_account_families.clear();
-        self.settings.account_pool = AccountPoolUiState::default();
+        self.settings.agent_auth_flow = None;
+        self.settings.agent_auth_busy_id = None;
+        self.settings.pending_auto_auth_instance_id = None;
         self.settings.agent_detail = AgentDetailDraft::default();
         self.settings.agent_pane_selection = AgentPaneSelection::Agent("claude".into());
-        self.settings.agent_binding_menu_open = false;
         self.settings.new_instance_draft = NewInstanceDraft::default();
         self.settings.pending_select_agent_id = None;
         self.settings.pending_probe_agent_id = None;
@@ -255,7 +253,6 @@ impl DesktopState {
                     slot.pairing_view = payload.pairing_view;
                     slot.devices = payload.devices;
                 }
-                self.apply_account_families_for_host(&host_id.0, payload.account_families);
                 if self.settings.active_host_id == host_id.0 {
                     self.settings.host_name_edit.replace_text(&host_name);
                 }
@@ -386,10 +383,6 @@ impl DesktopState {
                         CapabilityChangeKind::Agents => {
                             self.send_bridge(BridgeCommand::AgentRefresh {
                                 host_id: host_id.clone(),
-                            });
-                            self.send_bridge(BridgeCommand::AccountList {
-                                host_id: host_id.clone(),
-                                family: None,
                             });
                             if self.settings.active_host_id == host_id.0 {
                                 self.refresh_acp_registry(false);
@@ -621,125 +614,269 @@ impl DesktopState {
                     }
                 }
                 if self.settings.active_host_id == host_id.0 && select_after_save {
-                    self.settings.pending_select_agent_id = Some(inst_id);
+                    self.settings.pending_select_agent_id = Some(inst_id.clone());
                 }
                 self.sync_from_store();
                 self.ensure_selected_agent_valid();
+                if self.settings.active_host_id == host_id.0
+                    && self.settings.pending_auto_auth_instance_id.as_deref()
+                        == Some(inst_id.as_str())
+                {
+                    self.settings.pending_auto_auth_instance_id = None;
+                    self.start_agent_auth(&inst_id);
+                }
             }
-            BridgeEvent::AccountListLoaded { host_id, result } => match result {
-                Ok(families) => {
-                    self.apply_account_families_for_host(&host_id.0, families);
-                    if self.settings.active_host_id == host_id.0 {
-                        self.settings.account_pool.loading = false;
-                        self.settings.account_pool.error = None;
-                    }
-                }
-                Err(err) => {
-                    if self.settings.active_host_id == host_id.0 {
-                        self.settings.account_pool.loading = false;
-                        self.settings.account_pool.error = Some(format!("加载账号池失败：{err}"));
-                    }
-                }
-            },
-            BridgeEvent::AccountFamilyUpdated {
+            BridgeEvent::AgentAuthUpdated {
                 host_id,
-                family_state,
-                toast,
+                instance_id,
+                login_session_id,
+                from_respond,
+                result,
             } => {
-                let family_state = *family_state;
-                let fam = family_state.family;
-                self.host_account_families
-                    .entry(host_id.0.clone())
-                    .or_default()
-                    .insert(fam, family_state.clone());
                 if self.settings.active_host_id == host_id.0 {
-                    self.settings
-                        .account_pool
-                        .families
-                        .insert(fam, family_state);
-                    self.settings.account_pool.error = None;
-                    if self.settings.account_pool.api_gateway_draft.open
-                        && self.settings.account_pool.api_gateway_draft.family == fam
+                    if let Some(ref iid) = instance_id
+                        && self.settings.agent_auth_busy_id.as_deref() == Some(iid.as_str())
                     {
-                        self.settings.account_pool.api_gateway_draft.open = false;
-                        self.settings.account_pool.api_gateway_draft.error = None;
+                        self.settings.agent_auth_busy_id = None;
                     }
-                    self.settings.account_pool.pending_delete_account_id = None;
-                    if let Some(msg) = toast {
-                        self.show_toast(msg);
-                    }
-                }
-            }
-            BridgeEvent::AccountSignInUpdated { host_id, result } => {
-                if self.settings.active_host_id == host_id.0 {
                     match result {
                         Ok(status) => {
                             let status = *status;
-                            let phase = status.phase;
-                            let msg_opt = status.message.clone();
-                            let acct_label = status.account.as_ref().map(|a| a.label.clone());
-                            match phase {
-                                AccountSignInPhase::Succeeded => {
-                                    self.settings.account_pool.active_login = None;
-                                    let label = acct_label.unwrap_or_else(|| "新账号".into());
-                                    self.show_toast(format!("已登录并启用账号「{label}」"));
+                            if self.settings.agent_auth_busy_id.as_deref()
+                                == Some(status.instance_id.as_str())
+                            {
+                                self.settings.agent_auth_busy_id = None;
+                            }
+
+                            // Check whether this instance was cancelled while `agent.authStart` was
+                            // still in-flight (even if the user also dismissed the panel).
+                            let active_matches_instance = self
+                                .settings
+                                .agent_auth_flow
+                                .as_ref()
+                                .is_some_and(|f| f.instance_id == status.instance_id);
+                            let active_matches_session =
+                                self.settings.agent_auth_flow.as_ref().is_some_and(|f| {
+                                    f.instance_id == status.instance_id
+                                        && (f.login_session_id.is_empty()
+                                            || status.login_session_id.is_empty()
+                                            || f.login_session_id == status.login_session_id)
+                                });
+                            let active_cancel_requested = active_matches_session
+                                && self.settings.agent_auth_flow.as_ref().is_some_and(|f| {
+                                    f.cancel_requested || f.phase == AgentAuthPhase::Cancelled
+                                });
+                            let pending_cancel = self
+                                .settings
+                                .pending_cancel_auth_instances
+                                .remove(&status.instance_id);
+
+                            let still_running_on_host = matches!(
+                                status.phase,
+                                AgentAuthPhase::Starting
+                                    | AgentAuthPhase::AwaitingBrowser
+                                    | AgentAuthPhase::AwaitingCode
+                                    | AgentAuthPhase::Verifying
+                            );
+                            if active_cancel_requested
+                                || (pending_cancel && !active_matches_instance)
+                            {
+                                if still_running_on_host && !status.login_session_id.is_empty() {
+                                    self.send_bridge(BridgeCommand::AgentAuthCancel {
+                                        host_id: host_id.clone(),
+                                        login_session_id: status.login_session_id.clone(),
+                                    });
                                 }
-                                AccountSignInPhase::Failed => {
-                                    self.settings.account_pool.active_login = Some(status);
+                                if active_cancel_requested
+                                    && let Some(flow) = self.settings.agent_auth_flow.as_mut()
+                                {
+                                    if !status.login_session_id.is_empty() {
+                                        flow.login_session_id = status.login_session_id;
+                                    }
+                                    flow.phase = AgentAuthPhase::Cancelled;
+                                    flow.submitting = false;
+                                    flow.cancel_requested = false;
+                                    flow.error = None;
+                                    flow.message = Some("已取消登录".into());
+                                }
+                                return;
+                            }
+
+                            if let Some(agent) = self
+                                .settings
+                                .agents
+                                .iter_mut()
+                                .find(|a| a.id == status.instance_id)
+                            {
+                                if let Some(st) = status.auth_state {
+                                    agent.auth_state = Some(st);
+                                }
+                                if status.auth_summary.is_some() {
+                                    agent.auth_summary.clone_from(&status.auth_summary);
+                                }
+                                if status.phase == AgentAuthPhase::Succeeded {
+                                    agent.can_sign_in = true;
+                                    agent.can_sign_out = !agent.config_dir.trim().is_empty()
+                                        || agent.shadow_home.is_some();
+                                }
+                            }
+
+                            // Correlate with any existing active flow so late updates from a
+                            // superseded session/instance never clobber the current flow.
+                            if let Some(flow) = self.settings.agent_auth_flow.as_mut() {
+                                if flow.instance_id != status.instance_id {
+                                    if still_running_on_host && !status.login_session_id.is_empty()
+                                    {
+                                        self.send_bridge(BridgeCommand::AgentAuthCancel {
+                                            host_id: host_id.clone(),
+                                            login_session_id: status.login_session_id,
+                                        });
+                                    }
+                                    return;
+                                }
+                                if !flow.login_session_id.is_empty()
+                                    && !status.login_session_id.is_empty()
+                                    && flow.login_session_id != status.login_session_id
+                                {
+                                    return;
+                                }
+                                flow.apply_status(&status);
+                            } else {
+                                let mut flow =
+                                    AgentAuthFlowUiState::starting(status.instance_id.clone());
+                                flow.apply_status(&status);
+                                self.settings.agent_auth_flow = Some(flow);
+                            }
+                            match status.phase {
+                                AgentAuthPhase::Succeeded => {
+                                    self.show_toast("已完成登录，模型列表已刷新");
+                                }
+                                AgentAuthPhase::Failed => {
                                     self.show_toast(format!(
-                                        "账号登录失败：{}",
-                                        msg_opt.as_deref().unwrap_or("请检查 CLI 与网络连接")
+                                        "登录失败：{}",
+                                        status
+                                            .message
+                                            .as_deref()
+                                            .unwrap_or("请检查 CLI 与网络连接")
                                     ));
                                 }
-                                AccountSignInPhase::Cancelled => {
-                                    self.settings.account_pool.active_login = None;
-                                }
-                                AccountSignInPhase::Starting
-                                | AccountSignInPhase::AwaitingBrowser => {
-                                    self.settings.account_pool.active_login = Some(status);
-                                }
+                                _ => {}
                             }
                         }
                         Err(err) => {
-                            self.settings.account_pool.error =
-                                Some(format!("启动或查询登录状态失败：{err}"));
-                            self.show_toast(format!("账号登录失败：{err}"));
+                            if let Some(flow) = self.settings.agent_auth_flow.as_mut() {
+                                let matches_active = match (&login_session_id, &instance_id) {
+                                    (Some(sid), _) if !sid.is_empty() => {
+                                        flow.login_session_id == *sid
+                                    }
+                                    (_, Some(iid)) => flow.instance_id == *iid,
+                                    _ => false,
+                                };
+                                if !matches_active {
+                                    return;
+                                }
+                                if flow.cancel_requested || flow.phase == AgentAuthPhase::Cancelled
+                                {
+                                    self.settings
+                                        .pending_cancel_auth_instances
+                                        .remove(&flow.instance_id);
+                                    flow.cancel_requested = false;
+                                    flow.submitting = false;
+                                    return;
+                                }
+                                if self.settings.agent_auth_busy_id.as_deref()
+                                    == Some(flow.instance_id.as_str())
+                                {
+                                    self.settings.agent_auth_busy_id = None;
+                                }
+                                let err_lower = err.to_ascii_lowercase();
+                                let session_gone = err_lower.contains("not found")
+                                    || err.contains("不存在")
+                                    || err.contains("已结束")
+                                    || err.contains("已过期");
+                                if from_respond && flow.auth_url.is_some() && !session_gone {
+                                    flow.submitting = false;
+                                    flow.phase = AgentAuthPhase::AwaitingCode;
+                                    flow.error = Some(err);
+                                } else {
+                                    flow.submitting = false;
+                                    flow.phase = AgentAuthPhase::Failed;
+                                    flow.error = Some(err.clone());
+                                    flow.message = Some(err.clone());
+                                    self.show_toast(format!("登录失败：{err}"));
+                                }
+                            } else if let Some(iid) = instance_id {
+                                if self.settings.pending_cancel_auth_instances.remove(&iid) {
+                                    return;
+                                }
+                                if !from_respond && login_session_id.is_none() {
+                                    let mut flow = AgentAuthFlowUiState::starting(iid);
+                                    flow.phase = AgentAuthPhase::Failed;
+                                    flow.error = Some(err.clone());
+                                    flow.message = Some(err.clone());
+                                    self.settings.agent_auth_flow = Some(flow);
+                                    self.show_toast(format!("登录失败：{err}"));
+                                }
+                            }
                         }
                     }
                 }
             }
-            BridgeEvent::AccountSignInCancelled {
+            BridgeEvent::AgentAuthCancelled {
                 host_id,
                 login_session_id,
                 cancelled,
             } => {
                 if cancelled
                     && self.settings.active_host_id == host_id.0
-                    && self
+                    && let Some(flow) = self
                         .settings
-                        .account_pool
-                        .active_login
-                        .as_ref()
-                        .is_some_and(|l| l.login_session_id == login_session_id)
+                        .agent_auth_flow
+                        .as_mut()
+                        .filter(|f| f.login_session_id == login_session_id)
                 {
-                    self.settings.account_pool.active_login = None;
+                    flow.phase = AgentAuthPhase::Cancelled;
+                    flow.submitting = false;
+                    flow.error = None;
+                    flow.message = Some("已取消登录".into());
                 }
             }
-            BridgeEvent::AccountRenamed { host_id, account } => {
-                let account = *account;
-                if let Some(host_fams) = self.host_account_families.get_mut(&host_id.0)
-                    && let Some(fam) = host_fams.get_mut(&account.family)
-                    && let Some(slot) = fam.accounts.iter_mut().find(|a| a.id == account.id)
-                {
-                    *slot = account.clone();
-                }
+            BridgeEvent::AgentAuthLoggedOut {
+                host_id,
+                instance_id,
+                result,
+            } => {
                 if self.settings.active_host_id == host_id.0 {
-                    if let Some(fam) = self.settings.account_pool.families.get_mut(&account.family)
-                        && let Some(slot) = fam.accounts.iter_mut().find(|a| a.id == account.id)
-                    {
-                        *slot = account;
+                    if self.settings.agent_auth_busy_id.as_deref() == Some(instance_id.as_str()) {
+                        self.settings.agent_auth_busy_id = None;
                     }
-                    self.settings.account_pool.rename_draft = None;
+                    match result {
+                        Ok(res) => {
+                            if let Some(agent) = self
+                                .settings
+                                .agents
+                                .iter_mut()
+                                .find(|a| a.id == res.instance_id)
+                            {
+                                agent.auth_state = Some(res.auth_state);
+                                agent.auth_summary = res.auth_summary;
+                                agent.can_sign_in = true;
+                                agent.can_sign_out = false;
+                            }
+                            if self
+                                .settings
+                                .agent_auth_flow
+                                .as_ref()
+                                .is_some_and(|f| f.instance_id == res.instance_id)
+                            {
+                                self.settings.agent_auth_flow = None;
+                            }
+                            self.show_toast("已退出登录");
+                        }
+                        Err(err) => {
+                            self.show_toast(format!("退出登录失败：{err}"));
+                        }
+                    }
                 }
             }
             BridgeEvent::AgentProbed {
@@ -1152,6 +1289,7 @@ impl DesktopState {
             }
             BridgeEvent::Toast(msg) => self.show_toast(msg),
             BridgeEvent::Error(err) => {
+                self.settings.pending_auto_auth_instance_id = None;
                 if let HomeView::PendingThread(local_id) = self.home_view {
                     self.pending_live_sends
                         .retain(|o| o.id != local_id || o.thread_id.is_some());
@@ -1221,13 +1359,6 @@ impl DesktopState {
             self.settings
                 .host_name_edit
                 .replace_text(&self.hosts[0].name);
-            if self.live_mode {
-                self.settings.account_pool.families = self
-                    .host_account_families
-                    .get(&self.settings.active_host_id)
-                    .cloned()
-                    .unwrap_or_default();
-            }
         }
 
         // 2. Projects (local host projects first, then remote projects by name).
@@ -1850,41 +1981,28 @@ impl DesktopState {
             .collect()
     }
 
-    /// Resolves a concise active/bound account label for `inst` on the active Composer host when
-    /// a non-system-default account is in effect (returns `None` when using System Default or when
-    /// no account family applies). Reads strictly from the Composer host's isolated Account Pool
-    /// cache so switching hosts in Settings never bleeds into the Composer / Model Picker.
+    /// Resolves a concise per-instance auth/status badge label for `inst` shown in Model Picker
+    /// headers and Favorites rows (omits generic system-default labels to keep the chrome quiet).
     #[must_use]
     pub fn resolve_effective_account_label(&self, inst: &AgentInstanceOption) -> Option<String> {
-        let family = inst.account_family?;
-        let composer_hid = self.active_composer_host_id();
-        let host_families = self
-            .host_account_families
-            .get(&composer_hid)
-            .or_else(|| (!self.live_mode).then_some(&self.settings.account_pool.families));
-        match &inst.account_binding {
-            AgentAccountBinding::Pinned { account_id } => {
-                if let Some(fam) = host_families.and_then(|fams| fams.get(&family))
-                    && let Some(acct) = fam.accounts.iter().find(|a| a.id == *account_id)
-                {
-                    return Some(acct.label.clone());
-                }
-                inst.auth_summary
-                    .as_deref()
-                    .and_then(|s| s.split(" · ").last())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !s.contains("系统默认"))
-                    .map(ToOwned::to_owned)
-            }
-            AgentAccountBinding::FollowActive {} => {
-                let fam = host_families?.get(&family)?;
-                let active_id = fam.active_account_id.as_deref()?;
-                fam.accounts
-                    .iter()
-                    .find(|a| a.id == active_id)
-                    .map(|a| a.label.clone())
+        if matches!(
+            inst.auth_state,
+            Some(AgentAuthState::Unauthenticated | AgentAuthState::NeedsReauth)
+        ) {
+            return Some("未登录".into());
+        }
+        let summary = inst.auth_summary.as_deref()?.trim();
+        if summary.is_empty() || summary.contains("沿用本机") || summary.contains("系统默认")
+        {
+            return None;
+        }
+        if let Some((_, rhs)) = summary.split_once(" · ") {
+            let trimmed = rhs.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
             }
         }
+        Some(summary.to_owned())
     }
 
     /// Selects an Agent instance (and optional model) in the Composer and closes the picker.
@@ -4537,28 +4655,20 @@ impl DesktopState {
             self.settings.mcp_discovered_files.clear();
             self.settings.skills.clear();
             self.settings.acp_registry_entries.clear();
-            self.settings.account_pool = AccountPoolUiState::default();
-            self.settings.account_pool.families = self
-                .host_account_families
-                .get(&self.settings.active_host_id)
-                .cloned()
-                .unwrap_or_default();
+            self.settings.agent_auth_flow = None;
+            self.settings.agent_auth_busy_id = None;
+            self.settings.pending_cancel_auth_instances.clear();
+            self.settings.pending_auto_auth_instance_id = None;
+            self.settings.pending_auto_auth_instance_id = None;
             self.settings.agent_detail = AgentDetailDraft::default();
-            self.settings.agent_binding_menu_open = false;
             self.settings.pending_confirm_delete_agent_id = None;
             self.refresh_settings_mcp();
             self.refresh_settings_skills();
             self.refresh_acp_registry(false);
-            self.refresh_account_pool();
             let target_host = self.settings_target_host_id();
             self.send_bridge(BridgeCommand::AgentRefresh {
                 host_id: target_host,
             });
-        } else if let Some(cached) = self
-            .host_account_families
-            .get(&self.settings.active_host_id)
-        {
-            self.settings.account_pool.families = cached.clone();
         }
     }
 
@@ -4569,20 +4679,13 @@ impl DesktopState {
             return;
         }
         match section {
-            SettingsSection::Accounts => self.refresh_account_pool(),
             SettingsSection::Mcp => self.refresh_settings_mcp(),
             SettingsSection::Skills => self.refresh_settings_skills(),
-            SettingsSection::Agents => {
+            SettingsSection::Agents
                 if self.settings.acp_registry_entries.is_empty()
-                    && !self.settings.acp_registry_loading
-                {
-                    self.refresh_acp_registry(false);
-                }
-                if self.settings.account_pool.families.is_empty()
-                    && !self.settings.account_pool.loading
-                {
-                    self.refresh_account_pool();
-                }
+                    && !self.settings.acp_registry_loading =>
+            {
+                self.refresh_acp_registry(false);
             }
             _ => {}
         }
@@ -5905,7 +6008,10 @@ impl DesktopState {
                 origin: Some(AgentInstanceOrigin::Custom),
                 version: None,
                 status_message: Some("自定义 ACP".into()),
-                auth_summary: None,
+                auth_state: existing.and_then(|e| e.auth_state),
+                auth_summary: existing.and_then(|e| e.auth_summary.clone()),
+                can_sign_in: existing.is_some_and(|e| e.can_sign_in),
+                can_sign_out: existing.is_some_and(|e| e.can_sign_out),
                 accent_color: existing.and_then(|e| e.accent_color.clone()),
                 preset_id: existing.and_then(|e| e.preset_id.clone()),
                 registry_id: existing.and_then(|e| e.registry_id.clone()),
@@ -5917,21 +6023,23 @@ impl DesktopState {
                     .map(|e| e.hidden_models.clone())
                     .unwrap_or_default(),
                 customized: true,
-                account_family: existing.and_then(|e| e.account_family),
-                account_binding: existing
-                    .map(|e| e.account_binding.clone())
-                    .unwrap_or_default(),
                 resolved_binary_path: existing.and_then(|e| e.resolved_binary_path.clone()),
                 has_api_key: false,
                 install_hint: None,
                 binary_path: cmd.clone(),
-                config_dir: "~/.pigcode/agents".into(),
+                config_dir: String::new(),
+                shadow_home: existing.and_then(|e| e.shadow_home.clone()),
+                gcp_project: existing.and_then(|e| e.gcp_project.clone()),
+                gcp_location: existing.and_then(|e| e.gcp_location.clone()),
                 default_model_id,
                 models,
                 config_summary: Some(AgentConfigSummary {
                     command: Some(cmd),
                     args,
                     config_dir: None,
+                    shadow_home: None,
+                    gcp_project: None,
+                    gcp_location: None,
                     env,
                     secret_env_keys,
                     has_api_key: false,
@@ -6088,63 +6196,16 @@ impl DesktopState {
         });
     }
 
-    // ---- RFC 06: Account Pool & Master-Detail Agent Management actions ----
-
-    /// Updates the per-host Account Pool cache for `host_id` and mirrors it into the Settings
-    /// Account Pool view when `host_id` is the currently active Settings host.
-    pub fn apply_account_families_for_host(
-        &mut self,
-        host_id: &str,
-        families: Vec<AccountFamilyState>,
-    ) {
-        let mut map = BTreeMap::new();
-        for fam in families {
-            map.insert(fam.family, fam);
-        }
-        if self.settings.active_host_id == host_id {
-            self.settings.account_pool.families = map.clone();
-        }
-        self.host_account_families.insert(host_id.to_owned(), map);
-    }
-
-    pub fn refresh_account_pool(&mut self) {
-        if !self.live_mode {
-            return;
-        }
-        self.settings.account_pool.loading = true;
-        let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::AccountList {
-            host_id,
-            family: None,
-        });
-    }
-
-    /// Switches the active AI provider family inside `Settings → 账号`.
-    pub fn select_account_family(&mut self, family: AccountFamily) {
-        self.settings.account_pool.rename_draft = None;
-        self.settings.account_pool.pending_delete_account_id = None;
-        if self.settings.account_pool.api_gateway_draft.open
-            && self.settings.account_pool.api_gateway_draft.family != family
-        {
-            self.settings.account_pool.api_gateway_draft.open = false;
-            self.settings.account_pool.api_gateway_draft.error = None;
-        }
-        self.settings.selected_account_family = family;
-        if self.live_mode
-            && self.settings.account_pool.families.is_empty()
-            && !self.settings.account_pool.loading
-        {
-            self.refresh_account_pool();
-        }
-    }
+    // ---- T3 Code Per-Instance Agent Management actions ----
 
     /// Switches the active right-pane mode inside Settings -> Agent Master-Detail layout.
     pub fn select_agent_pane(&mut self, selection: AgentPaneSelection) {
-        self.settings.agent_binding_menu_open = false;
-        self.settings.new_instance_draft.account_menu_open = false;
         self.settings.pending_confirm_delete_agent_id = None;
         match &selection {
             AgentPaneSelection::Agent(id) => {
+                if self.settings.pending_auto_auth_instance_id.as_deref() != Some(id.as_str()) {
+                    self.settings.pending_auto_auth_instance_id = None;
+                }
                 if let Some(pos) = self.settings.agents.iter().position(|a| a.id == *id) {
                     self.settings.selected_agent_idx = pos;
                 }
@@ -6213,11 +6274,97 @@ impl DesktopState {
             .as_ref()
             .and_then(|s| s.config_dir.clone())
             .unwrap_or_default();
+        let shadow_home = summary
+            .as_ref()
+            .and_then(|s| s.shadow_home.clone())
+            .or_else(|| agent.shadow_home.clone())
+            .unwrap_or_default();
+        let gcp_project = summary
+            .as_ref()
+            .and_then(|s| s.gcp_project.clone())
+            .or_else(|| agent.gcp_project.clone())
+            .unwrap_or_default();
+        let gcp_location = summary
+            .as_ref()
+            .and_then(|s| s.gcp_location.clone())
+            .or_else(|| agent.gcp_location.clone())
+            .unwrap_or_default();
         let auth_method = summary
             .as_ref()
             .and_then(|s| s.auth_method_id.clone())
             .unwrap_or_default();
         let live_only = summary.as_ref().is_some_and(|s| s.live_only);
+
+        let provider = MultiInstanceProvider::from_agent(&agent);
+        let env_ref = summary.as_ref().map(|s| &s.env);
+        let secret_keys_ref: &[String] = summary
+            .as_ref()
+            .map(|s| s.secret_env_keys.as_slice())
+            .unwrap_or(&[]);
+
+        let antigravity_auth_mode =
+            AntigravityAuthMode::from_method_id(if auth_method.is_empty() {
+                if secret_keys_ref
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case("GEMINI_API_KEY"))
+                {
+                    Some("gemini-api-key")
+                } else if secret_keys_ref
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case("GOOGLE_API_KEY"))
+                    || !gcp_project.is_empty()
+                {
+                    Some("agent-platform")
+                } else {
+                    None
+                }
+            } else {
+                Some(auth_method.as_str())
+            });
+
+        let has_claude_gateway = env_ref
+            .and_then(|m| m.get("ANTHROPIC_BASE_URL"))
+            .is_some_and(|v| !v.trim().is_empty())
+            || secret_keys_ref.iter().any(|k| {
+                k.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN")
+                    || k.eq_ignore_ascii_case("ANTHROPIC_API_KEY")
+            })
+            || agent.has_api_key;
+        let claude_auth_mode = if has_claude_gateway {
+            ClaudeAuthMode::ApiKeyGateway
+        } else {
+            ClaudeAuthMode::OAuth
+        };
+
+        let has_codex_gateway = env_ref
+            .and_then(|m| m.get("OPENAI_BASE_URL"))
+            .is_some_and(|v| !v.trim().is_empty())
+            || secret_keys_ref
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case("OPENAI_API_KEY"))
+            || auth_method.eq_ignore_ascii_case("openai-api-key");
+        let codex_auth_mode = if has_codex_gateway {
+            CodexAuthMode::ApiKeyGateway
+        } else {
+            CodexAuthMode::ChatGpt
+        };
+
+        let auth_base_url = match provider {
+            Some(MultiInstanceProvider::Claude) => env_ref
+                .and_then(|m| m.get("ANTHROPIC_BASE_URL"))
+                .cloned()
+                .unwrap_or_default(),
+            Some(MultiInstanceProvider::Codex) => env_ref
+                .and_then(|m| m.get("OPENAI_BASE_URL"))
+                .cloned()
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let claude_gateway_preset = if provider == Some(MultiInstanceProvider::Claude) {
+            detect_claude_gateway_preset(&auth_base_url, secret_keys_ref).to_owned()
+        } else {
+            "anthropic".to_owned()
+        };
 
         let same_agent = self.settings.agent_detail.instance_id == instance_id;
         let keep_advanced = same_agent && self.settings.agent_detail.advanced_open;
@@ -6232,12 +6379,19 @@ impl DesktopState {
             command_edit: rune::TextEdit::new(&command),
             args_edit: rune::TextEdit::new(&args),
             config_dir_edit: rune::TextEdit::new(&config_dir),
+            shadow_home_edit: rune::TextEdit::new(&shadow_home),
             auth_method_edit: rune::TextEdit::new(&auth_method),
+            antigravity_auth_mode,
+            claude_auth_mode,
+            codex_auth_mode,
+            claude_gateway_preset,
+            auth_base_url_edit: rune::TextEdit::new(&auth_base_url),
+            auth_api_key_edit: rune::TextEdit::new(""),
+            gcp_project_edit: rune::TextEdit::new(&gcp_project),
+            gcp_location_edit: rune::TextEdit::new(&gcp_location),
+            auth_error: None,
             live_only,
-            advanced_open: keep_advanced
-                || !config_dir.is_empty()
-                || !auth_method.is_empty()
-                || live_only,
+            advanced_open: keep_advanced || !auth_method.is_empty() || live_only,
             model_filter_edit: rune::TextEdit::new(&keep_filter),
             ..AgentDetailDraft::default()
         };
@@ -6286,6 +6440,10 @@ impl DesktopState {
             .unwrap_or(agent.binary_path.as_str());
         let orig_args = summary.map(|s| join_cli_args(&s.args)).unwrap_or_default();
         let orig_cfg_dir = summary.and_then(|s| s.config_dir.as_deref()).unwrap_or("");
+        let orig_shadow = summary
+            .and_then(|s| s.shadow_home.as_deref())
+            .or(agent.shadow_home.as_deref())
+            .unwrap_or("");
         let orig_auth = summary
             .and_then(|s| s.auth_method_id.as_deref())
             .unwrap_or("");
@@ -6295,6 +6453,7 @@ impl DesktopState {
             || draft.command_edit.text.trim() != orig_cmd.trim()
             || draft.args_edit.text.trim() != orig_args.trim()
             || draft.config_dir_edit.text.trim() != orig_cfg_dir.trim()
+            || draft.shadow_home_edit.text.trim() != orig_shadow.trim()
             || draft.auth_method_edit.text.trim() != orig_auth.trim()
             || draft.live_only != orig_live_only
         {
@@ -6418,6 +6577,13 @@ impl DesktopState {
             .text
             .trim()
             .to_owned();
+        let shadow_home = self
+            .settings
+            .agent_detail
+            .shadow_home_edit
+            .text
+            .trim()
+            .to_owned();
         let auth_method = self
             .settings
             .agent_detail
@@ -6426,6 +6592,8 @@ impl DesktopState {
             .trim()
             .to_owned();
         let live_only = self.settings.agent_detail.live_only;
+        let is_codex =
+            MultiInstanceProvider::from_agent(&agent) == Some(MultiInstanceProvider::Codex);
 
         let mut env_map = BTreeMap::new();
         let mut secret_env_patch = serde_json::Map::new();
@@ -6469,13 +6637,19 @@ impl DesktopState {
                 slot.name = display_name.clone();
                 slot.binary_path = command.clone();
                 slot.customized = true;
-                if !config_dir.is_empty() {
-                    slot.config_dir = config_dir.clone();
+                slot.config_dir = config_dir.clone();
+                if is_codex {
+                    slot.shadow_home = (!shadow_home.is_empty()).then_some(shadow_home.clone());
                 }
+                let prev_gcp_project = slot.gcp_project.clone();
+                let prev_gcp_location = slot.gcp_location.clone();
                 slot.config_summary = Some(AgentConfigSummary {
                     command: (!command.is_empty()).then_some(command),
                     args,
                     config_dir: (!config_dir.is_empty()).then_some(config_dir),
+                    shadow_home: slot.shadow_home.clone(),
+                    gcp_project: prev_gcp_project,
+                    gcp_location: prev_gcp_location,
                     env: env_map,
                     secret_env_keys: next_secret_keys,
                     has_api_key: slot.has_api_key,
@@ -6509,6 +6683,16 @@ impl DesktopState {
                 serde_json::json!(config_dir)
             },
         );
+        if is_codex {
+            cfg.insert(
+                "shadowHome".into(),
+                if shadow_home.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(shadow_home)
+                },
+            );
+        }
         cfg.insert("env".into(), serde_json::json!(env_map));
         if !secret_env_patch.is_empty() {
             cfg.insert(
@@ -6568,49 +6752,6 @@ impl DesktopState {
             display_name: None,
             config: serde_json::json!({ "enabled": next_enabled }),
             silent: true,
-            select_after_save: false,
-        });
-    }
-
-    /// Immediately persists `accountBinding` via partial `agent.configure` patch.
-    pub fn set_agent_account_binding(&mut self, instance_id: &str, binding: AgentAccountBinding) {
-        self.settings.agent_binding_menu_open = false;
-        let Some((agent_id, family)) = self
-            .settings
-            .agents
-            .iter_mut()
-            .find(|a| a.id == instance_id)
-            .map(|a| {
-                a.account_binding = binding.clone();
-                a.customized = true;
-                (a.agent_id.clone(), a.account_family)
-            })
-        else {
-            return;
-        };
-        if !self.live_mode {
-            let summary =
-                family.and_then(|fam| self.describe_account_binding_summary(fam, &binding));
-            if let Some(a) = self
-                .settings
-                .agents
-                .iter_mut()
-                .find(|a| a.id == instance_id)
-            {
-                a.auth_summary = summary;
-            }
-            self.sync_sample_agent_to_store(instance_id);
-            self.show_toast("已更新 Agent 账号绑定");
-            return;
-        }
-        let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::AgentConfigure {
-            host_id,
-            instance_id: Some(instance_id.to_owned()),
-            agent_id,
-            display_name: None,
-            config: serde_json::json!({ "accountBinding": binding }),
-            silent: false,
             select_after_save: false,
         });
     }
@@ -6880,8 +7021,10 @@ impl DesktopState {
                     }
                     a.enabled = true;
                     a.accent_color = None;
-                    a.account_binding = AgentAccountBinding::FollowActive {};
                     a.config_dir.clear();
+                    a.shadow_home = None;
+                    a.gcp_project = None;
+                    a.gcp_location = None;
                     a.custom_models.clear();
                     a.hidden_models.clear();
                     a.models.retain(|m| !m.is_custom);
@@ -6896,6 +7039,14 @@ impl DesktopState {
             } else {
                 self.settings.agents.retain(|a| a.id != instance_id);
                 self.settings.agent_probes.remove(instance_id);
+                if self
+                    .settings
+                    .agent_auth_flow
+                    .as_ref()
+                    .is_some_and(|f| f.instance_id == instance_id)
+                {
+                    self.settings.agent_auth_flow = None;
+                }
                 let host_id = HostId(self.settings.active_host_id.clone());
                 if let Some(slot) = self.store.host_slot_mut(&host_id) {
                     slot.agents.retain(|a| a.id != instance_id);
@@ -6929,14 +7080,13 @@ impl DesktopState {
             cfg.insert("enabled".into(), serde_json::json!(true));
             cfg.insert("accentColor".into(), serde_json::Value::Null);
             cfg.insert("configDir".into(), serde_json::Value::Null);
+            cfg.insert("shadowHome".into(), serde_json::Value::Null);
+            cfg.insert("gcpProject".into(), serde_json::Value::Null);
+            cfg.insert("gcpLocation".into(), serde_json::Value::Null);
             cfg.insert("defaultModelId".into(), serde_json::Value::Null);
             cfg.insert("env".into(), serde_json::json!({}));
             cfg.insert("customModels".into(), serde_json::json!([]));
             cfg.insert("hiddenModels".into(), serde_json::json!([]));
-            cfg.insert(
-                "accountBinding".into(),
-                serde_json::json!(AgentAccountBinding::FollowActive {}),
-            );
             if let Some(ref name) = default_name {
                 cfg.insert("displayName".into(), serde_json::json!(name));
             }
@@ -6958,396 +7108,921 @@ impl DesktopState {
         });
     }
 
-    // ---- Account Pool interactive actions ----
+    // ---- Per-Instance Interactive Authentication & Credentials actions ----
 
-    pub fn select_account(&mut self, family: AccountFamily, account_id: Option<String>) {
-        self.settings.account_pool.pending_delete_account_id = None;
-        if !self.live_mode {
-            let label = if let Some(fam) = self.settings.account_pool.families.get_mut(&family) {
-                fam.active_account_id = account_id.clone();
-                account_id
-                    .as_deref()
-                    .and_then(|aid| {
-                        fam.accounts
-                            .iter()
-                            .find(|a| a.id == aid)
-                            .map(|a| a.label.clone())
-                    })
-                    .unwrap_or_else(|| "系统默认".into())
-            } else {
-                "系统默认".into()
-            };
-            self.host_account_families.insert(
-                self.settings.active_host_id.clone(),
-                self.settings.account_pool.families.clone(),
-            );
-            self.refresh_sample_agents_account_summaries(family);
-            self.show_toast(format!("已切换默认账号为「{label}」"));
-            return;
-        }
-        let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::AccountSelect {
-            host_id,
-            family,
-            account_id,
-        });
-    }
+    /// Starts an interactive CLI authentication session (`agent.authStart`) for `instance_id`.
+    pub fn start_agent_auth(&mut self, instance_id: &str) {
+        self.settings.agent_detail.auth_error = None;
+        let provider = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == instance_id)
+            .and_then(MultiInstanceProvider::from_agent);
 
-    pub fn start_account_sign_in(
-        &mut self,
-        family: AccountFamily,
-        account_id: Option<String>,
-        label: Option<String>,
-    ) {
-        self.settings.account_pool.error = None;
         if !self.live_mode {
-            let demo_url = match family {
-                AccountFamily::Claude => "https://claude.ai/oauth/authorize?client_id=pigcode-demo",
-                AccountFamily::Codex => {
-                    "https://auth.openai.com/oauth/authorize?client_id=pigcode-demo"
+            let mut flow = AgentAuthFlowUiState::starting(instance_id);
+            flow.login_session_id = format!("demo-auth-{instance_id}");
+            match provider {
+                Some(MultiInstanceProvider::Antigravity) => {
+                    flow.phase = AgentAuthPhase::AwaitingCode;
+                    flow.auth_url = Some(
+                        "https://accounts.google.com/o/oauth2/v2/auth?client_id=pigcode-demo&redirect_uri=http://localhost:51121/oauth-callback".into(),
+                    );
+                    flow.message = Some(
+                        "在浏览器完成 Google 授权后，粘贴页面显示的授权码或完整回调链接".into(),
+                    );
                 }
-            };
-            self.settings.account_pool.active_login = Some(AccountSignInStatusResult {
-                login_session_id: format!("demo-login-{}", account_family_slug(family)),
-                family,
-                account_id: account_id
-                    .unwrap_or_else(|| format!("acct-{}-new", account_family_slug(family))),
-                phase: AccountSignInPhase::AwaitingBrowser,
-                auth_url: Some(demo_url.into()),
-                user_code: Some("PIGC-8421".into()),
-                message: Some("请在浏览器中完成授权，授权完成后会自动同步回账号池".into()),
-                account: None,
-            });
+                Some(MultiInstanceProvider::Codex) => {
+                    flow.phase = AgentAuthPhase::AwaitingBrowser;
+                    flow.auth_url = Some("https://auth.openai.com/codex/device".into());
+                    flow.user_code = Some("PIGC-8421".into());
+                    flow.message = Some("请在浏览器输入下方设备码完成 ChatGPT 登录".into());
+                }
+                _ => {
+                    flow.phase = AgentAuthPhase::AwaitingBrowser;
+                    flow.auth_url =
+                        Some("https://claude.ai/oauth/authorize?client_id=pigcode-demo".into());
+                    flow.message = Some("请在浏览器中完成登录授权，完成后会自动同步".into());
+                }
+            }
+            self.settings.agent_auth_flow = Some(flow);
             return;
         }
+
+        if let Some(prev) = self.settings.agent_auth_flow.take() {
+            let prev_in_progress = matches!(
+                prev.phase,
+                AgentAuthPhase::Starting
+                    | AgentAuthPhase::AwaitingBrowser
+                    | AgentAuthPhase::AwaitingCode
+                    | AgentAuthPhase::Verifying
+            );
+            if prev_in_progress {
+                if !prev.login_session_id.is_empty() {
+                    let prev_host = self.settings_target_host_id();
+                    self.send_bridge(BridgeCommand::AgentAuthCancel {
+                        host_id: prev_host,
+                        login_session_id: prev.login_session_id,
+                    });
+                } else if prev.instance_id != instance_id {
+                    self.settings
+                        .pending_cancel_auth_instances
+                        .insert(prev.instance_id);
+                }
+            }
+        }
+        self.settings
+            .pending_cancel_auth_instances
+            .remove(instance_id);
+        self.settings.agent_auth_busy_id = Some(instance_id.to_owned());
+        self.settings.agent_auth_flow = Some(AgentAuthFlowUiState::starting(instance_id));
         let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::AccountSignInStart {
+        self.send_bridge(BridgeCommand::AgentAuthStart {
             host_id,
-            params: AccountSignInStartParams {
-                family,
-                account_id,
-                label,
-            },
+            instance_id: instance_id.to_owned(),
         });
     }
 
-    pub fn cancel_account_sign_in(&mut self) {
-        let Some(active) = self.settings.account_pool.active_login.clone() else {
+    /// Submits the pasted OAuth authorization code / callback URL (`agent.authRespond`).
+    pub fn submit_agent_auth_code(&mut self) {
+        let Some(flow) = self.settings.agent_auth_flow.as_mut() else {
             return;
         };
-        if !matches!(
-            active.phase,
-            AccountSignInPhase::Starting | AccountSignInPhase::AwaitingBrowser
-        ) {
-            self.settings.account_pool.active_login = None;
+        let code = flow.code_input.text.trim().to_owned();
+        if code.is_empty() {
+            flow.error = Some("请粘贴浏览器页面显示的授权码或完整回调链接".into());
             return;
         }
+        let instance_id = flow.instance_id.clone();
+        let login_session_id = flow.login_session_id.clone();
+        flow.error = None;
+
         if !self.live_mode {
-            self.settings.account_pool.active_login = None;
+            flow.phase = AgentAuthPhase::Succeeded;
+            flow.submitting = false;
+            flow.message = Some("已完成 Google 登录，模型列表已刷新".into());
+            flow.code_input.replace_text("");
+            if let Some(agent) = self
+                .settings
+                .agents
+                .iter_mut()
+                .find(|a| a.id == instance_id)
+            {
+                agent.auth_state = Some(AgentAuthState::Authenticated);
+                agent.auth_summary = Some("已登录 · Google 隔离目录".into());
+                agent.can_sign_in = true;
+                agent.can_sign_out = true;
+                if agent.config_dir.is_empty() {
+                    let dir = format!("~/.pigcode/instances/antigravity/{instance_id}");
+                    agent.config_dir = dir.clone();
+                    if let Some(summary) = agent.config_summary.as_mut() {
+                        summary.config_dir = Some(dir);
+                    }
+                }
+            }
+            self.sync_sample_agent_to_store(&instance_id);
+            self.sync_agent_detail_from_item(&instance_id, false);
+            self.show_toast("已完成 Google 登录，模型列表已刷新");
+            return;
+        }
+
+        flow.submitting = true;
+        flow.phase = AgentAuthPhase::Verifying;
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentAuthRespond {
+            host_id,
+            login_session_id,
+            code,
+        });
+    }
+
+    /// Cancels an active sign-in flow (`agent.authCancel`), or dismisses a finished/cancelled flow.
+    pub fn cancel_agent_auth(&mut self) {
+        let Some(active) = self.settings.agent_auth_flow.as_ref() else {
+            return;
+        };
+        let login_session_id = active.login_session_id.clone();
+        let in_progress = matches!(
+            active.phase,
+            AgentAuthPhase::Starting
+                | AgentAuthPhase::AwaitingBrowser
+                | AgentAuthPhase::AwaitingCode
+                | AgentAuthPhase::Verifying
+        );
+        if !in_progress {
+            self.settings.agent_auth_flow = None;
+            return;
+        }
+        if !self.live_mode || login_session_id.is_empty() {
+            let mut cancelled_instance = None;
+            if let Some(flow) = self.settings.agent_auth_flow.as_mut() {
+                if self.live_mode && login_session_id.is_empty() {
+                    flow.cancel_requested = true;
+                    cancelled_instance = Some(flow.instance_id.clone());
+                }
+                flow.phase = AgentAuthPhase::Cancelled;
+                flow.submitting = false;
+                flow.error = None;
+                flow.message = Some("已取消登录".into());
+            }
+            if let Some(iid) = cancelled_instance {
+                self.settings.pending_cancel_auth_instances.insert(iid);
+            }
             self.show_toast("已取消登录");
             return;
         }
         let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::AccountSignInCancel {
+        self.send_bridge(BridgeCommand::AgentAuthCancel {
             host_id,
-            login_session_id: active.login_session_id,
+            login_session_id,
         });
     }
 
-    pub fn poll_account_sign_in_status_now(&mut self) {
-        let Some(active) = self.settings.account_pool.active_login.clone() else {
-            return;
-        };
+    /// Dismisses the inline sign-in status panel without invoking RPC cancellation.
+    pub fn dismiss_agent_auth_flow(&mut self) {
+        self.settings.agent_auth_flow = None;
+    }
+
+    /// Logs out an isolated Agent instance (`agent.authLogout`), refreshing models & draft options.
+    pub fn logout_agent_auth(&mut self, instance_id: &str) {
         if !self.live_mode {
+            if let Some(agent) = self
+                .settings
+                .agents
+                .iter_mut()
+                .find(|a| a.id == instance_id)
+            {
+                agent.auth_state = Some(AgentAuthState::Unauthenticated);
+                agent.auth_summary = Some("未登录".into());
+                agent.can_sign_in = true;
+                agent.can_sign_out = false;
+            }
+            if self
+                .settings
+                .agent_auth_flow
+                .as_ref()
+                .is_some_and(|f| f.instance_id == instance_id)
+            {
+                self.settings.agent_auth_flow = None;
+            }
+            self.sync_sample_agent_to_store(instance_id);
+            self.show_toast("已退出登录");
             return;
         }
+        self.settings.agent_auth_busy_id = Some(instance_id.to_owned());
         let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::AccountSignInStatus {
+        self.send_bridge(BridgeCommand::AgentAuthLogout {
             host_id,
-            login_session_id: active.login_session_id,
+            instance_id: instance_id.to_owned(),
         });
     }
 
-    pub fn open_api_gateway_create(&mut self, family: AccountFamily) {
-        let mut draft = ApiGatewayDraft {
-            open: true,
-            family,
-            editing_account_id: None,
-            has_existing_api_key: false,
-            ..ApiGatewayDraft::default()
-        };
-        let default_preset = match family {
-            AccountFamily::Claude => "glm",
-            AccountFamily::Codex => "openai",
-        };
-        apply_gateway_preset_to_draft(&mut draft, default_preset);
-        self.settings.account_pool.api_gateway_draft = draft;
-    }
+    /// Switches Antigravity authentication method (`oauth-personal` | `gemini-api-key` |
+    /// `agent-platform`) in the detail pane and persists via `agent.configure`.
+    pub fn set_agent_antigravity_auth_mode(
+        &mut self,
+        instance_id: &str,
+        mode: AntigravityAuthMode,
+    ) {
+        self.settings.agent_detail.antigravity_auth_mode = mode;
+        self.settings
+            .agent_detail
+            .auth_method_edit
+            .replace_text(mode.auth_method_id());
+        self.settings.agent_detail.auth_error = None;
+        if mode != AntigravityAuthMode::OAuthPersonal
+            && self
+                .settings
+                .agent_auth_flow
+                .as_ref()
+                .is_some_and(|f| f.instance_id == instance_id)
+        {
+            self.settings.agent_auth_flow = None;
+        }
 
-    pub fn open_api_gateway_edit(&mut self, family: AccountFamily, account_id: &str) {
-        let Some(acct) = self
+        let Some(agent) = self
             .settings
-            .account_pool
-            .families
-            .get(&family)
-            .and_then(|f| f.accounts.iter().find(|a| a.id == account_id))
+            .agents
+            .iter()
+            .find(|a| a.id == instance_id)
             .cloned()
         else {
             return;
         };
-        let sonnet = acct
-            .model_overrides
-            .get("ANTHROPIC_DEFAULT_SONNET_MODEL")
-            .cloned()
-            .unwrap_or_default();
-        let opus = acct
-            .model_overrides
-            .get("ANTHROPIC_DEFAULT_OPUS_MODEL")
-            .cloned()
-            .unwrap_or_default();
-        let haiku = acct
-            .model_overrides
-            .get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
-            .cloned()
-            .unwrap_or_default();
-        let has_overrides = !sonnet.is_empty() || !opus.is_empty() || !haiku.is_empty();
-        let default_env = match family {
-            AccountFamily::Claude => "ANTHROPIC_AUTH_TOKEN",
-            AccountFamily::Codex => "OPENAI_API_KEY",
-        };
-        self.settings.account_pool.api_gateway_draft = ApiGatewayDraft {
-            open: true,
-            family,
-            editing_account_id: Some(acct.id),
-            has_existing_api_key: acct.has_api_key,
-            provider_preset: acct.provider_preset.unwrap_or_else(|| "custom".into()),
-            label_edit: rune::TextEdit::new(&acct.label),
-            base_url_edit: rune::TextEdit::new(acct.base_url.as_deref().unwrap_or("")),
-            api_key_edit: rune::TextEdit::new(""),
-            auth_env_var_edit: rune::TextEdit::new(
-                acct.auth_env_var.as_deref().unwrap_or(default_env),
-            ),
-            sonnet_model_edit: rune::TextEdit::new(&sonnet),
-            opus_model_edit: rune::TextEdit::new(&opus),
-            haiku_model_edit: rune::TextEdit::new(&haiku),
-            advanced_models_open: has_overrides,
-            error: None,
-        };
-    }
-
-    pub fn close_api_gateway_editor(&mut self) {
-        self.settings.account_pool.api_gateway_draft.open = false;
-        self.settings.account_pool.api_gateway_draft.error = None;
-    }
-
-    pub fn apply_api_gateway_preset(&mut self, preset_id: &str) {
-        apply_gateway_preset_to_draft(&mut self.settings.account_pool.api_gateway_draft, preset_id);
-    }
-
-    pub fn save_api_gateway_account(&mut self) {
-        let draft = &self.settings.account_pool.api_gateway_draft;
-        let family = draft.family;
-        let editing_id = draft.editing_account_id.clone();
-        let label = draft.label_edit.text.trim().to_owned();
-        let base_url = draft.base_url_edit.text.trim().to_owned();
-        let api_key_raw = draft.api_key_edit.text.trim().to_owned();
-        let auth_env_var = draft.auth_env_var_edit.text.trim().to_owned();
-        let preset = draft.provider_preset.clone();
-        let has_existing_key = draft.has_existing_api_key;
-
-        if label.is_empty() {
-            self.settings.account_pool.api_gateway_draft.error = Some("请填写供应商名称".into());
-            return;
-        }
-        if base_url.is_empty()
-            || (!base_url.starts_with("https://") && !base_url.starts_with("http://"))
-        {
-            self.settings.account_pool.api_gateway_draft.error =
-                Some("请填写有效的 Base URL（以 https:// 开头）".into());
-            return;
-        }
-        if editing_id.is_none() && api_key_raw.is_empty() {
-            self.settings.account_pool.api_gateway_draft.error = Some("请填写 API Key".into());
-            return;
-        }
-        if editing_id.is_some() && !has_existing_key && api_key_raw.is_empty() {
-            self.settings.account_pool.api_gateway_draft.error = Some("请填写 API Key".into());
-            return;
-        }
-
-        let mut model_overrides = BTreeMap::new();
-        if family == AccountFamily::Claude {
-            let sonnet = draft.sonnet_model_edit.text.trim();
-            let opus = draft.opus_model_edit.text.trim();
-            let haiku = draft.haiku_model_edit.text.trim();
-            if !sonnet.is_empty() {
-                model_overrides.insert("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), sonnet.to_owned());
-            }
-            if !opus.is_empty() {
-                model_overrides.insert("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), opus.to_owned());
-            }
-            if !haiku.is_empty() {
-                model_overrides.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), haiku.to_owned());
-            }
-        }
-
-        let api_key = (!api_key_raw.is_empty()).then_some(api_key_raw);
-        let auth_env_var_opt = (!auth_env_var.is_empty()).then_some(auth_env_var);
-        let preset_opt = (!preset.is_empty() && preset != "custom").then_some(preset);
-        self.settings.account_pool.api_gateway_draft.error = None;
+        let needs_isolated = !matches!(mode, AntigravityAuthMode::OAuthPersonal);
 
         if !self.live_mode {
-            let id = editing_id.clone().unwrap_or_else(|| {
-                format!(
-                    "acct-{}-{}",
-                    account_family_slug(family),
-                    derive_skill_slug(&label)
-                )
-            });
-            let acct = AgentAccountSummary {
-                id: id.clone(),
-                family,
-                kind: AgentAccountKind::ApiGateway,
-                label: label.clone(),
-                auth_state: AccountAuthState::Configured,
-                email: None,
-                plan: None,
-                provider_preset: preset_opt,
-                base_url: Some(base_url),
-                auth_env_var: auth_env_var_opt,
-                has_api_key: api_key.is_some() || has_existing_key,
-                model_overrides,
-                detail: Some("API 兼容供应商".into()),
-                created_at_ms: 1_764_750_000_000,
-                updated_at_ms: Some(1_764_750_000_000),
-            };
-            let entry = self
+            if let Some(slot) = self
                 .settings
-                .account_pool
-                .families
-                .entry(family)
-                .or_insert_with(|| empty_account_family_state(family));
-            if let Some(slot) = entry.accounts.iter_mut().find(|a| a.id == id) {
-                *slot = acct;
-            } else {
-                entry.accounts.push(acct);
-            }
-            self.settings.account_pool.api_gateway_draft.open = false;
-            self.settings
-                .account_pool
-                .api_gateway_draft
-                .api_key_edit
-                .replace_text("");
-            self.host_account_families.insert(
-                self.settings.active_host_id.clone(),
-                self.settings.account_pool.families.clone(),
-            );
-            self.refresh_sample_agents_account_summaries(family);
-            self.show_toast(format!("已保存 API 供应商「{label}」"));
-            return;
-        }
-
-        let host_id = self.settings_target_host_id();
-        self.settings
-            .account_pool
-            .api_gateway_draft
-            .api_key_edit
-            .replace_text("");
-        self.send_bridge(BridgeCommand::AccountUpsertApiGateway {
-            host_id,
-            params: Box::new(AccountUpsertApiGatewayParams {
-                family,
-                account_id: editing_id,
-                label,
-                provider_preset: preset_opt,
-                base_url: Some(base_url),
-                api_key,
-                auth_env_var: auth_env_var_opt,
-                model_overrides,
-            }),
-        });
-    }
-
-    pub fn start_rename_account(&mut self, account_id: &str, current_label: &str) {
-        self.settings.account_pool.pending_delete_account_id = None;
-        self.settings.account_pool.rename_draft = Some(RenameAccountDraft {
-            account_id: account_id.to_owned(),
-            label_edit: rune::TextEdit::new(current_label),
-        });
-    }
-
-    pub fn cancel_rename_account(&mut self) {
-        self.settings.account_pool.rename_draft = None;
-    }
-
-    pub fn submit_rename_account(&mut self) {
-        let Some(draft) = self.settings.account_pool.rename_draft.as_ref() else {
-            return;
-        };
-        let account_id = draft.account_id.clone();
-        let label = draft.label_edit.text.trim().to_owned();
-        if label.is_empty() {
-            self.show_toast("账号名称不能为空");
-            return;
-        }
-        if !self.live_mode {
-            for fam in self.settings.account_pool.families.values_mut() {
-                if let Some(acct) = fam.accounts.iter_mut().find(|a| a.id == account_id) {
-                    acct.label = label.clone();
+                .agents
+                .iter_mut()
+                .find(|a| a.id == instance_id)
+            {
+                slot.customized = true;
+                if needs_isolated && slot.config_dir.is_empty() {
+                    slot.config_dir = format!("~/.pigcode/instances/antigravity/{instance_id}");
                 }
-            }
-            self.host_account_families.insert(
-                self.settings.active_host_id.clone(),
-                self.settings.account_pool.families.clone(),
-            );
-            self.settings.account_pool.rename_draft = None;
-            self.show_toast(format!("已重命名为「{label}」"));
-            return;
-        }
-        let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::AccountRename {
-            host_id,
-            params: AccountRenameParams { account_id, label },
-        });
-    }
-
-    pub fn delete_account(&mut self, account_id: &str) {
-        self.settings.account_pool.pending_delete_account_id = None;
-        if !self.live_mode {
-            let mut affected_family = None;
-            for (fam_key, fam) in &mut self.settings.account_pool.families {
-                let before = fam.accounts.len();
-                fam.accounts.retain(|a| a.id != account_id);
-                if fam.accounts.len() < before {
-                    affected_family = Some(*fam_key);
-                    if fam.active_account_id.as_deref() == Some(account_id) {
-                        fam.active_account_id = None;
+                let summary = slot
+                    .config_summary
+                    .get_or_insert_with(AgentConfigSummary::default);
+                summary.auth_method_id = Some(mode.auth_method_id().to_owned());
+                if needs_isolated && summary.config_dir.is_none() {
+                    summary.config_dir = Some(slot.config_dir.clone());
+                }
+                match mode {
+                    AntigravityAuthMode::OAuthPersonal => {
+                        slot.can_sign_in = true;
+                        if slot.config_dir.is_empty() {
+                            slot.auth_state = Some(AgentAuthState::Authenticated);
+                            slot.auth_summary = Some("沿用本机 agy 登录".into());
+                            slot.can_sign_out = false;
+                        }
+                    }
+                    AntigravityAuthMode::GeminiApiKey => {
+                        let has_key = summary
+                            .secret_env_keys
+                            .iter()
+                            .any(|k| k.eq_ignore_ascii_case("GEMINI_API_KEY"));
+                        slot.auth_state = Some(if has_key {
+                            AgentAuthState::Configured
+                        } else {
+                            AgentAuthState::Unauthenticated
+                        });
+                        slot.auth_summary = Some(if has_key {
+                            "Gemini API Key 已配置".into()
+                        } else {
+                            "未配置 GEMINI_API_KEY".into()
+                        });
+                        slot.can_sign_in = false;
+                        slot.can_sign_out = false;
+                    }
+                    AntigravityAuthMode::AgentPlatform => {
+                        let has_cfg = summary
+                            .secret_env_keys
+                            .iter()
+                            .any(|k| k.eq_ignore_ascii_case("GOOGLE_API_KEY"))
+                            || slot
+                                .gcp_project
+                                .as_deref()
+                                .is_some_and(|p| !p.trim().is_empty());
+                        slot.auth_state = Some(if has_cfg {
+                            AgentAuthState::Configured
+                        } else {
+                            AgentAuthState::Unauthenticated
+                        });
+                        slot.auth_summary = Some("Agent Platform".into());
+                        slot.can_sign_in = false;
+                        slot.can_sign_out = false;
                     }
                 }
             }
-            for agent in &mut self.settings.agents {
-                if matches!(
-                    &agent.account_binding,
-                    AgentAccountBinding::Pinned { account_id: aid } if aid == account_id
-                ) {
-                    agent.account_binding = AgentAccountBinding::FollowActive {};
-                }
-            }
-            self.host_account_families.insert(
-                self.settings.active_host_id.clone(),
-                self.settings.account_pool.families.clone(),
-            );
-            if let Some(fam) = affected_family {
-                self.refresh_sample_agents_account_summaries(fam);
-            }
-            self.show_toast("已删除账号");
+            self.sync_sample_agent_to_store(instance_id);
             return;
         }
+
+        let mut cfg = serde_json::Map::new();
+        cfg.insert(
+            "authMethodId".into(),
+            serde_json::json!(mode.auth_method_id()),
+        );
+        if needs_isolated && agent.config_dir.is_empty() {
+            cfg.insert("isolatedProfile".into(), serde_json::json!(true));
+        }
         let host_id = self.settings_target_host_id();
-        self.send_bridge(BridgeCommand::AccountDelete {
+        self.send_bridge(BridgeCommand::AgentConfigure {
             host_id,
-            account_id: account_id.to_owned(),
+            instance_id: Some(instance_id.to_owned()),
+            agent_id: agent.agent_id,
+            display_name: None,
+            config: serde_json::Value::Object(cfg),
+            silent: true,
+            select_after_save: false,
         });
+    }
+
+    /// Saves Antigravity `Gemini API Key` or `Agent Platform` credentials via `agent.configure`.
+    pub fn save_agent_antigravity_auth_config(&mut self, instance_id: &str) {
+        let Some(agent) = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == instance_id)
+            .cloned()
+        else {
+            return;
+        };
+        let mode = self.settings.agent_detail.antigravity_auth_mode;
+        let key = self
+            .settings
+            .agent_detail
+            .auth_api_key_edit
+            .text
+            .trim()
+            .to_owned();
+        let gcp_project = self
+            .settings
+            .agent_detail
+            .gcp_project_edit
+            .text
+            .trim()
+            .to_owned();
+        let gcp_location = self
+            .settings
+            .agent_detail
+            .gcp_location_edit
+            .text
+            .trim()
+            .to_owned();
+        let existing_keys: &[String] = agent
+            .config_summary
+            .as_ref()
+            .map(|s| s.secret_env_keys.as_slice())
+            .unwrap_or(&[]);
+
+        let mut secret_patch = serde_json::Map::new();
+        match mode {
+            AntigravityAuthMode::GeminiApiKey => {
+                let has_existing = existing_keys
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case("GEMINI_API_KEY"));
+                if key.is_empty() && !has_existing {
+                    self.settings.agent_detail.auth_error = Some("请填写 GEMINI_API_KEY".into());
+                    return;
+                }
+                if !key.is_empty() {
+                    secret_patch.insert("GEMINI_API_KEY".into(), serde_json::Value::String(key));
+                }
+            }
+            AntigravityAuthMode::AgentPlatform => {
+                let has_existing = existing_keys
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case("GOOGLE_API_KEY"));
+                if key.is_empty() && !has_existing && gcp_project.is_empty() {
+                    self.settings.agent_detail.auth_error =
+                        Some("请至少填写 GOOGLE_API_KEY 或 GCP Project".into());
+                    return;
+                }
+                if !key.is_empty() {
+                    secret_patch.insert("GOOGLE_API_KEY".into(), serde_json::Value::String(key));
+                }
+            }
+            AntigravityAuthMode::OAuthPersonal => return,
+        }
+        self.settings.agent_detail.auth_error = None;
+        self.settings
+            .agent_detail
+            .auth_api_key_edit
+            .replace_text("");
+
+        if !self.live_mode {
+            if let Some(slot) = self
+                .settings
+                .agents
+                .iter_mut()
+                .find(|a| a.id == instance_id)
+            {
+                slot.customized = true;
+                if slot.config_dir.is_empty() {
+                    slot.config_dir = format!("~/.pigcode/instances/antigravity/{instance_id}");
+                }
+                slot.auth_state = Some(AgentAuthState::Configured);
+                slot.can_sign_in = false;
+                slot.can_sign_out = false;
+                if mode == AntigravityAuthMode::AgentPlatform {
+                    slot.gcp_project = (!gcp_project.is_empty()).then_some(gcp_project.clone());
+                    slot.gcp_location = (!gcp_location.is_empty()).then_some(gcp_location.clone());
+                    slot.auth_summary = Some(if !gcp_project.is_empty() {
+                        format!("Agent Platform · {gcp_project}")
+                    } else {
+                        "Agent Platform 已配置".into()
+                    });
+                } else {
+                    slot.auth_summary = Some("Gemini API Key 已配置".into());
+                }
+                let summary = slot
+                    .config_summary
+                    .get_or_insert_with(AgentConfigSummary::default);
+                summary.auth_method_id = Some(mode.auth_method_id().to_owned());
+                summary.config_dir = Some(slot.config_dir.clone());
+                summary.gcp_project = slot.gcp_project.clone();
+                summary.gcp_location = slot.gcp_location.clone();
+                for k in secret_patch.keys() {
+                    if !summary.secret_env_keys.contains(k) {
+                        summary.secret_env_keys.push(k.clone());
+                    }
+                }
+            }
+            self.sync_sample_agent_to_store(instance_id);
+            self.sync_agent_detail_from_item(instance_id, true);
+            self.show_toast("已保存 Antigravity 认证配置");
+            return;
+        }
+
+        let mut cfg = serde_json::Map::new();
+        cfg.insert(
+            "authMethodId".into(),
+            serde_json::json!(mode.auth_method_id()),
+        );
+        cfg.insert("isolatedProfile".into(), serde_json::json!(true));
+        if mode == AntigravityAuthMode::AgentPlatform {
+            cfg.insert(
+                "gcpProject".into(),
+                if gcp_project.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(gcp_project)
+                },
+            );
+            cfg.insert(
+                "gcpLocation".into(),
+                if gcp_location.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(gcp_location)
+                },
+            );
+        }
+        if !secret_patch.is_empty() {
+            cfg.insert("secretEnv".into(), serde_json::Value::Object(secret_patch));
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(instance_id.to_owned()),
+            agent_id: agent.agent_id,
+            display_name: None,
+            config: serde_json::Value::Object(cfg),
+            silent: false,
+            select_after_save: false,
+        });
+    }
+
+    /// Switches Claude Code auth mode between `OAuth 登录` and `API Key / 网关` in the detail pane.
+    pub fn select_detail_claude_auth_mode(&mut self, instance_id: &str, mode: ClaudeAuthMode) {
+        self.settings.agent_detail.claude_auth_mode = mode;
+        self.settings.agent_detail.auth_error = None;
+        if mode != ClaudeAuthMode::OAuth {
+            return;
+        }
+        let Some(agent) = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == instance_id)
+            .cloned()
+        else {
+            return;
+        };
+        let summary = agent.config_summary.as_ref();
+        let has_gateway = summary
+            .and_then(|s| s.env.get("ANTHROPIC_BASE_URL"))
+            .is_some_and(|v| !v.trim().is_empty())
+            || summary.is_some_and(|s| {
+                s.secret_env_keys.iter().any(|k| {
+                    k.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN")
+                        || k.eq_ignore_ascii_case("ANTHROPIC_API_KEY")
+                })
+            });
+        if !has_gateway {
+            return;
+        }
+        let mut next_env = summary.map(|s| s.env.clone()).unwrap_or_default();
+        next_env.remove("ANTHROPIC_BASE_URL");
+        if !self.live_mode {
+            if let Some(slot) = self
+                .settings
+                .agents
+                .iter_mut()
+                .find(|a| a.id == instance_id)
+            {
+                slot.auth_state = Some(AgentAuthState::Unauthenticated);
+                slot.auth_summary = Some("OAuth 未登录".into());
+                slot.can_sign_in = true;
+                slot.can_sign_out = false;
+                if let Some(s) = slot.config_summary.as_mut() {
+                    s.env = next_env;
+                    s.secret_env_keys.retain(|k| {
+                        !k.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN")
+                            && !k.eq_ignore_ascii_case("ANTHROPIC_API_KEY")
+                    });
+                }
+            }
+            self.sync_sample_agent_to_store(instance_id);
+            self.sync_agent_detail_from_item(instance_id, true);
+            return;
+        }
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("env".into(), serde_json::json!(next_env));
+        cfg.insert(
+            "secretEnv".into(),
+            serde_json::json!({
+                "ANTHROPIC_AUTH_TOKEN": serde_json::Value::Null,
+                "ANTHROPIC_API_KEY": serde_json::Value::Null,
+            }),
+        );
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(instance_id.to_owned()),
+            agent_id: agent.agent_id,
+            display_name: None,
+            config: serde_json::Value::Object(cfg),
+            silent: true,
+            select_after_save: false,
+        });
+    }
+
+    pub fn apply_detail_claude_gateway_preset(&mut self, preset_id: &str) {
+        self.settings.agent_detail.claude_gateway_preset = preset_id.to_owned();
+        self.settings.agent_detail.auth_error = None;
+        if let Some(&(_, _, default_url, _)) = CLAUDE_GATEWAY_PRESETS
+            .iter()
+            .find(|&&(id, _, _, _)| id == preset_id)
+            && preset_id != "custom"
+        {
+            self.settings
+                .agent_detail
+                .auth_base_url_edit
+                .replace_text(default_url);
+        }
+    }
+
+    /// Saves Claude Code `API Key / 网关` credentials via `agent.configure`.
+    pub fn save_agent_claude_gateway_config(&mut self, instance_id: &str) {
+        let Some(agent) = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == instance_id)
+            .cloned()
+        else {
+            return;
+        };
+        let preset_id = self.settings.agent_detail.claude_gateway_preset.clone();
+        let base_url = self
+            .settings
+            .agent_detail
+            .auth_base_url_edit
+            .text
+            .trim()
+            .to_owned();
+        let api_key = self
+            .settings
+            .agent_detail
+            .auth_api_key_edit
+            .text
+            .trim()
+            .to_owned();
+
+        let use_anthropic_api_key = preset_id == "anthropic" && base_url.is_empty();
+        let target_secret_key = if use_anthropic_api_key {
+            "ANTHROPIC_API_KEY"
+        } else {
+            "ANTHROPIC_AUTH_TOKEN"
+        };
+        let other_secret_key = if use_anthropic_api_key {
+            "ANTHROPIC_AUTH_TOKEN"
+        } else {
+            "ANTHROPIC_API_KEY"
+        };
+
+        if !base_url.is_empty()
+            && !base_url.starts_with("https://")
+            && !base_url.starts_with("http://")
+        {
+            self.settings.agent_detail.auth_error =
+                Some("Base URL 需以 https:// 或 http:// 开头".into());
+            return;
+        }
+        let has_existing_key = agent.config_summary.as_ref().is_some_and(|s| {
+            s.secret_env_keys.iter().any(|k| {
+                k.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN")
+                    || k.eq_ignore_ascii_case("ANTHROPIC_API_KEY")
+            })
+        });
+        if api_key.is_empty() && !has_existing_key {
+            self.settings.agent_detail.auth_error = Some("请填写 API Key".into());
+            return;
+        }
+        self.settings.agent_detail.auth_error = None;
+        self.settings
+            .agent_detail
+            .auth_api_key_edit
+            .replace_text("");
+
+        let mut next_env = agent
+            .config_summary
+            .as_ref()
+            .map(|s| s.env.clone())
+            .unwrap_or_default();
+        if base_url.is_empty() {
+            next_env.remove("ANTHROPIC_BASE_URL");
+        } else {
+            next_env.insert("ANTHROPIC_BASE_URL".into(), base_url.clone());
+        }
+
+        let mut secret_patch = serde_json::Map::new();
+        if !api_key.is_empty() {
+            secret_patch.insert(target_secret_key.into(), serde_json::Value::String(api_key));
+            secret_patch.insert(other_secret_key.into(), serde_json::Value::Null);
+        }
+
+        let preset_label = CLAUDE_GATEWAY_PRESETS
+            .iter()
+            .find(|&&(id, _, _, _)| id == preset_id)
+            .map_or("自定义网关", |&(_, label, _, _)| label);
+
+        if !self.live_mode {
+            if let Some(slot) = self
+                .settings
+                .agents
+                .iter_mut()
+                .find(|a| a.id == instance_id)
+            {
+                slot.customized = true;
+                slot.auth_state = Some(AgentAuthState::Configured);
+                slot.auth_summary = Some(format!("API 网关 · {preset_label}"));
+                slot.can_sign_in = false;
+                slot.can_sign_out = false;
+                let summary = slot
+                    .config_summary
+                    .get_or_insert_with(AgentConfigSummary::default);
+                summary.env = next_env;
+                if !secret_patch.is_empty() {
+                    summary
+                        .secret_env_keys
+                        .retain(|k| !k.eq_ignore_ascii_case(other_secret_key));
+                    if !summary
+                        .secret_env_keys
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(target_secret_key))
+                    {
+                        summary.secret_env_keys.push(target_secret_key.into());
+                    }
+                }
+            }
+            self.sync_sample_agent_to_store(instance_id);
+            self.sync_agent_detail_from_item(instance_id, true);
+            self.show_toast("已保存 Claude API Key / 网关配置");
+            return;
+        }
+
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("env".into(), serde_json::json!(next_env));
+        if !secret_patch.is_empty() {
+            cfg.insert("secretEnv".into(), serde_json::Value::Object(secret_patch));
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(instance_id.to_owned()),
+            agent_id: agent.agent_id,
+            display_name: None,
+            config: serde_json::Value::Object(cfg),
+            silent: false,
+            select_after_save: false,
+        });
+    }
+
+    /// Switches Codex auth mode between `ChatGPT 登录` and `API Key / 网关` in the detail pane.
+    pub fn select_detail_codex_auth_mode(&mut self, instance_id: &str, mode: CodexAuthMode) {
+        self.settings.agent_detail.codex_auth_mode = mode;
+        self.settings.agent_detail.auth_error = None;
+        if mode != CodexAuthMode::ChatGpt {
+            return;
+        }
+        let Some(agent) = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == instance_id)
+            .cloned()
+        else {
+            return;
+        };
+        let summary = agent.config_summary.as_ref();
+        let has_gateway = summary
+            .and_then(|s| s.env.get("OPENAI_BASE_URL"))
+            .is_some_and(|v| !v.trim().is_empty())
+            || summary.is_some_and(|s| {
+                s.secret_env_keys
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case("OPENAI_API_KEY"))
+            });
+        if !has_gateway {
+            return;
+        }
+        let mut next_env = summary.map(|s| s.env.clone()).unwrap_or_default();
+        next_env.remove("OPENAI_BASE_URL");
+        if !self.live_mode {
+            if let Some(slot) = self
+                .settings
+                .agents
+                .iter_mut()
+                .find(|a| a.id == instance_id)
+            {
+                slot.auth_state = Some(AgentAuthState::Unauthenticated);
+                slot.auth_summary = Some("ChatGPT 未登录".into());
+                slot.can_sign_in = true;
+                slot.can_sign_out = false;
+                if let Some(s) = slot.config_summary.as_mut() {
+                    s.env = next_env;
+                    s.secret_env_keys
+                        .retain(|k| !k.eq_ignore_ascii_case("OPENAI_API_KEY"));
+                    if s.auth_method_id.as_deref() == Some("openai-api-key") {
+                        s.auth_method_id = None;
+                    }
+                }
+            }
+            self.sync_sample_agent_to_store(instance_id);
+            self.sync_agent_detail_from_item(instance_id, true);
+            return;
+        }
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("env".into(), serde_json::json!(next_env));
+        cfg.insert(
+            "secretEnv".into(),
+            serde_json::json!({ "OPENAI_API_KEY": serde_json::Value::Null }),
+        );
+        cfg.insert("authMethodId".into(), serde_json::Value::Null);
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(instance_id.to_owned()),
+            agent_id: agent.agent_id,
+            display_name: None,
+            config: serde_json::Value::Object(cfg),
+            silent: true,
+            select_after_save: false,
+        });
+    }
+
+    /// Saves Codex `API Key / 网关` credentials via `agent.configure`.
+    pub fn save_agent_codex_gateway_config(&mut self, instance_id: &str) {
+        let Some(agent) = self
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == instance_id)
+            .cloned()
+        else {
+            return;
+        };
+        let base_url = self
+            .settings
+            .agent_detail
+            .auth_base_url_edit
+            .text
+            .trim()
+            .to_owned();
+        let api_key = self
+            .settings
+            .agent_detail
+            .auth_api_key_edit
+            .text
+            .trim()
+            .to_owned();
+        if !base_url.is_empty()
+            && !base_url.starts_with("https://")
+            && !base_url.starts_with("http://")
+        {
+            self.settings.agent_detail.auth_error =
+                Some("Base URL 需以 https:// 或 http:// 开头".into());
+            return;
+        }
+        let has_existing_key = agent.config_summary.as_ref().is_some_and(|s| {
+            s.secret_env_keys
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case("OPENAI_API_KEY"))
+        });
+        if api_key.is_empty() && !has_existing_key {
+            self.settings.agent_detail.auth_error = Some("请填写 OPENAI_API_KEY".into());
+            return;
+        }
+        self.settings.agent_detail.auth_error = None;
+        self.settings
+            .agent_detail
+            .auth_api_key_edit
+            .replace_text("");
+
+        let mut next_env = agent
+            .config_summary
+            .as_ref()
+            .map(|s| s.env.clone())
+            .unwrap_or_default();
+        if base_url.is_empty() {
+            next_env.remove("OPENAI_BASE_URL");
+        } else {
+            next_env.insert("OPENAI_BASE_URL".into(), base_url);
+        }
+
+        let mut secret_patch = serde_json::Map::new();
+        if !api_key.is_empty() {
+            secret_patch.insert("OPENAI_API_KEY".into(), serde_json::Value::String(api_key));
+        }
+
+        if !self.live_mode {
+            if let Some(slot) = self
+                .settings
+                .agents
+                .iter_mut()
+                .find(|a| a.id == instance_id)
+            {
+                slot.customized = true;
+                slot.auth_state = Some(AgentAuthState::Configured);
+                slot.auth_summary = Some("API Key 已配置".into());
+                slot.can_sign_in = false;
+                slot.can_sign_out = false;
+                let summary = slot
+                    .config_summary
+                    .get_or_insert_with(AgentConfigSummary::default);
+                summary.env = next_env;
+                if !secret_patch.is_empty()
+                    && !summary
+                        .secret_env_keys
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case("OPENAI_API_KEY"))
+                {
+                    summary.secret_env_keys.push("OPENAI_API_KEY".into());
+                }
+            }
+            self.sync_sample_agent_to_store(instance_id);
+            self.sync_agent_detail_from_item(instance_id, true);
+            self.show_toast("已保存 Codex API Key 配置");
+            return;
+        }
+
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("env".into(), serde_json::json!(next_env));
+        if !secret_patch.is_empty() {
+            cfg.insert("secretEnv".into(), serde_json::Value::Object(secret_patch));
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentConfigure {
+            host_id,
+            instance_id: Some(instance_id.to_owned()),
+            agent_id: agent.agent_id,
+            display_name: None,
+            config: serde_json::Value::Object(cfg),
+            silent: false,
+            select_after_save: false,
+        });
+    }
+
+    pub fn apply_new_instance_claude_preset(&mut self, preset_id: &str) {
+        self.settings.new_instance_draft.claude_gateway_preset = preset_id.to_owned();
+        self.settings.new_instance_draft.error = None;
+        if let Some(&(_, _, default_url, _)) = CLAUDE_GATEWAY_PRESETS
+            .iter()
+            .find(|&&(id, _, _, _)| id == preset_id)
+            && preset_id != "custom"
+        {
+            self.settings
+                .new_instance_draft
+                .auth_base_url_edit
+                .replace_text(default_url);
+        }
     }
 
     // ---- `+ 添加 Agent` -> T3 Code Multi-Instance Creator actions ----
@@ -7416,8 +8091,22 @@ impl DesktopState {
             .to_owned();
 
         self.settings.new_instance_draft.provider = provider;
-        self.settings.new_instance_draft.account_binding = AgentAccountBinding::FollowActive {};
-        self.settings.new_instance_draft.account_menu_open = false;
+        self.settings
+            .new_instance_draft
+            .auth_base_url_edit
+            .replace_text("");
+        self.settings
+            .new_instance_draft
+            .auth_api_key_edit
+            .replace_text("");
+        self.settings
+            .new_instance_draft
+            .gcp_project_edit
+            .replace_text("");
+        self.settings
+            .new_instance_draft
+            .gcp_location_edit
+            .replace_text("");
         self.settings.new_instance_draft.error = None;
 
         if cur_name == prev_name {
@@ -7492,7 +8181,7 @@ impl DesktopState {
         }
     }
 
-    pub fn save_new_agent_instance(&mut self) {
+    pub fn save_new_agent_instance_with_auth(&mut self, start_auth_immediately: bool) {
         let provider = self.settings.new_instance_draft.provider;
         let display_name = self
             .settings
@@ -7571,12 +8260,42 @@ impl DesktopState {
             .to_owned();
         let args = split_cli_args(&self.settings.new_instance_draft.args_edit.text);
         let accent_color = self.settings.new_instance_draft.accent_color.clone();
-        let account_family = provider.account_family();
-        let account_binding = if account_family.is_some() {
-            self.settings.new_instance_draft.account_binding.clone()
-        } else {
-            AgentAccountBinding::FollowActive {}
-        };
+        let agy_mode = self.settings.new_instance_draft.antigravity_auth_mode;
+        let claude_mode = self.settings.new_instance_draft.claude_auth_mode;
+        let codex_mode = self.settings.new_instance_draft.codex_auth_mode;
+        let claude_preset = self
+            .settings
+            .new_instance_draft
+            .claude_gateway_preset
+            .clone();
+        let auth_base_url = self
+            .settings
+            .new_instance_draft
+            .auth_base_url_edit
+            .text
+            .trim()
+            .to_owned();
+        let auth_api_key = self
+            .settings
+            .new_instance_draft
+            .auth_api_key_edit
+            .text
+            .trim()
+            .to_owned();
+        let gcp_project = self
+            .settings
+            .new_instance_draft
+            .gcp_project_edit
+            .text
+            .trim()
+            .to_owned();
+        let gcp_location = self
+            .settings
+            .new_instance_draft
+            .gcp_location_edit
+            .text
+            .trim()
+            .to_owned();
 
         let mut env_map = BTreeMap::new();
         let mut secret_env_map = serde_json::Map::new();
@@ -7596,6 +8315,151 @@ impl DesktopState {
                 env_map.insert(k.to_owned(), v.to_owned());
             }
         }
+
+        let mut auth_method_id: Option<String> = None;
+        let mut use_isolated_profile = false;
+        let mut use_shadow_home = false;
+        let demo_auth_state: AgentAuthState;
+        let demo_auth_summary: Option<String>;
+        let mut demo_can_sign_in = false;
+
+        match provider {
+            MultiInstanceProvider::Antigravity => {
+                auth_method_id = Some(agy_mode.auth_method_id().to_owned());
+                use_isolated_profile = config_dir.is_empty();
+                match agy_mode {
+                    AntigravityAuthMode::OAuthPersonal => {
+                        demo_auth_state = AgentAuthState::Unauthenticated;
+                        demo_auth_summary = Some("未登录".into());
+                        demo_can_sign_in = true;
+                    }
+                    AntigravityAuthMode::GeminiApiKey => {
+                        if auth_api_key.is_empty() {
+                            self.settings.new_instance_draft.error =
+                                Some("请填写 GEMINI_API_KEY".into());
+                            return;
+                        }
+                        secret_env_map.insert(
+                            "GEMINI_API_KEY".into(),
+                            serde_json::Value::String(auth_api_key),
+                        );
+                        secret_keys.push("GEMINI_API_KEY".into());
+                        demo_auth_state = AgentAuthState::Configured;
+                        demo_auth_summary = Some("Gemini API Key 已配置".into());
+                    }
+                    AntigravityAuthMode::AgentPlatform => {
+                        if auth_api_key.is_empty() && gcp_project.is_empty() {
+                            self.settings.new_instance_draft.error =
+                                Some("请至少填写 GOOGLE_API_KEY 或 GCP Project".into());
+                            return;
+                        }
+                        if !auth_api_key.is_empty() {
+                            secret_env_map.insert(
+                                "GOOGLE_API_KEY".into(),
+                                serde_json::Value::String(auth_api_key),
+                            );
+                            secret_keys.push("GOOGLE_API_KEY".into());
+                        }
+                        demo_auth_state = AgentAuthState::Configured;
+                        demo_auth_summary = Some(if !gcp_project.is_empty() {
+                            format!("Agent Platform · {gcp_project}")
+                        } else {
+                            "Agent Platform 已配置".into()
+                        });
+                    }
+                }
+            }
+            MultiInstanceProvider::Claude => {
+                use_isolated_profile = config_dir.is_empty();
+                match claude_mode {
+                    ClaudeAuthMode::OAuth => {
+                        demo_auth_state = AgentAuthState::Unauthenticated;
+                        demo_auth_summary = Some("OAuth 未登录".into());
+                        demo_can_sign_in = true;
+                    }
+                    ClaudeAuthMode::ApiKeyGateway => {
+                        if !auth_base_url.is_empty()
+                            && !auth_base_url.starts_with("https://")
+                            && !auth_base_url.starts_with("http://")
+                        {
+                            self.settings.new_instance_draft.error =
+                                Some("Base URL 需以 https:// 或 http:// 开头".into());
+                            return;
+                        }
+                        if auth_api_key.is_empty() {
+                            self.settings.new_instance_draft.error = Some("请填写 API Key".into());
+                            return;
+                        }
+                        let key_name = if claude_preset == "anthropic" && auth_base_url.is_empty() {
+                            "ANTHROPIC_API_KEY"
+                        } else {
+                            "ANTHROPIC_AUTH_TOKEN"
+                        };
+                        if !auth_base_url.is_empty() {
+                            env_map.insert("ANTHROPIC_BASE_URL".into(), auth_base_url);
+                        }
+                        secret_env_map
+                            .insert(key_name.into(), serde_json::Value::String(auth_api_key));
+                        secret_keys.push(key_name.into());
+                        let label = CLAUDE_GATEWAY_PRESETS
+                            .iter()
+                            .find(|&&(id, _, _, _)| id == claude_preset)
+                            .map_or("自定义网关", |&(_, l, _, _)| l);
+                        demo_auth_state = AgentAuthState::Configured;
+                        demo_auth_summary = Some(format!("API 网关 · {label}"));
+                    }
+                }
+            }
+            MultiInstanceProvider::Codex => match codex_mode {
+                CodexCreateAuthMode::ChatGptShared => {
+                    use_shadow_home = config_dir.is_empty();
+                    demo_auth_state = AgentAuthState::Unauthenticated;
+                    demo_auth_summary = Some("ChatGPT 未登录（共享会话）".into());
+                    demo_can_sign_in = true;
+                }
+                CodexCreateAuthMode::ChatGptIsolated => {
+                    use_isolated_profile = config_dir.is_empty();
+                    demo_auth_state = AgentAuthState::Unauthenticated;
+                    demo_auth_summary = Some("ChatGPT 未登录（完全独立）".into());
+                    demo_can_sign_in = true;
+                }
+                CodexCreateAuthMode::ApiKeyGateway => {
+                    if !auth_base_url.is_empty()
+                        && !auth_base_url.starts_with("https://")
+                        && !auth_base_url.starts_with("http://")
+                    {
+                        self.settings.new_instance_draft.error =
+                            Some("Base URL 需以 https:// 或 http:// 开头".into());
+                        return;
+                    }
+                    if auth_api_key.is_empty() {
+                        self.settings.new_instance_draft.error =
+                            Some("请填写 OPENAI_API_KEY".into());
+                        return;
+                    }
+                    use_shadow_home = config_dir.is_empty();
+                    if !auth_base_url.is_empty() {
+                        env_map.insert("OPENAI_BASE_URL".into(), auth_base_url);
+                    }
+                    secret_env_map.insert(
+                        "OPENAI_API_KEY".into(),
+                        serde_json::Value::String(auth_api_key),
+                    );
+                    secret_keys.push("OPENAI_API_KEY".into());
+                    demo_auth_state = AgentAuthState::Configured;
+                    demo_auth_summary = Some("API Key 已配置".into());
+                }
+            },
+            MultiInstanceProvider::OpenCode => {
+                use_isolated_profile = config_dir.is_empty();
+                demo_auth_state = AgentAuthState::Configured;
+                demo_auth_summary = if config_dir.is_empty() {
+                    Some("独立配置目录".into())
+                } else {
+                    Some(format!("独立目录 · {config_dir}"))
+                };
+            }
+        }
         self.settings.new_instance_draft.error = None;
 
         if !self.live_mode {
@@ -7605,29 +8469,27 @@ impl DesktopState {
                 .iter()
                 .find(|a| MultiInstanceProvider::from_agent(a) == Some(provider))
                 .cloned();
-            let auth_summary = account_family
-                .and_then(|fam| self.describe_account_binding_summary(fam, &account_binding))
-                .or_else(|| {
-                    if config_dir.is_empty() {
-                        Some("就绪".into())
-                    } else {
-                        Some(format!("独立目录 · {config_dir}"))
-                    }
-                });
-            let models = template
-                .as_ref()
-                .map(|t| {
-                    t.models
-                        .iter()
-                        .filter(|m| !m.is_custom)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .filter(|m| !m.is_empty())
-                .unwrap_or_else(|| sample_fallback_models_for_provider(provider));
+            let models = if demo_auth_state == AgentAuthState::Unauthenticated
+                && provider == MultiInstanceProvider::Antigravity
+            {
+                Vec::new()
+            } else {
+                template
+                    .as_ref()
+                    .map(|t| {
+                        t.models
+                            .iter()
+                            .filter(|m| !m.is_custom)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| sample_fallback_models_for_provider(provider))
+            };
             let default_model_id = template
                 .as_ref()
                 .and_then(|t| t.default_model_id.clone())
+                .filter(|mid| models.iter().any(|m| &m.id == mid))
                 .or_else(|| models.first().map(|m| m.id.clone()));
             let resolved_bin = if !binary_path.is_empty() {
                 Some(binary_path.clone())
@@ -7638,6 +8500,26 @@ impl DesktopState {
                     .or_else(|| Some(format!("/usr/local/bin/{}", provider.slug_prefix())))
             };
             let version = template.as_ref().and_then(|t| t.version.clone());
+            let effective_config_dir = if !config_dir.is_empty() {
+                config_dir.clone()
+            } else if use_isolated_profile {
+                format!(
+                    "~/.pigcode/instances/{}/{instance_id}",
+                    provider.slug_prefix()
+                )
+            } else {
+                String::new()
+            };
+            let effective_shadow_home =
+                use_shadow_home.then(|| format!("~/.pigcode/instances/codex/{instance_id}"));
+            let eff_gcp_project = (provider == MultiInstanceProvider::Antigravity
+                && agy_mode == AntigravityAuthMode::AgentPlatform
+                && !gcp_project.is_empty())
+            .then_some(gcp_project.clone());
+            let eff_gcp_location = (provider == MultiInstanceProvider::Antigravity
+                && agy_mode == AntigravityAuthMode::AgentPlatform
+                && !gcp_location.is_empty())
+            .then_some(gcp_location.clone());
 
             let item = AgentConfigItem {
                 id: instance_id.clone(),
@@ -7648,7 +8530,10 @@ impl DesktopState {
                 origin: Some(AgentInstanceOrigin::Custom),
                 version,
                 status_message: Some("就绪".into()),
-                auth_summary,
+                auth_state: Some(demo_auth_state),
+                auth_summary: demo_auth_summary,
+                can_sign_in: demo_can_sign_in,
+                can_sign_out: false,
                 accent_color,
                 preset_id: provider.preset_id().map(str::to_owned),
                 registry_id: None,
@@ -7656,23 +8541,33 @@ impl DesktopState {
                 custom_models: Vec::new(),
                 hidden_models: Vec::new(),
                 customized: true,
-                account_family,
-                account_binding,
                 resolved_binary_path: resolved_bin.clone(),
-                has_api_key: false,
+                has_api_key: secret_keys.iter().any(|k| {
+                    k.eq_ignore_ascii_case("ANTHROPIC_API_KEY")
+                        || k.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN")
+                        || k.eq_ignore_ascii_case("OPENAI_API_KEY")
+                        || k.eq_ignore_ascii_case("GEMINI_API_KEY")
+                        || k.eq_ignore_ascii_case("GOOGLE_API_KEY")
+                }),
                 install_hint: None,
                 binary_path: binary_path.clone(),
-                config_dir: config_dir.clone(),
+                config_dir: effective_config_dir.clone(),
+                shadow_home: effective_shadow_home.clone(),
+                gcp_project: eff_gcp_project.clone(),
+                gcp_location: eff_gcp_location.clone(),
                 default_model_id,
                 models,
                 config_summary: Some(AgentConfigSummary {
                     command: (!binary_path.is_empty()).then_some(binary_path),
                     args,
-                    config_dir: (!config_dir.is_empty()).then_some(config_dir),
+                    config_dir: (!effective_config_dir.is_empty()).then_some(effective_config_dir),
+                    shadow_home: effective_shadow_home,
+                    gcp_project: eff_gcp_project,
+                    gcp_location: eff_gcp_location,
                     env: env_map,
                     secret_env_keys: secret_keys,
                     has_api_key: false,
-                    auth_method_id: None,
+                    auth_method_id,
                     live_only: false,
                     resolved_binary_path: resolved_bin,
                 }),
@@ -7680,8 +8575,11 @@ impl DesktopState {
             self.settings.agents.push(item);
             self.settings.new_instance_draft = NewInstanceDraft::default();
             self.sync_sample_agent_to_store(&instance_id);
-            self.select_agent_pane(AgentPaneSelection::Agent(instance_id));
+            self.select_agent_pane(AgentPaneSelection::Agent(instance_id.clone()));
             self.show_toast(format!("已创建实例「{display_name}」"));
+            if start_auth_immediately {
+                self.start_agent_auth(&instance_id);
+            }
             return;
         }
 
@@ -7691,8 +8589,24 @@ impl DesktopState {
         if let Some(preset_id) = provider.preset_id() {
             cfg.insert("presetId".into(), serde_json::json!(preset_id));
         }
-        if account_family.is_some() {
-            cfg.insert("accountBinding".into(), serde_json::json!(account_binding));
+        if let Some(method) = auth_method_id {
+            cfg.insert("authMethodId".into(), serde_json::json!(method));
+        }
+        if use_isolated_profile {
+            cfg.insert("isolatedProfile".into(), serde_json::json!(true));
+        }
+        if use_shadow_home {
+            cfg.insert("useShadowHome".into(), serde_json::json!(true));
+        }
+        if provider == MultiInstanceProvider::Antigravity
+            && agy_mode == AntigravityAuthMode::AgentPlatform
+        {
+            if !gcp_project.is_empty() {
+                cfg.insert("gcpProject".into(), serde_json::json!(gcp_project));
+            }
+            if !gcp_location.is_empty() {
+                cfg.insert("gcpLocation".into(), serde_json::json!(gcp_location));
+            }
         }
         if let Some(color) = accent_color {
             cfg.insert("accentColor".into(), serde_json::json!(color));
@@ -7716,6 +8630,8 @@ impl DesktopState {
             );
         }
         self.settings.new_instance_draft = NewInstanceDraft::default();
+        self.settings.pending_auto_auth_instance_id =
+            start_auth_immediately.then(|| instance_id.clone());
         let host_id = self.settings_target_host_id();
         self.send_bridge(BridgeCommand::AgentConfigure {
             host_id,
@@ -7726,60 +8642,6 @@ impl DesktopState {
             silent: false,
             select_after_save: true,
         });
-    }
-
-    fn describe_account_binding_summary(
-        &self,
-        family: AccountFamily,
-        binding: &AgentAccountBinding,
-    ) -> Option<String> {
-        let fam = self.settings.account_pool.families.get(&family)?;
-        match binding {
-            AgentAccountBinding::Pinned { account_id } => {
-                fam.accounts.iter().find(|a| a.id == *account_id).map(|a| {
-                    let kind = match a.kind {
-                        AgentAccountKind::IsolatedOauth => "隔离登录",
-                        AgentAccountKind::ApiGateway => "API 供应商",
-                    };
-                    format!("{kind} · {}", a.label)
-                })
-            }
-            AgentAccountBinding::FollowActive {} => {
-                if let Some(active_id) = fam.active_account_id.as_deref()
-                    && let Some(acct) = fam.accounts.iter().find(|a| a.id == active_id)
-                {
-                    let kind = match acct.kind {
-                        AgentAccountKind::IsolatedOauth => "隔离登录",
-                        AgentAccountKind::ApiGateway => "API 供应商",
-                    };
-                    Some(format!("{kind} · {}", acct.label))
-                } else {
-                    let detail = fam.system_default.email.as_deref().unwrap_or("本机配置");
-                    Some(format!("系统默认 · {detail}"))
-                }
-            }
-        }
-    }
-
-    fn refresh_sample_agents_account_summaries(&mut self, family: AccountFamily) {
-        let updates: Vec<(String, Option<String>)> = self
-            .settings
-            .agents
-            .iter()
-            .filter(|a| a.account_family == Some(family))
-            .map(|a| {
-                (
-                    a.id.clone(),
-                    self.describe_account_binding_summary(family, &a.account_binding),
-                )
-            })
-            .collect();
-        for (id, summary) in updates {
-            if let Some(a) = self.settings.agents.iter_mut().find(|a| a.id == id) {
-                a.auth_summary = summary;
-            }
-            self.sync_sample_agent_to_store(&id);
-        }
     }
 
     /// Mirrors sample/demo mode Settings Agent mutations into `self.store` so the Composer Model
@@ -7809,127 +8671,6 @@ impl DesktopState {
     }
 }
 
-pub(crate) const fn account_family_slug(family: AccountFamily) -> &'static str {
-    match family {
-        AccountFamily::Claude => "claude",
-        AccountFamily::Codex => "codex",
-    }
-}
-
-fn empty_account_family_state(family: AccountFamily) -> AccountFamilyState {
-    let hint = match family {
-        AccountFamily::Claude => "~/.claude",
-        AccountFamily::Codex => "~/.codex",
-    };
-    AccountFamilyState {
-        family,
-        active_account_id: None,
-        system_default: SystemDefaultAccountSummary {
-            family,
-            available: false,
-            auth_state: AccountAuthState::Unknown,
-            email: None,
-            plan: None,
-            detail: None,
-            config_dir_hint: Some(hint.into()),
-        },
-        accounts: Vec::new(),
-    }
-}
-
-fn apply_gateway_preset_to_draft(draft: &mut ApiGatewayDraft, preset_id: &str) {
-    draft.provider_preset = preset_id.to_owned();
-    draft.error = None;
-    match (draft.family, preset_id) {
-        (AccountFamily::Claude, "glm") => {
-            if draft.editing_account_id.is_none() || draft.label_edit.text.trim().is_empty() {
-                draft.label_edit.replace_text("GLM Coding");
-            }
-            draft
-                .base_url_edit
-                .replace_text("https://open.bigmodel.cn/api/anthropic");
-            draft.auth_env_var_edit.replace_text("ANTHROPIC_AUTH_TOKEN");
-            draft.sonnet_model_edit.replace_text("glm-5");
-            draft.opus_model_edit.replace_text("glm-5");
-            draft.haiku_model_edit.replace_text("glm-4.5-air");
-            draft.advanced_models_open = true;
-        }
-        (AccountFamily::Claude, "minimax") => {
-            if draft.editing_account_id.is_none() || draft.label_edit.text.trim().is_empty() {
-                draft.label_edit.replace_text("MiniMax");
-            }
-            draft
-                .base_url_edit
-                .replace_text("https://api.minimaxi.com/anthropic");
-            draft.auth_env_var_edit.replace_text("ANTHROPIC_AUTH_TOKEN");
-            draft.sonnet_model_edit.replace_text("MiniMax-M2.5");
-            draft.opus_model_edit.replace_text("MiniMax-M2.5");
-            draft.haiku_model_edit.replace_text("MiniMax-M2.5");
-            draft.advanced_models_open = true;
-        }
-        (AccountFamily::Claude, "openrouter") => {
-            if draft.editing_account_id.is_none() || draft.label_edit.text.trim().is_empty() {
-                draft.label_edit.replace_text("OpenRouter");
-            }
-            draft
-                .base_url_edit
-                .replace_text("https://openrouter.ai/api");
-            draft.auth_env_var_edit.replace_text("ANTHROPIC_AUTH_TOKEN");
-            draft
-                .sonnet_model_edit
-                .replace_text("anthropic/claude-sonnet-4");
-            draft
-                .opus_model_edit
-                .replace_text("anthropic/claude-opus-4");
-            draft
-                .haiku_model_edit
-                .replace_text("anthropic/claude-haiku-4.5");
-            draft.advanced_models_open = true;
-        }
-        (AccountFamily::Claude, "anthropic") => {
-            if draft.editing_account_id.is_none() || draft.label_edit.text.trim().is_empty() {
-                draft.label_edit.replace_text("Anthropic API");
-            }
-            draft
-                .base_url_edit
-                .replace_text("https://api.anthropic.com");
-            draft.auth_env_var_edit.replace_text("ANTHROPIC_API_KEY");
-            draft.sonnet_model_edit.replace_text("");
-            draft.opus_model_edit.replace_text("");
-            draft.haiku_model_edit.replace_text("");
-            draft.advanced_models_open = false;
-        }
-        (AccountFamily::Claude, _) => {
-            if draft.editing_account_id.is_none() {
-                draft.label_edit.replace_text("");
-                draft.base_url_edit.replace_text("");
-            }
-            draft.auth_env_var_edit.replace_text("ANTHROPIC_AUTH_TOKEN");
-            draft.sonnet_model_edit.replace_text("");
-            draft.opus_model_edit.replace_text("");
-            draft.haiku_model_edit.replace_text("");
-        }
-        (AccountFamily::Codex, "openai") => {
-            if draft.editing_account_id.is_none() || draft.label_edit.text.trim().is_empty() {
-                draft.label_edit.replace_text("OpenAI API");
-            }
-            draft
-                .base_url_edit
-                .replace_text("https://api.openai.com/v1");
-            draft.auth_env_var_edit.replace_text("OPENAI_API_KEY");
-            draft.advanced_models_open = false;
-        }
-        (AccountFamily::Codex, _) => {
-            if draft.editing_account_id.is_none() {
-                draft.label_edit.replace_text("");
-                draft.base_url_edit.replace_text("");
-            }
-            draft.auth_env_var_edit.replace_text("OPENAI_API_KEY");
-            draft.advanced_models_open = false;
-        }
-    }
-}
-
 fn config_item_to_agent_option(item: &AgentConfigItem) -> AgentInstanceOption {
     let all_perms = vec![
         PermissionMode::FullAccess,
@@ -7946,7 +8687,10 @@ fn config_item_to_agent_option(item: &AgentConfigItem) -> AgentInstanceOption {
         origin: item.origin,
         version: item.version.clone(),
         status_message: item.status_message.clone(),
+        auth_state: item.auth_state,
         auth_summary: item.auth_summary.clone(),
+        can_sign_in: item.can_sign_in,
+        can_sign_out: item.can_sign_out,
         accent_color: item.accent_color.clone(),
         preset_id: item.preset_id.clone(),
         registry_id: item.registry_id.clone(),
@@ -7968,8 +8712,6 @@ fn config_item_to_agent_option(item: &AgentConfigItem) -> AgentInstanceOption {
         supported_permission_modes: all_perms,
         supports_plan_mode: item.agent_id == "claude" || item.id.contains("codex"),
         customized: item.customized,
-        account_family: item.account_family,
-        account_binding: item.account_binding.clone(),
         config_summary: item.config_summary.clone(),
     }
 }
@@ -8071,9 +8813,7 @@ fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
         opt.status_message
             .clone()
             .unwrap_or_else(|| match opt.agent_id.as_str() {
-                "claude" => {
-                    "未检测到 claude CLI：安装 Claude Code 并在左侧 Claude 账号池登录".into()
-                }
+                "claude" => "未检测到 claude CLI：安装 Claude Code 后即可直接在本页登录".into(),
                 "acp" => "未检测到对应的 ACP 可执行文件：可在下方填写二进制路径或从目录安装".into(),
                 _ => "未检测到该 Agent 可执行文件".into(),
             })
@@ -8082,10 +8822,19 @@ fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
         .config_summary
         .as_ref()
         .and_then(|s| s.config_dir.clone())
-        .unwrap_or_else(|| match opt.agent_id.as_str() {
-            "claude" => "~/.claude".into(),
-            _ => "由 Host settings.json 管理".into(),
-        });
+        .unwrap_or_default();
+    let shadow_home = opt
+        .config_summary
+        .as_ref()
+        .and_then(|s| s.shadow_home.clone());
+    let gcp_project = opt
+        .config_summary
+        .as_ref()
+        .and_then(|s| s.gcp_project.clone());
+    let gcp_location = opt
+        .config_summary
+        .as_ref()
+        .and_then(|s| s.gcp_location.clone());
     let binary_path = opt
         .config_summary
         .as_ref()
@@ -8095,7 +8844,16 @@ fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
         .config_summary
         .as_ref()
         .and_then(|s| s.resolved_binary_path.clone());
-    let has_api_key = opt.config_summary.as_ref().is_some_and(|s| s.has_api_key);
+    let has_api_key = opt.config_summary.as_ref().is_some_and(|s| {
+        s.has_api_key
+            || s.secret_env_keys.iter().any(|k| {
+                k.eq_ignore_ascii_case("ANTHROPIC_API_KEY")
+                    || k.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN")
+                    || k.eq_ignore_ascii_case("OPENAI_API_KEY")
+                    || k.eq_ignore_ascii_case("GEMINI_API_KEY")
+                    || k.eq_ignore_ascii_case("GOOGLE_API_KEY")
+            })
+    });
     AgentConfigItem {
         id: opt.id.clone(),
         agent_id: opt.agent_id.clone(),
@@ -8105,7 +8863,10 @@ fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
         origin: opt.origin,
         version: opt.version.clone(),
         status_message: opt.status_message.clone(),
+        auth_state: opt.auth_state,
         auth_summary: opt.auth_summary.clone(),
+        can_sign_in: opt.can_sign_in,
+        can_sign_out: opt.can_sign_out,
         accent_color: opt.accent_color.clone(),
         preset_id: opt.preset_id.clone(),
         registry_id: opt.registry_id.clone(),
@@ -8113,13 +8874,14 @@ fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
         custom_models: opt.custom_models.clone(),
         hidden_models: opt.hidden_models.clone(),
         customized: opt.customized,
-        account_family: opt.account_family,
-        account_binding: opt.account_binding.clone(),
         resolved_binary_path,
         has_api_key,
         install_hint,
         binary_path,
         config_dir,
+        shadow_home,
+        gcp_project,
+        gcp_location,
         default_model_id: default_id.map(ToOwned::to_owned),
         models,
         config_summary: opt.config_summary.clone(),

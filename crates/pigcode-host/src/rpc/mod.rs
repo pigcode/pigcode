@@ -12,8 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use pigcode_protocol::domain::{
-    AccountFamily, AgentAccountBinding, CapabilityChangeKind, CheckpointPhase, DeviceRole,
-    HostEvent, ThreadEventPayload, ThreadSummary,
+    CapabilityChangeKind, CheckpointPhase, DeviceRole, HostEvent, ThreadEventPayload, ThreadSummary,
 };
 use pigcode_protocol::methods::desktop_only;
 use pigcode_protocol::rpc::{
@@ -27,15 +26,17 @@ use tracing::{debug, warn};
 
 use crate::agents::acp::{builtin_acp_presets, find_acp_preset};
 use crate::agents::claude::CLAUDE_ADAPTER_ID;
-use crate::agents::{AgentLaunchConfig, RunScheduler};
-use crate::capabilities::accounts::find_executable_in_path;
-use crate::capabilities::{AccountManager, CapabilitySecretStore, extract_installed_registry_info};
+use crate::agents::{AgentLaunchConfig, ProcessTreeRegistry, RunScheduler};
+use crate::capabilities::instance_auth::find_executable_in_path;
+use crate::capabilities::{
+    CapabilitySecretStore, InstanceAuthManager, InstanceLaunchAuthInput,
+    extract_installed_registry_info,
+};
 use crate::crypto::AgentSecretStore;
 use crate::rpc::desktop::management::{
     KEY_AGENT_INSTANCES, KEY_DISMISSED_PRESETS, StoredAgentInstanceConfig,
-    apply_instance_config_dir, filter_default_model_placeholder, infer_account_family,
-    is_builtin_default_claude_id, is_legacy_bare_acp_placeholder, registry_matches_preset,
-    stored_record_from_preset,
+    filter_default_model_placeholder, is_builtin_default_claude_id, is_legacy_bare_acp_placeholder,
+    registry_matches_preset, stored_record_from_preset,
 };
 use crate::settings::SettingsStore;
 use crate::transport::{AuthenticatedPeer, BoxFuture, PeerMessageSender, ReadySessionHandler};
@@ -58,8 +59,8 @@ pub enum RoleRpcError {
     AlreadyAttached,
 }
 
-/// Optional settings/secret/account context allowing [`RoleRpcDispatcher`] to synchronize Desktop
-/// Agent & Account Pool updates into [`MobileRpcDispatcher`]'s in-memory instance catalog.
+/// Optional settings/secret/auth context allowing [`RoleRpcDispatcher`] to synchronize Desktop
+/// Agent instance updates into [`MobileRpcDispatcher`]'s in-memory instance catalog.
 #[derive(Debug, Clone)]
 pub struct InstanceSyncConfig {
     pub settings_store: SettingsStore,
@@ -67,16 +68,25 @@ pub struct InstanceSyncConfig {
     pub capability_secret_store: CapabilitySecretStore,
     pub profile_dir: PathBuf,
     pub effective_path: Option<OsString>,
-    pub account_manager: Option<AccountManager>,
+    pub instance_auth: Option<InstanceAuthManager>,
 }
 
 /// Loads configured Agent instances from `settings.json["agents.instances"]`, unsealing any
-/// `local:v1:` secret slots, layering Account Pool env + `account_fingerprint` + `config_dir`
-/// (RFC 06 §4.3), synthesizing the default `claude` slot when absent, filtering disabled entries
-/// and legacy bare `"acp"` placeholders, and projecting them into [`AgentInstanceConfig`] entries
-/// suitable for [`MobileRpcDispatcher`].
+/// `local:v1:` secret slots, applying per-instance isolated profiles (`CLAUDE_CONFIG_DIR`,
+/// Codex Shadow Home `CODEX_HOME`, `OPENCODE_CONFIG_DIR`, Antigravity `--gemini-dir` /
+/// `SSH_CONNECTION` / `env_remove`) + auth fingerprints, synthesizing the default `claude` slot
+/// when absent, filtering disabled entries and legacy bare `"acp"` placeholders, and projecting
+/// them into [`AgentInstanceConfig`] entries suitable for [`MobileRpcDispatcher`].
 #[must_use]
 pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstanceConfig> {
+    let auth_mgr = sync.instance_auth.clone().unwrap_or_else(|| {
+        InstanceAuthManager::new(
+            &sync.profile_dir,
+            ProcessTreeRegistry::new(&sync.profile_dir),
+            sync.effective_path.clone(),
+        )
+    });
+
     let (stored, dismissed_presets): (Vec<StoredAgentInstanceConfig>, HashSet<String>) = match sync
         .settings_store
         .load()
@@ -159,54 +169,9 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
             None => None,
         };
 
-        // Layer 1: Account Pool runtime context (env + account_fingerprint).
-        let family = infer_account_family(&entry.agent_id, &entry.instance_id, &entry.extra);
-        let mut env = BTreeMap::new();
-        let mut account_fingerprint = None;
-        if let (Some(fam), Some(mgr)) = (family, sync.account_manager.as_ref()) {
-            match mgr.resolve_runtime_context(fam, &entry.account_binding) {
-                Ok(ctx) => {
-                    env.extend(ctx.env);
-                    account_fingerprint = Some(ctx.account_fingerprint);
-                }
-                Err(err) => {
-                    warn!(
-                        instance_id = %entry.instance_id,
-                        error = %err,
-                        "failed to resolve Account Pool context while syncing mobile Agent catalog; skipping instance"
-                    );
-                    continue;
-                }
-            }
-        }
-
-        // Layer 2: Explicit instance-level `configDir`.
-        let mut launch_args = entry.launch_args;
-        if let Some(ref dir) = entry.config_dir {
-            apply_instance_config_dir(
-                &mut env,
-                &mut launch_args,
-                family,
-                &entry.agent_id,
-                entry.binary_path.as_deref(),
-                &entry.extra,
-                dir,
-            );
-        }
-
-        // Layer 3: Plain instance-level `env`.
-        for (k, v) in entry.env {
-            env.insert(k, v);
-        }
-
-        // Layer 4: Sealed instance-level `secretEnv`.
-        if let Some(slot_id) = entry.secret_env_slot_id.as_deref() {
-            match sync.capability_secret_store.unseal_map(slot_id) {
-                Ok(secret_env) => {
-                    for (k, v) in secret_env {
-                        env.insert(k, v);
-                    }
-                }
+        let secret_env = match entry.secret_env_slot_id.as_deref() {
+            Some(slot_id) => match sync.capability_secret_store.unseal_map(slot_id) {
+                Ok(map) => map,
                 Err(err) => {
                     warn!(
                         instance_id = %entry.instance_id,
@@ -216,18 +181,49 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
                     );
                     continue;
                 }
+            },
+            None => BTreeMap::new(),
+        };
+
+        let resolved_auth = match auth_mgr.resolve_instance_launch(&InstanceLaunchAuthInput {
+            agent_id: &entry.agent_id,
+            instance_id: &entry.instance_id,
+            binary_path: entry.binary_path.as_deref(),
+            launch_args: &entry.launch_args,
+            config_dir: entry.config_dir.as_deref(),
+            shadow_home: entry.shadow_home.as_deref(),
+            gcp_project: entry.gcp_project.as_deref(),
+            gcp_location: entry.gcp_location.as_deref(),
+            plain_env: &entry.env,
+            secret_env: &secret_env,
+            legacy_api_key: api_key.as_deref(),
+            extra: &entry.extra,
+        }) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                warn!(
+                    instance_id = %entry.instance_id,
+                    error = %err,
+                    "failed to resolve per-instance launch auth while syncing mobile Agent catalog; skipping instance"
+                );
+                continue;
             }
-        }
+        };
 
         let launch_config = AgentLaunchConfig {
             instance_id: Some(entry.instance_id.clone()),
             binary_path: entry.binary_path,
-            launch_args,
-            env,
-            api_key,
+            launch_args: resolved_auth.launch_args,
+            env: resolved_auth.env,
+            env_remove: resolved_auth.env_remove,
+            api_key: if resolved_auth.suppress_legacy_api_key {
+                None
+            } else {
+                api_key
+            },
             effective_path: sync.effective_path.clone(),
             profile_dir: Some(sync.profile_dir.clone()),
-            account_fingerprint,
+            account_fingerprint: Some(resolved_auth.auth_fingerprint),
             extra: entry.extra,
         };
 
@@ -241,21 +237,26 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
     }
 
     // Synthesize the built-in default `claude` slot when absent from `agents.instances` so Mobile
-    // always receives the active Claude Account Pool context + fingerprint instead of falling back
-    // to a bare `registry.list()` catalog.
-    if !has_default_claude && let Some(mgr) = sync.account_manager.as_ref() {
-        let (env, account_fingerprint) = match mgr
-            .resolve_runtime_context(AccountFamily::Claude, &AgentAccountBinding::FollowActive {})
-        {
-            Ok(ctx) => (ctx.env, Some(ctx.account_fingerprint)),
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "failed to resolve default Claude Account Pool context while syncing mobile catalog"
-                );
-                (BTreeMap::new(), None)
-            }
-        };
+    // always receives a canonical `claude` entry instead of falling back to bare `registry.list()`.
+    if !has_default_claude {
+        let empty_env = BTreeMap::new();
+        let empty_extra = Value::Object(Map::new());
+        let resolved_auth = auth_mgr
+            .resolve_instance_launch(&InstanceLaunchAuthInput {
+                agent_id: CLAUDE_ADAPTER_ID,
+                instance_id: CLAUDE_ADAPTER_ID,
+                binary_path: None,
+                launch_args: &[],
+                config_dir: None,
+                shadow_home: None,
+                gcp_project: None,
+                gcp_location: None,
+                plain_env: &empty_env,
+                secret_env: &empty_env,
+                legacy_api_key: None,
+                extra: &empty_extra,
+            })
+            .ok();
         instances.insert(
             0,
             AgentInstanceConfig {
@@ -267,12 +268,19 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
                     instance_id: Some(CLAUDE_ADAPTER_ID.to_owned()),
                     binary_path: None,
                     launch_args: Vec::new(),
-                    env,
+                    env: resolved_auth
+                        .as_ref()
+                        .map(|r| r.env.clone())
+                        .unwrap_or_default(),
+                    env_remove: resolved_auth
+                        .as_ref()
+                        .map(|r| r.env_remove.clone())
+                        .unwrap_or_default(),
                     api_key: None,
                     effective_path: sync.effective_path.clone(),
                     profile_dir: Some(sync.profile_dir.clone()),
-                    account_fingerprint,
-                    extra: Value::Object(Map::new()),
+                    account_fingerprint: resolved_auth.map(|r| r.auth_fingerprint),
+                    extra: empty_extra,
                 },
             },
         );
@@ -285,6 +293,7 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
         .effective_path
         .clone()
         .or_else(|| std::env::var_os("PATH"));
+    let empty_env = BTreeMap::new();
     for preset in builtin_acp_presets() {
         if dismissed_presets.contains(&preset.id)
             || covered_preset_ids.contains(&preset.id)
@@ -304,20 +313,22 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
 
         let mut transient = stored_record_from_preset(&preset);
         transient.binary_path = Some(found_path);
-        let family = infer_account_family(
-            &transient.agent_id,
-            &transient.instance_id,
-            &transient.extra,
-        );
-        let mut env = BTreeMap::new();
-        let mut account_fingerprint = None;
-        if let Some(fam) = family
-            && let Some(mgr) = sync.account_manager.as_ref()
-            && let Ok(ctx) = mgr.resolve_runtime_context(fam, &transient.account_binding)
-        {
-            env.extend(ctx.env);
-            account_fingerprint = Some(ctx.account_fingerprint);
-        }
+        let resolved_auth = auth_mgr
+            .resolve_instance_launch(&InstanceLaunchAuthInput {
+                agent_id: &transient.agent_id,
+                instance_id: &transient.instance_id,
+                binary_path: transient.binary_path.as_deref(),
+                launch_args: &transient.launch_args,
+                config_dir: None,
+                shadow_home: None,
+                gcp_project: None,
+                gcp_location: None,
+                plain_env: &empty_env,
+                secret_env: &empty_env,
+                legacy_api_key: None,
+                extra: &transient.extra,
+            })
+            .ok();
 
         instances.push(AgentInstanceConfig {
             id: transient.instance_id.clone(),
@@ -327,12 +338,22 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
             launch_config: AgentLaunchConfig {
                 instance_id: Some(transient.instance_id),
                 binary_path: transient.binary_path,
-                launch_args: transient.launch_args,
-                env,
+                launch_args: resolved_auth
+                    .as_ref()
+                    .map(|r| r.launch_args.clone())
+                    .unwrap_or(transient.launch_args),
+                env: resolved_auth
+                    .as_ref()
+                    .map(|r| r.env.clone())
+                    .unwrap_or_default(),
+                env_remove: resolved_auth
+                    .as_ref()
+                    .map(|r| r.env_remove.clone())
+                    .unwrap_or_default(),
                 api_key: None,
                 effective_path: sync.effective_path.clone(),
                 profile_dir: Some(sync.profile_dir.clone()),
-                account_fingerprint,
+                account_fingerprint: resolved_auth.map(|r| r.auth_fingerprint),
                 extra: transient.extra,
             },
         });
@@ -572,9 +593,9 @@ impl RoleRpcDispatcher {
             | desktop_only::AGENT_DELETE
             | desktop_only::ACP_REGISTRY_INSTALL
             | desktop_only::ACP_REGISTRY_UNINSTALL
-            | desktop_only::ACCOUNT_SELECT
-            | desktop_only::ACCOUNT_UPSERT_API_GATEWAY
-            | desktop_only::ACCOUNT_DELETE => {
+            | desktop_only::AGENT_AUTH_START
+            | desktop_only::AGENT_AUTH_RESPOND
+            | desktop_only::AGENT_AUTH_LOGOUT => {
                 self.sync_mobile_instances();
             }
             desktop_only::HOST_SET_NAME => {

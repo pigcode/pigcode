@@ -2,26 +2,23 @@
 //! JSON/external import, and `HostEvent::CapabilitiesChanged` broadcasting.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use pigcode_protocol::domain::{
     CapabilityChangeKind, HostEvent, McpServerScope, ProjectId, SkillScope,
 };
 use pigcode_protocol::methods::{
-    AccountDeleteParams, AccountListParams, AccountRenameParams, AccountSelectParams,
-    AccountSignInCancelParams, AccountSignInStartParams, AccountSignInStatusParams,
-    AccountUpsertApiGatewayParams, AcpRegistryInstallParams, AcpRegistryInstallResult,
-    AcpRegistryListParams, AcpRegistryUninstallParams, AcpRegistryUninstallResult, McpDeleteParams,
-    McpDeleteResult, McpImportParams, McpListParams, McpProbeParams, McpProbeResult,
-    McpToggleParams, McpToggleResult, McpUpsertParams, McpUpsertResult, SkillDeleteParams,
-    SkillDeleteResult, SkillImportParams, SkillListParams, SkillReadParams, SkillToggleParams,
-    SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
+    AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
+    AcpRegistryUninstallParams, AcpRegistryUninstallResult, McpDeleteParams, McpDeleteResult,
+    McpImportParams, McpListParams, McpProbeParams, McpProbeResult, McpToggleParams,
+    McpToggleResult, McpUpsertParams, McpUpsertResult, SkillDeleteParams, SkillDeleteResult,
+    SkillImportParams, SkillListParams, SkillReadParams, SkillToggleParams, SkillToggleResult,
+    SkillUpsertParams, SkillUpsertResult,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde_json::Value;
 
 use crate::agents::acp::{ACP_ADAPTER_ID, probe_acp_launch};
-use crate::capabilities::{AccountError, AcpRegistryError, McpError, SkillError};
+use crate::capabilities::{AcpRegistryError, InstanceAuthError, McpError, SkillError};
 
 use super::management;
 use super::{
@@ -416,150 +413,20 @@ pub(crate) async fn acp_registry_uninstall(
 ) -> RpcResult {
     let parsed: AcpRegistryUninstallParams = decode_required_params(params)?;
     let (uninstalled, removed_files) =
-        management::delete_agent_instance_inner(inner, &parsed.instance_id, parsed.remove_files)?;
+        management::delete_agent_instance_inner(inner, &parsed.instance_id, parsed.remove_files)
+            .await?;
     encode_result(&AcpRegistryUninstallResult {
         uninstalled,
         removed_files,
     })
 }
 
-// ---------------------------------------------------------------------------
-// RFC 06: AI Provider Account Pool RPC Handlers (Desktop-only)
-// ---------------------------------------------------------------------------
-
-pub(crate) fn map_account_error(err: AccountError) -> RpcError {
+pub(crate) fn map_instance_auth_error(err: InstanceAuthError) -> RpcError {
     let code = match &err {
-        AccountError::InvalidParams(_) => ErrorCode::InvalidParams,
-        AccountError::NotFound(_) => ErrorCode::NotFound,
-        AccountError::CliUnavailable(_) => ErrorCode::AgentUnavailable,
-        AccountError::Settings(_)
-        | AccountError::Infra(_)
-        | AccountError::Config(_)
-        | AccountError::Io { .. } => ErrorCode::InternalError,
+        InstanceAuthError::InvalidParams(_) => ErrorCode::InvalidParams,
+        InstanceAuthError::NotFound(_) => ErrorCode::NotFound,
+        InstanceAuthError::CliUnavailable(_) => ErrorCode::AgentUnavailable,
+        InstanceAuthError::Config(_) | InstanceAuthError::Io { .. } => ErrorCode::InternalError,
     };
     RpcError::new(code, err.to_string())
-}
-
-pub(crate) async fn account_list(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
-    let parsed: AccountListParams = decode_optional_params(params)?;
-    let result = inner
-        .deps
-        .account_manager
-        .list(parsed.family)
-        .await
-        .map_err(map_account_error)?;
-    encode_result(&result)
-}
-
-pub(crate) async fn account_select(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
-    let parsed: AccountSelectParams = decode_required_params(params)?;
-    let result = inner
-        .deps
-        .account_manager
-        .select(parsed)
-        .await
-        .map_err(map_account_error)?;
-    inner.emit_host_event(HostEvent::CapabilitiesChanged {
-        kind: CapabilityChangeKind::Agents,
-        project_id: None,
-    });
-    encode_result(&result)
-}
-
-pub(crate) async fn account_sign_in_start(
-    inner: &Arc<DesktopRpcInner>,
-    params: Option<Value>,
-) -> RpcResult {
-    let parsed: AccountSignInStartParams = decode_required_params(params)?;
-    let inner_cb = Arc::clone(inner);
-    let result = inner
-        .deps
-        .account_manager
-        .sign_in_start(
-            parsed,
-            Some(Arc::new(move || {
-                inner_cb.emit_host_event(HostEvent::CapabilitiesChanged {
-                    kind: CapabilityChangeKind::Agents,
-                    project_id: None,
-                });
-            })),
-        )
-        .await
-        .map_err(map_account_error)?;
-    encode_result(&result)
-}
-
-pub(crate) fn account_sign_in_status(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
-    let parsed: AccountSignInStatusParams = decode_required_params(params)?;
-    let result = inner
-        .deps
-        .account_manager
-        .sign_in_status(&parsed.login_session_id)
-        .map_err(map_account_error)?;
-    encode_result(&result)
-}
-
-pub(crate) async fn account_sign_in_cancel(
-    inner: &DesktopRpcInner,
-    params: Option<Value>,
-) -> RpcResult {
-    let parsed: AccountSignInCancelParams = decode_required_params(params)?;
-    let result = inner
-        .deps
-        .account_manager
-        .sign_in_cancel(parsed)
-        .await
-        .map_err(map_account_error)?;
-    encode_result(&result)
-}
-
-pub(crate) async fn account_upsert_api_gateway(
-    inner: &DesktopRpcInner,
-    params: Option<Value>,
-) -> RpcResult {
-    let parsed: AccountUpsertApiGatewayParams = decode_required_params(params)?;
-    let result = inner
-        .deps
-        .account_manager
-        .upsert_api_gateway(parsed)
-        .await
-        .map_err(map_account_error)?;
-    inner.emit_host_event(HostEvent::CapabilitiesChanged {
-        kind: CapabilityChangeKind::Agents,
-        project_id: None,
-    });
-    encode_result(&result)
-}
-
-pub(crate) fn account_rename(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
-    let parsed: AccountRenameParams = decode_required_params(params)?;
-    let result = inner
-        .deps
-        .account_manager
-        .rename(parsed)
-        .map_err(map_account_error)?;
-    inner.emit_host_event(HostEvent::CapabilitiesChanged {
-        kind: CapabilityChangeKind::Agents,
-        project_id: None,
-    });
-    encode_result(&result)
-}
-
-pub(crate) async fn account_delete(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
-    let parsed: AccountDeleteParams = decode_required_params(params)?;
-    let target_account_id = parsed.account_id.trim().to_owned();
-    let result = inner
-        .deps
-        .account_manager
-        .delete(parsed)
-        .await
-        .map_err(map_account_error)?;
-    if result.deleted {
-        management::unbind_deleted_account_from_instances(inner, &target_account_id)?;
-        inner.emit_host_event(HostEvent::CapabilitiesChanged {
-            kind: CapabilityChangeKind::Agents,
-            project_id: None,
-        });
-    }
-    encode_result(&result)
 }

@@ -160,6 +160,10 @@ pub struct AgentLaunchConfig {
     /// Explicit environment variables injected ONLY into the child process (never global env).
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Ambient host environment variable names explicitly stripped from the child process before
+    /// applying [`Self::env`] (used for isolated multi-instance auth profiles such as Antigravity).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_remove: Vec<String>,
     /// Optional explicit API key (only injected when explicitly configured so local login state is preserved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
@@ -805,7 +809,10 @@ pub fn build_instance_option(
         origin: None,
         version: detection.version.clone(),
         status_message: detection.reason.clone(),
+        auth_state: None,
         auth_summary,
+        can_sign_in: false,
+        can_sign_out: false,
         accent_color: None,
         preset_id: None,
         registry_id: None,
@@ -815,8 +822,6 @@ pub fn build_instance_option(
         custom_models: Vec::new(),
         hidden_models: Vec::new(),
         customized: false,
-        account_family: None,
-        account_binding: pigcode_protocol::AgentAccountBinding::FollowActive {},
         supported_permission_modes: adapter.execution_modes(),
         supports_plan_mode: adapter.features().plan_mode,
         config_summary: None,

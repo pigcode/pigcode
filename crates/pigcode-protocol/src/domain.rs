@@ -622,68 +622,24 @@ const fn is_false(v: &bool) -> bool {
     !*v
 }
 
-fn is_follow_active(binding: &AgentAccountBinding) -> bool {
-    matches!(binding, AgentAccountBinding::FollowActive {})
-}
-
-/// Origin category of a configured or discovered Agent instance (RFC 06 §3.1).
+/// Origin category of a configured or discovered Agent instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentInstanceOrigin {
     /// Built-in native default slot (e.g. `claude`); cannot be deleted, supports reset to default.
     BuiltinDefault,
-    /// Local runnable preset CLI auto-discovered from `PATH` (e.g. `opencode`, `gemini`).
+    /// Local runnable preset CLI auto-discovered from `PATH` (e.g. `opencode`, `antigravity`).
     AutoDiscovered,
     /// Managed instance installed from the official ACP Registry.
     Registry,
-    /// User-created additional instance (extra Claude instance or custom ACP).
+    /// User-created additional instance (extra Claude/Codex/OpenCode/Antigravity or custom ACP).
     Custom,
 }
 
-/// AI provider family managed by the Host Account Pool (RFC 06 §3.2).
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum AccountFamily {
-    Claude,
-    Codex,
-}
-
-/// Binding mode linking an Agent instance to its provider Account Pool (RFC 06 §3.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "mode",
-    rename_all = "kebab-case",
-    rename_all_fields = "camelCase"
-)]
-pub enum AgentAccountBinding {
-    /// Follow the currently active default account for the instance's provider family (hot-swap).
-    FollowActive {},
-    /// Pin this instance to a specific managed account ID for parallel multi-instance usage.
-    Pinned { account_id: String },
-}
-
-impl Default for AgentAccountBinding {
-    fn default() -> Self {
-        Self::FollowActive {}
-    }
-}
-
-/// Authentication mechanism used by a managed Host Account Pool entry (RFC 06 §3.2).
+/// Observed authentication state of an Agent instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
-pub enum AgentAccountKind {
-    /// Isolated home OAuth login (`<profileDir>/accounts/<family>/<id>/home`).
-    IsolatedOauth,
-    /// API Key or compatible gateway (`baseUrl` + `local:v1:` sealed key + optional model overrides).
-    ApiGateway,
-}
-
-/// Observed authentication state of a system default or managed account (RFC 06 §3.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum AccountAuthState {
+pub enum AgentAuthState {
     Authenticated,
     Unauthenticated,
     NeedsReauth,
@@ -691,86 +647,26 @@ pub enum AccountAuthState {
     Unknown,
 }
 
-/// Read-only status summary of the Host's native user CLI login (`~/.claude` / `~/.codex`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SystemDefaultAccountSummary {
-    pub family: AccountFamily,
-    pub available: bool,
-    pub auth_state: AccountAuthState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub email: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    /// Desktop-only display hint for the native CLI directory (e.g. `~/.claude`, `~/.codex`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_dir_hint: Option<String>,
-}
-
-/// Sanitized metadata for a single Host-managed account in the Account Pool (never includes raw keys).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentAccountSummary {
-    pub id: String,
-    pub family: AccountFamily,
-    pub kind: AgentAccountKind,
-    pub label: String,
-    pub auth_state: AccountAuthState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub email: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_preset: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_env_var: Option<String>,
-    #[serde(default)]
-    pub has_api_key: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub model_overrides: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    pub created_at_ms: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at_ms: Option<i64>,
-}
-
-/// Complete Account Pool snapshot for a single provider family.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountFamilyState {
-    pub family: AccountFamily,
-    /// `None` means the native System Default (`~/.claude` / `~/.codex`) is currently active.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_account_id: Option<String>,
-    pub system_default: SystemDefaultAccountSummary,
-    #[serde(default)]
-    pub accounts: Vec<AgentAccountSummary>,
-}
-
-/// Lifecycle phase of an asynchronous Host CLI OAuth login session.
+/// Lifecycle phase of an asynchronous per-instance Host CLI authentication flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
-pub enum AccountSignInPhase {
+pub enum AgentAuthPhase {
     Starting,
     AwaitingBrowser,
+    AwaitingCode,
+    Verifying,
     Succeeded,
     Failed,
     Cancelled,
 }
 
-/// Progress and completion payload for `account.signInStart` and `account.signInStatus`.
+/// Progress and completion payload for `agent.authStart`, `agent.authStatus`, and `agent.authRespond`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct AccountSignInStatusResult {
+pub struct AgentAuthStatusResult {
     pub login_session_id: String,
-    pub family: AccountFamily,
-    pub account_id: String,
-    pub phase: AccountSignInPhase,
+    pub instance_id: String,
+    pub phase: AgentAuthPhase,
     /// Validated `https://` OAuth authorization URL captured from CLI output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_url: Option<String>,
@@ -780,7 +676,9 @@ pub struct AccountSignInStatusResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<AgentAccountSummary>,
+    pub auth_state: Option<AgentAuthState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_summary: Option<String>,
 }
 
 /// Desktop-only sanitized Agent launch configuration summary returned on [`AgentInstanceOption`]
@@ -800,9 +698,20 @@ pub struct AgentConfigSummary {
     pub auth_method_id: Option<String>,
     #[serde(default)]
     pub live_only: bool,
-    /// Advanced manual configuration directory override (effective when set explicitly).
+    /// Isolated or custom configuration directory override (e.g. `CLAUDE_CONFIG_DIR`,
+    /// `CODEX_HOME`, `OPENCODE_CONFIG_DIR`, or Antigravity `--gemini-dir` / `GEMINI_HOME`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
+    /// Codex Shadow Home path (shares sessions/config from `configDir` or `~/.codex` while
+    /// keeping `auth.json` and `models_cache.json` isolated per instance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_home: Option<String>,
+    /// Optional Antigravity Enterprise/Vertex GCP project ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_project: Option<String>,
+    /// Optional Antigravity Enterprise/Vertex GCP location.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_location: Option<String>,
     /// Whether a legacy single-slot API key secret exists on this instance.
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_api_key: bool,
@@ -828,7 +737,13 @@ pub struct AgentInstanceOption {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_state: Option<AgentAuthState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_sign_in: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_sign_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accent_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -847,10 +762,6 @@ pub struct AgentInstanceOption {
     pub hidden_models: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub customized: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_family: Option<AccountFamily>,
-    #[serde(default, skip_serializing_if = "is_follow_active")]
-    pub account_binding: AgentAccountBinding,
     #[serde(default)]
     pub supported_permission_modes: Vec<PermissionMode>,
     #[serde(default)]

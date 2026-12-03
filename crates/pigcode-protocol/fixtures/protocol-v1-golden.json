@@ -109,14 +109,11 @@
       "acp.registry.list",
       "acp.registry.install",
       "acp.registry.uninstall",
-      "account.list",
-      "account.select",
-      "account.signInStart",
-      "account.signInStatus",
-      "account.signInCancel",
-      "account.upsertApiGateway",
-      "account.rename",
-      "account.delete"
+      "agent.authStart",
+      "agent.authStatus",
+      "agent.authRespond",
+      "agent.authCancel",
+      "agent.authLogout"
     ],
     "admin": [
       "host.status",

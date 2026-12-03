@@ -2,8 +2,8 @@
 //! runtime config files, HTTP/HTTPS client helper, JSONC parser, and MCP / Skills / ACP Registry
 //! managers.
 
-pub mod accounts;
 pub mod acp_registry;
+pub mod instance_auth;
 pub mod mcp;
 pub mod skills;
 
@@ -37,13 +37,21 @@ use crate::config::{
 use crate::crypto::{CryptoError, MasterKey};
 use crate::transport::ensure_rustls_ring_provider;
 
-pub use accounts::{
-    AccountChangedCallback, AccountError, AccountManager, AccountScanRoots, KEY_AGENT_ACCOUNTS,
-    ResolvedAccountContext,
-};
 pub use acp_registry::{
     AcpRegistryError, AcpRegistryManager, InstalledRegistryAgent, InstalledRegistryInfo,
     extract_installed_registry_info,
+};
+pub use instance_auth::{
+    ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_OAUTH_TOKEN_FILE, ANTIGRAVITY_SSH_CONNECTION_TRICK,
+    ANTIGRAVITY_STRIP_ENV_VARS, CodexAuthInfo, INSTANCES_DIR_NAME, InstanceAuthChangedCallback,
+    InstanceAuthError, InstanceAuthInspection, InstanceAuthManager, InstanceAuthStartTarget,
+    InstanceLaunchAuthInput, InstanceLogoutTarget, InstanceProviderKind, InstanceScanRoots,
+    ResolvedInstanceLaunchAuth, allocate_managed_instance_dir, detect_instance_provider,
+    expand_tilde_path, extract_antigravity_auth_url, extract_device_user_code,
+    extract_https_auth_url, inspect_antigravity_token_exists, inspect_codex_auth_json_readonly,
+    inspect_native_antigravity_token_exists, prepare_antigravity_isolated_profile,
+    prepare_claude_isolated_home, prepare_codex_isolated_home, remove_managed_instance_dir_safely,
+    sanitize_claude_settings_json, sanitize_instance_dir_slug, validate_antigravity_login_response,
 };
 pub use mcp::{McpError, McpManager, McpScanRoots};
 pub use skills::{

@@ -43,21 +43,19 @@ pub const DESKTOP_MAX_MESSAGE_BYTES: usize = 16_777_216;
 
 pub use admin::{AdminError, AdminErrorCode, AdminRequest, AdminResponse, HostLockRecord};
 pub use domain::{
-    AccountAuthState, AccountFamily, AccountFamilyState, AccountSignInPhase,
-    AccountSignInStatusResult, AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities,
-    AcpProbeResult, AcpRegistryEntry, AgentAccountBinding, AgentAccountKind, AgentAccountSummary,
-    AgentConfigSummary, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
-    ApprovalDecision, ApprovalPayload, AttachmentId, CapabilityChangeKind, CheckpointId,
-    CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES,
-    DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary,
-    ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile, McpProbeSummary,
-    McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
-    ModelEffortOption, NoticeLevel, PendingRequestKind, PendingRequestView, PermissionMode,
-    PlanStep, PlanStepStatus, ProjectId, ProjectSummary, QuestionAnswer, QuestionItem,
-    QuestionOption, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
-    SkillRef, SkillScope, SkillSource, SkillSummary, SystemDefaultAccountSummary, ThreadEvent,
-    ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
-    WorktreeSummary, sanitize_host_paths_for_mobile,
+    AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
+    AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
+    AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, ApprovalDecision, ApprovalPayload,
+    AttachmentId, CapabilityChangeKind, CheckpointId, CheckpointPhase, CheckpointSummary,
+    CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform,
+    DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef,
+    MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
+    McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, NoticeLevel,
+    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
+    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
+    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
+    ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId,
+    WorktreeStatus, WorktreeSummary, sanitize_host_paths_for_mobile,
 };
 pub use framing::{FrameReassembler, FramingError, encode_frames, encode_frames_for_role};
 pub use methods::{authorize_method, is_method_allowed};
@@ -439,14 +437,11 @@ mod tests {
             methods::desktop_only::ACP_REGISTRY_LIST,
             methods::desktop_only::ACP_REGISTRY_INSTALL,
             methods::desktop_only::ACP_REGISTRY_UNINSTALL,
-            methods::desktop_only::ACCOUNT_LIST,
-            methods::desktop_only::ACCOUNT_SELECT,
-            methods::desktop_only::ACCOUNT_SIGN_IN_START,
-            methods::desktop_only::ACCOUNT_SIGN_IN_STATUS,
-            methods::desktop_only::ACCOUNT_SIGN_IN_CANCEL,
-            methods::desktop_only::ACCOUNT_UPSERT_API_GATEWAY,
-            methods::desktop_only::ACCOUNT_RENAME,
-            methods::desktop_only::ACCOUNT_DELETE,
+            methods::desktop_only::AGENT_AUTH_START,
+            methods::desktop_only::AGENT_AUTH_STATUS,
+            methods::desktop_only::AGENT_AUTH_RESPOND,
+            methods::desktop_only::AGENT_AUTH_CANCEL,
+            methods::desktop_only::AGENT_AUTH_LOGOUT,
         ] {
             assert_eq!(authorize_method(DeviceRole::Desktop, method), Ok(()));
             assert_eq!(
@@ -980,7 +975,10 @@ mod tests {
                 "Binary missing at /Users/dev/.local/bin/my-acp or C:\\Users\\dev\\bin\\acp.exe (see https://docs.example.com/setup or run /login)"
                     .to_owned(),
             ),
+            auth_state: Some(AgentAuthState::Authenticated),
             auth_summary: Some("已登录 · Claude Max".to_owned()),
+            can_sign_in: true,
+            can_sign_out: true,
             accent_color: Some("#2563EB".to_owned()),
             preset_id: None,
             registry_id: None,
@@ -990,10 +988,6 @@ mod tests {
             custom_models: vec!["glm-5.2".to_owned()],
             hidden_models: vec!["claude-3-5-haiku".to_owned()],
             customized: true,
-            account_family: Some(AccountFamily::Claude),
-            account_binding: AgentAccountBinding::Pinned {
-                account_id: "acct_work".to_owned(),
-            },
             supported_permission_modes: vec![PermissionMode::FullAccess],
             supports_plan_mode: true,
             config_summary: Some(AgentConfigSummary {
@@ -1004,6 +998,9 @@ mod tests {
                 auth_method_id: Some("api-key".to_owned()),
                 live_only: true,
                 config_dir: Some("/Users/dev/.claude-custom".to_owned()),
+                shadow_home: Some("/Users/dev/.pigcode/instances/codex/work".to_owned()),
+                gcp_project: Some("my-vertex-proj".to_owned()),
+                gcp_location: Some("us-central1".to_owned()),
                 has_api_key: true,
                 resolved_binary_path: Some("/usr/local/bin/my-acp".to_owned()),
             }),
@@ -1013,10 +1010,14 @@ mod tests {
             .expect("serialize desktop AgentInstanceOption");
         assert!(desktop_json.contains("\"configSummary\""));
         assert!(desktop_json.contains("\"secretEnvKeys\":[\"OPENAI_API_KEY\"]"));
+        assert!(desktop_json.contains("\"authState\":\"authenticated\""));
+        assert!(desktop_json.contains("\"canSignIn\":true"));
+        assert!(desktop_json.contains("\"canSignOut\":true"));
         assert!(
-            desktop_json
-                .contains("\"accountBinding\":{\"mode\":\"pinned\",\"accountId\":\"acct_work\"}")
+            desktop_json.contains("\"shadowHome\":\"/Users/dev/.pigcode/instances/codex/work\"")
         );
+        assert!(desktop_json.contains("\"gcpProject\":\"my-vertex-proj\""));
+        assert!(desktop_json.contains("\"gcpLocation\":\"us-central1\""));
         let decoded: AgentInstanceOption =
             serde_json::from_str(&desktop_json).expect("decode AgentInstanceOption");
         assert_eq!(decoded, opt);
@@ -1038,7 +1039,7 @@ mod tests {
         assert!(!mobile_json.contains("/usr/local/bin/my-acp"));
         assert!(!mobile_json.contains("OPENAI_API_KEY"));
 
-        // Backwards compatibility: older JSON without RFC 06 fields defaults cleanly.
+        // Backwards compatibility: older JSON without new auth fields defaults cleanly.
         let legacy: AgentInstanceOption = serde_json::from_value(serde_json::json!({
             "id": "claude",
             "agentId": "claude",
@@ -1047,71 +1048,51 @@ mod tests {
         }))
         .expect("decode legacy AgentInstanceOption");
         assert!(legacy.enabled);
-        assert_eq!(legacy.account_binding, AgentAccountBinding::FollowActive {});
+        assert_eq!(legacy.auth_state, None);
+        assert!(!legacy.can_sign_in);
+        assert!(!legacy.can_sign_out);
         assert!(legacy.custom_models.is_empty());
         assert!(!legacy.customized);
     }
 
     #[test]
-    fn account_pool_models_and_rpc_payloads_roundtrip() {
-        let family_state = AccountFamilyState {
-            family: AccountFamily::Claude,
-            active_account_id: Some("acct_glm".into()),
-            system_default: SystemDefaultAccountSummary {
-                family: AccountFamily::Claude,
-                available: true,
-                auth_state: AccountAuthState::Authenticated,
-                email: Some("dev@example.com".into()),
-                plan: Some("max".into()),
-                detail: Some("已登录".into()),
-                config_dir_hint: Some("~/.claude".into()),
-            },
-            accounts: vec![AgentAccountSummary {
-                id: "acct_glm".into(),
-                family: AccountFamily::Claude,
-                kind: AgentAccountKind::ApiGateway,
-                label: "GLM Coding".into(),
-                auth_state: AccountAuthState::Configured,
-                email: None,
-                plan: None,
-                provider_preset: Some("glm".into()),
-                base_url: Some("https://api.z.ai/api/anthropic".into()),
-                auth_env_var: Some("ANTHROPIC_AUTH_TOKEN".into()),
-                has_api_key: true,
-                model_overrides: std::collections::BTreeMap::from([(
-                    "ANTHROPIC_DEFAULT_SONNET_MODEL".into(),
-                    "glm-5.2".into(),
-                )]),
-                detail: None,
-                created_at_ms: 1_760_000_000_000,
-                updated_at_ms: Some(1_760_000_100_000),
-            }],
+    fn per_instance_auth_models_and_rpc_payloads_roundtrip() {
+        let status = AgentAuthStatusResult {
+            login_session_id: "login_agy_1".into(),
+            instance_id: "antigravity-work".into(),
+            phase: AgentAuthPhase::AwaitingCode,
+            auth_url: Some(
+                "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=abc123"
+                    .into(),
+            ),
+            user_code: None,
+            message: Some("请在浏览器中完成授权并粘贴回调码".into()),
+            auth_state: Some(AgentAuthState::Unauthenticated),
+            auth_summary: Some("等待授权码".into()),
         };
-
-        let encoded = serde_json::to_value(&family_state).expect("encode AccountFamilyState");
-        assert_eq!(encoded["family"], "claude");
-        assert_eq!(encoded["accounts"][0]["kind"], "api-gateway");
-        assert_eq!(encoded["accounts"][0]["providerPreset"], "glm");
-        let decoded: AccountFamilyState =
-            serde_json::from_value(encoded).expect("decode AccountFamilyState");
-        assert_eq!(decoded, family_state);
-
-        let sign_in = AccountSignInStatusResult {
-            login_session_id: "login_1".into(),
-            family: AccountFamily::Codex,
-            account_id: "acct_codex_1".into(),
-            phase: AccountSignInPhase::AwaitingBrowser,
-            auth_url: Some("https://auth.openai.com/authorize?foo=bar".into()),
-            user_code: Some("ABCD-1234".into()),
-            message: Some("等待浏览器授权".into()),
-            account: None,
-        };
-        let sign_in_val = serde_json::to_value(&sign_in).expect("encode AccountSignInStatusResult");
-        assert_eq!(sign_in_val["phase"], "awaiting-browser");
+        let encoded = serde_json::to_value(&status).expect("encode AgentAuthStatusResult");
+        assert_eq!(encoded["phase"], "awaiting-code");
+        assert_eq!(encoded["authState"], "unauthenticated");
+        assert_eq!(encoded["instanceId"], "antigravity-work");
         assert_eq!(
-            serde_json::from_value::<AccountSignInStatusResult>(sign_in_val)
-                .expect("decode AccountSignInStatusResult"),
-            sign_in
+            serde_json::from_value::<AgentAuthStatusResult>(encoded)
+                .expect("decode AgentAuthStatusResult"),
+            status
+        );
+
+        let logout = methods::AgentAuthLogoutResult {
+            instance_id: "antigravity-work".into(),
+            logged_out: true,
+            auth_state: AgentAuthState::Unauthenticated,
+            auth_summary: Some("未登录 · 请点击使用 Google 登录".into()),
+        };
+        let logout_val = serde_json::to_value(&logout).expect("encode AgentAuthLogoutResult");
+        assert_eq!(logout_val["loggedOut"], true);
+        assert_eq!(logout_val["authState"], "unauthenticated");
+        assert_eq!(
+            serde_json::from_value::<methods::AgentAuthLogoutResult>(logout_val)
+                .expect("decode AgentAuthLogoutResult"),
+            logout
         );
     }
 }

@@ -7,516 +7,6 @@ import 'domain.dart';
 import 'json_helpers.dart';
 import 'pairing.dart';
 
-final class AccountDeleteParams {
-  const AccountDeleteParams({
-    required this.accountId,
-  });
-
-  factory AccountDeleteParams.fromJson(Map<String, Object?> json) {
-    return AccountDeleteParams(
-      accountId: readJsonString(json, 'accountId'),
-    );
-  }
-
-  final String accountId;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        'accountId': accountId,
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountDeleteParams &&
-          accountId == other.accountId);
-
-  @override
-  int get hashCode => accountId.hashCode;
-
-  @override
-  String toString() => 'AccountDeleteParams(accountId: $accountId)';
-}
-
-final class AccountDeleteResult {
-  const AccountDeleteResult({
-    required this.deleted,
-    required this.familyState,
-  });
-
-  factory AccountDeleteResult.fromJson(Map<String, Object?> json) {
-    return AccountDeleteResult(
-      deleted: readJsonBool(json, 'deleted'),
-      familyState: AccountFamilyState.fromJson(readJsonObject(json, 'familyState')),
-    );
-  }
-
-  final bool deleted;
-  final AccountFamilyState familyState;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        'deleted': deleted,
-        'familyState': familyState.toJson(),
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountDeleteResult &&
-          deleted == other.deleted &&
-          familyState == other.familyState);
-
-  @override
-  int get hashCode => Object.hash(
-        deleted.hashCode,
-        familyState.hashCode,
-      );
-
-  @override
-  String toString() => 'AccountDeleteResult(deleted: $deleted, familyState: $familyState)';
-}
-
-final class AccountListParams {
-  const AccountListParams({
-    this.family,
-  });
-
-  factory AccountListParams.fromJson(Map<String, Object?> json) {
-    return AccountListParams(
-      family: readOptionalJsonEnum(json, 'family', AccountFamily.fromJson),
-    );
-  }
-
-  final AccountFamily? family;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        if (family case final value?) 'family': value.toJson(),
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountListParams &&
-          family == other.family);
-
-  @override
-  int get hashCode => family.hashCode;
-
-  @override
-  String toString() => 'AccountListParams(family: $family)';
-}
-
-final class AccountListResult {
-  const AccountListResult({
-    required this.families,
-  });
-
-  factory AccountListResult.fromJson(Map<String, Object?> json) {
-    return AccountListResult(
-      families: readJsonList<AccountFamilyState>(json, 'families', (item) => AccountFamilyState.fromJson(coerceJsonObject(item, 'families'))),
-    );
-  }
-
-  final List<AccountFamilyState> families;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        'families': families.map((item) => item.toJson()).toList(),
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountListResult &&
-          jsonDeepEquals(families, other.families));
-
-  @override
-  int get hashCode => jsonDeepHash(families);
-
-  @override
-  String toString() => 'AccountListResult(families: $families)';
-}
-
-final class AccountRenameParams {
-  const AccountRenameParams({
-    required this.accountId,
-    required this.label,
-  });
-
-  factory AccountRenameParams.fromJson(Map<String, Object?> json) {
-    return AccountRenameParams(
-      accountId: readJsonString(json, 'accountId'),
-      label: readJsonString(json, 'label'),
-    );
-  }
-
-  final String accountId;
-  final String label;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        'accountId': accountId,
-        'label': label,
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountRenameParams &&
-          accountId == other.accountId &&
-          label == other.label);
-
-  @override
-  int get hashCode => Object.hash(
-        accountId.hashCode,
-        label.hashCode,
-      );
-
-  @override
-  String toString() => 'AccountRenameParams(accountId: $accountId, label: $label)';
-}
-
-final class AccountRenameResult {
-  const AccountRenameResult({
-    required this.account,
-  });
-
-  factory AccountRenameResult.fromJson(Map<String, Object?> json) {
-    return AccountRenameResult(
-      account: AgentAccountSummary.fromJson(readJsonObject(json, 'account')),
-    );
-  }
-
-  final AgentAccountSummary account;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        'account': account.toJson(),
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountRenameResult &&
-          account == other.account);
-
-  @override
-  int get hashCode => account.hashCode;
-
-  @override
-  String toString() => 'AccountRenameResult(account: $account)';
-}
-
-final class AccountSelectParams {
-  const AccountSelectParams({
-    this.accountId,
-    required this.family,
-  });
-
-  factory AccountSelectParams.fromJson(Map<String, Object?> json) {
-    return AccountSelectParams(
-      accountId: readOptionalJsonString(json, 'accountId'),
-      family: AccountFamily.fromJson(readJsonString(json, 'family')),
-    );
-  }
-
-  final String? accountId;
-  final AccountFamily family;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        if (accountId != null) 'accountId': accountId,
-        'family': family.toJson(),
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountSelectParams &&
-          accountId == other.accountId &&
-          family == other.family);
-
-  @override
-  int get hashCode => Object.hash(
-        accountId.hashCode,
-        family.hashCode,
-      );
-
-  @override
-  String toString() => 'AccountSelectParams(accountId: $accountId, family: $family)';
-}
-
-final class AccountSelectResult {
-  const AccountSelectResult({
-    required this.familyState,
-  });
-
-  factory AccountSelectResult.fromJson(Map<String, Object?> json) {
-    return AccountSelectResult(
-      familyState: AccountFamilyState.fromJson(readJsonObject(json, 'familyState')),
-    );
-  }
-
-  final AccountFamilyState familyState;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        'familyState': familyState.toJson(),
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountSelectResult &&
-          familyState == other.familyState);
-
-  @override
-  int get hashCode => familyState.hashCode;
-
-  @override
-  String toString() => 'AccountSelectResult(familyState: $familyState)';
-}
-
-final class AccountSignInCancelParams {
-  const AccountSignInCancelParams({
-    required this.loginSessionId,
-  });
-
-  factory AccountSignInCancelParams.fromJson(Map<String, Object?> json) {
-    return AccountSignInCancelParams(
-      loginSessionId: readJsonString(json, 'loginSessionId'),
-    );
-  }
-
-  final String loginSessionId;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        'loginSessionId': loginSessionId,
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountSignInCancelParams &&
-          loginSessionId == other.loginSessionId);
-
-  @override
-  int get hashCode => loginSessionId.hashCode;
-
-  @override
-  String toString() => 'AccountSignInCancelParams(loginSessionId: $loginSessionId)';
-}
-
-final class AccountSignInCancelResult {
-  const AccountSignInCancelResult({
-    required this.cancelled,
-  });
-
-  factory AccountSignInCancelResult.fromJson(Map<String, Object?> json) {
-    return AccountSignInCancelResult(
-      cancelled: readJsonBool(json, 'cancelled'),
-    );
-  }
-
-  final bool cancelled;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        'cancelled': cancelled,
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountSignInCancelResult &&
-          cancelled == other.cancelled);
-
-  @override
-  int get hashCode => cancelled.hashCode;
-
-  @override
-  String toString() => 'AccountSignInCancelResult(cancelled: $cancelled)';
-}
-
-final class AccountSignInStartParams {
-  const AccountSignInStartParams({
-    this.accountId,
-    required this.family,
-    this.label,
-  });
-
-  factory AccountSignInStartParams.fromJson(Map<String, Object?> json) {
-    return AccountSignInStartParams(
-      accountId: readOptionalJsonString(json, 'accountId'),
-      family: AccountFamily.fromJson(readJsonString(json, 'family')),
-      label: readOptionalJsonString(json, 'label'),
-    );
-  }
-
-  final String? accountId;
-  final AccountFamily family;
-  final String? label;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        if (accountId != null) 'accountId': accountId,
-        'family': family.toJson(),
-        if (label != null) 'label': label,
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountSignInStartParams &&
-          accountId == other.accountId &&
-          family == other.family &&
-          label == other.label);
-
-  @override
-  int get hashCode => Object.hash(
-        accountId.hashCode,
-        family.hashCode,
-        label.hashCode,
-      );
-
-  @override
-  String toString() => 'AccountSignInStartParams(accountId: $accountId, family: $family, label: $label)';
-}
-
-final class AccountSignInStatusParams {
-  const AccountSignInStatusParams({
-    required this.loginSessionId,
-  });
-
-  factory AccountSignInStatusParams.fromJson(Map<String, Object?> json) {
-    return AccountSignInStatusParams(
-      loginSessionId: readJsonString(json, 'loginSessionId'),
-    );
-  }
-
-  final String loginSessionId;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        'loginSessionId': loginSessionId,
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountSignInStatusParams &&
-          loginSessionId == other.loginSessionId);
-
-  @override
-  int get hashCode => loginSessionId.hashCode;
-
-  @override
-  String toString() => 'AccountSignInStatusParams(loginSessionId: $loginSessionId)';
-}
-
-final class AccountUpsertApiGatewayParams {
-  const AccountUpsertApiGatewayParams({
-    this.accountId,
-    this.apiKey,
-    this.authEnvVar,
-    this.baseUrl,
-    required this.family,
-    required this.label,
-    this.modelOverrides,
-    this.providerPreset,
-  });
-
-  factory AccountUpsertApiGatewayParams.fromJson(Map<String, Object?> json) {
-    return AccountUpsertApiGatewayParams(
-      accountId: readOptionalJsonString(json, 'accountId'),
-      apiKey: readOptionalJsonString(json, 'apiKey'),
-      authEnvVar: readOptionalJsonString(json, 'authEnvVar'),
-      baseUrl: readOptionalJsonString(json, 'baseUrl'),
-      family: AccountFamily.fromJson(readJsonString(json, 'family')),
-      label: readJsonString(json, 'label'),
-      modelOverrides: json['modelOverrides'],
-      providerPreset: readOptionalJsonString(json, 'providerPreset'),
-    );
-  }
-
-  final String? accountId;
-  final String? apiKey;
-  final String? authEnvVar;
-  final String? baseUrl;
-  final AccountFamily family;
-  final String label;
-  final Object? modelOverrides;
-  final String? providerPreset;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        if (accountId != null) 'accountId': accountId,
-        if (apiKey != null) 'apiKey': apiKey,
-        if (authEnvVar != null) 'authEnvVar': authEnvVar,
-        if (baseUrl != null) 'baseUrl': baseUrl,
-        'family': family.toJson(),
-        'label': label,
-        'modelOverrides': modelOverrides,
-        if (providerPreset != null) 'providerPreset': providerPreset,
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountUpsertApiGatewayParams &&
-          accountId == other.accountId &&
-          apiKey == other.apiKey &&
-          authEnvVar == other.authEnvVar &&
-          baseUrl == other.baseUrl &&
-          family == other.family &&
-          label == other.label &&
-          jsonDeepEquals(modelOverrides, other.modelOverrides) &&
-          providerPreset == other.providerPreset);
-
-  @override
-  int get hashCode => Object.hash(
-        accountId.hashCode,
-        apiKey.hashCode,
-        authEnvVar.hashCode,
-        baseUrl.hashCode,
-        family.hashCode,
-        label.hashCode,
-        jsonDeepHash(modelOverrides),
-        providerPreset.hashCode,
-      );
-
-  @override
-  String toString() => 'AccountUpsertApiGatewayParams(accountId: $accountId, apiKey: $apiKey, authEnvVar: $authEnvVar, baseUrl: $baseUrl, family: $family, label: $label, modelOverrides: $modelOverrides, providerPreset: $providerPreset)';
-}
-
-final class AccountUpsertApiGatewayResult {
-  const AccountUpsertApiGatewayResult({
-    required this.account,
-    required this.familyState,
-  });
-
-  factory AccountUpsertApiGatewayResult.fromJson(Map<String, Object?> json) {
-    return AccountUpsertApiGatewayResult(
-      account: AgentAccountSummary.fromJson(readJsonObject(json, 'account')),
-      familyState: AccountFamilyState.fromJson(readJsonObject(json, 'familyState')),
-    );
-  }
-
-  final AgentAccountSummary account;
-  final AccountFamilyState familyState;
-
-  Map<String, Object?> toJson() => <String, Object?>{
-        'account': account.toJson(),
-        'familyState': familyState.toJson(),
-      };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      (other is AccountUpsertApiGatewayResult &&
-          account == other.account &&
-          familyState == other.familyState);
-
-  @override
-  int get hashCode => Object.hash(
-        account.hashCode,
-        familyState.hashCode,
-      );
-
-  @override
-  String toString() => 'AccountUpsertApiGatewayResult(account: $account, familyState: $familyState)';
-}
-
 final class AcpRegistryInstallParams {
   const AcpRegistryInstallParams({
     this.displayName,
@@ -759,6 +249,252 @@ final class AcpRegistryUninstallResult {
 
   @override
   String toString() => 'AcpRegistryUninstallResult(removedFiles: $removedFiles, uninstalled: $uninstalled)';
+}
+
+final class AgentAuthCancelParams {
+  const AgentAuthCancelParams({
+    required this.loginSessionId,
+  });
+
+  factory AgentAuthCancelParams.fromJson(Map<String, Object?> json) {
+    return AgentAuthCancelParams(
+      loginSessionId: readJsonString(json, 'loginSessionId'),
+    );
+  }
+
+  final String loginSessionId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'loginSessionId': loginSessionId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentAuthCancelParams &&
+          loginSessionId == other.loginSessionId);
+
+  @override
+  int get hashCode => loginSessionId.hashCode;
+
+  @override
+  String toString() => 'AgentAuthCancelParams(loginSessionId: $loginSessionId)';
+}
+
+final class AgentAuthCancelResult {
+  const AgentAuthCancelResult({
+    required this.cancelled,
+    required this.loginSessionId,
+  });
+
+  factory AgentAuthCancelResult.fromJson(Map<String, Object?> json) {
+    return AgentAuthCancelResult(
+      cancelled: readJsonBool(json, 'cancelled'),
+      loginSessionId: readJsonString(json, 'loginSessionId'),
+    );
+  }
+
+  final bool cancelled;
+  final String loginSessionId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'cancelled': cancelled,
+        'loginSessionId': loginSessionId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentAuthCancelResult &&
+          cancelled == other.cancelled &&
+          loginSessionId == other.loginSessionId);
+
+  @override
+  int get hashCode => Object.hash(
+        cancelled.hashCode,
+        loginSessionId.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentAuthCancelResult(cancelled: $cancelled, loginSessionId: $loginSessionId)';
+}
+
+final class AgentAuthLogoutParams {
+  const AgentAuthLogoutParams({
+    required this.instanceId,
+  });
+
+  factory AgentAuthLogoutParams.fromJson(Map<String, Object?> json) {
+    return AgentAuthLogoutParams(
+      instanceId: readJsonString(json, 'instanceId'),
+    );
+  }
+
+  final String instanceId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'instanceId': instanceId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentAuthLogoutParams &&
+          instanceId == other.instanceId);
+
+  @override
+  int get hashCode => instanceId.hashCode;
+
+  @override
+  String toString() => 'AgentAuthLogoutParams(instanceId: $instanceId)';
+}
+
+final class AgentAuthLogoutResult {
+  const AgentAuthLogoutResult({
+    required this.authState,
+    this.authSummary,
+    required this.instanceId,
+    required this.loggedOut,
+  });
+
+  factory AgentAuthLogoutResult.fromJson(Map<String, Object?> json) {
+    return AgentAuthLogoutResult(
+      authState: AgentAuthState.fromJson(readJsonString(json, 'authState')),
+      authSummary: readOptionalJsonString(json, 'authSummary'),
+      instanceId: readJsonString(json, 'instanceId'),
+      loggedOut: readJsonBool(json, 'loggedOut'),
+    );
+  }
+
+  final AgentAuthState authState;
+  final String? authSummary;
+  final String instanceId;
+  final bool loggedOut;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'authState': authState.toJson(),
+        if (authSummary != null) 'authSummary': authSummary,
+        'instanceId': instanceId,
+        'loggedOut': loggedOut,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentAuthLogoutResult &&
+          authState == other.authState &&
+          authSummary == other.authSummary &&
+          instanceId == other.instanceId &&
+          loggedOut == other.loggedOut);
+
+  @override
+  int get hashCode => Object.hash(
+        authState.hashCode,
+        authSummary.hashCode,
+        instanceId.hashCode,
+        loggedOut.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentAuthLogoutResult(authState: $authState, authSummary: $authSummary, instanceId: $instanceId, loggedOut: $loggedOut)';
+}
+
+final class AgentAuthRespondParams {
+  const AgentAuthRespondParams({
+    required this.code,
+    required this.loginSessionId,
+  });
+
+  factory AgentAuthRespondParams.fromJson(Map<String, Object?> json) {
+    return AgentAuthRespondParams(
+      code: readJsonString(json, 'code'),
+      loginSessionId: readJsonString(json, 'loginSessionId'),
+    );
+  }
+
+  final String code;
+  final String loginSessionId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'code': code,
+        'loginSessionId': loginSessionId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentAuthRespondParams &&
+          code == other.code &&
+          loginSessionId == other.loginSessionId);
+
+  @override
+  int get hashCode => Object.hash(
+        code.hashCode,
+        loginSessionId.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentAuthRespondParams(code: $code, loginSessionId: $loginSessionId)';
+}
+
+final class AgentAuthStartParams {
+  const AgentAuthStartParams({
+    required this.instanceId,
+  });
+
+  factory AgentAuthStartParams.fromJson(Map<String, Object?> json) {
+    return AgentAuthStartParams(
+      instanceId: readJsonString(json, 'instanceId'),
+    );
+  }
+
+  final String instanceId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'instanceId': instanceId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentAuthStartParams &&
+          instanceId == other.instanceId);
+
+  @override
+  int get hashCode => instanceId.hashCode;
+
+  @override
+  String toString() => 'AgentAuthStartParams(instanceId: $instanceId)';
+}
+
+final class AgentAuthStatusParams {
+  const AgentAuthStatusParams({
+    required this.loginSessionId,
+  });
+
+  factory AgentAuthStatusParams.fromJson(Map<String, Object?> json) {
+    return AgentAuthStatusParams(
+      loginSessionId: readJsonString(json, 'loginSessionId'),
+    );
+  }
+
+  final String loginSessionId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'loginSessionId': loginSessionId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentAuthStatusParams &&
+          loginSessionId == other.loginSessionId);
+
+  @override
+  int get hashCode => loginSessionId.hashCode;
+
+  @override
+  String toString() => 'AgentAuthStatusParams(loginSessionId: $loginSessionId)';
 }
 
 final class AgentConfigureParams {

@@ -28,19 +28,8 @@ use crate::ui::theme::{
 };
 
 pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
-    if matches!(
-        state.settings.section,
-        SettingsSection::Accounts | SettingsSection::Agents
-    ) {
-        let page = match state.settings.section {
-            SettingsSection::Accounts => {
-                super::settings_accounts::build_accounts_section(state, t, layer)
-            }
-            SettingsSection::Agents => {
-                super::settings_agents::build_agents_section(state, t, layer)
-            }
-            _ => unreachable!(),
-        };
+    if state.settings.section == SettingsSection::Agents {
+        let page = super::settings_agents::build_agents_section(state, t, layer);
         let mut content_col = col()
             .key("settings-content-column")
             .w_full()
@@ -70,7 +59,7 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         SettingsSection::Appearance => build_appearance_section(state, t, layer),
         SettingsSection::Mobile => build_mobile_section(state, t),
         SettingsSection::RemoteHosts => build_remote_hosts_section(state, t, layer),
-        SettingsSection::Accounts | SettingsSection::Agents => unreachable!(),
+        SettingsSection::Agents => unreachable!(),
         SettingsSection::Mcp => super::settings_mcp::build_mcp_section(state, t, layer),
         SettingsSection::Skills => super::settings_skills::build_skills_section(state, t, layer),
         SettingsSection::Daemon => build_daemon_section(state, t),
@@ -1735,17 +1724,22 @@ fn build_px_size_input(
 }
 
 /// Quiet ChatGPT-style inline text choice bar (e.g. `[系统] 开启 关闭` or `[颜色] +/-`).
-pub(crate) fn build_inline_choice_pill<T: Copy + PartialEq + 'static>(
+pub(crate) fn build_inline_choice_pill<T, F>(
     key: &'static str,
     options: &[(&'static str, T)],
     current: T,
     t: &PigcodeTheme,
-    on_select: fn(&mut DesktopState, T),
-) -> El {
+    on_select: F,
+) -> El
+where
+    T: Copy + PartialEq + 'static,
+    F: Fn(&mut DesktopState, T) + Clone + 'static,
+{
     let cursor = t.interactive_cursor();
     let mut bar = row().key(key).gap(4.0).center_y();
     for (idx, &(label_str, val)) in options.iter().enumerate() {
         let active = current == val;
+        let cb = on_select.clone();
         let mut item = el()
             .key(format!("{key}-{idx}"))
             .role("button")
@@ -1760,7 +1754,7 @@ pub(crate) fn build_inline_choice_pill<T: Copy + PartialEq + 'static>(
             } else {
                 Color::TRANSPARENT
             })
-            .on_press(move |s: &mut DesktopState| on_select(s, val))
+            .on_press(move |s: &mut DesktopState| cb(s, val))
             .child(text(label_str).font(t.ty_caption).color(if active {
                 t.text_primary
             } else {

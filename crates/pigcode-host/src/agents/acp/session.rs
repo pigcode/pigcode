@@ -677,6 +677,7 @@ impl AcpSession {
             args: params.launch.args.clone(),
             cwd: params.cwd.clone(),
             env: params.launch.env.clone(),
+            env_remove: params.launch.env_remove.clone(),
             effective_path: params.launch.effective_path.clone(),
             profile_dir: params.profile_dir.clone(),
             max_message_bytes: params.timeouts.max_message_bytes,

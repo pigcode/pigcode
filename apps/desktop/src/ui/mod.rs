@@ -9,7 +9,6 @@ pub mod file_viewer;
 pub mod icons;
 pub mod model_picker;
 pub mod settings;
-pub mod settings_accounts;
 pub mod settings_agents;
 pub mod settings_mcp;
 pub mod settings_skills;
@@ -633,23 +632,8 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.close_custom_acp_editor();
             return true;
         }
-        if state.settings.account_pool.rename_draft.is_some() {
-            state.cancel_rename_account();
-            return true;
-        }
-        if state.settings.account_pool.api_gateway_draft.open {
-            state.close_api_gateway_editor();
-            return true;
-        }
-        if state.settings.pending_confirm_delete_agent_id.is_some()
-            || state
-                .settings
-                .account_pool
-                .pending_delete_account_id
-                .is_some()
-        {
+        if state.settings.pending_confirm_delete_agent_id.is_some() {
             state.settings.pending_confirm_delete_agent_id = None;
-            state.settings.account_pool.pending_delete_account_id = None;
             return true;
         }
         if state.model_picker_permission_open {
@@ -664,8 +648,6 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             || state.composer_attach_menu_open
             || state.settings.appearance_open_menu.is_some()
             || state.settings.add_agent_menu_open
-            || state.settings.agent_binding_menu_open
-            || state.settings.new_instance_draft.account_menu_open
             || state.settings.default_host_menu_open
             || state.settings.mcp_project_menu_open
             || state.settings.skills_project_menu_open
@@ -679,8 +661,6 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.model_picker_permission_open = false;
             state.settings.appearance_open_menu = None;
             state.settings.add_agent_menu_open = false;
-            state.settings.agent_binding_menu_open = false;
-            state.settings.new_instance_draft.account_menu_open = false;
             state.settings.default_host_menu_open = false;
             state.settings.mcp_project_menu_open = false;
             state.settings.skills_project_menu_open = false;

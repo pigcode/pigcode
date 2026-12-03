@@ -2249,34 +2249,65 @@ fn scene_rfc06_agents_detail_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
 }
 
-fn scene_rfc06_agents_accounts_light(s: &mut DesktopState) {
+fn scene_per_instance_auth_antigravity_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
-    s.open_account_pool(pigcode_protocol::AccountFamily::Claude);
-    s.open_api_gateway_create(pigcode_protocol::AccountFamily::Claude);
-    s.apply_api_gateway_preset("glm");
+    s.open_settings(SettingsSection::Agents);
+    // Add an isolated Antigravity multi-instance in `Unauthenticated` state and start inline OAuth.
+    s.select_new_instance_provider(crate::state::MultiInstanceProvider::Antigravity);
     s.settings
-        .account_pool
-        .api_gateway_draft
-        .advanced_models_open = false;
-    s.start_account_sign_in(pigcode_protocol::AccountFamily::Claude, None, None);
+        .new_instance_draft
+        .display_name_edit
+        .replace_text("Antigravity · 工作");
+    s.settings
+        .new_instance_draft
+        .instance_id_edit
+        .replace_text("antigravity-work");
+    s.settings.new_instance_draft.accent_color = Some("#2563EB".into());
+    s.save_new_agent_instance_with_auth(true);
     s.toast_message = None;
     s.toast_expires_at = None;
 }
 
-fn scene_rfc06_agents_accounts_dark(s: &mut DesktopState) {
-    scene_rfc06_agents_accounts_light(s);
+fn scene_per_instance_auth_antigravity_dark(s: &mut DesktopState) {
+    scene_per_instance_auth_antigravity_light(s);
     s.theme_mode = ThemeMode::Dark;
 }
 
-fn scene_rfc06v2_accounts_light(s: &mut DesktopState) {
+fn scene_per_instance_auth_claude_gateway_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
-    s.open_account_pool(pigcode_protocol::AccountFamily::Claude);
+    s.open_settings(SettingsSection::Agents);
+    if let Some(a) = s.settings.agents.iter_mut().find(|a| a.id == "codex") {
+        a.auth_state = Some(pigcode_protocol::AgentAuthState::Unauthenticated);
+        a.auth_summary = Some("未登录".into());
+    }
+    s.select_agent_pane(crate::state::AgentPaneSelection::Agent("claude-glm".into()));
     s.toast_message = None;
     s.toast_expires_at = None;
 }
 
-fn scene_rfc06v2_accounts_dark(s: &mut DesktopState) {
-    scene_rfc06v2_accounts_light(s);
+fn scene_per_instance_auth_claude_gateway_dark(s: &mut DesktopState) {
+    scene_per_instance_auth_claude_gateway_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_per_instance_auth_add_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Agents);
+    s.start_multi_instance_from_agent("antigravity");
+    s.settings
+        .new_instance_draft
+        .display_name_edit
+        .replace_text("Antigravity · 公司");
+    s.settings
+        .new_instance_draft
+        .instance_id_edit
+        .replace_text("antigravity-work");
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_per_instance_auth_add_dark(s: &mut DesktopState) {
+    scene_per_instance_auth_add_light(s);
     s.theme_mode = ThemeMode::Dark;
 }
 
@@ -2624,12 +2655,28 @@ fn main() {
         ("rfc06-agents-detail-light", scene_rfc06_agents_detail_light),
         ("rfc06-agents-detail-dark", scene_rfc06_agents_detail_dark),
         (
-            "rfc06-agents-accounts-light",
-            scene_rfc06_agents_accounts_light,
+            "per-instance-auth-antigravity-light",
+            scene_per_instance_auth_antigravity_light,
         ),
         (
-            "rfc06-agents-accounts-dark",
-            scene_rfc06_agents_accounts_dark,
+            "per-instance-auth-antigravity-dark",
+            scene_per_instance_auth_antigravity_dark,
+        ),
+        (
+            "per-instance-auth-claude-gateway-light",
+            scene_per_instance_auth_claude_gateway_light,
+        ),
+        (
+            "per-instance-auth-claude-gateway-dark",
+            scene_per_instance_auth_claude_gateway_dark,
+        ),
+        (
+            "per-instance-auth-add-light",
+            scene_per_instance_auth_add_light,
+        ),
+        (
+            "per-instance-auth-add-dark",
+            scene_per_instance_auth_add_dark,
         ),
         ("rfc06-agents-add-light", scene_rfc06_agents_add_light),
         ("rfc06-agents-add-dark", scene_rfc06_agents_add_dark),
@@ -2641,8 +2688,6 @@ fn main() {
             "rfc06-model-picker-accounts-dark",
             scene_rfc06_model_picker_accounts_dark,
         ),
-        ("rfc06v2-accounts-light", scene_rfc06v2_accounts_light),
-        ("rfc06v2-accounts-dark", scene_rfc06v2_accounts_dark),
         ("rfc06v2-agents-light", scene_rfc06v2_agents_light),
         ("rfc06v2-agents-dark", scene_rfc06v2_agents_dark),
         (
@@ -10820,10 +10865,11 @@ new file mode 100644
         assert!(rt.find("skill-markdown-preview").is_some());
         rt.update(|s, _| s.close_skill_editor());
 
-        // 5. Full-width mode renders cleanly without clipping across MCP/Skills/Agents.
+        // 5. Full-width mode renders cleanly without clipping across MCP/Skills/Agents,
+        //    and `Settings → 账号` no longer exists.
+        assert!(rt.find("settings-nav-Accounts").is_none());
         rt.update(|s, _| s.appearance.full_width_page = true);
         for sec in [
-            SettingsSection::Accounts,
             SettingsSection::Mcp,
             SettingsSection::Skills,
             SettingsSection::Agents,
@@ -11756,16 +11802,19 @@ new file mode 100644
     }
 
     #[test]
-    fn rfc06_settings_master_detail_accounts_models_and_picker_sync_headless() {
+    fn rfc06_settings_master_detail_per_instance_auth_models_and_picker_sync_headless() {
         use crate::host_bridge::open_external_https_url;
-        use crate::state::{AddAgentTab, AgentPaneSelection, MultiInstanceProvider};
-        use pigcode_protocol::{AccountFamily, AgentAccountBinding};
+        use crate::state::{
+            AddAgentTab, AgentPaneSelection, AntigravityAuthMode, ClaudeAuthMode,
+            CodexCreateAuthMode, MultiInstanceProvider,
+        };
+        use pigcode_protocol::{AgentAuthPhase, AgentAuthState};
 
-        // 1. Live boot starts completely clean (zero fake accounts/agents/registry/probes) and
+        // 1. Live boot starts completely clean (zero fake agents/registry/probes/auth flows) and
         //    neither sample nor live states contain any ghost "ACP Agent" entry.
         let live = DesktopState::new_live();
         assert!(live.settings.agents.is_empty());
-        assert!(live.settings.account_pool.families.is_empty());
+        assert!(live.settings.agent_auth_flow.is_none());
         assert!(live.settings.acp_registry_entries.is_empty());
         assert!(live.settings.agent_probes.is_empty());
 
@@ -11797,154 +11846,185 @@ new file mode 100644
         assert!(open_external_https_url("https://claude.ai/oauth\nfoo").is_err());
         assert!(open_external_https_url("https://").is_err());
 
-        // 3. Dedicated `Settings → 账号` Master-Detail page: Claude/Codex pools, cc-switch & OAuth.
-        rt.update(|s, _| {
-            s.open_account_pool(AccountFamily::Claude);
-        });
-        rt.frame(0.1);
-        assert_eq!(rt.state.settings.section, SettingsSection::Accounts);
-        assert!(rt.find("settings-nav-Accounts").is_some());
-        assert!(rt.find("settings-nav-Agents").is_some());
-        assert!(rt.find("settings-accounts-master-detail").is_some());
-        assert!(rt.find("accounts-master-claude").is_some());
-        assert!(rt.find("accounts-master-codex").is_some());
-        assert!(rt.find("accounts-goto-agents").is_some());
-        assert!(rt.find("account-row-system-default").is_some());
-        assert!(rt.find("account-row-acct_claude_glm").is_some());
-
-        // Hot-swap active default account to GLM-5.2 and verify immediate state update.
-        let (gx, gy) = rt.find("account-row-acct_claude_glm").unwrap();
-        rt.pointer_down(gx, gy);
-        rt.pointer_up(gx, gy);
-        rt.frame(0.15);
-        assert_eq!(
-            rt.state
-                .settings
-                .account_pool
-                .families
-                .get(&AccountFamily::Claude)
-                .and_then(|f| f.active_account_id.as_deref()),
-            Some("acct_claude_glm")
-        );
-
-        // Open cc-switch API Gateway editor, switch presets, edit existing gateway with blank key.
-        rt.update(|s, _| {
-            s.open_api_gateway_create(AccountFamily::Claude);
-            s.apply_api_gateway_preset("minimax");
-        });
-        rt.frame(0.2);
-        assert!(rt.find("account-gateway-editor").is_some());
-        assert_eq!(
-            rt.state
-                .settings
-                .account_pool
-                .api_gateway_draft
-                .base_url_edit
-                .text,
-            "https://api.minimaxi.com/anthropic"
-        );
-        assert_eq!(
-            rt.state
-                .settings
-                .account_pool
-                .api_gateway_draft
-                .sonnet_model_edit
-                .text,
-            "MiniMax-M2.5"
-        );
-
-        // Editing existing GLM gateway with blank API Key preserves `has_api_key == true`.
-        rt.update(|s, _| {
-            s.open_api_gateway_edit(AccountFamily::Claude, "acct_claude_glm");
-            assert!(
-                s.settings
-                    .account_pool
-                    .api_gateway_draft
-                    .api_key_edit
-                    .text
-                    .is_empty()
-            );
-            s.settings
-                .account_pool
-                .api_gateway_draft
-                .label_edit
-                .replace_text("GLM-5.2 Pro");
-            s.save_api_gateway_account();
-        });
-        rt.frame(0.25);
-        let glm = rt
-            .state
-            .settings
-            .account_pool
-            .families
-            .get(&AccountFamily::Claude)
-            .unwrap()
-            .accounts
-            .iter()
-            .find(|a| a.id == "acct_claude_glm")
-            .unwrap();
-        assert_eq!(glm.label, "GLM-5.2 Pro");
-        assert!(
-            glm.has_api_key,
-            "blank API key on edit must preserve existing secret"
-        );
-
-        // OAuth sign-in strip mounts with open-browser, copy-url, user-code, and cancel controls.
-        rt.update(|s, _| s.start_account_sign_in(AccountFamily::Claude, None, None));
-        rt.frame(0.3);
-        assert!(rt.find("account-oauth-strip").is_some());
-        assert!(rt.find("account-oauth-open-browser").is_some());
-        assert!(rt.find("account-oauth-copy-url").is_some());
-        assert!(rt.find("account-oauth-user-code").is_some());
-        assert!(rt.find("account-oauth-cancel").is_some());
-        rt.update(|s, _| s.cancel_account_sign_in());
-        rt.frame(0.35);
-        assert!(rt.find("account-oauth-strip").is_none());
-
-        // 4. Focused `Settings → Agent`: NO `账号池` in left pane, account binding cross-link,
-        //    accent color, T3 models (★ / 👁 / custom), long-list filter, and empty-model probe CTA.
+        // 3. Settings sidebar has NO `账号` section, and Command Palette has NO `管理 AI 账号`.
         rt.update(|s, _| {
             s.open_settings(SettingsSection::Agents);
+        });
+        rt.frame(0.1);
+        assert!(
+            rt.find("settings-nav-Accounts").is_none(),
+            "Settings → 账号 must be completely removed"
+        );
+        assert!(rt.find("settings-nav-Agents").is_some());
+        assert!(rt.find("settings-agents-master-detail").is_some());
+        assert!(
+            rt.find("agent-master-pools").is_none(),
+            "Account pools must not exist in Settings → Agent"
+        );
+        assert!(
+            !crate::ui::command_palette::filtered_entries(&rt.state)
+                .iter()
+                .any(|e| e.title.contains("管理 AI 账号") || e.title.contains("账号池")),
+            "command palette must not expose removed Account Pool entry"
+        );
+
+        // 4. Antigravity Per-Instance Auth: create isolated multi-instance with `创建并立即登录`,
+        //    verify `AwaitingCode` inline login flow, paste code, and complete login.
+        rt.update(|s, _| {
+            s.select_agent_pane(AgentPaneSelection::AddAgent);
+            s.settings.add_agent_tab = AddAgentTab::NewInstance;
+            s.select_new_instance_provider(MultiInstanceProvider::Antigravity);
+            s.settings
+                .new_instance_draft
+                .display_name_edit
+                .replace_text("Antigravity · 工作");
+            s.settings
+                .new_instance_draft
+                .instance_id_edit
+                .replace_text("antigravity-work");
+        });
+        rt.frame(0.15);
+        assert!(rt.find("new-instance-auth-mode-bar").is_some());
+        assert!(
+            rt.find("new-instance-save-only").is_some(),
+            "OAuth mode must render `仅创建实例`"
+        );
+        assert!(
+            rt.find("new-instance-save").is_some(),
+            "OAuth mode must render `创建并立即登录`"
+        );
+
+        // Switching to Gemini API Key hides `仅创建实例` and shows GEMINI_API_KEY field.
+        rt.update(|s, _| {
+            s.settings.new_instance_draft.antigravity_auth_mode = AntigravityAuthMode::GeminiApiKey;
+        });
+        rt.frame(0.18);
+        assert!(rt.find("new-instance-save-only").is_none());
+        assert!(rt.find("new-instance-api-key-input").is_some());
+
+        // Switch back to Google OAuth and click `创建并立即登录`.
+        rt.update(|s, _| {
+            s.settings.new_instance_draft.antigravity_auth_mode =
+                AntigravityAuthMode::OAuthPersonal;
+            s.save_new_agent_instance_with_auth(true);
+        });
+        rt.frame(0.22);
+        assert_eq!(
+            rt.state.settings.agent_pane_selection,
+            AgentPaneSelection::Agent("antigravity-work".into())
+        );
+        assert_eq!(
+            rt.state.settings.agent_auth_flow.as_ref().map(|f| f.phase),
+            Some(AgentAuthPhase::AwaitingCode)
+        );
+        assert!(rt.find("agent-auth-flow-panel").is_some());
+        assert!(rt.find("agent-auth-open-url-btn").is_some());
+        assert!(rt.find("agent-auth-copy-url-btn").is_some());
+        assert!(rt.find("agent-auth-code-input").is_some());
+        assert!(rt.find("agent-auth-submit-code-btn").is_some());
+        assert!(rt.find("agent-auth-cancel-btn").is_some());
+
+        // Submit pasted code -> completes login, transitions flow to Succeeded with dismiss
+        // button, and updates instance auth_state to Authenticated.
+        rt.update(|s, _| {
+            if let Some(flow) = &mut s.settings.agent_auth_flow {
+                flow.code_input.replace_text("4/0A-mock-google-oauth-code");
+            }
+            s.submit_agent_auth_code();
+        });
+        rt.frame(0.26);
+        assert_eq!(
+            rt.state.settings.agent_auth_flow.as_ref().map(|f| f.phase),
+            Some(AgentAuthPhase::Succeeded)
+        );
+        assert!(rt.find("agent-auth-dismiss-btn").is_some());
+        rt.update(|s, _| s.dismiss_agent_auth_flow());
+        rt.frame(0.28);
+        assert!(rt.state.settings.agent_auth_flow.is_none());
+        assert!(rt.find("agent-auth-flow-panel").is_none());
+        let agy_work = rt
+            .state
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == "antigravity-work")
+            .unwrap();
+        assert_eq!(agy_work.auth_state, Some(AgentAuthState::Authenticated));
+
+        // 5. Claude Per-Instance Auth: 7 gateway presets, custom models, accent color,
+        //    and Model Picker sync.
+        rt.update(|s, _| {
             s.select_agent_pane(AgentPaneSelection::Agent("claude-glm".into()));
             s.toggle_favorite_model("claude-glm", "glm-5");
             s.add_agent_custom_model("claude-glm", "glm-5-turbo".into());
             s.set_agent_accent_color("claude-glm", Some("#EA580C".into()));
-            s.set_agent_account_binding(
-                "claude-glm",
-                AgentAccountBinding::Pinned {
-                    account_id: "acct_claude_glm".into(),
-                },
-            );
         });
-        rt.frame(0.4);
-        assert!(rt.find("settings-agents-master-detail").is_some());
-        assert!(
-            rt.find("agent-master-pools").is_none(),
-            "Account pools must live in Settings → 账号, not nested in Settings → Agent"
-        );
-        assert!(rt.find("agent-account-binding-trigger").is_some());
-        assert!(rt.find("agent-manage-account-pool").is_some());
+        rt.frame(0.32);
+        assert!(rt.find("settings-agent-auth-section").is_some());
+        assert!(rt.find("agent-detail-claude-preset-anthropic").is_some());
+        assert!(rt.find("agent-detail-claude-preset-openrouter").is_some());
+        assert!(rt.find("agent-detail-claude-preset-deepseek").is_some());
+        assert!(rt.find("agent-detail-claude-preset-glm").is_some());
+        assert!(rt.find("agent-detail-claude-preset-minimax").is_some());
+        assert!(rt.find("agent-detail-claude-preset-kimi").is_some());
+        assert!(rt.find("agent-detail-claude-preset-custom").is_some());
         assert!(rt.find("agent-model-row-glm-5-turbo").is_some());
         assert!(rt.find("agent-model-remove-glm-5-turbo").is_some());
         assert!(rt.state.is_favorite_model("claude-glm", "glm-5"));
 
-        // Clicking `管理账号池 →` jumps directly to `Settings → 账号` focused on Claude.
-        let (mx, my) = rt.find("agent-manage-account-pool").unwrap();
-        rt.pointer_down(mx, my);
-        rt.pointer_up(mx, my);
-        rt.frame(0.42);
-        assert_eq!(rt.state.settings.section, SettingsSection::Accounts);
-        assert_eq!(
-            rt.state.settings.selected_account_family,
-            AccountFamily::Claude
+        // Applying MiniMax preset fills Base URL; saving with blank API key preserves existing key.
+        rt.update(|s, _| {
+            s.select_detail_claude_auth_mode("claude-glm", ClaudeAuthMode::ApiKeyGateway);
+            s.apply_detail_claude_gateway_preset("minimax");
+            assert_eq!(
+                s.settings.agent_detail.auth_base_url_edit.text,
+                "https://api.minimaxi.com/anthropic"
+            );
+            assert!(s.settings.agent_detail.auth_api_key_edit.text.is_empty());
+            s.save_agent_claude_gateway_config("claude-glm");
+        });
+        rt.frame(0.36);
+        let claude_glm = rt
+            .state
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == "claude-glm")
+            .unwrap();
+        assert!(
+            claude_glm.has_api_key,
+            "blank API key on save must preserve existing secret"
         );
+
+        // 6. Codex Per-Instance Auth: Shadow Home row + device-code flow (`agent-auth-user-code`).
+        rt.update(|s, _| {
+            if let Some(c) = s.settings.agents.iter_mut().find(|a| a.id == "codex") {
+                c.models.clear();
+            }
+            s.select_agent_pane(AgentPaneSelection::Agent("codex".into()));
+            s.start_agent_auth("codex");
+        });
+        rt.frame(0.4);
+        assert!(rt.find("agent-detail-shadow-home-row").is_some());
+        assert!(rt.find("agent-models-probe-empty").is_some());
+        assert!(rt.find("agent-auth-flow-panel").is_some());
+        assert!(rt.find("agent-auth-user-code").is_some());
+        assert!(rt.find("agent-auth-copy-code-btn").is_some());
+        rt.update(|s, _| s.cancel_agent_auth());
+        rt.frame(0.41);
+        assert_eq!(
+            rt.state.settings.agent_auth_flow.as_ref().map(|f| f.phase),
+            Some(AgentAuthPhase::Cancelled)
+        );
+        rt.update(|s, _| s.dismiss_agent_auth_flow());
+        rt.frame(0.42);
+        assert!(rt.find("agent-auth-flow-panel").is_none());
 
         // Long model list (> 8 models on OpenCode) displays inline search filter.
         rt.update(|s, _| {
-            s.open_settings(SettingsSection::Agents);
             s.select_agent_pane(AgentPaneSelection::Agent("opencode".into()));
         });
-        rt.frame(0.43);
+        rt.frame(0.44);
         assert!(rt.find("agent-models-filter-input").is_some());
         assert!(rt.find("agent-model-row-opencode-go/glm-5.3").is_some());
         assert!(
@@ -11957,41 +12037,20 @@ new file mode 100644
                 .model_filter_edit
                 .replace_text("glm");
         });
-        rt.frame(0.44);
+        rt.frame(0.46);
         assert!(rt.find("agent-model-row-opencode-go/glm-5.3").is_some());
         assert!(
             rt.find("agent-model-row-deepseek/deepseek-v4-pro")
                 .is_none()
         );
 
-        // Empty model list exposes quiet `探测并获取模型` CTA.
-        rt.update(|s, _| {
-            if let Some(c) = s.settings.agents.iter_mut().find(|a| a.id == "codex") {
-                c.models.clear();
-            }
-            s.select_agent_pane(AgentPaneSelection::Agent("codex".into()));
-        });
-        rt.frame(0.445);
-        assert!(rt.find("agent-models-probe-empty").is_some());
-
-        // Command palette exposes `管理 AI 账号`.
-        assert!(
-            crate::ui::command_palette::filtered_entries(&rt.state)
-                .iter()
-                .any(|e| matches!(
-                    e.action,
-                    crate::ui::command_palette::PaletteAction::OpenAccounts
-                )),
-            "command palette must include OpenAccounts action"
-        );
-
-        // 5. Model Picker sync: accent badge, bound account label, hidden model excluded, favorites synced.
+        // 7. Model Picker sync: accent badge, per-instance auth summary badge, hidden model excluded.
         rt.update(|s, _| {
             s.nav = crate::state::PrimaryNav::Home;
             s.agent_picker_open = true;
             s.model_picker_tab = "claude-glm".into();
         });
-        rt.frame(0.45);
+        rt.frame(0.48);
         assert!(rt.find("model-rail-accent-claude-glm").is_some());
         assert!(rt.find("model-picker-account-badge-claude-glm").is_some());
         assert!(rt.find("model-row-claude-glm-glm-5-turbo").is_some());
@@ -12008,7 +12067,7 @@ new file mode 100644
             "disabled Agent instance must be excluded from Model Picker"
         );
 
-        // 6. `+ 添加 Agent`: Official Registry + T3 New Multi-Instance form.
+        // 8. `+ 添加 Agent`: Official Registry + Codex isolated creation.
         rt.update(|s, _| {
             s.open_settings(SettingsSection::Agents);
             s.select_agent_pane(AgentPaneSelection::AddAgent);
@@ -12019,12 +12078,17 @@ new file mode 100644
 
         rt.update(|s, _| {
             s.settings.add_agent_tab = AddAgentTab::NewInstance;
-            s.select_new_instance_provider(MultiInstanceProvider::Claude);
+            s.select_new_instance_provider(MultiInstanceProvider::Codex);
+            s.settings.new_instance_draft.codex_auth_mode = CodexCreateAuthMode::ChatGptIsolated;
             s.settings
                 .new_instance_draft
                 .display_name_edit
-                .replace_text("Claude · Team");
-            s.save_new_agent_instance();
+                .replace_text("Codex · 独立");
+            s.settings
+                .new_instance_draft
+                .instance_id_edit
+                .replace_text("codex-iso");
+            s.save_new_agent_instance_with_auth(false);
         });
         rt.frame(0.6);
         assert!(
@@ -12032,15 +12096,16 @@ new file mode 100644
                 .settings
                 .agents
                 .iter()
-                .any(|a| a.name == "Claude · Team")
+                .any(|a| a.id == "codex-iso" && a.name == "Codex · 独立")
         );
     }
 
     #[test]
-    fn rfc06_live_host_account_pool_agent_configure_and_probe_roundtrip() {
+    fn rfc06_live_host_per_instance_auth_configure_and_delete_roundtrip() {
         use crate::host_bridge::HostBridge;
+        use crate::state::{ClaudeAuthMode, CodexCreateAuthMode, MultiInstanceProvider};
         use pigcode_host::{HostConfig, HostStartOptions};
-        use pigcode_protocol::{AccountFamily, AgentAccountBinding};
+        use pigcode_protocol::AgentAuthState;
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = HostConfig::local_default();
@@ -12061,14 +12126,9 @@ new file mode 100644
 
         assert!(
             poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                s.local_host_id.is_some()
-                    && !s.settings.agents.is_empty()
-                    && s.settings
-                        .account_pool
-                        .families
-                        .contains_key(&AccountFamily::Claude)
+                s.local_host_id.is_some() && !s.settings.agents.is_empty()
             }),
-            "live host must hydrate agents and Claude/Codex account pools"
+            "live host must hydrate agents cleanly"
         );
         assert!(
             !rt.state
@@ -12079,81 +12139,11 @@ new file mode 100644
             "live host must never expose a ghost ACP Agent"
         );
 
-        // 1. Create an API Gateway account in Claude pool and verify persistence.
+        // 1. Create a new Claude API Key / Gateway multi-instance with isolatedProfile + secretEnv
+        //    and verify Host persists has_api_key, auth_state == Configured, configDir, accentColor.
         rt.update(|s, _| {
-            s.open_account_pool(AccountFamily::Claude);
-            s.open_api_gateway_create(AccountFamily::Claude);
-            s.apply_api_gateway_preset("glm");
-            s.settings
-                .account_pool
-                .api_gateway_draft
-                .label_edit
-                .replace_text("Live GLM");
-            s.settings
-                .account_pool
-                .api_gateway_draft
-                .api_key_edit
-                .replace_text("sk-test-glm-secret-123");
-            s.save_api_gateway_account();
-        });
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                s.settings
-                    .account_pool
-                    .families
-                    .get(&AccountFamily::Claude)
-                    .is_some_and(|f| {
-                        f.accounts
-                            .iter()
-                            .any(|a| a.label == "Live GLM" && a.has_api_key)
-                    })
-            }),
-            "account.upsertApiGateway must persist and hydrate back with has_api_key = true"
-        );
-        let glm_id = rt
-            .state
-            .settings
-            .account_pool
-            .families
-            .get(&AccountFamily::Claude)
-            .unwrap()
-            .accounts
-            .iter()
-            .find(|a| a.label == "Live GLM")
-            .unwrap()
-            .id
-            .clone();
-
-        // 2. Edit gateway with blank API key and verify secret is preserved.
-        rt.update(|s, _| {
-            s.open_api_gateway_edit(AccountFamily::Claude, &glm_id);
-            s.settings
-                .account_pool
-                .api_gateway_draft
-                .label_edit
-                .replace_text("Live GLM Edited");
-            s.save_api_gateway_account();
-        });
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                s.settings
-                    .account_pool
-                    .families
-                    .get(&AccountFamily::Claude)
-                    .is_some_and(|f| {
-                        f.accounts.iter().any(|a| {
-                            a.id == glm_id && a.label == "Live GLM Edited" && a.has_api_key
-                        })
-                    })
-            }),
-            "blank API key on edit must preserve existing sealed secret on Host"
-        );
-
-        // 3. Hot-swap active default via account.select, then create a new Claude instance pinned
-        //    to this gateway with accentColor + customModels + hiddenModels.
-        rt.update(|s, _| {
-            s.select_account(AccountFamily::Claude, Some(glm_id.clone()));
-            s.select_new_instance_provider(crate::state::MultiInstanceProvider::Claude);
+            s.open_settings(SettingsSection::Agents);
+            s.select_new_instance_provider(MultiInstanceProvider::Claude);
             s.settings
                 .new_instance_draft
                 .display_name_edit
@@ -12162,88 +12152,106 @@ new file mode 100644
                 .new_instance_draft
                 .instance_id_edit
                 .replace_text("claude-live-glm");
-            s.settings.new_instance_draft.account_binding = AgentAccountBinding::Pinned {
-                account_id: glm_id.clone(),
-            };
+            s.settings.new_instance_draft.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
+            s.apply_new_instance_claude_preset("glm");
+            s.settings
+                .new_instance_draft
+                .auth_api_key_edit
+                .replace_text("sk-test-glm-secret-123");
             s.settings.new_instance_draft.accent_color = Some("#2563EB".into());
-            s.save_new_agent_instance();
-        });
-        assert!(
-            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                s.settings
-                    .account_pool
-                    .families
-                    .get(&AccountFamily::Claude)
-                    .and_then(|f| f.active_account_id.as_deref())
-                    == Some(glm_id.as_str())
-                    && s.settings.agents.iter().any(|a| {
-                        a.name == "Claude Live GLM"
-                            && a.accent_color.as_deref() == Some("#2563EB")
-                            && a.account_binding
-                                == AgentAccountBinding::Pinned {
-                                    account_id: glm_id.clone(),
-                                }
-                    })
-            }),
-            "new Claude instance must persist pinned accountBinding and accentColor"
-        );
-        let new_claude_id = rt
-            .state
-            .settings
-            .agents
-            .iter()
-            .find(|a| a.name == "Claude Live GLM")
-            .unwrap()
-            .id
-            .clone();
-
-        // 4. Add custom model, toggle hidden model, toggle disabled, verify partial patches preserve
-        //    accentColor & accountBinding, then delete instance and account cleanly.
-        rt.update(|s, _| {
-            s.add_agent_custom_model(&new_claude_id, "glm-5-live".into());
+            s.save_new_agent_instance_with_auth(false);
         });
         assert!(
             poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
                 s.settings.agents.iter().any(|a| {
-                    a.id == new_claude_id
-                        && a.custom_models.iter().any(|m| m == "glm-5-live")
+                    a.id == "claude-live-glm"
+                        && a.name == "Claude Live GLM"
                         && a.accent_color.as_deref() == Some("#2563EB")
+                        && a.has_api_key
+                        && a.auth_state == Some(AgentAuthState::Configured)
+                        && !a.config_dir.is_empty()
                 })
             }),
-            "customModels partial patch must persist without clobbering accentColor"
+            "new Claude API Gateway instance must persist isolatedProfile, secretEnv, Configured auth_state, and accentColor"
+        );
+
+        // 2. Create a Codex shared-session isolated multi-instance (`useShadowHome: true`) and
+        //    verify Host allocates and hydrates `shadow_home`.
+        rt.update(|s, _| {
+            s.select_new_instance_provider(MultiInstanceProvider::Codex);
+            s.settings
+                .new_instance_draft
+                .display_name_edit
+                .replace_text("Codex Live Shadow");
+            s.settings
+                .new_instance_draft
+                .instance_id_edit
+                .replace_text("codex-live-shadow");
+            s.settings.new_instance_draft.codex_auth_mode = CodexCreateAuthMode::ChatGptShared;
+            s.save_new_agent_instance_with_auth(false);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings.agents.iter().any(|a| {
+                    a.id == "codex-live-shadow"
+                        && a.shadow_home.as_deref().is_some_and(|sh| !sh.is_empty())
+                        && a.config_summary
+                            .as_ref()
+                            .and_then(|cs| cs.shadow_home.as_deref())
+                            .is_some_and(|sh| !sh.is_empty())
+                })
+            }),
+            "new Codex ChatGptShared instance must allocate and hydrate shadow_home"
+        );
+
+        // 3. Add custom model, toggle disabled, verify partial patches preserve accentColor &
+        //    config_dir, then delete both custom instances cleanly.
+        rt.update(|s, _| {
+            s.add_agent_custom_model("claude-live-glm", "glm-5-live".into());
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.settings.agents.iter().any(|a| {
+                    a.id == "claude-live-glm"
+                        && a.custom_models.iter().any(|m| m == "glm-5-live")
+                        && a.accent_color.as_deref() == Some("#2563EB")
+                        && a.has_api_key
+                })
+            }),
+            "customModels partial patch must persist without clobbering accentColor or secretEnv"
         );
 
         rt.update(|s, _| {
-            s.toggle_agent_enabled(&new_claude_id);
+            s.toggle_agent_enabled("claude-live-glm");
         });
         assert!(
             poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
                 s.settings
                     .agents
                     .iter()
-                    .any(|a| a.id == new_claude_id && !a.enabled)
+                    .any(|a| a.id == "claude-live-glm" && !a.enabled)
                     && !s
                         .enabled_composer_agent_options()
                         .iter()
-                        .any(|a| a.id == new_claude_id)
+                        .any(|a| a.id == "claude-live-glm")
             }),
             "disabling an Agent instance must persist and exclude it from enabled_composer_agent_options"
         );
 
         rt.update(|s, _| {
-            s.reset_or_delete_agent(&new_claude_id, false);
-            s.delete_account(&glm_id);
+            s.reset_or_delete_agent("claude-live-glm", false);
+            s.reset_or_delete_agent("codex-live-shadow", false);
         });
         assert!(
             poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                !s.settings.agents.iter().any(|a| a.id == new_claude_id)
-                    && s.settings
-                        .account_pool
-                        .families
-                        .get(&AccountFamily::Claude)
-                        .is_some_and(|f| !f.accounts.iter().any(|a| a.id == glm_id))
+                !s.settings.agents.iter().any(|a| a.id == "claude-live-glm")
+                    && !s
+                        .settings
+                        .agents
+                        .iter()
+                        .any(|a| a.id == "codex-live-shadow")
             }),
-            "deleting custom agent instance and API gateway account must roundtrip cleanly"
+            "deleting custom agent instances must roundtrip cleanly"
         );
 
         if let Some(mut b) = rt.state.host_bridge.take() {
@@ -12341,17 +12349,16 @@ new file mode 100644
     }
 
     #[test]
-    fn rfc06_multihost_account_pool_isolated_between_composer_and_settings() {
+    fn rfc06_multihost_per_instance_auth_summary_isolated_between_composer_and_settings() {
         use crate::host_bridge::{BridgeEvent, HostHydrationPayload};
         use pigcode_client::{HostChannel, HostSlot};
         use pigcode_protocol::{
-            AccountAuthState, AccountFamily, AccountFamilyState, AgentAccountBinding,
-            AgentAccountKind, AgentAccountSummary, AgentInstanceOption, AgentInstanceOrigin,
-            AgentModelOption, HostId, HostSummary, PermissionMode, SystemDefaultAccountSummary,
+            AgentAuthState, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, HostId,
+            HostSummary, PermissionMode,
         };
-        use std::collections::{BTreeMap, HashMap};
+        use std::collections::HashMap;
 
-        let make_claude = |id: &str| AgentInstanceOption {
+        let make_claude = |id: &str, auth_summary: &str| AgentInstanceOption {
             id: id.into(),
             agent_id: "claude".into(),
             display_name: "Claude Code".into(),
@@ -12360,7 +12367,10 @@ new file mode 100644
             origin: Some(AgentInstanceOrigin::BuiltinDefault),
             version: None,
             status_message: None,
-            auth_summary: None,
+            auth_state: Some(AgentAuthState::Configured),
+            auth_summary: Some(auth_summary.into()),
+            can_sign_in: true,
+            can_sign_out: true,
             accent_color: None,
             preset_id: None,
             registry_id: None,
@@ -12378,44 +12388,11 @@ new file mode 100644
             supported_permission_modes: vec![PermissionMode::Auto],
             supports_plan_mode: true,
             customized: false,
-            account_family: Some(AccountFamily::Claude),
-            account_binding: AgentAccountBinding::FollowActive {},
             config_summary: None,
         };
 
-        let make_family = |acct_id: &str, label: &str| AccountFamilyState {
-            family: AccountFamily::Claude,
-            active_account_id: Some(acct_id.into()),
-            system_default: SystemDefaultAccountSummary {
-                family: AccountFamily::Claude,
-                available: true,
-                auth_state: AccountAuthState::Authenticated,
-                email: None,
-                plan: None,
-                detail: None,
-                config_dir_hint: None,
-            },
-            accounts: vec![AgentAccountSummary {
-                id: acct_id.into(),
-                family: AccountFamily::Claude,
-                kind: AgentAccountKind::ApiGateway,
-                label: label.into(),
-                auth_state: AccountAuthState::Configured,
-                email: None,
-                plan: None,
-                provider_preset: Some("glm".into()),
-                base_url: Some("https://open.bigmodel.cn/api/anthropic".into()),
-                auth_env_var: Some("ANTHROPIC_AUTH_TOKEN".into()),
-                has_api_key: true,
-                model_overrides: BTreeMap::new(),
-                detail: None,
-                created_at_ms: 1_764_750_000_000,
-                updated_at_ms: Some(1_764_750_000_000),
-            }],
-        };
-
-        let make_hydration = |hid: &str, name: &str, is_local: bool, acct_id: &str, label: &str| {
-            let inst = make_claude("claude");
+        let make_hydration = |hid: &str, name: &str, is_local: bool, summary: &str| {
+            let inst = make_claude("claude", summary);
             BridgeEvent::HostHydrated(Box::new(HostHydrationPayload {
                 slot: HostSlot {
                     summary: HostSummary {
@@ -12446,7 +12423,6 @@ new file mode 100644
                 project_git_info: HashMap::new(),
                 agents: vec![inst],
                 default_instance_id: Some("claude".into()),
-                account_families: vec![make_family(acct_id, label)],
                 relay_view: None,
                 pairing_view: None,
                 devices: vec![],
@@ -12460,14 +12436,8 @@ new file mode 100644
             Env::new(false, 2.0),
         );
         rt.update(|s, _| {
-            s.apply_bridge_event(make_hydration("host_a", "Local A", true, "acct_a", "GLM-A"));
-            s.apply_bridge_event(make_hydration(
-                "host_b",
-                "Remote B",
-                false,
-                "acct_b",
-                "MiniMax-B",
-            ));
+            s.apply_bridge_event(make_hydration("host_a", "Local A", true, "GLM-A"));
+            s.apply_bridge_event(make_hydration("host_b", "Remote B", false, "MiniMax-B"));
             // Composer stays on host_a while Settings switches to host_b.
             s.select_draft_host("host_a");
             s.select_settings_host("host_b".into(), "Remote B".into());
@@ -12476,14 +12446,9 @@ new file mode 100644
         assert_eq!(rt.state.selected_host_id, "host_a");
         assert_eq!(rt.state.settings.active_host_id, "host_b");
         assert_eq!(
-            rt.state
-                .settings
-                .account_pool
-                .families
-                .get(&AccountFamily::Claude)
-                .and_then(|f| f.active_account_id.as_deref()),
-            Some("acct_b"),
-            "Settings account pool should mirror host_b immediately"
+            rt.state.settings.agents[0].auth_summary.as_deref(),
+            Some("MiniMax-B"),
+            "Settings agents must mirror host_b immediately"
         );
         let inst_a = rt.state.composer_agent_options()[0].clone();
         assert_eq!(
@@ -12492,20 +12457,7 @@ new file mode 100644
             "Composer on host_a must resolve host_a's GLM-A, never bleeding host_b's MiniMax-B"
         );
 
-        // Mutating host_b's family in the background must not bleed into host_a's Composer badge.
-        rt.update(|s, _| {
-            s.apply_bridge_event(BridgeEvent::AccountFamilyUpdated {
-                host_id: HostId("host_b".into()),
-                family_state: Box::new(make_family("acct_b2", "DeepSeek-B")),
-                toast: None,
-            });
-        });
-        assert_eq!(
-            rt.state.resolve_effective_account_label(&inst_a).as_deref(),
-            Some("GLM-A")
-        );
-
-        // Now switch Composer to host_b and Settings back to host_a; Composer must resolve DeepSeek-B.
+        // Now switch Composer to host_b and Settings back to host_a; Composer must resolve MiniMax-B.
         rt.update(|s, _| {
             s.select_draft_host("host_b");
             s.select_settings_host("host_a".into(), "Local A".into());
@@ -12513,97 +12465,442 @@ new file mode 100644
         let inst_b = rt.state.composer_agent_options()[0].clone();
         assert_eq!(
             rt.state.resolve_effective_account_label(&inst_b).as_deref(),
-            Some("DeepSeek-B"),
-            "Composer on host_b must resolve host_b's DeepSeek-B even when Settings views host_a"
+            Some("MiniMax-B"),
+            "Composer on host_b must resolve host_b's MiniMax-B even when Settings views host_a"
         );
     }
 
     #[test]
-    fn rfc06_oauth_sign_in_succeeded_auto_collapses_active_login_strip() {
+    fn rfc06_per_instance_auth_flow_events_and_auto_collapse() {
         use crate::host_bridge::BridgeEvent;
-        use pigcode_protocol::{
-            AccountAuthState, AccountFamily, AccountSignInPhase, AccountSignInStatusResult,
-            AgentAccountKind, AgentAccountSummary, HostId,
-        };
-        use std::collections::BTreeMap;
+        use pigcode_protocol::methods::AgentAuthLogoutResult;
+        use pigcode_protocol::{AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, HostId};
 
         let mut s = DesktopState::new_live();
         s.settings.active_host_id = "host_local".into();
 
-        s.apply_bridge_event(BridgeEvent::AccountSignInUpdated {
+        // 1. AwaitingCode keeps inline login panel open with auth_url and instructions message.
+        s.apply_bridge_event(BridgeEvent::AgentAuthUpdated {
             host_id: HostId("host_local".into()),
-            result: Ok(Box::new(AccountSignInStatusResult {
-                login_session_id: "sess_1".into(),
-                family: AccountFamily::Claude,
-                account_id: "acct_work".into(),
-                phase: AccountSignInPhase::AwaitingBrowser,
-                auth_url: Some("https://claude.ai/oauth/authorize?state=1".into()),
-                user_code: Some("ABCD-1234".into()),
-                message: Some("等待浏览器授权".into()),
-                account: None,
+            instance_id: Some("antigravity-work".into()),
+            login_session_id: Some("sess_agy_1".into()),
+            from_respond: false,
+            result: Ok(Box::new(AgentAuthStatusResult {
+                login_session_id: "sess_agy_1".into(),
+                instance_id: "antigravity-work".into(),
+                phase: AgentAuthPhase::AwaitingCode,
+                auth_url: Some("https://accounts.google.com/o/oauth2/v2/auth?state=1".into()),
+                user_code: None,
+                message: Some("请在浏览器完成登录后粘贴授权码".into()),
+                auth_state: Some(AgentAuthState::Unauthenticated),
+                auth_summary: None,
             })),
         });
-        assert!(
-            s.settings.account_pool.active_login.is_some(),
-            "AwaitingBrowser should keep the OAuth progress strip open"
+        assert_eq!(
+            s.settings.agent_auth_flow.as_ref().map(|f| f.phase),
+            Some(AgentAuthPhase::AwaitingCode),
+            "AwaitingCode should keep the inline auth panel open"
         );
 
-        s.apply_bridge_event(BridgeEvent::AccountSignInUpdated {
+        // 2. Succeeded transitions `agent_auth_flow` to Succeeded with success toast; dismiss clears it.
+        s.apply_bridge_event(BridgeEvent::AgentAuthUpdated {
             host_id: HostId("host_local".into()),
-            result: Ok(Box::new(AccountSignInStatusResult {
-                login_session_id: "sess_1".into(),
-                family: AccountFamily::Claude,
-                account_id: "acct_work".into(),
-                phase: AccountSignInPhase::Succeeded,
+            instance_id: Some("antigravity-work".into()),
+            login_session_id: Some("sess_agy_1".into()),
+            from_respond: false,
+            result: Ok(Box::new(AgentAuthStatusResult {
+                login_session_id: "sess_agy_1".into(),
+                instance_id: "antigravity-work".into(),
+                phase: AgentAuthPhase::Succeeded,
                 auth_url: None,
                 user_code: None,
                 message: None,
-                account: Some(AgentAccountSummary {
-                    id: "acct_work".into(),
-                    family: AccountFamily::Claude,
-                    kind: AgentAccountKind::IsolatedOauth,
-                    label: "公司号".into(),
-                    auth_state: AccountAuthState::Authenticated,
-                    email: Some("work@acme.io".into()),
-                    plan: Some("Team".into()),
-                    provider_preset: None,
-                    base_url: None,
-                    auth_env_var: None,
-                    has_api_key: false,
-                    model_overrides: BTreeMap::new(),
-                    detail: None,
-                    created_at_ms: 1_764_750_000_000,
-                    updated_at_ms: Some(1_764_750_000_000),
-                }),
+                auth_state: Some(AgentAuthState::Authenticated),
+                auth_summary: Some("已登录 Google 账号".into()),
             })),
         });
-        assert!(
-            s.settings.account_pool.active_login.is_none(),
-            "Succeeded must auto-collapse active_login per RFC 06 §5.3"
+        assert_eq!(
+            s.settings.agent_auth_flow.as_ref().map(|f| f.phase),
+            Some(AgentAuthPhase::Succeeded),
+            "Succeeded should transition agent_auth_flow to Succeeded until dismissed"
         );
         assert!(
             s.toast_message
                 .as_deref()
-                .is_some_and(|m| m.contains("已登录并启用账号「公司号」")),
+                .is_some_and(|m| m.contains("已完成登录")),
             "Succeeded should emit a success toast"
         );
+        s.dismiss_agent_auth_flow();
+        assert!(s.settings.agent_auth_flow.is_none());
 
-        s.apply_bridge_event(BridgeEvent::AccountSignInUpdated {
+        // 3. Failed keeps `agent_auth_flow` visible so user can inspect the error & retry.
+        s.apply_bridge_event(BridgeEvent::AgentAuthUpdated {
             host_id: HostId("host_local".into()),
-            result: Ok(Box::new(AccountSignInStatusResult {
-                login_session_id: "sess_2".into(),
-                family: AccountFamily::Codex,
-                account_id: "acct_fail".into(),
-                phase: AccountSignInPhase::Failed,
+            instance_id: Some("codex-work".into()),
+            login_session_id: Some("sess_codex_2".into()),
+            from_respond: false,
+            result: Ok(Box::new(AgentAuthStatusResult {
+                login_session_id: "sess_codex_2".into(),
+                instance_id: "codex-work".into(),
+                phase: AgentAuthPhase::Failed,
                 auth_url: None,
                 user_code: None,
                 message: Some("网络超时".into()),
-                account: None,
+                auth_state: Some(AgentAuthState::Unauthenticated),
+                auth_summary: None,
+            })),
+        });
+        assert_eq!(
+            s.settings.agent_auth_flow.as_ref().map(|f| f.phase),
+            Some(AgentAuthPhase::Failed),
+            "Failed should keep agent_auth_flow visible so the user can retry"
+        );
+
+        // 4. Cancelled transitions `agent_auth_flow` to Cancelled until dismissed.
+        s.apply_bridge_event(BridgeEvent::AgentAuthCancelled {
+            host_id: HostId("host_local".into()),
+            login_session_id: "sess_codex_2".into(),
+            cancelled: true,
+        });
+        assert_eq!(
+            s.settings.agent_auth_flow.as_ref().map(|f| f.phase),
+            Some(AgentAuthPhase::Cancelled)
+        );
+        s.dismiss_agent_auth_flow();
+        assert!(s.settings.agent_auth_flow.is_none());
+
+        // 5. Logout emits success toast and clears busy state.
+        s.settings.agent_auth_busy_id = Some("antigravity-work".into());
+        s.apply_bridge_event(BridgeEvent::AgentAuthLoggedOut {
+            host_id: HostId("host_local".into()),
+            instance_id: "antigravity-work".into(),
+            result: Ok(AgentAuthLogoutResult {
+                instance_id: "antigravity-work".into(),
+                logged_out: true,
+                auth_state: AgentAuthState::Unauthenticated,
+                auth_summary: Some("未登录".into()),
+            }),
+        });
+        assert!(s.settings.agent_auth_busy_id.is_none());
+        assert!(
+            s.toast_message
+                .as_deref()
+                .is_some_and(|m| m.contains("已退出登录"))
+        );
+    }
+
+    #[test]
+    fn rfc06_auth_respond_validation_error_reverts_to_awaiting_code_and_ignores_stale_poll_errors()
+    {
+        use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+        use pigcode_protocol::{AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, HostId};
+
+        let (bridge, mut cmd_rx) = HostBridge::mock_channel();
+        let mut s = DesktopState::new_live();
+        s.settings.active_host_id = "host_local".into();
+        s.attach_host_bridge(bridge);
+
+        // 1. Start live auth -> Host returns AwaitingCode with auth_url + sess_agy_1.
+        s.start_agent_auth("antigravity-work");
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BridgeCommand::AgentAuthStart { ref instance_id, .. }) if instance_id == "antigravity-work"
+        ));
+        s.apply_bridge_event(BridgeEvent::AgentAuthUpdated {
+            host_id: HostId("host_local".into()),
+            instance_id: Some("antigravity-work".into()),
+            login_session_id: Some("sess_agy_1".into()),
+            from_respond: false,
+            result: Ok(Box::new(AgentAuthStatusResult {
+                login_session_id: "sess_agy_1".into(),
+                instance_id: "antigravity-work".into(),
+                phase: AgentAuthPhase::AwaitingCode,
+                auth_url: Some("https://accounts.google.com/o/oauth2/v2/auth?state=xyz".into()),
+                user_code: None,
+                message: Some("请粘贴授权码".into()),
+                auth_state: Some(AgentAuthState::Unauthenticated),
+                auth_summary: None,
+            })),
+        });
+
+        // 2. Submit a malformed code -> transitions to Verifying and emits AgentAuthRespond.
+        s.settings
+            .agent_auth_flow
+            .as_mut()
+            .unwrap()
+            .code_input
+            .replace_text("bad-code");
+        s.submit_agent_auth_code();
+        assert_eq!(
+            s.settings.agent_auth_flow.as_ref().map(|f| f.phase),
+            Some(AgentAuthPhase::Verifying)
+        );
+        assert!(s.settings.agent_auth_flow.as_ref().unwrap().submitting);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BridgeCommand::AgentAuthRespond { ref login_session_id, ref code, .. })
+                if login_session_id == "sess_agy_1" && code == "bad-code"
+        ));
+
+        // 3. Host rejects malformed code with InvalidParams -> MUST revert to AwaitingCode so
+        //    the user can fix the paste immediately without restarting OAuth.
+        s.apply_bridge_event(BridgeEvent::AgentAuthUpdated {
+            host_id: HostId("host_local".into()),
+            instance_id: None,
+            login_session_id: Some("sess_agy_1".into()),
+            from_respond: true,
+            result: Err("InvalidParams: authorization code format invalid".into()),
+        });
+        let flow = s.settings.agent_auth_flow.as_ref().unwrap();
+        assert_eq!(
+            flow.phase,
+            AgentAuthPhase::AwaitingCode,
+            "recoverable authRespond validation error must revert Verifying -> AwaitingCode"
+        );
+        assert!(!flow.submitting);
+        assert!(flow.auth_url.is_some());
+        assert!(
+            flow.error
+                .as_deref()
+                .is_some_and(|e| e.contains("format invalid"))
+        );
+
+        // 4. Late poll error from an older session ID MUST be ignored and never clobber active flow.
+        s.apply_bridge_event(BridgeEvent::AgentAuthUpdated {
+            host_id: HostId("host_local".into()),
+            instance_id: None,
+            login_session_id: Some("sess_old_999".into()),
+            from_respond: false,
+            result: Err("stale poll timeout".into()),
+        });
+        let flow = s.settings.agent_auth_flow.as_ref().unwrap();
+        assert_eq!(flow.phase, AgentAuthPhase::AwaitingCode);
+        assert_eq!(flow.login_session_id, "sess_agy_1");
+        assert!(
+            flow.error
+                .as_deref()
+                .is_some_and(|e| e.contains("format invalid"))
+        );
+
+        // 5. Session-gone respond error (`not found`) MUST transition to Failed.
+        s.apply_bridge_event(BridgeEvent::AgentAuthUpdated {
+            host_id: HostId("host_local".into()),
+            instance_id: None,
+            login_session_id: Some("sess_agy_1".into()),
+            from_respond: true,
+            result: Err("login session not found".into()),
+        });
+        assert_eq!(
+            s.settings.agent_auth_flow.as_ref().map(|f| f.phase),
+            Some(AgentAuthPhase::Failed)
+        );
+    }
+
+    #[test]
+    fn rfc06_cancel_during_starting_cancels_late_host_session_and_never_resurrects() {
+        use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+        use pigcode_protocol::{AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, HostId};
+
+        let (bridge, mut cmd_rx) = HostBridge::mock_channel();
+        let mut s = DesktopState::new_live();
+        s.settings.active_host_id = "host_local".into();
+        s.attach_host_bridge(bridge);
+
+        // Case A: User clicks Cancel during `Starting` (login_session_id empty) and keeps panel open.
+        s.start_agent_auth("antigravity-work");
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BridgeCommand::AgentAuthStart { .. })
+        ));
+        assert!(
+            s.settings
+                .agent_auth_flow
+                .as_ref()
+                .unwrap()
+                .login_session_id
+                .is_empty()
+        );
+        s.cancel_agent_auth();
+        let flow = s.settings.agent_auth_flow.as_ref().unwrap();
+        assert_eq!(flow.phase, AgentAuthPhase::Cancelled);
+        assert!(flow.cancel_requested);
+
+        // Late `agent.authStart` returns `AwaitingCode` + `sess_late_1`:
+        // MUST immediately dispatch `AgentAuthCancel` and NEVER resurrect to `AwaitingCode`.
+        s.apply_bridge_event(BridgeEvent::AgentAuthUpdated {
+            host_id: HostId("host_local".into()),
+            instance_id: Some("antigravity-work".into()),
+            login_session_id: Some("sess_late_1".into()),
+            from_respond: false,
+            result: Ok(Box::new(AgentAuthStatusResult {
+                login_session_id: "sess_late_1".into(),
+                instance_id: "antigravity-work".into(),
+                phase: AgentAuthPhase::AwaitingCode,
+                auth_url: Some("https://accounts.google.com/o/oauth2/v2/auth?state=late".into()),
+                user_code: None,
+                message: None,
+                auth_state: Some(AgentAuthState::Unauthenticated),
+                auth_summary: None,
+            })),
+        });
+        let flow = s.settings.agent_auth_flow.as_ref().unwrap();
+        assert_eq!(
+            flow.phase,
+            AgentAuthPhase::Cancelled,
+            "late authStart response after cancel must never resurrect AwaitingCode"
+        );
+        assert!(!flow.cancel_requested);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BridgeCommand::AgentAuthCancel { ref login_session_id, .. }) if login_session_id == "sess_late_1"
+        ));
+
+        // Case B: User clicks Cancel AND Dismiss during `Starting` before Host responds.
+        s.dismiss_agent_auth_flow();
+        s.start_agent_auth("antigravity-work");
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BridgeCommand::AgentAuthStart { .. })
+        ));
+        s.cancel_agent_auth();
+        s.dismiss_agent_auth_flow();
+        assert!(s.settings.agent_auth_flow.is_none());
+
+        s.apply_bridge_event(BridgeEvent::AgentAuthUpdated {
+            host_id: HostId("host_local".into()),
+            instance_id: Some("antigravity-work".into()),
+            login_session_id: Some("sess_late_2".into()),
+            from_respond: false,
+            result: Ok(Box::new(AgentAuthStatusResult {
+                login_session_id: "sess_late_2".into(),
+                instance_id: "antigravity-work".into(),
+                phase: AgentAuthPhase::AwaitingCode,
+                auth_url: Some("https://accounts.google.com/o/oauth2/v2/auth?state=late2".into()),
+                user_code: None,
+                message: None,
+                auth_state: Some(AgentAuthState::Unauthenticated),
+                auth_summary: None,
             })),
         });
         assert!(
-            s.settings.account_pool.active_login.is_some(),
-            "Failed should keep active_login visible so the user can inspect the error"
+            s.settings.agent_auth_flow.is_none(),
+            "dismissed cancelled authStart must stay dismissed when late response arrives"
+        );
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BridgeCommand::AgentAuthCancel { ref login_session_id, .. }) if login_session_id == "sess_late_2"
+        ));
+    }
+
+    #[test]
+    fn rfc06_pending_auto_auth_cleared_and_unisolated_can_sign_out_stays_false() {
+        use crate::host_bridge::{BridgeEvent, HostBridge};
+        use crate::state::{AgentConfigItem, MultiInstanceProvider};
+        use pigcode_protocol::{AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, HostId};
+
+        let (bridge, _cmd_rx) = HostBridge::mock_channel();
+        let mut s = DesktopState::new_live();
+        s.settings.active_host_id = "host_local".into();
+        s.attach_host_bridge(bridge);
+
+        // 1. `创建并立即登录` sets pending_auto_auth_instance_id; `BridgeEvent::Error` clears it;
+        //    a subsequent `仅创建实例` explicitly overwrites it to None.
+        s.select_new_instance_provider(MultiInstanceProvider::Antigravity);
+        s.settings
+            .new_instance_draft
+            .display_name_edit
+            .replace_text("AGY A");
+        s.settings
+            .new_instance_draft
+            .instance_id_edit
+            .replace_text("agy-a");
+        s.save_new_agent_instance_with_auth(true);
+        assert_eq!(
+            s.settings.pending_auto_auth_instance_id.as_deref(),
+            Some("agy-a")
+        );
+        s.apply_bridge_event(BridgeEvent::Error("configure failed".into()));
+        assert_eq!(s.settings.pending_auto_auth_instance_id, None);
+
+        // Even without an intervening Error, saving with `start_auth_immediately = false` clears it.
+        s.settings.pending_auto_auth_instance_id = Some("stale-id".into());
+        s.select_new_instance_provider(MultiInstanceProvider::Antigravity);
+        s.settings
+            .new_instance_draft
+            .display_name_edit
+            .replace_text("AGY B");
+        s.settings
+            .new_instance_draft
+            .instance_id_edit
+            .replace_text("agy-b");
+        s.save_new_agent_instance_with_auth(false);
+        assert_eq!(s.settings.pending_auto_auth_instance_id, None);
+
+        // 2. `AgentAuthPhase::Succeeded` must NOT set `can_sign_out = true` on un-isolated native
+        //    instances (`config_dir` empty && `shadow_home` None), while isolated instances DO get it.
+        let base_item = |id: &str, config_dir: &str| AgentConfigItem {
+            id: id.into(),
+            agent_id: "claude".into(),
+            name: id.into(),
+            installed: true,
+            enabled: true,
+            origin: None,
+            version: None,
+            status_message: None,
+            auth_state: Some(AgentAuthState::Unauthenticated),
+            auth_summary: None,
+            can_sign_in: true,
+            can_sign_out: false,
+            accent_color: None,
+            preset_id: None,
+            registry_id: None,
+            registry_version: None,
+            custom_models: vec![],
+            hidden_models: vec![],
+            customized: false,
+            resolved_binary_path: None,
+            has_api_key: false,
+            install_hint: None,
+            binary_path: String::new(),
+            config_dir: config_dir.into(),
+            shadow_home: None,
+            gcp_project: None,
+            gcp_location: None,
+            default_model_id: None,
+            models: vec![],
+            config_summary: None,
+        };
+        s.settings.agents = vec![
+            base_item("claude", ""),
+            base_item("claude-work", "/tmp/claude-work"),
+        ];
+
+        for (iid, sid) in [("claude", "s1"), ("claude-work", "s2")] {
+            s.settings.agent_auth_flow = None;
+            s.apply_bridge_event(BridgeEvent::AgentAuthUpdated {
+                host_id: HostId("host_local".into()),
+                instance_id: Some(iid.into()),
+                login_session_id: Some(sid.into()),
+                from_respond: false,
+                result: Ok(Box::new(AgentAuthStatusResult {
+                    login_session_id: sid.into(),
+                    instance_id: iid.into(),
+                    phase: AgentAuthPhase::Succeeded,
+                    auth_url: None,
+                    user_code: None,
+                    message: None,
+                    auth_state: Some(AgentAuthState::Authenticated),
+                    auth_summary: Some("已登录".into()),
+                })),
+            });
+        }
+        assert!(
+            !s.settings.agents[0].can_sign_out,
+            "un-isolated default claude must keep can_sign_out == false after Succeeded"
+        );
+        assert!(
+            s.settings.agents[1].can_sign_out,
+            "isolated claude-work must set can_sign_out == true after Succeeded"
         );
     }
 

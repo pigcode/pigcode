@@ -1742,7 +1742,7 @@ fn detect_local_cli_for_registry_entry(
             owned_fallback.as_deref()
         }
     };
-    crate::capabilities::accounts::find_executable_in_path(binary_name, search_path).is_some()
+    crate::capabilities::instance_auth::find_executable_in_path(binary_name, search_path).is_some()
 }
 
 #[cfg(test)]

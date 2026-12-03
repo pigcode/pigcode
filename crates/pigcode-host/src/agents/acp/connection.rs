@@ -197,6 +197,7 @@ pub struct AcpSpawnConfig {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    pub env_remove: Vec<String>,
     pub effective_path: Option<OsString>,
     pub profile_dir: Option<PathBuf>,
     pub max_message_bytes: usize,
@@ -278,6 +279,9 @@ impl AcpConnection {
 
         if let Some(ref path) = config.effective_path {
             cmd.env("PATH", path);
+        }
+        for k in &config.env_remove {
+            cmd.env_remove(k);
         }
         for (k, v) in &config.env {
             cmd.env(k, v);

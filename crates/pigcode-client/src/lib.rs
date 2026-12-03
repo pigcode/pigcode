@@ -9,37 +9,34 @@ use std::future::Future;
 use std::pin::Pin;
 
 use pigcode_protocol::methods::{
-    AccountDeleteParams, AccountDeleteResult, AccountListParams, AccountListResult,
-    AccountRenameParams, AccountRenameResult, AccountSelectParams, AccountSelectResult,
-    AccountSignInCancelParams, AccountSignInCancelResult, AccountSignInStartParams,
-    AccountSignInStartResult, AccountSignInStatusParams, AccountUpsertApiGatewayParams,
-    AccountUpsertApiGatewayResult, AcpRegistryInstallParams, AcpRegistryInstallResult,
-    AcpRegistryListParams, AcpRegistryListResult, AcpRegistryUninstallParams,
-    AcpRegistryUninstallResult, AgentDeleteParams, AgentDeleteResult, AgentProbeParams,
-    AgentProbeResult, McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult,
-    McpListParams, McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
-    McpUpsertParams, McpUpsertResult, PairingViewResult, RelayViewResult, SkillDeleteParams,
-    SkillDeleteResult, SkillImportParams, SkillImportResult, SkillListParams, SkillListResult,
-    SkillReadParams, SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams,
-    SkillUpsertResult, ThreadEventsResult, ThreadSubscribeResult, desktop_only, shared,
+    AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
+    AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
+    AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
+    AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentDeleteParams,
+    AgentDeleteResult, AgentProbeParams, AgentProbeResult, McpDeleteParams, McpDeleteResult,
+    McpImportParams, McpImportResult, McpListParams, McpListResult, McpProbeParams, McpProbeResult,
+    McpToggleParams, McpToggleResult, McpUpsertParams, McpUpsertResult, PairingViewResult,
+    RelayViewResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams, SkillImportResult,
+    SkillListParams, SkillListResult, SkillReadParams, SkillReadResult, SkillToggleParams,
+    SkillToggleResult, SkillUpsertParams, SkillUpsertResult, ThreadEventsResult,
+    ThreadSubscribeResult, desktop_only, shared,
 };
 use pigcode_protocol::{
-    AccountSignInStatusResult, AgentInstanceOption, CheckpointSummary, DeviceSummary, HostEvent,
-    HostId, HostSummary, ProjectId, ProjectSummary, ThreadEventPayload, ThreadId, ThreadStatus,
-    ThreadSummary, WorktreeSummary,
+    AgentInstanceOption, CheckpointSummary, DeviceSummary, HostEvent, HostId, HostSummary,
+    ProjectId, ProjectSummary, ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary,
+    WorktreeSummary,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use pigcode_protocol::{
-    AccountAuthState, AccountFamily, AccountFamilyState, AccountSignInPhase, AcpAuthMethodSummary,
-    AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult, AcpRegistryEntry,
-    AgentAccountBinding, AgentAccountKind, AgentAccountSummary, AgentConfigSummary,
+    AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
+    AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
     AgentInstanceOrigin, AgentModelOption, AttachmentId, CapabilityChangeKind, ImageAttachmentRef,
     McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
     McpToolSummary, McpTransport, ModelEffortOption, SkillDetail, SkillRef, SkillScope,
-    SkillSource, SkillSummary, SystemDefaultAccountSummary,
+    SkillSource, SkillSummary,
 };
 pub use remote::{
     RemoteClientError, RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,
@@ -227,60 +224,39 @@ pub trait CapabilityRpcExt: HostRpcCaller {
         self.call_capability_typed(desktop_only::ACP_REGISTRY_UNINSTALL, params)
     }
 
-    fn account_list<'a>(
+    fn agent_auth_start<'a>(
         &'a self,
-        params: &'a AccountListParams,
-    ) -> ClientRpcFuture<'a, Result<AccountListResult, Self::Error>> {
-        self.call_capability_typed(desktop_only::ACCOUNT_LIST, params)
+        params: &'a AgentAuthStartParams,
+    ) -> ClientRpcFuture<'a, Result<AgentAuthStatusResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::AGENT_AUTH_START, params)
     }
 
-    fn account_select<'a>(
+    fn agent_auth_status<'a>(
         &'a self,
-        params: &'a AccountSelectParams,
-    ) -> ClientRpcFuture<'a, Result<AccountSelectResult, Self::Error>> {
-        self.call_capability_typed(desktop_only::ACCOUNT_SELECT, params)
+        params: &'a AgentAuthStatusParams,
+    ) -> ClientRpcFuture<'a, Result<AgentAuthStatusResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::AGENT_AUTH_STATUS, params)
     }
 
-    fn account_sign_in_start<'a>(
+    fn agent_auth_respond<'a>(
         &'a self,
-        params: &'a AccountSignInStartParams,
-    ) -> ClientRpcFuture<'a, Result<AccountSignInStartResult, Self::Error>> {
-        self.call_capability_typed(desktop_only::ACCOUNT_SIGN_IN_START, params)
+        params: &'a AgentAuthRespondParams,
+    ) -> ClientRpcFuture<'a, Result<AgentAuthStatusResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::AGENT_AUTH_RESPOND, params)
     }
 
-    fn account_sign_in_status<'a>(
+    fn agent_auth_cancel<'a>(
         &'a self,
-        params: &'a AccountSignInStatusParams,
-    ) -> ClientRpcFuture<'a, Result<AccountSignInStatusResult, Self::Error>> {
-        self.call_capability_typed(desktop_only::ACCOUNT_SIGN_IN_STATUS, params)
+        params: &'a AgentAuthCancelParams,
+    ) -> ClientRpcFuture<'a, Result<AgentAuthCancelResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::AGENT_AUTH_CANCEL, params)
     }
 
-    fn account_sign_in_cancel<'a>(
+    fn agent_auth_logout<'a>(
         &'a self,
-        params: &'a AccountSignInCancelParams,
-    ) -> ClientRpcFuture<'a, Result<AccountSignInCancelResult, Self::Error>> {
-        self.call_capability_typed(desktop_only::ACCOUNT_SIGN_IN_CANCEL, params)
-    }
-
-    fn account_upsert_api_gateway<'a>(
-        &'a self,
-        params: &'a AccountUpsertApiGatewayParams,
-    ) -> ClientRpcFuture<'a, Result<AccountUpsertApiGatewayResult, Self::Error>> {
-        self.call_capability_typed(desktop_only::ACCOUNT_UPSERT_API_GATEWAY, params)
-    }
-
-    fn account_rename<'a>(
-        &'a self,
-        params: &'a AccountRenameParams,
-    ) -> ClientRpcFuture<'a, Result<AccountRenameResult, Self::Error>> {
-        self.call_capability_typed(desktop_only::ACCOUNT_RENAME, params)
-    }
-
-    fn account_delete<'a>(
-        &'a self,
-        params: &'a AccountDeleteParams,
-    ) -> ClientRpcFuture<'a, Result<AccountDeleteResult, Self::Error>> {
-        self.call_capability_typed(desktop_only::ACCOUNT_DELETE, params)
+        params: &'a AgentAuthLogoutParams,
+    ) -> ClientRpcFuture<'a, Result<AgentAuthLogoutResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::AGENT_AUTH_LOGOUT, params)
     }
 }
 
@@ -1136,7 +1112,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capability_rpc_ext_account_methods_dispatch_expected_wire_names() {
+    async fn capability_rpc_ext_agent_auth_methods_dispatch_expected_wire_names() {
         use std::sync::Mutex;
 
         struct MockCaller {
@@ -1157,76 +1133,34 @@ mod tests {
                         .lock()
                         .expect("lock calls")
                         .push((method.clone(), params));
-                    let sample_family = json!({
-                        "family": "claude",
-                        "activeAccountId": null,
-                        "systemDefault": {
-                            "family": "claude",
-                            "available": true,
-                            "authState": "authenticated"
-                        },
-                        "accounts": []
-                    });
                     let resp = match method.as_str() {
-                        desktop_only::ACCOUNT_LIST => json!({
-                            "families": [sample_family]
+                        desktop_only::AGENT_AUTH_START => json!({
+                            "loginSessionId": "auth_1",
+                            "instanceId": "antigravity-work",
+                            "phase": "awaiting-code",
+                            "authUrl": "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=xyz"
                         }),
-                        desktop_only::ACCOUNT_SELECT => json!({
-                            "familyState": {
-                                "family": "claude",
-                                "activeAccountId": "acct_1",
-                                "systemDefault": {
-                                    "family": "claude",
-                                    "available": true,
-                                    "authState": "authenticated"
-                                },
-                                "accounts": []
-                            }
+                        desktop_only::AGENT_AUTH_STATUS => json!({
+                            "loginSessionId": "auth_1",
+                            "instanceId": "antigravity-work",
+                            "phase": "verifying"
                         }),
-                        desktop_only::ACCOUNT_SIGN_IN_START => json!({
-                            "loginSessionId": "signin_1",
-                            "accountId": "acct_2",
-                            "family": "codex",
-                            "phase": "awaiting-browser",
-                            "authUrl": "https://auth.openai.com/authorize?state=1"
+                        desktop_only::AGENT_AUTH_RESPOND => json!({
+                            "loginSessionId": "auth_1",
+                            "instanceId": "antigravity-work",
+                            "phase": "succeeded",
+                            "authState": "authenticated",
+                            "authSummary": "Google 账号（独立目录）"
                         }),
-                        desktop_only::ACCOUNT_SIGN_IN_STATUS => json!({
-                            "loginSessionId": "signin_1",
-                            "accountId": "acct_2",
-                            "family": "codex",
-                            "phase": "succeeded"
-                        }),
-                        desktop_only::ACCOUNT_SIGN_IN_CANCEL => json!({
+                        desktop_only::AGENT_AUTH_CANCEL => json!({
+                            "loginSessionId": "auth_1",
                             "cancelled": true
                         }),
-                        desktop_only::ACCOUNT_UPSERT_API_GATEWAY => json!({
-                            "account": {
-                                "id": "gw_1",
-                                "family": "claude",
-                                "kind": "api-gateway",
-                                "label": "GLM Coding",
-                                "authState": "authenticated",
-                                "hasApiKey": true,
-                                "baseUrl": "https://open.bigmodel.cn/api/anthropic",
-                                "providerPreset": "glm-coding",
-                                "createdAtMs": 1_764_750_000_000i64
-                            },
-                            "familyState": sample_family
-                        }),
-                        desktop_only::ACCOUNT_RENAME => json!({
-                            "account": {
-                                "id": "gw_1",
-                                "family": "claude",
-                                "kind": "api-gateway",
-                                "label": "GLM 团队",
-                                "authState": "authenticated",
-                                "hasApiKey": true,
-                                "createdAtMs": 1_764_750_000_000i64
-                            }
-                        }),
-                        desktop_only::ACCOUNT_DELETE => json!({
-                            "deleted": true,
-                            "familyState": sample_family
+                        desktop_only::AGENT_AUTH_LOGOUT => json!({
+                            "instanceId": "antigravity-work",
+                            "loggedOut": true,
+                            "authState": "unauthenticated",
+                            "authSummary": "未登录 · 请点击使用 Google 登录"
                         }),
                         other => panic!("unexpected RPC method: {other}"),
                     };
@@ -1239,92 +1173,52 @@ mod tests {
             calls: Mutex::new(Vec::new()),
         };
 
-        let listed = caller
-            .account_list(&AccountListParams {
-                family: Some(AccountFamily::Claude),
-            })
-            .await
-            .expect("account_list");
-        assert_eq!(listed.families.len(), 1);
-        assert_eq!(listed.families[0].family, AccountFamily::Claude);
-
-        let selected = caller
-            .account_select(&AccountSelectParams {
-                family: AccountFamily::Claude,
-                account_id: Some("acct_1".into()),
-            })
-            .await
-            .expect("account_select");
-        assert_eq!(
-            selected.family_state.active_account_id.as_deref(),
-            Some("acct_1")
-        );
-
         let started = caller
-            .account_sign_in_start(&AccountSignInStartParams {
-                family: AccountFamily::Codex,
-                account_id: None,
-                label: Some("Work".into()),
+            .agent_auth_start(&AgentAuthStartParams {
+                instance_id: "antigravity-work".into(),
             })
             .await
-            .expect("account_sign_in_start");
-        assert_eq!(started.login_session_id, "signin_1");
-        assert_eq!(started.phase, AccountSignInPhase::AwaitingBrowser);
+            .expect("agent_auth_start");
+        assert_eq!(started.login_session_id, "auth_1");
+        assert_eq!(started.phase, AgentAuthPhase::AwaitingCode);
+        assert!(started.auth_url.is_some());
 
         let status = caller
-            .account_sign_in_status(&AccountSignInStatusParams {
-                login_session_id: "signin_1".into(),
+            .agent_auth_status(&AgentAuthStatusParams {
+                login_session_id: "auth_1".into(),
             })
             .await
-            .expect("account_sign_in_status");
-        assert_eq!(status.phase, AccountSignInPhase::Succeeded);
+            .expect("agent_auth_status");
+        assert_eq!(status.phase, AgentAuthPhase::Verifying);
+
+        let responded = caller
+            .agent_auth_respond(&AgentAuthRespondParams {
+                login_session_id: "auth_1".into(),
+                code: "4/0AbCdEf".into(),
+            })
+            .await
+            .expect("agent_auth_respond");
+        assert_eq!(responded.phase, AgentAuthPhase::Succeeded);
+        assert_eq!(responded.auth_state, Some(AgentAuthState::Authenticated));
 
         let cancelled = caller
-            .account_sign_in_cancel(&AccountSignInCancelParams {
-                login_session_id: "signin_1".into(),
+            .agent_auth_cancel(&AgentAuthCancelParams {
+                login_session_id: "auth_1".into(),
             })
             .await
-            .expect("account_sign_in_cancel");
+            .expect("agent_auth_cancel");
+        assert_eq!(cancelled.login_session_id, "auth_1");
         assert!(cancelled.cancelled);
 
-        let upserted = caller
-            .account_upsert_api_gateway(&AccountUpsertApiGatewayParams {
-                family: AccountFamily::Claude,
-                account_id: None,
-                label: "GLM Coding".into(),
-                provider_preset: Some("glm-coding".into()),
-                base_url: Some("https://open.bigmodel.cn/api/anthropic".into()),
-                api_key: Some("secret-token".into()),
-                auth_env_var: Some("ANTHROPIC_AUTH_TOKEN".into()),
-                model_overrides: BTreeMap::new(),
+        let logged_out = caller
+            .agent_auth_logout(&AgentAuthLogoutParams {
+                instance_id: "antigravity-work".into(),
             })
             .await
-            .expect("account_upsert_api_gateway");
-        assert_eq!(upserted.account.id, "gw_1");
-        assert!(upserted.account.has_api_key);
-        assert_eq!(
-            upserted.account.provider_preset.as_deref(),
-            Some("glm-coding")
-        );
-
-        let renamed = caller
-            .account_rename(&AccountRenameParams {
-                account_id: "gw_1".into(),
-                label: "GLM 团队".into(),
-            })
-            .await
-            .expect("account_rename");
-        assert_eq!(renamed.account.label, "GLM 团队");
-        assert!(renamed.account.has_api_key);
-
-        let deleted = caller
-            .account_delete(&AccountDeleteParams {
-                account_id: "gw_1".into(),
-            })
-            .await
-            .expect("account_delete");
-        assert!(deleted.deleted);
-        assert_eq!(deleted.family_state.active_account_id, None);
+            .expect("agent_auth_logout");
+        assert_eq!(logged_out.instance_id, "antigravity-work");
+        assert!(logged_out.logged_out);
+        assert_eq!(logged_out.auth_state, AgentAuthState::Unauthenticated);
 
         let methods: Vec<String> = caller
             .calls
@@ -1336,14 +1230,11 @@ mod tests {
         assert_eq!(
             methods,
             vec![
-                desktop_only::ACCOUNT_LIST,
-                desktop_only::ACCOUNT_SELECT,
-                desktop_only::ACCOUNT_SIGN_IN_START,
-                desktop_only::ACCOUNT_SIGN_IN_STATUS,
-                desktop_only::ACCOUNT_SIGN_IN_CANCEL,
-                desktop_only::ACCOUNT_UPSERT_API_GATEWAY,
-                desktop_only::ACCOUNT_RENAME,
-                desktop_only::ACCOUNT_DELETE,
+                desktop_only::AGENT_AUTH_START,
+                desktop_only::AGENT_AUTH_STATUS,
+                desktop_only::AGENT_AUTH_RESPOND,
+                desktop_only::AGENT_AUTH_CANCEL,
+                desktop_only::AGENT_AUTH_LOGOUT,
             ]
         );
     }
