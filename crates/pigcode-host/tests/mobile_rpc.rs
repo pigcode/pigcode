@@ -386,6 +386,7 @@ fn simple_echo_adapter() -> Arc<MockAdapter> {
                     final_text: None,
                     stop_reason: Some("end_turn".to_owned()),
                     dispose_after_turn: false,
+                    usage: None,
                 })
             })
         }),
@@ -414,8 +415,8 @@ async fn recv_notification_timeout(
 async fn all_21_desktop_only_methods_hard_rejected_with_forbidden() {
     assert_eq!(
         DESKTOP_ONLY_METHODS.len(),
-        45,
-        "protocol must define exactly 45 desktop-only methods"
+        46,
+        "protocol must define exactly 46 desktop-only methods"
     );
 
     let env = MobileTestEnv::new(simple_echo_adapter(), None, None).await;
@@ -1131,6 +1132,7 @@ async fn run_start_idempotency_conflict_receipt_busy_and_interrupt() {
                         final_text: None,
                         stop_reason: Some("end_turn".to_owned()),
                         dispose_after_turn: false,
+                        usage: None,
                     });
                 }
 
@@ -1146,6 +1148,7 @@ async fn run_start_idempotency_conflict_receipt_busy_and_interrupt() {
                             final_text: Some("slow done".to_owned()),
                             stop_reason: Some("end_turn".to_owned()),
                             dispose_after_turn: false,
+                            usage: None,
                         })
                     }
                 }
@@ -1395,6 +1398,7 @@ async fn delta_50ms_coalescing_and_causal_flush_before_terminal_and_unsubscribe(
                             final_text: None,
                             stop_reason: Some("end_turn".to_owned()),
                             dispose_after_turn: false,
+                            usage: None,
                         })
                     }
                     _ => Ok(TurnOutcome::default()),
@@ -1734,6 +1738,7 @@ async fn full_approval_and_question_interactive_closure() {
                     final_text: None,
                     stop_reason: Some("end_turn".to_owned()),
                     dispose_after_turn: false,
+                    usage: None,
                 })
             })
         }),

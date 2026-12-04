@@ -46,6 +46,25 @@ CREATE INDEX IF NOT EXISTS idx_attachments_staging
     ON attachments(created_at) WHERE thread_id IS NULL;
 "#;
 
+/// Additive idempotent DDL ensuring existing v1 databases automatically gain the `run_usage`
+/// table and index without changing `CURRENT_SCHEMA_VERSION`.
+pub const RUN_USAGE_TABLE_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS run_usage (
+    run_id              TEXT PRIMARY KEY,
+    thread_id           TEXT NOT NULL,
+    instance_id         TEXT NOT NULL,
+    agent_id            TEXT NOT NULL,
+    model_id            TEXT,
+    input_tokens        INTEGER NOT NULL DEFAULT 0,
+    output_tokens       INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd            REAL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_run_usage_instance_time
+    ON run_usage(instance_id, created_at_ms);
+"#;
+
 pub(crate) fn is_in_memory_db_path(path: &Path) -> bool {
     path.to_str()
         .is_some_and(|raw| raw == ":memory:" || raw.starts_with("file::memory:"))
@@ -60,6 +79,20 @@ fn ensure_attachments_table(conn: &mut Connection) -> Result<(), StorageError> {
     if exists == 0 {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(ATTACHMENTS_TABLE_SQL)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn ensure_run_usage_table(conn: &mut Connection) -> Result<(), StorageError> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'run_usage'",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(RUN_USAGE_TABLE_SQL)?;
         tx.commit()?;
     }
     Ok(())
@@ -217,6 +250,7 @@ pub fn open_connection(db_path: &Path) -> Result<Connection, StorageError> {
     } else {
         // Additive table bootstrap for pre-existing v1 databases without bumping user_version.
         ensure_attachments_table(&mut conn)?;
+        ensure_run_usage_table(&mut conn)?;
     }
 
     if !in_memory {
@@ -464,6 +498,27 @@ impl StorageHandle {
             let version = read_user_version(conn)?;
             validate_schema_version(version)?;
             Ok(version as u32)
+        })
+        .await
+    }
+
+    /// Records token & cost telemetry for a completed run in `run_usage`.
+    pub async fn record_run_usage(
+        &self,
+        record: super::usage::NewRunUsage,
+    ) -> Result<(), StorageError> {
+        self.run(move |conn| super::usage::record_run_usage_conn(conn, &record))
+            .await
+    }
+
+    /// Aggregates rolling 24h, 7d, total, and top-5 per-model usage for `instance_id`.
+    pub async fn summarize_instance_usage(
+        &self,
+        instance_id: String,
+        now_ms: i64,
+    ) -> Result<pigcode_protocol::AgentLocalUsageSummary, StorageError> {
+        self.run(move |conn| {
+            super::usage::summarize_instance_usage_conn(conn, &instance_id, now_ms)
         })
         .await
     }

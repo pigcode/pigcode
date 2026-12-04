@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::Utc;
 use pigcode_protocol::methods::RunInterruptResult;
 use pigcode_protocol::{
     CheckpointId, CheckpointPhase, ErrorCode, HostEvent, HostId, ImageAttachmentRef,
@@ -34,18 +35,18 @@ use crate::agents::handoff::{
 };
 use crate::agents::mcp_bridge::McpBridgeEndpoint;
 use crate::agents::process_tree::{DEFAULT_TERMINATE_GRACE, ProcessTreeRegistry};
-use crate::capabilities::McpManager;
 use crate::capabilities::skills::{
     ResolvedTurnSkill, SkillsManager, format_turn_prompt_with_skills,
 };
+use crate::capabilities::{AgentUsageManager, McpManager};
 use crate::git::{
     CaptureCheckpointRequest, CheckpointEngine, FinalizeRunCheckpointRequest, GitError,
     resolve_repo_layout,
 };
 use crate::storage::{
     AgentSessionRecord, AgentSessionStatus, HandoffStrategy, ItemAttribution, NewAgentSession,
-    NewCheckpoint, NewRun, NewThreadEvent, RunStatusUpdate, StorageError, StorageHandle,
-    ThreadPatch,
+    NewCheckpoint, NewRun, NewRunUsage, NewThreadEvent, RunStatusUpdate, StorageError,
+    StorageHandle, ThreadPatch,
 };
 
 /// Default maximum number of concurrently executing runs across distinct threads (RFC 02 §5.1).
@@ -302,6 +303,7 @@ struct SchedulerInner {
     mcp_endpoint: Mutex<Option<McpBridgeEndpoint>>,
     mcp_manager: Mutex<Option<McpManager>>,
     skills_manager: Mutex<Option<SkillsManager>>,
+    agent_usage: Mutex<Option<AgentUsageManager>>,
     process_tree: Option<ProcessTreeRegistry>,
     pool: Mutex<PoolState>,
 }
@@ -354,6 +356,7 @@ impl RunScheduler {
                 mcp_endpoint: Mutex::new(None),
                 mcp_manager: Mutex::new(None),
                 skills_manager: Mutex::new(None),
+                agent_usage: Mutex::new(None),
                 process_tree: None,
                 pool: Mutex::new(PoolState::default()),
             }),
@@ -391,6 +394,7 @@ impl RunScheduler {
                 mcp_endpoint: Mutex::new(mcp_endpoint),
                 mcp_manager: Mutex::new(None),
                 skills_manager: Mutex::new(None),
+                agent_usage: Mutex::new(None),
                 process_tree,
                 pool: Mutex::new(PoolState::default()),
             }),
@@ -443,6 +447,27 @@ impl RunScheduler {
     pub fn skills_manager(&self) -> Option<SkillsManager> {
         self.inner
             .skills_manager
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Attaches or replaces the host [`AgentUsageManager`] used to ingest live rate-limit windows
+    /// emitted during active Agent runs.
+    pub fn set_agent_usage(&self, manager: Option<AgentUsageManager>) {
+        let mut guard = self
+            .inner
+            .agent_usage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = manager;
+    }
+
+    /// Returns a cloned handle to the attached [`AgentUsageManager`], if configured.
+    #[must_use]
+    pub fn agent_usage(&self) -> Option<AgentUsageManager> {
+        self.inner
+            .agent_usage
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -1798,10 +1823,9 @@ impl RunScheduler {
                 capabilities_fingerprint: capabilities_fingerprint.clone(),
             };
 
-            let turn_result: Result<(String, TurnOutcome), (Option<String>, AgentError)> = match job
-                .adapter
-                .create_session(create_req)
-                .await
+            type TurnAttemptResult =
+                Result<(String, TurnOutcome, Option<String>), (Option<String>, AgentError)>;
+            let turn_result: TurnAttemptResult = match job.adapter.create_session(create_req).await
             {
                 Ok(handle) => {
                     self.set_active_adapter_session(&job.run_id, Some(handle.session_id.clone()));
@@ -1837,6 +1861,7 @@ impl RunScheduler {
                         stall_tx: stall_tx.clone(),
                         delta_revision: AtomicU64::new(0),
                         emitted_assistant_message: Mutex::new(false),
+                        observed_model_id: Mutex::new(None),
                     });
 
                     let send_prompt = if !job.adapter.handles_images()
@@ -1891,7 +1916,7 @@ impl RunScheduler {
                             {
                                 self.broadcast_event(HostEvent::ThreadEvent { event });
                             }
-                            Ok((handle.session_id, outcome))
+                            Ok((handle.session_id, outcome, sink.observed_model_id()))
                         }
                         Err(err) => Err((Some(handle.session_id), err)),
                     }
@@ -1900,7 +1925,7 @@ impl RunScheduler {
             };
 
             match turn_result {
-                Ok((adapter_session_id, outcome)) => {
+                Ok((adapter_session_id, outcome, observed_model_id)) => {
                     if let Some(native_id) = outcome.native_session_id
                         && let Err(err) = self
                             .inner
@@ -1913,6 +1938,41 @@ impl RunScheduler {
                             error = %err,
                             "failed to persist final native_session_id"
                         );
+                    }
+                    if let Some(usage) = outcome.usage
+                        && usage.has_data()
+                    {
+                        let effective_instance_id = job
+                            .instance_id
+                            .clone()
+                            .unwrap_or_else(|| job.agent_id.clone());
+                        let effective_model_id = usage
+                            .model_id
+                            .or(observed_model_id)
+                            .or_else(|| job.policy.model_id.clone());
+                        if let Err(err) = self
+                            .inner
+                            .storage
+                            .record_run_usage(NewRunUsage {
+                                run_id: job.run_id.clone(),
+                                thread_id: job.thread_id.clone(),
+                                instance_id: effective_instance_id,
+                                agent_id: job.agent_id.clone(),
+                                model_id: effective_model_id,
+                                input_tokens: usage.input_tokens,
+                                output_tokens: usage.output_tokens,
+                                cached_input_tokens: usage.cached_input_tokens,
+                                cost_usd: usage.cost_usd,
+                                created_at_ms: Utc::now().timestamp_millis(),
+                            })
+                            .await
+                        {
+                            warn!(
+                                run_id = %job.run_id.0,
+                                error = %err,
+                                "failed to persist per-run usage telemetry"
+                            );
+                        }
                     }
                     if outcome.dispose_after_turn
                         && let Err(err) = job.adapter.dispose(&adapter_session_id).await
@@ -2318,6 +2378,7 @@ struct SchedulerEventSink {
     stall_tx: watch::Sender<StallState>,
     delta_revision: AtomicU64,
     emitted_assistant_message: Mutex<bool>,
+    observed_model_id: Mutex<Option<String>>,
 }
 
 impl SchedulerEventSink {
@@ -2332,6 +2393,13 @@ impl SchedulerEventSink {
             .emitted_assistant_message
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn observed_model_id(&self) -> Option<String> {
+        self.observed_model_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
@@ -2356,8 +2424,15 @@ impl RunEventSink for SchedulerEventSink {
                         .map_err(|err| AgentError::Internal {
                             message: err.to_string(),
                         })?;
-                    if let Some(model) = model_id
-                        && let Err(err) = self
+                    if let Some(model) = model_id {
+                        {
+                            let mut guard = self
+                                .observed_model_id
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            *guard = Some(model.clone());
+                        }
+                        if let Err(err) = self
                             .inner
                             .storage
                             .update_thread(
@@ -2368,12 +2443,13 @@ impl RunEventSink for SchedulerEventSink {
                                 },
                             )
                             .await
-                    {
-                        debug!(
-                            thread_id = %self.thread_id.0,
-                            error = %err,
-                            "best-effort last_model_id update failed"
-                        );
+                        {
+                            debug!(
+                                thread_id = %self.thread_id.0,
+                                error = %err,
+                                "best-effort last_model_id update failed"
+                            );
+                        }
                     }
                     Ok(())
                 }
@@ -2537,6 +2613,24 @@ impl RunEventSink for SchedulerEventSink {
                         level,
                     })
                     .await
+                }
+                AgentEvent::RateLimitObserved { window, plan } => {
+                    let maybe_mgr = self
+                        .inner
+                        .agent_usage
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    if let Some(mgr) = maybe_mgr
+                        && let Some(instance_id) = self
+                            .attribution
+                            .instance_id
+                            .as_deref()
+                            .or(self.attribution.agent_id.as_deref())
+                    {
+                        mgr.ingest_live_rate_limit(instance_id, window, plan);
+                    }
+                    Ok(())
                 }
             }
         })

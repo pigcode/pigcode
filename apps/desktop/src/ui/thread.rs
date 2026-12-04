@@ -24,6 +24,8 @@ use crate::state::{
 use crate::terminal_view::{TerminalSurfaceKeys, build_terminal_surface_with_keys};
 use crate::ui::icons;
 use crate::ui::model_picker::build_composer_agent_selector;
+use crate::ui::settings::{instant_interactive, status_dot_label};
+use crate::ui::settings_agents::{format_remaining_percent, format_reset_countdown};
 use crate::ui::theme::{HostDotColor, PigcodeTheme};
 use crate::ui::transcript::{TRANSCRIPT_DOCK_W, build_transcript_stage};
 
@@ -485,10 +487,14 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
                 .color(t.text_muted),
         );
     }
-    stage = stage
-        .child(el().h(6.0))
-        .child(outer_frame)
-        .child(quick_pills);
+    stage = stage.child(el().h(6.0));
+    if let Some(mut quota_banner) = build_composer_quota_banner(state, t) {
+        if !state.appearance.full_width_page {
+            quota_banner = quota_banner.max_w(680.0);
+        }
+        stage = stage.child(quota_banner);
+    }
+    stage = stage.child(outer_frame).child(quick_pills);
 
     col()
         .key("new-thread-canvas")
@@ -1452,11 +1458,13 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .child(right_cluster)
         };
 
+        let quota_banner = build_composer_quota_banner(state, t);
         let mut inner = col()
             .w_full()
             .min_w(0.0)
-            .gap(10.0)
+            .gap(8.0)
             .children(pending_card.map(|card| el().w_full().px(12.0).child(card)))
+            .children(quota_banner)
             .child(composer_card);
         if !state.appearance.full_width_page {
             inner = inner.max_w(TRANSCRIPT_DOCK_W);
@@ -2680,6 +2688,101 @@ fn mount_composer_attach_menu(
         Placement::TopStart,
         6.0,
     ));
+}
+
+fn build_composer_quota_banner(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
+    let warn = state.active_composer_quota_warning()?;
+    let now_ms = crate::state::now_unix_ms();
+    let countdown = warn
+        .resets_at_ms
+        .and_then(|ms| format_reset_countdown(ms, now_ms));
+    let dot_color = if warn.used_percent >= 99.5 {
+        t.danger
+    } else {
+        t.warning
+    };
+    let msg = if warn.used_percent >= 99.5 {
+        match countdown {
+            Some(cd) => format!(
+                "{}「{}」配额已用尽（{}）",
+                warn.instance_name, warn.window_label, cd
+            ),
+            None => format!("{}「{}」配额已用尽", warn.instance_name, warn.window_label),
+        }
+    } else {
+        let rem = format_remaining_percent(warn.used_percent);
+        match countdown {
+            Some(cd) => format!(
+                "{}「{}」配额即将耗尽（剩余 {} · {}）",
+                warn.instance_name, warn.window_label, rem, cd
+            ),
+            None => format!(
+                "{}「{}」配额即将耗尽（剩余 {}）",
+                warn.instance_name, warn.window_label, rem
+            ),
+        }
+    };
+
+    let cursor = t.interactive_cursor();
+    let dismiss_key = warn.dismiss_key;
+    let mut actions = row().gap(6.0).center_y();
+    if let Some((target_id, target_name)) = warn.switch_target {
+        let btn_label = format!("切换到 {target_name}");
+        actions = actions.child(instant_interactive(
+            row()
+                .key("composer-quota-switch-btn")
+                .role("button")
+                .label(btn_label.clone())
+                .cursor(cursor)
+                .h(26.0)
+                .px(10.0)
+                .center_y()
+                .radius(13.0)
+                .fill(t.content_bg)
+                .border(0.5, t.control_border)
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(move |s: &mut DesktopState| {
+                    s.switch_composer_to_quota_sibling(&target_id, &target_name);
+                })
+                .child(text(btn_label).font(t.ty_caption).color(t.text_primary)),
+        ));
+    }
+    actions = actions.child(instant_interactive(
+        el().key("composer-quota-dismiss-btn")
+            .role("button")
+            .label("关闭配额提示")
+            .cursor(cursor)
+            .size(24.0, 24.0)
+            .radius(6.0)
+            .center()
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(move |s: &mut DesktopState| {
+                s.dismiss_composer_quota_banner(dismiss_key.clone());
+            })
+            .child(icon(&icons::CLOSE, 12.0).color(t.text_muted)),
+    ));
+
+    Some(
+        row()
+            .key("composer-quota-banner")
+            .w_full()
+            .px(12.0)
+            .py(7.0)
+            .gap(10.0)
+            .center_y()
+            .radius(12.0)
+            .fill(t.field_bg)
+            .border(0.5, t.hairline)
+            .child(el().grow(1.0).shrink().min_w(0.0).child(status_dot_label(
+                Some(dot_color),
+                msg,
+                t.text_primary,
+                t,
+            )))
+            .child(actions),
+    )
 }
 
 fn build_composer_drop_hint(t: &PigcodeTheme) -> El {

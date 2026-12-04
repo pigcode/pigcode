@@ -41,9 +41,9 @@ use crate::agents::{
     SweepReport, sweep_orphaned_processes_with_grace,
 };
 use crate::capabilities::{
-    AcpRegistryManager, AgentVersionEndpoints, AgentVersionManager, CapabilitySecretStore,
-    InstanceAuthManager, InstanceScanRoots, McpManager, McpScanRoots, SkillScanRoots,
-    SkillsManager, cleanup_stale_runtime_files,
+    AcpRegistryManager, AgentUsageConfig, AgentUsageManager, AgentVersionEndpoints,
+    AgentVersionManager, CapabilitySecretStore, InstanceAuthManager, InstanceScanRoots, McpManager,
+    McpScanRoots, SkillScanRoots, SkillsManager, cleanup_stale_runtime_files,
 };
 use crate::config::{AdminSocketEndpoint, ConfigError};
 use crate::crypto::{AgentSecretStore, CryptoError, MasterKey};
@@ -155,6 +155,8 @@ pub struct HostStartOptions {
     pub instance_scan_roots_override: Option<InstanceScanRoots>,
     /// Optional explicit upstream endpoints override for Agent version checks (for offline tests).
     pub agent_version_endpoints_override: Option<AgentVersionEndpoints>,
+    /// Optional explicit configuration override for Agent usage & rate-limit probes (for tests).
+    pub agent_usage_config_override: Option<AgentUsageConfig>,
 }
 
 impl fmt::Debug for HostStartOptions {
@@ -192,6 +194,7 @@ impl HostStartOptions {
             acp_registry_url_override: None,
             instance_scan_roots_override: None,
             agent_version_endpoints_override: None,
+            agent_usage_config_override: None,
         }
     }
 }
@@ -545,10 +548,19 @@ impl HostRuntime {
             registry,
             scheduler_cfg,
             Some(mcp_bridge.endpoint()),
-            Some(process_tree),
+            Some(process_tree.clone()),
         );
         scheduler.set_mcp_manager(Some(mcp_manager.clone()));
         scheduler.set_skills_manager(Some(skills_manager.clone()));
+        let agent_usage = match options.agent_usage_config_override {
+            Some(usage_cfg) => AgentUsageManager::with_config(
+                Some(config.effective_path()),
+                process_tree,
+                usage_cfg,
+            ),
+            None => AgentUsageManager::new(Some(config.effective_path()), process_tree),
+        };
+        scheduler.set_agent_usage(Some(agent_usage));
 
         // Step 10: Start TransportService (Relay v1 + LAN WS) and attach RoleRpcDispatcher.
         let role_dispatcher = Arc::new(RoleRpcDispatcher::new_deferred());

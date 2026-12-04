@@ -11,18 +11,18 @@ use chrono::Utc;
 use futures_util::future::join_all;
 use pigcode_protocol::PROTOCOL_VERSION;
 use pigcode_protocol::domain::{
-    AcpProbeCapabilities, AcpProbeResult, AgentAuthPhase, AgentConfigSummary, AgentInstallMethod,
-    AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, AgentVersionStatus,
-    CapabilityChangeKind, HostEvent,
+    AcpProbeCapabilities, AcpProbeResult, AgentAuthPhase, AgentAuthState, AgentConfigSummary,
+    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
+    AgentVersionStatus, CapabilityChangeKind, HostEvent,
 };
 use pigcode_protocol::methods::{
     AgentAuthCancelParams, AgentAuthLogoutParams, AgentAuthRespondParams, AgentAuthStartParams,
     AgentAuthStatusParams, AgentConfigureParams, AgentConfigureResult, AgentDeleteParams,
-    AgentDeleteResult, AgentListResult, AgentProbeParams, AgentProbeResult,
-    AgentVersionCheckParams, AgentVersionCheckResult, AgentVersionUpdateParams,
-    AgentVersionUpdateResult, DevicesRevokeParams, HostSetNameParams, HostStatusResult,
-    PairingCancelParams, PairingConfirmParams, PairingStartParams, RelayAcknowledgeParams,
-    RelayAcknowledgeResult, RelayTestAndSaveParams,
+    AgentDeleteResult, AgentListResult, AgentProbeParams, AgentProbeResult, AgentUsageCheckParams,
+    AgentUsageCheckResult, AgentVersionCheckParams, AgentVersionCheckResult,
+    AgentVersionUpdateParams, AgentVersionUpdateResult, DevicesRevokeParams, HostSetNameParams,
+    HostStatusResult, PairingCancelParams, PairingConfirmParams, PairingStartParams,
+    RelayAcknowledgeParams, RelayAcknowledgeResult, RelayTestAndSaveParams,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde::{Deserialize, Serialize};
@@ -39,9 +39,10 @@ use crate::agents::claude::models::probe_claude_initialize;
 use crate::agents::{AgentAdapter, AgentDetection, AgentLaunchConfig, build_instance_option};
 use crate::capabilities::instance_auth::find_executable_in_path;
 use crate::capabilities::{
-    AgentInstallDetectInput, AgentVersionError, AgentVersionManager, InstalledRegistryAgent,
-    InstalledRegistryInfo, InstanceAuthStartTarget, InstanceLaunchAuthInput, InstanceLogoutTarget,
-    InstanceProviderKind, ResolvedInstanceLaunchAuth, compare_semver, detect_agent_install_method,
+    AgentInstallDetectInput, AgentUsageProbeTarget, AgentVersionError, AgentVersionManager,
+    InstalledRegistryAgent, InstalledRegistryInfo, InstanceAuthStartTarget,
+    InstanceLaunchAuthInput, InstanceLogoutTarget, InstanceProviderKind,
+    ResolvedInstanceLaunchAuth, compare_semver, detect_agent_install_method,
     detect_instance_provider, expand_tilde_path, extract_installed_registry_info,
     remove_managed_instance_dir_safely, validate_target_version,
 };
@@ -750,6 +751,10 @@ pub(crate) async fn agent_configure(inner: &DesktopRpcInner, params: Option<Valu
 
     let (launch_cfg, resolved_auth) = build_launch_config_with_auth(inner, &stored)?;
     adapter.invalidate_model_cache(Some(&launch_cfg));
+    inner
+        .deps
+        .agent_usage
+        .invalidate_instance(&stored.instance_id);
     let option = build_probed_stored_option_inner(
         inner,
         adapter.as_ref(),
@@ -811,6 +816,7 @@ pub(crate) async fn delete_agent_instance_inner(
         .instance_auth
         .cancel_all_for_instance(instance_id)
         .await;
+    inner.deps.agent_usage.invalidate_instance(instance_id);
 
     let is_builtin_default = is_builtin_default_claude_id(instance_id);
     let preset_match = find_acp_preset(instance_id).filter(|p| p.id == instance_id);
@@ -1098,6 +1104,7 @@ pub(crate) async fn agent_auth_start(
     };
 
     if persisted_allocation {
+        inner.deps.agent_usage.invalidate_instance(&instance_id);
         if let Some(acp_adapter) = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID) {
             acp_adapter.invalidate_model_cache(None);
         }
@@ -1113,7 +1120,8 @@ pub(crate) async fn agent_auth_start(
         .instance_auth
         .start_auth(
             target,
-            Some(Arc::new(move |_inst_id| {
+            Some(Arc::new(move |inst_id| {
+                inner_cb.deps.agent_usage.invalidate_instance(inst_id);
                 if let Some(acp_adapter) = inner_cb.deps.scheduler.registry().get(ACP_ADAPTER_ID) {
                     acp_adapter.invalidate_model_cache(None);
                 }
@@ -1152,10 +1160,14 @@ pub(crate) async fn agent_auth_respond(
         .respond_auth(&parsed.login_session_id, &parsed.code)
         .await
         .map_err(super::capabilities::map_instance_auth_error)?;
-    if result.phase == AgentAuthPhase::Succeeded
-        && let Some(acp_adapter) = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID)
-    {
-        acp_adapter.invalidate_model_cache(None);
+    if result.phase == AgentAuthPhase::Succeeded {
+        inner
+            .deps
+            .agent_usage
+            .invalidate_instance(&result.instance_id);
+        if let Some(acp_adapter) = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID) {
+            acp_adapter.invalidate_model_cache(None);
+        }
     }
     encode_result(&result)
 }
@@ -1249,6 +1261,7 @@ pub(crate) async fn agent_auth_logout(inner: &DesktopRpcInner, params: Option<Va
         .await
         .map_err(super::capabilities::map_instance_auth_error)?;
 
+    inner.deps.agent_usage.invalidate_instance(&instance_id);
     if let Some(acp_adapter) = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID) {
         acp_adapter.invalidate_model_cache(None);
     }
@@ -1295,6 +1308,10 @@ fn attach_cached_version_info(inner: &DesktopRpcInner, opt: &mut AgentInstanceOp
     let mut binary_buf = None;
     let input = detect_input_from_option(opt, &mut binary_buf);
     opt.version_info = Some(inner.deps.agent_versions.build_cached_version_info(&input));
+}
+
+fn attach_cached_usage_limits(inner: &DesktopRpcInner, opt: &mut AgentInstanceOption) {
+    opt.usage_limits = inner.deps.agent_usage.get_cached_limits(&opt.id, None);
 }
 
 /// `agent.versionCheck` — checks upstream latest versions and available release lists for one
@@ -1520,6 +1537,234 @@ pub(crate) async fn agent_version_update(
         updated,
         message,
         version_info,
+    })
+}
+
+fn has_non_empty_env_key(env: &BTreeMap<String, String>, keys: &[&str]) -> bool {
+    keys.iter().any(|k| {
+        env.iter()
+            .any(|(ek, ev)| ek.eq_ignore_ascii_case(k) && !ev.trim().is_empty())
+    })
+}
+
+fn build_usage_probe_target(
+    inner: &DesktopRpcInner,
+    opt: &AgentInstanceOption,
+    stored_instances: &[StoredAgentInstanceConfig],
+) -> AgentUsageProbeTarget {
+    let synthetic_record = stored_instances
+        .iter()
+        .find(|item| item.instance_id == opt.id)
+        .cloned()
+        .or_else(|| {
+            find_acp_preset(&opt.id)
+                .filter(|p| p.id == opt.id)
+                .map(|p| stored_record_from_preset(&p))
+        })
+        .or_else(|| {
+            is_builtin_default_claude_id(&opt.id).then(|| StoredAgentInstanceConfig {
+                instance_id: opt.id.clone(),
+                agent_id: CLAUDE_ADAPTER_ID.to_owned(),
+                display_name: None,
+                enabled: true,
+                accent_color: None,
+                binary_path: None,
+                config_dir: None,
+                shadow_home: None,
+                gcp_project: None,
+                gcp_location: None,
+                launch_args: Vec::new(),
+                env: BTreeMap::new(),
+                default_model_id: None,
+                custom_models: Vec::new(),
+                hidden_models: Vec::new(),
+                secret_slot_id: None,
+                secret_env_slot_id: None,
+                secret_env_keys: Vec::new(),
+                extra: Value::Object(Map::new()),
+            })
+        });
+
+    let resolved_binary = opt
+        .config_summary
+        .as_ref()
+        .and_then(|c| c.resolved_binary_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let auth_method_id = opt
+        .config_summary
+        .as_ref()
+        .and_then(|c| c.auth_method_id.clone());
+
+    if let Some(record) = synthetic_record {
+        let binary_path = resolved_binary.or_else(|| record.binary_path.clone());
+        let config_dir = record
+            .config_dir
+            .as_deref()
+            .map(|p| expand_tilde_path(&p.to_string_lossy()));
+        let shadow_home = record
+            .shadow_home
+            .as_deref()
+            .map(|p| expand_tilde_path(&p.to_string_lossy()));
+        let extra_preset_id = extract_preset_id(&record.extra);
+        let fallback_provider = detect_instance_provider(
+            &record.agent_id,
+            &record.instance_id,
+            opt.preset_id.as_deref().or(extra_preset_id.as_deref()),
+            binary_path.as_deref(),
+            &record.extra,
+        );
+        match build_launch_config_with_auth(inner, &record) {
+            Ok((launch_cfg, resolved_auth)) => {
+                let provider = resolved_auth.provider;
+                let has_api_key_auth = opt.auth_state == Some(AgentAuthState::Configured)
+                    || launch_cfg.api_key.is_some()
+                    || match provider {
+                        InstanceProviderKind::Claude => has_non_empty_env_key(
+                            &launch_cfg.env,
+                            &[
+                                "ANTHROPIC_API_KEY",
+                                "ANTHROPIC_AUTH_TOKEN",
+                                "ANTHROPIC_BASE_URL",
+                                "CLAUDE_CODE_USE_BEDROCK",
+                                "CLAUDE_CODE_USE_VERTEX",
+                                "CLAUDE_CODE_USE_FOUNDRY",
+                            ],
+                        ),
+                        InstanceProviderKind::Codex => has_non_empty_env_key(
+                            &launch_cfg.env,
+                            &["OPENAI_API_KEY", "CODEX_API_KEY"],
+                        ),
+                        InstanceProviderKind::Antigravity => {
+                            has_non_empty_env_key(
+                                &launch_cfg.env,
+                                &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+                            ) || matches!(
+                                auth_method_id.as_deref(),
+                                Some("gemini-api-key" | "agent-platform")
+                            )
+                        }
+                        InstanceProviderKind::OpenCode | InstanceProviderKind::Other => false,
+                    };
+                return AgentUsageProbeTarget {
+                    instance_id: opt.id.clone(),
+                    agent_id: opt.agent_id.clone(),
+                    provider,
+                    binary_path,
+                    config_dir,
+                    shadow_home,
+                    auth_method_id,
+                    auth_state: opt.auth_state,
+                    auth_fingerprint: resolved_auth.auth_fingerprint,
+                    env: launch_cfg.env,
+                    env_remove: launch_cfg.env_remove,
+                    has_api_key_auth,
+                };
+            }
+            Err(_) => {
+                return AgentUsageProbeTarget {
+                    instance_id: opt.id.clone(),
+                    agent_id: opt.agent_id.clone(),
+                    provider: fallback_provider,
+                    binary_path,
+                    config_dir,
+                    shadow_home,
+                    auth_method_id,
+                    auth_state: opt.auth_state,
+                    auth_fingerprint: String::new(),
+                    env: record.env,
+                    env_remove: Vec::new(),
+                    has_api_key_auth: opt.auth_state == Some(AgentAuthState::Configured),
+                };
+            }
+        }
+    }
+
+    let empty_extra = Value::Object(Map::new());
+    let provider = detect_instance_provider(
+        &opt.agent_id,
+        &opt.id,
+        opt.preset_id.as_deref(),
+        resolved_binary.as_deref(),
+        &empty_extra,
+    );
+    AgentUsageProbeTarget {
+        instance_id: opt.id.clone(),
+        agent_id: opt.agent_id.clone(),
+        provider,
+        binary_path: resolved_binary,
+        config_dir: opt
+            .config_summary
+            .as_ref()
+            .and_then(|c| c.config_dir.as_deref())
+            .map(expand_tilde_path),
+        shadow_home: opt
+            .config_summary
+            .as_ref()
+            .and_then(|c| c.shadow_home.as_deref())
+            .map(expand_tilde_path),
+        auth_method_id,
+        auth_state: opt.auth_state,
+        auth_fingerprint: String::new(),
+        env: opt
+            .config_summary
+            .as_ref()
+            .map(|c| c.env.clone())
+            .unwrap_or_default(),
+        env_remove: Vec::new(),
+        has_api_key_auth: opt.auth_state == Some(AgentAuthState::Configured)
+            || opt.config_summary.as_ref().is_some_and(|c| c.has_api_key),
+    }
+}
+
+/// `agent.usageCheck` — probes remote subscription rate-limit windows (with 2m TTL cache unless
+/// `forceRefresh: true`) and aggregates local token/cost telemetry from SQLite `run_usage`
+/// (plus bounded Claude local `.jsonl` session logs).
+pub(crate) async fn agent_usage_check(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: AgentUsageCheckParams = decode_optional_params(params)?;
+    let requested_id = parsed
+        .instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let all_instances = collect_agent_instances(inner).await?;
+    let target_options: Vec<AgentInstanceOption> = if let Some(ref wanted) = requested_id {
+        let Some(found) = all_instances.into_iter().find(|opt| opt.id == *wanted) else {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                format!("agent instance `{wanted}` not found"),
+            ));
+        };
+        vec![found]
+    } else {
+        all_instances
+    };
+
+    let stored_instances = {
+        let _lock = inner
+            .agent_config_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        load_stored_instances(inner)?
+    };
+
+    let targets: Vec<AgentUsageProbeTarget> = target_options
+        .iter()
+        .map(|opt| build_usage_probe_target(inner, opt, &stored_instances))
+        .collect();
+
+    let (usage, checked_at_ms) = inner
+        .deps
+        .agent_usage
+        .check_usage(&targets, &inner.deps.storage, parsed.force_refresh)
+        .await;
+
+    encode_result(&AgentUsageCheckResult {
+        usage,
+        checked_at_ms,
     })
 }
 
@@ -2323,6 +2568,7 @@ pub(crate) async fn collect_agent_instances(
                         resolved_binary_path: Some(found_path.to_string_lossy().into_owned()),
                     }),
                     version_info: None,
+                    usage_limits: None,
                 }
             }));
         }
@@ -2330,9 +2576,11 @@ pub(crate) async fn collect_agent_instances(
 
     results.extend(join_all(pending_probes).await);
 
-    // Attach synchronous local install-method + cached upstream version info (NEVER blocks on network!).
+    // Attach synchronous local install-method + cached upstream version info & cached usage limits
+    // (NEVER blocks on network or CLI usage probes!).
     for opt in &mut results {
         attach_cached_version_info(inner, opt);
+        attach_cached_usage_limits(inner, opt);
     }
 
     // Deterministic ordering (RFC 06 §4.1):
@@ -2628,6 +2876,7 @@ async fn build_probed_stored_option_inner(
         refined_inspection.as_ref(),
     );
     attach_cached_version_info(inner, &mut option);
+    attach_cached_usage_limits(inner, &mut option);
     option
 }
 

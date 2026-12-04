@@ -260,6 +260,7 @@ impl AgentAdapter for RecordingMockAdapter {
                 final_text: None,
                 stop_reason: Some("end_turn".to_owned()),
                 dispose_after_turn: false,
+                usage: None,
             })
         })
     }

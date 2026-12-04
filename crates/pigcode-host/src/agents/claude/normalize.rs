@@ -8,7 +8,10 @@ use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use pigcode_protocol::{DESKTOP_MAX_IMAGE_BYTES, DeltaKind, NoticeLevel, PlanStep, PlanStepStatus};
+use pigcode_protocol::{
+    AgentUsageWindow, AgentUsageWindowKind, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, NoticeLevel,
+    PlanStep, PlanStepStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -17,6 +20,7 @@ use tracing::debug;
 
 use crate::agents::adapter::{
     AgentError, AgentEvent, DEFAULT_IMAGE_ONLY_PROMPT, TurnImageAttachment, TurnOutcome,
+    TurnUsageStats,
 };
 
 /// Hard per-line byte cap for stdout NDJSON frames (`16 MiB`) preventing unbounded OOM allocation.
@@ -159,6 +163,7 @@ pub enum ClaudeWireMessage {
     Assistant(AssistantMessageEnvelope),
     User(UserMessageEnvelope),
     Result(ResultMessage),
+    RateLimitEvent(RateLimitEventMessage),
     ControlRequest(InboundControlRequest),
     ControlResponse(InboundControlResponse),
     /// Forward-compatible sink for unknown event types introduced by future CLI versions.
@@ -255,6 +260,21 @@ pub struct ResultMessage {
     pub stop_reason: Option<String>,
     #[serde(default)]
     pub errors: Vec<Value>,
+    #[serde(default)]
+    pub usage: Option<Value>,
+    #[serde(default)]
+    pub total_cost_usd: Option<f64>,
+    #[serde(default, alias = "modelUsage")]
+    pub model_usage: Option<Value>,
+}
+
+/// `type: "rate_limit_event"` live quota / rate-limit notification frame.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RateLimitEventMessage {
+    #[serde(default, alias = "rateLimitInfo")]
+    pub rate_limit_info: Option<Value>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// Inbound `type: "control_request"` sent by Claude Code CLI to the host over `stdout`.
@@ -475,6 +495,7 @@ impl StreamNormalizer {
             ClaudeWireMessage::Assistant(env) => self.normalize_assistant(env),
             ClaudeWireMessage::User(env) => self.normalize_user(env),
             ClaudeWireMessage::Result(res) => self.normalize_result(res),
+            ClaudeWireMessage::RateLimitEvent(ev) => self.normalize_rate_limit_event(ev),
             ClaudeWireMessage::ControlRequest(req) => NormalizedAction::ControlRequest(req),
             ClaudeWireMessage::ControlResponse(resp) => NormalizedAction::ControlResponse(resp),
             ClaudeWireMessage::Unknown => NormalizedAction::Events(vec![AgentEvent::Activity]),
@@ -773,29 +794,194 @@ impl StreamNormalizer {
         }
 
         let mut events = Vec::new();
-        if let Some(result_text) = res.result.filter(|text| !text.is_empty()) {
+        if let Some(result_text) = res.result.as_deref().filter(|text| !text.is_empty()) {
             let already_emitted = self
                 .last_text_by_scope
                 .get(&None)
-                .is_some_and(|prev| prev == &result_text);
+                .is_some_and(|prev| prev == result_text);
             if !already_emitted {
-                self.last_text_by_scope.insert(None, result_text.clone());
+                let owned = result_text.to_owned();
+                self.last_text_by_scope.insert(None, owned.clone());
                 events.push(AgentEvent::MessageAssistant {
-                    text: result_text,
+                    text: owned,
                     parent_tool_use_id: None,
                 });
             }
         }
 
+        let usage = extract_claude_result_usage(&res, self.model_id.as_deref());
         let outcome = TurnOutcome {
             native_session_id: self.native_session_id.clone(),
             final_text: None,
             stop_reason: non_empty_trimmed(res.stop_reason).or_else(|| Some(subtype.to_owned())),
             dispose_after_turn: true,
+            usage,
         };
 
         NormalizedAction::Completed { events, outcome }
     }
+
+    fn normalize_rate_limit_event(&mut self, ev: RateLimitEventMessage) -> NormalizedAction {
+        if let Some(sid) = non_empty_trimmed(ev.session_id) {
+            self.native_session_id = Some(sid);
+        }
+        if let Some(info) = ev.rate_limit_info.as_ref()
+            && let Some((window, plan)) = parse_claude_rate_limit_info(info)
+        {
+            return NormalizedAction::Events(vec![AgentEvent::RateLimitObserved { window, plan }]);
+        }
+        NormalizedAction::Events(vec![AgentEvent::Activity])
+    }
+}
+
+fn extract_claude_result_usage(
+    res: &ResultMessage,
+    tracked_model_id: Option<&str>,
+) -> Option<TurnUsageStats> {
+    let usage_obj = res.usage.as_ref().and_then(Value::as_object);
+    let input_tokens = usage_obj
+        .and_then(|u| u.get("input_tokens").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let output_tokens = usage_obj
+        .and_then(|u| u.get("output_tokens").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let cache_read = usage_obj
+        .and_then(|u| u.get("cache_read_input_tokens").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let cache_create = usage_obj
+        .and_then(|u| u.get("cache_creation_input_tokens").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let cached_input_tokens = cache_read.saturating_add(cache_create);
+    let cost_usd = res.total_cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
+
+    let model_id = tracked_model_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            res.model_usage
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|m| m.keys().next().cloned())
+        });
+
+    let stats = TurnUsageStats {
+        input_tokens,
+        output_tokens,
+        cached_input_tokens,
+        cost_usd,
+        model_id,
+    };
+    stats.has_data().then_some(stats)
+}
+
+/// Parses a Claude `rate_limit_event.rate_limit_info` object into a normalized [`AgentUsageWindow`].
+#[must_use]
+pub fn parse_claude_rate_limit_info(info: &Value) -> Option<(AgentUsageWindow, Option<String>)> {
+    let obj = info.as_object()?;
+    let raw_type = obj
+        .get("rateLimitType")
+        .or_else(|| obj.get("rate_limit_type"))
+        .or_else(|| obj.get("type"))
+        .and_then(Value::as_str)?
+        .trim();
+    if raw_type.is_empty() {
+        return None;
+    }
+
+    let raw_util = obj
+        .get("utilization")
+        .or_else(|| obj.get("usedPercent"))
+        .or_else(|| obj.get("used_percent"))
+        .and_then(Value::as_f64)?;
+    if !raw_util.is_finite() {
+        return None;
+    }
+    let pct_raw = if raw_util <= 1.0 && obj.get("utilization").is_some() {
+        raw_util * 100.0
+    } else {
+        raw_util
+    };
+    let used_percent = (pct_raw.clamp(0.0, 100.0) * 10.0).round() / 10.0;
+
+    let resets_at_ms = parse_flexible_timestamp_ms(
+        obj.get("resetsAt")
+            .or_else(|| obj.get("resets_at"))
+            .or_else(|| obj.get("resetAt")),
+    );
+
+    let (kind, label, window_duration_mins) = match raw_type {
+        "five_hour" => (
+            AgentUsageWindowKind::Session,
+            "5 小时会话".to_owned(),
+            Some(300),
+        ),
+        "seven_day" => (
+            AgentUsageWindowKind::Weekly,
+            "每周限额".to_owned(),
+            Some(10_080),
+        ),
+        "overage" | "extra_usage" => (AgentUsageWindowKind::Monthly, "超额预算".to_owned(), None),
+        other if other.starts_with("seven_day_") => {
+            let model = other.trim_start_matches("seven_day_");
+            (
+                AgentUsageWindowKind::Weekly,
+                format!("每周 · {model}"),
+                Some(10_080),
+            )
+        }
+        other => (AgentUsageWindowKind::Other, other.to_owned(), None),
+    };
+
+    let plan = obj
+        .get("subscriptionType")
+        .or_else(|| obj.get("subscription_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    Some((
+        AgentUsageWindow {
+            id: raw_type.to_owned(),
+            kind,
+            label,
+            used_percent,
+            resets_at_ms,
+            window_duration_mins,
+        },
+        plan,
+    ))
+}
+
+fn parse_flexible_timestamp_ms(val: Option<&Value>) -> Option<i64> {
+    let val = val?;
+    if let Some(n) = val.as_i64() {
+        if n <= 0 {
+            return None;
+        }
+        // Distinguish seconds (~1e9) vs milliseconds (~1e12).
+        return Some(if n < 10_000_000_000 { n * 1000 } else { n });
+    }
+    if let Some(f) = val.as_f64()
+        && f.is_finite()
+        && f > 0.0
+    {
+        let n = f.round() as i64;
+        return (n > 0).then_some(if n < 10_000_000_000 { n * 1000 } else { n });
+    }
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            let ms = dt.timestamp_millis();
+            return (ms > 0).then_some(ms);
+        }
+        if let Ok(n) = s.parse::<i64>()
+            && n > 0
+        {
+            return Some(if n < 10_000_000_000 { n * 1000 } else { n });
+        }
+    }
+    None
 }
 
 /// Returns `true` when `message` indicates that a resumed Claude native session no longer exists
@@ -1176,9 +1362,56 @@ mod tests {
 
     #[test]
     fn unknown_event_and_control_subtypes_degrade_safely() {
-        let unknown_evt = parse_wire_message(r#"{"type":"rate_limit_event","retry_after_ms":500}"#)
-            .expect("unknown event parses");
+        let unknown_evt =
+            parse_wire_message(r#"{"type":"future_custom_event","retry_after_ms":500}"#)
+                .expect("unknown event parses");
         assert!(matches!(unknown_evt, ClaudeWireMessage::Unknown));
+
+        // `rate_limit_event` without `rate_limit_info` degrades to Activity, while structured
+        // `rate_limit_info` emits `AgentEvent::RateLimitObserved`.
+        let mut norm = StreamNormalizer::new(None);
+        let bare_rl = parse_wire_message(r#"{"type":"rate_limit_event","retry_after_ms":500}"#)
+            .expect("bare rate_limit_event parses");
+        assert!(matches!(
+            norm.normalize_message(bare_rl),
+            NormalizedAction::Events(ev) if ev == vec![AgentEvent::Activity]
+        ));
+        let full_rl = parse_wire_message(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":0.425,"resetsAt":1760018000}}"#,
+        )
+        .expect("structured rate_limit_event parses");
+        match norm.normalize_message(full_rl) {
+            NormalizedAction::Events(ev) => {
+                assert_eq!(ev.len(), 1);
+                match &ev[0] {
+                    AgentEvent::RateLimitObserved { window, .. } => {
+                        assert_eq!(window.id, "five_hour");
+                        assert_eq!(window.kind, AgentUsageWindowKind::Session);
+                        assert_eq!(window.used_percent, 42.5);
+                        assert_eq!(window.resets_at_ms, Some(1_760_018_000_000));
+                    }
+                    other => panic!("expected RateLimitObserved, got {other:?}"),
+                }
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // `result` frame extracts token counts & total_cost_usd into TurnOutcome.usage.
+        let res_msg = parse_wire_message(
+            r#"{"type":"result","subtype":"success","session_id":"s1","total_cost_usd":0.125,"usage":{"input_tokens":1000,"output_tokens":250,"cache_read_input_tokens":400,"cache_creation_input_tokens":100},"modelUsage":{"claude-sonnet-4-5":{}}}"#,
+        )
+        .expect("result with usage parses");
+        match norm.normalize_message(res_msg) {
+            NormalizedAction::Completed { outcome, .. } => {
+                let usage = outcome.usage.expect("usage extracted");
+                assert_eq!(usage.input_tokens, 1000);
+                assert_eq!(usage.output_tokens, 250);
+                assert_eq!(usage.cached_input_tokens, 500);
+                assert_eq!(usage.cost_usd, Some(0.125));
+                assert_eq!(usage.model_id.as_deref(), Some("claude-sonnet-4-5"));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
 
         let unknown_ctrl = parse_wire_message(
             r#"{"type":"control_request","request_id":"r-99","request":{"subtype":"future_hook","payload":123}}"#,
@@ -1191,6 +1424,12 @@ mod tests {
                 ..
             })
         ));
+        assert_eq!(parse_flexible_timestamp_ms(Some(&json!(0.1))), None);
+        assert_eq!(parse_flexible_timestamp_ms(Some(&json!(0.0))), None);
+        assert_eq!(
+            parse_flexible_timestamp_ms(Some(&json!(1_770_000_000.0))),
+            Some(1_770_000_000_000)
+        );
     }
 
     #[test]

@@ -498,6 +498,20 @@ void main() {
               fromJson: AcpRegistryListResult.fromJson,
               toJson: (v) => v.toJson(),
             );
+          case 'AgentUsageCheckParams':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: AgentUsageCheckParams.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'AgentUsageCheckResult':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: AgentUsageCheckResult.fromJson,
+              toJson: (v) => v.toJson(),
+            );
           default:
             fail('Unhandled methodPayload type "$type"');
         }

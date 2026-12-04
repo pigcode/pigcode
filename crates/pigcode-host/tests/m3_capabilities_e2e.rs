@@ -153,6 +153,7 @@ impl AgentAdapter for PromptCaptureAdapter {
                 final_text: Some("captured ok".to_owned()),
                 stop_reason: Some("end_turn".to_owned()),
                 dispose_after_turn: false,
+                usage: None,
             })
         })
     }
@@ -319,13 +320,35 @@ fn build_mock_acp_tar_gz() -> (Vec<u8>, String) {
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
     {
         let mut tar = TarBuilder::new(&mut gz);
-        let script_bytes = MOCK_ACP_PROBE_PY.as_bytes();
-        let mut header = tar::Header::new_gnu();
-        header.set_size(script_bytes.len() as u64);
-        header.set_mode(0o755);
-        header.set_cksum();
-        tar.append_data(&mut header, "bin/mock-acp-agent", script_bytes)
-            .expect("append script to tar");
+        if cfg!(windows) {
+            let py_bytes = MOCK_ACP_PROBE_PY.as_bytes();
+            let mut py_header = tar::Header::new_gnu();
+            py_header.set_size(py_bytes.len() as u64);
+            py_header.set_mode(0o755);
+            py_header.set_cksum();
+            tar.append_data(&mut py_header, "bin/mock-acp-agent.py", py_bytes)
+                .expect("append python script to tar");
+
+            let python = python_executable();
+            let python_quoted = python.to_string_lossy().replace('"', "");
+            let cmd_script =
+                format!("@echo off\r\n\"{python_quoted}\" -u \"%~dp0mock-acp-agent.py\" %*\r\n");
+            let cmd_bytes = cmd_script.as_bytes();
+            let mut cmd_header = tar::Header::new_gnu();
+            cmd_header.set_size(cmd_bytes.len() as u64);
+            cmd_header.set_mode(0o755);
+            cmd_header.set_cksum();
+            tar.append_data(&mut cmd_header, "bin/mock-acp-agent.cmd", cmd_bytes)
+                .expect("append cmd wrapper to tar");
+        } else {
+            let script_bytes = MOCK_ACP_PROBE_PY.as_bytes();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(script_bytes.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, "bin/mock-acp-agent", script_bytes)
+                .expect("append script to tar");
+        }
         tar.finish().expect("finish tar");
     }
     let archive_bytes = gz.finish().expect("finish gzip");
@@ -343,6 +366,11 @@ async fn start_mock_acp_registry_server(
         .expect("bind mock ACP registry server");
     let addr = listener.local_addr().expect("registry addr");
     let archive_url = format!("http://{addr}/downloads/mock-acp-1.0.0.tar.gz");
+    let mock_cmd = if cfg!(windows) {
+        "./bin/mock-acp-agent.cmd"
+    } else {
+        "./bin/mock-acp-agent"
+    };
     let registry_doc = Arc::new(
         serde_json::to_vec(&json!({
             "version": "1",
@@ -357,7 +385,7 @@ async fn start_mock_acp_registry_server(
                         "binary": {
                             host_platform: {
                                 "archive": archive_url,
-                                "cmd": "./bin/mock-acp-agent",
+                                "cmd": mock_cmd,
                                 "args": [],
                                 "sha256": archive_sha256
                             }

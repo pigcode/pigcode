@@ -17,8 +17,8 @@ pub use adapter::{
     AgentInteractionHandler, AgentLaunchConfig, AgentRegistry, AgentSlashCommand, ApprovalRequest,
     ApprovalResolution, BoxFuture, CancelController, CancelSignal, CreateSessionRequest,
     DEFAULT_IMAGE_ONLY_PROMPT, ExecutionPolicySnapshot, QuestionRequest, QuestionResolution,
-    RunEventSink, SendTurnRequest, TurnImageAttachment, TurnOutcome, build_instance_option,
-    format_prompt_with_attachment_fallback, normalize_cli_version,
+    RunEventSink, SendTurnRequest, TurnImageAttachment, TurnOutcome, TurnUsageStats,
+    build_instance_option, format_prompt_with_attachment_fallback, normalize_cli_version,
 };
 pub use approval::{
     ApprovalBridge, ApprovalError, BUILTIN_AUTO_APPROVE_TOOLS, InteractionStateHook,

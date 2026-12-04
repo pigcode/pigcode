@@ -115,7 +115,8 @@
       "agent.authCancel",
       "agent.authLogout",
       "agent.versionCheck",
-      "agent.versionUpdate"
+      "agent.versionUpdate",
+      "agent.usageCheck"
     ],
     "admin": [
       "host.status",
@@ -1323,6 +1324,59 @@
             "updateAvailable": true
           }
         ]
+      }
+    },
+    {
+      "type": "AgentUsageCheckParams",
+      "value": {
+        "instanceId": "claude",
+        "forceRefresh": true
+      }
+    },
+    {
+      "type": "AgentUsageCheckResult",
+      "value": {
+        "checkedAtMs": 1760000005000,
+        "usage": {
+          "claude": {
+            "instanceId": "claude",
+            "limits": {
+              "checkedAtMs": 1760000005000,
+              "plan": "max",
+              "windows": [
+                {
+                  "id": "five_hour",
+                  "kind": "session",
+                  "label": "5 小时会话",
+                  "usedPercent": 21.5,
+                  "resetsAtMs": 1760018005000,
+                  "windowDurationMins": 300
+                }
+              ]
+            },
+            "localUsage": {
+              "todayTokens": 12500,
+              "weekTokens": 84000,
+              "totalTokens": 240000,
+              "todayInputTokens": 8000,
+              "todayOutputTokens": 2500,
+              "todayCachedTokens": 2000,
+              "todayCostUsd": 0.42,
+              "weekCostUsd": 3.15,
+              "totalCostUsd": 9.8,
+              "todayTurns": 4,
+              "weekTurns": 28,
+              "byModel": [
+                {
+                  "modelId": "claude-sonnet-4-5",
+                  "totalTokens": 180000,
+                  "costUsd": 6.4,
+                  "turns": 20
+                }
+              ]
+            }
+          }
+        }
       }
     }
   ],

@@ -843,6 +843,17 @@
           "default": false,
           "type": "boolean"
         },
+        "usageLimits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentUsageLimits"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Desktop-only cached subscription quota & rate-limit windows (never populated for Mobile role)."
+        },
         "version": {
           "type": [
             "string",
@@ -894,6 +905,26 @@
         }
       ]
     },
+    "AgentInstanceUsageSnapshot": {
+      "description": "Combined remote quota limits and local token/cost telemetry for a single Agent instance.",
+      "properties": {
+        "instanceId": {
+          "type": "string"
+        },
+        "limits": {
+          "$ref": "#/$defs/AgentUsageLimits"
+        },
+        "localUsage": {
+          "$ref": "#/$defs/AgentLocalUsageSummary"
+        }
+      },
+      "required": [
+        "instanceId",
+        "limits",
+        "localUsage"
+      ],
+      "type": "object"
+    },
     "AgentListResult": {
       "properties": {
         "instances": {
@@ -906,6 +937,87 @@
       "required": [
         "instances"
       ],
+      "type": "object"
+    },
+    "AgentLocalUsageSummary": {
+      "description": "Local token/turn/cost usage aggregated from Host SQLite `run_usage` (and Claude JSONL logs).",
+      "properties": {
+        "byModel": {
+          "items": {
+            "$ref": "#/$defs/AgentModelUsageSummary"
+          },
+          "type": "array"
+        },
+        "todayCachedTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "todayCostUsd": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "todayInputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "todayOutputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "todayTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "todayTurns": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "totalCostUsd": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "totalTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weekCostUsd": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "weekTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weekTurns": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
       "type": "object"
     },
     "AgentModelOption": {
@@ -944,6 +1056,37 @@
       ],
       "type": "object"
     },
+    "AgentModelUsageSummary": {
+      "description": "Per-model token & cost rollup inside [`AgentLocalUsageSummary`].",
+      "properties": {
+        "costUsd": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "modelId": {
+          "type": "string"
+        },
+        "totalTokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "modelId",
+        "totalTokens",
+        "turns"
+      ],
+      "type": "object"
+    },
     "AgentProbeParams": {
       "properties": {
         "agentId": {
@@ -978,6 +1121,141 @@
         "probe"
       ],
       "type": "object"
+    },
+    "AgentUsageCheckParams": {
+      "properties": {
+        "forceRefresh": {
+          "default": false,
+          "type": "boolean"
+        },
+        "instanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AgentUsageCheckResult": {
+      "properties": {
+        "checkedAtMs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "usage": {
+          "additionalProperties": {
+            "$ref": "#/$defs/AgentInstanceUsageSnapshot"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "checkedAtMs",
+        "usage"
+      ],
+      "type": "object"
+    },
+    "AgentUsageLimits": {
+      "description": "Subscription quota & rate-limit windows probed for a single Agent instance.",
+      "properties": {
+        "checkedAtMs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plan": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unavailableReason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentUsageUnavailableReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "windows": {
+          "items": {
+            "$ref": "#/$defs/AgentUsageWindow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "checkedAtMs"
+      ],
+      "type": "object"
+    },
+    "AgentUsageUnavailableReason": {
+      "description": "Reason why subscription rate-limit windows are unavailable for an Agent instance.",
+      "enum": [
+        "unsupported",
+        "unauthenticated",
+        "probe-failed"
+      ],
+      "type": "string"
+    },
+    "AgentUsageWindow": {
+      "description": "A single rate-limit / quota utilization window returned by an Agent CLI or provider API.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/AgentUsageWindowKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "resetsAtMs": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "usedPercent": {
+          "description": "Utilization percentage in `0.0..=100.0` (rounded to 1 decimal place).",
+          "format": "double",
+          "type": "number"
+        },
+        "windowDurationMins": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "label",
+        "usedPercent"
+      ],
+      "type": "object"
+    },
+    "AgentUsageWindowKind": {
+      "description": "Time-window category for an Agent subscription / rate-limit usage bucket.",
+      "enum": [
+        "session",
+        "weekly",
+        "monthly",
+        "other"
+      ],
+      "type": "string"
     },
     "AgentVersionCheckParams": {
       "properties": {
@@ -6490,17 +6768,44 @@
     "agentInstanceOrigin": {
       "$ref": "#/$defs/AgentInstanceOrigin"
     },
+    "agentInstanceUsageSnapshot": {
+      "$ref": "#/$defs/AgentInstanceUsageSnapshot"
+    },
     "agentListResult": {
       "$ref": "#/$defs/AgentListResult"
     },
+    "agentLocalUsageSummary": {
+      "$ref": "#/$defs/AgentLocalUsageSummary"
+    },
     "agentModelOption": {
       "$ref": "#/$defs/AgentModelOption"
+    },
+    "agentModelUsageSummary": {
+      "$ref": "#/$defs/AgentModelUsageSummary"
     },
     "agentProbeParams": {
       "$ref": "#/$defs/AgentProbeParams"
     },
     "agentProbeResult": {
       "$ref": "#/$defs/AgentProbeResult"
+    },
+    "agentUsageCheckParams": {
+      "$ref": "#/$defs/AgentUsageCheckParams"
+    },
+    "agentUsageCheckResult": {
+      "$ref": "#/$defs/AgentUsageCheckResult"
+    },
+    "agentUsageLimits": {
+      "$ref": "#/$defs/AgentUsageLimits"
+    },
+    "agentUsageUnavailableReason": {
+      "$ref": "#/$defs/AgentUsageUnavailableReason"
+    },
+    "agentUsageWindow": {
+      "$ref": "#/$defs/AgentUsageWindow"
+    },
+    "agentUsageWindowKind": {
+      "$ref": "#/$defs/AgentUsageWindowKind"
     },
     "agentVersionCheckParams": {
       "$ref": "#/$defs/AgentVersionCheckParams"
@@ -7098,10 +7403,19 @@
     "agentInstallMethod",
     "agentInstanceOption",
     "agentInstanceOrigin",
+    "agentInstanceUsageSnapshot",
     "agentListResult",
+    "agentLocalUsageSummary",
     "agentModelOption",
+    "agentModelUsageSummary",
     "agentProbeParams",
     "agentProbeResult",
+    "agentUsageCheckParams",
+    "agentUsageCheckResult",
+    "agentUsageLimits",
+    "agentUsageUnavailableReason",
+    "agentUsageWindow",
+    "agentUsageWindowKind",
     "agentVersionCheckParams",
     "agentVersionCheckResult",
     "agentVersionInfo",

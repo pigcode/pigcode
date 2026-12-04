@@ -24,14 +24,15 @@ use pigcode_protocol::methods::{
     AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
     AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentConfigureParams,
     AgentConfigureResult, AgentDeleteParams, AgentDeleteResult, AgentListResult, AgentProbeParams,
-    AgentProbeResult, AgentVersionCheckParams, AgentVersionCheckResult, AgentVersionUpdateParams,
-    AgentVersionUpdateResult, AttachmentReadParams, AttachmentReadResult, AttachmentUploadParams,
-    AttachmentUploadResult, CheckpointCreateParams, CheckpointCreateResult, CheckpointDiffParams,
-    CheckpointDiffResult, CheckpointListParams, CheckpointListResult, CheckpointRestoreParams,
-    CheckpointRestoreResult, DevicesListResult, DevicesRevokeParams, HostSetNameParams,
-    HostSetNameResult, HostStatusResult, McpDeleteParams, McpDeleteResult, McpImportParams,
-    McpImportResult, McpListParams, McpListResult, McpProbeParams, McpProbeResult, McpToggleParams,
-    McpToggleResult, McpUpsertParams, McpUpsertResult, PairingCancelParams, PairingConfirmParams,
+    AgentProbeResult, AgentUsageCheckParams, AgentUsageCheckResult, AgentVersionCheckParams,
+    AgentVersionCheckResult, AgentVersionUpdateParams, AgentVersionUpdateResult,
+    AttachmentReadParams, AttachmentReadResult, AttachmentUploadParams, AttachmentUploadResult,
+    CheckpointCreateParams, CheckpointCreateResult, CheckpointDiffParams, CheckpointDiffResult,
+    CheckpointListParams, CheckpointListResult, CheckpointRestoreParams, CheckpointRestoreResult,
+    DevicesListResult, DevicesRevokeParams, HostSetNameParams, HostSetNameResult, HostStatusResult,
+    McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult, McpListParams,
+    McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
+    McpUpsertParams, McpUpsertResult, PairingCancelParams, PairingConfirmParams,
     PairingConfirmResult, PairingStartParams, PairingStartResult, PairingViewResult,
     ProjectAddParams, ProjectAddResult, ProjectListResult, ProjectRemoveParams, RelayClearResult,
     RelayTestAndSaveParams, RelayTestAndSaveResult, RelayViewResult, RunAnswerQuestionParams,
@@ -291,6 +292,11 @@ pub enum BridgeCommand {
         instance_id: String,
         target_version: Option<String>,
     },
+    AgentUsageCheck {
+        host_id: HostId,
+        instance_id: Option<String>,
+        force_refresh: bool,
+    },
     AcpRegistryList {
         host_id: HostId,
         force_refresh: bool,
@@ -540,6 +546,11 @@ pub enum BridgeEvent {
         instance_id: String,
         target_version: Option<String>,
         result: Result<Box<AgentVersionUpdateResult>, String>,
+    },
+    AgentUsageChecked {
+        host_id: HostId,
+        instance_id: Option<String>,
+        result: Result<AgentUsageCheckResult, String>,
     },
     AcpRegistryLoaded {
         host_id: HostId,
@@ -2023,6 +2034,45 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 host_id,
                 instance_id,
                 target_version,
+                result: Err(err),
+            }),
+        },
+        BridgeCommand::AgentUsageCheck {
+            host_id,
+            instance_id,
+            force_refresh,
+        } => match resolve_rpc_target(ctx, &host_id) {
+            Ok(target) => {
+                let emitter = ctx.emitter.clone();
+                let params = AgentUsageCheckParams {
+                    instance_id: instance_id.clone(),
+                    force_refresh,
+                };
+                drop(tokio::spawn(async move {
+                    let result = match &target {
+                        RpcTarget::Local(_) => {
+                            target
+                                .call_typed::<_, AgentUsageCheckResult>(
+                                    desktop_only::AGENT_USAGE_CHECK,
+                                    Some(&params),
+                                )
+                                .await
+                        }
+                        RpcTarget::Remote(remote) => remote
+                            .agent_usage_check(&params)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    };
+                    emitter.send(BridgeEvent::AgentUsageChecked {
+                        host_id,
+                        instance_id,
+                        result,
+                    });
+                }));
+            }
+            Err(err) => ctx.emitter.send(BridgeEvent::AgentUsageChecked {
+                host_id,
+                instance_id,
                 result: Err(err),
             }),
         },

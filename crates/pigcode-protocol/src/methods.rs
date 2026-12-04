@@ -8,12 +8,13 @@ use serde_json::Value;
 
 use crate::domain::{
     AcpProbeResult, AcpRegistryEntry, AgentAuthState, AgentAuthStatusResult, AgentInstanceOption,
-    AgentVersionInfo, ApprovalDecision, AttachmentId, CapabilityChangeKind, CheckpointId,
-    CheckpointSummary, CommandId, CommandReceipt, DeltaKind, DeviceId, DeviceRole, DeviceSummary,
-    HostId, ImageAttachmentRef, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
-    McpTransport, PendingRequestView, PermissionMode, ProjectId, ProjectSummary, QuestionAnswer,
-    RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope,
-    SkillSummary, ThreadEvent, ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
+    AgentInstanceUsageSnapshot, AgentVersionInfo, ApprovalDecision, AttachmentId,
+    CapabilityChangeKind, CheckpointId, CheckpointSummary, CommandId, CommandReceipt, DeltaKind,
+    DeviceId, DeviceRole, DeviceSummary, HostId, ImageAttachmentRef, McpDiscoveredFile,
+    McpProbeSummary, McpServerEntry, McpServerScope, McpTransport, PendingRequestView,
+    PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestActionState, RequestId,
+    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSummary, ThreadEvent,
+    ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
 };
 use crate::pairing::HandshakeStage;
 use crate::rpc::ErrorCode;
@@ -98,6 +99,7 @@ pub mod desktop_only {
     pub const AGENT_AUTH_LOGOUT: &str = "agent.authLogout";
     pub const AGENT_VERSION_CHECK: &str = "agent.versionCheck";
     pub const AGENT_VERSION_UPDATE: &str = "agent.versionUpdate";
+    pub const AGENT_USAGE_CHECK: &str = "agent.usageCheck";
 }
 
 /// Explicit Mobile RPC allowlist. Any Desktop-only method is rejected with [`ErrorCode::Forbidden`].
@@ -169,6 +171,7 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::AGENT_AUTH_LOGOUT,
     desktop_only::AGENT_VERSION_CHECK,
     desktop_only::AGENT_VERSION_UPDATE,
+    desktop_only::AGENT_USAGE_CHECK,
 ];
 
 /// Extension namespaces reserved in `session.welcome.capabilities` / `extensions` for M2+.
@@ -271,7 +274,7 @@ pub struct ThreadListResult {
     pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadDraftOptionsResult {
     pub instances: Vec<AgentInstanceOption>,
@@ -795,7 +798,7 @@ pub struct HostSetNameResult {
     pub host_name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentListResult {
     pub instances: Vec<AgentInstanceOption>,
@@ -812,7 +815,7 @@ pub struct AgentConfigureParams {
     pub config: Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfigureResult {
     pub instance: AgentInstanceOption,
@@ -1135,7 +1138,7 @@ pub struct AcpRegistryInstallParams {
     pub instance_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpRegistryInstallResult {
     pub instance: AgentInstanceOption,
@@ -1246,4 +1249,20 @@ pub struct AgentVersionUpdateResult {
     pub updated: bool,
     pub message: String,
     pub version_info: AgentVersionInfo,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsageCheckParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub force_refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsageCheckResult {
+    pub usage: BTreeMap<String, AgentInstanceUsageSnapshot>,
+    pub checked_at_ms: i64,
 }

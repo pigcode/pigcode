@@ -21,12 +21,14 @@ use pigcode_protocol::methods::{PairingStartResult, PairingViewResult, RelayView
 use pigcode_protocol::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
-    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
-    AgentVersionInfo, AgentVersionStatus, DeviceSummary, HostEvent, HostId, HostSummary,
-    McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
-    McpToolSummary, McpTransport, ModelEffortOption, PROTOCOL_VERSION, PermissionMode, ProjectId,
-    ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadId, ThreadStatus,
-    ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
+    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentLocalUsageSummary,
+    AgentModelOption, AgentModelUsageSummary, AgentUsageLimits, AgentUsageUnavailableReason,
+    AgentUsageWindow, AgentUsageWindowKind, AgentVersionInfo, AgentVersionStatus, DeviceSummary,
+    HostEvent, HostId, HostSummary, McpDiscoveredFile, McpProbeSummary, McpServerEntry,
+    McpServerScope, McpServerSource, McpToolSummary, McpTransport, ModelEffortOption,
+    PROTOCOL_VERSION, PermissionMode, ProjectId, ProjectSummary, SkillRef, SkillScope, SkillSource,
+    SkillSummary, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
+    WorktreeSummary,
 };
 use rune::{Anim, Curve, Easing, Image, ImageCache, Ime, Live, PointerPress, Spring, TextEdit, Tx};
 use rune_kit::ImageZoom;
@@ -1002,6 +1004,8 @@ pub struct AgentConfigItem {
     pub models: Vec<AgentModelItem>,
     pub config_summary: Option<AgentConfigSummary>,
     pub version_info: Option<AgentVersionInfo>,
+    pub usage_limits: Option<AgentUsageLimits>,
+    pub local_usage: Option<AgentLocalUsageSummary>,
 }
 
 /// Active step inside the T3 Code step-by-step `添加 Agent` modal wizard.
@@ -1158,10 +1162,29 @@ impl MultiInstanceProvider {
 
     #[must_use]
     pub fn from_agent(agent: &AgentConfigItem) -> Option<Self> {
-        if agent.agent_id.eq_ignore_ascii_case("claude") {
+        Self::from_fields(
+            &agent.agent_id,
+            &agent.id,
+            agent.preset_id.as_deref(),
+            &agent.name,
+        )
+    }
+
+    #[must_use]
+    pub fn from_agent_option(agent: &AgentInstanceOption) -> Option<Self> {
+        Self::from_fields(
+            &agent.agent_id,
+            &agent.id,
+            agent.preset_id.as_deref(),
+            &agent.display_name,
+        )
+    }
+
+    fn from_fields(agent_id: &str, id: &str, preset_id: Option<&str>, name: &str) -> Option<Self> {
+        if agent_id.eq_ignore_ascii_case("claude") {
             return Some(Self::Claude);
         }
-        if let Some(pid) = agent.preset_id.as_deref() {
+        if let Some(pid) = preset_id {
             let p = pid.to_ascii_lowercase();
             if p.contains("antigravity") || p.contains("agy") {
                 return Some(Self::Antigravity);
@@ -1176,7 +1199,7 @@ impl MultiInstanceProvider {
                 return Some(Self::Claude);
             }
         }
-        match crate::ui::icons::detect_agent_brand(&agent.agent_id, Some(&agent.id), &agent.name) {
+        match crate::ui::icons::detect_agent_brand(agent_id, Some(id), name) {
             Some(crate::ui::icons::AgentBrand::Claude) => Some(Self::Claude),
             Some(crate::ui::icons::AgentBrand::Antigravity) => Some(Self::Antigravity),
             Some(crate::ui::icons::AgentBrand::OpenCode) => Some(Self::OpenCode),
@@ -1836,6 +1859,13 @@ pub struct SettingsState {
     pub agent_version_notices: HashMap<String, (bool, String)>,
     pub agent_version_picker_open: bool,
     pub agent_version_target_input: TextEdit,
+    // Per-Agent Usage & Rate Limits state
+    pub agent_usage_checking: bool,
+    pub agent_usage_checking_ids: HashSet<String>,
+    pub agent_usage_checked_hosts: HashSet<String>,
+    pub agent_usage_errors: HashMap<String, String>,
+    pub agent_local_usage_cache: HashMap<(String, String), AgentLocalUsageSummary>,
+    pub composer_quota_banner_dismissed_key: Option<String>,
     // Slice 1: MCP capability plugin state
     pub mcp_scope_filter: McpScopeFilter,
     pub mcp_project_id: Option<String>,
@@ -2407,6 +2437,8 @@ impl SettingsState {
                     resolved_binary_path: Some("/usr/local/bin/claude".into()),
                 }),
                 version_info: Some(claude_sample_version.clone()),
+                usage_limits: Some(sample_agent_usage_limits("claude")),
+                local_usage: Some(sample_agent_local_usage("claude")),
             },
             AgentConfigItem {
                 id: "claude-glm".into(),
@@ -2487,6 +2519,8 @@ impl SettingsState {
                     resolved_binary_path: Some("/usr/local/bin/claude".into()),
                 }),
                 version_info: Some(claude_sample_version),
+                usage_limits: Some(sample_agent_usage_limits("claude-glm")),
+                local_usage: Some(sample_agent_local_usage("claude-glm")),
             },
             AgentConfigItem {
                 id: "codex".into(),
@@ -2556,6 +2590,8 @@ impl SettingsState {
                     ),
                 }),
                 version_info: Some(codex_sample_version),
+                usage_limits: Some(sample_agent_usage_limits("codex")),
+                local_usage: Some(sample_agent_local_usage("codex")),
             },
             AgentConfigItem {
                 id: "antigravity".into(),
@@ -2683,6 +2719,8 @@ impl SettingsState {
                     resolved_binary_path: Some("/usr/local/bin/agy".into()),
                 }),
                 version_info: Some(antigravity_sample_version),
+                usage_limits: Some(sample_agent_usage_limits("antigravity")),
+                local_usage: Some(sample_agent_local_usage("antigravity")),
             },
             AgentConfigItem {
                 id: "opencode".into(),
@@ -2830,6 +2868,8 @@ impl SettingsState {
                     resolved_binary_path: Some("/opt/homebrew/bin/opencode".into()),
                 }),
                 version_info: Some(opencode_sample_version.clone()),
+                usage_limits: Some(sample_agent_usage_limits("opencode")),
+                local_usage: Some(sample_agent_local_usage("opencode")),
             },
             AgentConfigItem {
                 id: "opencode-company".into(),
@@ -2907,6 +2947,8 @@ impl SettingsState {
                     resolved_binary_path: Some("/opt/homebrew/bin/opencode".into()),
                 }),
                 version_info: Some(opencode_sample_version),
+                usage_limits: Some(sample_agent_usage_limits("opencode-company")),
+                local_usage: Some(sample_agent_local_usage("opencode-company")),
             },
         ];
 
@@ -2959,6 +3001,12 @@ impl SettingsState {
             agent_version_notices: HashMap::new(),
             agent_version_picker_open: false,
             agent_version_target_input: TextEdit::new(""),
+            agent_usage_checking: false,
+            agent_usage_checking_ids: HashSet::new(),
+            agent_usage_checked_hosts: HashSet::new(),
+            agent_usage_errors: HashMap::new(),
+            agent_local_usage_cache: HashMap::new(),
+            composer_quota_banner_dismissed_key: None,
             mcp_scope_filter: McpScopeFilter::All,
             mcp_project_id: Some("proj_pigcode".into()),
             mcp_project_menu_open: false,
@@ -4115,6 +4163,12 @@ impl DesktopState {
         settings.agent_version_notices.clear();
         settings.agent_version_picker_open = false;
         settings.agent_version_target_input = TextEdit::new("");
+        settings.agent_usage_checking = false;
+        settings.agent_usage_checking_ids.clear();
+        settings.agent_usage_checked_hosts.clear();
+        settings.agent_usage_errors.clear();
+        settings.agent_local_usage_cache.clear();
+        settings.composer_quota_banner_dismissed_key = None;
         settings.active_host_id = "local".into();
 
         let mut composer = ComposerState::default();
@@ -5190,6 +5244,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             customized: false,
             config_summary: None,
             version_info: None,
+            usage_limits: Some(sample_agent_usage_limits("claude")),
         },
         AgentInstanceOption {
             id: "claude-glm".into(),
@@ -5239,6 +5294,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             customized: true,
             config_summary: None,
             version_info: None,
+            usage_limits: Some(sample_agent_usage_limits("claude-glm")),
         },
         AgentInstanceOption {
             id: "codex".into(),
@@ -5281,6 +5337,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             customized: true,
             config_summary: None,
             version_info: None,
+            usage_limits: Some(sample_agent_usage_limits("codex")),
         },
         AgentInstanceOption {
             id: "antigravity".into(),
@@ -5365,6 +5422,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             customized: false,
             config_summary: None,
             version_info: None,
+            usage_limits: Some(sample_agent_usage_limits("antigravity")),
         },
         AgentInstanceOption {
             id: "opencode".into(),
@@ -5463,6 +5521,7 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             customized: false,
             config_summary: None,
             version_info: None,
+            usage_limits: Some(sample_agent_usage_limits("opencode")),
         },
         AgentInstanceOption {
             id: "opencode-company".into(),
@@ -5512,8 +5571,252 @@ fn sample_composer_agents() -> Vec<AgentInstanceOption> {
             customized: true,
             config_summary: None,
             version_info: None,
+            usage_limits: Some(sample_agent_usage_limits("opencode-company")),
         },
     ]
+}
+
+#[must_use]
+pub(crate) fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64)
+}
+
+fn sample_agent_usage_limits(id: &str) -> AgentUsageLimits {
+    let now = now_unix_ms();
+    match id {
+        "claude" => AgentUsageLimits {
+            checked_at_ms: now,
+            windows: vec![
+                AgentUsageWindow {
+                    id: "five_hour".into(),
+                    kind: AgentUsageWindowKind::Session,
+                    label: "5 小时会话".into(),
+                    used_percent: 96.0,
+                    resets_at_ms: Some(now + (72 * 60 + 30) * 1_000),
+                    window_duration_mins: Some(300),
+                },
+                AgentUsageWindow {
+                    id: "seven_day".into(),
+                    kind: AgentUsageWindowKind::Weekly,
+                    label: "每周限额".into(),
+                    used_percent: 64.0,
+                    resets_at_ms: Some(now + ((3 * 24 + 8) * 60 + 15) * 60_000),
+                    window_duration_mins: Some(10_080),
+                },
+            ],
+            plan: Some("Max".into()),
+            unavailable_reason: None,
+            message: None,
+        },
+        "claude-glm" => AgentUsageLimits {
+            checked_at_ms: now,
+            windows: Vec::new(),
+            plan: None,
+            unavailable_reason: Some(AgentUsageUnavailableReason::Unsupported),
+            message: Some("API Key / 网关模式无订阅配额窗口".into()),
+        },
+        "antigravity" => AgentUsageLimits {
+            checked_at_ms: now,
+            windows: vec![
+                AgentUsageWindow {
+                    id: "gemini-5h".into(),
+                    kind: AgentUsageWindowKind::Session,
+                    label: "Gemini 模型 · 5 小时".into(),
+                    used_percent: 24.0,
+                    resets_at_ms: Some(now + (4 * 60 + 22) * 60_000 + 30_000),
+                    window_duration_mins: Some(300),
+                },
+                AgentUsageWindow {
+                    id: "gemini-weekly".into(),
+                    kind: AgentUsageWindowKind::Weekly,
+                    label: "Gemini 模型 · 每周".into(),
+                    used_percent: 48.0,
+                    resets_at_ms: Some(now + ((4 * 24 + 5) * 60 + 10) * 60_000),
+                    window_duration_mins: Some(10_080),
+                },
+                AgentUsageWindow {
+                    id: "claude-gpt-5h".into(),
+                    kind: AgentUsageWindowKind::Session,
+                    label: "Claude / GPT 模型 · 5 小时".into(),
+                    used_percent: 82.0,
+                    resets_at_ms: Some(now + (2 * 60 + 14) * 60_000 + 30_000),
+                    window_duration_mins: Some(300),
+                },
+                AgentUsageWindow {
+                    id: "claude-gpt-weekly".into(),
+                    kind: AgentUsageWindowKind::Weekly,
+                    label: "Claude / GPT 模型 · 每周".into(),
+                    used_percent: 0.0,
+                    resets_at_ms: None,
+                    window_duration_mins: Some(10_080),
+                },
+            ],
+            plan: Some("Pro".into()),
+            unavailable_reason: None,
+            message: None,
+        },
+        "codex" => AgentUsageLimits {
+            checked_at_ms: now,
+            windows: vec![
+                AgentUsageWindow {
+                    id: "primary".into(),
+                    kind: AgentUsageWindowKind::Session,
+                    label: "5 小时会话".into(),
+                    used_percent: 18.0,
+                    resets_at_ms: Some(now + (3 * 60 + 40) * 60_000),
+                    window_duration_mins: Some(300),
+                },
+                AgentUsageWindow {
+                    id: "secondary".into(),
+                    kind: AgentUsageWindowKind::Weekly,
+                    label: "每周限额".into(),
+                    used_percent: 32.0,
+                    resets_at_ms: Some(now + ((5 * 24 + 2) * 60 + 10) * 60_000),
+                    window_duration_mins: Some(10_080),
+                },
+            ],
+            plan: Some("Plus".into()),
+            unavailable_reason: None,
+            message: None,
+        },
+        _ => AgentUsageLimits {
+            checked_at_ms: now,
+            windows: Vec::new(),
+            plan: None,
+            unavailable_reason: Some(AgentUsageUnavailableReason::Unsupported),
+            message: Some("此 Agent 暂不提供远程订阅配额窗口".into()),
+        },
+    }
+}
+
+fn sample_agent_local_usage(id: &str) -> AgentLocalUsageSummary {
+    match id {
+        "claude" => AgentLocalUsageSummary {
+            today_tokens: 184_200,
+            week_tokens: 1_852_400,
+            total_tokens: 6_420_000,
+            today_input_tokens: 132_000,
+            today_output_tokens: 34_200,
+            today_cached_tokens: 18_000,
+            today_cost_usd: Some(1.42),
+            week_cost_usd: Some(12.85),
+            total_cost_usd: Some(46.30),
+            today_turns: 14,
+            week_turns: 96,
+            by_model: vec![
+                AgentModelUsageSummary {
+                    model_id: "claude-sonnet-4-5".into(),
+                    total_tokens: 3_840_000,
+                    cost_usd: Some(26.40),
+                    turns: 58,
+                },
+                AgentModelUsageSummary {
+                    model_id: "claude-opus-4-1".into(),
+                    total_tokens: 1_960_000,
+                    cost_usd: Some(17.10),
+                    turns: 26,
+                },
+                AgentModelUsageSummary {
+                    model_id: "claude-haiku-3-5".into(),
+                    total_tokens: 620_000,
+                    cost_usd: Some(2.80),
+                    turns: 12,
+                },
+            ],
+        },
+        "claude-glm" => AgentLocalUsageSummary {
+            today_tokens: 42_600,
+            week_tokens: 318_000,
+            total_tokens: 910_000,
+            today_input_tokens: 31_000,
+            today_output_tokens: 11_600,
+            today_cached_tokens: 0,
+            today_cost_usd: None,
+            week_cost_usd: None,
+            total_cost_usd: None,
+            today_turns: 5,
+            week_turns: 32,
+            by_model: vec![AgentModelUsageSummary {
+                model_id: "glm-5".into(),
+                total_tokens: 910_000,
+                cost_usd: None,
+                turns: 32,
+            }],
+        },
+        "antigravity" => AgentLocalUsageSummary {
+            today_tokens: 96_500,
+            week_tokens: 682_000,
+            total_tokens: 2_140_000,
+            today_input_tokens: 71_000,
+            today_output_tokens: 25_500,
+            today_cached_tokens: 12_400,
+            today_cost_usd: None,
+            week_cost_usd: None,
+            total_cost_usd: None,
+            today_turns: 9,
+            week_turns: 54,
+            by_model: vec![
+                AgentModelUsageSummary {
+                    model_id: "gemini-4-neon".into(),
+                    total_tokens: 1_280_000,
+                    cost_usd: None,
+                    turns: 31,
+                },
+                AgentModelUsageSummary {
+                    model_id: "claude-opus-5-5".into(),
+                    total_tokens: 540_000,
+                    cost_usd: None,
+                    turns: 14,
+                },
+                AgentModelUsageSummary {
+                    model_id: "gemini-4-carbon".into(),
+                    total_tokens: 320_000,
+                    cost_usd: None,
+                    turns: 9,
+                },
+            ],
+        },
+        "codex" => AgentLocalUsageSummary {
+            today_tokens: 64_000,
+            week_tokens: 412_000,
+            total_tokens: 1_120_000,
+            today_input_tokens: 46_000,
+            today_output_tokens: 18_000,
+            today_cached_tokens: 9_000,
+            today_cost_usd: None,
+            week_cost_usd: None,
+            total_cost_usd: None,
+            today_turns: 6,
+            week_turns: 38,
+            by_model: vec![AgentModelUsageSummary {
+                model_id: "gpt-5.3-codex".into(),
+                total_tokens: 1_120_000,
+                cost_usd: None,
+                turns: 38,
+            }],
+        },
+        _ => AgentLocalUsageSummary {
+            today_tokens: 28_400,
+            week_tokens: 194_000,
+            total_tokens: 540_000,
+            today_input_tokens: 20_400,
+            today_output_tokens: 8_000,
+            today_cached_tokens: 4_000,
+            today_cost_usd: Some(0.18),
+            week_cost_usd: Some(1.24),
+            total_cost_usd: Some(3.40),
+            today_turns: 4,
+            week_turns: 21,
+            by_model: vec![AgentModelUsageSummary {
+                model_id: "deepseek/deepseek-v4-pro".into(),
+                total_tokens: 540_000,
+                cost_usd: Some(3.40),
+                turns: 21,
+            }],
+        },
+    }
 }
 
 pub const SAMPLE_DIFF_PATCH: &str = "\

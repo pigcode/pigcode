@@ -10,9 +10,9 @@ use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
 use pigcode_protocol::{
-    AgentInstanceOption, AgentModelOption, ApprovalDecision, ApprovalPayload, DeltaKind, ErrorCode,
-    ImageAttachmentRef, NoticeLevel, PermissionMode, PlanStep, QuestionAnswer, QuestionItem, RunId,
-    SkillRef, ThreadId,
+    AgentInstanceOption, AgentModelOption, AgentUsageWindow, ApprovalDecision, ApprovalPayload,
+    DeltaKind, ErrorCode, ImageAttachmentRef, NoticeLevel, PermissionMode, PlanStep,
+    QuestionAnswer, QuestionItem, RunId, SkillRef, ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -616,8 +616,35 @@ pub enum AgentEvent {
         permission_mode: Option<PermissionMode>,
         plan_mode: Option<bool>,
     },
+    /// Live subscription rate-limit utilization window observed during a turn (e.g. Claude
+    /// `rate_limit_event`), forwarded into [`crate::capabilities::AgentUsageManager`].
+    RateLimitObserved {
+        window: AgentUsageWindow,
+        plan: Option<String>,
+    },
     /// Non-visible liveness pulse resetting the run stall timer.
     Activity,
+}
+
+/// Token & cost telemetry captured on completion of a single agent turn.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TurnUsageStats {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cost_usd: Option<f64>,
+    pub model_id: Option<String>,
+}
+
+impl TurnUsageStats {
+    /// Returns `true` when at least one non-zero token counter or cost value was reported.
+    #[must_use]
+    pub fn has_data(&self) -> bool {
+        self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.cached_input_tokens > 0
+            || self.cost_usd.is_some()
+    }
 }
 
 /// Async sink passed to [`AgentAdapter::send`] to receive normalized [`AgentEvent`]s.
@@ -627,7 +654,7 @@ pub trait RunEventSink: Send + Sync {
 }
 
 /// Terminal summary returned by [`AgentAdapter::send`] when a turn completes normally.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnOutcome {
     /// Final native session ID (if created or updated during the turn).
     pub native_session_id: Option<String>,
@@ -638,6 +665,8 @@ pub struct TurnOutcome {
     /// Whether the underlying adapter session should be disposed after this turn
     /// rather than kept alive for immediate reuse.
     pub dispose_after_turn: bool,
+    /// Optional token & cost telemetry reported by the adapter on turn completion.
+    pub usage: Option<TurnUsageStats>,
 }
 
 /// Structured error type returned by [`AgentAdapter`] implementations.
@@ -826,6 +855,7 @@ pub fn build_instance_option(
         supports_plan_mode: adapter.features().plan_mode,
         config_summary: None,
         version_info: None,
+        usage_limits: None,
     }
 }
 

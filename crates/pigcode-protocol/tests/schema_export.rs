@@ -6,15 +6,15 @@ use pigcode_protocol::admin::{
     HostStopResult,
 };
 use pigcode_protocol::methods::{
-    AcpRegistryListResult, AgentConfigureParams, AgentProbeResult, CheckpointDiffParams,
-    CheckpointDiffResult, DESKTOP_ONLY_METHODS, HostStatusResult, MOBILE_ALLOWED_METHODS,
-    PairingStartParams, PairingViewResult, ProjectListParams, ProjectListResult,
-    RESERVED_EXTENSION_NAMESPACES, RelayAcknowledgeParams, RelayAcknowledgeResult,
-    RequestResolvedParams, RunAnswerQuestionParams, RunAnswerQuestionResult, RunInterruptParams,
-    RunInterruptResult, RunRespondApprovalParams, RunRespondApprovalResult, RunStartParams,
-    RunStartResult, SkillListResult, ThreadCreateParams, ThreadDeltaParams,
-    ThreadDraftOptionsResult, ThreadEventsParams, ThreadListParams, ThreadSubscribeParams,
-    ThreadSubscribeResult, ThreadUpdateParams, notifications,
+    AcpRegistryListResult, AgentConfigureParams, AgentProbeResult, AgentUsageCheckParams,
+    AgentUsageCheckResult, CheckpointDiffParams, CheckpointDiffResult, DESKTOP_ONLY_METHODS,
+    HostStatusResult, MOBILE_ALLOWED_METHODS, PairingStartParams, PairingViewResult,
+    ProjectListParams, ProjectListResult, RESERVED_EXTENSION_NAMESPACES, RelayAcknowledgeParams,
+    RelayAcknowledgeResult, RequestResolvedParams, RunAnswerQuestionParams,
+    RunAnswerQuestionResult, RunInterruptParams, RunInterruptResult, RunRespondApprovalParams,
+    RunRespondApprovalResult, RunStartParams, RunStartResult, SkillListResult, ThreadCreateParams,
+    ThreadDeltaParams, ThreadDraftOptionsResult, ThreadEventsParams, ThreadListParams,
+    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams, notifications,
 };
 use pigcode_protocol::schema::{
     DART_SRC_RELATIVE_DIR, PROTOCOL_SCHEMA_ID, PROTOCOL_SCHEMA_RELATIVE_PATH, check_workspace,
@@ -546,6 +546,12 @@ fn protocol_v1_golden_fixture_roundtrips_and_validates_forward_compatibility() {
             }
             "AcpRegistryListResult" => {
                 let _: AcpRegistryListResult = assert_roundtrip(ty, val);
+            }
+            "AgentUsageCheckParams" => {
+                let _: AgentUsageCheckParams = assert_roundtrip(ty, val);
+            }
+            "AgentUsageCheckResult" => {
+                let _: AgentUsageCheckResult = assert_roundtrip(ty, val);
             }
             other => panic!("unhandled methodPayload type `{other}` in golden fixture"),
         }

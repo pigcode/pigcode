@@ -13,14 +13,15 @@ use pigcode_protocol::methods::{
     AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
     AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
     AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentDeleteParams,
-    AgentDeleteResult, AgentProbeParams, AgentProbeResult, AgentVersionCheckParams,
-    AgentVersionCheckResult, AgentVersionUpdateParams, AgentVersionUpdateResult, McpDeleteParams,
-    McpDeleteResult, McpImportParams, McpImportResult, McpListParams, McpListResult,
-    McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult, McpUpsertParams,
-    McpUpsertResult, PairingViewResult, RelayViewResult, SkillDeleteParams, SkillDeleteResult,
-    SkillImportParams, SkillImportResult, SkillListParams, SkillListResult, SkillReadParams,
-    SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
-    ThreadEventsResult, ThreadSubscribeResult, desktop_only, shared,
+    AgentDeleteResult, AgentProbeParams, AgentProbeResult, AgentUsageCheckParams,
+    AgentUsageCheckResult, AgentVersionCheckParams, AgentVersionCheckResult,
+    AgentVersionUpdateParams, AgentVersionUpdateResult, McpDeleteParams, McpDeleteResult,
+    McpImportParams, McpImportResult, McpListParams, McpListResult, McpProbeParams, McpProbeResult,
+    McpToggleParams, McpToggleResult, McpUpsertParams, McpUpsertResult, PairingViewResult,
+    RelayViewResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams, SkillImportResult,
+    SkillListParams, SkillListResult, SkillReadParams, SkillReadResult, SkillToggleParams,
+    SkillToggleResult, SkillUpsertParams, SkillUpsertResult, ThreadEventsResult,
+    ThreadSubscribeResult, desktop_only, shared,
 };
 use pigcode_protocol::{
     AgentInstanceOption, CheckpointSummary, DeviceSummary, HostEvent, HostId, HostSummary,
@@ -34,10 +35,12 @@ use serde_json::Value;
 pub use pigcode_protocol::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
-    AgentInstallMethod, AgentInstanceOrigin, AgentModelOption, AgentVersionInfo,
-    AgentVersionStatus, AttachmentId, CapabilityChangeKind, ImageAttachmentRef, McpDiscoveredFile,
-    McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
-    ModelEffortOption, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
+    AgentInstallMethod, AgentInstanceOrigin, AgentInstanceUsageSnapshot, AgentLocalUsageSummary,
+    AgentModelOption, AgentModelUsageSummary, AgentUsageLimits, AgentUsageUnavailableReason,
+    AgentUsageWindow, AgentUsageWindowKind, AgentVersionInfo, AgentVersionStatus, AttachmentId,
+    CapabilityChangeKind, ImageAttachmentRef, McpDiscoveredFile, McpProbeSummary, McpServerEntry,
+    McpServerScope, McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, SkillDetail,
+    SkillRef, SkillScope, SkillSource, SkillSummary,
 };
 pub use remote::{
     RemoteClientError, RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,
@@ -275,6 +278,13 @@ pub trait CapabilityRpcExt: HostRpcCaller {
         params: &'a AgentVersionUpdateParams,
     ) -> ClientRpcFuture<'a, Result<AgentVersionUpdateResult, Self::Error>> {
         self.call_capability_typed(desktop_only::AGENT_VERSION_UPDATE, params)
+    }
+
+    fn agent_usage_check<'a>(
+        &'a self,
+        params: &'a AgentUsageCheckParams,
+    ) -> ClientRpcFuture<'a, Result<AgentUsageCheckResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::AGENT_USAGE_CHECK, params)
     }
 }
 
@@ -1218,6 +1228,49 @@ mod tests {
                                 "checkedAtMs": 1700000001000i64
                             }
                         }),
+                        desktop_only::AGENT_USAGE_CHECK => json!({
+                            "checkedAtMs": 1700000002000i64,
+                            "usage": {
+                                "claude": {
+                                    "instanceId": "claude",
+                                    "limits": {
+                                        "checkedAtMs": 1700000002000i64,
+                                        "plan": "max",
+                                        "windows": [
+                                            {
+                                                "id": "five_hour",
+                                                "kind": "session",
+                                                "label": "5 小时会话",
+                                                "usedPercent": 21.5,
+                                                "resetsAtMs": 1700018002000i64,
+                                                "windowDurationMins": 300
+                                            }
+                                        ]
+                                    },
+                                    "localUsage": {
+                                        "todayTokens": 12000,
+                                        "weekTokens": 48000,
+                                        "totalTokens": 96000,
+                                        "todayInputTokens": 8000,
+                                        "todayOutputTokens": 2500,
+                                        "todayCachedTokens": 1500,
+                                        "todayCostUsd": 0.35,
+                                        "weekCostUsd": 1.4,
+                                        "totalCostUsd": 2.9,
+                                        "todayTurns": 3,
+                                        "weekTurns": 12,
+                                        "byModel": [
+                                            {
+                                                "modelId": "claude-sonnet-4-5",
+                                                "totalTokens": 96000,
+                                                "costUsd": 2.9,
+                                                "turns": 12
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }),
                         other => panic!("unexpected RPC method: {other}"),
                     };
                     Ok(resp)
@@ -1304,6 +1357,20 @@ mod tests {
         assert_eq!(updated.current_version.as_deref(), Some("2.2.0"));
         assert_eq!(updated.version_info.status, AgentVersionStatus::Current);
 
+        let usage = caller
+            .agent_usage_check(&AgentUsageCheckParams {
+                instance_id: Some("claude".into()),
+                force_refresh: true,
+            })
+            .await
+            .expect("agent_usage_check");
+        assert_eq!(usage.checked_at_ms, 1_700_000_002_000);
+        let snap = &usage.usage["claude"];
+        assert_eq!(snap.limits.plan.as_deref(), Some("max"));
+        assert_eq!(snap.limits.windows.len(), 1);
+        assert_eq!(snap.limits.windows[0].kind, AgentUsageWindowKind::Session);
+        assert_eq!(snap.local_usage.today_tokens, 12_000);
+
         let methods: Vec<String> = caller
             .calls
             .lock()
@@ -1321,6 +1388,7 @@ mod tests {
                 desktop_only::AGENT_AUTH_LOGOUT,
                 desktop_only::AGENT_VERSION_CHECK,
                 desktop_only::AGENT_VERSION_UPDATE,
+                desktop_only::AGENT_USAGE_CHECK,
             ]
         );
     }

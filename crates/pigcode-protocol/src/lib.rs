@@ -45,18 +45,20 @@ pub use admin::{AdminError, AdminErrorCode, AdminRequest, AdminResponse, HostLoc
 pub use domain::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
-    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
-    AgentVersionInfo, AgentVersionStatus, ApprovalDecision, ApprovalPayload, AttachmentId,
-    CapabilityChangeKind, CheckpointId, CheckpointPhase, CheckpointSummary, CommandId,
-    CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole,
-    DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS,
-    McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
-    McpToolSummary, McpTransport, ModelEffortOption, NoticeLevel, PendingRequestKind,
-    PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId, ProjectSummary,
-    QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId, RunId, RunStatus,
-    RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent,
-    ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
-    WorktreeSummary, sanitize_host_paths_for_mobile,
+    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentInstanceUsageSnapshot,
+    AgentLocalUsageSummary, AgentModelOption, AgentModelUsageSummary, AgentUsageLimits,
+    AgentUsageUnavailableReason, AgentUsageWindow, AgentUsageWindowKind, AgentVersionInfo,
+    AgentVersionStatus, ApprovalDecision, ApprovalPayload, AttachmentId, CapabilityChangeKind,
+    CheckpointId, CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt,
+    DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary,
+    HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile,
+    McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
+    ModelEffortOption, NoticeLevel, PendingRequestKind, PendingRequestView, PermissionMode,
+    PlanStep, PlanStepStatus, ProjectId, ProjectSummary, QuestionAnswer, QuestionItem,
+    QuestionOption, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
+    SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent, ThreadEventPayload, ThreadId,
+    ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
+    sanitize_host_paths_for_mobile,
 };
 pub use framing::{FrameReassembler, FramingError, encode_frames, encode_frames_for_role};
 pub use methods::{authorize_method, is_method_allowed};
@@ -445,6 +447,7 @@ mod tests {
             methods::desktop_only::AGENT_AUTH_LOGOUT,
             methods::desktop_only::AGENT_VERSION_CHECK,
             methods::desktop_only::AGENT_VERSION_UPDATE,
+            methods::desktop_only::AGENT_USAGE_CHECK,
         ] {
             assert_eq!(authorize_method(DeviceRole::Desktop, method), Ok(()));
             assert_eq!(
@@ -1021,12 +1024,28 @@ mod tests {
                 checked_at_ms: Some(1_700_000_000_000),
                 message: None,
             }),
+            usage_limits: Some(AgentUsageLimits {
+                checked_at_ms: 1_700_000_000_000,
+                windows: vec![AgentUsageWindow {
+                    id: "five_hour".to_owned(),
+                    kind: AgentUsageWindowKind::Session,
+                    label: "5 小时会话".to_owned(),
+                    used_percent: 21.5,
+                    resets_at_ms: Some(1_700_018_000_000),
+                    window_duration_mins: Some(300),
+                }],
+                plan: Some("max".to_owned()),
+                unavailable_reason: None,
+                message: None,
+            }),
         };
 
         let desktop_json = serde_json::to_string(&opt.for_role(DeviceRole::Desktop))
             .expect("serialize desktop AgentInstanceOption");
         assert!(desktop_json.contains("\"configSummary\""));
         assert!(desktop_json.contains("\"versionInfo\""));
+        assert!(desktop_json.contains("\"usageLimits\""));
+        assert!(desktop_json.contains("\"usedPercent\":21.5"));
         assert!(desktop_json.contains("\"installMethod\":\"npm-global\""));
         assert!(desktop_json.contains("\"status\":\"update-available\""));
         assert!(desktop_json.contains("\"secretEnvKeys\":[\"OPENAI_API_KEY\"]"));
@@ -1045,6 +1064,7 @@ mod tests {
         let mobile_opt = opt.for_role(DeviceRole::Mobile);
         assert!(mobile_opt.config_summary.is_none());
         assert!(mobile_opt.version_info.is_none());
+        assert!(mobile_opt.usage_limits.is_none());
         let mobile_status = mobile_opt
             .status_message
             .as_deref()
@@ -1058,6 +1078,7 @@ mod tests {
         let mobile_json = serde_json::to_string(&mobile_opt).expect("serialize mobile option");
         assert!(!mobile_json.contains("configSummary"));
         assert!(!mobile_json.contains("versionInfo"));
+        assert!(!mobile_json.contains("usageLimits"));
         assert!(!mobile_json.contains("/usr/local/bin/my-acp"));
         assert!(!mobile_json.contains("OPENAI_API_KEY"));
 

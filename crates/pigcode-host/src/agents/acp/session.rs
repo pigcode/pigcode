@@ -1598,11 +1598,14 @@ impl AcpSession {
                                     reason: "run interrupted".to_owned(),
                                 });
                             }
+                            let usage = super::turn::extract_usage_from_acp_value(&result_val)
+                                .or_else(|| normalizer.take_usage());
                             return Ok(TurnOutcome {
                                 native_session_id: Some(self.native_session_id.clone()),
                                 final_text,
                                 stop_reason,
                                 dispose_after_turn: false,
+                                usage,
                             });
                         }
                         Err(err) => {

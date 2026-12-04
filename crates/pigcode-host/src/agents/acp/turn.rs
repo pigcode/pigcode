@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::debug;
 
-use crate::agents::adapter::{AgentEvent, AgentSlashCommand};
+use crate::agents::adapter::{AgentEvent, AgentSlashCommand, TurnUsageStats};
 use crate::agents::approval::is_auto_approved_tool;
 
 /// Single selectable option within an ACP [`AcpConfigOption`].
@@ -100,6 +100,7 @@ pub struct TurnNormalizer {
     reasoning_parent_tool_use_id: Option<String>,
     tools: HashMap<String, TrackedTool>,
     generated_tool_seq: u64,
+    latest_usage: Option<TurnUsageStats>,
 }
 
 impl TurnNormalizer {
@@ -180,7 +181,13 @@ impl TurnNormalizer {
                 }
                 out.events.push(AgentEvent::Activity);
             }
-            "user_message_chunk" | "session_info_update" | "usage_update" => {
+            "usage_update" => {
+                if let Some(stats) = extract_usage_from_acp_value(update) {
+                    self.latest_usage = Some(stats);
+                }
+                out.events.push(AgentEvent::Activity);
+            }
+            "user_message_chunk" | "session_info_update" => {
                 out.events.push(AgentEvent::Activity);
             }
             other => {
@@ -193,6 +200,11 @@ impl TurnNormalizer {
         }
 
         out
+    }
+
+    /// Consumes the latest turn usage telemetry observed from ACP `usage_update` notifications.
+    pub fn take_usage(&mut self) -> Option<TurnUsageStats> {
+        self.latest_usage.take()
     }
 
     /// Flushes any buffered reasoning or assistant message segments at the end of a turn and
@@ -208,7 +220,97 @@ impl TurnNormalizer {
         };
         (events, final_text)
     }
+}
 
+/// Extracts token/cost telemetry from an ACP `session/prompt` result or `usage_update` payload.
+#[must_use]
+pub fn extract_usage_from_acp_value(val: &Value) -> Option<TurnUsageStats> {
+    let usage_obj = val
+        .get("usage")
+        .and_then(Value::as_object)
+        .or_else(|| val.as_object())?;
+
+    let read_u64 = |keys: &[&str]| -> u64 {
+        keys.iter()
+            .find_map(|k| usage_obj.get(*k).and_then(Value::as_u64))
+            .unwrap_or(0)
+    };
+
+    let mut input_tokens = read_u64(&[
+        "inputTokens",
+        "input_tokens",
+        "promptTokens",
+        "prompt_tokens",
+    ]);
+    let output_tokens = read_u64(&[
+        "outputTokens",
+        "output_tokens",
+        "completionTokens",
+        "completion_tokens",
+    ]);
+    let cached_read = read_u64(&[
+        "cachedReadTokens",
+        "cached_read_tokens",
+        "cachedInputTokens",
+        "cached_input_tokens",
+        "cacheReadInputTokens",
+        "cache_read_input_tokens",
+    ]);
+    let cached_write = read_u64(&[
+        "cachedWriteTokens",
+        "cached_write_tokens",
+        "cacheCreationInputTokens",
+        "cache_creation_input_tokens",
+    ]);
+    let cached_input_tokens = cached_read.saturating_add(cached_write);
+
+    // Some ACP agents report only `totalTokens` / `used` without input/output breakdown.
+    if input_tokens == 0 && output_tokens == 0 && cached_input_tokens == 0 {
+        input_tokens = read_u64(&["totalTokens", "total_tokens", "used"]);
+    }
+
+    let cost_usd = usage_obj
+        .get("cost")
+        .or_else(|| val.get("cost"))
+        .and_then(|c| {
+            c.as_f64().or_else(|| {
+                c.as_object().and_then(|o| {
+                    o.get("amount")
+                        .or_else(|| o.get("usd"))
+                        .and_then(Value::as_f64)
+                })
+            })
+        })
+        .or_else(|| {
+            usage_obj
+                .get("costUsd")
+                .or_else(|| usage_obj.get("cost_usd"))
+                .or_else(|| usage_obj.get("totalCostUsd"))
+                .or_else(|| usage_obj.get("total_cost_usd"))
+                .and_then(Value::as_f64)
+        })
+        .filter(|c| c.is_finite() && *c >= 0.0);
+
+    let model_id = usage_obj
+        .get("modelId")
+        .or_else(|| usage_obj.get("model_id"))
+        .or_else(|| usage_obj.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let stats = TurnUsageStats {
+        input_tokens,
+        output_tokens,
+        cached_input_tokens,
+        cost_usd,
+        model_id,
+    };
+    stats.has_data().then_some(stats)
+}
+
+impl TurnNormalizer {
     fn handle_agent_message_chunk(
         &mut self,
         update: &Value,

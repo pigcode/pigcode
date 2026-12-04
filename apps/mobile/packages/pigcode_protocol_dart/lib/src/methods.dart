@@ -765,6 +765,82 @@ final class AgentProbeResult {
   String toString() => 'AgentProbeResult(instanceId: $instanceId, probe: $probe)';
 }
 
+final class AgentUsageCheckParams {
+  const AgentUsageCheckParams({
+    this.forceRefresh = false,
+    this.instanceId,
+  });
+
+  factory AgentUsageCheckParams.fromJson(Map<String, Object?> json) {
+    return AgentUsageCheckParams(
+      forceRefresh: readOptionalJsonBool(json, 'forceRefresh') ?? false,
+      instanceId: readOptionalJsonString(json, 'instanceId'),
+    );
+  }
+
+  final bool forceRefresh;
+  final String? instanceId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'forceRefresh': forceRefresh,
+        if (instanceId != null) 'instanceId': instanceId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentUsageCheckParams &&
+          forceRefresh == other.forceRefresh &&
+          instanceId == other.instanceId);
+
+  @override
+  int get hashCode => Object.hash(
+        forceRefresh.hashCode,
+        instanceId.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentUsageCheckParams(forceRefresh: $forceRefresh, instanceId: $instanceId)';
+}
+
+final class AgentUsageCheckResult {
+  const AgentUsageCheckResult({
+    required this.checkedAtMs,
+    required this.usage,
+  });
+
+  factory AgentUsageCheckResult.fromJson(Map<String, Object?> json) {
+    return AgentUsageCheckResult(
+      checkedAtMs: readJsonInt(json, 'checkedAtMs'),
+      usage: readRequiredJsonAny(json, 'usage'),
+    );
+  }
+
+  final int checkedAtMs;
+  final Object? usage;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'checkedAtMs': checkedAtMs,
+        'usage': usage,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentUsageCheckResult &&
+          checkedAtMs == other.checkedAtMs &&
+          jsonDeepEquals(usage, other.usage));
+
+  @override
+  int get hashCode => Object.hash(
+        checkedAtMs.hashCode,
+        jsonDeepHash(usage),
+      );
+
+  @override
+  String toString() => 'AgentUsageCheckResult(checkedAtMs: $checkedAtMs, usage: $usage)';
+}
+
 final class AgentVersionCheckParams {
   const AgentVersionCheckParams({
     this.forceRefresh = false,

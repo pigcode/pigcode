@@ -737,6 +737,105 @@ pub struct AgentVersionInfo {
     pub message: Option<String>,
 }
 
+/// Time-window category for an Agent subscription / rate-limit usage bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentUsageWindowKind {
+    Session,
+    Weekly,
+    Monthly,
+    Other,
+}
+
+/// Reason why subscription rate-limit windows are unavailable for an Agent instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentUsageUnavailableReason {
+    Unsupported,
+    Unauthenticated,
+    ProbeFailed,
+}
+
+/// A single rate-limit / quota utilization window returned by an Agent CLI or provider API.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsageWindow {
+    pub id: String,
+    pub kind: AgentUsageWindowKind,
+    pub label: String,
+    /// Utilization percentage in `0.0..=100.0` (rounded to 1 decimal place).
+    pub used_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_duration_mins: Option<u32>,
+}
+
+/// Subscription quota & rate-limit windows probed for a single Agent instance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsageLimits {
+    pub checked_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<AgentUsageWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<AgentUsageUnavailableReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Per-model token & cost rollup inside [`AgentLocalUsageSummary`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModelUsageSummary {
+    pub model_id: String,
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    pub turns: u64,
+}
+
+/// Local token/turn/cost usage aggregated from Host SQLite `run_usage` (and Claude JSONL logs).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLocalUsageSummary {
+    #[serde(default)]
+    pub today_tokens: u64,
+    #[serde(default)]
+    pub week_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub today_input_tokens: u64,
+    #[serde(default)]
+    pub today_output_tokens: u64,
+    #[serde(default)]
+    pub today_cached_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub today_turns: u64,
+    #[serde(default)]
+    pub week_turns: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_model: Vec<AgentModelUsageSummary>,
+}
+
+/// Combined remote quota limits and local token/cost telemetry for a single Agent instance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInstanceUsageSnapshot {
+    pub instance_id: String,
+    pub limits: AgentUsageLimits,
+    pub local_usage: AgentLocalUsageSummary,
+}
+
 /// Desktop-only sanitized Agent launch configuration summary returned on [`AgentInstanceOption`]
 /// (never includes plaintext secrets; omitted for [`DeviceRole::Mobile`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -777,7 +876,7 @@ pub struct AgentConfigSummary {
 }
 
 /// Configured agent instance offered in thread draft options and agent management.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInstanceOption {
     pub id: String,
@@ -828,18 +927,22 @@ pub struct AgentInstanceOption {
     /// Desktop-only version control and install-method metadata (never populated for Mobile role).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_info: Option<AgentVersionInfo>,
+    /// Desktop-only cached subscription quota & rate-limit windows (never populated for Mobile role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limits: Option<AgentUsageLimits>,
 }
 
 impl AgentInstanceOption {
     /// Projects this agent instance option for `role`, stripping host filesystem paths and
-    /// environment metadata (`config_summary`, `version_info`) and sanitizing host paths inside
-    /// `status_message` for [`DeviceRole::Mobile`].
+    /// environment metadata (`config_summary`, `version_info`, `usage_limits`) and sanitizing
+    /// host paths inside `status_message` for [`DeviceRole::Mobile`].
     #[must_use]
     pub fn for_role(&self, role: DeviceRole) -> Self {
         let mut cloned = self.clone();
         if role == DeviceRole::Mobile {
             cloned.config_summary = None;
             cloned.version_info = None;
+            cloned.usage_limits = None;
             cloned.status_message = cloned
                 .status_message
                 .as_deref()

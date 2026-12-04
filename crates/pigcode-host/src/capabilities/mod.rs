@@ -3,6 +3,7 @@
 //! managers.
 
 pub mod acp_registry;
+pub mod agent_usage;
 pub mod agent_versions;
 pub mod instance_auth;
 pub mod mcp;
@@ -41,6 +42,13 @@ use crate::transport::ensure_rustls_ring_provider;
 pub use acp_registry::{
     AcpRegistryError, AcpRegistryManager, InstalledRegistryAgent, InstalledRegistryInfo,
     extract_installed_registry_info,
+};
+pub use agent_usage::{
+    ANTIGRAVITY_USAGE_TIMEOUT, AgentUsageConfig, AgentUsageManager, AgentUsageProbeTarget,
+    CLAUDE_JSONL_CACHE_TTL, CLAUDE_USAGE_TIMEOUT, CODEX_USAGE_TIMEOUT, DEFAULT_USAGE_CACHE_TTL,
+    MAX_CLAUDE_JSONL_FILES, MAX_CLAUDE_JSONL_TOTAL_BYTES, merge_local_usage_max,
+    parse_antigravity_usage_json, parse_claude_get_usage_response,
+    parse_codex_rate_limits_response, scan_claude_jsonl_usage,
 };
 pub use agent_versions::{
     AgentInstallDetectInput, AgentVersionEndpoints, AgentVersionError, AgentVersionManager,

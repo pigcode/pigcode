@@ -181,6 +181,59 @@ enum AgentInstanceOrigin {
   String toJson() => wireValue;
 }
 
+/// Reason why subscription rate-limit windows are unavailable for an Agent instance.
+enum AgentUsageUnavailableReason {
+  unsupported('unsupported'),
+  unauthenticated('unauthenticated'),
+  probeFailed('probe-failed'),
+  unknown('unknown');
+
+  const AgentUsageUnavailableReason(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static AgentUsageUnavailableReason fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
+/// Time-window category for an Agent subscription / rate-limit usage bucket.
+enum AgentUsageWindowKind {
+  session('session'),
+  weekly('weekly'),
+  monthly('monthly'),
+  other('other'),
+  unknown('unknown');
+
+  const AgentUsageWindowKind(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static AgentUsageWindowKind fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Comparison status between an Agent's local binary version and upstream latest version.
 enum AgentVersionStatus {
   current('current'),
@@ -1062,6 +1115,7 @@ final class AgentInstanceOption {
     this.statusMessage,
     this.supportedPermissionModes = const <PermissionMode>[],
     this.supportsPlanMode = false,
+    this.usageLimits,
     this.version,
     this.versionInfo,
   });
@@ -1091,6 +1145,7 @@ final class AgentInstanceOption {
       statusMessage: readOptionalJsonString(json, 'statusMessage'),
       supportedPermissionModes: readOptionalJsonList<PermissionMode>(json, 'supportedPermissionModes', PermissionMode.fromJson) ?? const <PermissionMode>[],
       supportsPlanMode: readOptionalJsonBool(json, 'supportsPlanMode') ?? false,
+      usageLimits: readOptionalJsonModel(json, 'usageLimits', AgentUsageLimits.fromJson),
       version: readOptionalJsonString(json, 'version'),
       versionInfo: readOptionalJsonModel(json, 'versionInfo', AgentVersionInfo.fromJson),
     );
@@ -1119,6 +1174,7 @@ final class AgentInstanceOption {
   final String? statusMessage;
   final List<PermissionMode> supportedPermissionModes;
   final bool supportsPlanMode;
+  final AgentUsageLimits? usageLimits;
   final String? version;
   final AgentVersionInfo? versionInfo;
 
@@ -1146,6 +1202,7 @@ final class AgentInstanceOption {
         if (statusMessage != null) 'statusMessage': statusMessage,
         'supportedPermissionModes': supportedPermissionModes.map((item) => item.toJson()).toList(),
         'supportsPlanMode': supportsPlanMode,
+        if (usageLimits case final value?) 'usageLimits': value.toJson(),
         if (version != null) 'version': version,
         if (versionInfo case final value?) 'versionInfo': value.toJson(),
       };
@@ -1177,6 +1234,7 @@ final class AgentInstanceOption {
           statusMessage == other.statusMessage &&
           jsonDeepEquals(supportedPermissionModes, other.supportedPermissionModes) &&
           supportsPlanMode == other.supportsPlanMode &&
+          usageLimits == other.usageLimits &&
           version == other.version &&
           versionInfo == other.versionInfo);
 
@@ -1205,12 +1263,157 @@ final class AgentInstanceOption {
         statusMessage.hashCode,
         jsonDeepHash(supportedPermissionModes),
         supportsPlanMode.hashCode,
+        usageLimits.hashCode,
         version.hashCode,
         versionInfo.hashCode,
       ]);
 
   @override
-  String toString() => 'AgentInstanceOption(accentColor: $accentColor, agentId: $agentId, authState: $authState, authSummary: $authSummary, available: $available, canSignIn: $canSignIn, canSignOut: $canSignOut, configSummary: $configSummary, customModels: $customModels, customized: $customized, defaultModelId: $defaultModelId, displayName: $displayName, enabled: $enabled, hiddenModels: $hiddenModels, id: $id, models: $models, origin: $origin, presetId: $presetId, registryId: $registryId, registryVersion: $registryVersion, statusMessage: $statusMessage, supportedPermissionModes: $supportedPermissionModes, supportsPlanMode: $supportsPlanMode, version: $version, versionInfo: $versionInfo)';
+  String toString() => 'AgentInstanceOption(accentColor: $accentColor, agentId: $agentId, authState: $authState, authSummary: $authSummary, available: $available, canSignIn: $canSignIn, canSignOut: $canSignOut, configSummary: $configSummary, customModels: $customModels, customized: $customized, defaultModelId: $defaultModelId, displayName: $displayName, enabled: $enabled, hiddenModels: $hiddenModels, id: $id, models: $models, origin: $origin, presetId: $presetId, registryId: $registryId, registryVersion: $registryVersion, statusMessage: $statusMessage, supportedPermissionModes: $supportedPermissionModes, supportsPlanMode: $supportsPlanMode, usageLimits: $usageLimits, version: $version, versionInfo: $versionInfo)';
+}
+
+/// Combined remote quota limits and local token/cost telemetry for a single Agent instance.
+final class AgentInstanceUsageSnapshot {
+  const AgentInstanceUsageSnapshot({
+    required this.instanceId,
+    required this.limits,
+    required this.localUsage,
+  });
+
+  factory AgentInstanceUsageSnapshot.fromJson(Map<String, Object?> json) {
+    return AgentInstanceUsageSnapshot(
+      instanceId: readJsonString(json, 'instanceId'),
+      limits: AgentUsageLimits.fromJson(readJsonObject(json, 'limits')),
+      localUsage: AgentLocalUsageSummary.fromJson(readJsonObject(json, 'localUsage')),
+    );
+  }
+
+  final String instanceId;
+  final AgentUsageLimits limits;
+  final AgentLocalUsageSummary localUsage;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'instanceId': instanceId,
+        'limits': limits.toJson(),
+        'localUsage': localUsage.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentInstanceUsageSnapshot &&
+          instanceId == other.instanceId &&
+          limits == other.limits &&
+          localUsage == other.localUsage);
+
+  @override
+  int get hashCode => Object.hash(
+        instanceId.hashCode,
+        limits.hashCode,
+        localUsage.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentInstanceUsageSnapshot(instanceId: $instanceId, limits: $limits, localUsage: $localUsage)';
+}
+
+/// Local token/turn/cost usage aggregated from Host SQLite `run_usage` (and Claude JSONL logs).
+final class AgentLocalUsageSummary {
+  const AgentLocalUsageSummary({
+    this.byModel = const <AgentModelUsageSummary>[],
+    required this.todayCachedTokens,
+    this.todayCostUsd,
+    required this.todayInputTokens,
+    required this.todayOutputTokens,
+    required this.todayTokens,
+    required this.todayTurns,
+    this.totalCostUsd,
+    required this.totalTokens,
+    this.weekCostUsd,
+    required this.weekTokens,
+    required this.weekTurns,
+  });
+
+  factory AgentLocalUsageSummary.fromJson(Map<String, Object?> json) {
+    return AgentLocalUsageSummary(
+      byModel: readOptionalJsonList<AgentModelUsageSummary>(json, 'byModel', (item) => AgentModelUsageSummary.fromJson(coerceJsonObject(item, 'byModel'))) ?? const <AgentModelUsageSummary>[],
+      todayCachedTokens: readJsonInt(json, 'todayCachedTokens'),
+      todayCostUsd: readOptionalJsonDouble(json, 'todayCostUsd'),
+      todayInputTokens: readJsonInt(json, 'todayInputTokens'),
+      todayOutputTokens: readJsonInt(json, 'todayOutputTokens'),
+      todayTokens: readJsonInt(json, 'todayTokens'),
+      todayTurns: readJsonInt(json, 'todayTurns'),
+      totalCostUsd: readOptionalJsonDouble(json, 'totalCostUsd'),
+      totalTokens: readJsonInt(json, 'totalTokens'),
+      weekCostUsd: readOptionalJsonDouble(json, 'weekCostUsd'),
+      weekTokens: readJsonInt(json, 'weekTokens'),
+      weekTurns: readJsonInt(json, 'weekTurns'),
+    );
+  }
+
+  final List<AgentModelUsageSummary> byModel;
+  final int todayCachedTokens;
+  final double? todayCostUsd;
+  final int todayInputTokens;
+  final int todayOutputTokens;
+  final int todayTokens;
+  final int todayTurns;
+  final double? totalCostUsd;
+  final int totalTokens;
+  final double? weekCostUsd;
+  final int weekTokens;
+  final int weekTurns;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (byModel.isNotEmpty) 'byModel': byModel.map((item) => item.toJson()).toList(),
+        'todayCachedTokens': todayCachedTokens,
+        if (todayCostUsd != null) 'todayCostUsd': todayCostUsd,
+        'todayInputTokens': todayInputTokens,
+        'todayOutputTokens': todayOutputTokens,
+        'todayTokens': todayTokens,
+        'todayTurns': todayTurns,
+        if (totalCostUsd != null) 'totalCostUsd': totalCostUsd,
+        'totalTokens': totalTokens,
+        if (weekCostUsd != null) 'weekCostUsd': weekCostUsd,
+        'weekTokens': weekTokens,
+        'weekTurns': weekTurns,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentLocalUsageSummary &&
+          jsonDeepEquals(byModel, other.byModel) &&
+          todayCachedTokens == other.todayCachedTokens &&
+          todayCostUsd == other.todayCostUsd &&
+          todayInputTokens == other.todayInputTokens &&
+          todayOutputTokens == other.todayOutputTokens &&
+          todayTokens == other.todayTokens &&
+          todayTurns == other.todayTurns &&
+          totalCostUsd == other.totalCostUsd &&
+          totalTokens == other.totalTokens &&
+          weekCostUsd == other.weekCostUsd &&
+          weekTokens == other.weekTokens &&
+          weekTurns == other.weekTurns);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(byModel),
+        todayCachedTokens.hashCode,
+        todayCostUsd.hashCode,
+        todayInputTokens.hashCode,
+        todayOutputTokens.hashCode,
+        todayTokens.hashCode,
+        todayTurns.hashCode,
+        totalCostUsd.hashCode,
+        totalTokens.hashCode,
+        weekCostUsd.hashCode,
+        weekTokens.hashCode,
+        weekTurns.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentLocalUsageSummary(byModel: $byModel, todayCachedTokens: $todayCachedTokens, todayCostUsd: $todayCostUsd, todayInputTokens: $todayInputTokens, todayOutputTokens: $todayOutputTokens, todayTokens: $todayTokens, todayTurns: $todayTurns, totalCostUsd: $totalCostUsd, totalTokens: $totalTokens, weekCostUsd: $weekCostUsd, weekTokens: $weekTokens, weekTurns: $weekTurns)';
 }
 
 /// Model option offered by a configured agent instance.
@@ -1268,6 +1471,177 @@ final class AgentModelOption {
 
   @override
   String toString() => 'AgentModelOption(contextWindow: $contextWindow, defaultEffort: $defaultEffort, displayName: $displayName, efforts: $efforts, id: $id)';
+}
+
+/// Per-model token & cost rollup inside `AgentLocalUsageSummary`.
+final class AgentModelUsageSummary {
+  const AgentModelUsageSummary({
+    this.costUsd,
+    required this.modelId,
+    required this.totalTokens,
+    required this.turns,
+  });
+
+  factory AgentModelUsageSummary.fromJson(Map<String, Object?> json) {
+    return AgentModelUsageSummary(
+      costUsd: readOptionalJsonDouble(json, 'costUsd'),
+      modelId: readJsonString(json, 'modelId'),
+      totalTokens: readJsonInt(json, 'totalTokens'),
+      turns: readJsonInt(json, 'turns'),
+    );
+  }
+
+  final double? costUsd;
+  final String modelId;
+  final int totalTokens;
+  final int turns;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (costUsd != null) 'costUsd': costUsd,
+        'modelId': modelId,
+        'totalTokens': totalTokens,
+        'turns': turns,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentModelUsageSummary &&
+          costUsd == other.costUsd &&
+          modelId == other.modelId &&
+          totalTokens == other.totalTokens &&
+          turns == other.turns);
+
+  @override
+  int get hashCode => Object.hash(
+        costUsd.hashCode,
+        modelId.hashCode,
+        totalTokens.hashCode,
+        turns.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentModelUsageSummary(costUsd: $costUsd, modelId: $modelId, totalTokens: $totalTokens, turns: $turns)';
+}
+
+/// Subscription quota & rate-limit windows probed for a single Agent instance.
+final class AgentUsageLimits {
+  const AgentUsageLimits({
+    required this.checkedAtMs,
+    this.message,
+    this.plan,
+    this.unavailableReason,
+    this.windows = const <AgentUsageWindow>[],
+  });
+
+  factory AgentUsageLimits.fromJson(Map<String, Object?> json) {
+    return AgentUsageLimits(
+      checkedAtMs: readJsonInt(json, 'checkedAtMs'),
+      message: readOptionalJsonString(json, 'message'),
+      plan: readOptionalJsonString(json, 'plan'),
+      unavailableReason: readOptionalJsonEnum(json, 'unavailableReason', AgentUsageUnavailableReason.fromJson),
+      windows: readOptionalJsonList<AgentUsageWindow>(json, 'windows', (item) => AgentUsageWindow.fromJson(coerceJsonObject(item, 'windows'))) ?? const <AgentUsageWindow>[],
+    );
+  }
+
+  final int checkedAtMs;
+  final String? message;
+  final String? plan;
+  final AgentUsageUnavailableReason? unavailableReason;
+  final List<AgentUsageWindow> windows;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'checkedAtMs': checkedAtMs,
+        if (message != null) 'message': message,
+        if (plan != null) 'plan': plan,
+        if (unavailableReason case final value?) 'unavailableReason': value.toJson(),
+        if (windows.isNotEmpty) 'windows': windows.map((item) => item.toJson()).toList(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentUsageLimits &&
+          checkedAtMs == other.checkedAtMs &&
+          message == other.message &&
+          plan == other.plan &&
+          unavailableReason == other.unavailableReason &&
+          jsonDeepEquals(windows, other.windows));
+
+  @override
+  int get hashCode => Object.hash(
+        checkedAtMs.hashCode,
+        message.hashCode,
+        plan.hashCode,
+        unavailableReason.hashCode,
+        jsonDeepHash(windows),
+      );
+
+  @override
+  String toString() => 'AgentUsageLimits(checkedAtMs: $checkedAtMs, message: $message, plan: $plan, unavailableReason: $unavailableReason, windows: $windows)';
+}
+
+/// A single rate-limit / quota utilization window returned by an Agent CLI or provider API.
+final class AgentUsageWindow {
+  const AgentUsageWindow({
+    required this.id,
+    required this.kind,
+    required this.label,
+    this.resetsAtMs,
+    required this.usedPercent,
+    this.windowDurationMins,
+  });
+
+  factory AgentUsageWindow.fromJson(Map<String, Object?> json) {
+    return AgentUsageWindow(
+      id: readJsonString(json, 'id'),
+      kind: AgentUsageWindowKind.fromJson(readJsonString(json, 'kind')),
+      label: readJsonString(json, 'label'),
+      resetsAtMs: readOptionalJsonInt(json, 'resetsAtMs'),
+      usedPercent: readJsonDouble(json, 'usedPercent'),
+      windowDurationMins: readOptionalJsonInt(json, 'windowDurationMins'),
+    );
+  }
+
+  final String id;
+  final AgentUsageWindowKind kind;
+  final String label;
+  final int? resetsAtMs;
+  final double usedPercent;
+  final int? windowDurationMins;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'id': id,
+        'kind': kind.toJson(),
+        'label': label,
+        if (resetsAtMs != null) 'resetsAtMs': resetsAtMs,
+        'usedPercent': usedPercent,
+        if (windowDurationMins != null) 'windowDurationMins': windowDurationMins,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentUsageWindow &&
+          id == other.id &&
+          kind == other.kind &&
+          label == other.label &&
+          resetsAtMs == other.resetsAtMs &&
+          usedPercent == other.usedPercent &&
+          windowDurationMins == other.windowDurationMins);
+
+  @override
+  int get hashCode => Object.hash(
+        id.hashCode,
+        kind.hashCode,
+        label.hashCode,
+        resetsAtMs.hashCode,
+        usedPercent.hashCode,
+        windowDurationMins.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentUsageWindow(id: $id, kind: $kind, label: $label, resetsAtMs: $resetsAtMs, usedPercent: $usedPercent, windowDurationMins: $windowDurationMins)';
 }
 
 /// Desktop-only version control, install-method, and upgrade capability metadata attached to an

@@ -119,6 +119,7 @@ async fn schema_v1_pragmas_tables_indexes_permissions_and_reopen() {
         "command_receipts",
         "pending_requests",
         "projects",
+        "run_usage",
         "runs",
         "thread_events",
         "thread_handoffs",

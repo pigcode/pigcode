@@ -20,18 +20,19 @@ use crate::admin::{
 use crate::domain::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
-    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
-    AgentVersionInfo, AgentVersionStatus, ApprovalDecision, ApprovalPayload, AttachmentId,
-    CapabilityChangeKind, CheckpointId, CheckpointPhase, CheckpointSummary, CommandId,
-    CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole,
-    DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS,
-    McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
-    McpToolSummary, McpTransport, ModelEffortOption, NoticeLevel, PendingRequestKind,
-    PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId, ProjectSummary,
-    QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId, RunId, RunStatus,
-    RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent,
-    ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
-    WorktreeSummary,
+    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentInstanceUsageSnapshot,
+    AgentLocalUsageSummary, AgentModelOption, AgentModelUsageSummary, AgentUsageLimits,
+    AgentUsageUnavailableReason, AgentUsageWindow, AgentUsageWindowKind, AgentVersionInfo,
+    AgentVersionStatus, ApprovalDecision, ApprovalPayload, AttachmentId, CapabilityChangeKind,
+    CheckpointId, CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt,
+    DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary,
+    HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile,
+    McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
+    ModelEffortOption, NoticeLevel, PendingRequestKind, PendingRequestView, PermissionMode,
+    PlanStep, PlanStepStatus, ProjectId, ProjectSummary, QuestionAnswer, QuestionItem,
+    QuestionOption, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
+    SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent, ThreadEventPayload, ThreadId,
+    ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
 };
 use crate::framing::FRAGMENT_MARKER;
 use crate::methods::{
@@ -40,15 +41,16 @@ use crate::methods::{
     AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
     AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentConfigureParams,
     AgentConfigureResult, AgentDeleteParams, AgentDeleteResult, AgentListResult, AgentProbeParams,
-    AgentProbeResult, AgentVersionCheckParams, AgentVersionCheckResult, AgentVersionUpdateParams,
-    AgentVersionUpdateResult, AttachmentReadParams, AttachmentReadResult, AttachmentUploadParams,
-    AttachmentUploadResult, CapabilitiesChangedParams, CheckpointCreateParams,
-    CheckpointCreateResult, CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams,
-    CheckpointListResult, CheckpointRestoreParams, CheckpointRestoreResult, CommandReceiptParams,
-    CommandReceiptResult, DESKTOP_ONLY_METHODS, DevicesListResult, DevicesRevokeParams,
-    DevicesRevokeResult, HostSetNameParams, HostSetNameResult, HostStatusResult,
-    MOBILE_ALLOWED_METHODS, McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult,
-    McpListParams, McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
+    AgentProbeResult, AgentUsageCheckParams, AgentUsageCheckResult, AgentVersionCheckParams,
+    AgentVersionCheckResult, AgentVersionUpdateParams, AgentVersionUpdateResult,
+    AttachmentReadParams, AttachmentReadResult, AttachmentUploadParams, AttachmentUploadResult,
+    CapabilitiesChangedParams, CheckpointCreateParams, CheckpointCreateResult,
+    CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams, CheckpointListResult,
+    CheckpointRestoreParams, CheckpointRestoreResult, CommandReceiptParams, CommandReceiptResult,
+    DESKTOP_ONLY_METHODS, DevicesListResult, DevicesRevokeParams, DevicesRevokeResult,
+    HostSetNameParams, HostSetNameResult, HostStatusResult, MOBILE_ALLOWED_METHODS,
+    McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult, McpListParams,
+    McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
     McpUpsertParams, McpUpsertResult, PairingCancelParams, PairingCancelResult,
     PairingConfirmParams, PairingConfirmResult, PairingStartParams, PairingStartResult,
     PairingViewResult, ProjectAddParams, ProjectAddResult, ProjectChangedParams, ProjectListParams,
@@ -229,6 +231,13 @@ struct ProtocolV1Schema {
     agent_install_method: AgentInstallMethod,
     agent_version_status: AgentVersionStatus,
     agent_version_info: AgentVersionInfo,
+    agent_usage_window_kind: AgentUsageWindowKind,
+    agent_usage_unavailable_reason: AgentUsageUnavailableReason,
+    agent_usage_window: AgentUsageWindow,
+    agent_usage_limits: AgentUsageLimits,
+    agent_model_usage_summary: AgentModelUsageSummary,
+    agent_local_usage_summary: AgentLocalUsageSummary,
+    agent_instance_usage_snapshot: AgentInstanceUsageSnapshot,
     agent_config_summary: AgentConfigSummary,
     agent_instance_option: AgentInstanceOption,
     worktree_summary: WorktreeSummary,
@@ -382,6 +391,8 @@ struct ProtocolV1Schema {
     agent_version_check_result: AgentVersionCheckResult,
     agent_version_update_params: AgentVersionUpdateParams,
     agent_version_update_result: AgentVersionUpdateResult,
+    agent_usage_check_params: AgentUsageCheckParams,
+    agent_usage_check_result: AgentUsageCheckResult,
 
     // --- relay.rs ---
     relay_health_response: RelayHealthResponse,
@@ -740,6 +751,13 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "AgentInstallMethod"
         | "AgentVersionStatus"
         | "AgentVersionInfo"
+        | "AgentUsageWindowKind"
+        | "AgentUsageUnavailableReason"
+        | "AgentUsageWindow"
+        | "AgentUsageLimits"
+        | "AgentModelUsageSummary"
+        | "AgentLocalUsageSummary"
+        | "AgentInstanceUsageSnapshot"
         | "AgentConfigSummary"
         | "AgentInstanceOption"
         | "WorktreeSummary"
@@ -887,7 +905,9 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "AgentVersionCheckParams"
         | "AgentVersionCheckResult"
         | "AgentVersionUpdateParams"
-        | "AgentVersionUpdateResult" => DartModule::Methods,
+        | "AgentVersionUpdateResult"
+        | "AgentUsageCheckParams"
+        | "AgentUsageCheckResult" => DartModule::Methods,
 
         "RelayHealthResponse"
         | "RelayProbeStatus"
@@ -2321,6 +2341,7 @@ fn render_dart_constants() -> String {
         ("agentAuthLogout", desktop_only::AGENT_AUTH_LOGOUT),
         ("agentVersionCheck", desktop_only::AGENT_VERSION_CHECK),
         ("agentVersionUpdate", desktop_only::AGENT_VERSION_UPDATE),
+        ("agentUsageCheck", desktop_only::AGENT_USAGE_CHECK),
     ];
     writeln!(
         out,

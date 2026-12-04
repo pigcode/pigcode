@@ -14,6 +14,7 @@ pub mod requests;
 pub mod runs;
 pub mod sessions;
 pub mod threads;
+pub mod usage;
 pub mod worktrees;
 
 use base64::Engine;
@@ -64,6 +65,7 @@ pub use threads::{
     DEFAULT_THREAD_LIST_LIMIT, MAX_THREAD_LIST_LIMIT, NewThread, ThreadListQuery, ThreadPage,
     ThreadPatch, ThreadRecord,
 };
+pub use usage::{MAX_BY_MODEL_SUMMARY, NewRunUsage, ROLLING_DAY_MS, ROLLING_WEEK_MS};
 pub use worktrees::NewWorktree;
 
 /// Errors returned by the SQLite WAL persistence layer and DB actor.

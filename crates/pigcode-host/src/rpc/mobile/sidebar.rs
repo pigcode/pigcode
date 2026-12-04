@@ -280,6 +280,7 @@ pub(crate) async fn handle_thread_draft_options(
                 supports_plan_mode: false,
                 config_summary: None,
                 version_info: None,
+                usage_limits: None,
             }
         }
     });

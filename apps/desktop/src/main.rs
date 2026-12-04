@@ -2373,6 +2373,39 @@ fn scene_version_control_picker_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
 }
 
+fn scene_usage_limits_detail_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Agents);
+    s.select_agent_instance("antigravity");
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_usage_limits_detail_dark(s: &mut DesktopState) {
+    scene_usage_limits_detail_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_usage_composer_banner_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.nav = crate::state::PrimaryNav::Home;
+    s.workbench.open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.select_composer_agent("claude", None);
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_usage_composer_banner_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    s.nav = crate::state::PrimaryNav::Home;
+    s.workbench.open = false;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    s.select_composer_agent("claude", None);
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
 fn scene_rfc06v2_agents_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::Agents);
@@ -2765,6 +2798,16 @@ fn main() {
         (
             "version-control-picker-dark",
             scene_version_control_picker_dark,
+        ),
+        ("usage-limits-detail-light", scene_usage_limits_detail_light),
+        ("usage-limits-detail-dark", scene_usage_limits_detail_dark),
+        (
+            "usage-composer-banner-light",
+            scene_usage_composer_banner_light,
+        ),
+        (
+            "usage-composer-banner-dark",
+            scene_usage_composer_banner_dark,
         ),
         ("rfc06-agents-add-light", scene_rfc06_agents_add_light),
         ("rfc06-agents-add-dark", scene_rfc06_agents_add_dark),
@@ -3908,6 +3951,7 @@ mod tests {
                     final_text: Some(reply.into()),
                     stop_reason: Some("end_turn".into()),
                     dispose_after_turn: false,
+                    usage: None,
                 })
             })
         }
@@ -12489,6 +12533,7 @@ new file mode 100644
             customized: false,
             config_summary: None,
             version_info: None,
+            usage_limits: None,
         };
 
         let make_hydration = |hid: &str, name: &str, is_local: bool, summary: &str| {
@@ -12970,6 +13015,8 @@ new file mode 100644
             models: vec![],
             config_summary: None,
             version_info: None,
+            usage_limits: None,
+            local_usage: None,
         };
         s.settings.agents = vec![
             base_item("claude", ""),
@@ -13990,5 +14037,373 @@ new file mode 100644
         assert!(live.settings.agent_version_target_input.text.is_empty());
         assert!(live.settings.agent_version_notices.is_empty());
         assert!(live.settings.agent_version_updating_ids.is_empty());
+    }
+
+    #[test]
+    fn agent_usage_limits_persistence_and_composer_quota_banner_headless() {
+        use crate::host_bridge::{BridgeCommand, BridgeEvent, HostBridge};
+        use crate::ui::settings_agents::{
+            format_compact_tokens, format_cost_usd, format_remaining_percent,
+            format_reset_countdown,
+        };
+        use pigcode_protocol::methods::AgentUsageCheckResult;
+        use pigcode_protocol::{
+            AgentInstanceUsageSnapshot, AgentLocalUsageSummary, AgentModelUsageSummary,
+            AgentUsageLimits, AgentUsageWindow, AgentUsageWindowKind,
+        };
+        use std::collections::BTreeMap;
+
+        // 1. Formatting helpers produce clean Chinese/compact output.
+        assert_eq!(format_remaining_percent(96.0), "4%");
+        assert_eq!(format_remaining_percent(95.5), "4.5%");
+        assert_eq!(format_compact_tokens(950), "950");
+        assert_eq!(format_compact_tokens(12_400), "12.4K");
+        assert_eq!(format_compact_tokens(1_852_400), "1.85M");
+        assert_eq!(format_cost_usd(1.42), "$1.42");
+        assert_eq!(format_cost_usd(0.004), "<$0.01");
+        assert_eq!(format_reset_countdown(1000, 1000), None);
+        assert_eq!(
+            format_reset_countdown(1_000_000 + 18 * 60_000, 1_000_000).as_deref(),
+            Some("18 分钟后重置")
+        );
+        assert_eq!(
+            format_reset_countdown(1_000_000 + (4 * 60 + 22) * 60_000, 1_000_000).as_deref(),
+            Some("4 小时 22 分钟后重置")
+        );
+        assert_eq!(
+            format_reset_countdown(1_000_000 + (4 * 24 + 5) * 3_600_000, 1_000_000).as_deref(),
+            Some("4 天 5 小时后重置")
+        );
+
+        // 2. Settings -> Agent renders multi-window `用量与配额` bars & local metrics cleanly.
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1440.0, 920.0),
+            Env::new(false, 2.0),
+        );
+        rt.update(|s, _| scene_usage_limits_detail_light(s));
+        rt.frame(0.05);
+        assert!(rt.find("settings-agent-usage-antigravity").is_some());
+        assert!(rt.find("agent-usage-refresh-btn").is_some());
+        assert!(
+            rt.find("agent-usage-window-antigravity-gemini-5h")
+                .is_some()
+        );
+        assert!(
+            rt.find("agent-usage-window-antigravity-claude-gpt-5h")
+                .is_some()
+        );
+        assert!(rt.find("agent-local-usage-antigravity").is_some());
+
+        // 3. Composer quota warning banner mounts when `Claude Code` is >= 95% used,
+        //    offers 1-click switch to healthy sibling `Claude · GLM`, and hides on switch/dismiss.
+        rt.update(|s, _| scene_usage_composer_banner_light(s));
+        rt.frame(0.1);
+        assert!(rt.find("composer-quota-banner").is_some());
+        assert!(rt.find("composer-quota-switch-btn").is_some());
+        assert!(rt.find("composer-quota-dismiss-btn").is_some());
+
+        let (sx, sy) = rt
+            .find("composer-quota-switch-btn")
+            .expect("quota switch button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.selected_instance_id.as_deref(),
+            Some("claude-glm"),
+            "1-click quota banner button must switch composer to healthy sibling"
+        );
+        assert!(
+            rt.find("composer-quota-banner").is_none(),
+            "switching to healthy sibling must clear quota warning banner"
+        );
+
+        // Switch back to exhausted `claude`, then click dismiss `×` -> banner stays hidden.
+        rt.update(|s, _| s.select_composer_agent("claude", None));
+        rt.frame(0.1);
+        assert!(rt.find("composer-quota-banner").is_some());
+        let (dx, dy) = rt
+            .find("composer-quota-dismiss-btn")
+            .expect("quota dismiss button");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.1);
+        assert!(
+            rt.state
+                .settings
+                .composer_quota_banner_dismissed_key
+                .is_some()
+        );
+        assert!(rt.find("composer-quota-banner").is_none());
+
+        // 4. Live mode bridge integration: store persistence across sync_from_store(),
+        //    passive check host tracking & error unmarking, and host-switch cleanup.
+        let (bridge, mut cmd_rx) = HostBridge::mock_channel();
+        let mut live = DesktopState::new_live();
+        live.attach_host_bridge(bridge);
+        live.store = DesktopState::default().store;
+        let local_host_id = live
+            .store
+            .host_slots()
+            .find(|slot| slot.summary.is_local)
+            .expect("sample store local host")
+            .summary
+            .id
+            .clone();
+        if let Some(slot) = live.store.host_slot_mut(&local_host_id) {
+            for a in &mut slot.agents {
+                a.usage_limits = None;
+            }
+        }
+        live.local_host_id = Some(local_host_id.clone());
+        live.selected_host_id = local_host_id.0.clone();
+        live.settings.active_host_id = local_host_id.0.clone();
+        live.sync_from_store();
+
+        // Single-instance check MUST NOT mark host in `agent_usage_checked_hosts`.
+        live.check_agent_usage(Some("claude"), true);
+        let mut saw_single_usage_check = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(
+                cmd,
+                BridgeCommand::AgentUsageCheck {
+                    instance_id: Some(ref iid),
+                    force_refresh: true,
+                    ..
+                } if iid == "claude"
+            ) {
+                saw_single_usage_check = true;
+            }
+        }
+        assert!(saw_single_usage_check);
+        assert!(
+            !live
+                .settings
+                .agent_usage_checked_hosts
+                .contains(&local_host_id.0),
+            "single-instance usage check must not suppress passive full-host check"
+        );
+        live.settings.agent_usage_checking_ids.clear();
+
+        // First open of Settings -> Agents triggers passive non-forced usage check.
+        live.open_settings(SettingsSection::Agents);
+        let mut saw_passive_usage = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(
+                cmd,
+                BridgeCommand::AgentUsageCheck {
+                    instance_id: None,
+                    force_refresh: false,
+                    ..
+                }
+            ) {
+                saw_passive_usage = true;
+            }
+        }
+        assert!(saw_passive_usage);
+        assert!(live.settings.agent_usage_checking);
+
+        // Error on full-host check unmarks host so re-opening Settings retries cleanly.
+        live.apply_bridge_event(BridgeEvent::AgentUsageChecked {
+            host_id: local_host_id.clone(),
+            instance_id: None,
+            result: Err("temporary network failure".into()),
+        });
+        assert!(!live.settings.agent_usage_checking);
+        assert!(
+            !live
+                .settings
+                .agent_usage_checked_hosts
+                .contains(&local_host_id.0),
+            "failed passive usage check must unmark host so re-opening retries"
+        );
+        live.open_settings(SettingsSection::Agents);
+        let mut saw_retry_usage = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(
+                cmd,
+                BridgeCommand::AgentUsageCheck {
+                    instance_id: None,
+                    force_refresh: false,
+                    ..
+                }
+            ) {
+                saw_retry_usage = true;
+            }
+        }
+        assert!(saw_retry_usage, "re-opening Agents after error must retry");
+
+        // Hydrate AgentUsageChecked(Ok) and verify BOTH usage_limits and local_usage survive
+        // sync_from_store() AND feed active_composer_quota_warning().
+        let now = crate::state::now_unix_ms();
+        let mut usage_map = BTreeMap::new();
+        usage_map.insert(
+            "claude".into(),
+            AgentInstanceUsageSnapshot {
+                instance_id: "claude".into(),
+                limits: AgentUsageLimits {
+                    checked_at_ms: now,
+                    windows: vec![AgentUsageWindow {
+                        id: "five_hour".into(),
+                        kind: AgentUsageWindowKind::Session,
+                        label: "5 小时会话".into(),
+                        used_percent: 97.0,
+                        resets_at_ms: Some(now + 45 * 60_000),
+                        window_duration_mins: Some(300),
+                    }],
+                    plan: Some("Max".into()),
+                    unavailable_reason: None,
+                    message: None,
+                },
+                local_usage: AgentLocalUsageSummary {
+                    today_tokens: 54_000,
+                    week_tokens: 210_000,
+                    total_tokens: 900_000,
+                    today_input_tokens: 40_000,
+                    today_output_tokens: 14_000,
+                    today_cached_tokens: 6_000,
+                    today_cost_usd: Some(0.84),
+                    week_cost_usd: Some(3.20),
+                    total_cost_usd: Some(11.50),
+                    today_turns: 7,
+                    week_turns: 29,
+                    by_model: vec![AgentModelUsageSummary {
+                        model_id: "claude-sonnet-4-5".into(),
+                        total_tokens: 900_000,
+                        cost_usd: Some(11.50),
+                        turns: 29,
+                    }],
+                },
+            },
+        );
+        live.apply_bridge_event(BridgeEvent::AgentUsageChecked {
+            host_id: local_host_id.clone(),
+            instance_id: None,
+            result: Ok(AgentUsageCheckResult {
+                usage: usage_map,
+                checked_at_ms: now,
+            }),
+        });
+        assert!(!live.settings.agent_usage_checking);
+        live.sync_from_store();
+        let claude_after = live
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == "claude")
+            .expect("claude after sync");
+        assert_eq!(
+            claude_after
+                .usage_limits
+                .as_ref()
+                .and_then(|l| l.plan.as_deref()),
+            Some("Max"),
+            "checked usage_limits must survive sync_from_store()"
+        );
+        assert_eq!(
+            claude_after.local_usage.as_ref().map(|u| u.today_tokens),
+            Some(54_000),
+            "checked local_usage must survive sync_from_store()"
+        );
+        live.select_composer_agent("claude", None);
+        let warn = live
+            .active_composer_quota_warning()
+            .expect("live exhausted Claude must produce composer quota warning");
+        assert_eq!(
+            warn.switch_target,
+            Some(("claude-glm".into(), "Claude · GLM".into()))
+        );
+
+        // Transient `ProbeFailed` (with empty windows) must preserve prior valid quota bars in
+        // both store and settings across `sync_from_store()`, record the error message, and toast
+        // `查询额度失败：…` on single-instance refresh.
+        let mut failed_map = BTreeMap::new();
+        failed_map.insert(
+            "claude".into(),
+            AgentInstanceUsageSnapshot {
+                instance_id: "claude".into(),
+                limits: AgentUsageLimits {
+                    checked_at_ms: now + 60_000,
+                    windows: Vec::new(),
+                    plan: None,
+                    unavailable_reason: Some(
+                        pigcode_protocol::AgentUsageUnavailableReason::ProbeFailed,
+                    ),
+                    message: Some("CLI probe timeout".into()),
+                },
+                local_usage: AgentLocalUsageSummary {
+                    today_tokens: 55_000,
+                    ..AgentLocalUsageSummary::default()
+                },
+            },
+        );
+        live.apply_bridge_event(BridgeEvent::AgentUsageChecked {
+            host_id: local_host_id.clone(),
+            instance_id: Some("claude".into()),
+            result: Ok(AgentUsageCheckResult {
+                usage: failed_map,
+                checked_at_ms: now + 60_000,
+            }),
+        });
+        assert_eq!(
+            live.settings
+                .agent_usage_errors
+                .get("claude")
+                .map(String::as_str),
+            Some("CLI probe timeout")
+        );
+        assert!(
+            live.toast_message
+                .as_deref()
+                .is_some_and(|m| m.contains("查询额度失败：CLI probe timeout")),
+            "single-instance ProbeFailed must toast failure rather than success"
+        );
+        live.sync_from_store();
+        let claude_after_fail = live
+            .settings
+            .agents
+            .iter()
+            .find(|a| a.id == "claude")
+            .expect("claude after ProbeFailed sync");
+        assert_eq!(
+            claude_after_fail
+                .usage_limits
+                .as_ref()
+                .map(|l| l.windows.len()),
+            Some(1),
+            "transient ProbeFailed must preserve prior non-empty quota windows across sync_from_store()"
+        );
+        assert_eq!(
+            claude_after_fail
+                .local_usage
+                .as_ref()
+                .map(|u| u.today_tokens),
+            Some(55_000)
+        );
+
+        // Already-reset windows (`resets_at_ms <= now`) must NOT trigger the Composer banner.
+        if let Some(slot) = live.store.host_slot_mut(&local_host_id)
+            && let Some(opt) = slot.agents.iter_mut().find(|a| a.id == "claude")
+            && let Some(lim) = opt.usage_limits.as_mut()
+            && let Some(win) = lim.windows.first_mut()
+        {
+            win.resets_at_ms = Some(now - 60_000);
+        }
+        assert!(
+            live.active_composer_quota_warning().is_none(),
+            "expired quota window whose resets_at_ms already passed must suppress composer banner"
+        );
+
+        // Host switch resets transient usage checking/error flags cleanly.
+        live.settings
+            .agent_usage_errors
+            .insert("claude".into(), "probe error".into());
+        live.settings.agent_usage_checking = true;
+        live.select_settings_host("host_remote".into(), "Remote".into());
+        assert!(!live.settings.agent_usage_checking);
+        assert!(live.settings.agent_usage_checking_ids.is_empty());
+        assert!(live.settings.agent_usage_errors.is_empty());
     }
 }

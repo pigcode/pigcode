@@ -1119,6 +1119,101 @@ impl DesktopState {
                     }
                 }
             }
+            BridgeEvent::AgentUsageChecked {
+                host_id,
+                instance_id,
+                result,
+            } => {
+                let is_empty_probe_failure = |limits: &pigcode_protocol::AgentUsageLimits| {
+                    limits.unavailable_reason
+                        == Some(pigcode_protocol::AgentUsageUnavailableReason::ProbeFailed)
+                        && limits.windows.is_empty()
+                };
+                match &result {
+                    Ok(res) => {
+                        if let Some(slot) = self.store.host_slot_mut(&host_id) {
+                            for (id, snap) in &res.usage {
+                                if let Some(opt) = slot.agents.iter_mut().find(|a| a.id == *id) {
+                                    let keep_existing = is_empty_probe_failure(&snap.limits)
+                                        && opt
+                                            .usage_limits
+                                            .as_ref()
+                                            .is_some_and(|prev| !prev.windows.is_empty());
+                                    if !keep_existing {
+                                        opt.usage_limits = Some(snap.limits.clone());
+                                    }
+                                }
+                            }
+                        }
+                        for (id, snap) in &res.usage {
+                            self.settings
+                                .agent_local_usage_cache
+                                .insert((host_id.0.clone(), id.clone()), snap.local_usage.clone());
+                        }
+                    }
+                    Err(_) if instance_id.is_none() => {
+                        self.settings.agent_usage_checked_hosts.remove(&host_id.0);
+                    }
+                    Err(_) => {}
+                }
+                if self.settings.active_host_id == host_id.0 {
+                    if let Some(iid) = &instance_id {
+                        self.settings.agent_usage_checking_ids.remove(iid);
+                    } else {
+                        self.settings.agent_usage_checking = false;
+                    }
+                    match result {
+                        Ok(res) => {
+                            let mut single_probe_error: Option<String> = None;
+                            for (id, snap) in res.usage {
+                                let probe_failed = is_empty_probe_failure(&snap.limits);
+                                if probe_failed {
+                                    let err_msg = snap
+                                        .limits
+                                        .message
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("暂时无法获取订阅配额")
+                                        .to_owned();
+                                    self.settings
+                                        .agent_usage_errors
+                                        .insert(id.clone(), err_msg.clone());
+                                    if instance_id.as_deref() == Some(id.as_str()) {
+                                        single_probe_error = Some(err_msg);
+                                    }
+                                } else {
+                                    self.settings.agent_usage_errors.remove(&id);
+                                }
+                                if let Some(agent) =
+                                    self.settings.agents.iter_mut().find(|a| a.id == id)
+                                {
+                                    let keep_existing = probe_failed
+                                        && agent
+                                            .usage_limits
+                                            .as_ref()
+                                            .is_some_and(|prev| !prev.windows.is_empty());
+                                    if !keep_existing {
+                                        agent.usage_limits = Some(snap.limits);
+                                    }
+                                    agent.local_usage = Some(snap.local_usage);
+                                }
+                            }
+                            if let Some(err_msg) = single_probe_error {
+                                self.show_toast(format!("查询额度失败：{err_msg}"));
+                            } else if instance_id.is_some() {
+                                self.show_toast("已刷新 Agent 额度与用量");
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(iid) = instance_id {
+                                self.settings.agent_usage_errors.insert(iid, err.clone());
+                            }
+                            self.show_toast(format!("查询额度失败：{err}"));
+                        }
+                    }
+                }
+            }
             BridgeEvent::AcpRegistryLoaded { host_id, result } => {
                 if self.settings.active_host_id == host_id.0 {
                     self.settings.acp_registry_loading = false;
@@ -1686,7 +1781,15 @@ impl DesktopState {
             self.settings.agents = slot
                 .agents
                 .iter()
-                .map(agent_option_to_config_item)
+                .map(|opt| {
+                    let mut item = agent_option_to_config_item(opt);
+                    item.local_usage = self
+                        .settings
+                        .agent_local_usage_cache
+                        .get(&(settings_hid.0.clone(), item.id.clone()))
+                        .cloned();
+                    item
+                })
                 .collect();
 
             let pending_id = self
@@ -4873,6 +4976,9 @@ impl DesktopState {
         self.settings.agent_version_notices.clear();
         self.settings.agent_version_picker_open = false;
         self.settings.agent_version_target_input.replace_text("");
+        self.settings.agent_usage_checking = false;
+        self.settings.agent_usage_checking_ids.clear();
+        self.settings.agent_usage_errors.clear();
         let first_proj = self.settings_host_projects().first().map(|p| p.id.clone());
         self.settings.mcp_project_id = first_proj.clone();
         self.settings.skills_project_id = first_proj;
@@ -4905,6 +5011,9 @@ impl DesktopState {
                 {
                     self.check_agent_versions(None, false);
                 }
+                if !self.settings.agent_usage_checked_hosts.contains(&host_key) {
+                    self.check_agent_usage(None, false);
+                }
             }
         }
     }
@@ -4931,6 +5040,9 @@ impl DesktopState {
                     .contains(&host_key)
                 {
                     self.check_agent_versions(None, false);
+                }
+                if !self.settings.agent_usage_checked_hosts.contains(&host_key) {
+                    self.check_agent_usage(None, false);
                 }
             }
             _ => {}
@@ -6308,6 +6420,8 @@ impl DesktopState {
                     resolved_binary_path: None,
                 }),
                 version_info: existing.and_then(|e| e.version_info.clone()),
+                usage_limits: existing.and_then(|e| e.usage_limits.clone()),
+                local_usage: existing.and_then(|e| e.local_usage.clone()),
             };
             if let Some(slot) = self.settings.agents.iter_mut().find(|a| a.id == id) {
                 *slot = item;
@@ -6739,6 +6853,163 @@ impl DesktopState {
         for id in targets {
             self.update_agent_version(&id, None);
         }
+    }
+
+    // ---- Per-Agent Usage & Rate Limits + Smart Composer Quota Switch ----
+
+    /// Queries remote subscription quota windows & local token/cost telemetry for one Agent
+    /// instance or all instances on the active Settings host.
+    pub fn check_agent_usage(&mut self, instance_id: Option<&str>, force_refresh: bool) {
+        if instance_id.is_none() {
+            self.settings
+                .agent_usage_checked_hosts
+                .insert(self.settings.active_host_id.clone());
+        }
+        if !self.live_mode {
+            let now = crate::state::now_unix_ms();
+            if let Some(iid) = instance_id {
+                self.settings.agent_usage_errors.remove(iid);
+                if let Some(agent) = self.settings.agents.iter_mut().find(|a| a.id == iid)
+                    && let Some(limits) = &mut agent.usage_limits
+                {
+                    limits.checked_at_ms = now;
+                }
+                self.show_toast("已刷新 Agent 额度与用量");
+            } else {
+                self.settings.agent_usage_errors.clear();
+                for agent in &mut self.settings.agents {
+                    if let Some(limits) = &mut agent.usage_limits {
+                        limits.checked_at_ms = now;
+                    }
+                }
+                self.show_toast("已刷新全部 Agent 额度与用量");
+            }
+            return;
+        }
+        if let Some(iid) = instance_id {
+            if self.settings.agent_usage_checking_ids.contains(iid) {
+                return;
+            }
+            self.settings
+                .agent_usage_checking_ids
+                .insert(iid.to_owned());
+        } else {
+            if self.settings.agent_usage_checking {
+                return;
+            }
+            self.settings.agent_usage_checking = true;
+        }
+        let host_id = self.settings_target_host_id();
+        self.send_bridge(BridgeCommand::AgentUsageCheck {
+            host_id,
+            instance_id: instance_id.map(ToOwned::to_owned),
+            force_refresh,
+        });
+    }
+
+    /// Dismisses the inline usage error strip for `instance_id`.
+    pub fn dismiss_agent_usage_error(&mut self, instance_id: &str) {
+        self.settings.agent_usage_errors.remove(instance_id);
+    }
+
+    /// Computes a quiet quota-exhaustion warning banner for the active Composer's selected Agent
+    /// instance whenever any subscription rate-limit window reaches `>= 95.0%` used.
+    #[must_use]
+    pub fn active_composer_quota_warning(&self) -> Option<ComposerQuotaWarning> {
+        let selected = self.selected_composer_agent()?;
+        let limits = selected.usage_limits.as_ref()?;
+        let now_ms = crate::state::now_unix_ms();
+        let worst = limits
+            .windows
+            .iter()
+            .filter(|w| w.used_percent >= 95.0 && w.resets_at_ms.is_none_or(|ms| ms > now_ms))
+            .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))?;
+
+        let dismiss_key = format!(
+            "{}:{}:{}:{}",
+            self.selected_host_id,
+            selected.id,
+            worst.id,
+            worst.resets_at_ms.unwrap_or(0)
+        );
+        if self.settings.composer_quota_banner_dismissed_key.as_deref()
+            == Some(dismiss_key.as_str())
+        {
+            return None;
+        }
+
+        let selected_provider = MultiInstanceProvider::from_agent_option(selected);
+        let switch_target = selected_provider.and_then(|provider| {
+            self.enabled_composer_agent_options()
+                .into_iter()
+                .filter(|cand| {
+                    cand.id != selected.id
+                        && cand.available
+                        && cand.enabled
+                        && MultiInstanceProvider::from_agent_option(cand) == Some(provider)
+                        && !matches!(
+                            cand.auth_state,
+                            Some(AgentAuthState::Unauthenticated | AgentAuthState::NeedsReauth)
+                        )
+                        && cand.usage_limits.as_ref().is_none_or(|l| {
+                            l.windows.iter().all(|w| {
+                                w.used_percent < 95.0
+                                    || w.resets_at_ms.is_some_and(|ms| ms <= now_ms)
+                            })
+                        })
+                })
+                .min_by(|a, b| {
+                    let max_a = a
+                        .usage_limits
+                        .as_ref()
+                        .and_then(|l| {
+                            l.windows
+                                .iter()
+                                .filter(|w| w.resets_at_ms.is_none_or(|ms| ms > now_ms))
+                                .map(|w| w.used_percent)
+                                .max_by(f64::total_cmp)
+                        })
+                        .unwrap_or(0.0);
+                    let max_b = b
+                        .usage_limits
+                        .as_ref()
+                        .and_then(|l| {
+                            l.windows
+                                .iter()
+                                .filter(|w| w.resets_at_ms.is_none_or(|ms| ms > now_ms))
+                                .map(|w| w.used_percent)
+                                .max_by(f64::total_cmp)
+                        })
+                        .unwrap_or(0.0);
+                    max_a.total_cmp(&max_b).then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|cand| (cand.id, cand.display_name))
+        });
+
+        Some(ComposerQuotaWarning {
+            dismiss_key,
+            instance_id: selected.id.clone(),
+            instance_name: selected.display_name.clone(),
+            window_label: worst.label.clone(),
+            used_percent: worst.used_percent,
+            resets_at_ms: worst.resets_at_ms,
+            switch_target,
+        })
+    }
+
+    /// Switches the active Composer to a healthy sibling multi-instance in 1 click.
+    pub fn switch_composer_to_quota_sibling(
+        &mut self,
+        target_instance_id: &str,
+        target_name: &str,
+    ) {
+        self.select_composer_agent(target_instance_id, None);
+        self.show_toast(format!("已切换到 {target_name}"));
+    }
+
+    /// Dismisses the current Composer quota warning banner for this `(host, instance, window, reset)`.
+    pub fn dismiss_composer_quota_banner(&mut self, dismiss_key: String) {
+        self.settings.composer_quota_banner_dismissed_key = Some(dismiss_key);
     }
 
     /// Opens the T3 Code step-by-step `添加 Agent` modal wizard at Step 1 (`选择类型`).
@@ -9327,6 +9598,8 @@ impl DesktopState {
                     resolved_binary_path: resolved_bin,
                 }),
                 version_info: None,
+                usage_limits: None,
+                local_usage: None,
             };
             self.settings.agents.push(item);
             self.settings.new_instance_draft = NewInstanceDraft::default();
@@ -9488,6 +9761,7 @@ fn config_item_to_agent_option(item: &AgentConfigItem) -> AgentInstanceOption {
         customized: item.customized,
         config_summary: item.config_summary.clone(),
         version_info: item.version_info.clone(),
+        usage_limits: item.usage_limits.clone(),
     }
 }
 
@@ -9661,7 +9935,22 @@ fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
         models,
         config_summary: opt.config_summary.clone(),
         version_info: opt.version_info.clone(),
+        usage_limits: opt.usage_limits.clone(),
+        local_usage: None,
     }
+}
+
+/// Active Composer quota warning descriptor returned by `DesktopState::active_composer_quota_warning`.
+#[derive(Debug, Clone)]
+pub struct ComposerQuotaWarning {
+    pub dismiss_key: String,
+    #[allow(dead_code)]
+    pub instance_id: String,
+    pub instance_name: String,
+    pub window_label: String,
+    pub used_percent: f64,
+    pub resets_at_ms: Option<i64>,
+    pub switch_target: Option<(String, String)>,
 }
 
 /// Canonical deduplication key identifying the underlying CLI runtime shared across multi-instances.
