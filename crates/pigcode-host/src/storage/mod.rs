@@ -66,8 +66,8 @@ pub use threads::{
     ThreadPatch, ThreadRecord,
 };
 pub use usage::{
-    ExternalUsageRecord, MAX_BY_MODEL_SUMMARY, MAX_RECENT_USAGE_LOGS, NewRunUsage, ROLLING_DAY_MS,
-    ROLLING_WEEK_MS, UsageInstanceMeta, UsageSyncWatermark,
+    DEFAULT_USAGE_PAGE_SIZE, ExternalUsageRecord, MAX_BY_MODEL_SUMMARY, MAX_USAGE_PAGE_SIZE,
+    NewRunUsage, ROLLING_DAY_MS, ROLLING_WEEK_MS, UsageInstanceMeta, UsageSyncWatermark,
 };
 pub use worktrees::NewWorktree;
 

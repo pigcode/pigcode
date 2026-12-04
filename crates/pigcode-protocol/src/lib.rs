@@ -61,8 +61,8 @@ pub use domain::{
     QuestionOption, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
     SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent, ThreadEventPayload, ThreadId,
     ThreadStatus, ThreadSummary, UsageBucketSlice, UsageInstanceBreakdown, UsageKpiSummary,
-    UsageLogEntry, UsageModelBreakdown, UsageRange, UsageTimeBucket, WorktreeId, WorktreeStatus,
-    WorktreeSummary, sanitize_host_paths_for_mobile,
+    UsageLogEntry, UsageLogSortBy, UsageModelBreakdown, UsageRange, UsageTimeBucket, WorktreeId,
+    WorktreeStatus, WorktreeSummary, sanitize_host_paths_for_mobile,
 };
 pub use framing::{FrameReassembler, FramingError, encode_frames, encode_frames_for_role};
 pub use methods::{authorize_method, is_method_allowed};

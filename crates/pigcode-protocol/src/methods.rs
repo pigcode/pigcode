@@ -15,8 +15,8 @@ use crate::domain::{
     McpServerScope, McpTransport, PendingRequestView, PermissionMode, ProjectId, ProjectSummary,
     QuestionAnswer, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
     SkillRef, SkillScope, SkillSummary, ThreadEvent, ThreadId, ThreadSummary,
-    UsageInstanceBreakdown, UsageKpiSummary, UsageLogEntry, UsageModelBreakdown, UsageRange,
-    UsageTimeBucket, WorktreeId, WorktreeSummary,
+    UsageInstanceBreakdown, UsageKpiSummary, UsageLogEntry, UsageLogSortBy, UsageModelBreakdown,
+    UsageRange, UsageTimeBucket, WorktreeId, WorktreeSummary,
 };
 use crate::pairing::HandshakeStage;
 use crate::relay::RelayApnsEnvironment;
@@ -1312,12 +1312,29 @@ pub struct AgentUsageCheckResult {
 pub struct UsageSummaryParams {
     #[serde(default)]
     pub range: UsageRange,
+    /// Custom inclusive range start in Unix epoch milliseconds (used when `range == Custom`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<i64>,
+    /// Custom exclusive range end in Unix epoch milliseconds (used when `range == Custom`; `None` means now).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
+    /// Optional case-insensitive search substring matched against model, session ID, request ID, or instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub sort_by: UsageLogSortBy,
+    /// Zero-based page index for `recent_logs`.
+    #[serde(default)]
+    pub page: u32,
+    /// Page size for `recent_logs` (`0` uses the server default of `25`; clamped to `1..=100`).
+    #[serde(default)]
+    pub page_size: u32,
     #[serde(default)]
     pub force_sync: bool,
 }
@@ -1326,6 +1343,10 @@ pub struct UsageSummaryParams {
 #[serde(rename_all = "camelCase")]
 pub struct UsageSummaryResult {
     pub range: UsageRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_start_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_end_ms: Option<i64>,
     pub kpis: UsageKpiSummary,
     #[serde(default)]
     pub buckets: Vec<UsageTimeBucket>,
@@ -1335,6 +1356,13 @@ pub struct UsageSummaryResult {
     pub by_model: Vec<UsageModelBreakdown>,
     #[serde(default)]
     pub recent_logs: Vec<UsageLogEntry>,
+    /// Total number of filtered request logs across all pages.
+    #[serde(default)]
+    pub total_log_count: u64,
+    #[serde(default)]
+    pub page: u32,
+    #[serde(default)]
+    pub page_size: u32,
     #[serde(default)]
     pub available_models: Vec<String>,
     pub synced_at_ms: i64,

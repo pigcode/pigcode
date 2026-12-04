@@ -209,17 +209,28 @@ CREATE TABLE IF NOT EXISTS run_usage (
 CREATE INDEX IF NOT EXISTS idx_run_usage_instance_time
     ON run_usage(instance_id, created_at_ms);
 
--- 14. Cached external CLI usage records (Claude JSONL, OpenCode SQLite, Codex JSONL)
+-- 14. Cached external CLI usage records (Claude JSONL, OpenCode SQLite, Codex JSONL/.zst, Antigravity DB)
 CREATE TABLE IF NOT EXISTS external_usage_records (
-    record_key          TEXT PRIMARY KEY,
-    instance_id         TEXT NOT NULL,
-    provider_kind       TEXT NOT NULL,
-    model_id            TEXT NOT NULL,
-    input_tokens        INTEGER NOT NULL DEFAULT 0,
-    output_tokens       INTEGER NOT NULL DEFAULT 0,
-    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
-    cost_usd            REAL,
-    created_at_ms       INTEGER NOT NULL
+    record_key              TEXT PRIMARY KEY,
+    instance_id             TEXT NOT NULL,
+    provider_kind           TEXT NOT NULL,
+    model_id                TEXT NOT NULL,
+    input_tokens            INTEGER NOT NULL DEFAULT 0,
+    output_tokens           INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens     INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens   INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens        INTEGER NOT NULL DEFAULT 0,
+    cost_usd                REAL,
+    input_cost_usd          REAL,
+    output_cost_usd         REAL,
+    cache_read_cost_usd     REAL,
+    cache_creation_cost_usd REAL,
+    latency_ms              INTEGER,
+    first_token_ms          INTEGER,
+    output_tps              REAL,
+    session_id              TEXT,
+    data_source             TEXT,
+    created_at_ms           INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ext_usage_time
     ON external_usage_records(created_at_ms);

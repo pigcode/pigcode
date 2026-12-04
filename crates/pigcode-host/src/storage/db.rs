@@ -69,15 +69,26 @@ CREATE INDEX IF NOT EXISTS idx_run_usage_instance_time
 /// cache tables without changing `CURRENT_SCHEMA_VERSION`.
 pub const EXTERNAL_USAGE_TABLES_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS external_usage_records (
-    record_key          TEXT PRIMARY KEY,
-    instance_id         TEXT NOT NULL,
-    provider_kind       TEXT NOT NULL,
-    model_id            TEXT NOT NULL,
-    input_tokens        INTEGER NOT NULL DEFAULT 0,
-    output_tokens       INTEGER NOT NULL DEFAULT 0,
-    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
-    cost_usd            REAL,
-    created_at_ms       INTEGER NOT NULL
+    record_key              TEXT PRIMARY KEY,
+    instance_id             TEXT NOT NULL,
+    provider_kind           TEXT NOT NULL,
+    model_id                TEXT NOT NULL,
+    input_tokens            INTEGER NOT NULL DEFAULT 0,
+    output_tokens           INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens     INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens   INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens        INTEGER NOT NULL DEFAULT 0,
+    cost_usd                REAL,
+    input_cost_usd          REAL,
+    output_cost_usd         REAL,
+    cache_read_cost_usd     REAL,
+    cache_creation_cost_usd REAL,
+    latency_ms              INTEGER,
+    first_token_ms          INTEGER,
+    output_tps              REAL,
+    session_id              TEXT,
+    data_source             TEXT,
+    created_at_ms           INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ext_usage_time
     ON external_usage_records(created_at_ms);
@@ -134,6 +145,41 @@ fn ensure_external_usage_tables(conn: &mut Connection) -> Result<(), StorageErro
     if exists < 2 {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(EXTERNAL_USAGE_TABLES_SQL)?;
+        tx.commit()?;
+    }
+
+    // Additive idempotent column upgrades for existing v1 databases.
+    const EXTRA_COLS: &[(&str, &str)] = &[
+        ("cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("input_cost_usd", "REAL"),
+        ("output_cost_usd", "REAL"),
+        ("cache_read_cost_usd", "REAL"),
+        ("cache_creation_cost_usd", "REAL"),
+        ("latency_ms", "INTEGER"),
+        ("first_token_ms", "INTEGER"),
+        ("output_tps", "REAL"),
+        ("session_id", "TEXT"),
+        ("data_source", "TEXT"),
+    ];
+    let existing_cols: std::collections::HashSet<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(external_usage_records)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.flatten().collect()
+    };
+    let missing: Vec<(&str, &str)> = EXTRA_COLS
+        .iter()
+        .copied()
+        .filter(|(name, _)| !existing_cols.contains(*name))
+        .collect();
+    if !missing.is_empty() {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (name, def) in missing {
+            tx.execute(
+                &format!("ALTER TABLE external_usage_records ADD COLUMN {name} {def}"),
+                [],
+            )?;
+        }
         tx.commit()?;
     }
     Ok(())

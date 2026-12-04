@@ -689,11 +689,31 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.general_defaults_menu = None;
             return true;
         }
+        if state.nav == PrimaryNav::Usage && state.usage.selected_log_id.is_some() {
+            state.usage.selected_log_id = None;
+            return true;
+        }
         if let Some(trig) = state.composer.active_trigger() {
             state.composer.popup_dismissed_at = Some(trig.range.start);
             return true;
         }
         return false;
+    }
+
+    if !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && matches!(ev.key, Key::Up | Key::Down)
+        && state.nav == PrimaryNav::Usage
+        && state.usage.top_tab == crate::state::UsageTopTab::Analytics
+        && state.usage.detail_tab == crate::state::UsageDetailTab::RecentLogs
+        && state.usage.selected_log_id.is_some()
+        && state.usage.open_dropdown.is_none()
+        && !state.palette.open
+    {
+        let delta = if ev.key == Key::Up { -1 } else { 1 };
+        let _ = state.select_adjacent_usage_log(delta);
+        return true;
     }
 
     let cmd_char = match &ev.key {

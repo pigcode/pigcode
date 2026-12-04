@@ -34,7 +34,8 @@ use crate::domain::{
     QuestionOption, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
     SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent, ThreadEventPayload, ThreadId,
     ThreadStatus, ThreadSummary, UsageBucketSlice, UsageInstanceBreakdown, UsageKpiSummary,
-    UsageLogEntry, UsageModelBreakdown, UsageRange, UsageTimeBucket, WorktreeId, WorktreeStatus,
+    UsageLogEntry, UsageLogSortBy, UsageModelBreakdown, UsageRange, UsageTimeBucket, WorktreeId,
+    WorktreeStatus,
     WorktreeSummary,
 };
 use crate::framing::FRAGMENT_MARKER;
@@ -246,6 +247,7 @@ struct ProtocolV1Schema {
     agent_local_usage_summary: AgentLocalUsageSummary,
     agent_instance_usage_snapshot: AgentInstanceUsageSnapshot,
     usage_range: UsageRange,
+    usage_log_sort_by: UsageLogSortBy,
     usage_kpi_summary: UsageKpiSummary,
     usage_bucket_slice: UsageBucketSlice,
     usage_time_bucket: UsageTimeBucket,
@@ -796,6 +798,7 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "AgentLocalUsageSummary"
         | "AgentInstanceUsageSnapshot"
         | "UsageRange"
+        | "UsageLogSortBy"
         | "UsageKpiSummary"
         | "UsageBucketSlice"
         | "UsageTimeBucket"

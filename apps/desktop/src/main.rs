@@ -2386,6 +2386,41 @@ fn scene_usage_limits_detail_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
 }
 
+fn scene_usage_detail_drawer_light(s: &mut DesktopState) {
+    scene_usage_limits_detail_light(s);
+    s.usage.top_tab = crate::state::UsageTopTab::Analytics;
+    s.usage.detail_tab = crate::state::UsageDetailTab::RecentLogs;
+    if let Some(first_id) = s
+        .usage
+        .summary
+        .as_ref()
+        .and_then(|sum| sum.recent_logs.first())
+        .map(|l| l.id.clone())
+    {
+        s.usage.selected_log_id = Some(first_id);
+    }
+}
+
+fn scene_usage_detail_drawer_dark(s: &mut DesktopState) {
+    scene_usage_detail_drawer_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_usage_quotas_light(s: &mut DesktopState) {
+    scene_usage_limits_detail_light(s);
+    s.usage.top_tab = crate::state::UsageTopTab::Quotas;
+}
+
+fn scene_usage_quotas_dark(s: &mut DesktopState) {
+    scene_usage_quotas_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_usage_date_picker_light(s: &mut DesktopState) {
+    scene_usage_limits_detail_light(s);
+    s.toggle_usage_date_picker();
+}
+
 fn scene_usage_ring_menu_light(s: &mut DesktopState) {
     scene_usage_limits_detail_light(s);
     s.usage.ring_menu_open = true;
@@ -2962,6 +2997,11 @@ fn main() {
         ),
         ("usage-limits-detail-light", scene_usage_limits_detail_light),
         ("usage-limits-detail-dark", scene_usage_limits_detail_dark),
+        ("usage-detail-drawer-light", scene_usage_detail_drawer_light),
+        ("usage-detail-drawer-dark", scene_usage_detail_drawer_dark),
+        ("usage-quotas-light", scene_usage_quotas_light),
+        ("usage-quotas-dark", scene_usage_quotas_dark),
+        ("usage-date-picker-light", scene_usage_date_picker_light),
         ("usage-ring-menu-light", scene_usage_ring_menu_light),
         (
             "usage-thread-details-light",
@@ -14304,13 +14344,64 @@ new file mode 100644
         rt.pointer_up(ux, uy);
         rt.frame(0.05);
         assert_eq!(rt.state.nav, PrimaryNav::Usage);
-        assert!(rt.find("usage-remaining-quota-section").is_some());
-        assert!(rt.find("usage-win-antigravity-gemini-5h").is_some());
-        assert!(rt.find("usage-win-opencode-go_rolling").is_some());
+        assert_eq!(rt.state.usage.top_tab, crate::state::UsageTopTab::Analytics);
+        assert!(rt.find("usage-filter-bar").is_some());
         assert!(rt.find("usage-hero-kpi-strip").is_some());
         assert!(rt.find("usage-trend-chart-block").is_some());
         assert!(rt.find("usage-detail-section").is_some());
         assert!(rt.find("usage-refresh-btn").is_some());
+        assert!(rt.find("usage-date-range-trigger").is_some());
+
+        // Click first request row -> opens right-hand Master-Detail drawer, ArrowDown steps, Esc closes.
+        let (rx, ry) = rt.find("usage-log-row-0").expect("first usage request row");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.05);
+        assert!(
+            rt.find("usage-detail-drawer").is_some(),
+            "clicking a request row must open the right-hand detail drawer"
+        );
+        let first_id = rt.state.usage.selected_log_id.clone();
+        rt.update(|s, tx| {
+            assert!(ui::handle_global_shortcut(s, &key(Key::Down), tx));
+        });
+        rt.frame(0.05);
+        assert_ne!(
+            rt.state.usage.selected_log_id, first_id,
+            "ArrowDown must step to the next request inside the detail drawer"
+        );
+        rt.update(|s, tx| {
+            assert!(ui::handle_global_shortcut(s, &key(Key::Escape), tx));
+        });
+        rt.frame(0.05);
+        assert!(
+            rt.find("usage-detail-drawer").is_none(),
+            "Escape must dismiss the detail drawer"
+        );
+
+        // Open custom calendar date-range popover and dismiss with Escape.
+        let (dx, dy) = rt
+            .find("usage-date-range-trigger")
+            .expect("date range trigger");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.05);
+        assert!(rt.find("usage-date-picker-popover").is_some());
+        rt.update(|s, tx| {
+            assert!(ui::handle_global_shortcut(s, &key(Key::Escape), tx));
+        });
+        rt.frame(0.05);
+        assert!(rt.find("usage-date-picker-popover").is_none());
+
+        // Switch to「账号额度」tab and verify all quota windows & pin-to-ring controls.
+        let (qtx, qty) = rt.find("usage-top-tab-quotas").expect("quotas top tab");
+        rt.pointer_down(qtx, qty);
+        rt.pointer_up(qtx, qty);
+        rt.frame(0.05);
+        assert_eq!(rt.state.usage.top_tab, crate::state::UsageTopTab::Quotas);
+        assert!(rt.find("usage-remaining-quota-section").is_some());
+        assert!(rt.find("usage-win-antigravity-gemini-5h").is_some());
+        assert!(rt.find("usage-win-opencode-go_rolling").is_some());
 
         // Pin OpenCode to the bottom-rail ring via pin button and verify ring resolves to OpenCode.
         let (px, py) = rt

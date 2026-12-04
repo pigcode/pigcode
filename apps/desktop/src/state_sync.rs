@@ -24,7 +24,8 @@ use pigcode_protocol::{
     DESKTOP_MAX_IMAGE_BYTES, DeviceRole, HostEvent, HostId, McpProbeSummary, McpServerEntry,
     McpServerScope, McpServerSource, McpToolSummary, McpTransport, PermissionMode, ProjectId,
     QuestionAnswer, RunId, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
-    ThreadEventPayload, ThreadId, ThreadStatus, UsageRange, WorktreeId, WorktreeStatus,
+    ThreadEventPayload, ThreadId, ThreadStatus, UsageLogSortBy, UsageRange, WorktreeId,
+    WorktreeStatus,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
@@ -46,7 +47,8 @@ use crate::state::{
     MultiInstanceProvider, NewInstanceDraft, OnboardingStep, OptimisticUserMessage, PrimaryNav,
     ProjectUiItem, RemoteHostDialog, RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask,
     SecretKvRow, SettingsSection, SkillEditorDraft, SkillImportDraft, ThreadDisplay,
-    TurnCheckpointDiff, UsageRingDisplay, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind,
+    TurnCheckpointDiff, UsageAggSortBy, UsageDateField, UsageDropdownKind, UsageRingDisplay,
+    UsageTopTab, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind,
     detect_claude_gateway_preset, sample_usage_summary, schedule_label_for_mins,
 };
 use crate::ui::theme::{
@@ -154,6 +156,9 @@ impl DesktopState {
             changed = true;
         }
         if self.poll_browser_probe() {
+            changed = true;
+        }
+        if self.poll_usage_dashboard() {
             changed = true;
         }
         // Poll pairing.view periodically while a live pairing invitation is visible in Settings.
@@ -1250,8 +1255,15 @@ impl DesktopState {
             BridgeEvent::UsageSummaryLoaded { host_id, result } => {
                 if self.usage_host_id() == host_id {
                     self.usage.loading = false;
+                    self.usage.last_auto_refresh_at = Instant::now();
                     match result {
                         Ok(summary) => {
+                            self.usage.page = summary.page;
+                            if let Some(ref sel) = self.usage.selected_log_id
+                                && !summary.recent_logs.iter().any(|l| l.id == *sel)
+                            {
+                                self.usage.selected_log_id = None;
+                            }
                             self.usage.summary = Some(summary);
                             self.usage.error = None;
                         }
@@ -7304,6 +7316,7 @@ impl DesktopState {
         self.rail_hovered = None;
         self.usage.ring_menu_open = false;
         self.usage.open_dropdown = None;
+        self.usage.last_auto_refresh_at = Instant::now();
         self.sidebar_menu_open = false;
         self.sidebar_context_menu = None;
         self.user_message_menu = None;
@@ -7322,9 +7335,29 @@ impl DesktopState {
         }
     }
 
+    /// Switches between top-level「用量分析」and「账号额度」tabs.
+    pub fn set_usage_top_tab(&mut self, tab: UsageTopTab) {
+        if self.usage.top_tab == tab {
+            return;
+        }
+        self.usage.top_tab = tab;
+        self.usage.open_dropdown = None;
+        self.usage.hovered_bucket = None;
+        if tab == UsageTopTab::Quotas && self.live_mode && !self.settings.agent_usage_checking {
+            let host_id = self.usage_host_id();
+            self.settings.agent_usage_checking = true;
+            self.send_bridge(BridgeCommand::AgentUsageCheck {
+                host_id,
+                instance_id: None,
+                force_refresh: false,
+            });
+        }
+    }
+
     /// Forces an immediate sync of local usage indexes + fresh remote subscription quota checks.
     pub fn refresh_usage_page(&mut self) {
         self.usage.open_dropdown = None;
+        self.usage.last_auto_refresh_at = Instant::now();
         self.request_usage_summary(true);
         if self.live_mode {
             let host_id = self.usage_host_id();
@@ -7341,10 +7374,95 @@ impl DesktopState {
 
     /// Requests aggregated usage metrics from Host (`usage.summary`) for the active filter set.
     pub fn request_usage_summary(&mut self, force_sync: bool) {
+        let query_trimmed = self.usage.last_submitted_query.trim();
+        let query_opt = (!query_trimmed.is_empty()).then(|| query_trimmed.to_owned());
+        let (start_ms, end_ms) = if self.usage.range == UsageRange::Custom {
+            let end = if self.usage.custom_live_end {
+                Some(crate::state::now_unix_ms())
+            } else {
+                self.usage.custom_end_ms
+            };
+            (self.usage.custom_start_ms, end)
+        } else {
+            (None, None)
+        };
+
         if !self.live_mode {
             self.usage.loading = false;
             self.usage.error = None;
-            self.usage.summary = Some(sample_usage_summary(self.usage.range));
+            let mut summary = sample_usage_summary(self.usage.range);
+            if let Some(ref pf) = self.usage.provider_filter {
+                summary.recent_logs.retain(|l| l.provider_kind == *pf);
+                summary.by_instance.retain(|i| i.provider_kind == *pf);
+            }
+            if let Some(ref inf) = self.usage.instance_filter {
+                summary.recent_logs.retain(|l| l.instance_id == *inf);
+                summary.by_instance.retain(|i| i.instance_id == *inf);
+            }
+            if let Some(ref mf) = self.usage.model_filter {
+                summary.recent_logs.retain(|l| l.model_id == *mf);
+                summary.by_model.retain(|m| m.model_id == *mf);
+            }
+            if let Some(ref q) = query_opt {
+                let ql = q.to_ascii_lowercase();
+                summary.recent_logs.retain(|l| {
+                    l.model_id.to_ascii_lowercase().contains(&ql)
+                        || l.display_name.to_ascii_lowercase().contains(&ql)
+                        || l.id.to_ascii_lowercase().contains(&ql)
+                        || l.session_id
+                            .as_deref()
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(&ql))
+                });
+            }
+            match self.usage.sort_by {
+                UsageLogSortBy::TimeDesc => {
+                    summary
+                        .recent_logs
+                        .sort_by_key(|b| std::cmp::Reverse(b.created_at_ms));
+                }
+                UsageLogSortBy::CostDesc => {
+                    summary.recent_logs.sort_by(|a, b| {
+                        b.cost_usd
+                            .unwrap_or(-1.0)
+                            .total_cmp(&a.cost_usd.unwrap_or(-1.0))
+                    });
+                }
+                UsageLogSortBy::TokensDesc => {
+                    summary.recent_logs.sort_by(|a, b| {
+                        let bt = b.input_tokens
+                            + b.output_tokens
+                            + b.cached_input_tokens
+                            + b.cache_creation_tokens;
+                        let at = a.input_tokens
+                            + a.output_tokens
+                            + a.cached_input_tokens
+                            + a.cache_creation_tokens;
+                        bt.cmp(&at)
+                    });
+                }
+                UsageLogSortBy::LatencyDesc => {
+                    summary
+                        .recent_logs
+                        .sort_by_key(|b| std::cmp::Reverse(b.latency_ms.unwrap_or(0)));
+                }
+                UsageLogSortBy::SpeedDesc => {
+                    summary.recent_logs.sort_by(|a, b| {
+                        b.output_tps
+                            .unwrap_or(-1.0)
+                            .total_cmp(&a.output_tps.unwrap_or(-1.0))
+                    });
+                }
+            }
+            if let (Some(s), Some(e)) = (start_ms, end_ms) {
+                summary.range_start_ms = Some(s);
+                summary.range_end_ms = Some(e);
+            }
+            if let Some(ref sel) = self.usage.selected_log_id
+                && !summary.recent_logs.iter().any(|l| l.id == *sel)
+            {
+                self.usage.selected_log_id = None;
+            }
+            self.usage.summary = Some(summary);
             return;
         }
         let host_id = self.usage_host_id();
@@ -7354,20 +7472,172 @@ impl DesktopState {
             host_id,
             params: UsageSummaryParams {
                 range: self.usage.range,
+                start_ms,
+                end_ms,
                 provider_kind: self.usage.provider_filter.clone(),
                 instance_id: self.usage.instance_filter.clone(),
                 model_id: self.usage.model_filter.clone(),
+                query: query_opt,
+                sort_by: self.usage.sort_by,
+                page: self.usage.page,
+                page_size: self.usage.page_size,
                 force_sync,
             },
         });
     }
 
     pub fn set_usage_range(&mut self, range: UsageRange) {
-        if self.usage.range == range {
+        self.usage.open_dropdown = None;
+        self.usage.date_error = None;
+        if self.usage.range == range && range != UsageRange::Custom {
             return;
         }
         self.usage.range = range;
+        self.usage.page = 0;
         self.usage.hovered_bucket = None;
+        self.usage.selected_log_id = None;
+        self.request_usage_summary(false);
+    }
+
+    /// Toggles the custom date-range & calendar popover, initializing draft inputs from the active window.
+    pub fn toggle_usage_date_picker(&mut self) {
+        if self.usage.open_dropdown == Some(UsageDropdownKind::DateRange) {
+            self.usage.open_dropdown = None;
+            self.usage.date_error = None;
+            return;
+        }
+        use chrono::{Datelike, Duration as ChronoDuration, Local, TimeZone};
+        let now_local = Local::now();
+        let default_start_ms = self
+            .usage
+            .custom_start_ms
+            .or_else(|| self.usage.summary.as_ref().and_then(|s| s.range_start_ms))
+            .unwrap_or_else(|| (now_local - ChronoDuration::days(6)).timestamp_millis());
+        let default_end_ms = self
+            .usage
+            .custom_end_ms
+            .or_else(|| self.usage.summary.as_ref().and_then(|s| s.range_end_ms))
+            .unwrap_or_else(|| now_local.timestamp_millis());
+        let start_dt = Local
+            .timestamp_millis_opt(default_start_ms)
+            .single()
+            .unwrap_or(now_local - ChronoDuration::days(6));
+        let end_dt = Local
+            .timestamp_millis_opt(default_end_ms)
+            .single()
+            .unwrap_or(now_local);
+
+        self.usage.cal_year = end_dt.year();
+        self.usage.cal_month = end_dt.month();
+        self.usage.date_field = UsageDateField::Start;
+        self.usage
+            .start_date_edit
+            .replace_text(start_dt.format("%Y-%m-%d").to_string());
+        self.usage
+            .start_time_edit
+            .replace_text(start_dt.format("%H:%M").to_string());
+        self.usage
+            .end_date_edit
+            .replace_text(end_dt.format("%Y-%m-%d").to_string());
+        self.usage
+            .end_time_edit
+            .replace_text(end_dt.format("%H:%M").to_string());
+        self.usage.date_error = None;
+        self.usage.open_dropdown = Some(UsageDropdownKind::DateRange);
+    }
+
+    pub fn shift_usage_calendar_month(&mut self, delta: i32) {
+        let mut y = self.usage.cal_year;
+        let mut m = self.usage.cal_month as i32 + delta;
+        while m < 1 {
+            m += 12;
+            y -= 1;
+        }
+        while m > 12 {
+            m -= 12;
+            y += 1;
+        }
+        self.usage.cal_year = y.clamp(2020, 2099);
+        self.usage.cal_month = m as u32;
+    }
+
+    pub fn pick_usage_calendar_day(&mut self, year: i32, month: u32, day: u32) {
+        let formatted = format!("{year:04}-{month:02}-{day:02}");
+        match self.usage.date_field {
+            UsageDateField::Start => {
+                self.usage.start_date_edit.replace_text(&formatted);
+                self.usage.date_field = UsageDateField::End;
+            }
+            UsageDateField::End => {
+                self.usage.end_date_edit.replace_text(&formatted);
+                self.usage.custom_live_end = false;
+                self.usage.date_field = UsageDateField::Start;
+            }
+        }
+        self.usage.date_error = None;
+    }
+
+    pub fn apply_usage_custom_range(&mut self) {
+        use chrono::{Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+        let parse_local_ms = |date_s: &str, time_s: &str, default_time: NaiveTime| -> Option<i64> {
+            let d = NaiveDate::parse_from_str(date_s.trim(), "%Y-%m-%d").ok()?;
+            let trimmed_t = time_s.trim();
+            let t = if trimmed_t.is_empty() {
+                default_time
+            } else {
+                NaiveTime::parse_from_str(trimmed_t, "%H:%M")
+                    .or_else(|_| NaiveTime::parse_from_str(trimmed_t, "%H:%M:%S"))
+                    .ok()?
+            };
+            let ndt = NaiveDateTime::new(d, t);
+            match Local.from_local_datetime(&ndt) {
+                LocalResult::Single(dt) => Some(dt.timestamp_millis()),
+                LocalResult::Ambiguous(a, _) => Some(a.timestamp_millis()),
+                LocalResult::None => None,
+            }
+        };
+
+        let Some(start_ms) = parse_local_ms(
+            &self.usage.start_date_edit.text,
+            &self.usage.start_time_edit.text,
+            NaiveTime::from_hms_opt(0, 0, 0).expect("valid midnight"),
+        ) else {
+            self.usage.date_error = Some("开始日期或时间格式无效（需 YYYY-MM-DD / HH:MM）".into());
+            return;
+        };
+
+        let end_ms = if self.usage.custom_live_end {
+            crate::state::now_unix_ms()
+        } else {
+            let Some(e) = parse_local_ms(
+                &self.usage.end_date_edit.text,
+                &self.usage.end_time_edit.text,
+                NaiveTime::from_hms_opt(23, 59, 59).expect("valid end of day"),
+            ) else {
+                self.usage.date_error =
+                    Some("结束日期或时间格式无效（需 YYYY-MM-DD / HH:MM）".into());
+                return;
+            };
+            e
+        };
+
+        if end_ms <= start_ms {
+            self.usage.date_error = Some("结束时间必须晚于开始时间".into());
+            return;
+        }
+
+        self.usage.custom_start_ms = Some(start_ms);
+        self.usage.custom_end_ms = if self.usage.custom_live_end {
+            None
+        } else {
+            Some(end_ms)
+        };
+        self.usage.range = UsageRange::Custom;
+        self.usage.date_error = None;
+        self.usage.open_dropdown = None;
+        self.usage.page = 0;
+        self.usage.hovered_bucket = None;
+        self.usage.selected_log_id = None;
         self.request_usage_summary(false);
     }
 
@@ -7378,8 +7648,10 @@ impl DesktopState {
         self.usage.provider_filter = provider;
         self.usage.instance_filter = None;
         self.usage.model_filter = None;
+        self.usage.page = 0;
         self.usage.open_dropdown = None;
         self.usage.hovered_bucket = None;
+        self.usage.selected_log_id = None;
         self.request_usage_summary(false);
     }
 
@@ -7389,8 +7661,10 @@ impl DesktopState {
         }
         self.usage.instance_filter = instance_id;
         self.usage.model_filter = None;
+        self.usage.page = 0;
         self.usage.open_dropdown = None;
         self.usage.hovered_bucket = None;
+        self.usage.selected_log_id = None;
         self.request_usage_summary(false);
     }
 
@@ -7399,9 +7673,188 @@ impl DesktopState {
             return;
         }
         self.usage.model_filter = model_id;
+        self.usage.page = 0;
+        self.usage.open_dropdown = None;
+        self.usage.hovered_bucket = None;
+        self.usage.selected_log_id = None;
+        self.request_usage_summary(false);
+    }
+
+    pub fn set_usage_search_query_immediate(&mut self, query: impl Into<String>) {
+        let q = query.into();
+        let trimmed = q.trim().to_owned();
+        self.usage.search_edit.replace_text(&trimmed);
+        self.usage.last_submitted_query = trimmed;
+        self.usage.last_search_edit_at = None;
+        self.usage.page = 0;
+        self.usage.selected_log_id = None;
+        self.usage.open_dropdown = None;
+        self.request_usage_summary(false);
+    }
+
+    pub fn submit_usage_search(&mut self) {
+        let trimmed = self.usage.search_edit.text.trim().to_owned();
+        if trimmed == self.usage.last_submitted_query {
+            self.usage.last_search_edit_at = None;
+            return;
+        }
+        self.usage.last_submitted_query = trimmed;
+        self.usage.last_search_edit_at = None;
+        self.usage.page = 0;
+        self.usage.selected_log_id = None;
+        self.request_usage_summary(false);
+    }
+
+    #[must_use]
+    pub fn has_active_usage_filters(&self) -> bool {
+        self.usage.provider_filter.is_some()
+            || self.usage.instance_filter.is_some()
+            || self.usage.model_filter.is_some()
+            || !self.usage.search_edit.text.trim().is_empty()
+    }
+
+    pub fn reset_usage_filters(&mut self) {
+        self.usage.provider_filter = None;
+        self.usage.instance_filter = None;
+        self.usage.model_filter = None;
+        self.usage.search_edit.replace_text("");
+        self.usage.last_submitted_query.clear();
+        self.usage.last_search_edit_at = None;
+        self.usage.page = 0;
+        self.usage.selected_log_id = None;
         self.usage.open_dropdown = None;
         self.usage.hovered_bucket = None;
         self.request_usage_summary(false);
+    }
+
+    pub fn set_usage_log_sort(&mut self, sort_by: UsageLogSortBy) {
+        self.usage.open_dropdown = None;
+        if self.usage.sort_by == sort_by {
+            return;
+        }
+        self.usage.sort_by = sort_by;
+        self.usage.page = 0;
+        self.usage.selected_log_id = None;
+        self.request_usage_summary(false);
+    }
+
+    pub fn set_usage_agg_sort(&mut self, sort_by: UsageAggSortBy) {
+        self.usage.open_dropdown = None;
+        self.usage.agg_sort_by = sort_by;
+    }
+
+    pub fn set_usage_page(&mut self, page: u32) {
+        let total_pages = self.usage_total_pages();
+        let clamped = page.min(total_pages.saturating_sub(1));
+        if self.usage.page == clamped {
+            return;
+        }
+        self.usage.page = clamped;
+        self.usage.selected_log_id = None;
+        self.request_usage_summary(false);
+    }
+
+    #[must_use]
+    pub fn usage_total_pages(&self) -> u32 {
+        let Some(ref s) = self.usage.summary else {
+            return 1;
+        };
+        let ps = u64::from(s.page_size.max(1));
+        s.total_log_count.div_ceil(ps).max(1) as u32
+    }
+
+    pub fn select_usage_log(&mut self, id: Option<String>) {
+        self.usage.selected_log_id = id;
+    }
+
+    pub fn select_adjacent_usage_log(&mut self, delta: isize) -> bool {
+        let Some(ref summary) = self.usage.summary else {
+            return false;
+        };
+        if summary.recent_logs.is_empty() {
+            return false;
+        }
+        let cur_idx = self
+            .usage
+            .selected_log_id
+            .as_deref()
+            .and_then(|id| summary.recent_logs.iter().position(|l| l.id == id));
+        let next_idx = match cur_idx {
+            Some(i) => {
+                let target = (i as isize + delta).clamp(0, summary.recent_logs.len() as isize - 1);
+                target as usize
+            }
+            None => 0,
+        };
+        let next_id = summary.recent_logs[next_idx].id.clone();
+        if self.usage.selected_log_id.as_deref() == Some(next_id.as_str()) {
+            return false;
+        }
+        self.usage.selected_log_id = Some(next_id);
+        true
+    }
+
+    pub fn set_usage_refresh_interval(&mut self, secs: u64) {
+        self.usage.refresh_interval_secs = secs;
+        self.usage.last_auto_refresh_at = Instant::now();
+        self.usage.open_dropdown = None;
+    }
+
+    /// Periodic poll for Usage page search-query debounce and optional auto-refresh (active ONLY
+    /// while the user is viewing `PrimaryNav::Usage`).
+    pub fn poll_usage_dashboard(&mut self) -> bool {
+        if self.nav != PrimaryNav::Usage {
+            return false;
+        }
+        let mut changed = false;
+
+        // 1. Debounce live search box edits -> server query.
+        let current_q = self.usage.search_edit.text.trim();
+        if current_q != self.usage.last_submitted_query.as_str() {
+            match self.usage.last_search_edit_at {
+                None => {
+                    self.usage.last_search_edit_at = Some(Instant::now());
+                }
+                Some(t0) if t0.elapsed() >= Duration::from_millis(280) => {
+                    self.submit_usage_search();
+                    changed = true;
+                }
+                _ => {}
+            }
+        } else if self.usage.last_search_edit_at.is_some() {
+            self.usage.last_search_edit_at = None;
+        }
+
+        // 2. Auto-refresh timer while on Usage page (paused while editing custom date popover).
+        if self.live_mode
+            && self.usage.refresh_interval_secs > 0
+            && !self.usage.loading
+            && self.usage.open_dropdown != Some(UsageDropdownKind::DateRange)
+            && self.usage.last_auto_refresh_at.elapsed()
+                >= Duration::from_secs(self.usage.refresh_interval_secs)
+        {
+            self.usage.last_auto_refresh_at = Instant::now();
+            match self.usage.top_tab {
+                UsageTopTab::Analytics => {
+                    self.request_usage_summary(false);
+                    changed = true;
+                }
+                UsageTopTab::Quotas => {
+                    if !self.settings.agent_usage_checking {
+                        let host_id = self.usage_host_id();
+                        self.settings.agent_usage_checking = true;
+                        self.send_bridge(BridgeCommand::AgentUsageCheck {
+                            host_id,
+                            instance_id: None,
+                            force_refresh: false,
+                        });
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        changed
     }
 
     /// Pins a specific instance ID (or `None` for automatic mode) to the bottom-rail usage ring.

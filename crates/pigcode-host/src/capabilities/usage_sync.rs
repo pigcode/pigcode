@@ -23,7 +23,7 @@ use crate::storage::{ExternalUsageRecord, StorageHandle, UsageSyncWatermark};
 /// Sentinel key in `usage_sync_state` recording the scanner/pricing schema version.
 /// When bumped, stale external usage rows and watermarks are atomically cleared and rebuilt once.
 const USAGE_SYNC_VERSION_KEY: &str = "__usage_sync_version__";
-const USAGE_SYNC_SCHEMA_VERSION: i64 = 2;
+const USAGE_SYNC_SCHEMA_VERSION: i64 = 3;
 
 /// Minimum interval between automatic disk rescans unless `force_sync == true`.
 const DEFAULT_SYNC_THROTTLE: Duration = Duration::from_secs(15);
@@ -537,6 +537,9 @@ pub fn scan_claude_dir_incremental(
         for _ in 0..worker_count {
             handles.push(s.spawn(|| {
                 let usage_finder = memchr::memmem::Finder::new(b"\"usage\"");
+                let user_finder = memchr::memmem::Finder::new(b"\"type\":\"user\"");
+                let user_finder_sp = memchr::memmem::Finder::new(b"\"type\": \"user\"");
+                let ts_finder = memchr::memmem::Finder::new(b"\"timestamp\"");
                 let mut line_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
                 let mut local_records = Vec::new();
                 let mut local_watermarks = Vec::new();
@@ -552,6 +555,9 @@ pub fn scan_claude_dir_incremental(
                         sync_key,
                         now_ms,
                         &usage_finder,
+                        &user_finder,
+                        &user_finder_sp,
+                        &ts_finder,
                         &mut line_buf,
                         &mut local_records,
                         &mut local_watermarks,
@@ -580,6 +586,9 @@ fn scan_single_claude_file(
     sync_key: &str,
     now_ms: i64,
     usage_finder: &memchr::memmem::Finder<'_>,
+    user_finder: &memchr::memmem::Finder<'_>,
+    user_finder_sp: &memchr::memmem::Finder<'_>,
+    ts_finder: &memchr::memmem::Finder<'_>,
     line_buf: &mut Vec<u8>,
     out_records: &mut Vec<ExternalUsageRecord>,
     out_watermarks: &mut Vec<UsageSyncWatermark>,
@@ -593,10 +602,22 @@ fn scan_single_claude_file(
         .and_then(|s| s.to_str())
         .unwrap_or("session");
 
-    // Streaming dedupe within the file:
-    // key -> (model, fresh_in, output, cache_read, cache_create, cost, ts_ms)
-    type ClaudeDedupRow = (String, u64, u64, u64, u64, Option<f64>, i64);
+    struct ClaudeDedupRow {
+        model_id: String,
+        fresh_in: u64,
+        output: u64,
+        cache_read: u64,
+        cache_create: u64,
+        raw_cost: Option<f64>,
+        ts_ms: i64,
+        first_chunk_ts: i64,
+        last_chunk_ts: i64,
+        trigger_ts: Option<i64>,
+        session_id: String,
+    }
+
     let mut deduped: HashMap<String, ClaudeDedupRow> = HashMap::new();
+    let mut last_user_ts: Option<i64> = None;
     let mut line_idx = 0usize;
 
     loop {
@@ -610,7 +631,13 @@ fn scan_single_claude_file(
         line_idx += 1;
 
         // SIMD pre-filter: >95% of JSONL lines have no `"usage"` key.
+        // Still extract `"timestamp"` cheaply on `"type":"user"` lines so TTFT / latency can be measured.
         if usage_finder.find(line_buf).is_none() {
+            if (user_finder.find(line_buf).is_some() || user_finder_sp.find(line_buf).is_some())
+                && let Some(ts) = extract_json_timestamp_ms_fast(line_buf, ts_finder)
+            {
+                last_user_ts = Some(ts);
+            }
             continue;
         }
         let Ok(line_str) = std::str::from_utf8(line_buf) else {
@@ -623,6 +650,12 @@ fn scan_single_claude_file(
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
+        if val.get("type").and_then(Value::as_str) == Some("user") {
+            if let Some(ts) = val.get("timestamp").and_then(parse_timestamp_ms_value) {
+                last_user_ts = Some(ts);
+            }
+            continue;
+        }
         let Some(msg) = val.get("message").and_then(Value::as_object) else {
             continue;
         };
@@ -667,9 +700,13 @@ fn scan_single_claude_file(
             .or_else(|| val.get("cost_usd"))
             .and_then(Value::as_f64)
             .filter(|c| c.is_finite() && *c > 0.0);
-        let cost = raw_cost.or_else(|| {
-            estimate_cost_usd_detailed(&model_id, fresh_in, output, cache_read, cache_create)
-        });
+        let session_id = val
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(file_stem)
+            .to_owned();
 
         let msg_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
         let req_id = val.get("requestId").and_then(Value::as_str).unwrap_or("");
@@ -683,49 +720,103 @@ fn scan_single_claude_file(
             .saturating_add(output)
             .saturating_add(cache_read)
             .saturating_add(cache_create);
-        let replace = match deduped.get(&dedup_key) {
-            None => true,
-            Some(prev) => {
-                let prev_total = prev
-                    .1
-                    .saturating_add(prev.2)
-                    .saturating_add(prev.3)
-                    .saturating_add(prev.4);
-                total >= prev_total
+        match deduped.get_mut(&dedup_key) {
+            None => {
+                deduped.insert(
+                    dedup_key,
+                    ClaudeDedupRow {
+                        model_id,
+                        fresh_in,
+                        output,
+                        cache_read,
+                        cache_create,
+                        raw_cost,
+                        ts_ms,
+                        first_chunk_ts: ts_ms,
+                        last_chunk_ts: ts_ms,
+                        trigger_ts: last_user_ts,
+                        session_id,
+                    },
+                );
             }
-        };
-        if replace {
-            deduped.insert(
-                dedup_key,
-                (
-                    model_id,
-                    fresh_in,
-                    output,
-                    cache_read,
-                    cache_create,
-                    cost,
-                    ts_ms,
-                ),
-            );
+            Some(prev) => {
+                prev.first_chunk_ts = prev.first_chunk_ts.min(ts_ms);
+                prev.last_chunk_ts = prev.last_chunk_ts.max(ts_ms);
+                let prev_total = prev
+                    .fresh_in
+                    .saturating_add(prev.output)
+                    .saturating_add(prev.cache_read)
+                    .saturating_add(prev.cache_create);
+                if total >= prev_total {
+                    prev.model_id = model_id;
+                    prev.fresh_in = fresh_in;
+                    prev.output = output;
+                    prev.cache_read = cache_read;
+                    prev.cache_create = cache_create;
+                    prev.raw_cost = raw_cost.or(prev.raw_cost);
+                    prev.ts_ms = ts_ms;
+                    prev.session_id = session_id;
+                }
+            }
         }
     }
 
-    for (dk, (model_id, fresh_in, output, cache_read, cache_create, cost, ts_ms)) in deduped {
-        // Align with cc-switch & T3 Code:
-        // - total_tokens = fresh_in + cache_create + output + cache_read
-        // - cache_hit_rate = cache_read / (fresh_in + cache_create + cache_read)
-        // Store `input_tokens = fresh_in + cache_create` and `cached_input_tokens = cache_read`
-        // while computing `cost_usd` using all four channels individually.
+    for (dk, row) in deduped {
+        let mut first_token_ms = row.trigger_ts.and_then(|t0| {
+            let d = row.first_chunk_ts.saturating_sub(t0);
+            (d > 0 && d < 300_000).then_some(d as u64)
+        });
+        let latency_ms = row
+            .trigger_ts
+            .and_then(|t0| {
+                let d = row.last_chunk_ts.saturating_sub(t0);
+                (d > 0 && d < 600_000).then_some(d as u64)
+            })
+            .or_else(|| {
+                let d = row.last_chunk_ts.saturating_sub(row.first_chunk_ts);
+                (d > 0 && d < 600_000).then_some(d as u64)
+            });
+        if let (Some(ft), Some(lat)) = (first_token_ms, latency_ms)
+            && ft > lat
+        {
+            first_token_ms = Some(lat);
+        }
+        let decode_ms = latency_ms
+            .zip(first_token_ms)
+            .and_then(|(l, ft)| l.checked_sub(ft));
+        let output_tps = compute_output_tps(row.output, latency_ms, decode_ms);
+
+        let costs = resolve_cost_channels(
+            row.raw_cost,
+            false,
+            &row.model_id,
+            row.fresh_in,
+            row.output,
+            row.cache_read,
+            row.cache_create,
+        );
+
         out_records.push(ExternalUsageRecord {
             record_key: format!("claude:{instance_id}:{dk}"),
             instance_id: instance_id.to_owned(),
             provider_kind: "claude".to_owned(),
-            model_id,
-            input_tokens: fresh_in.saturating_add(cache_create),
-            output_tokens: output,
-            cached_input_tokens: cache_read,
-            cost_usd: cost,
-            created_at_ms: ts_ms,
+            model_id: row.model_id,
+            input_tokens: row.fresh_in,
+            output_tokens: row.output,
+            cached_input_tokens: row.cache_read,
+            cache_creation_tokens: row.cache_create,
+            reasoning_tokens: 0,
+            cost_usd: costs.total,
+            input_cost_usd: costs.input,
+            output_cost_usd: costs.output,
+            cache_read_cost_usd: costs.cache_read,
+            cache_creation_cost_usd: costs.cache_creation,
+            latency_ms,
+            first_token_ms,
+            output_tps,
+            session_id: Some(row.session_id),
+            data_source: Some("claude_jsonl".to_owned()),
+            created_at_ms: row.ts_ms,
         });
     }
 
@@ -874,9 +965,12 @@ fn resolve_opencode_fork_origin(
     format!("{current}:{seq}")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_opencode_message_json(
     instance_id: &str,
     message_id: &str,
+    session_id: Option<&str>,
+    data_source: &str,
     data_json: &str,
     fallback_ts_ms: Option<i64>,
     now_ms: i64,
@@ -939,36 +1033,95 @@ fn parse_opencode_message_json(
         .get("cost")
         .and_then(Value::as_f64)
         .filter(|c| c.is_finite() && *c > 0.0);
-    let cost = if let Some(c) = raw_cost {
-        Some(c)
-    } else if is_gateway_free {
-        None
-    } else {
-        estimate_cost_usd_detailed(&model_id, input, output_total, cache_read, cache_write)
-    };
+    let costs = resolve_cost_channels(
+        raw_cost,
+        is_gateway_free,
+        &model_id,
+        input,
+        output_total,
+        cache_read,
+        cache_write,
+    );
 
-    let ts_ms = time_obj
+    let created_ms = time_obj
         .and_then(|t| t.get("created"))
         .and_then(Value::as_i64)
-        .filter(|t| *t > 0)
+        .filter(|t| *t > 0);
+    let completed_ms = time_obj
+        .and_then(|t| t.get("completed"))
+        .and_then(Value::as_i64)
+        .filter(|t| *t > 0);
+    let first_tok_abs = time_obj
+        .and_then(|t| t.get("firstToken"))
+        .and_then(Value::as_i64)
+        .filter(|t| *t > 0);
+    let streamed_abs = time_obj
+        .and_then(|t| t.get("streamed"))
+        .and_then(Value::as_i64)
+        .filter(|t| *t > 0);
+
+    let latency_ms = created_ms.zip(completed_ms).and_then(|(c, done)| {
+        let d = done.saturating_sub(c);
+        (d > 0 && d < 1_800_000).then_some(d as u64)
+    });
+    let mut first_token_ms = created_ms.zip(first_tok_abs).and_then(|(c, ft)| {
+        let d = ft.saturating_sub(c);
+        (d > 0 && d < 600_000).then_some(d as u64)
+    });
+    if let (Some(ft), Some(lat)) = (first_token_ms, latency_ms)
+        && ft > lat
+    {
+        first_token_ms = Some(lat);
+    }
+    let decode_ms = first_tok_abs.and_then(|ft| {
+        streamed_abs
+            .or(completed_ms)
+            .and_then(|end| (end > ft).then_some((end - ft) as u64))
+    });
+    let output_tps = compute_output_tps(output_total, latency_ms, decode_ms);
+
+    let ts_ms = created_ms
         .or_else(|| fallback_ts_ms.filter(|t| *t > 0))
         .unwrap_or(now_ms);
+    let resolved_session = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            val.get("sessionID")
+                .or_else(|| val.get("sessionId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
 
-    OpenCodeParsedMessage::Record(ExternalUsageRecord {
+    OpenCodeParsedMessage::Record(Box::new(ExternalUsageRecord {
         record_key: format!("opencode:{instance_id}:{message_id}"),
         instance_id: instance_id.to_owned(),
         provider_kind: "opencode".to_owned(),
         model_id,
-        input_tokens: input.saturating_add(cache_write),
+        input_tokens: input,
         output_tokens: output_total,
         cached_input_tokens: cache_read,
-        cost_usd: cost,
+        cache_creation_tokens: cache_write,
+        reasoning_tokens: reasoning.min(output_total),
+        cost_usd: costs.total,
+        input_cost_usd: costs.input,
+        output_cost_usd: costs.output,
+        cache_read_cost_usd: costs.cache_read,
+        cache_creation_cost_usd: costs.cache_creation,
+        latency_ms,
+        first_token_ms,
+        output_tps,
+        session_id: resolved_session,
+        data_source: Some(data_source.to_owned()),
         created_at_ms: ts_ms,
-    })
+    }))
 }
 
 enum OpenCodeParsedMessage {
-    Record(ExternalUsageRecord),
+    Record(Box<ExternalUsageRecord>),
     Incomplete,
     Skip,
 }
@@ -1125,13 +1278,15 @@ fn scan_opencode_db_inner(
                     match parse_opencode_message_json(
                         instance_id,
                         &message_id,
+                        Some(&session_id),
+                        "opencode_v2",
                         &data_json,
                         Some(time_created),
                         now_ms,
                     ) {
                         OpenCodeParsedMessage::Record(rec) => {
                             if seen_msg_ids.insert(message_id) {
-                                out_records.push(rec);
+                                out_records.push(*rec);
                             }
                         }
                         OpenCodeParsedMessage::Incomplete => {
@@ -1199,13 +1354,15 @@ fn scan_opencode_db_inner(
                     match parse_opencode_message_json(
                         instance_id,
                         &message_id,
+                        Some(&session_id),
+                        "opencode_v1",
                         &data_json,
                         Some(time_created),
                         now_ms,
                     ) {
                         OpenCodeParsedMessage::Record(rec) => {
                             if seen_msg_ids.insert(message_id) {
-                                out_records.push(rec);
+                                out_records.push(*rec);
                             }
                         }
                         OpenCodeParsedMessage::Incomplete => {
@@ -1272,10 +1429,22 @@ fn scan_opencode_legacy_json_dir(
             continue;
         };
         let fallback_ms = (mtime_ns > 0).then_some(mtime_ns / 1_000_000);
-        match parse_opencode_message_json(instance_id, &msg_id, &raw, fallback_ms, now_ms) {
+        let parent_sid = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str());
+        match parse_opencode_message_json(
+            instance_id,
+            &msg_id,
+            parent_sid,
+            "opencode_json",
+            &raw,
+            fallback_ms,
+            now_ms,
+        ) {
             OpenCodeParsedMessage::Record(rec) => {
                 if seen_msg_ids.insert(msg_id) {
-                    out_records.push(rec);
+                    out_records.push(*rec);
                 }
                 out_watermarks.push(UsageSyncWatermark {
                     sync_key,
@@ -1413,6 +1582,7 @@ fn scan_codex_dir_with_budget(
                             parse_codex_stream(
                                 instance_id,
                                 path,
+                                *is_zst,
                                 &mut *reader,
                                 &finders,
                                 &mut line_buf,
@@ -1449,6 +1619,16 @@ struct CodexLineFinders {
     token_count: memchr::memmem::Finder<'static>,
     turn_context: memchr::memmem::Finder<'static>,
     session_meta: memchr::memmem::Finder<'static>,
+    response_item: memchr::memmem::Finder<'static>,
+    user_message: memchr::memmem::Finder<'static>,
+    fn_call_out: memchr::memmem::Finder<'static>,
+    custom_tool_out: memchr::memmem::Finder<'static>,
+    role_user: memchr::memmem::Finder<'static>,
+    type_reasoning: memchr::memmem::Finder<'static>,
+    type_fn_call: memchr::memmem::Finder<'static>,
+    type_custom_tool: memchr::memmem::Finder<'static>,
+    role_assistant: memchr::memmem::Finder<'static>,
+    timestamp: memchr::memmem::Finder<'static>,
 }
 
 impl CodexLineFinders {
@@ -1458,11 +1638,21 @@ impl CodexLineFinders {
             token_count: memchr::memmem::Finder::new(b"\"token_count\""),
             turn_context: memchr::memmem::Finder::new(b"\"turn_context\""),
             session_meta: memchr::memmem::Finder::new(b"\"session_meta\""),
+            response_item: memchr::memmem::Finder::new(b"\"response_item\""),
+            user_message: memchr::memmem::Finder::new(b"\"user_message\""),
+            fn_call_out: memchr::memmem::Finder::new(b"\"function_call_output\""),
+            custom_tool_out: memchr::memmem::Finder::new(b"\"custom_tool_call_output\""),
+            role_user: memchr::memmem::Finder::new(b"\"role\":\"user\""),
+            type_reasoning: memchr::memmem::Finder::new(b"\"type\":\"reasoning\""),
+            type_fn_call: memchr::memmem::Finder::new(b"\"type\":\"function_call\""),
+            type_custom_tool: memchr::memmem::Finder::new(b"\"type\":\"custom_tool_call\""),
+            role_assistant: memchr::memmem::Finder::new(b"\"role\":\"assistant\""),
+            timestamp: memchr::memmem::Finder::new(b"\"timestamp\""),
         }
     }
 
     #[inline]
-    fn matches(&self, line: &[u8]) -> bool {
+    fn matches_usage_or_meta(&self, line: &[u8]) -> bool {
         self.token_usage_record.find(line).is_some()
             || self.token_count.find(line).is_some()
             || self.turn_context.find(line).is_some()
@@ -1476,6 +1666,7 @@ struct CodexTokenTuple {
     cache_read: u64,
     cache_write: u64,
     output: u64,
+    reasoning: u64,
 }
 
 fn parse_codex_token_tuple(obj: &serde_json::Map<String, Value>) -> CodexTokenTuple {
@@ -1491,6 +1682,10 @@ fn parse_codex_token_tuple(obj: &serde_json::Map<String, Value>) -> CodexTokenTu
             .and_then(Value::as_u64)
             .unwrap_or(0),
         output: obj.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+        reasoning: obj
+            .get("reasoning_output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
     }
 }
 
@@ -1511,9 +1706,11 @@ fn is_codex_forked_meta(payload: &serde_json::Map<String, Value>) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_codex_stream(
     instance_id: &str,
     path: &Path,
+    is_zst: bool,
     reader: &mut dyn BufRead,
     finders: &CodexLineFinders,
     line_buf: &mut Vec<u8>,
@@ -1531,6 +1728,7 @@ fn parse_codex_stream(
         .unwrap_or("session")
         .to_owned();
 
+    let data_source = if is_zst { "codex_zst" } else { "codex_jsonl" };
     let mut session_id = fallback_sid;
     let mut current_model = "gpt-5".to_owned();
     let mut prev_total: Option<CodexTokenTuple> = None;
@@ -1539,6 +1737,8 @@ fn parse_codex_stream(
     let mut request_ledger_active = false;
     let mut suppressing_fork_copies = false;
     let mut fork_copy_anchor_ms = 0i64;
+    let mut req_start_ts: Option<i64> = None;
+    let mut first_out_ts: Option<i64> = None;
 
     loop {
         line_buf.clear();
@@ -1549,8 +1749,41 @@ fn parse_codex_stream(
             break;
         }
 
-        // SIMD pre-filter: skips ~98% of Codex rollout lines without UTF-8 or JSON cost.
-        if !finders.matches(line_buf) {
+        // Fast SIMD path for timing-only lines (`response_item`, `user_message`) without full JSON decode.
+        if !finders.matches_usage_or_meta(line_buf) {
+            let head = &line_buf[..line_buf.len().min(320)];
+            if finders.user_message.find(head).is_some() {
+                if let Some(ts) = extract_json_timestamp_ms_fast(line_buf, &finders.timestamp) {
+                    req_start_ts = Some(ts);
+                    first_out_ts = None;
+                }
+            } else if finders.response_item.find(head).is_some()
+                || (line_buf.len() <= 2048 && finders.response_item.find(line_buf).is_some())
+            {
+                let scan = if line_buf.len() <= 2048 {
+                    &line_buf[..]
+                } else {
+                    head
+                };
+                if finders.fn_call_out.find(scan).is_some()
+                    || finders.custom_tool_out.find(scan).is_some()
+                    || finders.role_user.find(scan).is_some()
+                {
+                    if let Some(ts) = extract_json_timestamp_ms_fast(line_buf, &finders.timestamp) {
+                        req_start_ts = Some(ts);
+                        first_out_ts = None;
+                    }
+                } else if req_start_ts.is_some()
+                    && first_out_ts.is_none()
+                    && (finders.type_reasoning.find(scan).is_some()
+                        || finders.type_fn_call.find(scan).is_some()
+                        || finders.type_custom_tool.find(scan).is_some()
+                        || finders.role_assistant.find(scan).is_some())
+                    && let Some(ts) = extract_json_timestamp_ms_fast(line_buf, &finders.timestamp)
+                {
+                    first_out_ts = Some(ts);
+                }
+            }
             continue;
         }
 
@@ -1590,6 +1823,10 @@ fn parse_codex_stream(
             }
             "turn_context" => {
                 request_ledger_active = false;
+                if let Some(ts) = val.get("timestamp").and_then(parse_timestamp_ms_value) {
+                    req_start_ts = Some(ts);
+                    first_out_ts = None;
+                }
                 if let Some(m) = payload
                     .and_then(|p| p.get("model"))
                     .and_then(Value::as_str)
@@ -1636,7 +1873,23 @@ fn parse_codex_stream(
                 if fresh_in == 0 && u.cache_read == 0 && u.cache_write == 0 && u.output == 0 {
                     continue;
                 }
-                let cost = estimate_cost_usd_detailed(
+                let latency_ms = req_start_ts.and_then(|t0| {
+                    let d = ts_ms.saturating_sub(t0);
+                    (d > 0 && d < 600_000).then_some(d as u64)
+                });
+                let first_token_ms = req_start_ts.zip(first_out_ts).and_then(|(t0, ft)| {
+                    let d = ft.saturating_sub(t0);
+                    (d > 0 && latency_ms.is_none_or(|l| (d as u64) <= l)).then_some(d as u64)
+                });
+                // Codex emits `reasoning` items after the reasoning block finishes, so use full
+                // turn latency as the denominator for realistic effective throughput.
+                let output_tps = compute_output_tps(u.output, latency_ms, None);
+                req_start_ts = Some(ts_ms);
+                first_out_ts = None;
+
+                let costs = resolve_cost_channels(
+                    None,
+                    false,
                     &current_model,
                     fresh_in,
                     u.output,
@@ -1648,10 +1901,21 @@ fn parse_codex_stream(
                     instance_id: instance_id.to_owned(),
                     provider_kind: "codex".to_owned(),
                     model_id: current_model.clone(),
-                    input_tokens: fresh_in.saturating_add(u.cache_write),
+                    input_tokens: fresh_in,
                     output_tokens: u.output,
                     cached_input_tokens: u.cache_read,
-                    cost_usd: cost,
+                    cache_creation_tokens: u.cache_write,
+                    reasoning_tokens: u.reasoning.min(u.output),
+                    cost_usd: costs.total,
+                    input_cost_usd: costs.input,
+                    output_cost_usd: costs.output,
+                    cache_read_cost_usd: costs.cache_read,
+                    cache_creation_cost_usd: costs.cache_creation,
+                    latency_ms,
+                    first_token_ms,
+                    output_tps,
+                    session_id: Some(session_id.clone()),
+                    data_source: Some(data_source.to_owned()),
                     created_at_ms: ts_ms,
                 });
             }
@@ -1716,6 +1980,7 @@ fn parse_codex_stream(
                             cache_read: ct.cache_read.saturating_sub(pt.cache_read),
                             cache_write: ct.cache_write.saturating_sub(pt.cache_write),
                             output: ct.output.saturating_sub(pt.output),
+                            reasoning: ct.reasoning.saturating_sub(pt.reasoning),
                         },
                     }
                 } else {
@@ -1738,8 +2003,22 @@ fn parse_codex_stream(
                     continue;
                 }
 
+                let latency_ms = req_start_ts.and_then(|t0| {
+                    let d = ts_ms.saturating_sub(t0);
+                    (d > 0 && d < 600_000).then_some(d as u64)
+                });
+                let first_token_ms = req_start_ts.zip(first_out_ts).and_then(|(t0, ft)| {
+                    let d = ft.saturating_sub(t0);
+                    (d > 0 && latency_ms.is_none_or(|l| (d as u64) <= l)).then_some(d as u64)
+                });
+                let output_tps = compute_output_tps(delta.output, latency_ms, None);
+                req_start_ts = Some(ts_ms);
+                first_out_ts = None;
+
                 event_idx += 1;
-                let cost = estimate_cost_usd_detailed(
+                let costs = resolve_cost_channels(
+                    None,
+                    false,
                     &current_model,
                     fresh_in,
                     delta.output,
@@ -1751,10 +2030,21 @@ fn parse_codex_stream(
                     instance_id: instance_id.to_owned(),
                     provider_kind: "codex".to_owned(),
                     model_id: current_model.clone(),
-                    input_tokens: fresh_in.saturating_add(delta.cache_write),
+                    input_tokens: fresh_in,
                     output_tokens: delta.output,
                     cached_input_tokens: delta.cache_read,
-                    cost_usd: cost,
+                    cache_creation_tokens: delta.cache_write,
+                    reasoning_tokens: delta.reasoning.min(delta.output),
+                    cost_usd: costs.total,
+                    input_cost_usd: costs.input,
+                    output_cost_usd: costs.output,
+                    cache_read_cost_usd: costs.cache_read,
+                    cache_creation_cost_usd: costs.cache_creation,
+                    latency_ms,
+                    first_token_ms,
+                    output_tps,
+                    session_id: Some(session_id.clone()),
+                    data_source: Some(data_source.to_owned()),
                     created_at_ms: ts_ms,
                 });
             }
@@ -1924,6 +2214,30 @@ fn pb_extract_timestamp_ms(buf: &[u8]) -> Option<i64> {
     }
 }
 
+fn pb_extract_duration_ms(buf: &[u8]) -> Option<u64> {
+    let mut secs = 0u64;
+    let mut nanos = 0u64;
+    let mut saw_any = false;
+    for (f, val) in pb_decode_fields(buf) {
+        if let PbVal::Varint(v) = val {
+            if f == 1 {
+                secs = v;
+                saw_any = true;
+            } else if f == 2 {
+                nanos = v;
+                saw_any = true;
+            }
+        }
+    }
+    if !saw_any {
+        return None;
+    }
+    let ms = secs
+        .saturating_mul(1_000)
+        .saturating_add(nanos / 1_000_000);
+    (ms > 0 && ms < 1_800_000).then_some(ms)
+}
+
 fn antigravity_model_id_name(id: u64) -> Option<&'static str> {
     match id {
         246 => Some("gemini-2.5-pro"),
@@ -2037,6 +2351,7 @@ struct AgyUsageBlob {
     output_tokens: u64,
     cache_read_tokens: u64,
     cache_create_tokens: u64,
+    reasoning_tokens: u64,
     resp_id: Option<String>,
     dedup_id: Option<String>,
 }
@@ -2088,6 +2403,7 @@ fn parse_agy_usage_blob(ub: &[u8]) -> AgyUsageBlob {
     }
 
     let output_tokens = output_f3.max(out_f9.saturating_add(out_f10));
+    let reasoning_tokens = out_f9.min(output_tokens);
     let dedup_id = id_11
         .map(|s| format!("11:{s}"))
         .or_else(|| id_12.map(|s| format!("12:{s}")))
@@ -2099,6 +2415,7 @@ fn parse_agy_usage_blob(ub: &[u8]) -> AgyUsageBlob {
         output_tokens,
         cache_read_tokens,
         cache_create_tokens,
+        reasoning_tokens,
         resp_id: id_7,
         dedup_id,
     }
@@ -2113,6 +2430,9 @@ struct AgyCandidate {
     output_tokens: u64,
     cache_read_tokens: u64,
     cache_create_tokens: u64,
+    reasoning_tokens: u64,
+    latency_ms: Option<u64>,
+    first_token_ms: Option<u64>,
     timestamp_ms: i64,
     timestamp_quality: u8,
 }
@@ -2225,10 +2545,20 @@ pub fn scan_antigravity_conversations_dir_incremental(
         let mut learned_models: HashMap<u64, String> = HashMap::new();
         let mut resp_ts: HashMap<String, i64> = HashMap::new();
         let mut step_ts: HashMap<i64, i64> = HashMap::new();
+        let mut resp_timing: HashMap<String, (Option<u64>, Option<u64>)> = HashMap::new();
+        let mut step_timing: HashMap<i64, (Option<u64>, Option<u64>)> = HashMap::new();
         let mut candidates: HashMap<String, AgyCandidate> = HashMap::new();
 
-        // 1. Parse `steps.metadata` for timestamps AND step-level usage blobs.
-        type AgyStepRecord = (i64, Vec<AgyUsageBlob>, String, u64, Option<i64>);
+        // 1. Parse `steps.metadata` for timestamps, step timing, AND step-level usage blobs.
+        type AgyStepRecord = (
+            i64,
+            Vec<AgyUsageBlob>,
+            String,
+            u64,
+            Option<i64>,
+            Option<u64>,
+            Option<u64>,
+        );
         let mut step_records: Vec<AgyStepRecord> = Vec::new();
         if tables.contains("steps")
             && let Ok(mut stmt) =
@@ -2238,7 +2568,9 @@ pub fn scan_antigravity_conversations_dir_incremental(
             })
         {
             for (step_idx, meta_blob) in rows.flatten() {
-                let mut best_ts: Option<i64> = None;
+                let mut start_ts: Option<i64> = None;
+                let mut first_tok_ts: Option<i64> = None;
+                let mut done_ts: Option<i64> = None;
                 let mut resp_id: Option<String> = None;
                 let mut usages: Vec<AgyUsageBlob> = Vec::new();
                 let mut step_model_names: Vec<String> = Vec::new();
@@ -2246,14 +2578,19 @@ pub fn scan_antigravity_conversations_dir_incremental(
 
                 for (f, val) in pb_decode_fields(&meta_blob) {
                     match (f, val) {
-                        (7 | 8, PbVal::Bytes(b)) => {
+                        (1, PbVal::Bytes(b)) => {
                             if let Some(ts) = pb_extract_timestamp_ms(b) {
-                                best_ts = Some(ts);
+                                start_ts = Some(ts);
                             }
                         }
-                        (6 | 1, PbVal::Bytes(b)) if best_ts.is_none() => {
+                        (6, PbVal::Bytes(b)) => {
                             if let Some(ts) = pb_extract_timestamp_ms(b) {
-                                best_ts = Some(ts);
+                                first_tok_ts = Some(ts);
+                            }
+                        }
+                        (7 | 8, PbVal::Bytes(b)) => {
+                            if let Some(ts) = pb_extract_timestamp_ms(b) {
+                                done_ts = Some(ts);
                             }
                         }
                         (35, PbVal::Bytes(b)) => {
@@ -2302,10 +2639,28 @@ pub fn scan_antigravity_conversations_dir_incremental(
                     }
                 }
 
+                let best_ts = done_ts.or(first_tok_ts).or(start_ts);
+                let step_latency_ms = start_ts.zip(done_ts).and_then(|(s, e)| {
+                    let d = e.saturating_sub(s);
+                    (d > 0 && d < 1_800_000).then_some(d as u64)
+                });
+                let step_ttft_ms = start_ts.zip(first_tok_ts).and_then(|(s, ft)| {
+                    let d = ft.saturating_sub(s);
+                    (d > 0 && d < 600_000).then_some(d as u64)
+                });
+
                 if let Some(ts) = best_ts {
                     step_ts.insert(step_idx, ts);
-                    if let Some(rid) = resp_id {
-                        resp_ts.insert(rid, ts);
+                }
+                if step_latency_ms.is_some() || step_ttft_ms.is_some() {
+                    step_timing.insert(step_idx, (step_latency_ms, step_ttft_ms));
+                }
+                if let Some(rid) = resp_id {
+                    if let Some(ts) = best_ts {
+                        resp_ts.insert(rid.clone(), ts);
+                    }
+                    if step_latency_ms.is_some() || step_ttft_ms.is_some() {
+                        resp_timing.insert(rid, (step_latency_ms, step_ttft_ms));
                     }
                 }
                 let chosen_model = step_model_names
@@ -2325,12 +2680,20 @@ pub fn scan_antigravity_conversations_dir_incremental(
                         .or_insert_with(|| chosen_model.clone());
                 }
                 if !usages.is_empty() {
-                    step_records.push((step_idx, usages, chosen_model, step_model_id, best_ts));
+                    step_records.push((
+                        step_idx,
+                        usages,
+                        chosen_model,
+                        step_model_id,
+                        best_ts,
+                        step_latency_ms,
+                        step_ttft_ms,
+                    ));
                 }
             }
         }
 
-        // 2. Parse `gen_metadata` (primary usage field 4 + retry usages field 17).
+        // 2. Parse `gen_metadata` (primary usage field 4, retry usages field 17, durations 11/12).
         if tables.contains("gen_metadata")
             && let Ok(mut stmt) = conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
             && let Ok(rows) = stmt.query_map([], |row| {
@@ -2354,12 +2717,24 @@ pub fn scan_antigravity_conversations_dir_incremental(
                 let mut model_names: Vec<String> = Vec::new();
                 let mut entry_model_id = 0u64;
                 let mut gen_ts: Option<i64> = None;
+                let mut gen_ttft_ms: Option<u64> = None;
+                let mut gen_latency_ms: Option<u64> = None;
                 let mut last_step_index: Option<i64> = None;
 
                 for (f, val) in pb_decode_fields(meta_slice) {
                     match (f, val) {
                         (3, PbVal::Varint(v)) if v > 0 => entry_model_id = v,
                         (4, PbVal::Bytes(b)) => usages.push(parse_agy_usage_blob(b)),
+                        (11, PbVal::Bytes(b)) => {
+                            if let Some(d) = pb_extract_duration_ms(b) {
+                                gen_ttft_ms = Some(d);
+                            }
+                        }
+                        (12, PbVal::Bytes(b)) => {
+                            if let Some(d) = pb_extract_duration_ms(b) {
+                                gen_latency_ms = Some(d);
+                            }
+                        }
                         (17, PbVal::Bytes(b)) => {
                             for (rf, rval) in pb_decode_fields(b) {
                                 if rf == 2
@@ -2452,6 +2827,20 @@ pub fn scan_antigravity_conversations_dir_incremental(
                                     .copied()
                             })
                         });
+                    let fallback_timing = u
+                        .resp_id
+                        .as_deref()
+                        .and_then(|rid| resp_timing.get(rid).copied())
+                        .or_else(|| {
+                            last_step_index.and_then(|si| {
+                                step_timing
+                                    .get(&si)
+                                    .or_else(|| step_timing.get(&(si + 1)))
+                                    .copied()
+                            })
+                        });
+                    let latency_ms = gen_latency_ms.or_else(|| fallback_timing.and_then(|t| t.0));
+                    let first_token_ms = gen_ttft_ms.or_else(|| fallback_timing.and_then(|t| t.1));
                     let (timestamp_ms, timestamp_quality) = if let Some(ts) = exact_ts {
                         (ts, 2)
                     } else if let Some(ts) = traj_ts_ms {
@@ -2481,6 +2870,9 @@ pub fn scan_antigravity_conversations_dir_incremental(
                             output_tokens: u.output_tokens,
                             cache_read_tokens: u.cache_read_tokens,
                             cache_create_tokens: u.cache_create_tokens,
+                            reasoning_tokens: u.reasoning_tokens,
+                            latency_ms,
+                            first_token_ms,
                             timestamp_ms,
                             timestamp_quality,
                         },
@@ -2489,8 +2881,10 @@ pub fn scan_antigravity_conversations_dir_incremental(
             }
         }
 
-        // 3. Merge step-level usage blobs (captures step-only telemetry and enriches timestamps).
-        for (step_idx, usages, step_model, step_model_id, best_ts) in step_records {
+        // 3. Merge step-level usage blobs (captures step-only telemetry and enriches timestamps/timing).
+        for (step_idx, usages, step_model, step_model_id, best_ts, step_latency_ms, step_ttft_ms) in
+            step_records
+        {
             for (u_idx, u) in usages.into_iter().enumerate() {
                 if u.input_tokens == 0
                     && u.output_tokens == 0
@@ -2533,6 +2927,9 @@ pub fn scan_antigravity_conversations_dir_incremental(
                         output_tokens: u.output_tokens,
                         cache_read_tokens: u.cache_read_tokens,
                         cache_create_tokens: u.cache_create_tokens,
+                        reasoning_tokens: u.reasoning_tokens,
+                        latency_ms: step_latency_ms,
+                        first_token_ms: step_ttft_ms,
                         timestamp_ms,
                         timestamp_quality,
                     },
@@ -2555,7 +2952,21 @@ pub fn scan_antigravity_conversations_dir_incremental(
                 "antigravity-unknown".to_owned()
             };
 
-            let cost_usd = estimate_cost_usd_detailed(
+            let latency_ms = cand.latency_ms;
+            let mut first_token_ms = cand.first_token_ms;
+            if let (Some(ft), Some(lat)) = (first_token_ms, latency_ms)
+                && ft > lat
+            {
+                first_token_ms = Some(lat);
+            }
+            let decode_ms = latency_ms
+                .zip(first_token_ms)
+                .and_then(|(l, ft)| l.checked_sub(ft));
+            let output_tps = compute_output_tps(cand.output_tokens, latency_ms, decode_ms);
+
+            let costs = resolve_cost_channels(
+                None,
+                false,
                 &model_id,
                 cand.input_tokens,
                 cand.output_tokens,
@@ -2567,10 +2978,21 @@ pub fn scan_antigravity_conversations_dir_incremental(
                 instance_id: instance_id.to_owned(),
                 provider_kind: "antigravity".to_owned(),
                 model_id,
-                input_tokens: cand.input_tokens.saturating_add(cand.cache_create_tokens),
+                input_tokens: cand.input_tokens,
                 output_tokens: cand.output_tokens,
                 cached_input_tokens: cand.cache_read_tokens,
-                cost_usd,
+                cache_creation_tokens: cand.cache_create_tokens,
+                reasoning_tokens: cand.reasoning_tokens.min(cand.output_tokens),
+                cost_usd: costs.total,
+                input_cost_usd: costs.input,
+                output_cost_usd: costs.output,
+                cache_read_cost_usd: costs.cache_read,
+                cache_creation_cost_usd: costs.cache_creation,
+                latency_ms,
+                first_token_ms,
+                output_tps,
+                session_id: Some(conv_stem.to_owned()),
+                data_source: Some("antigravity_db".to_owned()),
                 created_at_ms: cand.timestamp_ms,
             });
         }
@@ -2596,6 +3018,13 @@ fn merge_agy_candidate(map: &mut HashMap<String, AgyCandidate>, incoming: AgyCan
             existing.cache_create_tokens = existing
                 .cache_create_tokens
                 .max(incoming.cache_create_tokens);
+            existing.reasoning_tokens = existing.reasoning_tokens.max(incoming.reasoning_tokens);
+            if existing.latency_ms.is_none() {
+                existing.latency_ms = incoming.latency_ms;
+            }
+            if existing.first_token_ms.is_none() {
+                existing.first_token_ms = incoming.first_token_ms;
+            }
             if existing.model_id_num == 0 {
                 existing.model_id_num = incoming.model_id_num;
             }
@@ -2939,6 +3368,141 @@ fn lookup_model_pricing_per_million(model_id: &str) -> Option<(f64, f64, f64, f6
     }
 }
 
+/// Four-channel USD breakdown separating fresh input, output, cache read, and cache creation costs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CostBreakdown {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_creation: f64,
+    pub total: f64,
+}
+
+fn round_usd_6(v: f64) -> f64 {
+    (v * 1_000_000.0).round() / 1_000_000.0
+}
+
+/// Four-channel USD estimator (`$ / 1M tokens`) separating fresh input, output, cache read, and
+/// cache creation tokens. Returns `None` for free or unlisted models so costs are never fabricated.
+#[must_use]
+pub fn estimate_cost_breakdown(
+    model_id: &str,
+    fresh_input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+) -> Option<CostBreakdown> {
+    let (in_rate, out_rate, cr_rate, cw_rate) = lookup_model_pricing_per_million(model_id)?;
+    let input = round_usd_6(fresh_input_tokens as f64 * in_rate / 1_000_000.0);
+    let output = round_usd_6(output_tokens as f64 * out_rate / 1_000_000.0);
+    let cache_read = round_usd_6(cache_read_tokens as f64 * cr_rate / 1_000_000.0);
+    let cache_creation = round_usd_6(cache_creation_tokens as f64 * cw_rate / 1_000_000.0);
+    let total = round_usd_6(
+        (fresh_input_tokens as f64 * in_rate
+            + output_tokens as f64 * out_rate
+            + cache_read_tokens as f64 * cr_rate
+            + cache_creation_tokens as f64 * cw_rate)
+            / 1_000_000.0,
+    );
+    Some(CostBreakdown {
+        input,
+        output,
+        cache_read,
+        cache_creation,
+        total,
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ResolvedCosts {
+    total: Option<f64>,
+    input: Option<f64>,
+    output: Option<f64>,
+    cache_read: Option<f64>,
+    cache_creation: Option<f64>,
+}
+
+/// Resolves `(total, input, output, cache_read, cache_creation)` USD cost channels.
+/// When an authoritative `raw_cost` is present alongside a known pricing table entry, sub-channels
+/// are scaled proportionally so their sum aligns with `raw_cost`.
+fn resolve_cost_channels(
+    raw_cost: Option<f64>,
+    is_free: bool,
+    model_id: &str,
+    fresh_input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+) -> ResolvedCosts {
+    if is_free && raw_cost.is_none() {
+        return ResolvedCosts::default();
+    }
+    let estimated = estimate_cost_breakdown(
+        model_id,
+        fresh_input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+    );
+    match (raw_cost, estimated) {
+        (Some(raw), Some(cb)) => {
+            if cb.total > 0.0 {
+                let ratio = raw / cb.total;
+                ResolvedCosts {
+                    total: Some(round_usd_6(raw)),
+                    input: Some(round_usd_6(cb.input * ratio)),
+                    output: Some(round_usd_6(cb.output * ratio)),
+                    cache_read: Some(round_usd_6(cb.cache_read * ratio)),
+                    cache_creation: Some(round_usd_6(cb.cache_creation * ratio)),
+                }
+            } else {
+                ResolvedCosts {
+                    total: Some(round_usd_6(raw)),
+                    input: Some(0.0),
+                    output: Some(0.0),
+                    cache_read: Some(0.0),
+                    cache_creation: Some(0.0),
+                }
+            }
+        }
+        (Some(raw), None) => ResolvedCosts {
+            total: Some(round_usd_6(raw)),
+            ..ResolvedCosts::default()
+        },
+        (None, Some(cb)) => ResolvedCosts {
+            total: Some(cb.total),
+            input: Some(cb.input),
+            output: Some(cb.output),
+            cache_read: Some(cb.cache_read),
+            cache_creation: Some(cb.cache_creation),
+        },
+        (None, None) => ResolvedCosts::default(),
+    }
+}
+
+/// Computes output throughput (`tokens / sec`), preferring `decode_window_ms` when `>= 250ms` and
+/// guarding against sub-100ms noise or extreme outliers.
+fn compute_output_tps(
+    output_tokens: u64,
+    latency_ms: Option<u64>,
+    decode_window_ms: Option<u64>,
+) -> Option<f64> {
+    if output_tokens == 0 {
+        return None;
+    }
+    let denom_ms = match (decode_window_ms, latency_ms) {
+        (Some(d), _) if d >= 250 => d,
+        (_, Some(l)) if l >= 100 => l,
+        _ => return None,
+    };
+    let tps = output_tokens as f64 / (denom_ms as f64 / 1_000.0);
+    if tps.is_finite() && (0.1..=2_000.0).contains(&tps) {
+        Some((tps * 10.0).round() / 10.0)
+    } else {
+        None
+    }
+}
+
 /// Four-channel USD estimator (`$ / 1M tokens`) separating fresh input, output, cache read, and
 /// cache creation tokens. Returns `None` for free or unlisted models so costs are never fabricated.
 #[must_use]
@@ -2949,13 +3513,14 @@ pub fn estimate_cost_usd_detailed(
     cache_read_tokens: u64,
     cache_creation_tokens: u64,
 ) -> Option<f64> {
-    let (in_rate, out_rate, cr_rate, cw_rate) = lookup_model_pricing_per_million(model_id)?;
-    let usd = (fresh_input_tokens as f64 * in_rate
-        + output_tokens as f64 * out_rate
-        + cache_read_tokens as f64 * cr_rate
-        + cache_creation_tokens as f64 * cw_rate)
-        / 1_000_000.0;
-    Some((usd * 1_000_000.0).round() / 1_000_000.0)
+    estimate_cost_breakdown(
+        model_id,
+        fresh_input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+    )
+    .map(|cb| cb.total)
 }
 
 /// Lightweight three-channel USD estimator (`$ / 1M tokens`) preserved for existing callers.
@@ -3034,6 +3599,57 @@ fn parse_timestamp_ms_value(val: &Value) -> Option<i64> {
         .ok()
         .map(|dt| dt.timestamp_millis())
         .filter(|ms| *ms > 0)
+}
+
+/// Zero-allocation SIMD extraction of `"timestamp": <rfc3339 | epoch>` from a raw JSONL line so
+/// timing-anchor lines (`type: "user"`, `response_item`, `user_message`) avoid full JSON decoding.
+fn extract_json_timestamp_ms_fast(
+    line: &[u8],
+    ts_finder: &memchr::memmem::Finder<'_>,
+) -> Option<i64> {
+    let pos = ts_finder.find(line)?;
+    let mut i = pos + b"\"timestamp\"".len();
+    while i < line.len() && matches!(line[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= line.len() || line[i] != b':' {
+        return None;
+    }
+    i += 1;
+    while i < line.len() && matches!(line[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= line.len() {
+        return None;
+    }
+    if line[i] == b'"' {
+        i += 1;
+        let start = i;
+        while i < line.len() && line[i] != b'"' && i - start < 48 {
+            i += 1;
+        }
+        if i >= line.len() || line[i] != b'"' {
+            return None;
+        }
+        let s = std::str::from_utf8(&line[start..i]).ok()?.trim();
+        DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.timestamp_millis())
+            .filter(|ms| *ms > 0)
+    } else if line[i].is_ascii_digit() {
+        let start = i;
+        while i < line.len() && line[i].is_ascii_digit() && i - start < 20 {
+            i += 1;
+        }
+        let s = std::str::from_utf8(&line[start..i]).ok()?;
+        let n = s.parse::<i64>().ok()?;
+        if n <= 0 {
+            return None;
+        }
+        Some(if n < 100_000_000_000 { n * 1000 } else { n })
+    } else {
+        None
+    }
 }
 
 fn default_home_dir() -> Option<PathBuf> {
@@ -3643,7 +4259,18 @@ mod tests {
                     input_tokens: 999_999,
                     output_tokens: 0,
                     cached_input_tokens: 0,
+                    cache_creation_tokens: 0,
+                    reasoning_tokens: 0,
                     cost_usd: Some(999.0),
+                    input_cost_usd: Some(999.0),
+                    output_cost_usd: Some(0.0),
+                    cache_read_cost_usd: Some(0.0),
+                    cache_creation_cost_usd: Some(0.0),
+                    latency_ms: None,
+                    first_token_ms: None,
+                    output_tps: None,
+                    session_id: None,
+                    data_source: Some("claude_jsonl".to_owned()),
                     created_at_ms: now_ms,
                 }],
                 vec![UsageSyncWatermark {
@@ -3684,6 +4311,366 @@ mod tests {
             Some(USAGE_SYNC_SCHEMA_VERSION)
         );
         assert!(!states.contains_key("claude:claude:/nonexistent/old.jsonl"));
+
+        storage.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn usage_v2_extracts_timing_tps_four_channel_costs_and_supports_custom_query_sort_page() {
+        use pigcode_protocol::UsageLogSortBy;
+
+        let dir = TempDir::new().expect("tempdir");
+        let storage = StorageHandle::open(dir.path().join("host.db")).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let fmt_iso = |ms: i64| DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339();
+
+        // 1. Claude JSONL with user prompt -> streaming assistant chunks (TTFT + latency + cache_creation + sessionId)
+        let claude_dir = dir.path().join("claude_v2");
+        fs::create_dir_all(claude_dir.join("projects/p1")).unwrap();
+        let t0 = now_ms - 60_000;
+        let claude_lines = [
+            json!({
+                "type": "user",
+                "timestamp": fmt_iso(t0),
+                "sessionId": "ses-claude-alpha",
+                "message": { "role": "user", "content": "implement feature" }
+            }),
+            json!({
+                "type": "assistant",
+                "timestamp": fmt_iso(t0 + 1_000),
+                "requestId": "req-cl-1",
+                "sessionId": "ses-claude-alpha",
+                "message": {
+                    "id": "msg-cl-1",
+                    "model": "claude-opus-4-5",
+                    "usage": {
+                        "input_tokens": 2_000,
+                        "output_tokens": 100,
+                        "cache_read_input_tokens": 80_000,
+                        "cache_creation_input_tokens": 10_000
+                    }
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "timestamp": fmt_iso(t0 + 5_000),
+                "requestId": "req-cl-1",
+                "sessionId": "ses-claude-alpha",
+                "message": {
+                    "id": "msg-cl-1",
+                    "model": "claude-opus-4-5",
+                    "usage": {
+                        "input_tokens": 2_000,
+                        "output_tokens": 800,
+                        "cache_read_input_tokens": 80_000,
+                        "cache_creation_input_tokens": 10_000
+                    }
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(claude_dir.join("projects/p1/ses-claude-alpha.jsonl"), claude_lines).unwrap();
+
+        // 2. OpenCode v2 with firstToken / streamed / completed + reasoning tokens
+        let oc_dir = dir.path().join("opencode_v2_timing");
+        fs::create_dir_all(&oc_dir).unwrap();
+        let oc_db = rusqlite::Connection::open(oc_dir.join("opencode.db")).unwrap();
+        oc_db
+            .execute_batch(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, fork_session_id TEXT, fork_boundary TEXT, time_created INTEGER, time_updated INTEGER);
+                 CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);",
+            )
+            .unwrap();
+        let t1 = now_ms - 40_000;
+        oc_db
+            .execute(
+                "INSERT INTO session_v2 VALUES ('ses-oc-beta', NULL, NULL, ?1, ?1)",
+                rusqlite::params![t1],
+            )
+            .unwrap();
+        let oc_payload = json!({
+            "time": { "created": t1, "firstToken": t1 + 1_200, "streamed": t1 + 6_200, "completed": t1 + 6_500 },
+            "model": { "id": "deepseek-v4.1-flash", "providerID": "opencode-go" },
+            "tokens": { "input": 4_000, "output": 1_000, "reasoning": 500, "cache": { "read": 20_000, "write": 2_000 } }
+        })
+        .to_string();
+        oc_db
+            .execute(
+                "INSERT INTO session_message VALUES ('msg-oc-1', 'ses-oc-beta', 'assistant', 1, ?1, ?1, ?2)",
+                rusqlite::params![t1, oc_payload],
+            )
+            .unwrap();
+        drop(oc_db);
+
+        // 3. Codex JSONL with turn_context + response_item(reasoning) + token_usage_record
+        let codex_dir = dir.path().join("codex_v2_timing");
+        fs::create_dir_all(codex_dir.join("sessions/2026/12/04")).unwrap();
+        let t2 = now_ms - 20_000;
+        let codex_lines = [
+            json!({ "type": "session_meta", "timestamp": fmt_iso(t2), "payload": { "id": "ses-codex-gamma" } }),
+            json!({ "type": "turn_context", "timestamp": fmt_iso(t2), "payload": { "model": "gpt-5.4" } }),
+            json!({ "type": "response_item", "timestamp": fmt_iso(t2 + 1_500), "payload": { "type": "reasoning", "summary": [] } }),
+            json!({
+                "type": "token_usage_record",
+                "timestamp": fmt_iso(t2 + 10_000),
+                "payload": {
+                    "response_id": "resp-cx-1",
+                    "usage": {
+                        "input_tokens": 50_000,
+                        "cached_input_tokens": 40_000,
+                        "cache_write_input_tokens": 0,
+                        "output_tokens": 1_200,
+                        "reasoning_output_tokens": 700
+                    }
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(codex_dir.join("sessions/2026/12/04/rollout.jsonl"), codex_lines).unwrap();
+
+        // 4. Antigravity DB with gen_metadata durations (f=11 TTFT = 2.0s, f=12 latency = 12.0s) & thinking tokens (f=9)
+        let agy_root = dir.path().join("gemini_v2");
+        let agy_conv = agy_root.join("antigravity").join("conversations");
+        fs::create_dir_all(&agy_conv).unwrap();
+        let t3 = now_ms - 10_000;
+        {
+            let conn = rusqlite::Connection::open(agy_conv.join("ses-agy-delta.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+            let mut ts_pb = Vec::new();
+            pb_field_varint(&mut ts_pb, 1, (t3 / 1_000) as u64);
+            let mut step_meta = Vec::new();
+            pb_field_bytes(&mut step_meta, 7, &ts_pb);
+            pb_field_bytes(&mut step_meta, 35, b"resp-agy-v2");
+            conn.execute(
+                "INSERT INTO steps (idx, metadata) VALUES (1, ?1)",
+                rusqlite::params![step_meta],
+            )
+            .unwrap();
+
+            let mut usage_pb = Vec::new();
+            pb_field_varint(&mut usage_pb, 2, 5_000);
+            pb_field_varint(&mut usage_pb, 3, 2_000);
+            pb_field_varint(&mut usage_pb, 4, 1_000);
+            pb_field_varint(&mut usage_pb, 5, 30_000);
+            pb_field_varint(&mut usage_pb, 9, 1_200);
+            pb_field_bytes(&mut usage_pb, 7, b"resp-agy-v2");
+
+            let mut ttft_dur = Vec::new();
+            pb_field_varint(&mut ttft_dur, 1, 2);
+            let mut lat_dur = Vec::new();
+            pb_field_varint(&mut lat_dur, 1, 12);
+
+            let mut m1 = Vec::new();
+            pb_field_bytes(&mut m1, 4, &usage_pb);
+            pb_field_bytes(&mut m1, 11, &ttft_dur);
+            pb_field_bytes(&mut m1, 12, &lat_dur);
+            pb_field_bytes(&mut m1, 19, b"gemini-4-neon-xhigh");
+
+            let mut gm_pb = Vec::new();
+            pb_field_bytes(&mut gm_pb, 1, &m1);
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
+                rusqlite::params![gm_pb],
+            )
+            .unwrap();
+        }
+
+        let roots = UsageSyncRoots {
+            claude_native_dir: Some(claude_dir),
+            codex_native_dir: Some(codex_dir),
+            opencode_native_data_dir: Some(oc_dir),
+            gemini_native_dir: Some(agy_root),
+        };
+        let targets = vec![
+            UsageSyncTarget {
+                instance_id: "claude".to_owned(),
+                provider: InstanceProviderKind::Claude,
+                config_dir: None,
+                shadow_home: None,
+                env: BTreeMap::new(),
+                is_default_slot: true,
+            },
+            UsageSyncTarget {
+                instance_id: "opencode-acp".to_owned(),
+                provider: InstanceProviderKind::OpenCode,
+                config_dir: None,
+                shadow_home: None,
+                env: BTreeMap::new(),
+                is_default_slot: true,
+            },
+            UsageSyncTarget {
+                instance_id: "codex-acp".to_owned(),
+                provider: InstanceProviderKind::Codex,
+                config_dir: None,
+                shadow_home: None,
+                env: BTreeMap::new(),
+                is_default_slot: true,
+            },
+            UsageSyncTarget {
+                instance_id: "antigravity-acp".to_owned(),
+                provider: InstanceProviderKind::Antigravity,
+                config_dir: None,
+                shadow_home: None,
+                env: BTreeMap::new(),
+                is_default_slot: true,
+            },
+        ];
+        let metas = vec![
+            UsageInstanceMeta {
+                instance_id: "claude".to_owned(),
+                display_name: "Claude Code".to_owned(),
+                provider_kind: "claude".to_owned(),
+                accent_color: None,
+            },
+            UsageInstanceMeta {
+                instance_id: "opencode-acp".to_owned(),
+                display_name: "OpenCode".to_owned(),
+                provider_kind: "opencode".to_owned(),
+                accent_color: None,
+            },
+            UsageInstanceMeta {
+                instance_id: "codex-acp".to_owned(),
+                display_name: "Codex".to_owned(),
+                provider_kind: "codex".to_owned(),
+                accent_color: None,
+            },
+            UsageInstanceMeta {
+                instance_id: "antigravity-acp".to_owned(),
+                display_name: "Antigravity".to_owned(),
+                provider_kind: "antigravity".to_owned(),
+                accent_color: None,
+            },
+        ];
+
+        let synced_at = sync_external_usage_sources(&targets, &roots, &storage, None, true).await;
+
+        // 1. Verify full telemetry & KPI averages
+        let full = storage
+            .query_usage_summary(
+                UsageSummaryParams {
+                    range: UsageRange::Last24Hours,
+                    sort_by: UsageLogSortBy::SpeedDesc,
+                    page: 0,
+                    page_size: 2,
+                    ..UsageSummaryParams::default()
+                },
+                metas.clone(),
+                now_ms,
+                synced_at,
+            )
+            .await
+            .unwrap();
+        assert_eq!(full.kpis.total_turns, 4);
+        assert_eq!(full.total_log_count, 4);
+        assert_eq!(full.page, 0);
+        assert_eq!(full.page_size, 2);
+        assert_eq!(full.recent_logs.len(), 2);
+        assert!(full.kpis.avg_output_tps.is_some_and(|v| v > 100.0));
+        assert!(full.kpis.avg_latency_ms.is_some_and(|v| v > 5_000.0));
+        assert!(full.kpis.avg_first_token_ms.is_some_and(|v| v >= 1_000.0));
+        // Fastest is OpenCode (1500 tok / 5.0s decode = 300.0 tok/s), then Claude/Antigravity (200.0 tok/s)
+        assert_eq!(full.recent_logs[0].provider_kind, "opencode");
+        assert_eq!(full.recent_logs[0].output_tps, Some(300.0));
+        assert_eq!(full.recent_logs[0].first_token_ms, Some(1_200));
+        assert_eq!(full.recent_logs[0].latency_ms, Some(6_500));
+        assert_eq!(full.recent_logs[0].reasoning_tokens, 500);
+        assert_eq!(full.recent_logs[0].cache_creation_tokens, 2_000);
+        assert_eq!(full.recent_logs[0].data_source.as_deref(), Some("opencode_v2"));
+        assert_eq!(full.recent_logs[0].session_id.as_deref(), Some("ses-oc-beta"));
+
+        // 2. Page 2 (0-indexed page = 1) returns the remaining 2 logs
+        let page2 = storage
+            .query_usage_summary(
+                UsageSummaryParams {
+                    range: UsageRange::Last24Hours,
+                    sort_by: UsageLogSortBy::SpeedDesc,
+                    page: 1,
+                    page_size: 2,
+                    ..UsageSummaryParams::default()
+                },
+                metas.clone(),
+                now_ms,
+                synced_at,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page2.recent_logs.len(), 2);
+        // Slowest is Codex: 1200 tok / 10.0s = 120.0 tok/s
+        assert_eq!(page2.recent_logs[1].provider_kind, "codex");
+        assert_eq!(page2.recent_logs[1].output_tps, Some(120.0));
+        assert_eq!(page2.recent_logs[1].first_token_ms, Some(1_500));
+        assert_eq!(page2.recent_logs[1].latency_ms, Some(10_000));
+        assert_eq!(page2.recent_logs[1].reasoning_tokens, 700);
+
+        // 3. Verify Claude 4-channel cost breakdown and pure fresh input separation
+        let claude_q = storage
+            .query_usage_summary(
+                UsageSummaryParams {
+                    range: UsageRange::Last24Hours,
+                    query: Some("ses-claude-alpha".to_owned()),
+                    ..UsageSummaryParams::default()
+                },
+                metas.clone(),
+                now_ms,
+                synced_at,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claude_q.kpis.total_turns, 1);
+        let cl = &claude_q.recent_logs[0];
+        assert_eq!(cl.input_tokens, 2_000);
+        assert_eq!(cl.cache_creation_tokens, 10_000);
+        assert_eq!(cl.cached_input_tokens, 80_000);
+        assert_eq!(cl.output_tokens, 800);
+        assert_eq!(cl.first_token_ms, Some(1_000));
+        assert_eq!(cl.latency_ms, Some(5_000));
+        assert_eq!(cl.output_tps, Some(200.0));
+        // claude-opus-4-5: 5 / 25 / 0.50 / 6.25 -> in=0.01, out=0.02, cr=0.04, cw=0.0625, total=0.1325
+        assert_eq!(cl.input_cost_usd, Some(0.01));
+        assert_eq!(cl.output_cost_usd, Some(0.02));
+        assert_eq!(cl.cache_read_cost_usd, Some(0.04));
+        assert_eq!(cl.cache_creation_cost_usd, Some(0.0625));
+        assert_eq!(cl.cost_usd, Some(0.1325));
+
+        // 4. Verify Custom time window isolates only the Antigravity + Codex turns
+        let custom = storage
+            .query_usage_summary(
+                UsageSummaryParams {
+                    range: UsageRange::Custom,
+                    start_ms: Some(now_ms - 25_000),
+                    end_ms: Some(now_ms),
+                    ..UsageSummaryParams::default()
+                },
+                metas,
+                now_ms,
+                synced_at,
+            )
+            .await
+            .unwrap();
+        assert_eq!(custom.kpis.total_turns, 2);
+        assert_eq!(custom.range_start_ms, Some(now_ms - 25_000));
+        assert_eq!(custom.range_end_ms, Some(now_ms));
+        let agy = custom
+            .recent_logs
+            .iter()
+            .find(|l| l.provider_kind == "antigravity")
+            .expect("antigravity log");
+        assert_eq!(agy.first_token_ms, Some(2_000));
+        assert_eq!(agy.latency_ms, Some(12_000));
+        assert_eq!(agy.output_tps, Some(200.0));
+        assert_eq!(agy.reasoning_tokens, 1_200);
+        assert_eq!(agy.cache_creation_tokens, 1_000);
+        assert_eq!(agy.session_id.as_deref(), Some("ses-agy-delta"));
 
         storage.shutdown().await.unwrap();
     }

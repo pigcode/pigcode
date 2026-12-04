@@ -201,6 +201,18 @@ pub static CHEVRON_RIGHT: Icon = Icon {
     body: r#"<path d="M9.5 6.5L15 12L9.5 17.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static CHEVRON_LEFT: Icon = Icon {
+    name: "pigcode-chevron-left",
+    view: 24.0,
+    body: r#"<path d="M14.5 6.5L9 12L14.5 17.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static CALENDAR: Icon = Icon {
+    name: "pigcode-calendar",
+    view: 24.0,
+    body: r#"<rect x="3.5" y="5" width="17" height="15.5" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.65"/><path d="M8 3.5V6.5M16 3.5V6.5M3.5 9.5H20.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>"#,
+};
+
 pub static ARROW_UP: Icon = Icon {
     name: "pigcode-arrow-up",
     view: 24.0,

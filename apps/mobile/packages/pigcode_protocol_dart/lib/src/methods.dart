@@ -5444,58 +5444,94 @@ final class ThreadUpdateResult {
 
 final class UsageSummaryParams {
   const UsageSummaryParams({
+    this.endMs,
     this.forceSync = false,
     this.instanceId,
     this.modelId,
+    required this.page,
+    required this.pageSize,
     this.providerKind,
+    this.query,
     required this.range,
+    required this.sortBy,
+    this.startMs,
   });
 
   factory UsageSummaryParams.fromJson(Map<String, Object?> json) {
     return UsageSummaryParams(
+      endMs: readOptionalJsonInt(json, 'endMs'),
       forceSync: readOptionalJsonBool(json, 'forceSync') ?? false,
       instanceId: readOptionalJsonString(json, 'instanceId'),
       modelId: readOptionalJsonString(json, 'modelId'),
+      page: readJsonInt(json, 'page'),
+      pageSize: readJsonInt(json, 'pageSize'),
       providerKind: readOptionalJsonString(json, 'providerKind'),
+      query: readOptionalJsonString(json, 'query'),
       range: UsageRange.fromJson(readJsonString(json, 'range')),
+      sortBy: UsageLogSortBy.fromJson(readJsonString(json, 'sortBy')),
+      startMs: readOptionalJsonInt(json, 'startMs'),
     );
   }
 
+  final int? endMs;
   final bool forceSync;
   final String? instanceId;
   final String? modelId;
+  final int page;
+  final int pageSize;
   final String? providerKind;
+  final String? query;
   final UsageRange range;
+  final UsageLogSortBy sortBy;
+  final int? startMs;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (endMs != null) 'endMs': endMs,
         'forceSync': forceSync,
         if (instanceId != null) 'instanceId': instanceId,
         if (modelId != null) 'modelId': modelId,
+        'page': page,
+        'pageSize': pageSize,
         if (providerKind != null) 'providerKind': providerKind,
+        if (query != null) 'query': query,
         'range': range.toJson(),
+        'sortBy': sortBy.toJson(),
+        if (startMs != null) 'startMs': startMs,
       };
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is UsageSummaryParams &&
+          endMs == other.endMs &&
           forceSync == other.forceSync &&
           instanceId == other.instanceId &&
           modelId == other.modelId &&
+          page == other.page &&
+          pageSize == other.pageSize &&
           providerKind == other.providerKind &&
-          range == other.range);
+          query == other.query &&
+          range == other.range &&
+          sortBy == other.sortBy &&
+          startMs == other.startMs);
 
   @override
   int get hashCode => Object.hash(
+        endMs.hashCode,
         forceSync.hashCode,
         instanceId.hashCode,
         modelId.hashCode,
+        page.hashCode,
+        pageSize.hashCode,
         providerKind.hashCode,
+        query.hashCode,
         range.hashCode,
+        sortBy.hashCode,
+        startMs.hashCode,
       );
 
   @override
-  String toString() => 'UsageSummaryParams(forceSync: $forceSync, instanceId: $instanceId, modelId: $modelId, providerKind: $providerKind, range: $range)';
+  String toString() => 'UsageSummaryParams(endMs: $endMs, forceSync: $forceSync, instanceId: $instanceId, modelId: $modelId, page: $page, pageSize: $pageSize, providerKind: $providerKind, query: $query, range: $range, sortBy: $sortBy, startMs: $startMs)';
 }
 
 final class UsageSummaryResult {
@@ -5505,9 +5541,14 @@ final class UsageSummaryResult {
     this.byInstance = const <UsageInstanceBreakdown>[],
     this.byModel = const <UsageModelBreakdown>[],
     required this.kpis,
+    required this.page,
+    required this.pageSize,
     required this.range,
+    this.rangeEndMs,
+    this.rangeStartMs,
     this.recentLogs = const <UsageLogEntry>[],
     required this.syncedAtMs,
+    required this.totalLogCount,
   });
 
   factory UsageSummaryResult.fromJson(Map<String, Object?> json) {
@@ -5517,9 +5558,14 @@ final class UsageSummaryResult {
       byInstance: readOptionalJsonList<UsageInstanceBreakdown>(json, 'byInstance', (item) => UsageInstanceBreakdown.fromJson(coerceJsonObject(item, 'byInstance'))) ?? const <UsageInstanceBreakdown>[],
       byModel: readOptionalJsonList<UsageModelBreakdown>(json, 'byModel', (item) => UsageModelBreakdown.fromJson(coerceJsonObject(item, 'byModel'))) ?? const <UsageModelBreakdown>[],
       kpis: UsageKpiSummary.fromJson(readJsonObject(json, 'kpis')),
+      page: readJsonInt(json, 'page'),
+      pageSize: readJsonInt(json, 'pageSize'),
       range: UsageRange.fromJson(readJsonString(json, 'range')),
+      rangeEndMs: readOptionalJsonInt(json, 'rangeEndMs'),
+      rangeStartMs: readOptionalJsonInt(json, 'rangeStartMs'),
       recentLogs: readOptionalJsonList<UsageLogEntry>(json, 'recentLogs', (item) => UsageLogEntry.fromJson(coerceJsonObject(item, 'recentLogs'))) ?? const <UsageLogEntry>[],
       syncedAtMs: readJsonInt(json, 'syncedAtMs'),
+      totalLogCount: readJsonInt(json, 'totalLogCount'),
     );
   }
 
@@ -5528,9 +5574,14 @@ final class UsageSummaryResult {
   final List<UsageInstanceBreakdown> byInstance;
   final List<UsageModelBreakdown> byModel;
   final UsageKpiSummary kpis;
+  final int page;
+  final int pageSize;
   final UsageRange range;
+  final int? rangeEndMs;
+  final int? rangeStartMs;
   final List<UsageLogEntry> recentLogs;
   final int syncedAtMs;
+  final int totalLogCount;
 
   Map<String, Object?> toJson() => <String, Object?>{
         'availableModels': availableModels,
@@ -5538,9 +5589,14 @@ final class UsageSummaryResult {
         'byInstance': byInstance.map((item) => item.toJson()).toList(),
         'byModel': byModel.map((item) => item.toJson()).toList(),
         'kpis': kpis.toJson(),
+        'page': page,
+        'pageSize': pageSize,
         'range': range.toJson(),
+        if (rangeEndMs != null) 'rangeEndMs': rangeEndMs,
+        if (rangeStartMs != null) 'rangeStartMs': rangeStartMs,
         'recentLogs': recentLogs.map((item) => item.toJson()).toList(),
         'syncedAtMs': syncedAtMs,
+        'totalLogCount': totalLogCount,
       };
 
   @override
@@ -5552,9 +5608,14 @@ final class UsageSummaryResult {
           jsonDeepEquals(byInstance, other.byInstance) &&
           jsonDeepEquals(byModel, other.byModel) &&
           kpis == other.kpis &&
+          page == other.page &&
+          pageSize == other.pageSize &&
           range == other.range &&
+          rangeEndMs == other.rangeEndMs &&
+          rangeStartMs == other.rangeStartMs &&
           jsonDeepEquals(recentLogs, other.recentLogs) &&
-          syncedAtMs == other.syncedAtMs);
+          syncedAtMs == other.syncedAtMs &&
+          totalLogCount == other.totalLogCount);
 
   @override
   int get hashCode => Object.hash(
@@ -5563,13 +5624,18 @@ final class UsageSummaryResult {
         jsonDeepHash(byInstance),
         jsonDeepHash(byModel),
         kpis.hashCode,
+        page.hashCode,
+        pageSize.hashCode,
         range.hashCode,
+        rangeEndMs.hashCode,
+        rangeStartMs.hashCode,
         jsonDeepHash(recentLogs),
         syncedAtMs.hashCode,
+        totalLogCount.hashCode,
       );
 
   @override
-  String toString() => 'UsageSummaryResult(availableModels: $availableModels, buckets: $buckets, byInstance: $byInstance, byModel: $byModel, kpis: $kpis, range: $range, recentLogs: $recentLogs, syncedAtMs: $syncedAtMs)';
+  String toString() => 'UsageSummaryResult(availableModels: $availableModels, buckets: $buckets, byInstance: $byInstance, byModel: $byModel, kpis: $kpis, page: $page, pageSize: $pageSize, range: $range, rangeEndMs: $rangeEndMs, rangeStartMs: $rangeStartMs, recentLogs: $recentLogs, syncedAtMs: $syncedAtMs, totalLogCount: $totalLogCount)';
 }
 
 final class WorktreeCreateParams {

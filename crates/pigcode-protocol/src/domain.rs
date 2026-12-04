@@ -846,30 +846,63 @@ pub struct AgentInstanceUsageSnapshot {
 pub enum UsageRange {
     #[default]
     Today,
+    Last24Hours,
     Last7Days,
+    Last14Days,
     Last30Days,
     All,
+    Custom,
+}
+
+/// Sort order for paginated per-request usage logs returned by `usage.summary`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum UsageLogSortBy {
+    #[default]
+    TimeDesc,
+    CostDesc,
+    TokensDesc,
+    LatencyDesc,
+    SpeedDesc,
 }
 
 /// Top-level Hero KPI rollup returned by `usage.summary`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageKpiSummary {
+    /// Fresh (non-cached, non-cache-write) input tokens.
     #[serde(default)]
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    /// Cache read tokens.
     #[serde(default)]
     pub cached_input_tokens: u64,
+    /// Cache creation (write) tokens.
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    /// Thinking / reasoning tokens (already accounted inside `output_tokens`).
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    /// Total tokens (`input_tokens + output_tokens + cached_input_tokens + cache_creation_tokens`).
     #[serde(default)]
     pub total_tokens: u64,
-    /// Cache hit rate in `0.0..=1.0` (`cached_input_tokens / (input_tokens + cached_input_tokens)`).
+    /// Cache hit rate in `0.0..=1.0` (`cached_input_tokens / (input_tokens + cache_creation_tokens + cached_input_tokens)`).
     #[serde(default)]
     pub cache_hit_rate: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cost_usd: Option<f64>,
     #[serde(default)]
     pub total_turns: u64,
+    /// Average end-to-end request latency in milliseconds across timed requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_latency_ms: Option<f64>,
+    /// Average time-to-first-token (TTFT) in milliseconds across requests with TTFT telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_first_token_ms: Option<f64>,
+    /// Average output generation throughput (`tokens / sec`) across timed requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_output_tps: Option<f64>,
 }
 
 /// Per-instance contribution slice inside a [`UsageTimeBucket`].
@@ -884,7 +917,7 @@ pub struct UsageBucketSlice {
     pub cost_usd: f64,
 }
 
-/// Single time-series bucket returned by `usage.summary` (hourly for `Today`, daily/weekly otherwise).
+/// Single time-series bucket returned by `usage.summary` (hourly for `Today`/`Last24Hours`, daily/weekly otherwise).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageTimeBucket {
@@ -917,6 +950,8 @@ pub struct UsageInstanceBreakdown {
     #[serde(default)]
     pub cached_input_tokens: u64,
     #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
     pub total_tokens: u64,
     #[serde(default)]
     pub cache_hit_rate: f64,
@@ -927,6 +962,10 @@ pub struct UsageInstanceBreakdown {
     /// Percentage share (`0.0..=100.0`) of filtered total tokens.
     #[serde(default)]
     pub share_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_output_tps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_latency_ms: Option<f64>,
 }
 
 /// Per-model aggregated usage breakdown row returned by `usage.summary`.
@@ -941,14 +980,20 @@ pub struct UsageModelBreakdown {
     #[serde(default)]
     pub cached_input_tokens: u64,
     #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
     pub total_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
     #[serde(default)]
     pub turns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_output_tps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_latency_ms: Option<f64>,
 }
 
-/// Single recent invocation log entry returned by `usage.summary`.
+/// Single invocation log entry returned by `usage.summary` with full token, cost, and timing telemetry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageLogEntry {
@@ -963,8 +1008,30 @@ pub struct UsageLogEntry {
     pub output_tokens: u64,
     #[serde(default)]
     pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_source: Option<String>,
     pub created_at_ms: i64,
 }
 

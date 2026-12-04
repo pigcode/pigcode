@@ -31,7 +31,8 @@ use pigcode_protocol::{
     McpToolSummary, McpTransport, ModelEffortOption, PROTOCOL_VERSION, PermissionMode, ProjectId,
     ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadId, ThreadStatus,
     ThreadSummary, UsageBucketSlice, UsageInstanceBreakdown, UsageKpiSummary, UsageLogEntry,
-    UsageModelBreakdown, UsageRange, UsageTimeBucket, WorktreeId, WorktreeStatus, WorktreeSummary,
+    UsageLogSortBy, UsageModelBreakdown, UsageRange, UsageTimeBucket, WorktreeId, WorktreeStatus,
+    WorktreeSummary,
 };
 use rune::{Anim, Curve, Easing, Image, ImageCache, Ime, Live, PointerPress, Spring, TextEdit, Tx};
 use rune_kit::ImageZoom;
@@ -80,29 +81,72 @@ pub enum PrimaryNav {
     Settings,
 }
 
-/// Active trend chart metric toggle on the dedicated Usage dashboard (`Token | 费用`).
+/// Top-level split tabs inside the dedicated Usage page (`用量分析 | 账号额度`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsageTopTab {
+    #[default]
+    Analytics,
+    Quotas,
+}
+
+/// Active trend chart metric toggle on the dedicated Usage dashboard (`Token | 费用 | 请求数`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UsageChartMetric {
     #[default]
     Tokens,
     Cost,
+    Turns,
 }
 
-/// Active detail table tab on the dedicated Usage dashboard (`按实例 | 按模型 | 近期记录`).
+/// Active detail table tab on the dedicated Usage dashboard (`请求明细 | 按模型 | 按实例`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UsageDetailTab {
     #[default]
-    ByInstance,
-    ByModel,
     RecentLogs,
+    ByModel,
+    ByInstance,
 }
 
-/// Which capsule dropdown menu is currently open on the Usage dashboard.
+/// Client-side sort order for aggregated `按模型` / `按实例` tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsageAggSortBy {
+    #[default]
+    Tokens,
+    Cost,
+    Turns,
+    Speed,
+}
+
+impl UsageAggSortBy {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tokens => "Token 最多",
+            Self::Cost => "费用最高",
+            Self::Turns => "请求最多",
+            Self::Speed => "速率最快",
+        }
+    }
+}
+
+/// Active calendar click target inside the custom date-range popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsageDateField {
+    #[default]
+    Start,
+    End,
+}
+
+/// Which capsule dropdown / popover menu is currently open on the Usage dashboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageDropdownKind {
     Instance,
     Model,
     Ring,
+    DateRange,
+    RefreshInterval,
+    LogSort,
+    AggSort,
 }
 
 /// Which capsule dropdown menu is currently open in `设置 → 通用 → 默认 Agent 与回退`.
@@ -136,15 +180,37 @@ pub struct UsageRingDisplay {
 /// UI state backing the dedicated full-width「用量」dashboard (`PrimaryNav::Usage`).
 #[derive(Debug, Clone)]
 pub struct UsageDashboardState {
+    pub top_tab: UsageTopTab,
     pub range: UsageRange,
+    pub custom_start_ms: Option<i64>,
+    pub custom_end_ms: Option<i64>,
+    pub custom_live_end: bool,
+    pub cal_year: i32,
+    pub cal_month: u32,
+    pub date_field: UsageDateField,
+    pub start_date_edit: TextEdit,
+    pub start_time_edit: TextEdit,
+    pub end_date_edit: TextEdit,
+    pub end_time_edit: TextEdit,
+    pub date_error: Option<String>,
     pub provider_filter: Option<String>,
     pub instance_filter: Option<String>,
     pub model_filter: Option<String>,
+    pub search_edit: TextEdit,
+    pub last_submitted_query: String,
+    pub last_search_edit_at: Option<Instant>,
+    pub sort_by: UsageLogSortBy,
+    pub agg_sort_by: UsageAggSortBy,
+    pub page: u32,
+    pub page_size: u32,
     pub chart_metric: UsageChartMetric,
     pub detail_tab: UsageDetailTab,
+    pub selected_log_id: Option<String>,
     pub open_dropdown: Option<UsageDropdownKind>,
     pub hovered_bucket: Option<usize>,
     pub ring_menu_open: bool,
+    pub refresh_interval_secs: u64,
+    pub last_auto_refresh_at: Instant,
     pub loading: bool,
     pub error: Option<String>,
     pub summary: Option<UsageSummaryResult>,
@@ -152,16 +218,41 @@ pub struct UsageDashboardState {
 
 impl Default for UsageDashboardState {
     fn default() -> Self {
+        use chrono::{Datelike, Duration as ChronoDuration, Local};
+        let now = Local::now();
+        let start = now - ChronoDuration::days(6);
         Self {
+            top_tab: UsageTopTab::Analytics,
             range: UsageRange::Last7Days,
+            custom_start_ms: None,
+            custom_end_ms: None,
+            custom_live_end: true,
+            cal_year: now.year(),
+            cal_month: now.month(),
+            date_field: UsageDateField::Start,
+            start_date_edit: TextEdit::new(start.format("%Y-%m-%d").to_string()),
+            start_time_edit: TextEdit::new("00:00".to_owned()),
+            end_date_edit: TextEdit::new(now.format("%Y-%m-%d").to_string()),
+            end_time_edit: TextEdit::new(now.format("%H:%M").to_string()),
+            date_error: None,
             provider_filter: None,
             instance_filter: None,
             model_filter: None,
+            search_edit: TextEdit::new(String::new()),
+            last_submitted_query: String::new(),
+            last_search_edit_at: None,
+            sort_by: UsageLogSortBy::TimeDesc,
+            agg_sort_by: UsageAggSortBy::Tokens,
+            page: 0,
+            page_size: 25,
             chart_metric: UsageChartMetric::Tokens,
-            detail_tab: UsageDetailTab::ByInstance,
+            detail_tab: UsageDetailTab::RecentLogs,
+            selected_log_id: None,
             open_dropdown: None,
             hovered_bucket: None,
             ring_menu_open: false,
+            refresh_interval_secs: 30,
+            last_auto_refresh_at: Instant::now(),
             loading: false,
             error: None,
             summary: None,
@@ -5963,28 +6054,37 @@ fn sample_agent_usage_limits(id: &str) -> AgentUsageLimits {
 pub(crate) fn sample_usage_summary(range: UsageRange) -> UsageSummaryResult {
     let now = now_unix_ms();
     let day_ms: i64 = 24 * 3_600_000;
-    let labels = ["周一", "周二", "周三", "周四", "周五", "周六", "今日"];
-    let claude_toks = [420_000u64, 680_000, 510_000, 890_000, 740_000, 390_000, 610_000];
-    let codex_toks = [210_000u64, 340_000, 290_000, 410_000, 360_000, 180_000, 320_000];
-    let opencode_toks = [180_000u64, 240_000, 430_000, 310_000, 520_000, 290_000, 480_000];
+    let labels = ["11-28", "11-29", "11-30", "12-01", "12-02", "12-03", "今日"];
+    let agy_toks = [1_620_000u64, 2_380_000, 1_940_000, 3_120_000, 2_760_000, 1_480_000, 2_890_000];
+    let claude_toks = [820_000u64, 1_140_000, 910_000, 1_490_000, 1_240_000, 690_000, 1_110_000];
+    let codex_toks = [410_000u64, 640_000, 490_000, 810_000, 660_000, 380_000, 620_000];
+    let opencode_toks = [380_000u64, 540_000, 730_000, 610_000, 820_000, 490_000, 780_000];
     let buckets: Vec<UsageTimeBucket> = (0..7)
         .map(|i| {
             let start = now - (6 - i as i64) * day_ms;
+            let a = agy_toks[i];
             let c = claude_toks[i];
             let x = codex_toks[i];
             let o = opencode_toks[i];
-            let total = c + x + o;
-            let c_cost = c as f64 / 1_000_000.0 * 4.2;
-            let x_cost = x as f64 / 1_000_000.0 * 3.1;
-            let o_cost = o as f64 / 1_000_000.0 * 1.4;
+            let total = a + c + x + o;
+            let a_cost = a as f64 / 1_000_000.0 * 0.68;
+            let c_cost = c as f64 / 1_000_000.0 * 1.45;
+            let x_cost = x as f64 / 1_000_000.0 * 0.85;
+            let o_cost = o as f64 / 1_000_000.0 * 0.42;
             UsageTimeBucket {
                 start_ms: start,
                 end_ms: start + day_ms,
                 label: labels[i].into(),
                 total_tokens: total,
-                cost_usd: c_cost + x_cost + o_cost,
-                turns: 14 + (i as u64) * 3,
+                cost_usd: a_cost + c_cost + x_cost + o_cost,
+                turns: 28 + (i as u64) * 5,
                 by_instance: vec![
+                    UsageBucketSlice {
+                        instance_id: "antigravity".into(),
+                        provider_kind: "antigravity".into(),
+                        total_tokens: a,
+                        cost_usd: a_cost,
+                    },
                     UsageBucketSlice {
                         instance_id: "claude".into(),
                         provider_kind: "claude".into(),
@@ -5992,16 +6092,16 @@ pub(crate) fn sample_usage_summary(range: UsageRange) -> UsageSummaryResult {
                         cost_usd: c_cost,
                     },
                     UsageBucketSlice {
-                        instance_id: "codex".into(),
-                        provider_kind: "codex".into(),
-                        total_tokens: x,
-                        cost_usd: x_cost,
-                    },
-                    UsageBucketSlice {
                         instance_id: "opencode".into(),
                         provider_kind: "opencode".into(),
                         total_tokens: o,
                         cost_usd: o_cost,
+                    },
+                    UsageBucketSlice {
+                        instance_id: "codex".into(),
+                        provider_kind: "codex".into(),
+                        total_tokens: x,
+                        cost_usd: x_cost,
                     },
                 ],
             }
@@ -6010,136 +6110,307 @@ pub(crate) fn sample_usage_summary(range: UsageRange) -> UsageSummaryResult {
     let total_tokens: u64 = buckets.iter().map(|b| b.total_tokens).sum();
     let total_cost: f64 = buckets.iter().map(|b| b.cost_usd).sum();
     let total_turns: u64 = buckets.iter().map(|b| b.turns).sum();
+    let a_sum: u64 = agy_toks.iter().sum();
     let c_sum: u64 = claude_toks.iter().sum();
     let x_sum: u64 = codex_toks.iter().sum();
     let o_sum: u64 = opencode_toks.iter().sum();
+
+    let fresh_in = (total_tokens * 8) / 100;
+    let cache_create = (total_tokens * 6) / 100;
+    let output_toks = (total_tokens * 3) / 100;
+    let cached_read = total_tokens
+        .saturating_sub(fresh_in)
+        .saturating_sub(cache_create)
+        .saturating_sub(output_toks);
+
     UsageSummaryResult {
         range,
+        range_start_ms: Some(now - 6 * day_ms),
+        range_end_ms: Some(now),
         kpis: UsageKpiSummary {
-            input_tokens: (total_tokens * 54) / 100,
-            output_tokens: (total_tokens * 18) / 100,
-            cached_input_tokens: (total_tokens * 28) / 100,
+            input_tokens: fresh_in,
+            output_tokens: output_toks,
+            cached_input_tokens: cached_read,
+            cache_creation_tokens: cache_create,
+            reasoning_tokens: (output_toks * 38) / 100,
             total_tokens,
-            cache_hit_rate: 0.34,
+            cache_hit_rate: cached_read as f64 / (fresh_in + cache_create + cached_read).max(1) as f64,
             estimated_cost_usd: Some(total_cost),
             total_turns,
+            avg_latency_ms: Some(9_420.0),
+            avg_first_token_ms: Some(2_180.0),
+            avg_output_tps: Some(124.6),
         },
         buckets,
         by_instance: vec![
+            UsageInstanceBreakdown {
+                instance_id: "antigravity".into(),
+                display_name: "Antigravity".into(),
+                provider_kind: "antigravity".into(),
+                accent_color: Some("#7C3AED".into()),
+                input_tokens: (a_sum * 7) / 100,
+                output_tokens: (a_sum * 3) / 100,
+                cached_input_tokens: (a_sum * 86) / 100,
+                cache_creation_tokens: (a_sum * 4) / 100,
+                total_tokens: a_sum,
+                cache_hit_rate: 0.887,
+                cost_usd: Some(a_sum as f64 / 1_000_000.0 * 0.68),
+                turns: 118,
+                share_percent: a_sum as f64 * 100.0 / total_tokens.max(1) as f64,
+                avg_output_tps: Some(146.2),
+                avg_latency_ms: Some(8_640.0),
+            },
             UsageInstanceBreakdown {
                 instance_id: "claude".into(),
                 display_name: "Claude Code".into(),
                 provider_kind: "claude".into(),
                 accent_color: Some("#D97757".into()),
-                input_tokens: (c_sum * 55) / 100,
-                output_tokens: (c_sum * 15) / 100,
-                cached_input_tokens: (c_sum * 30) / 100,
+                input_tokens: (c_sum * 6) / 100,
+                output_tokens: (c_sum * 3) / 100,
+                cached_input_tokens: (c_sum * 79) / 100,
+                cache_creation_tokens: (c_sum * 12) / 100,
                 total_tokens: c_sum,
-                cache_hit_rate: 0.35,
-                cost_usd: Some(c_sum as f64 / 1_000_000.0 * 4.2),
-                turns: 72,
+                cache_hit_rate: 0.814,
+                cost_usd: Some(c_sum as f64 / 1_000_000.0 * 1.45),
+                turns: 82,
                 share_percent: c_sum as f64 * 100.0 / total_tokens.max(1) as f64,
+                avg_output_tps: Some(112.8),
+                avg_latency_ms: Some(11_250.0),
             },
             UsageInstanceBreakdown {
                 instance_id: "opencode".into(),
                 display_name: "OpenCode".into(),
                 provider_kind: "opencode".into(),
                 accent_color: Some("#0F766E".into()),
-                input_tokens: (o_sum * 52) / 100,
-                output_tokens: (o_sum * 20) / 100,
-                cached_input_tokens: (o_sum * 28) / 100,
+                input_tokens: (o_sum * 11) / 100,
+                output_tokens: (o_sum * 4) / 100,
+                cached_input_tokens: (o_sum * 80) / 100,
+                cache_creation_tokens: (o_sum * 5) / 100,
                 total_tokens: o_sum,
-                cache_hit_rate: 0.35,
-                cost_usd: Some(o_sum as f64 / 1_000_000.0 * 1.4),
-                turns: 54,
+                cache_hit_rate: 0.833,
+                cost_usd: Some(o_sum as f64 / 1_000_000.0 * 0.42),
+                turns: 64,
                 share_percent: o_sum as f64 * 100.0 / total_tokens.max(1) as f64,
+                avg_output_tps: Some(134.5),
+                avg_latency_ms: Some(7_810.0),
             },
             UsageInstanceBreakdown {
                 instance_id: "codex".into(),
                 display_name: "Codex".into(),
                 provider_kind: "codex".into(),
                 accent_color: Some("#2563EB".into()),
-                input_tokens: (x_sum * 56) / 100,
-                output_tokens: (x_sum * 19) / 100,
-                cached_input_tokens: (x_sum * 25) / 100,
+                input_tokens: (x_sum * 12) / 100,
+                output_tokens: (x_sum * 4) / 100,
+                cached_input_tokens: (x_sum * 84) / 100,
+                cache_creation_tokens: 0,
                 total_tokens: x_sum,
-                cache_hit_rate: 0.31,
-                cost_usd: Some(x_sum as f64 / 1_000_000.0 * 3.1),
-                turns: 35,
+                cache_hit_rate: 0.875,
+                cost_usd: Some(x_sum as f64 / 1_000_000.0 * 0.85),
+                turns: 41,
                 share_percent: x_sum as f64 * 100.0 / total_tokens.max(1) as f64,
+                avg_output_tps: Some(98.4),
+                avg_latency_ms: Some(10_420.0),
             },
         ],
         by_model: vec![
             UsageModelBreakdown {
-                model_id: "claude-sonnet-4-5".into(),
-                input_tokens: 1_920_000,
-                output_tokens: 580_000,
-                cached_input_tokens: 1_140_000,
-                total_tokens: 3_640_000,
-                cost_usd: Some(15.20),
-                turns: 62,
+                model_id: "gemini-4-neon-xhigh".into(),
+                input_tokens: 1_120_000,
+                output_tokens: 486_000,
+                cached_input_tokens: 13_930_000,
+                cache_creation_tokens: 654_000,
+                total_tokens: a_sum,
+                cost_usd: Some(11.01),
+                turns: 118,
+                avg_output_tps: Some(146.2),
+                avg_latency_ms: Some(8_640.0),
             },
             UsageModelBreakdown {
-                model_id: "opencode-go/kimi-k2.5".into(),
-                input_tokens: 1_260_000,
-                output_tokens: 490_000,
-                cached_input_tokens: 700_000,
-                total_tokens: 2_450_000,
-                cost_usd: Some(3.43),
-                turns: 54,
+                model_id: "claude-opus-4-6".into(),
+                input_tokens: 444_000,
+                output_tokens: 222_000,
+                cached_input_tokens: 5_846_000,
+                cache_creation_tokens: 888_000,
+                total_tokens: c_sum,
+                cost_usd: Some(10.73),
+                turns: 82,
+                avg_output_tps: Some(112.8),
+                avg_latency_ms: Some(11_250.0),
             },
             UsageModelBreakdown {
-                model_id: "gpt-5.3-codex".into(),
-                input_tokens: 1_180_000,
-                output_tokens: 400_000,
-                cached_input_tokens: 530_000,
-                total_tokens: 2_110_000,
-                cost_usd: Some(6.54),
-                turns: 35,
+                model_id: "deepseek-v4.1-flash".into(),
+                input_tokens: 478_000,
+                output_tokens: 174_000,
+                cached_input_tokens: 3_480_000,
+                cache_creation_tokens: 218_000,
+                total_tokens: o_sum,
+                cost_usd: Some(1.83),
+                turns: 64,
+                avg_output_tps: Some(134.5),
+                avg_latency_ms: Some(7_810.0),
+            },
+            UsageModelBreakdown {
+                model_id: "gpt-6.2-sol".into(),
+                input_tokens: 481_000,
+                output_tokens: 160_000,
+                cached_input_tokens: 3_369_000,
+                cache_creation_tokens: 0,
+                total_tokens: x_sum,
+                cost_usd: Some(3.41),
+                turns: 41,
+                avg_output_tps: Some(98.4),
+                avg_latency_ms: Some(10_420.0),
             },
         ],
         recent_logs: vec![
             UsageLogEntry {
-                id: "log-1".into(),
-                instance_id: "opencode".into(),
-                display_name: "OpenCode".into(),
-                provider_kind: "opencode".into(),
-                model_id: "opencode-go/kimi-k2.5".into(),
-                input_tokens: 18_420,
-                output_tokens: 3_120,
-                cached_input_tokens: 9_800,
-                cost_usd: Some(0.04),
-                created_at_ms: now - 4 * 60_000,
+                id: "antigravity:antigravity:id:11:agy-req-979".into(),
+                instance_id: "antigravity".into(),
+                display_name: "Antigravity".into(),
+                provider_kind: "antigravity".into(),
+                model_id: "gemini-4-neon-xhigh".into(),
+                input_tokens: 8_420,
+                output_tokens: 1_940,
+                cached_input_tokens: 112_600,
+                cache_creation_tokens: 6_200,
+                reasoning_tokens: 1_120,
+                cost_usd: Some(0.071250),
+                input_cost_usd: Some(0.025260),
+                output_cost_usd: Some(0.029100),
+                cache_read_cost_usd: Some(0.016890),
+                cache_creation_cost_usd: Some(0.0),
+                latency_ms: Some(12_789),
+                first_token_ms: Some(3_420),
+                output_tps: Some(207.1),
+                session_id: Some("832bbf4d-5e3c-4686-8f74-80f6d9842b4d".into()),
+                data_source: Some("antigravity_db".into()),
+                created_at_ms: now - 3 * 60_000,
             },
             UsageLogEntry {
-                id: "log-2".into(),
+                id: "claude:claude:msg_019x:req_01A8f9".into(),
                 instance_id: "claude".into(),
                 display_name: "Claude Code".into(),
                 provider_kind: "claude".into(),
-                model_id: "claude-sonnet-4-5".into(),
-                input_tokens: 24_600,
-                output_tokens: 4_850,
-                cached_input_tokens: 15_200,
-                cost_usd: Some(0.16),
-                created_at_ms: now - 22 * 60_000,
+                model_id: "claude-opus-4-6".into(),
+                input_tokens: 3_120,
+                output_tokens: 1_480,
+                cached_input_tokens: 94_500,
+                cache_creation_tokens: 14_200,
+                reasoning_tokens: 0,
+                cost_usd: Some(0.188600),
+                input_cost_usd: Some(0.015600),
+                output_cost_usd: Some(0.037000),
+                cache_read_cost_usd: Some(0.047250),
+                cache_creation_cost_usd: Some(0.088750),
+                latency_ms: Some(14_620),
+                first_token_ms: Some(2_840),
+                output_tps: Some(125.6),
+                session_id: Some("ses-claude-usage-v2".into()),
+                data_source: Some("claude_jsonl".into()),
+                created_at_ms: now - 11 * 60_000,
             },
             UsageLogEntry {
-                id: "log-3".into(),
+                id: "opencode:opencode:msg_v2_882".into(),
+                instance_id: "opencode".into(),
+                display_name: "OpenCode".into(),
+                provider_kind: "opencode".into(),
+                model_id: "deepseek-v4.1-flash".into(),
+                input_tokens: 6_840,
+                output_tokens: 1_381,
+                cached_input_tokens: 58_400,
+                cache_creation_tokens: 2_100,
+                reasoning_tokens: 620,
+                cost_usd: Some(0.004059),
+                input_cost_usd: Some(0.002052),
+                output_cost_usd: Some(0.001657),
+                cache_read_cost_usd: Some(0.000350),
+                cache_creation_cost_usd: Some(0.0),
+                latency_ms: Some(13_140),
+                first_token_ms: Some(1_163),
+                output_tps: Some(115.3),
+                session_id: Some("ses_01JM8OPENCODE".into()),
+                data_source: Some("opencode_v2".into()),
+                created_at_ms: now - 24 * 60_000,
+            },
+            UsageLogEntry {
+                id: "codex:codex:resp:resp_01JX77".into(),
                 instance_id: "codex".into(),
                 display_name: "Codex".into(),
                 provider_kind: "codex".into(),
-                model_id: "gpt-5.3-codex".into(),
-                input_tokens: 14_100,
-                output_tokens: 2_640,
-                cached_input_tokens: 6_100,
-                cost_usd: Some(0.08),
-                created_at_ms: now - 58 * 60_000,
+                model_id: "gpt-6.2-sol".into(),
+                input_tokens: 12_400,
+                output_tokens: 1_120,
+                cached_input_tokens: 86_200,
+                cache_creation_tokens: 0,
+                reasoning_tokens: 480,
+                cost_usd: Some(0.044620),
+                input_cost_usd: Some(0.024800),
+                output_cost_usd: Some(0.011200),
+                cache_read_cost_usd: Some(0.008620),
+                cache_creation_cost_usd: Some(0.0),
+                latency_ms: Some(10_820),
+                first_token_ms: Some(1_950),
+                output_tps: Some(103.5),
+                session_id: Some("0196a3f1-codex-rollout".into()),
+                data_source: Some("codex_zst".into()),
+                created_at_ms: now - 47 * 60_000,
+            },
+            UsageLogEntry {
+                id: "claude:claude:msg_019w:req_01A8b2".into(),
+                instance_id: "claude".into(),
+                display_name: "Claude Code".into(),
+                provider_kind: "claude".into(),
+                model_id: "claude-sonnet-4-6".into(),
+                input_tokens: 1_850,
+                output_tokens: 920,
+                cached_input_tokens: 72_100,
+                cache_creation_tokens: 4_800,
+                reasoning_tokens: 0,
+                cost_usd: Some(0.058980),
+                input_cost_usd: Some(0.005550),
+                output_cost_usd: Some(0.013800),
+                cache_read_cost_usd: Some(0.021630),
+                cache_creation_cost_usd: Some(0.018000),
+                latency_ms: Some(8_140),
+                first_token_ms: Some(1_480),
+                output_tps: Some(138.1),
+                session_id: Some("ses-claude-usage-v2".into()),
+                data_source: Some("claude_jsonl".into()),
+                created_at_ms: now - 76 * 60_000,
+            },
+            UsageLogEntry {
+                id: "antigravity:antigravity:id:11:agy-req-972".into(),
+                instance_id: "antigravity".into(),
+                display_name: "Antigravity".into(),
+                provider_kind: "antigravity".into(),
+                model_id: "gemini-4-neon-xhigh".into(),
+                input_tokens: 4_180,
+                output_tokens: 2_310,
+                cached_input_tokens: 128_400,
+                cache_creation_tokens: 0,
+                reasoning_tokens: 1_450,
+                cost_usd: Some(0.066450),
+                input_cost_usd: Some(0.012540),
+                output_cost_usd: Some(0.034650),
+                cache_read_cost_usd: Some(0.019260),
+                cache_creation_cost_usd: Some(0.0),
+                latency_ms: Some(15_920),
+                first_token_ms: Some(2_890),
+                output_tps: Some(177.3),
+                session_id: Some("832bbf4d-5e3c-4686-8f74-80f6d9842b4d".into()),
+                data_source: Some("antigravity_db".into()),
+                created_at_ms: now - 118 * 60_000,
             },
         ],
+        total_log_count: total_turns,
+        page: 0,
+        page_size: 25,
         available_models: vec![
-            "claude-sonnet-4-5".into(),
-            "opencode-go/kimi-k2.5".into(),
-            "gpt-5.3-codex".into(),
+            "claude-opus-4-6".into(),
+            "claude-sonnet-4-6".into(),
+            "deepseek-v4.1-flash".into(),
+            "gemini-4-neon-xhigh".into(),
+            "gpt-6.2-sol".into(),
         ],
         synced_at_ms: now,
     }

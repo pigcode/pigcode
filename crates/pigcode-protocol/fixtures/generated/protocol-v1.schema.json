@@ -7013,6 +7013,26 @@
             "null"
           ]
         },
+        "avgLatencyMs": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "avgOutputTps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cacheCreationTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "cacheHitRate": {
           "default": 0.0,
           "format": "double",
@@ -7081,14 +7101,46 @@
     "UsageKpiSummary": {
       "description": "Top-level Hero KPI rollup returned by `usage.summary`.",
       "properties": {
+        "avgFirstTokenMs": {
+          "description": "Average time-to-first-token (TTFT) in milliseconds across requests with TTFT telemetry.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "avgLatencyMs": {
+          "description": "Average end-to-end request latency in milliseconds across timed requests.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "avgOutputTps": {
+          "description": "Average output generation throughput (`tokens / sec`) across timed requests.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cacheCreationTokens": {
+          "default": 0,
+          "description": "Cache creation (write) tokens.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "cacheHitRate": {
           "default": 0.0,
-          "description": "Cache hit rate in `0.0..=1.0` (`cached_input_tokens / (input_tokens + cached_input_tokens)`).",
+          "description": "Cache hit rate in `0.0..=1.0` (`cached_input_tokens / (input_tokens + cache_creation_tokens + cached_input_tokens)`).",
           "format": "double",
           "type": "number"
         },
         "cachedInputTokens": {
           "default": 0,
+          "description": "Cache read tokens.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -7102,6 +7154,7 @@
         },
         "inputTokens": {
           "default": 0,
+          "description": "Fresh (non-cached, non-cache-write) input tokens.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -7112,8 +7165,16 @@
           "minimum": 0,
           "type": "integer"
         },
+        "reasoningTokens": {
+          "default": 0,
+          "description": "Thinking / reasoning tokens (already accounted inside `output_tokens`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "totalTokens": {
           "default": 0,
+          "description": "Total tokens (`input_tokens + output_tokens + cached_input_tokens + cache_creation_tokens`).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -7128,8 +7189,28 @@
       "type": "object"
     },
     "UsageLogEntry": {
-      "description": "Single recent invocation log entry returned by `usage.summary`.",
+      "description": "Single invocation log entry returned by `usage.summary` with full token, cost, and timing telemetry.",
       "properties": {
+        "cacheCreationCostUsd": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cacheCreationTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cacheReadCostUsd": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "cachedInputTokens": {
           "default": 0,
           "format": "uint64",
@@ -7147,11 +7228,32 @@
           "format": "int64",
           "type": "integer"
         },
+        "dataSource": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "displayName": {
           "type": "string"
         },
+        "firstTokenMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "id": {
           "type": "string"
+        },
+        "inputCostUsd": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
         },
         "inputTokens": {
           "default": 0,
@@ -7162,8 +7264,23 @@
         "instanceId": {
           "type": "string"
         },
+        "latencyMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "modelId": {
           "type": "string"
+        },
+        "outputCostUsd": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
         },
         "outputTokens": {
           "default": 0,
@@ -7171,8 +7288,27 @@
           "minimum": 0,
           "type": "integer"
         },
+        "outputTps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "providerKind": {
           "type": "string"
+        },
+        "reasoningTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -7185,9 +7321,40 @@
       ],
       "type": "object"
     },
+    "UsageLogSortBy": {
+      "description": "Sort order for paginated per-request usage logs returned by `usage.summary`.",
+      "enum": [
+        "time-desc",
+        "cost-desc",
+        "tokens-desc",
+        "latency-desc",
+        "speed-desc"
+      ],
+      "type": "string"
+    },
     "UsageModelBreakdown": {
       "description": "Per-model aggregated usage breakdown row returned by `usage.summary`.",
       "properties": {
+        "avgLatencyMs": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "avgOutputTps": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cacheCreationTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "cachedInputTokens": {
           "default": 0,
           "format": "uint64",
@@ -7238,14 +7405,25 @@
       "description": "Time window preset for the desktop Usage dashboard (`usage.summary`).",
       "enum": [
         "today",
+        "last24-hours",
         "last7-days",
+        "last14-days",
         "last30-days",
-        "all"
+        "all",
+        "custom"
       ],
       "type": "string"
     },
     "UsageSummaryParams": {
       "properties": {
+        "endMs": {
+          "description": "Custom exclusive range end in Unix epoch milliseconds (used when `range == Custom`; `None` means now).",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "forceSync": {
           "default": false,
           "type": "boolean"
@@ -7262,7 +7440,28 @@
             "null"
           ]
         },
+        "page": {
+          "default": 0,
+          "description": "Zero-based page index for `recent_logs`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pageSize": {
+          "default": 0,
+          "description": "Page size for `recent_logs` (`0` uses the server default of `25`; clamped to `1..=100`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "providerKind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "query": {
+          "description": "Optional case-insensitive search substring matched against model, session ID, request ID, or instance.",
           "type": [
             "string",
             "null"
@@ -7271,6 +7470,18 @@
         "range": {
           "$ref": "#/$defs/UsageRange",
           "default": "today"
+        },
+        "sortBy": {
+          "$ref": "#/$defs/UsageLogSortBy",
+          "default": "time-desc"
+        },
+        "startMs": {
+          "description": "Custom inclusive range start in Unix epoch milliseconds (used when `range == Custom`).",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -7308,8 +7519,34 @@
         "kpis": {
           "$ref": "#/$defs/UsageKpiSummary"
         },
+        "page": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pageSize": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "range": {
           "$ref": "#/$defs/UsageRange"
+        },
+        "rangeEndMs": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "rangeStartMs": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "recentLogs": {
           "default": [],
@@ -7321,6 +7558,13 @@
         "syncedAtMs": {
           "format": "int64",
           "type": "integer"
+        },
+        "totalLogCount": {
+          "default": 0,
+          "description": "Total number of filtered request logs across all pages.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -7331,7 +7575,7 @@
       "type": "object"
     },
     "UsageTimeBucket": {
-      "description": "Single time-series bucket returned by `usage.summary` (hourly for `Today`, daily/weekly otherwise).",
+      "description": "Single time-series bucket returned by `usage.summary` (hourly for `Today`/`Last24Hours`, daily/weekly otherwise).",
       "properties": {
         "byInstance": {
           "items": {
@@ -8292,6 +8536,9 @@
     "usageLogEntry": {
       "$ref": "#/$defs/UsageLogEntry"
     },
+    "usageLogSortBy": {
+      "$ref": "#/$defs/UsageLogSortBy"
+    },
     "usageModelBreakdown": {
       "$ref": "#/$defs/UsageModelBreakdown"
     },
@@ -8585,6 +8832,7 @@
     "usageInstanceBreakdown",
     "usageKpiSummary",
     "usageLogEntry",
+    "usageLogSortBy",
     "usageModelBreakdown",
     "usageRange",
     "usageSummaryParams",

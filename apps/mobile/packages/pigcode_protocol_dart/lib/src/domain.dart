@@ -607,12 +607,43 @@ enum ThreadStatus {
   String toJson() => wireValue;
 }
 
+/// Sort order for paginated per-request usage logs returned by `usage.summary`.
+enum UsageLogSortBy {
+  timeDesc('time-desc'),
+  costDesc('cost-desc'),
+  tokensDesc('tokens-desc'),
+  latencyDesc('latency-desc'),
+  speedDesc('speed-desc'),
+  unknown('unknown');
+
+  const UsageLogSortBy(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static UsageLogSortBy fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Time window preset for the desktop Usage dashboard (`usage.summary`).
 enum UsageRange {
   today('today'),
+  last24Hours('last24-hours'),
   last7Days('last7-days'),
+  last14Days('last14-days'),
   last30Days('last30-days'),
   all('all'),
+  custom('custom'),
   unknown('unknown');
 
   const UsageRange(this.wireValue);
@@ -3450,6 +3481,9 @@ final class UsageBucketSlice {
 final class UsageInstanceBreakdown {
   const UsageInstanceBreakdown({
     this.accentColor,
+    this.avgLatencyMs,
+    this.avgOutputTps,
+    required this.cacheCreationTokens,
     required this.cacheHitRate,
     required this.cachedInputTokens,
     this.costUsd,
@@ -3466,6 +3500,9 @@ final class UsageInstanceBreakdown {
   factory UsageInstanceBreakdown.fromJson(Map<String, Object?> json) {
     return UsageInstanceBreakdown(
       accentColor: readOptionalJsonString(json, 'accentColor'),
+      avgLatencyMs: readOptionalJsonDouble(json, 'avgLatencyMs'),
+      avgOutputTps: readOptionalJsonDouble(json, 'avgOutputTps'),
+      cacheCreationTokens: readJsonInt(json, 'cacheCreationTokens'),
       cacheHitRate: readJsonDouble(json, 'cacheHitRate'),
       cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
       costUsd: readOptionalJsonDouble(json, 'costUsd'),
@@ -3481,6 +3518,9 @@ final class UsageInstanceBreakdown {
   }
 
   final String? accentColor;
+  final double? avgLatencyMs;
+  final double? avgOutputTps;
+  final int cacheCreationTokens;
   final double cacheHitRate;
   final int cachedInputTokens;
   final double? costUsd;
@@ -3495,6 +3535,9 @@ final class UsageInstanceBreakdown {
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (accentColor != null) 'accentColor': accentColor,
+        if (avgLatencyMs != null) 'avgLatencyMs': avgLatencyMs,
+        if (avgOutputTps != null) 'avgOutputTps': avgOutputTps,
+        'cacheCreationTokens': cacheCreationTokens,
         'cacheHitRate': cacheHitRate,
         'cachedInputTokens': cachedInputTokens,
         if (costUsd != null) 'costUsd': costUsd,
@@ -3513,6 +3556,9 @@ final class UsageInstanceBreakdown {
       identical(this, other) ||
       (other is UsageInstanceBreakdown &&
           accentColor == other.accentColor &&
+          avgLatencyMs == other.avgLatencyMs &&
+          avgOutputTps == other.avgOutputTps &&
+          cacheCreationTokens == other.cacheCreationTokens &&
           cacheHitRate == other.cacheHitRate &&
           cachedInputTokens == other.cachedInputTokens &&
           costUsd == other.costUsd &&
@@ -3528,6 +3574,9 @@ final class UsageInstanceBreakdown {
   @override
   int get hashCode => Object.hash(
         accentColor.hashCode,
+        avgLatencyMs.hashCode,
+        avgOutputTps.hashCode,
+        cacheCreationTokens.hashCode,
         cacheHitRate.hashCode,
         cachedInputTokens.hashCode,
         costUsd.hashCode,
@@ -3542,47 +3591,67 @@ final class UsageInstanceBreakdown {
       );
 
   @override
-  String toString() => 'UsageInstanceBreakdown(accentColor: $accentColor, cacheHitRate: $cacheHitRate, cachedInputTokens: $cachedInputTokens, costUsd: $costUsd, displayName: $displayName, inputTokens: $inputTokens, instanceId: $instanceId, outputTokens: $outputTokens, providerKind: $providerKind, sharePercent: $sharePercent, totalTokens: $totalTokens, turns: $turns)';
+  String toString() => 'UsageInstanceBreakdown(accentColor: $accentColor, avgLatencyMs: $avgLatencyMs, avgOutputTps: $avgOutputTps, cacheCreationTokens: $cacheCreationTokens, cacheHitRate: $cacheHitRate, cachedInputTokens: $cachedInputTokens, costUsd: $costUsd, displayName: $displayName, inputTokens: $inputTokens, instanceId: $instanceId, outputTokens: $outputTokens, providerKind: $providerKind, sharePercent: $sharePercent, totalTokens: $totalTokens, turns: $turns)';
 }
 
 /// Top-level Hero KPI rollup returned by `usage.summary`.
 final class UsageKpiSummary {
   const UsageKpiSummary({
+    this.avgFirstTokenMs,
+    this.avgLatencyMs,
+    this.avgOutputTps,
+    required this.cacheCreationTokens,
     required this.cacheHitRate,
     required this.cachedInputTokens,
     this.estimatedCostUsd,
     required this.inputTokens,
     required this.outputTokens,
+    required this.reasoningTokens,
     required this.totalTokens,
     required this.totalTurns,
   });
 
   factory UsageKpiSummary.fromJson(Map<String, Object?> json) {
     return UsageKpiSummary(
+      avgFirstTokenMs: readOptionalJsonDouble(json, 'avgFirstTokenMs'),
+      avgLatencyMs: readOptionalJsonDouble(json, 'avgLatencyMs'),
+      avgOutputTps: readOptionalJsonDouble(json, 'avgOutputTps'),
+      cacheCreationTokens: readJsonInt(json, 'cacheCreationTokens'),
       cacheHitRate: readJsonDouble(json, 'cacheHitRate'),
       cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
       estimatedCostUsd: readOptionalJsonDouble(json, 'estimatedCostUsd'),
       inputTokens: readJsonInt(json, 'inputTokens'),
       outputTokens: readJsonInt(json, 'outputTokens'),
+      reasoningTokens: readJsonInt(json, 'reasoningTokens'),
       totalTokens: readJsonInt(json, 'totalTokens'),
       totalTurns: readJsonInt(json, 'totalTurns'),
     );
   }
 
+  final double? avgFirstTokenMs;
+  final double? avgLatencyMs;
+  final double? avgOutputTps;
+  final int cacheCreationTokens;
   final double cacheHitRate;
   final int cachedInputTokens;
   final double? estimatedCostUsd;
   final int inputTokens;
   final int outputTokens;
+  final int reasoningTokens;
   final int totalTokens;
   final int totalTurns;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (avgFirstTokenMs != null) 'avgFirstTokenMs': avgFirstTokenMs,
+        if (avgLatencyMs != null) 'avgLatencyMs': avgLatencyMs,
+        if (avgOutputTps != null) 'avgOutputTps': avgOutputTps,
+        'cacheCreationTokens': cacheCreationTokens,
         'cacheHitRate': cacheHitRate,
         'cachedInputTokens': cachedInputTokens,
         if (estimatedCostUsd != null) 'estimatedCostUsd': estimatedCostUsd,
         'inputTokens': inputTokens,
         'outputTokens': outputTokens,
+        'reasoningTokens': reasoningTokens,
         'totalTokens': totalTokens,
         'totalTurns': totalTurns,
       };
@@ -3591,119 +3660,198 @@ final class UsageKpiSummary {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is UsageKpiSummary &&
+          avgFirstTokenMs == other.avgFirstTokenMs &&
+          avgLatencyMs == other.avgLatencyMs &&
+          avgOutputTps == other.avgOutputTps &&
+          cacheCreationTokens == other.cacheCreationTokens &&
           cacheHitRate == other.cacheHitRate &&
           cachedInputTokens == other.cachedInputTokens &&
           estimatedCostUsd == other.estimatedCostUsd &&
           inputTokens == other.inputTokens &&
           outputTokens == other.outputTokens &&
+          reasoningTokens == other.reasoningTokens &&
           totalTokens == other.totalTokens &&
           totalTurns == other.totalTurns);
 
   @override
   int get hashCode => Object.hash(
+        avgFirstTokenMs.hashCode,
+        avgLatencyMs.hashCode,
+        avgOutputTps.hashCode,
+        cacheCreationTokens.hashCode,
         cacheHitRate.hashCode,
         cachedInputTokens.hashCode,
         estimatedCostUsd.hashCode,
         inputTokens.hashCode,
         outputTokens.hashCode,
+        reasoningTokens.hashCode,
         totalTokens.hashCode,
         totalTurns.hashCode,
       );
 
   @override
-  String toString() => 'UsageKpiSummary(cacheHitRate: $cacheHitRate, cachedInputTokens: $cachedInputTokens, estimatedCostUsd: $estimatedCostUsd, inputTokens: $inputTokens, outputTokens: $outputTokens, totalTokens: $totalTokens, totalTurns: $totalTurns)';
+  String toString() => 'UsageKpiSummary(avgFirstTokenMs: $avgFirstTokenMs, avgLatencyMs: $avgLatencyMs, avgOutputTps: $avgOutputTps, cacheCreationTokens: $cacheCreationTokens, cacheHitRate: $cacheHitRate, cachedInputTokens: $cachedInputTokens, estimatedCostUsd: $estimatedCostUsd, inputTokens: $inputTokens, outputTokens: $outputTokens, reasoningTokens: $reasoningTokens, totalTokens: $totalTokens, totalTurns: $totalTurns)';
 }
 
-/// Single recent invocation log entry returned by `usage.summary`.
+/// Single invocation log entry returned by `usage.summary` with full token, cost, and timing telemetry.
 final class UsageLogEntry {
   const UsageLogEntry({
+    this.cacheCreationCostUsd,
+    required this.cacheCreationTokens,
+    this.cacheReadCostUsd,
     required this.cachedInputTokens,
     this.costUsd,
     required this.createdAtMs,
+    this.dataSource,
     required this.displayName,
+    this.firstTokenMs,
     required this.id,
+    this.inputCostUsd,
     required this.inputTokens,
     required this.instanceId,
+    this.latencyMs,
     required this.modelId,
+    this.outputCostUsd,
     required this.outputTokens,
+    this.outputTps,
     required this.providerKind,
+    required this.reasoningTokens,
+    this.sessionId,
   });
 
   factory UsageLogEntry.fromJson(Map<String, Object?> json) {
     return UsageLogEntry(
+      cacheCreationCostUsd: readOptionalJsonDouble(json, 'cacheCreationCostUsd'),
+      cacheCreationTokens: readJsonInt(json, 'cacheCreationTokens'),
+      cacheReadCostUsd: readOptionalJsonDouble(json, 'cacheReadCostUsd'),
       cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
       costUsd: readOptionalJsonDouble(json, 'costUsd'),
       createdAtMs: readJsonInt(json, 'createdAtMs'),
+      dataSource: readOptionalJsonString(json, 'dataSource'),
       displayName: readJsonString(json, 'displayName'),
+      firstTokenMs: readOptionalJsonInt(json, 'firstTokenMs'),
       id: readJsonString(json, 'id'),
+      inputCostUsd: readOptionalJsonDouble(json, 'inputCostUsd'),
       inputTokens: readJsonInt(json, 'inputTokens'),
       instanceId: readJsonString(json, 'instanceId'),
+      latencyMs: readOptionalJsonInt(json, 'latencyMs'),
       modelId: readJsonString(json, 'modelId'),
+      outputCostUsd: readOptionalJsonDouble(json, 'outputCostUsd'),
       outputTokens: readJsonInt(json, 'outputTokens'),
+      outputTps: readOptionalJsonDouble(json, 'outputTps'),
       providerKind: readJsonString(json, 'providerKind'),
+      reasoningTokens: readJsonInt(json, 'reasoningTokens'),
+      sessionId: readOptionalJsonString(json, 'sessionId'),
     );
   }
 
+  final double? cacheCreationCostUsd;
+  final int cacheCreationTokens;
+  final double? cacheReadCostUsd;
   final int cachedInputTokens;
   final double? costUsd;
   final int createdAtMs;
+  final String? dataSource;
   final String displayName;
+  final int? firstTokenMs;
   final String id;
+  final double? inputCostUsd;
   final int inputTokens;
   final String instanceId;
+  final int? latencyMs;
   final String modelId;
+  final double? outputCostUsd;
   final int outputTokens;
+  final double? outputTps;
   final String providerKind;
+  final int reasoningTokens;
+  final String? sessionId;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (cacheCreationCostUsd != null) 'cacheCreationCostUsd': cacheCreationCostUsd,
+        'cacheCreationTokens': cacheCreationTokens,
+        if (cacheReadCostUsd != null) 'cacheReadCostUsd': cacheReadCostUsd,
         'cachedInputTokens': cachedInputTokens,
         if (costUsd != null) 'costUsd': costUsd,
         'createdAtMs': createdAtMs,
+        if (dataSource != null) 'dataSource': dataSource,
         'displayName': displayName,
+        if (firstTokenMs != null) 'firstTokenMs': firstTokenMs,
         'id': id,
+        if (inputCostUsd != null) 'inputCostUsd': inputCostUsd,
         'inputTokens': inputTokens,
         'instanceId': instanceId,
+        if (latencyMs != null) 'latencyMs': latencyMs,
         'modelId': modelId,
+        if (outputCostUsd != null) 'outputCostUsd': outputCostUsd,
         'outputTokens': outputTokens,
+        if (outputTps != null) 'outputTps': outputTps,
         'providerKind': providerKind,
+        'reasoningTokens': reasoningTokens,
+        if (sessionId != null) 'sessionId': sessionId,
       };
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is UsageLogEntry &&
+          cacheCreationCostUsd == other.cacheCreationCostUsd &&
+          cacheCreationTokens == other.cacheCreationTokens &&
+          cacheReadCostUsd == other.cacheReadCostUsd &&
           cachedInputTokens == other.cachedInputTokens &&
           costUsd == other.costUsd &&
           createdAtMs == other.createdAtMs &&
+          dataSource == other.dataSource &&
           displayName == other.displayName &&
+          firstTokenMs == other.firstTokenMs &&
           id == other.id &&
+          inputCostUsd == other.inputCostUsd &&
           inputTokens == other.inputTokens &&
           instanceId == other.instanceId &&
+          latencyMs == other.latencyMs &&
           modelId == other.modelId &&
+          outputCostUsd == other.outputCostUsd &&
           outputTokens == other.outputTokens &&
-          providerKind == other.providerKind);
+          outputTps == other.outputTps &&
+          providerKind == other.providerKind &&
+          reasoningTokens == other.reasoningTokens &&
+          sessionId == other.sessionId);
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll(<Object?>[
+        cacheCreationCostUsd.hashCode,
+        cacheCreationTokens.hashCode,
+        cacheReadCostUsd.hashCode,
         cachedInputTokens.hashCode,
         costUsd.hashCode,
         createdAtMs.hashCode,
+        dataSource.hashCode,
         displayName.hashCode,
+        firstTokenMs.hashCode,
         id.hashCode,
+        inputCostUsd.hashCode,
         inputTokens.hashCode,
         instanceId.hashCode,
+        latencyMs.hashCode,
         modelId.hashCode,
+        outputCostUsd.hashCode,
         outputTokens.hashCode,
+        outputTps.hashCode,
         providerKind.hashCode,
-      );
+        reasoningTokens.hashCode,
+        sessionId.hashCode,
+      ]);
 
   @override
-  String toString() => 'UsageLogEntry(cachedInputTokens: $cachedInputTokens, costUsd: $costUsd, createdAtMs: $createdAtMs, displayName: $displayName, id: $id, inputTokens: $inputTokens, instanceId: $instanceId, modelId: $modelId, outputTokens: $outputTokens, providerKind: $providerKind)';
+  String toString() => 'UsageLogEntry(cacheCreationCostUsd: $cacheCreationCostUsd, cacheCreationTokens: $cacheCreationTokens, cacheReadCostUsd: $cacheReadCostUsd, cachedInputTokens: $cachedInputTokens, costUsd: $costUsd, createdAtMs: $createdAtMs, dataSource: $dataSource, displayName: $displayName, firstTokenMs: $firstTokenMs, id: $id, inputCostUsd: $inputCostUsd, inputTokens: $inputTokens, instanceId: $instanceId, latencyMs: $latencyMs, modelId: $modelId, outputCostUsd: $outputCostUsd, outputTokens: $outputTokens, outputTps: $outputTps, providerKind: $providerKind, reasoningTokens: $reasoningTokens, sessionId: $sessionId)';
 }
 
 /// Per-model aggregated usage breakdown row returned by `usage.summary`.
 final class UsageModelBreakdown {
   const UsageModelBreakdown({
+    this.avgLatencyMs,
+    this.avgOutputTps,
+    required this.cacheCreationTokens,
     required this.cachedInputTokens,
     this.costUsd,
     required this.inputTokens,
@@ -3715,6 +3863,9 @@ final class UsageModelBreakdown {
 
   factory UsageModelBreakdown.fromJson(Map<String, Object?> json) {
     return UsageModelBreakdown(
+      avgLatencyMs: readOptionalJsonDouble(json, 'avgLatencyMs'),
+      avgOutputTps: readOptionalJsonDouble(json, 'avgOutputTps'),
+      cacheCreationTokens: readJsonInt(json, 'cacheCreationTokens'),
       cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
       costUsd: readOptionalJsonDouble(json, 'costUsd'),
       inputTokens: readJsonInt(json, 'inputTokens'),
@@ -3725,6 +3876,9 @@ final class UsageModelBreakdown {
     );
   }
 
+  final double? avgLatencyMs;
+  final double? avgOutputTps;
+  final int cacheCreationTokens;
   final int cachedInputTokens;
   final double? costUsd;
   final int inputTokens;
@@ -3734,6 +3888,9 @@ final class UsageModelBreakdown {
   final int turns;
 
   Map<String, Object?> toJson() => <String, Object?>{
+        if (avgLatencyMs != null) 'avgLatencyMs': avgLatencyMs,
+        if (avgOutputTps != null) 'avgOutputTps': avgOutputTps,
+        'cacheCreationTokens': cacheCreationTokens,
         'cachedInputTokens': cachedInputTokens,
         if (costUsd != null) 'costUsd': costUsd,
         'inputTokens': inputTokens,
@@ -3747,6 +3904,9 @@ final class UsageModelBreakdown {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is UsageModelBreakdown &&
+          avgLatencyMs == other.avgLatencyMs &&
+          avgOutputTps == other.avgOutputTps &&
+          cacheCreationTokens == other.cacheCreationTokens &&
           cachedInputTokens == other.cachedInputTokens &&
           costUsd == other.costUsd &&
           inputTokens == other.inputTokens &&
@@ -3757,6 +3917,9 @@ final class UsageModelBreakdown {
 
   @override
   int get hashCode => Object.hash(
+        avgLatencyMs.hashCode,
+        avgOutputTps.hashCode,
+        cacheCreationTokens.hashCode,
         cachedInputTokens.hashCode,
         costUsd.hashCode,
         inputTokens.hashCode,
@@ -3767,10 +3930,10 @@ final class UsageModelBreakdown {
       );
 
   @override
-  String toString() => 'UsageModelBreakdown(cachedInputTokens: $cachedInputTokens, costUsd: $costUsd, inputTokens: $inputTokens, modelId: $modelId, outputTokens: $outputTokens, totalTokens: $totalTokens, turns: $turns)';
+  String toString() => 'UsageModelBreakdown(avgLatencyMs: $avgLatencyMs, avgOutputTps: $avgOutputTps, cacheCreationTokens: $cacheCreationTokens, cachedInputTokens: $cachedInputTokens, costUsd: $costUsd, inputTokens: $inputTokens, modelId: $modelId, outputTokens: $outputTokens, totalTokens: $totalTokens, turns: $turns)';
 }
 
-/// Single time-series bucket returned by `usage.summary` (hourly for `Today`, daily/weekly otherwise).
+/// Single time-series bucket returned by `usage.summary` (hourly for `Today`/`Last24Hours`, daily/weekly otherwise).
 final class UsageTimeBucket {
   const UsageTimeBucket({
     this.byInstance = const <UsageBucketSlice>[],
