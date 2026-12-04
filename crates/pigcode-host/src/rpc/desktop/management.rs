@@ -22,7 +22,10 @@ use pigcode_protocol::methods::{
     AgentUsageCheckResult, AgentVersionCheckParams, AgentVersionCheckResult,
     AgentVersionUpdateParams, AgentVersionUpdateResult, DevicesRevokeParams, HostSetNameParams,
     HostStatusResult, PairingCancelParams, PairingConfirmParams, PairingStartParams,
-    RelayAcknowledgeParams, RelayAcknowledgeResult, RelayTestAndSaveParams,
+    PushRegisterParams, PushRegisterResult, PushUnregisterParams, PushUnregisterResult,
+    RelayAcknowledgeParams, RelayAcknowledgeResult, RelayTestAndSaveParams, TerminalCloseParams,
+    TerminalCloseResult, TerminalOpenParams, TerminalResizeParams, TerminalResizeResult,
+    TerminalWriteParams, TerminalWriteResult,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde::{Deserialize, Serialize};
@@ -138,6 +141,7 @@ pub(crate) async fn host_status(inner: &DesktopRpcInner, ctx: &CallContext) -> R
         .await
         .map_err(map_storage_error)?;
 
+    let (apns_enabled, apns_environments) = inner.deps.transport.negotiated_apns_info();
     encode_result(&HostStatusResult {
         host_id: inner.host_id(),
         host_name: inner.deps.transport.host_name(),
@@ -146,7 +150,193 @@ pub(crate) async fn host_status(inner: &DesktopRpcInner, ctx: &CallContext) -> R
         protocol_version: PROTOCOL_VERSION,
         active_runs,
         pending_requests,
+        apns_enabled,
+        apns_environments,
+        remote_terminal_enabled: true,
     })
+}
+
+/// `push.register` — persists APNs device token strictly for the authenticated remote peer device.
+pub(crate) async fn push_register(
+    inner: &DesktopRpcInner,
+    ctx: &CallContext,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: PushRegisterParams = decode_required_params(params)?;
+    let Some(device_id) = ctx.device_id.clone() else {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "push.register requires an authenticated remote peer device",
+        ));
+    };
+    let device_token = crate::transport::validate_apns_device_token(&parsed.device_token)
+        .map_err(|err| RpcError::new(ErrorCode::InvalidParams, err.to_string()))?;
+    let bundle_id = parsed
+        .bundle_id
+        .as_deref()
+        .map(crate::transport::validate_apns_bundle_id)
+        .transpose()
+        .map_err(|err| RpcError::new(ErrorCode::InvalidParams, err.to_string()))?;
+    let registration = crate::transport::StoredApnsRegistration {
+        device_token,
+        environment: parsed.environment,
+        bundle_id,
+        notify_approvals: parsed.notify_approvals.unwrap_or(true),
+        notify_run_completed: parsed.notify_run_completed.unwrap_or(true),
+        notify_run_failed: parsed.notify_run_failed.unwrap_or(true),
+        updated_at: Utc::now().to_rfc3339(),
+    };
+    let store = Arc::clone(inner.deps.transport.device_store());
+    tokio::task::spawn_blocking(move || store.register_device_apns(&device_id, registration))
+        .await
+        .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+        .map_err(|err| map_transport_error(err.into()))?;
+    let (apns_enabled, environments) = inner.deps.transport.negotiated_apns_info();
+    encode_result(&PushRegisterResult {
+        registered: true,
+        apns_enabled,
+        environments,
+    })
+}
+
+/// `push.unregister` — removes APNs registration for the authenticated remote peer device.
+pub(crate) async fn push_unregister(
+    inner: &DesktopRpcInner,
+    ctx: &CallContext,
+    params: Option<Value>,
+) -> RpcResult {
+    let _parsed: PushUnregisterParams = decode_optional_params(params)?;
+    let Some(device_id) = ctx.device_id.clone() else {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "push.unregister requires an authenticated remote peer device",
+        ));
+    };
+    let store = Arc::clone(inner.deps.transport.device_store());
+    let unregistered =
+        tokio::task::spawn_blocking(move || store.unregister_device_apns(&device_id))
+            .await
+            .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+            .map_err(|err| map_transport_error(err.into()))?;
+    encode_result(&PushUnregisterResult { unregistered })
+}
+
+/// `terminal.open` — opens a sandboxed remote terminal for a connected remote peer.
+pub(crate) async fn terminal_open(
+    inner: &DesktopRpcInner,
+    ctx: &CallContext,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: TerminalOpenParams = decode_required_params(params)?;
+    let (Some(conn_id), Some(device_id)) = (ctx.peer_connection_id, ctx.device_id.clone()) else {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "terminal.open requires an authenticated remote peer session",
+        ));
+    };
+    let Some(sink) = inner.terminal_sink_for_peer(conn_id) else {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            "peer connection is not attached to receive terminal notifications",
+        ));
+    };
+    let result = inner
+        .deps
+        .terminals
+        .open_session(
+            &inner.deps.storage,
+            conn_id,
+            device_id.clone(),
+            parsed.project_id,
+            parsed.worktree_id,
+            parsed.cols,
+            parsed.rows,
+            sink,
+        )
+        .await
+        .map_err(|err| err.to_rpc_error())?;
+    if inner.terminal_sink_for_peer(conn_id).is_none() {
+        let _closed = inner
+            .deps
+            .terminals
+            .close_session(conn_id, &device_id, &result.session_id);
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            "peer connection disconnected while opening terminal",
+        ));
+    }
+    encode_result(&result)
+}
+
+/// `terminal.write` — writes UTF-8 input into a remote terminal owned by the caller session.
+pub(crate) async fn terminal_write(
+    inner: &DesktopRpcInner,
+    ctx: &CallContext,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: TerminalWriteParams = decode_required_params(params)?;
+    let (Some(conn_id), Some(device_id)) = (ctx.peer_connection_id, ctx.device_id.clone()) else {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "terminal.write requires an authenticated remote peer session",
+        ));
+    };
+    let terminals = inner.deps.terminals.clone();
+    tokio::task::spawn_blocking(move || {
+        terminals.write_session(conn_id, &device_id, &parsed.session_id, &parsed.data)
+    })
+    .await
+    .map_err(|err| RpcError::new(ErrorCode::InternalError, err.to_string()))?
+    .map_err(|err| err.to_rpc_error())?;
+    encode_result(&TerminalWriteResult { accepted: true })
+}
+
+/// `terminal.resize` — resizes an owned remote terminal (clamped to `20..=240` x `5..=100`).
+pub(crate) fn terminal_resize(
+    inner: &DesktopRpcInner,
+    ctx: &CallContext,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: TerminalResizeParams = decode_required_params(params)?;
+    let (Some(conn_id), Some(device_id)) = (ctx.peer_connection_id, ctx.device_id.as_ref()) else {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "terminal.resize requires an authenticated remote peer session",
+        ));
+    };
+    let (cols, rows) = inner
+        .deps
+        .terminals
+        .resize_session(
+            conn_id,
+            device_id,
+            &parsed.session_id,
+            parsed.cols,
+            parsed.rows,
+        )
+        .map_err(|err| err.to_rpc_error())?;
+    encode_result(&TerminalResizeResult { cols, rows })
+}
+
+/// `terminal.close` — closes and cleans up an owned remote terminal.
+pub(crate) fn terminal_close(
+    inner: &DesktopRpcInner,
+    ctx: &CallContext,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: TerminalCloseParams = decode_required_params(params)?;
+    let (Some(conn_id), Some(device_id)) = (ctx.peer_connection_id, ctx.device_id.as_ref()) else {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "terminal.close requires an authenticated remote peer session",
+        ));
+    };
+    let closed = inner
+        .deps
+        .terminals
+        .close_session(conn_id, device_id, &parsed.session_id)
+        .map_err(|err| err.to_rpc_error())?;
+    encode_result(&TerminalCloseResult { closed })
 }
 
 /// `host.setName` — persists a new display name for this Host.

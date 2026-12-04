@@ -1,11 +1,31 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
 import '../core/formatters.dart';
+import '../core/image_attachment_picker.dart';
 import 'providers.dart';
+
+/// Loading status for a lazy-fetched thread image attachment.
+enum AttachmentLoadStatus { loading, loaded, error }
+
+/// Cached state of a single image attachment fetched via `attachment.read`.
+final class CachedAttachmentEntry {
+  const CachedAttachmentEntry({
+    required this.status,
+    this.bytes,
+    this.errorMessage,
+  });
+
+  final AttachmentLoadStatus status;
+  final Uint8List? bytes;
+  final String? errorMessage;
+}
 
 /// Incremental live stream buffer assembled from `thread.delta` notifications
 /// for the currently executing run.
@@ -59,6 +79,7 @@ final class ThreadViewState {
     this.isInterrupting = false,
     this.activeRun,
     this.streaming,
+    this.attachmentCache = const <AttachmentId, CachedAttachmentEntry>{},
     this.errorMessage,
   });
 
@@ -73,6 +94,7 @@ final class ThreadViewState {
   final bool isInterrupting;
   final RunSummary? activeRun;
   final StreamingRunBuffer? streaming;
+  final Map<AttachmentId, CachedAttachmentEntry> attachmentCache;
   final String? errorMessage;
 
   /// Oldest loaded `seq` cursor used for backward `beforeSeq` pagination.
@@ -109,6 +131,7 @@ final class ThreadViewState {
     bool clearActiveRun = false,
     StreamingRunBuffer? streaming,
     bool clearStreaming = false,
+    Map<AttachmentId, CachedAttachmentEntry>? attachmentCache,
     String? errorMessage,
     bool clearErrorMessage = false,
   }) {
@@ -124,6 +147,7 @@ final class ThreadViewState {
       isInterrupting: isInterrupting ?? this.isInterrupting,
       activeRun: clearActiveRun ? null : (activeRun ?? this.activeRun),
       streaming: clearStreaming ? null : (streaming ?? this.streaming),
+      attachmentCache: attachmentCache ?? this.attachmentCache,
       errorMessage: clearErrorMessage
           ? null
           : (errorMessage ?? this.errorMessage),
@@ -133,10 +157,13 @@ final class ThreadViewState {
 
 /// Riverpod notifier managing pure-`seq` pagination, real-time `thread.event`
 /// and `thread.delta` stream concatenation, `run.start`, `run.interrupt`,
-/// and `readSeq` synchronization for the active Thread.
+/// lazy LRU image attachment reads, and `readSeq` synchronization.
 final class ThreadNotifier extends Notifier<ThreadViewState> {
   static const int defaultPageSize = 50;
+  static const int maxCachedAttachments = 32;
 
+  final LinkedHashMap<AttachmentId, CachedAttachmentEntry> _attachmentLru =
+      LinkedHashMap<AttachmentId, CachedAttachmentEntry>();
   StreamSubscription<HostNotification>? _eventsSub;
   PigcodeRpcClient? _boundRpc;
   int _boundSessionId = 0;
@@ -156,6 +183,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
         _openGeneration += 1;
         unawaited(_detachEvents());
         _lastSyncedReadSeq = 0;
+        _attachmentLru.clear();
         state = const ThreadViewState();
         return;
       }
@@ -247,6 +275,9 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       threadId: threadId,
       summary: resolvedSummary,
       isLoadingInitial: true,
+      attachmentCache: Map<AttachmentId, CachedAttachmentEntry>.unmodifiable(
+        _attachmentLru,
+      ),
     );
 
     final connection = ref.read(connectionProvider);
@@ -422,6 +453,127 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     }
   }
 
+  void _putAttachmentCache(AttachmentId id, CachedAttachmentEntry entry) {
+    _attachmentLru.remove(id);
+    _attachmentLru[id] = entry;
+    while (_attachmentLru.length > maxCachedAttachments) {
+      _attachmentLru.remove(_attachmentLru.keys.first);
+    }
+    if (!_disposed) {
+      state = state.copyWith(
+        attachmentCache: Map<AttachmentId, CachedAttachmentEntry>.unmodifiable(
+          _attachmentLru,
+        ),
+      );
+    }
+  }
+
+  /// Seeds freshly uploaded attachment bytes into the LRU cache so user bubbles
+  /// render immediately without an extra round-trip.
+  void seedAttachmentBytes(AttachmentId attachmentId, Uint8List bytes) {
+    _putAttachmentCache(
+      attachmentId,
+      CachedAttachmentEntry(status: AttachmentLoadStatus.loaded, bytes: bytes),
+    );
+  }
+
+  /// Lazily reads an image attachment via `attachment.read` into the LRU cache.
+  Future<void> loadAttachment(
+    AttachmentId attachmentId, {
+    bool forceRetry = false,
+  }) async {
+    final existing = _attachmentLru[attachmentId];
+    if (!forceRetry &&
+        existing != null &&
+        (existing.status == AttachmentLoadStatus.loaded ||
+            existing.status == AttachmentLoadStatus.loading)) {
+      if (existing.status == AttachmentLoadStatus.loaded) {
+        // Touch for LRU recency without forcing a full rebuild.
+        _attachmentLru.remove(attachmentId);
+        _attachmentLru[attachmentId] = existing;
+      }
+      return;
+    }
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    final threadId = state.threadId;
+    if (rpc == null) {
+      _putAttachmentCache(
+        attachmentId,
+        const CachedAttachmentEntry(
+          status: AttachmentLoadStatus.error,
+          errorMessage: '主机未连接',
+        ),
+      );
+      return;
+    }
+
+    final hostId = ref.read(connectionProvider).activeHostId;
+    _putAttachmentCache(
+      attachmentId,
+      const CachedAttachmentEntry(status: AttachmentLoadStatus.loading),
+    );
+    try {
+      final result = await rpc.attachmentRead(
+        AttachmentReadParams(attachmentId: attachmentId, threadId: threadId),
+      );
+      if (_disposed ||
+          (hostId != null &&
+              ref.read(connectionProvider).activeHostId != hostId)) {
+        return;
+      }
+      final bytes = Uint8List.fromList(base64Decode(result.dataBase64));
+      _putAttachmentCache(
+        attachmentId,
+        CachedAttachmentEntry(
+          status: AttachmentLoadStatus.loaded,
+          bytes: bytes,
+        ),
+      );
+    } catch (err) {
+      if (hostId != null) {
+        await _handleRpcFailure(err, requestHostId: hostId);
+      }
+      if (!_disposed &&
+          (hostId == null ||
+              ref.read(connectionProvider).activeHostId == hostId)) {
+        _putAttachmentCache(
+          attachmentId,
+          CachedAttachmentEntry(
+            status: AttachmentLoadStatus.error,
+            errorMessage: describeError(err),
+          ),
+        );
+      }
+    }
+  }
+
+  /// Uploads an image attachment scoped to the current thread via
+  /// `attachment.upload`, validating the 5 MiB Mobile size cap first.
+  Future<ImageAttachmentRef> uploadAttachment({
+    required Uint8List bytes,
+    required String fileName,
+    String? mimeType,
+  }) async {
+    final sizeError = validateMobileImageSize(bytes.length);
+    if (sizeError != null) {
+      throw FormatException(sizeError);
+    }
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    if (rpc == null) {
+      throw StateError('当前未连接到主机，无法上传图片。');
+    }
+    final result = await rpc.attachmentUpload(
+      AttachmentUploadParams(
+        dataBase64: base64Encode(bytes),
+        fileName: fileName,
+        mimeType: mimeType,
+        threadId: state.threadId,
+      ),
+    );
+    seedAttachmentBytes(result.attachment.id, bytes);
+    return result.attachment;
+  }
+
   /// Starts a new Agent run via `run.start` with an idempotent UUID `commandId`.
   Future<RunStartResult?> sendMessage(
     String text, {
@@ -430,10 +582,13 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
     String? effort,
     PermissionMode? permissionMode,
     bool? planMode,
+    List<AttachmentId> attachmentIds = const <AttachmentId>[],
   }) async {
     final threadId = state.threadId;
     final trimmed = text.trim();
-    if (threadId == null || trimmed.isEmpty || state.isSending) {
+    if (threadId == null ||
+        (trimmed.isEmpty && attachmentIds.isEmpty) ||
+        state.isSending) {
       return null;
     }
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
@@ -449,6 +604,7 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       final commandId = ref.read(uuidGeneratorProvider)();
       final result = await rpc.runStart(
         RunStartParams(
+          attachmentIds: attachmentIds,
           commandId: commandId,
           threadId: threadId,
           text: trimmed,
@@ -645,6 +801,8 @@ final class ThreadNotifier extends Notifier<ThreadViewState> {
       case ProjectChangedNotification() ||
           RequestPendingNotification() ||
           RequestResolvedNotification() ||
+          TerminalOutputHostNotification() ||
+          TerminalExitHostNotification() ||
           UnknownHostNotification():
         break;
     }

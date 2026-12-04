@@ -333,6 +333,7 @@ final class TimelineTurn {
     required this.firstSeq,
     this.userSeq,
     this.userText,
+    this.userAttachments = const <ImageAttachmentRef>[],
     this.userAt,
     required this.status,
     this.startedAt,
@@ -354,6 +355,7 @@ final class TimelineTurn {
   final int firstSeq;
   final int? userSeq;
   final String? userText;
+  final List<ImageAttachmentRef> userAttachments;
   final String? userAt;
   final TimelineTurnStatus status;
   final String? startedAt;
@@ -817,6 +819,7 @@ final class _MutableTurn {
   int firstSeq;
   int? userSeq;
   String? userText;
+  final List<ImageAttachmentRef> userAttachments = <ImageAttachmentRef>[];
   String? userAt;
   TimelineTurnStatus status;
   String? startedAt;
@@ -839,9 +842,13 @@ final class _MutableTurn {
       status == TimelineTurnStatus.failed ||
       status == TimelineTurnStatus.interrupted;
 
+  bool get hasUserPrompt =>
+      (userText != null && userText!.trim().isNotEmpty) ||
+      userAttachments.isNotEmpty;
+
   bool get isUnboundUserOnly =>
       runId == null &&
-      userText != null &&
+      hasUserPrompt &&
       work.isEmpty &&
       notices.isEmpty &&
       error == null &&
@@ -979,12 +986,12 @@ List<TimelineTurn> buildTimelineTurns(
     final turn = turnForEvent(event);
 
     switch (payload) {
-      case ThreadEventPayloadMessageUser(:final text):
-        if (text.trim().isEmpty) {
+      case ThreadEventPayloadMessageUser(:final text, :final attachments):
+        if (text.trim().isEmpty && attachments.isEmpty) {
           break;
         }
         // If a second user message arrives on an already-populated turn, split.
-        if (turn.userText != null && turn.work.isNotEmpty) {
+        if (turn.hasUserPrompt && turn.work.isNotEmpty) {
           final fresh =
               _MutableTurn(
                   key: 'seq-${event.seq}',
@@ -993,12 +1000,18 @@ List<TimelineTurn> buildTimelineTurns(
                   startedAt: event.createdAt,
                 )
                 ..userSeq = event.seq
-                ..userText = text
+                ..userText = text.trim().isEmpty ? null : text
                 ..userAt = event.createdAt;
+          fresh.userAttachments.addAll(attachments);
           turns.add(fresh);
         } else {
           turn.userSeq = event.seq;
-          turn.userText = text;
+          if (text.trim().isNotEmpty) {
+            turn.userText = text;
+          }
+          if (attachments.isNotEmpty) {
+            turn.userAttachments.addAll(attachments);
+          }
           turn.userAt = event.createdAt;
         }
 
@@ -1451,6 +1464,9 @@ List<TimelineTurn> buildTimelineTurns(
         firstSeq: draft.firstSeq,
         userSeq: draft.userSeq,
         userText: draft.userText,
+        userAttachments: List<ImageAttachmentRef>.unmodifiable(
+          draft.userAttachments,
+        ),
         userAt: draft.userAt,
         status: draft.status,
         startedAt: draft.startedAt,

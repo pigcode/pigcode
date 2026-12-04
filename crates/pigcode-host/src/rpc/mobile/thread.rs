@@ -1,7 +1,11 @@
 //! Mobile thread lifecycle, subscription, and pure `seq` timeline pagination RPC handlers
 //! (`thread.create`, `thread.update`, `thread.subscribe`, `thread.unsubscribe`, `thread.events`).
 
-use pigcode_protocol::domain::{HostEvent, RunId, ThreadId, WorktreeStatus};
+use std::collections::HashSet;
+
+use pigcode_protocol::domain::{
+    AttachmentId, HostEvent, MAX_MESSAGE_ATTACHMENTS, RunId, ThreadId, WorktreeStatus,
+};
 use pigcode_protocol::methods::{
     ThreadCreateParams, ThreadCreateResult, ThreadEventsParams, ThreadEventsResult,
     ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
@@ -11,7 +15,7 @@ use pigcode_protocol::rpc::{ErrorCode, RpcFailure, RpcMessage};
 use serde_json::{Value, json};
 use tracing::debug;
 
-use crate::agents::StartRunRequest;
+use crate::agents::{StartRunRequest, TurnImageAttachment};
 use crate::storage::{
     NewThread, ReceiptLookup, ThreadEventsQuery, ThreadPatch, compute_request_fingerprint,
 };
@@ -26,10 +30,11 @@ use super::{
 /// Maximum Unicode scalar characters kept when deriving an initial thread title from user text.
 const MAX_DERIVED_TITLE_CHARS: usize = 80;
 
-/// Handles `thread.create` with `commandId` idempotency, conflict detection, initial run
-/// dispatch, and rollback if starting the initial run fails.
+/// Handles `thread.create` with `commandId` idempotency, conflict detection, staged attachment
+/// binding, initial run dispatch, and rollback if starting the initial run fails.
 pub(crate) async fn handle_thread_create(
     dispatcher: &MobileRpcDispatcher,
+    peer: &AuthenticatedPeer,
     id: String,
     params: Option<Value>,
 ) -> RpcMessage {
@@ -47,15 +52,15 @@ pub(crate) async fn handle_thread_create(
     if parsed.instance_id.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "instanceId must not be empty");
     }
-    if !parsed.attachment_ids.is_empty() {
+    if parsed.text.trim().is_empty() && parsed.attachment_ids.is_empty() {
         return rpc_err(
             id,
-            ErrorCode::Forbidden,
-            "image attachments are not supported for mobile clients",
+            ErrorCode::InvalidParams,
+            "text or attachmentIds must not be empty",
         );
     }
-    if parsed.text.trim().is_empty() {
-        return rpc_err(id, ErrorCode::InvalidParams, "text must not be empty");
+    if let Err(msg) = validate_attachment_ids(&parsed.attachment_ids) {
+        return rpc_err(id, ErrorCode::InvalidParams, msg);
     }
     if parsed
         .worktree_id
@@ -83,6 +88,15 @@ pub(crate) async fn handle_thread_create(
         "planMode": plan_mode,
         "text": parsed.text,
     });
+    if !parsed.attachment_ids.is_empty() {
+        fp_payload["attachmentIds"] = json!(
+            parsed
+                .attachment_ids
+                .iter()
+                .map(|a| a.0.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
     if let Some(ref eff) = effort {
         fp_payload["effort"] = json!(eff);
     }
@@ -101,6 +115,20 @@ pub(crate) async fn handle_thread_create(
         }
         Ok(ReceiptLookup::Missing) => {}
         Err(err) => return map_storage_error(id, err),
+    }
+
+    // Verify all staged attachments belong to this authenticated mobile connection before mutating.
+    for att_id in &parsed.attachment_ids {
+        if !dispatcher.owns_staged_attachment(peer.connection_id, att_id) {
+            return rpc_err(
+                id,
+                ErrorCode::Forbidden,
+                format!(
+                    "staged attachment `{}` is not owned by this session",
+                    att_id.0
+                ),
+            );
+        }
     }
 
     let project = match inner.storage.get_project(parsed.project_id.clone()).await {
@@ -154,7 +182,7 @@ pub(crate) async fn handle_thread_create(
         Err(rpc_error) => return RpcMessage::Failure(RpcFailure::new(id, rpc_error)),
     };
 
-    let title = derive_thread_title(&parsed.text);
+    let initial_title = derive_thread_title(&parsed.text, None);
     let created_thread = match inner
         .storage
         .create_thread(NewThread {
@@ -162,7 +190,7 @@ pub(crate) async fn handle_thread_create(
             project_id: project.id,
             parent_thread_id: None,
             worktree_id: resolved_worktree_id,
-            title,
+            title: initial_title.clone(),
             default_agent_id: resolved.agent_id.clone(),
             default_instance_id: Some(resolved.instance_id.clone()),
             permission_mode: parsed.permission_mode,
@@ -176,13 +204,69 @@ pub(crate) async fn handle_thread_create(
         Err(err) => return map_storage_error(id, err),
     };
 
+    let committed_attachments = if parsed.attachment_ids.is_empty() {
+        Vec::new()
+    } else {
+        match inner
+            .storage
+            .commit_for_thread(parsed.attachment_ids.clone(), created_thread.id.clone())
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => {
+                if let Err(cleanup_err) = inner.storage.delete_thread(created_thread.id).await {
+                    debug!(
+                        error = %cleanup_err,
+                        "best-effort cleanup of thread after failed attachment commit failed"
+                    );
+                }
+                return map_storage_error(id, err);
+            }
+        }
+    };
+
+    if parsed.text.trim().is_empty() {
+        let derived_title = derive_thread_title(
+            &parsed.text,
+            committed_attachments
+                .first()
+                .map(|att| att.meta.file_name.as_str()),
+        );
+        if derived_title != initial_title
+            && let Err(err) = inner
+                .storage
+                .update_thread(
+                    created_thread.id.clone(),
+                    ThreadPatch {
+                        title: Some(derived_title),
+                        ..ThreadPatch::default()
+                    },
+                )
+                .await
+        {
+            debug!(
+                thread_id = %created_thread.id.0,
+                error = %err,
+                "best-effort update of pure-image mobile thread title failed"
+            );
+        }
+    }
+
+    let turn_attachments = committed_attachments
+        .into_iter()
+        .map(|att| TurnImageAttachment {
+            meta: att.meta,
+            path: att.path,
+        })
+        .collect();
+
     let started = match inner
         .scheduler
         .start_run(StartRunRequest {
             run_id: None,
             thread_id: created_thread.id.clone(),
             prompt: parsed.text,
-            attachments: Vec::new(),
+            attachments: turn_attachments,
             skill_refs: parsed.skill_refs,
             agent_id: Some(resolved.agent_id),
             instance_id: Some(resolved.instance_id),
@@ -196,10 +280,28 @@ pub(crate) async fn handle_thread_create(
         })
         .await
     {
-        Ok(started) => started,
+        Ok(started) => {
+            if !parsed.attachment_ids.is_empty() {
+                dispatcher.consume_staged_attachments(peer.connection_id, &parsed.attachment_ids);
+            }
+            started
+        }
         Err(err) => {
-            // Roll back the freshly created empty thread so the client can safely retry with the
-            // same `commandId` after transient queue/capacity failures.
+            // Unbind committed attachments back to staging BEFORE deleting the thread so SQLite's
+            // `ON DELETE CASCADE` does not destroy them and this session retains staged ownership
+            // for safe retries with the same `commandId` and `attachmentIds`.
+            if !parsed.attachment_ids.is_empty()
+                && let Err(unbind_err) = inner
+                    .storage
+                    .unbind_thread_attachments(created_thread.id.clone())
+                    .await
+            {
+                debug!(
+                    thread_id = %created_thread.id.0,
+                    error = %unbind_err,
+                    "best-effort unbind of thread attachments during thread.create rollback failed"
+                );
+            }
             if let Err(cleanup_err) = inner.storage.delete_thread(created_thread.id).await {
                 debug!(
                     error = %cleanup_err,
@@ -497,16 +599,44 @@ fn normalize_effort_param(raw: Option<String>) -> Option<String> {
     })
 }
 
-fn derive_thread_title(text: &str) -> String {
-    let first_line = text
-        .lines()
+fn validate_attachment_ids(ids: &[AttachmentId]) -> Result<(), String> {
+    if ids.len() > MAX_MESSAGE_ATTACHMENTS {
+        return Err(format!(
+            "at most {MAX_MESSAGE_ATTACHMENTS} image attachments are allowed per message"
+        ));
+    }
+    let mut seen = HashSet::with_capacity(ids.len());
+    for att_id in ids {
+        let trimmed = att_id.0.trim();
+        if trimmed.is_empty() {
+            return Err("attachmentIds must not contain empty IDs".to_owned());
+        }
+        if !seen.insert(trimmed) {
+            return Err(format!("duplicate attachmentId `{trimmed}`"));
+        }
+    }
+    Ok(())
+}
+
+fn derive_thread_title(text: &str, fallback_attachment_name: Option<&str>) -> String {
+    if let Some(first_line) = text.lines().map(str::trim).find(|line| !line.is_empty()) {
+        let title: String = first_line.chars().take(MAX_DERIVED_TITLE_CHARS).collect();
+        if !title.is_empty() {
+            return title;
+        }
+    }
+    if let Some(file_name) = fallback_attachment_name
         .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("New thread");
-    let title: String = first_line.chars().take(MAX_DERIVED_TITLE_CHARS).collect();
-    if title.is_empty() {
-        "New thread".to_owned()
+        .filter(|name| !name.is_empty())
+    {
+        let title: String = file_name.chars().take(MAX_DERIVED_TITLE_CHARS).collect();
+        if !title.is_empty() {
+            return title;
+        }
+    }
+    if fallback_attachment_name.is_some() {
+        "图片消息".to_owned()
     } else {
-        title
+        "New thread".to_owned()
     }
 }

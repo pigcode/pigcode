@@ -17,6 +17,7 @@ use crate::domain::{
     ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
 };
 use crate::pairing::HandshakeStage;
+use crate::relay::RelayApnsEnvironment;
 use crate::rpc::ErrorCode;
 
 /// Method names shared by both Desktop and Mobile clients.
@@ -39,6 +40,14 @@ pub mod shared {
     pub const RUN_ANSWER_QUESTION: &str = "run.answerQuestion";
     pub const MCP_LIST: &str = "mcp.list";
     pub const SKILL_LIST: &str = "skill.list";
+    pub const ATTACHMENT_UPLOAD: &str = "attachment.upload";
+    pub const ATTACHMENT_READ: &str = "attachment.read";
+    pub const PUSH_REGISTER: &str = "push.register";
+    pub const PUSH_UNREGISTER: &str = "push.unregister";
+    pub const TERMINAL_OPEN: &str = "terminal.open";
+    pub const TERMINAL_WRITE: &str = "terminal.write";
+    pub const TERMINAL_RESIZE: &str = "terminal.resize";
+    pub const TERMINAL_CLOSE: &str = "terminal.close";
 }
 
 /// Real-time server-to-client JSON-RPC notification method names.
@@ -50,6 +59,8 @@ pub mod notifications {
     pub const REQUEST_PENDING: &str = "request.pending";
     pub const REQUEST_RESOLVED: &str = "request.resolved";
     pub const CAPABILITIES_CHANGED: &str = "capabilities.changed";
+    pub const TERMINAL_OUTPUT: &str = "terminal.output";
+    pub const TERMINAL_EXIT: &str = "terminal.exit";
 }
 
 /// Desktop-only full-control method names (strictly rejected with `FORBIDDEN` for Mobile).
@@ -75,8 +86,6 @@ pub mod desktop_only {
     pub const HOST_SET_NAME: &str = "host.setName";
     pub const AGENT_LIST: &str = "agent.list";
     pub const AGENT_CONFIGURE: &str = "agent.configure";
-    pub const ATTACHMENT_UPLOAD: &str = "attachment.upload";
-    pub const ATTACHMENT_READ: &str = "attachment.read";
     pub const MCP_UPSERT: &str = "mcp.upsert";
     pub const MCP_TOGGLE: &str = "mcp.toggle";
     pub const MCP_DELETE: &str = "mcp.delete";
@@ -122,6 +131,14 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::RUN_ANSWER_QUESTION,
     shared::MCP_LIST,
     shared::SKILL_LIST,
+    shared::ATTACHMENT_UPLOAD,
+    shared::ATTACHMENT_READ,
+    shared::PUSH_REGISTER,
+    shared::PUSH_UNREGISTER,
+    shared::TERMINAL_OPEN,
+    shared::TERMINAL_WRITE,
+    shared::TERMINAL_RESIZE,
+    shared::TERMINAL_CLOSE,
 ];
 
 /// Full list of Desktop-only methods forbidden to Mobile clients.
@@ -147,8 +164,6 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::HOST_SET_NAME,
     desktop_only::AGENT_LIST,
     desktop_only::AGENT_CONFIGURE,
-    desktop_only::ATTACHMENT_UPLOAD,
-    desktop_only::ATTACHMENT_READ,
     desktop_only::MCP_UPSERT,
     desktop_only::MCP_TOGGLE,
     desktop_only::MCP_DELETE,
@@ -221,6 +236,12 @@ pub struct HostStatusResult {
     pub protocol_version: u32,
     pub active_runs: u32,
     pub pending_requests: u32,
+    #[serde(default)]
+    pub apns_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apns_environments: Vec<RelayApnsEnvironment>,
+    #[serde(default)]
+    pub remote_terminal_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1265,4 +1286,120 @@ pub struct AgentUsageCheckParams {
 pub struct AgentUsageCheckResult {
     pub usage: BTreeMap<String, AgentInstanceUsageSnapshot>,
     pub checked_at_ms: i64,
+}
+
+// ---------------------------------------------------------------------------
+// APNs Push Registration & Mobile Remote Terminal Payloads (Shared)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PushRegisterParams {
+    pub device_token: String,
+    pub environment: RelayApnsEnvironment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_approvals: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_run_completed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_run_failed: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PushRegisterResult {
+    pub registered: bool,
+    pub apns_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<RelayApnsEnvironment>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PushUnregisterParams {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PushUnregisterResult {
+    pub unregistered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOpenParams {
+    pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<WorktreeId>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOpenResult {
+    pub session_id: String,
+    pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<WorktreeId>,
+    pub cwd_label: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalWriteParams {
+    pub session_id: String,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalWriteResult {
+    pub accepted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalResizeParams {
+    pub session_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalResizeResult {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCloseParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCloseResult {
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOutputNotification {
+    pub session_id: String,
+    pub data: String,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalExitNotification {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }

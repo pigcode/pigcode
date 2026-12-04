@@ -9,9 +9,12 @@
 //!   `thread.delta` coalescing that flushes immediately before any non-delta event or unsubscribe
 //!   to preserve strict causal ordering.
 
+mod attachments;
+mod push;
 mod requests;
 mod runs;
 mod sidebar;
+mod terminal;
 mod thread;
 
 use std::collections::{HashMap, HashSet};
@@ -19,13 +22,14 @@ use std::fmt;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
-use pigcode_protocol::domain::{DeviceRole, HostEvent, HostId, ThreadId};
+use pigcode_protocol::domain::{AttachmentId, DeviceRole, HostEvent, HostId, ThreadId};
 use pigcode_protocol::methods::{
     CapabilitiesChangedParams, HostStatusResult, McpListParams, McpListResult,
     ProjectChangedParams, RequestPendingParams, RequestResolvedParams, SkillListParams,
     SkillListResult, ThreadChangedParams, ThreadDeltaParams, ThreadEventParams, authorize_method,
     notifications, shared,
 };
+use pigcode_protocol::relay::RelayApnsEnvironment;
 use pigcode_protocol::rpc::{
     ErrorCode, RpcError, RpcFailure, RpcMessage, RpcNotification, RpcRequest, RpcSuccess,
 };
@@ -43,9 +47,10 @@ use crate::agents::{AgentLaunchConfig, ApprovalError, RunScheduler, SchedulerErr
 use crate::capabilities::{McpManager, SkillsManager};
 use crate::config::DEFAULT_RUNTIME;
 use crate::storage::{StorageError, StorageHandle};
+use crate::terminal::{RemoteTerminalManager, TerminalNotificationSink};
 use crate::transport::{
     AuthenticatedPeer, BoxFuture, DeviceStore, DeviceStoreError, PeerMessageSender,
-    ReadySessionHandler, SessionSendError,
+    ReadySessionHandler, SessionSendError, TransportService,
 };
 
 /// Default fixed-window coalescing interval for high-frequency mobile `thread.delta` notifications.
@@ -74,6 +79,8 @@ pub struct AgentInstanceConfig {
     pub agent_id: String,
     pub display_name: Option<String>,
     pub default_model_id: Option<String>,
+    pub accent_color: Option<String>,
+    pub preset_id: Option<String>,
     pub launch_config: AgentLaunchConfig,
 }
 
@@ -91,6 +98,8 @@ impl AgentInstanceConfig {
             agent_id: agent_id.into(),
             display_name: None,
             default_model_id: None,
+            accent_color: None,
+            preset_id: None,
             launch_config,
         }
     }
@@ -110,6 +119,9 @@ pub struct MobileRpcConfig {
     pub instances: Vec<AgentInstanceConfig>,
     /// Optional explicit default instance ID for `thread.draftOptions`.
     pub default_instance_id: Option<String>,
+    /// Optional shared [`RemoteTerminalManager`] (when omitted, a fresh manager with default PATH
+    /// is created).
+    pub terminals: Option<RemoteTerminalManager>,
 }
 
 impl Default for MobileRpcConfig {
@@ -120,6 +132,7 @@ impl Default for MobileRpcConfig {
             max_coalesced_delta_bytes: MAX_COALESCED_DELTA_BYTES,
             instances: Vec::new(),
             default_instance_id: None,
+            terminals: None,
         }
     }
 }
@@ -207,6 +220,9 @@ enum HubCommand {
         protocol_version: u32,
         active_runs: u32,
         pending_requests: u32,
+        apns_enabled: bool,
+        apns_environments: Vec<RelayApnsEnvironment>,
+        remote_terminal_enabled: bool,
         ack: oneshot::Sender<()>,
     },
     FlushAll {
@@ -230,6 +246,10 @@ pub(crate) struct DispatcherInner {
     pub(crate) catalog: RwLock<InstanceCatalog>,
     pub(crate) mcp_manager: RwLock<Option<McpManager>>,
     pub(crate) skills_manager: RwLock<Option<SkillsManager>>,
+    pub(crate) transport: RwLock<Option<Arc<TransportService>>>,
+    pub(crate) terminals: RemoteTerminalManager,
+    pub(crate) staged_attachments: Mutex<HashMap<Uuid, HashSet<AttachmentId>>>,
+    peer_sinks: RwLock<HashMap<Uuid, NotificationSink>>,
     pub(crate) inflight_commands: InflightCommands,
     hub_tx: mpsc::Sender<HubCommand>,
     hub_init: Mutex<Option<PendingHubInit>>,
@@ -309,6 +329,10 @@ impl MobileRpcDispatcher {
             }),
             mcp_manager: RwLock::new(initial_mcp_manager),
             skills_manager: RwLock::new(initial_skills_manager),
+            transport: RwLock::new(None),
+            terminals: config.terminals.unwrap_or_default(),
+            staged_attachments: Mutex::new(HashMap::new()),
+            peer_sinks: RwLock::new(HashMap::new()),
             inflight_commands: InflightCommands::default(),
             hub_tx,
             hub_init: Mutex::new(Some(pending_init)),
@@ -378,6 +402,102 @@ impl MobileRpcDispatcher {
         *guard = manager;
     }
 
+    /// Attaches the live [`TransportService`] so `host.status` and `push.register` reflect
+    /// Relay-negotiated APNs capability state.
+    pub fn set_transport(&self, transport: Option<Arc<TransportService>>) {
+        let mut guard = self
+            .inner
+            .transport
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = transport;
+    }
+
+    /// Returns the currently negotiated Relay APNs status `(enabled, environments)`.
+    #[must_use]
+    pub fn apns_status(&self) -> (bool, Vec<RelayApnsEnvironment>) {
+        let transport = self
+            .inner
+            .transport
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        transport
+            .map(|t| t.negotiated_apns_info())
+            .unwrap_or_else(|| (false, Vec::new()))
+    }
+
+    /// Returns a reference to the shared [`RemoteTerminalManager`].
+    #[must_use]
+    pub fn terminals(&self) -> &RemoteTerminalManager {
+        &self.inner.terminals
+    }
+
+    pub(crate) fn record_staged_attachment(
+        &self,
+        connection_id: Uuid,
+        attachment_id: AttachmentId,
+    ) {
+        let mut guard = self
+            .inner
+            .staged_attachments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entry(connection_id)
+            .or_default()
+            .insert(attachment_id);
+    }
+
+    pub(crate) fn owns_staged_attachment(
+        &self,
+        connection_id: Uuid,
+        attachment_id: &AttachmentId,
+    ) -> bool {
+        let guard = self
+            .inner
+            .staged_attachments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(&connection_id)
+            .is_some_and(|ids| ids.contains(attachment_id))
+    }
+
+    pub(crate) fn consume_staged_attachments(
+        &self,
+        connection_id: Uuid,
+        attachment_ids: &[AttachmentId],
+    ) {
+        let mut guard = self
+            .inner
+            .staged_attachments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ids) = guard.get_mut(&connection_id) {
+            for att_id in attachment_ids {
+                ids.remove(att_id);
+            }
+            if ids.is_empty() {
+                guard.remove(&connection_id);
+            }
+        }
+    }
+
+    pub(crate) fn terminal_sink_for_connection(
+        &self,
+        connection_id: Uuid,
+    ) -> Option<TerminalNotificationSink> {
+        let sink = self
+            .inner
+            .peer_sinks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&connection_id)
+            .cloned()?;
+        Some(Arc::new(move |notif| sink.try_send(notif)))
+    }
+
     /// Publishes an internal [`HostEvent`] into the mobile notification hub (e.g. `ProjectChanged`
     /// emitted by desktop/host management paths).
     pub fn publish_event(&self, event: HostEvent) {
@@ -409,6 +529,7 @@ impl MobileRpcDispatcher {
             }
         };
 
+        let (apns_enabled, apns_environments) = self.apns_status();
         let (ack_tx, ack_rx) = oneshot::channel();
         let cmd = HubCommand::NotifyHostStatus {
             host_id: self.inner.device_store.host_id(),
@@ -417,6 +538,9 @@ impl MobileRpcDispatcher {
             protocol_version: PROTOCOL_VERSION,
             active_runs,
             pending_requests,
+            apns_enabled,
+            apns_environments,
+            remote_terminal_enabled: true,
             ack: ack_tx,
         };
         if self.inner.hub_tx.send(cmd).await.is_ok() && ack_rx.await.is_err() {
@@ -450,9 +574,34 @@ impl MobileRpcDispatcher {
         self.attach_sink(peer, NotificationSink::Channel(tx)).await;
     }
 
-    /// Detaches a connected mobile session and discards its subscription state.
+    /// Detaches a connected mobile session, discards its subscription & staged-attachment state,
+    /// and terminates all remote terminal PTYs owned by that connection.
     pub async fn detach_connection(&self, connection_id: Uuid) {
         self.ensure_hub_started();
+        {
+            let mut sinks = self
+                .inner
+                .peer_sinks
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sinks.remove(&connection_id);
+        }
+        {
+            let mut staged = self
+                .inner
+                .staged_attachments
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            staged.remove(&connection_id);
+        }
+        let closed_ptys = self.inner.terminals.close_for_connection(connection_id);
+        if closed_ptys > 0 {
+            debug!(
+                connection_id = %connection_id,
+                closed_ptys,
+                "terminated remote terminals owned by disconnected mobile peer"
+            );
+        }
         let (ack_tx, ack_rx) = oneshot::channel();
         if self
             .inner
@@ -485,9 +634,27 @@ impl MobileRpcDispatcher {
         }
     }
 
-    /// Gracefully flushes pending deltas and stops the background subscription hub task.
+    /// Gracefully flushes pending deltas, terminates all active remote terminals, and stops the
+    /// background subscription hub task.
     pub async fn shutdown(&self) {
         self.flush_pending_deltas().await;
+        let _closed_ptys = self.inner.terminals.shutdown_all();
+        {
+            let mut sinks = self
+                .inner
+                .peer_sinks
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sinks.clear();
+        }
+        {
+            let mut staged = self
+                .inner
+                .staged_attachments
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            staged.clear();
+        }
         let _prev = self.inner.shutdown_tx.send_replace(true);
         let handle = {
             let mut guard = self
@@ -550,7 +717,7 @@ impl MobileRpcDispatcher {
             shared::PROJECT_LIST => sidebar::handle_project_list(self, id, params).await,
             shared::THREAD_LIST => sidebar::handle_thread_list(self, id, params).await,
             shared::THREAD_DRAFT_OPTIONS => sidebar::handle_thread_draft_options(self, id).await,
-            shared::THREAD_CREATE => thread::handle_thread_create(self, id, params).await,
+            shared::THREAD_CREATE => thread::handle_thread_create(self, peer, id, params).await,
             shared::THREAD_UPDATE => thread::handle_thread_update(self, id, params).await,
             shared::THREAD_SUBSCRIBE => {
                 thread::handle_thread_subscribe(self, peer, id, params).await
@@ -559,7 +726,7 @@ impl MobileRpcDispatcher {
                 thread::handle_thread_unsubscribe(self, peer, id, params).await
             }
             shared::THREAD_EVENTS => thread::handle_thread_events(self, id, params).await,
-            shared::RUN_START => runs::handle_run_start(self, id, params).await,
+            shared::RUN_START => runs::handle_run_start(self, peer, id, params).await,
             shared::RUN_INTERRUPT => runs::handle_run_interrupt(self, id, params).await,
             shared::COMMAND_RECEIPT => runs::handle_command_receipt(self, id, params).await,
             shared::REQUEST_DETAILS => requests::handle_request_details(self, id, params).await,
@@ -569,6 +736,20 @@ impl MobileRpcDispatcher {
             shared::RUN_ANSWER_QUESTION => requests::handle_answer_question(self, id, params).await,
             shared::MCP_LIST => self.handle_mcp_list(id, params).await,
             shared::SKILL_LIST => self.handle_skill_list(id, params).await,
+            shared::ATTACHMENT_UPLOAD => {
+                attachments::handle_attachment_upload(self, peer, id, params).await
+            }
+            shared::ATTACHMENT_READ => {
+                attachments::handle_attachment_read(self, peer, id, params).await
+            }
+            shared::PUSH_REGISTER => push::handle_push_register(self, peer, id, params).await,
+            shared::PUSH_UNREGISTER => push::handle_push_unregister(self, peer, id, params).await,
+            shared::TERMINAL_OPEN => terminal::handle_terminal_open(self, peer, id, params).await,
+            shared::TERMINAL_WRITE => terminal::handle_terminal_write(self, peer, id, params).await,
+            shared::TERMINAL_RESIZE => {
+                terminal::handle_terminal_resize(self, peer, id, params).await
+            }
+            shared::TERMINAL_CLOSE => terminal::handle_terminal_close(self, peer, id, params).await,
             _ => rpc_err(
                 id,
                 ErrorCode::MethodNotFound,
@@ -691,6 +872,14 @@ impl MobileRpcDispatcher {
 
     async fn attach_sink(&self, peer: AuthenticatedPeer, sink: NotificationSink) {
         self.ensure_hub_started();
+        {
+            let mut sinks = self
+                .inner
+                .peer_sinks
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sinks.insert(peer.connection_id, sink.clone());
+        }
         let (ack_tx, ack_rx) = oneshot::channel();
         if self
             .inner
@@ -1118,6 +1307,7 @@ impl SubscriptionHubState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn broadcast_host_status(
         &mut self,
         host_id: &HostId,
@@ -1126,6 +1316,9 @@ impl SubscriptionHubState {
         protocol_version: u32,
         active_runs: u32,
         pending_requests: u32,
+        apns_enabled: bool,
+        apns_environments: &[RelayApnsEnvironment],
+        remote_terminal_enabled: bool,
     ) {
         let mut closed_connections = Vec::new();
         for (&conn_id, conn) in &mut self.connections {
@@ -1137,6 +1330,9 @@ impl SubscriptionHubState {
                 protocol_version,
                 active_runs,
                 pending_requests,
+                apns_enabled,
+                apns_environments: apns_environments.to_vec(),
+                remote_terminal_enabled,
             };
             if let Some(notif) = encode_notification(NOTIFICATION_HOST_STATUS_CHANGED, &status)
                 && !deliver_notification(&conn.sink, notif, &conn.peer)
@@ -1238,6 +1434,9 @@ async fn run_subscription_hub(init: PendingHubInit) {
                         protocol_version,
                         active_runs,
                         pending_requests,
+                        apns_enabled,
+                        apns_environments,
+                        remote_terminal_enabled,
                         ack,
                     } => {
                         state.broadcast_host_status(
@@ -1247,6 +1446,9 @@ async fn run_subscription_hub(init: PendingHubInit) {
                             protocol_version,
                             active_runs,
                             pending_requests,
+                            apns_enabled,
+                            &apns_environments,
+                            remote_terminal_enabled,
                         );
                         if ack.send(()).is_err() {
                             debug!("notify host status caller dropped ack receiver");
@@ -1445,6 +1647,15 @@ pub(crate) fn map_storage_error(id: String, err: StorageError) -> RpcMessage {
         StorageError::InvalidInput(msg) | StorageError::InvalidCursor(msg) => {
             rpc_err(id, ErrorCode::InvalidParams, msg)
         }
+        StorageError::Forbidden(msg) => rpc_err(id, ErrorCode::Forbidden, msg),
+        StorageError::PayloadTooLarge {
+            size_bytes,
+            max_bytes,
+        } => rpc_err(
+            id,
+            ErrorCode::PayloadTooLarge,
+            format!("payload size {size_bytes} bytes exceeds maximum allowed {max_bytes} bytes"),
+        ),
         other => {
             warn!(error = %other, "internal storage error while handling mobile RPC");
             rpc_err(id, code, "internal storage error")
@@ -1534,6 +1745,9 @@ pub(crate) fn map_device_store_error(id: String, err: DeviceStoreError) -> RpcMe
             ErrorCode::DeviceRevoked,
             "paired device is no longer authorized",
         ),
+        DeviceStoreError::InvalidApnsRegistration(msg) => {
+            rpc_err(id, ErrorCode::InvalidParams, msg)
+        }
         other => {
             warn!(error = %other, "internal device store error while handling mobile RPC");
             rpc_err(id, ErrorCode::InternalError, "internal host state error")

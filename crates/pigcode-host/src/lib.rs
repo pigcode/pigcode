@@ -7,9 +7,11 @@ pub mod config;
 pub mod crypto;
 pub mod git;
 pub mod lock;
+pub mod push;
 pub mod rpc;
 pub mod settings;
 pub mod storage;
+pub mod terminal;
 pub mod transport;
 
 pub use config::HostConfig;
@@ -281,6 +283,8 @@ impl AdminRequestHandler for RuntimeAdminHandler {
 /// after `admin_server`, `mcp_bridge`, `transport`, `scheduler`, and `storage`.
 struct RunningHost {
     admin_server: AdminSocketServer,
+    push_shutdown_tx: tokio::sync::watch::Sender<bool>,
+    push_task: tokio::task::JoinHandle<()>,
     role_dispatcher: Arc<RoleRpcDispatcher>,
     transport: Arc<TransportService>,
     scheduler: RunScheduler,
@@ -621,6 +625,7 @@ impl HostRuntime {
             );
         }
         let instance_auth_for_sync = desktop_deps.instance_auth.clone();
+        let shared_terminals = desktop_deps.terminals.clone();
         let desktop_rpc = DesktopRpcDispatcher::new(desktop_deps);
 
         let instance_sync = InstanceSyncConfig {
@@ -639,6 +644,7 @@ impl HostRuntime {
             runtime_name: config.runtime.clone(),
             delta_throttle_window: options.mobile_delta_throttle_window,
             instances: initial_instances,
+            terminals: Some(shared_terminals),
             ..MobileRpcConfig::default()
         };
         let mobile_rpc = MobileRpcDispatcher::new(
@@ -647,6 +653,7 @@ impl HostRuntime {
             Arc::clone(transport.device_store()),
             mobile_cfg,
         );
+        mobile_rpc.set_transport(Some(Arc::clone(&transport)));
 
         if let Err(err) = role_dispatcher.attach(
             desktop_rpc,
@@ -664,6 +671,14 @@ impl HostRuntime {
             return Err(HostRuntimeError::RoleRpc(err));
         }
 
+        let (push_shutdown_tx, push_shutdown_rx) = tokio::sync::watch::channel(false);
+        let push_task = push::spawn_offline_apns_dispatcher(
+            Arc::clone(&transport),
+            storage.clone(),
+            scheduler.subscribe_events(),
+            push_shutdown_rx,
+        );
+
         // Step 11: Bind local `AdminSocketServer` (`host.sock` / Named Pipe).
         let admin_handler = Arc::new(RuntimeAdminHandler {
             inner: HostAdminHandler::new(
@@ -678,6 +693,8 @@ impl HostRuntime {
         {
             Ok(server) => server,
             Err(err) => {
+                let _prev = push_shutdown_tx.send_replace(true);
+                let _joined = push_task.await;
                 transport.shutdown(None).await;
                 role_dispatcher.shutdown().await;
                 scheduler.shutdown().await;
@@ -708,6 +725,8 @@ impl HostRuntime {
             config,
             running: Some(RunningHost {
                 admin_server,
+                push_shutdown_tx,
+                push_task,
                 role_dispatcher,
                 transport,
                 scheduler,
@@ -952,7 +971,12 @@ impl HostRuntime {
             "starting five-step graceful HostRuntime shutdown"
         );
 
-        // Step 1: Notify relay (`relay.hostState`), reject new connections, close LAN & Relay.
+        // Step 1: Stop offline push dispatcher, notify relay (`relay.hostState`), reject new
+        // connections, close LAN & Relay, and terminate active remote terminals.
+        let _prev = running.push_shutdown_tx.send_replace(true);
+        if let Err(err) = running.push_task.await {
+            debug!(error = %err, "offline APNs dispatcher join failed during shutdown");
+        }
         running.transport.shutdown(Some(reason)).await;
         running.role_dispatcher.shutdown().await;
 

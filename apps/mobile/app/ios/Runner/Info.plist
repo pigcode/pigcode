@@ -9,7 +9,9 @@
 	<key>CFBundleDisplayName</key>
 	<string>Pigcode</string>
 	<key>NSCameraUsageDescription</key>
-	<string>用于扫描主机配对二维码以建立端到端加密连接。</string>
+	<string>用于扫描主机配对二维码及拍摄并发送图片附件。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>用于从相册选择图片并作为附件发送到主机对话。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于在局域网内直连已配对主机以降低通信延迟。</string>
 	<key>CFBundleExecutable</key>

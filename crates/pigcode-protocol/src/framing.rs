@@ -339,7 +339,10 @@ mod tests {
     fn enforces_role_message_limits_mobile_vs_desktop() {
         let mobile_ok = vec![b'm'; MOBILE_MAX_MESSAGE_BYTES];
         let frames = encode_frames_for_role(&mobile_ok, DeviceRole::Mobile).expect("mobile ok");
-        assert_eq!(frames.len(), 5);
+        assert_eq!(
+            frames.len(),
+            MOBILE_MAX_MESSAGE_BYTES.div_ceil(MAX_FRAGMENT_CHUNK_BYTES)
+        );
         let mut mobile_rx = FrameReassembler::for_role(DeviceRole::Mobile);
         let mut out = None;
         for f in &frames {
@@ -352,12 +355,14 @@ mod tests {
             encode_frames_for_role(&mobile_over, DeviceRole::Mobile),
             Err(FramingError::MessageTooLarge { .. })
         ));
-        // Desktop accepts up to 16 MiB.
-        let desktop_frames =
-            encode_frames_for_role(&mobile_over, DeviceRole::Desktop).expect("desktop ok");
-        // Feeding desktop-sized fragment into mobile reassembler must fail.
+        // Feeding an over-limit forged fragment header must fail immediately without pre-allocating.
+        let mut forged = Vec::with_capacity(FRAGMENT_HEADER_BYTES + 16);
+        forged.push(FRAGMENT_MARKER);
+        forged.extend_from_slice(&((MOBILE_MAX_MESSAGE_BYTES + 1) as u32).to_be_bytes());
+        forged.extend_from_slice(&0u32.to_be_bytes());
+        forged.extend_from_slice(&[b'x'; 16]);
         assert!(matches!(
-            mobile_rx.push_frame(&desktop_frames[0]),
+            mobile_rx.push_frame(&forged),
             Err(FramingError::InvalidTotalLength { .. })
         ));
 

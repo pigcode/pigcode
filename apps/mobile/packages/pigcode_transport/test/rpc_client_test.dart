@@ -345,7 +345,7 @@ void main() {
     );
 
     test(
-      'typed Mobile API methods and all 6 HostNotification types roundtrip cleanly',
+      'typed Mobile API methods and all 8 HostNotification types roundtrip cleanly',
       () async {
         final transport = FakeRpcTransport();
         final client = PigcodeRpcClient(transport: transport);
@@ -462,6 +462,55 @@ void main() {
             RpcMethods.runAnswerQuestion => const RunAnswerQuestionResult(
               state: RequestActionState.applied,
             ).toJson(),
+            RpcMethods.attachmentUpload => const AttachmentUploadResult(
+              attachment: ImageAttachmentRef(
+                fileName: 'shot.png',
+                id: 'att-1',
+                mimeType: 'image/png',
+                sizeBytes: 68,
+                width: 1,
+                height: 1,
+              ),
+            ).toJson(),
+            RpcMethods.attachmentRead => const AttachmentReadResult(
+              attachment: ImageAttachmentRef(
+                fileName: 'shot.png',
+                id: 'att-1',
+                mimeType: 'image/png',
+                sizeBytes: 68,
+                width: 1,
+                height: 1,
+              ),
+              dataBase64: 'iVBORw0KGgo=',
+              mimeType: 'image/png',
+            ).toJson(),
+            RpcMethods.pushRegister => const PushRegisterResult(
+              apnsEnabled: true,
+              environments: <RelayApnsEnvironment>[
+                RelayApnsEnvironment.production,
+              ],
+              registered: true,
+            ).toJson(),
+            RpcMethods.pushUnregister => const PushUnregisterResult(
+              unregistered: true,
+            ).toJson(),
+            RpcMethods.terminalOpen => const TerminalOpenResult(
+              cols: 80,
+              cwdLabel: 'pigcode',
+              projectId: 'proj-1',
+              rows: 24,
+              sessionId: 'term-1',
+            ).toJson(),
+            RpcMethods.terminalWrite => const TerminalWriteResult(
+              accepted: true,
+            ).toJson(),
+            RpcMethods.terminalResize => const TerminalResizeResult(
+              cols: 120,
+              rows: 40,
+            ).toJson(),
+            RpcMethods.terminalClose => const TerminalCloseResult(
+              closed: true,
+            ).toJson(),
             _ => throw StateError('Unexpected method ${req.method}'),
           };
           transport.deliverMessage(RpcSuccess(id: req.id, result: result));
@@ -570,8 +619,58 @@ void main() {
           )).state,
           equals(RequestActionState.applied),
         );
+        expect(
+          (await client.attachmentUpload(
+            const AttachmentUploadParams(
+              dataBase64: 'iVBORw0KGgo=',
+              fileName: 'shot.png',
+              mimeType: 'image/png',
+            ),
+          )).attachment.id,
+          equals('att-1'),
+        );
+        expect(
+          (await client.attachmentRead(
+            const AttachmentReadParams(attachmentId: 'att-1', threadId: 'thr-1'),
+          )).dataBase64,
+          equals('iVBORw0KGgo='),
+        );
+        expect(
+          (await client.pushRegister(
+            PushRegisterParams(
+              deviceToken: 'a' * 64,
+              environment: RelayApnsEnvironment.production,
+            ),
+          )).apnsEnabled,
+          isTrue,
+        );
+        expect((await client.pushUnregister()).unregistered, isTrue);
+        expect(
+          (await client.terminalOpen(
+            const TerminalOpenParams(projectId: 'proj-1', cols: 80, rows: 24),
+          )).sessionId,
+          equals('term-1'),
+        );
+        expect(
+          (await client.terminalWrite(
+            const TerminalWriteParams(sessionId: 'term-1', data: 'ls\n'),
+          )).accepted,
+          isTrue,
+        );
+        expect(
+          (await client.terminalResize(
+            const TerminalResizeParams(sessionId: 'term-1', cols: 120, rows: 40),
+          )).cols,
+          equals(120),
+        );
+        expect(
+          (await client.terminalClose(
+            const TerminalCloseParams(sessionId: 'term-1'),
+          )).closed,
+          isTrue,
+        );
 
-        // Verify all 6 typed HostNotifications + unknown future notification + malformed frame tolerance.
+        // Verify all 8 typed HostNotifications + unknown future notification + malformed frame tolerance.
         final receivedEvents = <HostNotification>[];
         final protocolErrors = <Object>[];
         final eventSub = client.events.listen(receivedEvents.add);
@@ -628,6 +727,25 @@ void main() {
             ),
           )
           ..deliverMessage(
+            RpcNotification(
+              method: RpcNotifications.terminalOutput,
+              params: const TerminalOutputNotification(
+                data: 'hello 你好\r\n',
+                seq: 1,
+                sessionId: 'term-1',
+              ).toJson(),
+            ),
+          )
+          ..deliverMessage(
+            RpcNotification(
+              method: RpcNotifications.terminalExit,
+              params: const TerminalExitNotification(
+                exitCode: 0,
+                sessionId: 'term-1',
+              ).toJson(),
+            ),
+          )
+          ..deliverMessage(
             const RpcNotification(
               method: 'future.telemetry',
               params: <String, Object?>{'cpu': 42},
@@ -637,14 +755,16 @@ void main() {
 
         await Future<void>.delayed(const Duration(milliseconds: 10));
 
-        expect(receivedEvents, hasLength(7));
+        expect(receivedEvents, hasLength(9));
         expect(receivedEvents[0], isA<ProjectChangedNotification>());
         expect(receivedEvents[1], isA<ThreadChangedNotification>());
         expect(receivedEvents[2], isA<ThreadEventNotification>());
         expect(receivedEvents[3], isA<ThreadDeltaNotification>());
         expect(receivedEvents[4], isA<RequestPendingNotification>());
         expect(receivedEvents[5], isA<RequestResolvedNotification>());
-        expect(receivedEvents[6], isA<UnknownHostNotification>());
+        expect(receivedEvents[6], isA<TerminalOutputHostNotification>());
+        expect(receivedEvents[7], isA<TerminalExitHostNotification>());
+        expect(receivedEvents[8], isA<UnknownHostNotification>());
         expect(protocolErrors, hasLength(1));
       },
     );

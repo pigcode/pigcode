@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../core/apns_bridge.dart';
 import '../features/pairing/host_list_page.dart';
 import '../features/sidebar/sidebar_page.dart';
+import '../features/thread/thread_page.dart';
 import '../state/providers.dart';
 import 'theme.dart';
 
@@ -21,26 +23,29 @@ class AppShell extends ConsumerStatefulWidget {
 
 class _AppShellState extends ConsumerState<AppShell> {
   late int _selectedIndex;
+  Future<void>? _bootstrapFuture;
 
   @override
   void initState() {
     super.initState();
     _selectedIndex = widget.initialTab;
     if (widget.autoBootstrap) {
-      Future<void>.microtask(() async {
-        if (!mounted) {
-          return;
-        }
-        await ref.read(connectionProvider.notifier).bootstrap();
-        if (!mounted) {
-          return;
-        }
-        final hosts = ref.read(hostProfilesProvider).hosts;
-        if (hosts.isEmpty && _selectedIndex == 0) {
-          setState(() {
-            _selectedIndex = 1;
-          });
-        }
+      _bootstrapFuture = Future<void>.microtask(_runBootstrap);
+    }
+  }
+
+  Future<void> _runBootstrap() async {
+    if (!mounted) {
+      return;
+    }
+    await ref.read(connectionProvider.notifier).bootstrap();
+    if (!mounted) {
+      return;
+    }
+    final hosts = ref.read(hostProfilesProvider).hosts;
+    if (hosts.isEmpty && _selectedIndex == 0) {
+      setState(() {
+        _selectedIndex = 1;
       });
     }
   }
@@ -53,12 +58,85 @@ class _AppShellState extends ConsumerState<AppShell> {
     }
   }
 
+  Future<void> _handlePushDeepLink(ApnsNotificationTap tap) async {
+    if (!mounted) {
+      return;
+    }
+    final bootstrap = _bootstrapFuture;
+    if (bootstrap != null) {
+      await bootstrap;
+    }
+    if (!mounted) {
+      return;
+    }
+    await ref.read(hostProfilesProvider.notifier).initialize();
+    if (!mounted) {
+      return;
+    }
+
+    _switchTab(0);
+    final hostId = tap.hostId;
+    if (hostId != null && hostId.isNotEmpty) {
+      final profiles = ref.read(hostProfilesProvider);
+      final targetHost = profiles.findById(hostId);
+      final connection = ref.read(connectionProvider);
+      if (targetHost != null &&
+          !targetHost.revoked &&
+          (connection.activeHostId != hostId || !connection.isReady)) {
+        await ref.read(connectionProvider.notifier).connectToHost(hostId);
+      }
+    }
+    if (!mounted) {
+      return;
+    }
+    final threadId = tap.threadId;
+    if (threadId != null && threadId.isNotEmpty) {
+      final summary = ref.read(sidebarProvider).findThread(threadId);
+      final navigator = Navigator.of(context);
+      navigator.popUntil((route) => route.isFirst);
+      await navigator.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) =>
+              ThreadPage(threadId: threadId, initialSummary: summary),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    ref.listen<PushState>(pushProvider, (previous, next) {
+      final tap = next.pendingDeepLink;
+      if (tap != null && tap != previous?.pendingDeepLink) {
+        final consumed = ref
+            .read(pushProvider.notifier)
+            .consumePendingDeepLink();
+        if (consumed != null) {
+          unawaited(_handlePushDeepLink(consumed));
+        }
+      }
+    });
+
     final sidebar = ref.watch(sidebarProvider);
     final approval = ref.watch(approvalProvider);
     final connection = ref.watch(connectionProvider);
     final profiles = ref.watch(hostProfilesProvider);
+    // Ensure PushNotifier initializes immediately so cold-start taps & reconnect
+    // sync work even before the user visits HostDetailPage.
+    final pushState = ref.watch(pushProvider);
+    if (pushState.pendingDeepLink != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) {
+          return;
+        }
+        final consumed = ref
+            .read(pushProvider.notifier)
+            .consumePendingDeepLink();
+        if (consumed != null) {
+          unawaited(_handlePushDeepLink(consumed));
+        }
+      });
+    }
     final c = PigcodeColors.of(context);
 
     final hasPendingApprovals = approval.pendingCount > 0;

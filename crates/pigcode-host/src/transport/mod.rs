@@ -22,7 +22,7 @@ use pigcode_protocol::methods::{
 };
 use pigcode_protocol::noise::StaticPublicKey;
 use pigcode_protocol::pairing::HANDSHAKE_STEP_TIMEOUT_SECS;
-use pigcode_protocol::relay::{RelayHostLifecycleState, RelayProbeStatus};
+use pigcode_protocol::relay::{RelayApnsEnvironment, RelayHostLifecycleState, RelayProbeStatus};
 use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -33,7 +33,8 @@ use crate::settings::SettingsStore;
 pub use devices::{
     ActiveConnectionRegistration, AuthenticatedPeer, BoxFuture, DeviceStore, DeviceStoreError,
     NoopReadySessionHandler, PEER_OUTBOUND_QUEUE_CAPACITY, PeerMessageSender, ReadySessionHandler,
-    RelayCredentials, SessionSendError, StoredDeviceRecord,
+    RelayCredentials, SessionSendError, StoredApnsRegistration, StoredDeviceRecord,
+    validate_apns_bundle_id, validate_apns_device_token,
 };
 pub use lan_server::{
     DEFAULT_MAX_LAN_CONNECTIONS, LAN_WS_PATH, LanServer, LanServerConfig, LanServerError,
@@ -45,6 +46,7 @@ pub use pairing::{
     PairingManager, PairingManagerError,
 };
 pub use relay_client::{
+    ApnsPushEvent, ApnsPushNotification, ApnsPushRequest, ApnsPushTarget,
     DEFAULT_RELAY_BACKOFF_INITIAL, DEFAULT_RELAY_BACKOFF_MAX, DEFAULT_RELAY_CONNECT_TIMEOUT,
     DEFAULT_RELAY_OUTBOUND_CAPACITY, RelayClient, RelayClientConfig, RelayClientError,
     RelayConnectOptions, RelayConnectionState, RelayProbeOutcome, RelayRegistrationInfo,
@@ -408,6 +410,33 @@ impl TransportService {
         let guard = self.relay_client.lock().await;
         if let Some(client) = guard.as_ref() {
             client.send_host_state(state).await?;
+        }
+        Ok(())
+    }
+
+    /// Returns the Relay-negotiated APNs capability `(enabled, environments)` for the active
+    /// Relay connection (returns `(false, [])` when disconnected or when Relay has APNs disabled).
+    #[must_use]
+    pub fn negotiated_apns_info(&self) -> (bool, Vec<RelayApnsEnvironment>) {
+        match self.relay_state() {
+            RelayConnectionState::Connected(info) => {
+                if let Some(apns) = info.extensions.and_then(|ext| ext.apns)
+                    && apns.enabled
+                {
+                    (true, apns.environments.unwrap_or_default())
+                } else {
+                    (false, Vec::new())
+                }
+            }
+            _ => (false, Vec::new()),
+        }
+    }
+
+    /// Dispatches an APNs `relay.push` frame over the active Relay connection.
+    pub async fn send_apns_push(&self, request: ApnsPushRequest) -> Result<(), TransportError> {
+        let guard = self.relay_client.lock().await;
+        if let Some(client) = guard.as_ref() {
+            client.send_push(request).await?;
         }
         Ok(())
     }

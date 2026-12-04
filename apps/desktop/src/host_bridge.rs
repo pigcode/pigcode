@@ -1445,7 +1445,7 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             let res: Result<AttachmentReadResult, String> = dispatch_typed(
                 ctx,
                 &host_id,
-                desktop_only::ATTACHMENT_READ,
+                shared::ATTACHMENT_READ,
                 Some(&AttachmentReadParams {
                     attachment_id: attachment_id.clone(),
                     thread_id,
@@ -2992,7 +2992,7 @@ async fn upload_images_to_host(
             thread_id: thread_id.clone(),
         };
         let res: AttachmentUploadResult =
-            dispatch_typed(ctx, host_id, desktop_only::ATTACHMENT_UPLOAD, Some(&params)).await?;
+            dispatch_typed(ctx, host_id, shared::ATTACHMENT_UPLOAD, Some(&params)).await?;
         let id = res.attachment.id;
         ids.push(id.clone());
         uploaded.push((id, img));

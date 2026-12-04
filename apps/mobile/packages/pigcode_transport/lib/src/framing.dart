@@ -156,7 +156,8 @@ final class FrameReassembler {
     this.maxMessageBytes = ProtocolConstants.mobileMaxMessageBytes,
   });
 
-  /// Creates a reassembler using the canonical limit for [role] (`257 KiB` Mobile, `16 MiB` Desktop).
+  /// Creates a reassembler using the canonical limit for [role] (`16 MiB` Mobile & Desktop,
+  /// with lazy chunk-by-chunk allocation so large frames never pre-allocate `total_length`).
   factory FrameReassembler.forRole(DeviceRole role) {
     return FrameReassembler(maxMessageBytes: maxMessageBytesForRole(role));
   }

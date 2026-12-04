@@ -1,7 +1,9 @@
 //! Mobile run lifecycle and idempotent receipt RPC handlers
 //! (`run.start`, `run.interrupt`, `command.receipt`).
 
-use pigcode_protocol::domain::{RunId, RunStatus};
+use std::collections::HashSet;
+
+use pigcode_protocol::domain::{AttachmentId, MAX_MESSAGE_ATTACHMENTS, RunId, RunStatus};
 use pigcode_protocol::methods::{
     CommandReceiptParams, CommandReceiptResult, RunInterruptParams, RunStartParams, RunStartResult,
     shared,
@@ -9,8 +11,9 @@ use pigcode_protocol::methods::{
 use pigcode_protocol::rpc::{ErrorCode, RpcFailure, RpcMessage};
 use serde_json::{Value, json};
 
-use crate::agents::StartRunRequest;
+use crate::agents::{StartRunRequest, TurnImageAttachment};
 use crate::storage::{ReceiptLookup, compute_request_fingerprint};
+use crate::transport::AuthenticatedPeer;
 
 use super::sidebar::{lookup_launch_config, resolve_instance};
 use super::{
@@ -18,9 +21,11 @@ use super::{
     rpc_ok,
 };
 
-/// Handles `run.start` with `commandId` idempotent replay and `COMMAND_ID_CONFLICT` detection.
+/// Handles `run.start` with `commandId` idempotent replay, `COMMAND_ID_CONFLICT` detection, and
+/// per-session staged / thread-bound attachment authorization.
 pub(crate) async fn handle_run_start(
     dispatcher: &MobileRpcDispatcher,
+    peer: &AuthenticatedPeer,
     id: String,
     params: Option<Value>,
 ) -> RpcMessage {
@@ -35,15 +40,15 @@ pub(crate) async fn handle_run_start(
     if parsed.thread_id.0.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
     }
-    if !parsed.attachment_ids.is_empty() {
+    if parsed.text.trim().is_empty() && parsed.attachment_ids.is_empty() {
         return rpc_err(
             id,
-            ErrorCode::Forbidden,
-            "image attachments are not supported for mobile clients",
+            ErrorCode::InvalidParams,
+            "text or attachmentIds must not be empty",
         );
     }
-    if parsed.text.trim().is_empty() {
-        return rpc_err(id, ErrorCode::InvalidParams, "text must not be empty");
+    if let Err(msg) = validate_attachment_ids(&parsed.attachment_ids) {
+        return rpc_err(id, ErrorCode::InvalidParams, msg);
     }
     if parsed
         .instance_id
@@ -69,6 +74,15 @@ pub(crate) async fn handle_run_start(
         "permissionMode": parsed.permission_mode,
         "planMode": parsed.plan_mode,
     });
+    if !parsed.attachment_ids.is_empty() {
+        fp_payload["attachmentIds"] = json!(
+            parsed
+                .attachment_ids
+                .iter()
+                .map(|a| a.0.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
     if let Some(ref eff) = effort {
         fp_payload["effort"] = json!(eff);
     }
@@ -115,13 +129,47 @@ pub(crate) async fn handle_run_start(
         }
     };
 
+    // Enforce attachment authorization before committing: each attachment must either be staged by
+    // this exact mobile connection or already bound to `parsed.thread_id`.
+    for att_id in &parsed.attachment_ids {
+        if !dispatcher.owns_staged_attachment(peer.connection_id, att_id)
+            && let Err(err) = inner
+                .storage
+                .get_attachment(att_id.clone(), Some(parsed.thread_id.clone()))
+                .await
+        {
+            return map_storage_error(id, err);
+        }
+    }
+
+    let turn_attachments = if parsed.attachment_ids.is_empty() {
+        Vec::new()
+    } else {
+        match inner
+            .storage
+            .commit_for_thread(parsed.attachment_ids.clone(), parsed.thread_id.clone())
+            .await
+        {
+            Ok(list) => {
+                dispatcher.consume_staged_attachments(peer.connection_id, &parsed.attachment_ids);
+                list.into_iter()
+                    .map(|att| TurnImageAttachment {
+                        meta: att.meta,
+                        path: att.path,
+                    })
+                    .collect()
+            }
+            Err(err) => return map_storage_error(id, err),
+        }
+    };
+
     let started = match inner
         .scheduler
         .start_run(StartRunRequest {
             run_id: None,
             thread_id: parsed.thread_id,
             prompt: parsed.text,
-            attachments: Vec::new(),
+            attachments: turn_attachments,
             skill_refs: parsed.skill_refs,
             agent_id,
             instance_id,
@@ -158,6 +206,25 @@ pub(crate) async fn handle_run_start(
         status: started.initial_status,
     };
     rpc_ok(id, &result)
+}
+
+fn validate_attachment_ids(ids: &[AttachmentId]) -> Result<(), String> {
+    if ids.len() > MAX_MESSAGE_ATTACHMENTS {
+        return Err(format!(
+            "at most {MAX_MESSAGE_ATTACHMENTS} image attachments are allowed per message"
+        ));
+    }
+    let mut seen = HashSet::with_capacity(ids.len());
+    for att_id in ids {
+        let trimmed = att_id.0.trim();
+        if trimmed.is_empty() {
+            return Err("attachmentIds must not contain empty IDs".to_owned());
+        }
+        if !seen.insert(trimmed) {
+            return Err(format!("duplicate attachmentId `{trimmed}`"));
+        }
+    }
+    Ok(())
 }
 
 fn normalize_effort_param(raw: Option<String>) -> Option<String> {

@@ -26,13 +26,14 @@ use crate::domain::{
     AgentVersionStatus, ApprovalDecision, ApprovalPayload, AttachmentId, CapabilityChangeKind,
     CheckpointId, CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt,
     DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary,
-    HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile,
-    McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
-    ModelEffortOption, NoticeLevel, PendingRequestKind, PendingRequestView, PermissionMode,
-    PlanStep, PlanStepStatus, ProjectId, ProjectSummary, QuestionAnswer, QuestionItem,
-    QuestionOption, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
-    SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent, ThreadEventPayload, ThreadId,
-    ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
+    HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS,
+    MOBILE_MAX_IMAGE_BYTES, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
+    McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, NoticeLevel,
+    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
+    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
+    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
+    ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId,
+    WorktreeStatus, WorktreeSummary,
 };
 use crate::framing::FRAGMENT_MARKER;
 use crate::methods::{
@@ -54,7 +55,8 @@ use crate::methods::{
     McpUpsertParams, McpUpsertResult, PairingCancelParams, PairingCancelResult,
     PairingConfirmParams, PairingConfirmResult, PairingStartParams, PairingStartResult,
     PairingViewResult, ProjectAddParams, ProjectAddResult, ProjectChangedParams, ProjectListParams,
-    ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, RESERVED_EXTENSION_NAMESPACES,
+    ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, PushRegisterParams,
+    PushRegisterResult, PushUnregisterParams, PushUnregisterResult, RESERVED_EXTENSION_NAMESPACES,
     RelayAcknowledgeParams, RelayAcknowledgeResult, RelayClearResult, RelayTestAndSaveParams,
     RelayTestAndSaveResult, RelayViewResult, RequestDetailsParams, RequestDetailsResult,
     RequestPendingParams, RequestResolvedParams, RunAnswerQuestionParams, RunAnswerQuestionResult,
@@ -62,12 +64,15 @@ use crate::methods::{
     RunStartParams, RunStartResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams,
     SkillImportResult, SkillListParams, SkillListResult, SkillReadParams, SkillReadResult,
     SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
-    ThreadChangedParams, ThreadCreateParams, ThreadCreateResult, ThreadDeltaParams,
-    ThreadDraftOptionsResult, ThreadEventParams, ThreadEventsParams, ThreadEventsResult,
-    ThreadListParams, ThreadListResult, ThreadSubscribeParams, ThreadSubscribeResult,
-    ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateParams, ThreadUpdateResult,
-    WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
-    WorktreeRemoveParams, WorktreeRemoveResult, desktop_only, notifications, shared,
+    TerminalCloseParams, TerminalCloseResult, TerminalExitNotification, TerminalOpenParams,
+    TerminalOpenResult, TerminalOutputNotification, TerminalResizeParams, TerminalResizeResult,
+    TerminalWriteParams, TerminalWriteResult, ThreadChangedParams, ThreadCreateParams,
+    ThreadCreateResult, ThreadDeltaParams, ThreadDraftOptionsResult, ThreadEventParams,
+    ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
+    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
+    ThreadUpdateParams, ThreadUpdateResult, WorktreeCreateParams, WorktreeCreateResult,
+    WorktreeListParams, WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult,
+    desktop_only, notifications, shared,
 };
 use crate::noise::{
     FINGERPRINT_HEX_LEN, NOISE_DEFAULT_PROLOGUE, NOISE_PROTOCOL_NAME, PAIRING_CHECK_DOMAIN,
@@ -298,6 +303,18 @@ struct ProtocolV1Schema {
     mcp_list_result: McpListResult,
     skill_list_params: SkillListParams,
     skill_list_result: SkillListResult,
+    push_register_params: PushRegisterParams,
+    push_register_result: PushRegisterResult,
+    push_unregister_params: PushUnregisterParams,
+    push_unregister_result: PushUnregisterResult,
+    terminal_open_params: TerminalOpenParams,
+    terminal_open_result: TerminalOpenResult,
+    terminal_write_params: TerminalWriteParams,
+    terminal_write_result: TerminalWriteResult,
+    terminal_resize_params: TerminalResizeParams,
+    terminal_resize_result: TerminalResizeResult,
+    terminal_close_params: TerminalCloseParams,
+    terminal_close_result: TerminalCloseResult,
 
     // --- methods.rs (notifications) ---
     project_changed_params: ProjectChangedParams,
@@ -307,6 +324,8 @@ struct ProtocolV1Schema {
     request_pending_params: RequestPendingParams,
     request_resolved_params: RequestResolvedParams,
     capabilities_changed_params: CapabilitiesChangedParams,
+    terminal_output_notification: TerminalOutputNotification,
+    terminal_exit_notification: TerminalExitNotification,
 
     // --- methods.rs (desktop-only) ---
     project_add_params: ProjectAddParams,
@@ -907,7 +926,21 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "AgentVersionUpdateParams"
         | "AgentVersionUpdateResult"
         | "AgentUsageCheckParams"
-        | "AgentUsageCheckResult" => DartModule::Methods,
+        | "AgentUsageCheckResult"
+        | "PushRegisterParams"
+        | "PushRegisterResult"
+        | "PushUnregisterParams"
+        | "PushUnregisterResult"
+        | "TerminalOpenParams"
+        | "TerminalOpenResult"
+        | "TerminalWriteParams"
+        | "TerminalWriteResult"
+        | "TerminalResizeParams"
+        | "TerminalResizeResult"
+        | "TerminalCloseParams"
+        | "TerminalCloseResult"
+        | "TerminalOutputNotification"
+        | "TerminalExitNotification" => DartModule::Methods,
 
         "RelayHealthResponse"
         | "RelayProbeStatus"
@@ -2029,6 +2062,11 @@ fn render_dart_constants() -> String {
     .unwrap();
     writeln!(
         out,
+        "  static const int mobileMaxImageBytes = {MOBILE_MAX_IMAGE_BYTES};"
+    )
+    .unwrap();
+    writeln!(
+        out,
         "  static const int desktopMaxImageBytes = {DESKTOP_MAX_IMAGE_BYTES};"
     )
     .unwrap();
@@ -2239,6 +2277,14 @@ fn render_dart_constants() -> String {
         ("runAnswerQuestion", shared::RUN_ANSWER_QUESTION),
         ("mcpList", shared::MCP_LIST),
         ("skillList", shared::SKILL_LIST),
+        ("attachmentUpload", shared::ATTACHMENT_UPLOAD),
+        ("attachmentRead", shared::ATTACHMENT_READ),
+        ("pushRegister", shared::PUSH_REGISTER),
+        ("pushUnregister", shared::PUSH_UNREGISTER),
+        ("terminalOpen", shared::TERMINAL_OPEN),
+        ("terminalWrite", shared::TERMINAL_WRITE),
+        ("terminalResize", shared::TERMINAL_RESIZE),
+        ("terminalClose", shared::TERMINAL_CLOSE),
     ];
     writeln!(
         out,
@@ -2277,6 +2323,8 @@ fn render_dart_constants() -> String {
         ("requestPending", notifications::REQUEST_PENDING),
         ("requestResolved", notifications::REQUEST_RESOLVED),
         ("capabilitiesChanged", notifications::CAPABILITIES_CHANGED),
+        ("terminalOutput", notifications::TERMINAL_OUTPUT),
+        ("terminalExit", notifications::TERMINAL_EXIT),
     ];
     writeln!(
         out,
@@ -2317,8 +2365,6 @@ fn render_dart_constants() -> String {
         ("hostSetName", desktop_only::HOST_SET_NAME),
         ("agentList", desktop_only::AGENT_LIST),
         ("agentConfigure", desktop_only::AGENT_CONFIGURE),
-        ("attachmentUpload", desktop_only::ATTACHMENT_UPLOAD),
-        ("attachmentRead", desktop_only::ATTACHMENT_READ),
         ("mcpUpsert", desktop_only::MCP_UPSERT),
         ("mcpToggle", desktop_only::MCP_TOGGLE),
         ("mcpDelete", desktop_only::MCP_DELETE),

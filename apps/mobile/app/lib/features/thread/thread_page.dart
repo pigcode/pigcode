@@ -5,10 +5,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
 import '../../app/theme.dart';
+import '../../core/agent_accent_badge.dart';
 import '../../core/formatters.dart';
+import '../../core/image_attachment_picker.dart';
 import '../../state/providers.dart';
 import '../approval/approval_card.dart';
 import '../approval/question_card.dart';
+import '../terminal/terminal_page.dart';
+import 'attachment_widgets.dart';
 import 'timeline_items.dart';
 
 /// Thread conversation view featuring `SelectionArea` native text selection,
@@ -41,6 +45,10 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
   late final FocusNode _composerFocusNode;
   late final ScrollController _scrollController;
   late final ThreadNotifier _threadNotifier;
+  final List<StagedImageAttachment> _stagedAttachments =
+      <StagedImageAttachment>[];
+  String? _attachmentError;
+  int _nextAttachmentSeq = 0;
   bool _composerFocused = false;
 
   @override
@@ -77,14 +85,130 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
     super.dispose();
   }
 
-  Future<void> _send() async {
-    final text = _composerController.text.trim();
-    if (text.isEmpty) {
+  Future<void> _pickAttachments() async {
+    final remaining = mobileMaxComposerAttachments - _stagedAttachments.length;
+    if (remaining <= 0) {
+      setState(() {
+        _attachmentError = '单条消息最多附加 $mobileMaxComposerAttachments 张图片。';
+      });
       return;
     }
-    final result = await _threadNotifier.sendMessage(text);
+    final source = await showImageSourceSheet(context);
+    if (source == null || !mounted) {
+      return;
+    }
+    final picker = ref.read(imageAttachmentPickerProvider);
+    List<PickedImageAttachment> picked;
+    try {
+      picked = await picker.pickImages(source: source, maxRemaining: remaining);
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _attachmentError = '选择图片失败：${describeError(err)}';
+        });
+      }
+      return;
+    }
+    if (!mounted || picked.isEmpty) {
+      return;
+    }
+
+    setState(() {
+      _attachmentError = null;
+    });
+
+    for (final item in picked.take(remaining)) {
+      final sizeError = validateMobileImageSize(item.bytes.length);
+      if (sizeError != null) {
+        setState(() {
+          _attachmentError = sizeError;
+        });
+        continue;
+      }
+      final localId = 'att-${++_nextAttachmentSeq}';
+      setState(() {
+        _stagedAttachments.add(
+          StagedImageAttachment(
+            localId: localId,
+            fileName: item.fileName,
+            previewBytes: item.bytes,
+            isUploading: true,
+          ),
+        );
+      });
+      unawaited(_uploadStagedAttachment(localId, item));
+    }
+  }
+
+  Future<void> _uploadStagedAttachment(
+    String localId,
+    PickedImageAttachment item,
+  ) async {
+    try {
+      final uploaded = await _threadNotifier.uploadAttachment(
+        bytes: item.bytes,
+        fileName: item.fileName,
+        mimeType: item.mimeType,
+      );
+      if (!mounted) {
+        return;
+      }
+      final idx = _stagedAttachments.indexWhere((e) => e.localId == localId);
+      if (idx == -1) {
+        return;
+      }
+      setState(() {
+        _stagedAttachments[idx] = _stagedAttachments[idx].copyWith(
+          attachment: uploaded,
+          isUploading: false,
+          clearError: true,
+        );
+      });
+    } catch (err) {
+      if (!mounted) {
+        return;
+      }
+      final idx = _stagedAttachments.indexWhere((e) => e.localId == localId);
+      final msg = describeError(err);
+      setState(() {
+        _attachmentError = msg;
+        if (idx != -1) {
+          _stagedAttachments[idx] = _stagedAttachments[idx].copyWith(
+            isUploading: false,
+            errorMessage: msg,
+          );
+        }
+      });
+    }
+  }
+
+  void _removeStagedAttachment(String localId) {
+    setState(() {
+      _stagedAttachments.removeWhere((item) => item.localId == localId);
+      if (_stagedAttachments.every((item) => item.errorMessage == null)) {
+        _attachmentError = null;
+      }
+    });
+  }
+
+  Future<void> _send() async {
+    final text = _composerController.text.trim();
+    final hasUploading = _stagedAttachments.any((item) => item.isUploading);
+    final uploadedIds = _stagedAttachments
+        .where((item) => item.attachment != null)
+        .map((item) => item.attachment!.id)
+        .toList(growable: false);
+    if (hasUploading || (text.isEmpty && uploadedIds.isEmpty)) {
+      return;
+    }
+    final result = await _threadNotifier.sendMessage(
+      text,
+      attachmentIds: uploadedIds,
+    );
     if (result != null && mounted) {
       _composerController.clear();
+      _stagedAttachments.clear();
+      _attachmentError = null;
       setState(() {});
     }
   }
@@ -94,10 +218,21 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
     final c = PigcodeColors.of(context);
     final scheme = Theme.of(context).colorScheme;
     final threadState = ref.watch(threadProvider);
+    final sidebarState = ref.watch(sidebarProvider);
     final connection = ref.watch(connectionProvider);
     final approvalState = ref.watch(approvalProvider);
     final pendingRequests = approvalState.pendingForThread(widget.threadId);
     final summary = threadState.summary ?? widget.initialSummary;
+    final threadInstance = sidebarState.findAgentInstance(
+      summary?.defaultInstanceId,
+    );
+    final instanceLabel = resolveInstanceDisplayLabel(
+      instance: threadInstance,
+      fallbackAgentId: summary?.defaultAgentId,
+    );
+    final instanceAccentColor = parseHexAccentColor(
+      threadInstance?.accentColor,
+    );
 
     final String statusSubtitle;
     final Color statusDotColor;
@@ -158,30 +293,97 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
                   color: c.textPrimary,
                 ),
               ),
-              if (statusSubtitle.isNotEmpty) ...<Widget>[
+              if (statusSubtitle.isNotEmpty ||
+                  instanceLabel.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 1),
                 Row(
                   children: <Widget>[
-                    PigcodeStatusDot(
-                      color: statusDotColor,
-                      hollow: statusDotHollow,
-                      size: 5.5,
-                    ),
-                    const SizedBox(width: 5),
-                    Flexible(
-                      child: Text(
-                        statusSubtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 11.5, color: c.textMuted),
+                    if (statusSubtitle.isNotEmpty) ...<Widget>[
+                      PigcodeStatusDot(
+                        color: statusDotColor,
+                        hollow: statusDotHollow,
+                        size: 5.5,
                       ),
-                    ),
+                      const SizedBox(width: 5),
+                      Flexible(
+                        child: Text(
+                          statusSubtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11.5, color: c.textMuted),
+                        ),
+                      ),
+                    ],
+                    if (instanceLabel.isNotEmpty) ...<Widget>[
+                      if (statusSubtitle.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 5),
+                          child: Text(
+                            '·',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: c.textMuted,
+                            ),
+                          ),
+                        ),
+                      if (instanceAccentColor != null) ...<Widget>[
+                        Container(
+                          key: ValueKey<String>(
+                            'thread-appbar-accent-${threadInstance!.accentColor!.trim().toLowerCase()}',
+                          ),
+                          width: 6,
+                          height: 6,
+                          decoration: BoxDecoration(
+                            color: instanceAccentColor,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                      ],
+                      Flexible(
+                        child: Text(
+                          instanceLabel,
+                          key: const ValueKey<String>(
+                            'thread-appbar-instance-label',
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ],
             ],
           ),
           actions: <Widget>[
+            if (connection.isReady && summary != null)
+              IconButton(
+                key: const ValueKey<String>('thread-terminal-button'),
+                tooltip: '远程终端',
+                visualDensity: VisualDensity.compact,
+                onPressed: () {
+                  unawaited(
+                    Navigator.of(context).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) => TerminalPage(
+                          initialProjectId: summary.projectId,
+                          initialWorktreeId: summary.worktreeId,
+                        ),
+                      ),
+                    ),
+                  );
+                },
+                icon: Icon(
+                  Icons.terminal_rounded,
+                  size: 19,
+                  color: c.textSecondary,
+                ),
+              ),
             Padding(
               padding: const EdgeInsets.only(right: 12),
               child: ConnectionStatusChip(
@@ -330,6 +532,12 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
               nowProvider: nowProvider,
               forceExpandWork: widget.expandWorkByDefault,
               forceExpandSummaryGroups: widget.expandSummaryGroupsByDefault,
+              attachmentCache: threadState.attachmentCache,
+              onLoadAttachment: (id, {bool forceRetry = false}) {
+                unawaited(
+                  _threadNotifier.loadAttachment(id, forceRetry: forceRetry),
+                );
+              },
             ),
           ],
         ],
@@ -409,96 +617,146 @@ class _ThreadPageState extends ConsumerState<ThreadPage> {
   }) {
     final c = PigcodeColors.of(context);
     final hasText = _composerController.text.trim().isNotEmpty;
-    final canSend = isConnected && !threadState.isSending && hasText;
+    final hasUploading = _stagedAttachments.any((item) => item.isUploading);
+    final hasReadyAttachments = _stagedAttachments.any(
+      (item) => item.attachment != null,
+    );
+    final canAttach =
+        isConnected &&
+        !threadState.isSending &&
+        _stagedAttachments.length < mobileMaxComposerAttachments;
+    final canSend =
+        isConnected &&
+        !threadState.isSending &&
+        !hasUploading &&
+        (hasText || hasReadyAttachments);
     final showStop = threadState.isRunActive;
-    final showSend = !showStop || hasText;
+    final showSend = !showStop || hasText || hasReadyAttachments;
 
     return SafeArea(
       top: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 140),
-          decoration: BoxDecoration(
-            color: c.field,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(
-              color: _composerFocused ? c.focusBorder : c.controlBorder,
-              width: _composerFocused ? 0.9 : 0.5,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (_attachmentError != null)
+            _InlineAlertStrip(
+              message: _attachmentError!,
+              isError: true,
+              onClose: () => setState(() => _attachmentError = null),
+            ),
+          if (_stagedAttachments.isNotEmpty)
+            StagedAttachmentStrip(
+              attachments: _stagedAttachments,
+              onRemove: _removeStagedAttachment,
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 140),
+              decoration: BoxDecoration(
+                color: c.field,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                  color: _composerFocused ? c.focusBorder : c.controlBorder,
+                  width: _composerFocused ? 0.9 : 0.5,
+                ),
+              ),
+              padding: const EdgeInsets.fromLTRB(6, 4, 6, 4),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: <Widget>[
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 2),
+                    child: _ComposerCircleButton(
+                      key: const ValueKey<String>('thread-attach-image-button'),
+                      tooltip: '添加图片',
+                      backgroundColor: Colors.transparent,
+                      foregroundColor: canAttach
+                          ? c.textSecondary
+                          : c.textMuted,
+                      enabled: canAttach,
+                      loading: false,
+                      icon: Icons.add_photo_alternate_outlined,
+                      iconSize: 20,
+                      onTap: () => unawaited(_pickAttachments()),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: TextField(
+                      key: const ValueKey<String>('thread-composer-input'),
+                      controller: _composerController,
+                      focusNode: _composerFocusNode,
+                      enabled: isConnected && !threadState.isSending,
+                      minLines: 1,
+                      maxLines: 5,
+                      textInputAction: TextInputAction.newline,
+                      onChanged: (_) => setState(() {}),
+                      style: TextStyle(
+                        fontSize: 15,
+                        height: 1.4,
+                        color: c.textPrimary,
+                      ),
+                      decoration: InputDecoration(
+                        hintText: isConnected ? '接着说…' : '主机离线，等待重连…',
+                        hintStyle: TextStyle(fontSize: 15, color: c.textMuted),
+                        filled: false,
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        disabledBorder: InputBorder.none,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 2),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        if (showStop) ...<Widget>[
+                          _ComposerCircleButton(
+                            key: const ValueKey<String>(
+                              'thread-interrupt-button',
+                            ),
+                            tooltip: '中断运行',
+                            backgroundColor: c.primaryBg,
+                            foregroundColor: c.primaryFg,
+                            enabled: !threadState.isInterrupting && isConnected,
+                            loading: threadState.isInterrupting,
+                            icon: Icons.stop_rounded,
+                            iconSize: 16,
+                            onTap: () {
+                              unawaited(_threadNotifier.interruptRun());
+                            },
+                          ),
+                          if (showSend) const SizedBox(width: 6),
+                        ],
+                        if (showSend)
+                          _ComposerCircleButton(
+                            key: const ValueKey<String>('thread-send-button'),
+                            tooltip: '发送',
+                            backgroundColor: canSend ? c.primaryBg : c.selected,
+                            foregroundColor: canSend
+                                ? c.primaryFg
+                                : c.textMuted,
+                            enabled: canSend,
+                            loading: threadState.isSending,
+                            icon: Icons.arrow_upward_rounded,
+                            iconSize: 18,
+                            onTap: () => unawaited(_send()),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
-          padding: const EdgeInsets.fromLTRB(16, 4, 6, 4),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: <Widget>[
-              Expanded(
-                child: TextField(
-                  key: const ValueKey<String>('thread-composer-input'),
-                  controller: _composerController,
-                  focusNode: _composerFocusNode,
-                  enabled: isConnected && !threadState.isSending,
-                  minLines: 1,
-                  maxLines: 5,
-                  textInputAction: TextInputAction.newline,
-                  onChanged: (_) => setState(() {}),
-                  style: TextStyle(
-                    fontSize: 15,
-                    height: 1.4,
-                    color: c.textPrimary,
-                  ),
-                  decoration: InputDecoration(
-                    hintText: isConnected ? '接着说…' : '主机离线，等待重连…',
-                    hintStyle: TextStyle(fontSize: 15, color: c.textMuted),
-                    filled: false,
-                    isDense: true,
-                    contentPadding: const EdgeInsets.symmetric(vertical: 8),
-                    border: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                    disabledBorder: InputBorder.none,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Padding(
-                padding: const EdgeInsets.only(bottom: 2),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    if (showStop) ...<Widget>[
-                      _ComposerCircleButton(
-                        key: const ValueKey<String>('thread-interrupt-button'),
-                        tooltip: '中断运行',
-                        backgroundColor: c.primaryBg,
-                        foregroundColor: c.primaryFg,
-                        enabled: !threadState.isInterrupting && isConnected,
-                        loading: threadState.isInterrupting,
-                        icon: Icons.stop_rounded,
-                        iconSize: 16,
-                        onTap: () {
-                          unawaited(_threadNotifier.interruptRun());
-                        },
-                      ),
-                      if (showSend) const SizedBox(width: 6),
-                    ],
-                    if (showSend)
-                      _ComposerCircleButton(
-                        key: const ValueKey<String>('thread-send-button'),
-                        tooltip: '发送',
-                        backgroundColor: canSend ? c.primaryBg : c.selected,
-                        foregroundColor: canSend ? c.primaryFg : c.textMuted,
-                        enabled: canSend,
-                        loading: threadState.isSending,
-                        icon: Icons.arrow_upward_rounded,
-                        iconSize: 18,
-                        onTap: () => unawaited(_send()),
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
+        ],
       ),
     );
   }

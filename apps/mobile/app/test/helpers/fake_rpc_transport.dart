@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:pigcode_mobile/core/apns_bridge.dart';
 import 'package:pigcode_mobile/core/connection_driver.dart';
+import 'package:pigcode_mobile/core/image_attachment_picker.dart';
 import 'package:pigcode_mobile/core/secure_store.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
@@ -85,6 +87,31 @@ final class FakeRpcTransport implements RpcTransport {
 
   void deliverNotification(String method, Map<String, Object?> params) {
     deliverMessage(RpcNotification(method: method, params: params));
+  }
+
+  void deliverTerminalOutput({
+    required String sessionId,
+    required int seq,
+    required String data,
+  }) {
+    deliverNotification(
+      RpcNotifications.terminalOutput,
+      TerminalOutputNotification(
+        sessionId: sessionId,
+        seq: seq,
+        data: data,
+      ).toJson(),
+    );
+  }
+
+  void deliverTerminalExit({required String sessionId, int? exitCode}) {
+    deliverNotification(
+      RpcNotifications.terminalExit,
+      TerminalExitNotification(
+        sessionId: sessionId,
+        exitCode: exitCode,
+      ).toJson(),
+    );
   }
 
   void deliverMessage(RpcMessage message) {
@@ -488,5 +515,173 @@ final class FakeHostConnectionDriverFactory
               ));
     watchers[hostId] = handle;
     return handle;
+  }
+}
+
+/// Valid minimal 1×1 transparent PNG payload for deterministic widget image tests.
+final Uint8List validTestPngBytes = base64Decode(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+);
+
+/// Deterministic [ImageAttachmentPicker] fake returning scripted image batches.
+final class FakeImageAttachmentPicker implements ImageAttachmentPicker {
+  FakeImageAttachmentPicker({
+    List<List<PickedImageAttachment>>? scriptedBatches,
+  }) : _batches = List<List<PickedImageAttachment>>.of(
+         scriptedBatches ?? const <List<PickedImageAttachment>>[],
+       );
+
+  final List<List<PickedImageAttachment>> _batches;
+  final List<({ImageAttachmentPickSource source, int maxRemaining})> calls =
+      <({ImageAttachmentPickSource source, int maxRemaining})>[];
+
+  void enqueue(List<PickedImageAttachment> batch) {
+    _batches.add(batch);
+  }
+
+  @override
+  Future<List<PickedImageAttachment>> pickImages({
+    required ImageAttachmentPickSource source,
+    required int maxRemaining,
+  }) async {
+    calls.add((source: source, maxRemaining: maxRemaining));
+    if (_batches.isEmpty) {
+      return const <PickedImageAttachment>[];
+    }
+    return _batches.removeAt(0);
+  }
+}
+
+/// Deterministic [ApnsPlatformBridge] fake for APNs registration & deep-link tests.
+final class FakeApnsPlatformBridge implements ApnsPlatformBridge {
+  FakeApnsPlatformBridge({
+    this.isSupported = true,
+    this.grantPermission = true,
+    this.environment = RelayApnsEnvironment.sandbox,
+    this.bundleId = 'com.pigcode.mobile',
+    this.cachedToken,
+    this.initialTap,
+    this.unsupportedMessage,
+  });
+
+  @override
+  bool isSupported;
+  bool grantPermission;
+  RelayApnsEnvironment environment;
+  String? bundleId;
+  String? cachedToken;
+  ApnsNotificationTap? initialTap;
+  String? unsupportedMessage;
+
+  int requestPermissionCalls = 0;
+  int refreshRegistrationCalls = 0;
+  int unregisterCalls = 0;
+  void Function(FakeApnsPlatformBridge bridge)? onRefreshRegistration;
+
+  final StreamController<ApnsTokenEvent> _tokenController =
+      StreamController<ApnsTokenEvent>.broadcast();
+  final StreamController<String> _errorController =
+      StreamController<String>.broadcast();
+  final StreamController<ApnsNotificationTap> _tapController =
+      StreamController<ApnsNotificationTap>.broadcast();
+
+  @override
+  Stream<ApnsTokenEvent> get tokenUpdates => _tokenController.stream;
+
+  @override
+  Stream<String> get registrationErrors => _errorController.stream;
+
+  @override
+  Stream<ApnsNotificationTap> get notificationTaps => _tapController.stream;
+
+  void emitToken(
+    String deviceToken, {
+    RelayApnsEnvironment? environment,
+    String? bundleId,
+  }) {
+    cachedToken = deviceToken;
+    if (!_tokenController.isClosed) {
+      _tokenController.add(
+        ApnsTokenEvent(
+          deviceToken: deviceToken,
+          environment: environment ?? this.environment,
+          bundleId: bundleId ?? this.bundleId,
+        ),
+      );
+    }
+  }
+
+  void emitRegistrationError(String message) {
+    if (!_errorController.isClosed) {
+      _errorController.add(message);
+    }
+  }
+
+  void emitNotificationTap(ApnsNotificationTap tap) {
+    if (!_tapController.isClosed) {
+      _tapController.add(tap);
+    }
+  }
+
+  @override
+  Future<ApnsPermissionResult> requestPermissionAndRegister() async {
+    requestPermissionCalls += 1;
+    if (!isSupported) {
+      return ApnsPermissionResult(
+        granted: false,
+        supported: false,
+        environment: environment,
+        bundleId: bundleId,
+        message: unsupportedMessage ?? '当前设备暂不支持 APNs 离线推送。',
+      );
+    }
+    return ApnsPermissionResult(
+      granted: grantPermission,
+      supported: true,
+      environment: environment,
+      bundleId: bundleId,
+      cachedToken: grantPermission ? cachedToken : null,
+    );
+  }
+
+  @override
+  Future<ApnsPermissionResult> refreshRegistrationIfAuthorized() async {
+    refreshRegistrationCalls += 1;
+    onRefreshRegistration?.call(this);
+    if (!isSupported) {
+      return ApnsPermissionResult(
+        granted: false,
+        supported: false,
+        environment: environment,
+        bundleId: bundleId,
+      );
+    }
+    return ApnsPermissionResult(
+      granted: grantPermission,
+      supported: true,
+      environment: environment,
+      bundleId: bundleId,
+      cachedToken: grantPermission ? cachedToken : null,
+    );
+  }
+
+  @override
+  Future<void> unregister() async {
+    unregisterCalls += 1;
+    cachedToken = null;
+  }
+
+  @override
+  Future<ApnsNotificationTap?> getInitialNotificationTap() async {
+    final tap = initialTap;
+    initialTap = null;
+    return tap;
+  }
+
+  @override
+  void dispose() {
+    unawaited(_tokenController.close());
+    unawaited(_errorController.close());
+    unawaited(_tapController.close());
   }
 }

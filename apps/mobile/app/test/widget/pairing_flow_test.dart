@@ -54,6 +54,8 @@ void main() {
                 req.id,
                 const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
               );
+            case RpcMethods.threadDraftOptions:
+              t.respondSuccess(req.id, buildTestDraftOptions().toJson());
           }
         };
 
@@ -164,6 +166,8 @@ void main() {
                 req.id,
                 const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
               );
+            case RpcMethods.threadDraftOptions:
+              t.respondSuccess(req.id, buildTestDraftOptions().toJson());
           }
         };
 
@@ -250,7 +254,7 @@ void main() {
               relayToken: 'revoked-token',
             );
 
-        // Verify D4 reserved extension placeholders on HostDetailPage.
+        // Verify live Remote Terminal & APNs Offline Push sections on HostDetailPage.
         await tester.pumpWidget(
           UncontrolledProviderScope(
             container: container,
@@ -259,8 +263,15 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('远程终端'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('host-detail-terminal-row')),
+          findsOneWidget,
+        );
         expect(find.text('离线推送提醒（APNs）'), findsOneWidget);
-        expect(find.text('预留'), findsNWidgets(2));
+        expect(
+          find.byKey(const ValueKey<String>('host-detail-apns-enable-switch')),
+          findsOneWidget,
+        );
 
         // Now trigger connect -> receives device.revoked -> renders alert banner on AppShell.
         await container.read(connectionProvider.notifier).connectToHost(hostId);

@@ -9,12 +9,15 @@ use pigcode_protocol::methods::{
     AcpRegistryListResult, AgentConfigureParams, AgentProbeResult, AgentUsageCheckParams,
     AgentUsageCheckResult, CheckpointDiffParams, CheckpointDiffResult, DESKTOP_ONLY_METHODS,
     HostStatusResult, MOBILE_ALLOWED_METHODS, PairingStartParams, PairingViewResult,
-    ProjectListParams, ProjectListResult, RESERVED_EXTENSION_NAMESPACES, RelayAcknowledgeParams,
-    RelayAcknowledgeResult, RequestResolvedParams, RunAnswerQuestionParams,
+    ProjectListParams, ProjectListResult, PushRegisterParams, PushRegisterResult,
+    PushUnregisterParams, PushUnregisterResult, RESERVED_EXTENSION_NAMESPACES,
+    RelayAcknowledgeParams, RelayAcknowledgeResult, RequestResolvedParams, RunAnswerQuestionParams,
     RunAnswerQuestionResult, RunInterruptParams, RunInterruptResult, RunRespondApprovalParams,
-    RunRespondApprovalResult, RunStartParams, RunStartResult, SkillListResult, ThreadCreateParams,
-    ThreadDeltaParams, ThreadDraftOptionsResult, ThreadEventsParams, ThreadListParams,
-    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams, notifications,
+    RunRespondApprovalResult, RunStartParams, RunStartResult, SkillListResult,
+    TerminalExitNotification, TerminalOpenParams, TerminalOpenResult, TerminalOutputNotification,
+    ThreadCreateParams, ThreadDeltaParams, ThreadDraftOptionsResult, ThreadEventsParams,
+    ThreadListParams, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams,
+    notifications,
 };
 use pigcode_protocol::schema::{
     DART_SRC_RELATIVE_DIR, PROTOCOL_SCHEMA_ID, PROTOCOL_SCHEMA_RELATIVE_PATH, check_workspace,
@@ -552,6 +555,30 @@ fn protocol_v1_golden_fixture_roundtrips_and_validates_forward_compatibility() {
             }
             "AgentUsageCheckResult" => {
                 let _: AgentUsageCheckResult = assert_roundtrip(ty, val);
+            }
+            "PushRegisterParams" => {
+                let _: PushRegisterParams = assert_roundtrip(ty, val);
+            }
+            "PushRegisterResult" => {
+                let _: PushRegisterResult = assert_roundtrip(ty, val);
+            }
+            "PushUnregisterParams" => {
+                let _: PushUnregisterParams = assert_roundtrip(ty, val);
+            }
+            "PushUnregisterResult" => {
+                let _: PushUnregisterResult = assert_roundtrip(ty, val);
+            }
+            "TerminalOpenParams" => {
+                let _: TerminalOpenParams = assert_roundtrip(ty, val);
+            }
+            "TerminalOpenResult" => {
+                let _: TerminalOpenResult = assert_roundtrip(ty, val);
+            }
+            "TerminalOutputNotification" => {
+                let _: TerminalOutputNotification = assert_roundtrip(ty, val);
+            }
+            "TerminalExitNotification" => {
+                let _: TerminalExitNotification = assert_roundtrip(ty, val);
             }
             other => panic!("unhandled methodPayload type `{other}` in golden fixture"),
         }

@@ -14,9 +14,10 @@ abstract final class ProtocolConstants {
   static const int maxNoisePlaintextBytes = 65519;
   static const int fragmentHeaderBytes = 9;
   static const int maxFragmentChunkBytes = 65510;
-  static const int mobileMaxMessageBytes = 263168;
+  static const int mobileMaxMessageBytes = 16777216;
   static const int desktopMaxMessageBytes = 16777216;
   static const int maxMessageAttachments = 6;
+  static const int mobileMaxImageBytes = 5242880;
   static const int desktopMaxImageBytes = 10485760;
   static const int fragmentMarker = 0;
   static const String noiseProtocolName = 'Noise_IK_25519_ChaChaPoly_SHA256';
@@ -83,6 +84,14 @@ abstract final class RpcMethods {
   static const String runAnswerQuestion = 'run.answerQuestion';
   static const String mcpList = 'mcp.list';
   static const String skillList = 'skill.list';
+  static const String attachmentUpload = 'attachment.upload';
+  static const String attachmentRead = 'attachment.read';
+  static const String pushRegister = 'push.register';
+  static const String pushUnregister = 'push.unregister';
+  static const String terminalOpen = 'terminal.open';
+  static const String terminalWrite = 'terminal.write';
+  static const String terminalResize = 'terminal.resize';
+  static const String terminalClose = 'terminal.close';
 
   /// Explicit Mobile RPC allowlist.
   static const List<String> mobileAllowed = <String>[
@@ -104,6 +113,14 @@ abstract final class RpcMethods {
     'run.answerQuestion',
     'mcp.list',
     'skill.list',
+    'attachment.upload',
+    'attachment.read',
+    'push.register',
+    'push.unregister',
+    'terminal.open',
+    'terminal.write',
+    'terminal.resize',
+    'terminal.close',
   ];
 
   /// Extension namespaces reserved in `session.welcome` for M2+.
@@ -128,6 +145,8 @@ abstract final class RpcNotifications {
   static const String requestPending = 'request.pending';
   static const String requestResolved = 'request.resolved';
   static const String capabilitiesChanged = 'capabilities.changed';
+  static const String terminalOutput = 'terminal.output';
+  static const String terminalExit = 'terminal.exit';
 }
 
 /// Desktop-only full-control JSON-RPC 2.0 methods (rejected with `FORBIDDEN` for Mobile).
@@ -153,8 +172,6 @@ abstract final class DesktopOnlyRpcMethods {
   static const String hostSetName = 'host.setName';
   static const String agentList = 'agent.list';
   static const String agentConfigure = 'agent.configure';
-  static const String attachmentUpload = 'attachment.upload';
-  static const String attachmentRead = 'attachment.read';
   static const String mcpUpsert = 'mcp.upsert';
   static const String mcpToggle = 'mcp.toggle';
   static const String mcpDelete = 'mcp.delete';
@@ -202,8 +219,6 @@ abstract final class DesktopOnlyRpcMethods {
     'host.setName',
     'agent.list',
     'agent.configure',
-    'attachment.upload',
-    'attachment.read',
     'mcp.upsert',
     'mcp.toggle',
     'mcp.delete',

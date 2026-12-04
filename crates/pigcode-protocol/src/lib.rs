@@ -35,8 +35,10 @@ pub const FRAGMENT_HEADER_BYTES: usize = 9;
 /// Maximum payload chunk bytes carried inside one fragmented Noise frame (`65,519 - 9`).
 pub const MAX_FRAGMENT_CHUNK_BYTES: usize = MAX_NOISE_PLAINTEXT_BYTES - FRAGMENT_HEADER_BYTES;
 
-/// Maximum reassembled logical message size permitted for Mobile devices (257 KiB).
-pub const MOBILE_MAX_MESSAGE_BYTES: usize = 263_168;
+/// Maximum reassembled logical message size permitted for Mobile devices (16 MiB, with lazy
+/// chunk-by-chunk allocation in `FrameReassembler` so Mobile can upload photos `<= 5 MiB` and
+/// preview Desktop screenshots `<= 10 MiB` via `attachment.read`).
+pub const MOBILE_MAX_MESSAGE_BYTES: usize = 16_777_216;
 
 /// Maximum reassembled logical message size permitted for Desktop devices (16 MiB).
 pub const DESKTOP_MAX_MESSAGE_BYTES: usize = 16_777_216;
@@ -51,14 +53,14 @@ pub use domain::{
     AgentVersionStatus, ApprovalDecision, ApprovalPayload, AttachmentId, CapabilityChangeKind,
     CheckpointId, CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt,
     DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary,
-    HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS, McpDiscoveredFile,
-    McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
-    ModelEffortOption, NoticeLevel, PendingRequestKind, PendingRequestView, PermissionMode,
-    PlanStep, PlanStepStatus, ProjectId, ProjectSummary, QuestionAnswer, QuestionItem,
-    QuestionOption, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
-    SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent, ThreadEventPayload, ThreadId,
-    ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus, WorktreeSummary,
-    sanitize_host_paths_for_mobile,
+    HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS,
+    MOBILE_MAX_IMAGE_BYTES, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
+    McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, NoticeLevel,
+    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
+    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
+    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
+    ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId,
+    WorktreeStatus, WorktreeSummary, sanitize_host_paths_for_mobile,
 };
 pub use framing::{FrameReassembler, FramingError, encode_frames, encode_frames_for_role};
 pub use methods::{authorize_method, is_method_allowed};
@@ -95,9 +97,10 @@ mod tests {
         assert_eq!(MAX_NOISE_CIPHERTEXT_BYTES, 65_535);
         assert_eq!(MAX_NOISE_PLAINTEXT_BYTES, 65_519);
         assert_eq!(MAX_FRAGMENT_CHUNK_BYTES, 65_510);
-        assert_eq!(MOBILE_MAX_MESSAGE_BYTES, 263_168);
+        assert_eq!(MOBILE_MAX_MESSAGE_BYTES, 16_777_216);
         assert_eq!(DESKTOP_MAX_MESSAGE_BYTES, 16_777_216);
         assert_eq!(MAX_MESSAGE_ATTACHMENTS, 6);
+        assert_eq!(MOBILE_MAX_IMAGE_BYTES, 5 * 1024 * 1024);
         assert_eq!(DESKTOP_MAX_IMAGE_BYTES, 10 * 1024 * 1024);
     }
 
@@ -146,26 +149,20 @@ mod tests {
             with_att
         );
 
-        // Attachment RPCs are desktop-only (forbidden for Mobile).
-        assert_eq!(
-            authorize_method(
-                DeviceRole::Desktop,
-                methods::desktop_only::ATTACHMENT_UPLOAD
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            authorize_method(DeviceRole::Mobile, methods::desktop_only::ATTACHMENT_UPLOAD),
-            Err(ErrorCode::Forbidden)
-        );
-        assert_eq!(
-            authorize_method(DeviceRole::Desktop, methods::desktop_only::ATTACHMENT_READ),
-            Ok(())
-        );
-        assert_eq!(
-            authorize_method(DeviceRole::Mobile, methods::desktop_only::ATTACHMENT_READ),
-            Err(ErrorCode::Forbidden)
-        );
+        // Attachment, Push, and Remote Terminal RPCs are shared (allowed for both Desktop and Mobile).
+        for method in [
+            methods::shared::ATTACHMENT_UPLOAD,
+            methods::shared::ATTACHMENT_READ,
+            methods::shared::PUSH_REGISTER,
+            methods::shared::PUSH_UNREGISTER,
+            methods::shared::TERMINAL_OPEN,
+            methods::shared::TERMINAL_WRITE,
+            methods::shared::TERMINAL_RESIZE,
+            methods::shared::TERMINAL_CLOSE,
+        ] {
+            assert_eq!(authorize_method(DeviceRole::Desktop, method), Ok(()));
+            assert_eq!(authorize_method(DeviceRole::Mobile, method), Ok(()));
+        }
     }
 
     #[test]
@@ -1065,6 +1062,10 @@ mod tests {
         assert!(mobile_opt.config_summary.is_none());
         assert!(mobile_opt.version_info.is_none());
         assert!(mobile_opt.usage_limits.is_none());
+        assert!(mobile_opt.auth_summary.is_none());
+        assert!(!mobile_opt.can_sign_in);
+        assert!(!mobile_opt.can_sign_out);
+        assert_eq!(mobile_opt.accent_color.as_deref(), Some("#2563EB"));
         let mobile_status = mobile_opt
             .status_message
             .as_deref()

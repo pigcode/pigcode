@@ -132,6 +132,8 @@ void main() {
           RpcNotifications.requestPending,
           RpcNotifications.requestResolved,
           RpcNotifications.capabilitiesChanged,
+          RpcNotifications.terminalOutput,
+          RpcNotifications.terminalExit,
         ]),
       );
       expect(_asList(methods['desktopOnly']), equals(DesktopOnlyRpcMethods.all));
@@ -510,6 +512,62 @@ void main() {
               name: type,
               expected: value,
               fromJson: AgentUsageCheckResult.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'PushRegisterParams':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: PushRegisterParams.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'PushRegisterResult':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: PushRegisterResult.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'PushUnregisterParams':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: PushUnregisterParams.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'PushUnregisterResult':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: PushUnregisterResult.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'TerminalOpenParams':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: TerminalOpenParams.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'TerminalOpenResult':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: TerminalOpenResult.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'TerminalOutputNotification':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: TerminalOutputNotification.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'TerminalExitNotification':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: TerminalExitNotification.fromJson,
               toJson: (v) => v.toJson(),
             );
           default:

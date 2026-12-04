@@ -47,6 +47,7 @@ use crate::crypto::{AgentSecretStore, MasterKey};
 use crate::git::{CheckpointEngine, GitCli, GitError};
 use crate::settings::SettingsStore;
 use crate::storage::{StorageError, StorageHandle};
+use crate::terminal::{RemoteTerminalManager, TerminalNotificationSink};
 use crate::transport::{
     AuthenticatedPeer, BoxFuture, DeviceStoreError, PairingManagerError, PeerMessageSender,
     ReadySessionHandler, RelayClientError, SessionSendError, TransportError, TransportService,
@@ -73,6 +74,7 @@ pub struct DesktopRpcDeps {
     pub process_tree: ProcessTreeRegistry,
     pub git_cli: GitCli,
     pub checkpoints: CheckpointEngine,
+    pub terminals: RemoteTerminalManager,
     pub profile_dir: PathBuf,
     pub effective_path: Option<OsString>,
     pub runtime: String,
@@ -119,6 +121,7 @@ impl DesktopRpcDeps {
             effective_path.clone(),
         );
         let secret_store = AgentSecretStore::in_profile_dir(&host_config.profile_dir, master_key);
+        let terminals = RemoteTerminalManager::new(effective_path.clone());
         Self {
             storage,
             scheduler,
@@ -135,6 +138,7 @@ impl DesktopRpcDeps {
             process_tree,
             git_cli,
             checkpoints,
+            terminals,
             profile_dir: host_config.profile_dir.clone(),
             effective_path,
             runtime: host_config.runtime.clone(),
@@ -259,6 +263,19 @@ impl DesktopRpcInner {
         }
     }
 
+    pub(crate) fn terminal_sink_for_peer(
+        &self,
+        connection_id: Uuid,
+    ) -> Option<TerminalNotificationSink> {
+        let sender = self
+            .peers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&connection_id)
+            .map(|entry| entry.sender.clone())?;
+        Some(Arc::new(move |notif| sender.try_send_notification(notif)))
+    }
+
     pub(crate) fn subscribe_peer_thread(&self, connection_id: Uuid, thread_id: ThreadId) -> bool {
         let mut guard = self
             .peers
@@ -353,9 +370,11 @@ impl DesktopRpcDispatcher {
         self.inner.events_tx.subscribe()
     }
 
-    /// Stops the background event-bridge task and detaches connected peer references.
+    /// Stops the background event-bridge task, closes remote terminals, and detaches connected peer
+    /// references.
     pub fn shutdown(&self) {
         let _prev = self.inner.shutdown_tx.send_replace(true);
+        let _closed = self.inner.deps.terminals.shutdown_all();
         let mut guard = self
             .inner
             .peers
@@ -410,14 +429,23 @@ impl DesktopRpcDispatcher {
         );
     }
 
-    /// Unregisters a disconnected remote Desktop peer.
+    /// Unregisters a disconnected remote Desktop peer and terminates any remote terminals it owns.
     pub fn unregister_peer(&self, connection_id: Uuid) {
-        let mut guard = self
+        {
+            let mut guard = self
+                .inner
+                .peers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _removed = guard.remove(&connection_id);
+        }
+        // Close terminals AFTER removing the peer entry so `terminal_open`'s post-insert
+        // attachment re-check never misses a concurrent disconnect.
+        let _closed = self
             .inner
-            .peers
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _removed = guard.remove(&connection_id);
+            .deps
+            .terminals
+            .close_for_connection(connection_id);
     }
 
     async fn dispatch_with_context(&self, request: RpcRequest, ctx: CallContext) -> RpcMessage {
@@ -454,6 +482,14 @@ impl DesktopRpcDispatcher {
             shared::RUN_ANSWER_QUESTION => runs::run_answer_question(&self.inner, params).await,
             shared::MCP_LIST => capabilities::mcp_list(&self.inner, params).await,
             shared::SKILL_LIST => capabilities::skill_list(&self.inner, params).await,
+            shared::ATTACHMENT_UPLOAD => attachments::attachment_upload(&self.inner, params).await,
+            shared::ATTACHMENT_READ => attachments::attachment_read(&self.inner, params).await,
+            shared::PUSH_REGISTER => management::push_register(&self.inner, &ctx, params).await,
+            shared::PUSH_UNREGISTER => management::push_unregister(&self.inner, &ctx, params).await,
+            shared::TERMINAL_OPEN => management::terminal_open(&self.inner, &ctx, params).await,
+            shared::TERMINAL_WRITE => management::terminal_write(&self.inner, &ctx, params).await,
+            shared::TERMINAL_RESIZE => management::terminal_resize(&self.inner, &ctx, params),
+            shared::TERMINAL_CLOSE => management::terminal_close(&self.inner, &ctx, params),
 
             // --- Desktop-only full-control management & capability methods ---
             desktop_only::PROJECT_ADD => projects::project_add(&self.inner, params).await,
@@ -489,12 +525,6 @@ impl DesktopRpcDispatcher {
             desktop_only::AGENT_CONFIGURE => management::agent_configure(&self.inner, params).await,
             desktop_only::AGENT_DELETE => management::agent_delete(&self.inner, params).await,
             desktop_only::AGENT_PROBE => management::agent_probe(&self.inner, params).await,
-            desktop_only::ATTACHMENT_UPLOAD => {
-                attachments::attachment_upload(&self.inner, params).await
-            }
-            desktop_only::ATTACHMENT_READ => {
-                attachments::attachment_read(&self.inner, params).await
-            }
             desktop_only::MCP_UPSERT => capabilities::mcp_upsert(&self.inner, params).await,
             desktop_only::MCP_TOGGLE => capabilities::mcp_toggle(&self.inner, params).await,
             desktop_only::MCP_DELETE => capabilities::mcp_delete(&self.inner, params).await,
@@ -792,6 +822,7 @@ fn map_device_store_error_code(err: &DeviceStoreError) -> ErrorCode {
         | DeviceStoreError::EmptyDeviceName
         | DeviceStoreError::EmptyRelayToken
         | DeviceStoreError::EmptyRelayRevision
+        | DeviceStoreError::InvalidApnsRegistration(_)
         | DeviceStoreError::RelayUrl(_)
         | DeviceStoreError::Pairing(_) => ErrorCode::InvalidParams,
         DeviceStoreError::DeviceNotFound(_) => ErrorCode::NotFound,

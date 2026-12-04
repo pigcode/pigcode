@@ -240,6 +240,7 @@ impl HostAdminHandler {
                         ));
                     }
                 };
+                let (apns_enabled, apns_environments) = self.transport.negotiated_apns_info();
                 let result = HostStatusResult {
                     host_id: self.transport.host_id(),
                     host_name: self.transport.host_name(),
@@ -248,6 +249,9 @@ impl HostAdminHandler {
                     protocol_version: PROTOCOL_VERSION,
                     active_runs,
                     pending_requests,
+                    apns_enabled,
+                    apns_environments,
+                    remote_terminal_enabled: true,
                 };
                 AdminDispatchOutcome::reply(ok_typed_response(id, &result))
             }
@@ -1259,6 +1263,7 @@ fn map_transport_error_to_admin_code(err: &TransportError) -> AdminErrorCode {
             | DeviceStoreError::EmptyDeviceName
             | DeviceStoreError::EmptyRelayToken
             | DeviceStoreError::EmptyRelayRevision
+            | DeviceStoreError::InvalidApnsRegistration(_)
             | DeviceStoreError::RelayUrl(_)
             | DeviceStoreError::Pairing(_)
             | DeviceStoreError::DeviceNotFound(_) => AdminErrorCode::InvalidParams,
@@ -1274,6 +1279,7 @@ fn map_transport_error_to_admin_code(err: &TransportError) -> AdminErrorCode {
                 | DeviceStoreError::EmptyDeviceName
                 | DeviceStoreError::EmptyRelayToken
                 | DeviceStoreError::EmptyRelayRevision
+                | DeviceStoreError::InvalidApnsRegistration(_)
                 | DeviceStoreError::RelayUrl(_)
                 | DeviceStoreError::Pairing(_)
                 | DeviceStoreError::DeviceNotFound(_) => AdminErrorCode::InvalidParams,

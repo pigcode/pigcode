@@ -46,6 +46,7 @@ pub(crate) async fn handle_host_status(
         Err(err) => return map_storage_error(id, err),
     };
 
+    let (apns_enabled, apns_environments) = dispatcher.apns_status();
     let result = HostStatusResult {
         host_id: inner.device_store.host_id(),
         host_name: inner.device_store.host_name(),
@@ -54,6 +55,9 @@ pub(crate) async fn handle_host_status(
         protocol_version: PROTOCOL_VERSION,
         active_runs,
         pending_requests,
+        apns_enabled,
+        apns_environments,
+        remote_terminal_enabled: true,
     };
     rpc_ok(id, &result)
 }
@@ -244,15 +248,17 @@ pub(crate) async fn handle_thread_draft_options(
                 });
 
             // `build_instance_option` intentionally omits `binary_path`, `auth`, `reason`, and `config_summary`.
-            build_instance_option(
+            let mut option = build_instance_option(
                 adapter.as_ref(),
                 cfg.id,
                 cfg.display_name,
                 &detection,
                 models,
                 default_model_id,
-            )
-            .for_role(DeviceRole::Mobile)
+            );
+            option.accent_color = cfg.accent_color;
+            option.preset_id = cfg.preset_id;
+            option.for_role(DeviceRole::Mobile)
         } else {
             AgentInstanceOption {
                 id: cfg.id.clone(),
@@ -267,8 +273,8 @@ pub(crate) async fn handle_thread_draft_options(
                 auth_summary: None,
                 can_sign_in: false,
                 can_sign_out: false,
-                accent_color: None,
-                preset_id: None,
+                accent_color: cfg.accent_color,
+                preset_id: cfg.preset_id,
                 registry_id: None,
                 registry_version: None,
                 models: Vec::new(),

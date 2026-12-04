@@ -3,15 +3,19 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 import 'package:uuid/uuid.dart';
 
+import '../core/apns_bridge.dart';
 import '../core/connection_driver.dart';
 import '../core/formatters.dart';
+import '../core/image_attachment_picker.dart';
 import '../core/qr_scanner_widget.dart';
 import '../core/secure_store.dart';
 
 export 'approval.dart';
 export 'connection.dart';
 export 'host_profiles.dart';
+export 'push.dart';
 export 'sidebar.dart';
+export 'terminal.dart';
 export 'thread.dart';
 
 /// Injectable secure storage provider (override with in-memory store in tests).
@@ -27,6 +31,18 @@ final Provider<HostConnectionDriverFactory> connectionDriverFactoryProvider =
 /// Injectable QR scanner widget builder (override in widget tests).
 final Provider<QrScannerViewBuilder> qrScannerBuilderProvider =
     Provider<QrScannerViewBuilder>((ref) => defaultQrScannerBuilder);
+
+/// Injectable image attachment picker (override in widget/state tests).
+final Provider<ImageAttachmentPicker> imageAttachmentPickerProvider =
+    Provider<ImageAttachmentPicker>((ref) => PlatformImageAttachmentPicker());
+
+/// Injectable native iOS APNs platform bridge (override in widget/state tests).
+final Provider<ApnsPlatformBridge> apnsBridgeProvider =
+    Provider<ApnsPlatformBridge>((ref) {
+      final bridge = MethodChannelApnsBridge();
+      ref.onDispose(bridge.dispose);
+      return bridge;
+    });
 
 /// Injectable idempotent UUID v4 generator for `commandId` fields.
 final Provider<String Function()> uuidGeneratorProvider =

@@ -12,6 +12,10 @@ use crate::{DESKTOP_MAX_MESSAGE_BYTES, MOBILE_MAX_MESSAGE_BYTES};
 /// Maximum number of image attachments permitted on a single user message.
 pub const MAX_MESSAGE_ATTACHMENTS: usize = 6;
 
+/// Maximum raw image byte size permitted for Mobile attachment uploads (5 MiB; fits comfortably
+/// inside `MOBILE_MAX_MESSAGE_BYTES = 16_777_216` after base64 expansion).
+pub const MOBILE_MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
 /// Maximum raw image byte size permitted for Desktop attachment uploads (10 MiB; fits comfortably
 /// inside `DESKTOP_MAX_MESSAGE_BYTES = 16_777_216` after base64 expansion).
 pub const DESKTOP_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -933,9 +937,10 @@ pub struct AgentInstanceOption {
 }
 
 impl AgentInstanceOption {
-    /// Projects this agent instance option for `role`, stripping host filesystem paths and
-    /// environment metadata (`config_summary`, `version_info`, `usage_limits`) and sanitizing
-    /// host paths inside `status_message` for [`DeviceRole::Mobile`].
+    /// Projects this agent instance option for `role`, preserving `accent_color` and `preset_id`
+    /// while stripping host filesystem paths, auth summaries, and Desktop-only management metadata
+    /// (`config_summary`, `version_info`, `usage_limits`, `auth_summary`, `can_sign_in`,
+    /// `can_sign_out`) and sanitizing host paths inside `status_message` for [`DeviceRole::Mobile`].
     #[must_use]
     pub fn for_role(&self, role: DeviceRole) -> Self {
         let mut cloned = self.clone();
@@ -943,6 +948,9 @@ impl AgentInstanceOption {
             cloned.config_summary = None;
             cloned.version_info = None;
             cloned.usage_limits = None;
+            cloned.auth_summary = None;
+            cloned.can_sign_in = false;
+            cloned.can_sign_out = false;
             cloned.status_message = cloned
                 .status_message
                 .as_deref()

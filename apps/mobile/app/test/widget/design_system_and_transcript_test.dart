@@ -424,6 +424,8 @@ void main() {
                 req.id,
                 const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
               );
+            case RpcMethods.threadDraftOptions:
+              t.respondSuccess(req.id, buildTestDraftOptions().toJson());
             case RpcMethods.threadSubscribe:
               t.respondSuccess(
                 req.id,
@@ -558,6 +560,8 @@ void main() {
                 req.id,
                 const ThreadListResult(threads: <ThreadSummary>[]).toJson(),
               );
+            case RpcMethods.threadDraftOptions:
+              t.respondSuccess(req.id, buildTestDraftOptions().toJson());
             case RpcMethods.threadSubscribe:
               t.respondSuccess(
                 req.id,
@@ -749,6 +753,8 @@ void main() {
                   ],
                 ).toJson(),
               );
+            case RpcMethods.threadDraftOptions:
+              t.respondSuccess(req.id, buildTestDraftOptions().toJson());
           }
         };
 

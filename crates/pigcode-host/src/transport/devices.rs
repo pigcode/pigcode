@@ -11,7 +11,7 @@ use pigcode_protocol::domain::{DeviceId, DevicePlatform, DeviceRole, DeviceSumma
 use pigcode_protocol::methods::{RelayAcknowledgeResult, RelayViewResult};
 use pigcode_protocol::noise::{NoiseError, StaticKeypair, StaticPrivateKey, StaticPublicKey};
 use pigcode_protocol::pairing::{PairingError, TransportChannel, validate_existing_device_role};
-use pigcode_protocol::relay::{RelayUrlError, normalize_relay_url};
+use pigcode_protocol::relay::{RelayApnsEnvironment, RelayUrlError, normalize_relay_url};
 use pigcode_protocol::rpc::{
     ErrorCode, RpcError, RpcFailure, RpcMessage, RpcNotification, RpcRequest,
 };
@@ -59,6 +59,75 @@ pub enum DeviceStoreError {
     DeviceNotFound(DeviceId),
     #[error("invalid persisted device record: {0}")]
     InvalidDeviceRecord(String),
+    #[error("invalid APNs registration parameter: {0}")]
+    InvalidApnsRegistration(String),
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Validates and normalizes an Apple APNs device token (64..=200 lowercase ASCII hex chars).
+pub fn validate_apns_device_token(raw: &str) -> Result<String, DeviceStoreError> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 64 || trimmed.len() > 200 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(DeviceStoreError::InvalidApnsRegistration(
+            "deviceToken must be 64..=200 ASCII hexadecimal characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Validates an optional Apple APNs topic / bundle ID (e.g. `com.pigcode.mobile`), matching
+/// `services/relay`'s strict `is_valid_bundle_id` rules.
+pub fn validate_apns_bundle_id(raw: &str) -> Result<String, DeviceStoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(DeviceStoreError::InvalidApnsRegistration(
+            "bundleId must be 1..=128 ASCII letters, digits, '.', '-', or '_' without leading/trailing/consecutive dots".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Per-device APNs offline push registration persisted inside `StoredDeviceRecord.extensions["apns"]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredApnsRegistration {
+    pub device_token: String,
+    pub environment: RelayApnsEnvironment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub notify_approvals: bool,
+    #[serde(default = "default_true")]
+    pub notify_run_completed: bool,
+    #[serde(default = "default_true")]
+    pub notify_run_failed: bool,
+    pub updated_at: String,
+}
+
+fn redact_device_extensions(extensions: Option<&Value>) -> Option<Value> {
+    let mut cloned = extensions.cloned()?;
+    if let Some(root) = cloned.as_object_mut()
+        && let Some(apns) = root.get_mut("apns").and_then(Value::as_object_mut)
+    {
+        let has_token = apns
+            .remove("deviceToken")
+            .and_then(|v| v.as_str().map(|s| !s.trim().is_empty()))
+            .unwrap_or(false);
+        apns.insert("tokenConfigured".to_owned(), Value::Bool(has_token));
+    }
+    Some(cloned)
 }
 
 /// Persisted paired device entry stored inside `settings.json["devices"]`.
@@ -81,7 +150,8 @@ pub struct StoredDeviceRecord {
 }
 
 impl StoredDeviceRecord {
-    /// Projects this persisted device record into a protocol [`DeviceSummary`].
+    /// Projects this persisted device record into a protocol [`DeviceSummary`], redacting any
+    /// stored raw APNs `deviceToken` (`extensions.apns.tokenConfigured: true`).
     #[must_use]
     pub fn to_summary(&self, online: bool) -> DeviceSummary {
         DeviceSummary {
@@ -94,8 +164,15 @@ impl StoredDeviceRecord {
             last_seen_at: self.last_seen_at.clone(),
             relay_revision: self.relay_revision.clone(),
             online,
-            extensions: self.extensions.clone(),
+            extensions: redact_device_extensions(self.extensions.as_ref()),
         }
+    }
+
+    /// Extracts any valid [`StoredApnsRegistration`] from `extensions["apns"]`.
+    #[must_use]
+    pub fn apns_registration(&self) -> Option<StoredApnsRegistration> {
+        let apns_val = self.extensions.as_ref()?.get("apns")?;
+        serde_json::from_value::<StoredApnsRegistration>(apns_val.clone()).ok()
     }
 }
 
@@ -707,6 +784,172 @@ impl DeviceStore {
             acknowledged: true,
             relay_revision: owned,
         })
+    }
+
+    /// Registers or updates an APNs push token strictly scoped to `device_id`.
+    pub fn register_device_apns(
+        &self,
+        device_id: &DeviceId,
+        mut registration: StoredApnsRegistration,
+    ) -> Result<(), DeviceStoreError> {
+        registration.device_token = validate_apns_device_token(&registration.device_token)?;
+        registration.bundle_id = registration
+            .bundle_id
+            .as_deref()
+            .map(validate_apns_bundle_id)
+            .transpose()?;
+        if registration.updated_at.trim().is_empty() {
+            registration.updated_at = Utc::now().to_rfc3339();
+        }
+        let apns_value = serde_json::to_value(&registration).map_err(|err| {
+            DeviceStoreError::InvalidApnsRegistration(format!("serialize APNs registration: {err}"))
+        })?;
+
+        let _guard = self.lock_persist();
+        let snapshot = {
+            let state = self.read_state();
+            if !state.devices.contains_key(device_id) {
+                return Err(DeviceStoreError::DeviceNotFound(device_id.clone()));
+            }
+            let mut candidate = state.devices.clone();
+            if let Some(record) = candidate.get_mut(device_id) {
+                let mut ext_obj = record
+                    .extensions
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                ext_obj.insert("apns".to_owned(), apns_value.clone());
+                record.extensions = Some(Value::Object(ext_obj));
+            }
+            collect_sorted_devices(&candidate)
+        };
+
+        self.persist_devices_snapshot(&snapshot)?;
+
+        if let Some(record) = self.write_state().devices.get_mut(device_id) {
+            let mut ext_obj = record
+                .extensions
+                .as_ref()
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            ext_obj.insert("apns".to_owned(), apns_value);
+            record.extensions = Some(Value::Object(ext_obj));
+        }
+        Ok(())
+    }
+
+    /// Removes any stored APNs registration for `device_id`. Returns `true` if a token was removed.
+    pub fn unregister_device_apns(&self, device_id: &DeviceId) -> Result<bool, DeviceStoreError> {
+        let _guard = self.lock_persist();
+        let (removed, snapshot) = {
+            let state = self.read_state();
+            if !state.devices.contains_key(device_id) {
+                return Err(DeviceStoreError::DeviceNotFound(device_id.clone()));
+            }
+            let mut candidate = state.devices.clone();
+            let mut removed = false;
+            if let Some(record) = candidate.get_mut(device_id)
+                && let Some(ext_obj) = record.extensions.as_mut().and_then(Value::as_object_mut)
+                && ext_obj.remove("apns").is_some()
+            {
+                removed = true;
+                if ext_obj.is_empty() {
+                    record.extensions = None;
+                }
+            }
+            if !removed {
+                return Ok(false);
+            }
+            (true, collect_sorted_devices(&candidate))
+        };
+
+        self.persist_devices_snapshot(&snapshot)?;
+
+        if let Some(record) = self.write_state().devices.get_mut(device_id)
+            && let Some(ext_obj) = record.extensions.as_mut().and_then(Value::as_object_mut)
+        {
+            let _ = ext_obj.remove("apns");
+            if ext_obj.is_empty() {
+                record.extensions = None;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Prunes any paired device's APNs registration matching `device_token` (case-insensitive hex),
+    /// invoked automatically when the Relay returns `relay.pushInvalid`.
+    pub fn prune_apns_device_token(&self, device_token: &str) -> Result<usize, DeviceStoreError> {
+        let normalized = device_token.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(0);
+        }
+
+        let _guard = self.lock_persist();
+        let (pruned_ids, snapshot) = {
+            let state = self.read_state();
+            let mut candidate = state.devices.clone();
+            let mut pruned_ids = Vec::new();
+            for (dev_id, record) in &mut candidate {
+                let matches = record
+                    .apns_registration()
+                    .is_some_and(|reg| reg.device_token.eq_ignore_ascii_case(&normalized));
+                if matches
+                    && let Some(ext_obj) = record.extensions.as_mut().and_then(Value::as_object_mut)
+                {
+                    let _ = ext_obj.remove("apns");
+                    if ext_obj.is_empty() {
+                        record.extensions = None;
+                    }
+                    pruned_ids.push(dev_id.clone());
+                }
+            }
+            if pruned_ids.is_empty() {
+                return Ok(0);
+            }
+            (pruned_ids, collect_sorted_devices(&candidate))
+        };
+
+        self.persist_devices_snapshot(&snapshot)?;
+
+        let mut state = self.write_state();
+        for dev_id in &pruned_ids {
+            if let Some(record) = state.devices.get_mut(dev_id)
+                && let Some(ext_obj) = record.extensions.as_mut().and_then(Value::as_object_mut)
+            {
+                let _ = ext_obj.remove("apns");
+                if ext_obj.is_empty() {
+                    record.extensions = None;
+                }
+            }
+        }
+        Ok(pruned_ids.len())
+    }
+
+    /// Returns all paired Mobile devices that currently have a stored APNs registration AND are
+    /// offline (zero active `ready`-state peer connections).
+    #[must_use]
+    pub fn offline_apns_targets(&self) -> Vec<(DeviceId, StoredApnsRegistration)> {
+        let state = self.read_state();
+        let mut out = Vec::new();
+        for record in state.devices.values() {
+            if record.role != DeviceRole::Mobile {
+                continue;
+            }
+            let online = state
+                .active_connections
+                .values()
+                .any(|entry| entry.device_id == record.device_id);
+            if online {
+                continue;
+            }
+            if let Some(reg) = record.apns_registration() {
+                out.push((record.device_id.clone(), reg));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// Revokes a paired device atomically: persists removal to `settings.json` first, then

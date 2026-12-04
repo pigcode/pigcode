@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
 import '../core/formatters.dart';
+import '../core/image_attachment_picker.dart';
 import 'providers.dart';
 
 /// Computes a displayable unread count badge for a [ThreadSummary].
@@ -142,6 +145,25 @@ final class SidebarState {
     return null;
   }
 
+  /// Resolves a configured [AgentInstanceOption] from passively loaded
+  /// `thread.draftOptions`, matching by [instanceId] first.
+  AgentInstanceOption? findAgentInstance(String? instanceId) {
+    final instances = draftOptions?.instances;
+    if (instances == null || instances.isEmpty || instanceId == null) {
+      return null;
+    }
+    for (final instance in instances) {
+      if (instance.id == instanceId) {
+        return instance;
+      }
+    }
+    return null;
+  }
+
+  /// Whether the connected Host exposes more than one configured Agent instance.
+  bool get hasMultipleAgentInstances =>
+      (draftOptions?.instances.length ?? 0) > 1;
+
   SidebarState copyWith({
     HostId? hostId,
     bool clearHostId = false,
@@ -197,6 +219,7 @@ int _compareThreads(ThreadSummary a, ThreadSummary b) {
 /// `project.changed` / `thread.changed` updates for the active Host.
 final class SidebarNotifier extends Notifier<SidebarState> {
   StreamSubscription<HostNotification>? _eventsSub;
+  RpcCancelToken? _passiveDraftToken;
   int _boundSessionId = 0;
   int _refreshGeneration = 0;
   bool _disposed = false;
@@ -211,6 +234,7 @@ final class SidebarNotifier extends Notifier<SidebarState> {
       }
       if (previous?.activeHostId != next.activeHostId) {
         _refreshGeneration += 1;
+        _cancelPassiveDraftFetch();
         unawaited(_detachEvents());
         state = SidebarState(
           hostId: next.activeHostId,
@@ -221,12 +245,14 @@ final class SidebarNotifier extends Notifier<SidebarState> {
       if (next.isReady && next.rpcSessionId != _boundSessionId) {
         _attachAndRefresh(next);
       } else if (!next.isReady && _boundSessionId != 0) {
+        _cancelPassiveDraftFetch();
         unawaited(_detachEvents());
       }
     });
 
     ref.onDispose(() {
       _disposed = true;
+      _cancelPassiveDraftFetch();
       unawaited(_detachEvents());
     });
 
@@ -268,7 +294,44 @@ final class SidebarNotifier extends Notifier<SidebarState> {
     }
   }
 
-  /// Loads projects (`project.list`) and threads (`thread.list`) from the Host.
+  void _cancelPassiveDraftFetch() {
+    _passiveDraftToken?.cancel('superseded');
+    _passiveDraftToken = null;
+  }
+
+  /// Passively loads `thread.draftOptions` without blocking or failing sidebar
+  /// refresh, so instance names & accent colors are immediately available.
+  Future<void> _refreshDraftOptionsBestEffort(
+    PigcodeRpcClient rpc,
+    int generation, {
+    required HostId hostId,
+  }) async {
+    _cancelPassiveDraftFetch();
+    final cancelToken = RpcCancelToken();
+    _passiveDraftToken = cancelToken;
+    try {
+      final options = await rpc.threadDraftOptions(cancelToken: cancelToken);
+      if (_disposed ||
+          generation != _refreshGeneration ||
+          state.hostId != hostId) {
+        return;
+      }
+      state = state.copyWith(draftOptions: options);
+    } on RpcRemoteException catch (err) {
+      if (err.code == ErrorCode.deviceRevoked) {
+        await _handleRpcFailure(err, requestHostId: hostId);
+      }
+    } catch (_) {
+      // Best-effort metadata hydration; sidebar projects/threads stay intact.
+    } finally {
+      if (identical(_passiveDraftToken, cancelToken)) {
+        _passiveDraftToken = null;
+      }
+    }
+  }
+
+  /// Loads projects (`project.list`) and threads (`thread.list`) from the Host,
+  /// and passively hydrates `thread.draftOptions` for instance accent badges.
   Future<void> refresh() async {
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
     final hostId = ref.read(connectionProvider).activeHostId;
@@ -284,6 +347,8 @@ final class SidebarNotifier extends Notifier<SidebarState> {
         clearErrorMessage: true,
       );
     }
+
+    unawaited(_refreshDraftOptionsBestEffort(rpc, generation, hostId: hostId));
 
     try {
       final results = await Future.wait<Object>(<Future<Object>>[
@@ -479,6 +544,31 @@ final class SidebarNotifier extends Notifier<SidebarState> {
     }
   }
 
+  /// Uploads a staged image attachment via `attachment.upload` before creating
+  /// a new thread (enforcing the 5 MiB Mobile raw byte limit).
+  Future<ImageAttachmentRef> uploadAttachment({
+    required Uint8List bytes,
+    required String fileName,
+    String? mimeType,
+  }) async {
+    final sizeError = validateMobileImageSize(bytes.length);
+    if (sizeError != null) {
+      throw FormatException(sizeError);
+    }
+    final rpc = ref.read(connectionProvider.notifier).rpcClient;
+    if (rpc == null) {
+      throw StateError('当前未连接到主机，无法上传图片。');
+    }
+    final result = await rpc.attachmentUpload(
+      AttachmentUploadParams(
+        dataBase64: base64Encode(bytes),
+        fileName: fileName,
+        mimeType: mimeType,
+      ),
+    );
+    return result.attachment;
+  }
+
   /// Creates a new thread via `thread.create` with an idempotent UUID `commandId`.
   Future<ThreadCreateResult?> createThread({
     required ProjectId projectId,
@@ -488,9 +578,10 @@ final class SidebarNotifier extends Notifier<SidebarState> {
     required PermissionMode permissionMode,
     required bool planMode,
     required String text,
+    List<AttachmentId> attachmentIds = const <AttachmentId>[],
   }) async {
     final trimmed = text.trim();
-    if (trimmed.isEmpty) {
+    if (trimmed.isEmpty && attachmentIds.isEmpty) {
       return null;
     }
     final rpc = ref.read(connectionProvider.notifier).rpcClient;
@@ -507,6 +598,7 @@ final class SidebarNotifier extends Notifier<SidebarState> {
       final commandId = ref.read(uuidGeneratorProvider)();
       final result = await rpc.threadCreate(
         ThreadCreateParams(
+          attachmentIds: attachmentIds,
           commandId: commandId,
           projectId: projectId,
           instanceId: instanceId,
@@ -563,6 +655,8 @@ final class SidebarNotifier extends Notifier<SidebarState> {
           ThreadDeltaNotification() ||
           RequestPendingNotification() ||
           RequestResolvedNotification() ||
+          TerminalOutputHostNotification() ||
+          TerminalExitHostNotification() ||
           UnknownHostNotification():
         break;
     }

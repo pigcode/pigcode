@@ -1197,17 +1197,17 @@ async fn mobile_five_stage_pairing_over_relay_verification_code_and_fragmented_r
         }
     ));
 
-    // 6) Mobile peer attempting to send a fragmented message > 257 KiB MUST be disconnected.
-    let over_mobile_limit = RpcMessage::Request(RpcRequest::new(
-        "req-over-mobile",
-        "test.echo",
-        Some(json!({"blob": "M".repeat(MOBILE_MAX_MESSAGE_BYTES + 1024)})),
-    ));
-    let forged_frames =
-        encode_json_for_role(&over_mobile_limit, DeviceRole::Desktop).expect("encode forged");
+    // 6) Mobile peer attempting to send a fragmented message > MOBILE_MAX_MESSAGE_BYTES (16 MiB)
+    //    MUST be disconnected immediately upon receiving the forged first fragment header.
+    let mut forged_first_fragment = Vec::with_capacity(10);
+    forged_first_fragment.push(0x00u8);
+    forged_first_fragment
+        .extend_from_slice(&((MOBILE_MAX_MESSAGE_BYTES + 1024) as u32).to_be_bytes());
+    forged_first_fragment.extend_from_slice(&0u32.to_be_bytes());
+    forged_first_fragment.push(b'{');
     let ct0 = phone_lan
         .transport
-        .encrypt(&forged_frames[0])
+        .encrypt(&forged_first_fragment)
         .expect("encrypt forged first fragment");
     phone_lan.ws.send_bin(ct0).await;
     phone_lan.ws.expect_closed_without_msg().await;
@@ -1280,9 +1280,9 @@ async fn desktop_lan_only_pairing_and_role_fragment_size_limits() {
     )
     .await;
 
-    // 350 KiB payload (> Mobile 257 KiB limit, allowed on Desktop 16 MiB limit, 6 fragments!).
+    // 350 KiB payload (6 fragments, well above single 64 KiB Noise frame ceiling).
     let desktop_blob = "D".repeat(350_000);
-    assert!(desktop_blob.len() > MOBILE_MAX_MESSAGE_BYTES);
+    assert!(desktop_blob.len() > MAX_NOISE_PLAINTEXT_BYTES);
     desktop
         .send_json(&RpcMessage::Request(RpcRequest::new(
             "req-desktop-big",

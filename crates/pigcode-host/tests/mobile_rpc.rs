@@ -21,48 +21,65 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use futures_util::{SinkExt, StreamExt};
 use pigcode_host::agents::{
     AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError, AgentEvent, AgentFeatures,
     AgentLaunchConfig, AgentRegistry, AgentSlashCommand, ApprovalRequest, ApprovalResolution,
     BoxFuture, CreateSessionRequest, QuestionRequest, QuestionResolution, RunEventSink,
     RunScheduler, SameThreadPolicy, SchedulerConfig, SendTurnRequest, TurnOutcome,
 };
-use pigcode_host::crypto::MasterKey;
+use pigcode_host::capabilities::CapabilitySecretStore;
+use pigcode_host::crypto::{AgentSecretStore, MasterKey};
 use pigcode_host::git::CheckpointEngine;
 use pigcode_host::rpc::mobile::{
     AgentInstanceConfig, MobileRpcConfig, MobileRpcDispatcher, NOTIFICATION_HOST_STATUS_CHANGED,
 };
+use pigcode_host::rpc::{InstanceSyncConfig, load_mobile_agent_instances};
 use pigcode_host::settings::SettingsStore;
 use pigcode_host::storage::{NewProject, NewThread, NewThreadEvent, StorageHandle};
 use pigcode_host::transport::{
-    AuthenticatedPeer, BinarySessionLink, DeviceStore, PairingManager, SessionContext,
-    SessionWireOut, run_responder_session,
+    AuthenticatedPeer, BinarySessionLink, DeviceStore, LanServerConfig, PairingManager,
+    RelayConnectOptions, SessionContext, SessionWireOut, run_responder_session,
 };
+use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
 use pigcode_protocol::domain::{
-    AgentModelOption, ApprovalDecision, ApprovalPayload, CommandId, DeltaKind, DevicePlatform,
-    DeviceRole, HostEvent, PendingRequestKind, PermissionMode, ProjectId, ProjectSummary,
-    QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId, RunId, RunStatus,
-    ThreadEventPayload, ThreadId, ThreadStatus,
+    AgentModelOption, ApprovalDecision, ApprovalPayload, CommandId, DeltaKind, DeviceId,
+    DevicePlatform, DeviceRole, HostEvent, PendingRequestKind, PermissionMode, ProjectId,
+    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
+    RunId, RunStatus, ThreadEventPayload, ThreadId, ThreadStatus,
 };
 use pigcode_protocol::framing::{FrameReassembler, encode_json_for_role};
 use pigcode_protocol::methods::{
-    CommandReceiptResult, DESKTOP_ONLY_METHODS, HostStatusResult, ProjectListResult,
-    RelayAcknowledgeResult, RequestDetailsResult, RunAnswerQuestionResult, RunInterruptResult,
-    RunRespondApprovalResult, RunStartResult, ThreadCreateResult, ThreadDeltaParams,
-    ThreadDraftOptionsResult, ThreadEventsResult, ThreadListResult, ThreadSubscribeResult,
-    ThreadUnsubscribeResult, ThreadUpdateResult, notifications, shared,
+    AttachmentReadResult, AttachmentUploadResult, CommandReceiptResult, DESKTOP_ONLY_METHODS,
+    DevicesListResult, HostStatusResult, ProjectListResult, PushRegisterResult,
+    PushUnregisterResult, RelayAcknowledgeResult, RequestDetailsResult, RunAnswerQuestionResult,
+    RunInterruptResult, RunRespondApprovalResult, RunStartResult, TerminalCloseResult,
+    TerminalOpenResult, TerminalOutputNotification, TerminalResizeResult, TerminalWriteResult,
+    ThreadCreateResult, ThreadDeltaParams, ThreadDraftOptionsResult, ThreadEventsResult,
+    ThreadListResult, ThreadSubscribeResult, ThreadUnsubscribeResult, ThreadUpdateResult,
+    desktop_only, notifications, shared,
 };
 use pigcode_protocol::noise::{NoiseHandshake, StaticKeypair};
 use pigcode_protocol::pairing::{HandshakeControlFrame, NoiseMsg0Payload, TransportChannel};
+use pigcode_protocol::relay::{
+    RELAY_PROTOCOL_VERSION, RelayApnsEnvironment, RelayApnsExtension, RelayControlFrame,
+    RelayExtensions, RelayProbeStatus, RelayPushStatus, RelayResultStatus,
+};
 use pigcode_protocol::rpc::{
     ErrorCode, JSONRPC_VERSION, RpcFailure, RpcMessage, RpcNotification, RpcRequest, RpcSuccess,
 };
-use pigcode_protocol::{PROTOCOL_VERSION, ThreadEvent};
+use pigcode_protocol::{
+    DESKTOP_MAX_IMAGE_BYTES, MOBILE_MAX_IMAGE_BYTES, PROTOCOL_VERSION, ThreadEvent,
+};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::{sleep, timeout};
+use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -415,8 +432,8 @@ async fn recv_notification_timeout(
 async fn all_21_desktop_only_methods_hard_rejected_with_forbidden() {
     assert_eq!(
         DESKTOP_ONLY_METHODS.len(),
-        46,
-        "protocol must define exactly 46 desktop-only methods"
+        44,
+        "protocol must define exactly 44 desktop-only methods"
     );
 
     let env = MobileTestEnv::new(simple_echo_adapter(), None, None).await;
@@ -450,7 +467,7 @@ async fn all_21_desktop_only_methods_hard_rejected_with_forbidden() {
     // Unknown and M2+ reserved methods must return METHOD_NOT_FOUND.
     for unknown in [
         "unknown.method",
-        "terminal.open",
+        "workbench.open",
         "push.apns.register",
         "host.stop",
     ] {
@@ -513,6 +530,8 @@ async fn project_list_notifications_and_draft_options_zero_host_path_leak() {
             agent_id: "claude".to_owned(),
             display_name: Some("Claude Work".to_owned()),
             default_model_id: Some("mock-sonnet".to_owned()),
+            accent_color: Some("#0F766E".to_owned()),
+            preset_id: Some("claude".to_owned()),
             launch_config: launch,
         }],
         default_instance_id: Some("claude-work".to_owned()),
@@ -2252,6 +2271,1322 @@ async fn mobile_thread_create_and_run_start_forward_normalized_effort_to_policy(
     .expect("wait mobile default run")
     .expect("default report");
     assert_eq!(default_report.policy.effort, None);
+
+    env.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Track 2 Stage 1 Integration Tests
+// ---------------------------------------------------------------------------
+
+fn sample_png_with_size(width: u32, height: u32, total_len: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(total_len.max(33));
+    bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+    bytes.extend_from_slice(&[0u8; 4]);
+    if bytes.len() < total_len {
+        bytes.resize(total_len, 0x2A);
+    }
+    bytes
+}
+
+#[tokio::test]
+async fn mobile_draft_options_hydrates_accent_color_and_preset_id_while_redacting_desktop_fields() {
+    let temp = TempDir::new().expect("tempdir");
+    let settings = SettingsStore::in_profile_dir(temp.path());
+    let key = MasterKey::load_or_create_with_env(temp.path(), None).expect("master key");
+    settings
+        .update(|doc| {
+            doc.set_typed(
+                "agents.instances",
+                &json!([
+                    {
+                        "instanceId": "claude-work",
+                        "agentId": "claude",
+                        "displayName": "Claude Work",
+                        "enabled": true,
+                        "accentColor": "#0F766E",
+                        "binaryPath": "/Users/secret-owner/.local/bin/claude",
+                        "defaultModelId": "mock-sonnet",
+                        "extra": { "presetId": "claude" }
+                    },
+                    {
+                        "instanceId": "opencode-lab",
+                        "agentId": "missing-adapter",
+                        "displayName": "OpenCode Lab",
+                        "enabled": true,
+                        "accentColor": "#2563EB",
+                        "binaryPath": "/Users/secret-owner/.local/bin/opencode",
+                        "extra": { "presetId": "opencode" }
+                    }
+                ]),
+            )
+            .expect("set_typed agents.instances");
+        })
+        .expect("persist agent instances");
+
+    let sync_cfg = InstanceSyncConfig {
+        settings_store: settings.clone(),
+        secret_store: AgentSecretStore::in_profile_dir(temp.path(), key.clone()),
+        capability_secret_store: CapabilitySecretStore::in_profile_dir(temp.path(), key),
+        profile_dir: temp.path().to_path_buf(),
+        effective_path: None,
+        instance_auth: None,
+    };
+    let loaded_instances = load_mobile_agent_instances(&sync_cfg);
+    assert!(loaded_instances.iter().any(|i| {
+        i.id == "claude-work"
+            && i.accent_color.as_deref() == Some("#0F766E")
+            && i.preset_id.as_deref() == Some("claude")
+    }));
+    assert!(loaded_instances.iter().any(|i| {
+        i.id == "opencode-lab"
+            && i.accent_color.as_deref() == Some("#2563EB")
+            && i.preset_id.as_deref() == Some("opencode")
+    }));
+
+    let env = MobileTestEnv::new(
+        simple_echo_adapter(),
+        None,
+        Some(MobileRpcConfig {
+            instances: loaded_instances,
+            default_instance_id: Some("claude-work".to_owned()),
+            ..MobileRpcConfig::default()
+        }),
+    )
+    .await;
+
+    let raw = env.call_ok(shared::THREAD_DRAFT_OPTIONS, None).await;
+    let raw_json = serde_json::to_string(&raw).expect("serialize draftOptions");
+    assert!(
+        !raw_json.contains("/Users/secret-owner"),
+        "mobile draftOptions must never leak binaryPath: {raw_json}"
+    );
+    assert!(!raw_json.contains("configSummary"));
+    assert!(!raw_json.contains("versionInfo"));
+    assert!(!raw_json.contains("usageLimits"));
+    assert!(!raw_json.contains("authSummary"));
+
+    let opts: ThreadDraftOptionsResult =
+        serde_json::from_value(raw).expect("decode ThreadDraftOptionsResult");
+    let claude = opts
+        .instances
+        .iter()
+        .find(|i| i.id == "claude-work")
+        .expect("claude-work present");
+    assert!(claude.available);
+    assert_eq!(claude.accent_color.as_deref(), Some("#0F766E"));
+    assert_eq!(claude.preset_id.as_deref(), Some("claude"));
+    assert!(claude.config_summary.is_none());
+    assert!(claude.version_info.is_none());
+    assert!(claude.usage_limits.is_none());
+    assert!(claude.auth_summary.is_none());
+    assert!(!claude.can_sign_in);
+    assert!(!claude.can_sign_out);
+
+    let unavailable = opts
+        .instances
+        .iter()
+        .find(|i| i.id == "opencode-lab")
+        .expect("opencode-lab present");
+    assert!(!unavailable.available);
+    assert_eq!(unavailable.accent_color.as_deref(), Some("#2563EB"));
+    assert_eq!(unavailable.preset_id.as_deref(), Some("opencode"));
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn mobile_attachments_upload_read_cap_isolation_and_pure_image_turns() {
+    let seen_turns: Arc<Mutex<Vec<SendTurnRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_turns_bg = Arc::clone(&seen_turns);
+    let adapter = Arc::new(MockAdapter::new(
+        "claude",
+        Arc::new(move |req, sink| {
+            let seen = Arc::clone(&seen_turns_bg);
+            Box::pin(async move {
+                seen.lock().expect("lock seen_turns").push(req);
+                sink.emit(AgentEvent::Delta {
+                    kind: DeltaKind::Text,
+                    delta: "seen image".to_owned(),
+                    tool_id: None,
+                    parent_tool_use_id: None,
+                })
+                .await?;
+                Ok(TurnOutcome::default())
+            })
+        }),
+    ));
+
+    let env = MobileTestEnv::new(adapter, None, None).await;
+    let project = env
+        .seed_project("MobilePhoto", "/tmp/mobile-photo-repo")
+        .await;
+
+    let peer_b = AuthenticatedPeer {
+        connection_id: Uuid::new_v4(),
+        device_id: DeviceId("cd".repeat(32)),
+        device_name: "Other iPhone".to_owned(),
+        role: DeviceRole::Mobile,
+        platform: DevicePlatform::Ios,
+        channel: TransportChannel::Relay,
+        protocol_version: PROTOCOL_VERSION,
+        capabilities: Vec::new(),
+    };
+
+    // 1. Mobile upload exceeding MOBILE_MAX_IMAGE_BYTES (5 MiB + 1) -> PAYLOAD_TOO_LARGE.
+    let oversized_png = sample_png_with_size(64, 64, MOBILE_MAX_IMAGE_BYTES + 1);
+    let too_large_err = env
+        .call_err(
+            shared::ATTACHMENT_UPLOAD,
+            Some(json!({
+                "dataBase64": BASE64_STANDARD.encode(&oversized_png),
+                "fileName": "huge.png",
+                "mimeType": "image/png"
+            })),
+        )
+        .await;
+    assert_eq!(too_large_err.error.code, ErrorCode::PayloadTooLarge);
+
+    // 2. Peer A uploads a valid PNG into staging (`threadId: None`).
+    let small_png = sample_png_with_size(120, 80, 128);
+    let uploaded: AttachmentUploadResult = serde_json::from_value(
+        env.call_ok(
+            shared::ATTACHMENT_UPLOAD,
+            Some(json!({
+                "dataBase64": BASE64_STANDARD.encode(&small_png),
+                "fileName": "../secret/photo-mobile.png",
+                "mimeType": "image/png"
+            })),
+        )
+        .await,
+    )
+    .expect("decode AttachmentUploadResult");
+    assert_eq!(uploaded.attachment.mime_type, "image/png");
+    assert_eq!(uploaded.attachment.file_name, "photo-mobile.png");
+    assert_eq!(uploaded.attachment.width, Some(120));
+    assert_eq!(uploaded.attachment.height, Some(80));
+
+    // Peer A can read its own staged upload.
+    let read_self: AttachmentReadResult = serde_json::from_value(
+        env.call_ok(
+            shared::ATTACHMENT_READ,
+            Some(json!({ "attachmentId": uploaded.attachment.id.0 })),
+        )
+        .await,
+    )
+    .expect("decode AttachmentReadResult");
+    assert_eq!(
+        BASE64_STANDARD
+            .decode(read_self.data_base64.as_bytes())
+            .expect("decode read_self"),
+        small_png
+    );
+
+    // 3. Peer B MUST get FORBIDDEN reading or committing Peer A's staged attachment.
+    match env
+        .dispatcher
+        .dispatch(
+            &peer_b,
+            RpcRequest::new(
+                "b-read",
+                shared::ATTACHMENT_READ,
+                Some(json!({ "attachmentId": uploaded.attachment.id.0 })),
+            ),
+        )
+        .await
+    {
+        RpcMessage::Failure(fail) => assert_eq!(fail.error.code, ErrorCode::Forbidden),
+        other => panic!("expected FORBIDDEN for cross-session staged read, got {other:?}"),
+    }
+    match env
+        .dispatcher
+        .dispatch(
+            &peer_b,
+            RpcRequest::new(
+                "b-create",
+                shared::THREAD_CREATE,
+                Some(json!({
+                    "commandId": "cmd-b-hijack",
+                    "projectId": project.id.0,
+                    "instanceId": "claude",
+                    "permissionMode": "full-access",
+                    "text": "",
+                    "attachmentIds": [uploaded.attachment.id.0]
+                })),
+            ),
+        )
+        .await
+    {
+        RpcMessage::Failure(fail) => assert_eq!(fail.error.code, ErrorCode::Forbidden),
+        other => panic!("expected FORBIDDEN for cross-session staged thread.create, got {other:?}"),
+    }
+
+    // 4. Peer A creates a pure-image thread (`text: ""`) using its staged attachment.
+    let created: ThreadCreateResult = serde_json::from_value(
+        env.call_ok(
+            shared::THREAD_CREATE,
+            Some(json!({
+                "commandId": "cmd-mob-img-create",
+                "projectId": project.id.0,
+                "instanceId": "claude",
+                "permissionMode": "full-access",
+                "planMode": false,
+                "text": "",
+                "attachmentIds": [uploaded.attachment.id.0]
+            })),
+        )
+        .await,
+    )
+    .expect("decode pure-image ThreadCreateResult");
+    assert_eq!(created.thread.title, "photo-mobile.png");
+
+    let create_report = timeout(
+        Duration::from_secs(5),
+        env.scheduler.wait_for_run(&created.run_id),
+    )
+    .await
+    .expect("wait create run")
+    .expect("create report");
+    assert_eq!(create_report.status, RunStatus::Completed);
+
+    // Verify MessageUser event carries attachment metadata only (no local filesystem paths!).
+    let events: ThreadEventsResult = serde_json::from_value(
+        env.call_ok(
+            shared::THREAD_EVENTS,
+            Some(json!({ "threadId": created.thread.id.0 })),
+        )
+        .await,
+    )
+    .expect("decode ThreadEventsResult");
+    let user_msg = events
+        .events
+        .iter()
+        .find_map(|ev| match &ev.payload {
+            ThreadEventPayload::MessageUser {
+                text, attachments, ..
+            } => Some((text, attachments)),
+            _ => None,
+        })
+        .expect("MessageUser event present");
+    assert_eq!(user_msg.0, "");
+    assert_eq!(user_msg.1.len(), 1);
+    assert_eq!(user_msg.1[0].id, uploaded.attachment.id);
+
+    // 5. Peer A sends a follow-up pure-image `run.start` on the same thread.
+    let followup_png = sample_png_with_size(64, 48, 96);
+    let uploaded2: AttachmentUploadResult = serde_json::from_value(
+        env.call_ok(
+            shared::ATTACHMENT_UPLOAD,
+            Some(json!({
+                "dataBase64": BASE64_STANDARD.encode(&followup_png),
+                "fileName": "followup.png",
+                "mimeType": "image/png",
+                "threadId": created.thread.id.0
+            })),
+        )
+        .await,
+    )
+    .expect("decode followup upload");
+
+    let run2: RunStartResult = serde_json::from_value(
+        env.call_ok(
+            shared::RUN_START,
+            Some(json!({
+                "commandId": "cmd-mob-img-run2",
+                "threadId": created.thread.id.0,
+                "text": "",
+                "attachmentIds": [uploaded2.attachment.id.0]
+            })),
+        )
+        .await,
+    )
+    .expect("decode followup RunStartResult");
+    let run2_report = timeout(
+        Duration::from_secs(5),
+        env.scheduler.wait_for_run(&run2.run_id),
+    )
+    .await
+    .expect("wait run2")
+    .expect("run2 report");
+    assert_eq!(run2_report.status, RunStatus::Completed);
+    assert_eq!(seen_turns.lock().expect("lock seen_turns").len(), 2);
+
+    // 6. Reading a >5 MiB (<= 10 MiB DESKTOP_MAX_IMAGE_BYTES) thread-bound Desktop screenshot
+    //    succeeds on Mobile `attachment.read`!
+    let desktop_shot_size = MOBILE_MAX_IMAGE_BYTES + 256 * 1024;
+    assert!(desktop_shot_size <= DESKTOP_MAX_IMAGE_BYTES);
+    let desktop_shot = sample_png_with_size(1920, 1080, desktop_shot_size);
+    let saved_desktop = env
+        .storage
+        .save_staging(
+            desktop_shot,
+            Some("desktop-4k.png".to_owned()),
+            Some("image/png".to_owned()),
+            Some(created.thread.id.clone()),
+        )
+        .await
+        .expect("save desktop screenshot");
+    let read_desktop: AttachmentReadResult = serde_json::from_value(
+        env.call_ok(
+            shared::ATTACHMENT_READ,
+            Some(json!({
+                "attachmentId": saved_desktop.id.0,
+                "threadId": created.thread.id.0
+            })),
+        )
+        .await,
+    )
+    .expect("decode desktop screenshot read");
+    assert_eq!(
+        read_desktop.attachment.size_bytes as usize,
+        desktop_shot_size
+    );
+    assert_eq!(
+        BASE64_STANDARD
+            .decode(read_desktop.data_base64.as_bytes())
+            .expect("decode desktop b64")
+            .len(),
+        desktop_shot_size
+    );
+
+    // 7. Cross-thread `attachment.read` surfaces `StorageError::Forbidden` message cleanly
+    //    (not masked as "internal storage error").
+    let other_thread = env.seed_thread(&project.id, "Other Thread", "claude").await;
+    let wrong_thread_err = env
+        .call_err(
+            shared::ATTACHMENT_READ,
+            Some(json!({
+                "attachmentId": saved_desktop.id.0,
+                "threadId": other_thread.0
+            })),
+        )
+        .await;
+    assert_eq!(wrong_thread_err.error.code, ErrorCode::Forbidden);
+    assert!(
+        wrong_thread_err.error.message.contains("not accessible"),
+        "StorageError::Forbidden must not be masked as internal storage error: {}",
+        wrong_thread_err.error.message
+    );
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn mobile_thread_create_rollback_preserves_staged_attachments_for_retry() {
+    let gate = Arc::new(Notify::new());
+    let started_notify = Arc::new(Notify::new());
+    let gate_bg = Arc::clone(&gate);
+    let started_bg = Arc::clone(&started_notify);
+    let adapter = Arc::new(MockAdapter::new(
+        "claude",
+        Arc::new(move |req, _sink| {
+            let gate = Arc::clone(&gate_bg);
+            let started = Arc::clone(&started_bg);
+            Box::pin(async move {
+                if req.prompt == "hold-slot" {
+                    started.notify_one();
+                    gate.notified().await;
+                }
+                Ok(TurnOutcome::default())
+            })
+        }),
+    ));
+
+    let sched_cfg = SchedulerConfig {
+        max_concurrent_runs: 1,
+        max_queued_runs: 0,
+        ..SchedulerConfig::default()
+    };
+    let env = MobileTestEnv::new(adapter, Some(sched_cfg), None).await;
+    let project = env.seed_project("RollbackProj", "/tmp/rollback-proj").await;
+    let blocker_thread = env.seed_thread(&project.id, "Blocker", "claude").await;
+
+    // 1. Occupy the sole concurrent run slot (with max_queued_runs == 0).
+    let blocker: RunStartResult = serde_json::from_value(
+        env.call_ok(
+            shared::RUN_START,
+            Some(json!({
+                "commandId": "cmd-blocker",
+                "threadId": blocker_thread.0,
+                "text": "hold-slot"
+            })),
+        )
+        .await,
+    )
+    .expect("decode blocker run");
+    timeout(Duration::from_secs(3), started_notify.notified())
+        .await
+        .expect("blocker run started");
+
+    // 2. Stage an image attachment and attempt `thread.create` -> fails with RUN_QUEUE_FULL.
+    let png = sample_png_with_size(32, 32, 96);
+    let staged: AttachmentUploadResult = serde_json::from_value(
+        env.call_ok(
+            shared::ATTACHMENT_UPLOAD,
+            Some(json!({
+                "dataBase64": BASE64_STANDARD.encode(&png),
+                "fileName": "retry-shot.png",
+                "mimeType": "image/png"
+            })),
+        )
+        .await,
+    )
+    .expect("decode staged upload");
+
+    let queue_full = env
+        .call_err(
+            shared::THREAD_CREATE,
+            Some(json!({
+                "commandId": "cmd-retry-create",
+                "projectId": project.id.0,
+                "instanceId": "claude",
+                "permissionMode": "full-access",
+                "text": "",
+                "attachmentIds": [staged.attachment.id.0]
+            })),
+        )
+        .await;
+    assert_eq!(queue_full.error.code, ErrorCode::RunQueueFull);
+
+    // 3. Staged attachment MUST survive rollback and remain owned by this session!
+    let still_staged: AttachmentReadResult = serde_json::from_value(
+        env.call_ok(
+            shared::ATTACHMENT_READ,
+            Some(json!({ "attachmentId": staged.attachment.id.0 })),
+        )
+        .await,
+    )
+    .expect("staged attachment must survive thread.create rollback");
+    assert_eq!(still_staged.attachment.id, staged.attachment.id);
+
+    // 4. Release the blocker and retry with the EXACT same commandId & attachmentIds -> succeeds!
+    gate.notify_waiters();
+    let _blocker_report = timeout(
+        Duration::from_secs(5),
+        env.scheduler.wait_for_run(&blocker.run_id),
+    )
+    .await
+    .expect("blocker finish");
+
+    let retried: ThreadCreateResult = serde_json::from_value(
+        env.call_ok(
+            shared::THREAD_CREATE,
+            Some(json!({
+                "commandId": "cmd-retry-create",
+                "projectId": project.id.0,
+                "instanceId": "claude",
+                "permissionMode": "full-access",
+                "text": "",
+                "attachmentIds": [staged.attachment.id.0]
+            })),
+        )
+        .await,
+    )
+    .expect("retried thread.create with preserved staged attachment must succeed");
+    assert_eq!(retried.thread.title, "retry-shot.png");
+
+    let retry_report = timeout(
+        Duration::from_secs(5),
+        env.scheduler.wait_for_run(&retried.run_id),
+    )
+    .await
+    .expect("wait retry run")
+    .expect("retry report");
+    assert_eq!(retry_report.status, RunStatus::Completed);
+
+    env.shutdown().await;
+}
+
+struct MockApnsRelay {
+    url: String,
+    pushes_rx: mpsc::UnboundedReceiver<Value>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl MockApnsRelay {
+    async fn start(token: &str, invalid_device_token: Option<String>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock APNs relay");
+        let addr = listener.local_addr().expect("mock APNs relay addr");
+        let (pushes_tx, pushes_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let expected_token = token.to_owned();
+
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((stream, _)) = accepted else {
+                    break;
+                };
+                let pushes_tx = pushes_tx.clone();
+                let expected_token = expected_token.clone();
+                let invalid_token = invalid_device_token.clone();
+                let mut conn_shutdown = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    loop {
+                        let next_msg = tokio::select! {
+                            biased;
+                            _ = conn_shutdown.changed() => break,
+                            msg = ws.next() => msg,
+                        };
+                        let Some(Ok(Message::Text(text))) = next_msg else {
+                            break;
+                        };
+                        let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                            continue;
+                        };
+                        match val.get("type").and_then(Value::as_str) {
+                            Some("relay.probe") => {
+                                let ok = val.get("token").and_then(Value::as_str)
+                                    == Some(expected_token.as_str());
+                                let reply = RelayControlFrame::ProbeResult {
+                                    version: RELAY_PROTOCOL_VERSION,
+                                    status: if ok {
+                                        RelayProbeStatus::Ok
+                                    } else {
+                                        RelayProbeStatus::TokenRejected
+                                    },
+                                };
+                                let _sent = ws
+                                    .send(Message::Text(
+                                        serde_json::to_string(&reply).expect("ser").into(),
+                                    ))
+                                    .await;
+                                break;
+                            }
+                            Some("relay.host") => {
+                                let reply = RelayControlFrame::Result {
+                                    version: RELAY_PROTOCOL_VERSION,
+                                    status: RelayResultStatus::Ok,
+                                    heartbeat_seconds: Some(25),
+                                    capabilities: Some(vec![
+                                        "status".to_owned(),
+                                        "apns".to_owned(),
+                                    ]),
+                                    extensions: Some(RelayExtensions {
+                                        apns: Some(RelayApnsExtension {
+                                            enabled: true,
+                                            challenge: None,
+                                            environments: Some(vec![
+                                                RelayApnsEnvironment::Sandbox,
+                                                RelayApnsEnvironment::Production,
+                                            ]),
+                                        }),
+                                    }),
+                                };
+                                let _sent = ws
+                                    .send(Message::Text(
+                                        serde_json::to_string(&reply).expect("ser").into(),
+                                    ))
+                                    .await;
+                            }
+                            Some("relay.push") => {
+                                let _recorded = pushes_tx.send(val.clone());
+                                let target_tok = val
+                                    .get("target")
+                                    .and_then(|t| t.get("deviceToken"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                let req_id = val
+                                    .get("requestId")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned);
+                                let is_invalid =
+                                    invalid_token.as_deref() == Some(target_tok.as_str());
+                                let push_res = RelayControlFrame::PushResult {
+                                    request_id: req_id,
+                                    status: if is_invalid {
+                                        RelayPushStatus::Rejected
+                                    } else {
+                                        RelayPushStatus::Accepted
+                                    },
+                                    message: is_invalid.then(|| "Unregistered".to_owned()),
+                                };
+                                let _sent = ws
+                                    .send(Message::Text(
+                                        serde_json::to_string(&push_res).expect("ser").into(),
+                                    ))
+                                    .await;
+                                if is_invalid {
+                                    let invalid = RelayControlFrame::PushInvalid {
+                                        device_token: Some(target_tok),
+                                        reason: Some("Unregistered".to_owned()),
+                                    };
+                                    let _sent = ws
+                                        .send(Message::Text(
+                                            serde_json::to_string(&invalid).expect("ser").into(),
+                                        ))
+                                        .await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        Self {
+            url: format!("ws://{addr}/ws/v1/connect"),
+            pushes_rx,
+            shutdown_tx,
+        }
+    }
+
+    fn shutdown(&self) {
+        let _ = self.shutdown_tx.send_replace(true);
+    }
+}
+
+#[tokio::test]
+async fn mobile_apns_push_register_redaction_offline_dispatch_and_push_invalid_pruning() {
+    let stale_token = "a1".repeat(32);
+    let online_token = "b2".repeat(32);
+    let mut relay = MockApnsRelay::start("apns-relay-secret", Some(stale_token.clone())).await;
+
+    let temp = TempDir::new().expect("tempdir");
+    let mut cfg = HostConfig::resolve(Some(temp.path())).expect("resolve HostConfig");
+    cfg.display_name = "Studio Mac".to_owned();
+    cfg.lan_port = None;
+
+    let approval_adapter = MockAdapter::new(
+        "apns-mock",
+        Arc::new(|req, _sink| {
+            Box::pin(async move {
+                let res = req
+                    .interactions
+                    .request_approval(ApprovalRequest {
+                        agent_request_id: Some("apns_apr_1".to_owned()),
+                        payload: ApprovalPayload {
+                            tool_name: "Bash".to_owned(),
+                            summary: Some("Run /Users/secret/private.env cleanup".to_owned()),
+                            command: Some("rm -rf /Users/secret/private.env".to_owned()),
+                            input: Some(json!({ "command": "rm -rf /Users/secret/private.env" })),
+                            risk_level: Some("high".to_owned()),
+                            allows_session_grant: false,
+                        },
+                        permission_suggestions: None,
+                        is_mode_switch: false,
+                    })
+                    .await?;
+                let _ = res;
+                Ok(TurnOutcome::default())
+            })
+        }),
+    );
+
+    let mut opts = HostStartOptions::new(cfg);
+    opts.lan_config_override = Some(Some(LanServerConfig::loopback_ephemeral()));
+    opts.relay_connect_options = RelayConnectOptions {
+        allow_insecure_loopback: true,
+        ..RelayConnectOptions::default()
+    };
+    opts.extra_adapters = vec![Arc::new(approval_adapter)];
+
+    let mut runtime = HostRuntime::start_with_options(opts)
+        .await
+        .expect("start HostRuntime");
+
+    let desktop = runtime.desktop_rpc().expect("desktop rpc").clone();
+    let mobile = runtime.mobile_rpc().expect("mobile rpc").clone();
+    let transport = Arc::clone(runtime.transport().expect("transport"));
+
+    let save_resp = desktop
+        .dispatch_local(RpcRequest::new(
+            "relay-save",
+            desktop_only::RELAY_TEST_AND_SAVE,
+            Some(json!({
+                "relayUrl": relay.url,
+                "relayToken": "apns-relay-secret"
+            })),
+        ))
+        .await;
+    assert!(
+        matches!(save_resp, RpcMessage::Success(_)),
+        "relay.testAndSave must succeed: {save_resp:?}"
+    );
+
+    for _ in 0..40 {
+        if transport.negotiated_apns_info().0 {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let (apns_enabled, apns_envs) = transport.negotiated_apns_info();
+    assert!(apns_enabled, "host must negotiate apns_enabled=true");
+    assert_eq!(
+        apns_envs,
+        vec![
+            RelayApnsEnvironment::Sandbox,
+            RelayApnsEnvironment::Production
+        ]
+    );
+
+    let offline_kp = StaticKeypair::generate().expect("offline kp");
+    let online_kp = StaticKeypair::generate().expect("online kp");
+    let offline_dev = transport
+        .device_store()
+        .upsert_paired_device(
+            offline_kp.public,
+            "Offline iPhone".to_owned(),
+            DeviceRole::Mobile,
+            DevicePlatform::Ios,
+            None,
+        )
+        .expect("upsert offline device");
+    let online_dev = transport
+        .device_store()
+        .upsert_paired_device(
+            online_kp.public,
+            "Online iPhone".to_owned(),
+            DeviceRole::Mobile,
+            DevicePlatform::Ios,
+            None,
+        )
+        .expect("upsert online device");
+
+    let peer_offline = AuthenticatedPeer {
+        connection_id: Uuid::new_v4(),
+        device_id: offline_dev.device_id.clone(),
+        device_name: "Offline iPhone".to_owned(),
+        role: DeviceRole::Mobile,
+        platform: DevicePlatform::Ios,
+        channel: TransportChannel::Relay,
+        protocol_version: PROTOCOL_VERSION,
+        capabilities: Vec::new(),
+    };
+    let peer_online = AuthenticatedPeer {
+        connection_id: Uuid::new_v4(),
+        device_id: online_dev.device_id.clone(),
+        device_name: "Online iPhone".to_owned(),
+        role: DeviceRole::Mobile,
+        platform: DevicePlatform::Ios,
+        channel: TransportChannel::Relay,
+        protocol_version: PROTOCOL_VERSION,
+        capabilities: Vec::new(),
+    };
+
+    // 1. Mobile `host.status` surfaces negotiated APNs & remoteTerminal capabilities.
+    let status_msg = mobile
+        .dispatch(
+            &peer_offline,
+            RpcRequest::new("hs", shared::HOST_STATUS, None),
+        )
+        .await;
+    let status: HostStatusResult = match status_msg {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("decode host.status"),
+        other => panic!("expected HostStatusResult, got {other:?}"),
+    };
+    assert!(status.apns_enabled);
+    assert_eq!(
+        status.apns_environments,
+        vec![
+            RelayApnsEnvironment::Sandbox,
+            RelayApnsEnvironment::Production
+        ]
+    );
+    assert!(status.remote_terminal_enabled);
+
+    // 2. Both devices call `push.register` (scoped strictly to their authenticated `device_id`).
+    let reg_off = mobile
+        .dispatch(
+            &peer_offline,
+            RpcRequest::new(
+                "pr-1",
+                shared::PUSH_REGISTER,
+                Some(json!({
+                    "deviceToken": stale_token,
+                    "environment": "production",
+                    "bundleId": "dev.pigcode.mobile",
+                    "notifyApprovals": true,
+                    "notifyRunCompleted": true,
+                    "notifyRunFailed": true
+                })),
+            ),
+        )
+        .await;
+    let reg_off_res: PushRegisterResult = match reg_off {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("decode push.register"),
+        other => panic!("expected push.register success, got {other:?}"),
+    };
+    assert!(reg_off_res.registered);
+    assert!(reg_off_res.apns_enabled);
+
+    let reg_on = mobile
+        .dispatch(
+            &peer_online,
+            RpcRequest::new(
+                "pr-2",
+                shared::PUSH_REGISTER,
+                Some(json!({
+                    "deviceToken": online_token,
+                    "environment": "sandbox"
+                })),
+            ),
+        )
+        .await;
+    assert!(matches!(reg_on, RpcMessage::Success(_)));
+
+    let bad_tok = mobile
+        .dispatch(
+            &peer_offline,
+            RpcRequest::new(
+                "pr-bad",
+                shared::PUSH_REGISTER,
+                Some(json!({
+                    "deviceToken": "not-hex!",
+                    "environment": "production"
+                })),
+            ),
+        )
+        .await;
+    assert!(matches!(
+        bad_tok,
+        RpcMessage::Failure(ref f) if f.error.code == ErrorCode::InvalidParams
+    ));
+
+    // Malformed bundleIds rejected identically to services/relay::is_valid_bundle_id.
+    for bad_bundle in [".com.pigcode", "com.pigcode.", "com..pigcode"] {
+        let resp = mobile
+            .dispatch(
+                &peer_offline,
+                RpcRequest::new(
+                    "pr-bad-bundle",
+                    shared::PUSH_REGISTER,
+                    Some(json!({
+                        "deviceToken": stale_token,
+                        "environment": "production",
+                        "bundleId": bad_bundle
+                    })),
+                ),
+            )
+            .await;
+        assert!(
+            matches!(resp, RpcMessage::Failure(ref f) if f.error.code == ErrorCode::InvalidParams),
+            "invalid bundleId `{bad_bundle}` must be rejected with INVALID_PARAMS: {resp:?}"
+        );
+    }
+
+    // 3. `devices.list` MUST redact raw `deviceToken` -> `tokenConfigured: true`.
+    let list_msg = desktop
+        .dispatch_local(RpcRequest::new("dl", desktop_only::DEVICES_LIST, None))
+        .await;
+    let list_raw = serde_json::to_string(&list_msg).expect("serialize devices.list");
+    assert!(
+        !list_raw.contains(&stale_token) && !list_raw.contains(&online_token),
+        "devices.list must NEVER expose raw APNs deviceToken: {list_raw}"
+    );
+    assert!(!list_raw.contains("deviceToken"));
+    let list_res: DevicesListResult = match list_msg {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("decode devices.list"),
+        other => panic!("expected devices.list success, got {other:?}"),
+    };
+    let listed_off = list_res
+        .devices
+        .iter()
+        .find(|d| d.device_id == offline_dev.device_id)
+        .expect("offline device listed");
+    let listed_ext = listed_off.extensions.as_ref().expect("offline extensions");
+    assert_eq!(listed_ext["apns"]["tokenConfigured"], json!(true));
+    assert_eq!(listed_ext["apns"]["environment"], json!("production"));
+
+    // 4. Connect `online_dev` over a real Noise IK LAN WebSocket session so ONLY `offline_dev` is
+    //    offline according to `DeviceStore::is_device_online`!
+    let lan_addr = transport.lan_local_addr().expect("lan local addr");
+    let (mut online_ws, _) = tokio_tungstenite::connect_async(format!("ws://{lan_addr}/ws"))
+        .await
+        .expect("connect online_dev LAN WS");
+    let mut online_hs =
+        NoiseHandshake::new_initiator(&online_kp.private, &transport.host_public_key())
+            .expect("initiator hs");
+    let msg0_bytes = serde_json::to_vec(&NoiseMsg0Payload::DeviceConnect {
+        revocation_notice: Some(true),
+    })
+    .expect("ser reconnect");
+    let msg0_ct = online_hs.write_message(&msg0_bytes).expect("write msg0");
+    online_ws
+        .send(Message::Binary(msg0_ct.into()))
+        .await
+        .expect("send msg0");
+    let msg1_ct = match online_ws.next().await.expect("msg1").expect("ws msg1") {
+        Message::Binary(b) => b,
+        other => panic!("expected binary msg1, got {other:?}"),
+    };
+    let _ = online_hs.read_message(&msg1_ct).expect("read msg1");
+    let mut online_noise = online_hs.into_transport().expect("transport");
+    let hello = HandshakeControlFrame::SessionHello {
+        min_version: PROTOCOL_VERSION,
+        max_version: PROTOCOL_VERSION,
+        role: DeviceRole::Mobile,
+        capabilities: Vec::new(),
+    };
+    for frame in encode_json_for_role(&hello, DeviceRole::Mobile).expect("encode hello") {
+        let ct = online_noise.encrypt(&frame).expect("enc hello");
+        online_ws
+            .send(Message::Binary(ct.into()))
+            .await
+            .expect("send hello");
+    }
+    let welcome_ct = match online_ws
+        .next()
+        .await
+        .expect("welcome")
+        .expect("ws welcome")
+    {
+        Message::Binary(b) => b,
+        other => panic!("expected binary welcome, got {other:?}"),
+    };
+    let _welcome_pt = online_noise.decrypt(&welcome_ct).expect("dec welcome");
+
+    for _ in 0..40 {
+        if transport
+            .device_store()
+            .is_device_online(&online_dev.device_id)
+        {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        transport
+            .device_store()
+            .is_device_online(&online_dev.device_id)
+    );
+    assert!(
+        !transport
+            .device_store()
+            .is_device_online(&offline_dev.device_id)
+    );
+
+    // 5. Trigger a run that emits a sensitive approval request; verify privacy-preserving
+    //    `relay.push` goes ONLY to `offline_dev` and `relay.pushInvalid` prunes its stale token!
+    let storage = runtime.storage().expect("storage");
+    let proj_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&proj_dir).expect("create repo dir");
+    let project = storage
+        .create_project(NewProject {
+            id: None,
+            name: "SecretApp".to_owned(),
+            root_path: proj_dir.to_string_lossy().into_owned(),
+            created_at: None,
+        })
+        .await
+        .expect("create project");
+    let thread = storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: project.id,
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "部署修复任务".to_owned(),
+            default_agent_id: "apns-mock".to_owned(),
+            default_instance_id: Some("apns-mock".to_owned()),
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .expect("create thread");
+
+    let run_start_msg = desktop
+        .dispatch_local(RpcRequest::new(
+            "rs",
+            shared::RUN_START,
+            Some(json!({
+                "commandId": "cmd-apns-run-1",
+                "threadId": thread.id.0,
+                "text": "run task",
+                "instanceId": "apns-mock"
+            })),
+        ))
+        .await;
+    let started: RunStartResult = match run_start_msg {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("decode run.start"),
+        other => panic!("expected run.start success, got {other:?}"),
+    };
+
+    let push_frame = timeout(Duration::from_secs(5), relay.pushes_rx.recv())
+        .await
+        .expect("timed out waiting for offline relay.push")
+        .expect("relay push channel closed");
+    let push_json = serde_json::to_string(&push_frame).expect("ser push");
+    assert_eq!(push_frame["type"], json!("relay.push"));
+    assert_eq!(push_frame["target"]["deviceToken"], json!(stale_token));
+    assert_eq!(push_frame["target"]["environment"], json!("production"));
+    assert_eq!(
+        push_frame["target"]["bundleId"],
+        json!("dev.pigcode.mobile")
+    );
+    assert_eq!(
+        push_frame["notification"]["event"],
+        json!("approval_required")
+    );
+    assert_eq!(
+        push_frame["notification"]["hostId"],
+        json!(transport.host_id().0)
+    );
+    assert_eq!(push_frame["notification"]["threadId"], json!(thread.id.0));
+    assert_eq!(push_frame["notification"]["runId"], json!(started.run_id.0));
+    assert!(push_frame["notification"]["requestId"].as_str().is_some());
+    assert!(
+        !push_json.contains("/Users/secret")
+            && !push_json.contains("rm -rf")
+            && !push_json.contains("private.env"),
+        "APNs notification must NEVER leak tool args, commands, or host paths: {push_json}"
+    );
+    assert!(
+        !push_json.contains(&online_token),
+        "online mobile device must not receive offline push"
+    );
+
+    // Wait for `relay.pushInvalid` returned by MockApnsRelay to prune `offline_dev`'s stale token!
+    for _ in 0..40 {
+        let targets = transport.device_store().offline_apns_targets();
+        if !targets.iter().any(|(id, _)| id == &offline_dev.device_id) {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !transport
+            .device_store()
+            .offline_apns_targets()
+            .iter()
+            .any(|(id, _)| id == &offline_dev.device_id),
+        "relay.pushInvalid must automatically prune stale token from DeviceStore"
+    );
+
+    drop(online_ws);
+
+    // 6. `push.unregister` removes `online_dev`'s registration cleanly.
+    let unreg = mobile
+        .dispatch(
+            &peer_online,
+            RpcRequest::new("pu", shared::PUSH_UNREGISTER, Some(json!({}))),
+        )
+        .await;
+    let unreg_res: PushUnregisterResult = match unreg {
+        RpcMessage::Success(ok) => serde_json::from_value(ok.result).expect("decode unregister"),
+        other => panic!("expected push.unregister success, got {other:?}"),
+    };
+    assert!(unreg_res.unregistered);
+
+    runtime.shutdown().await;
+    relay.shutdown();
+}
+
+#[tokio::test]
+async fn mobile_remote_terminal_pty_lifecycle_cjk_isolation_limits_and_disconnect_cleanup() {
+    let env = MobileTestEnv::new(simple_echo_adapter(), None, None).await;
+    let project_dir = TempDir::new().expect("project tempdir");
+    let project_path_str = project_dir.path().to_string_lossy().into_owned();
+    let project = env.seed_project("TermProj", &project_path_str).await;
+
+    let mut rx_a = env
+        .dispatcher
+        .connect_channel(env.mobile_peer.clone(), 128)
+        .await;
+
+    let peer_b = AuthenticatedPeer {
+        connection_id: Uuid::new_v4(),
+        device_id: DeviceId("ef".repeat(32)),
+        device_name: "Peer B iPhone".to_owned(),
+        role: DeviceRole::Mobile,
+        platform: DevicePlatform::Ios,
+        channel: TransportChannel::Relay,
+        protocol_version: PROTOCOL_VERSION,
+        capabilities: Vec::new(),
+    };
+    let _rx_b = env.dispatcher.connect_channel(peer_b.clone(), 64).await;
+
+    // 1. Open terminal with extreme dimensions -> clamped to (20..=240, 5..=100), zero host path leaked.
+    let opened_raw = env
+        .call_ok(
+            shared::TERMINAL_OPEN,
+            Some(json!({
+                "projectId": project.id.0,
+                "cols": 5,
+                "rows": 999
+            })),
+        )
+        .await;
+    let opened_json = serde_json::to_string(&opened_raw).expect("ser opened");
+    assert!(
+        !opened_json.contains(&project_path_str),
+        "terminal.open must never expose host filesystem path: {opened_json}"
+    );
+    let opened: TerminalOpenResult =
+        serde_json::from_value(opened_raw).expect("decode TerminalOpenResult");
+    assert_eq!(opened.cols, 20);
+    assert_eq!(opened.rows, 100);
+    assert_eq!(opened.cwd_label, "TermProj");
+    assert_eq!(opened.project_id, project.id);
+
+    // 2. Resize clamps and returns applied dimensions.
+    let resized: TerminalResizeResult = serde_json::from_value(
+        env.call_ok(
+            shared::TERMINAL_RESIZE,
+            Some(json!({
+                "sessionId": opened.session_id,
+                "cols": 120,
+                "rows": 40
+            })),
+        )
+        .await,
+    )
+    .expect("decode TerminalResizeResult");
+    assert_eq!(resized.cols, 120);
+    assert_eq!(resized.rows, 40);
+
+    // 3. Oversized write (> 8192 bytes) rejected with PAYLOAD_TOO_LARGE.
+    let oversized_write = env
+        .call_err(
+            shared::TERMINAL_WRITE,
+            Some(json!({
+                "sessionId": opened.session_id,
+                "data": "x".repeat(8193)
+            })),
+        )
+        .await;
+    assert_eq!(oversized_write.error.code, ErrorCode::PayloadTooLarge);
+
+    // 4. Cross-peer write/resize/close MUST be rejected with FORBIDDEN.
+    for (method, params) in [
+        (
+            shared::TERMINAL_WRITE,
+            json!({ "sessionId": opened.session_id, "data": "ls\n" }),
+        ),
+        (
+            shared::TERMINAL_RESIZE,
+            json!({ "sessionId": opened.session_id, "cols": 80, "rows": 24 }),
+        ),
+        (
+            shared::TERMINAL_CLOSE,
+            json!({ "sessionId": opened.session_id }),
+        ),
+    ] {
+        match env
+            .dispatcher
+            .dispatch(&peer_b, RpcRequest::new("b-op", method, Some(params)))
+            .await
+        {
+            RpcMessage::Failure(fail) => assert_eq!(
+                fail.error.code,
+                ErrorCode::Forbidden,
+                "cross-peer `{method}` must return FORBIDDEN"
+            ),
+            other => panic!("expected FORBIDDEN for cross-peer `{method}`, got {other:?}"),
+        }
+    }
+
+    // 5. Write a command and verify UTF-8 (incl. CJK on Unix) `terminal.output` with monotonic `seq`.
+    #[cfg(unix)]
+    let marker = "PIGCODE_TERM_你好世界_42";
+    #[cfg(windows)]
+    let marker = "PIGCODE_TERM_WIN_42";
+    #[cfg(unix)]
+    let cmd = format!("echo {marker}\n");
+    #[cfg(windows)]
+    let cmd = format!("echo {marker}\r\n");
+
+    let write_res: TerminalWriteResult = serde_json::from_value(
+        env.call_ok(
+            shared::TERMINAL_WRITE,
+            Some(json!({
+                "sessionId": opened.session_id,
+                "data": cmd
+            })),
+        )
+        .await,
+    )
+    .expect("decode TerminalWriteResult");
+    assert!(write_res.accepted);
+
+    let mut collected = String::new();
+    let mut last_seq = 0u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline && !collected.contains(marker) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match timeout(remaining, rx_a.recv()).await {
+            Ok(Some(notif)) if notif.method == notifications::TERMINAL_OUTPUT => {
+                let payload: TerminalOutputNotification = serde_json::from_value(notif.params)
+                    .expect("decode TerminalOutputNotification");
+                if payload.session_id == opened.session_id {
+                    assert!(
+                        payload.seq > last_seq,
+                        "terminal.output seq must strictly increase"
+                    );
+                    last_seq = payload.seq;
+                    collected.push_str(&payload.data);
+                }
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(
+        collected.contains(marker),
+        "expected terminal.output to contain `{marker}`, got `{collected}`"
+    );
+
+    // 6. Per-peer 4-session limit: open 3 more (total 4), 5th must fail with CONFLICT.
+    let mut extra_ids = Vec::new();
+    for _ in 0..3 {
+        let res: TerminalOpenResult = serde_json::from_value(
+            env.call_ok(
+                shared::TERMINAL_OPEN,
+                Some(json!({ "projectId": project.id.0, "cols": 80, "rows": 24 })),
+            )
+            .await,
+        )
+        .expect("open extra terminal");
+        extra_ids.push(res.session_id);
+    }
+    assert_eq!(env.dispatcher.terminals().active_count(), 4);
+
+    let fifth_err = env
+        .call_err(
+            shared::TERMINAL_OPEN,
+            Some(json!({ "projectId": project.id.0, "cols": 80, "rows": 24 })),
+        )
+        .await;
+    assert_eq!(fifth_err.error.code, ErrorCode::Conflict);
+
+    // 7. Explicit `terminal.close` removes 1 session; `detach_connection` kills all remaining PTYs!
+    let closed: TerminalCloseResult = serde_json::from_value(
+        env.call_ok(
+            shared::TERMINAL_CLOSE,
+            Some(json!({ "sessionId": extra_ids[0] })),
+        )
+        .await,
+    )
+    .expect("decode TerminalCloseResult");
+    assert!(closed.closed);
+    assert_eq!(env.dispatcher.terminals().active_count(), 3);
+
+    env.dispatcher
+        .detach_connection(env.mobile_peer.connection_id)
+        .await;
+    assert_eq!(
+        env.dispatcher.terminals().active_count(),
+        0,
+        "peer disconnect must immediately tear down all owned PTY sessions"
+    );
 
     env.shutdown().await;
 }

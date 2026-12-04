@@ -10,7 +10,7 @@
     "maxNoisePlaintextBytes": 65519,
     "fragmentHeaderBytes": 9,
     "maxFragmentChunkBytes": 65510,
-    "mobileMaxMessageBytes": 263168,
+    "mobileMaxMessageBytes": 16777216,
     "desktopMaxMessageBytes": 16777216,
     "noiseProtocolName": "Noise_IK_25519_ChaChaPoly_SHA256",
     "noiseDefaultPrologue": "pigcode-v1",
@@ -59,7 +59,15 @@
       "run.respondApproval",
       "run.answerQuestion",
       "mcp.list",
-      "skill.list"
+      "skill.list",
+      "attachment.upload",
+      "attachment.read",
+      "push.register",
+      "push.unregister",
+      "terminal.open",
+      "terminal.write",
+      "terminal.resize",
+      "terminal.close"
     ],
     "notifications": [
       "project.changed",
@@ -68,7 +76,9 @@
       "thread.delta",
       "request.pending",
       "request.resolved",
-      "capabilities.changed"
+      "capabilities.changed",
+      "terminal.output",
+      "terminal.exit"
     ],
     "desktopOnly": [
       "project.add",
@@ -92,8 +102,6 @@
       "host.setName",
       "agent.list",
       "agent.configure",
-      "attachment.upload",
-      "attachment.read",
       "mcp.upsert",
       "mcp.toggle",
       "mcp.delete",
@@ -1010,7 +1018,10 @@
         "runtime": "headless",
         "protocolVersion": 1,
         "activeRuns": 2,
-        "pendingRequests": 1
+        "pendingRequests": 1,
+        "apnsEnabled": true,
+        "apnsEnvironments": ["production", "sandbox"],
+        "remoteTerminalEnabled": true
       }
     },
     {
@@ -1377,6 +1388,70 @@
             }
           }
         }
+      }
+    },
+    {
+      "type": "PushRegisterParams",
+      "value": {
+        "deviceToken": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "environment": "sandbox",
+        "bundleId": "com.pigcode.mobile",
+        "notifyApprovals": true,
+        "notifyRunCompleted": true,
+        "notifyRunFailed": true
+      }
+    },
+    {
+      "type": "PushRegisterResult",
+      "value": {
+        "registered": true,
+        "apnsEnabled": true,
+        "environments": ["production", "sandbox"]
+      }
+    },
+    {
+      "type": "PushUnregisterParams",
+      "value": {}
+    },
+    {
+      "type": "PushUnregisterResult",
+      "value": {
+        "unregistered": true
+      }
+    },
+    {
+      "type": "TerminalOpenParams",
+      "value": {
+        "projectId": "proj_001",
+        "worktreeId": "wt_001",
+        "cols": 100,
+        "rows": 32
+      }
+    },
+    {
+      "type": "TerminalOpenResult",
+      "value": {
+        "sessionId": "term_001",
+        "projectId": "proj_001",
+        "worktreeId": "wt_001",
+        "cwdLabel": "pigcode · feat/mobile",
+        "cols": 100,
+        "rows": 32
+      }
+    },
+    {
+      "type": "TerminalOutputNotification",
+      "value": {
+        "sessionId": "term_001",
+        "data": "你好世界\r\n",
+        "seq": 1
+      }
+    },
+    {
+      "type": "TerminalExitNotification",
+      "value": {
+        "sessionId": "term_001",
+        "exitCode": 0
       }
     }
   ],

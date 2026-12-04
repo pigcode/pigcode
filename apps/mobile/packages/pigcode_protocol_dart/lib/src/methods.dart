@@ -6,6 +6,7 @@
 import 'domain.dart';
 import 'json_helpers.dart';
 import 'pairing.dart';
+import 'relay.dart';
 
 final class AcpRegistryInstallParams {
   const AcpRegistryInstallParams({
@@ -1740,41 +1741,53 @@ final class HostSetNameResult {
 final class HostStatusResult {
   const HostStatusResult({
     required this.activeRuns,
+    this.apnsEnabled = false,
+    this.apnsEnvironments = const <RelayApnsEnvironment>[],
     this.deviceId,
     required this.hostId,
     required this.hostName,
     required this.pendingRequests,
     required this.protocolVersion,
+    this.remoteTerminalEnabled = false,
     required this.runtime,
   });
 
   factory HostStatusResult.fromJson(Map<String, Object?> json) {
     return HostStatusResult(
       activeRuns: readJsonInt(json, 'activeRuns'),
+      apnsEnabled: readOptionalJsonBool(json, 'apnsEnabled') ?? false,
+      apnsEnvironments: readOptionalJsonList<RelayApnsEnvironment>(json, 'apnsEnvironments', RelayApnsEnvironment.fromJson) ?? const <RelayApnsEnvironment>[],
       deviceId: readOptionalJsonString(json, 'deviceId'),
       hostId: readJsonString(json, 'hostId'),
       hostName: readJsonString(json, 'hostName'),
       pendingRequests: readJsonInt(json, 'pendingRequests'),
       protocolVersion: readJsonInt(json, 'protocolVersion'),
+      remoteTerminalEnabled: readOptionalJsonBool(json, 'remoteTerminalEnabled') ?? false,
       runtime: readJsonString(json, 'runtime'),
     );
   }
 
   final int activeRuns;
+  final bool apnsEnabled;
+  final List<RelayApnsEnvironment> apnsEnvironments;
   final DeviceId? deviceId;
   final HostId hostId;
   final String hostName;
   final int pendingRequests;
   final int protocolVersion;
+  final bool remoteTerminalEnabled;
   final String runtime;
 
   Map<String, Object?> toJson() => <String, Object?>{
         'activeRuns': activeRuns,
+        'apnsEnabled': apnsEnabled,
+        if (apnsEnvironments.isNotEmpty) 'apnsEnvironments': apnsEnvironments.map((item) => item.toJson()).toList(),
         if (deviceId != null) 'deviceId': deviceId,
         'hostId': hostId,
         'hostName': hostName,
         'pendingRequests': pendingRequests,
         'protocolVersion': protocolVersion,
+        'remoteTerminalEnabled': remoteTerminalEnabled,
         'runtime': runtime,
       };
 
@@ -1783,26 +1796,32 @@ final class HostStatusResult {
       identical(this, other) ||
       (other is HostStatusResult &&
           activeRuns == other.activeRuns &&
+          apnsEnabled == other.apnsEnabled &&
+          jsonDeepEquals(apnsEnvironments, other.apnsEnvironments) &&
           deviceId == other.deviceId &&
           hostId == other.hostId &&
           hostName == other.hostName &&
           pendingRequests == other.pendingRequests &&
           protocolVersion == other.protocolVersion &&
+          remoteTerminalEnabled == other.remoteTerminalEnabled &&
           runtime == other.runtime);
 
   @override
   int get hashCode => Object.hash(
         activeRuns.hashCode,
+        apnsEnabled.hashCode,
+        jsonDeepHash(apnsEnvironments),
         deviceId.hashCode,
         hostId.hashCode,
         hostName.hashCode,
         pendingRequests.hashCode,
         protocolVersion.hashCode,
+        remoteTerminalEnabled.hashCode,
         runtime.hashCode,
       );
 
   @override
-  String toString() => 'HostStatusResult(activeRuns: $activeRuns, deviceId: $deviceId, hostId: $hostId, hostName: $hostName, pendingRequests: $pendingRequests, protocolVersion: $protocolVersion, runtime: $runtime)';
+  String toString() => 'HostStatusResult(activeRuns: $activeRuns, apnsEnabled: $apnsEnabled, apnsEnvironments: $apnsEnvironments, deviceId: $deviceId, hostId: $hostId, hostName: $hostName, pendingRequests: $pendingRequests, protocolVersion: $protocolVersion, remoteTerminalEnabled: $remoteTerminalEnabled, runtime: $runtime)';
 }
 
 final class McpDeleteParams {
@@ -2813,6 +2832,162 @@ final class ProjectRemoveResult {
 
   @override
   String toString() => 'ProjectRemoveResult(removed: $removed)';
+}
+
+final class PushRegisterParams {
+  const PushRegisterParams({
+    this.bundleId,
+    required this.deviceToken,
+    required this.environment,
+    this.notifyApprovals,
+    this.notifyRunCompleted,
+    this.notifyRunFailed,
+  });
+
+  factory PushRegisterParams.fromJson(Map<String, Object?> json) {
+    return PushRegisterParams(
+      bundleId: readOptionalJsonString(json, 'bundleId'),
+      deviceToken: readJsonString(json, 'deviceToken'),
+      environment: RelayApnsEnvironment.fromJson(readJsonString(json, 'environment')),
+      notifyApprovals: readOptionalJsonBool(json, 'notifyApprovals'),
+      notifyRunCompleted: readOptionalJsonBool(json, 'notifyRunCompleted'),
+      notifyRunFailed: readOptionalJsonBool(json, 'notifyRunFailed'),
+    );
+  }
+
+  final String? bundleId;
+  final String deviceToken;
+  final RelayApnsEnvironment environment;
+  final bool? notifyApprovals;
+  final bool? notifyRunCompleted;
+  final bool? notifyRunFailed;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (bundleId != null) 'bundleId': bundleId,
+        'deviceToken': deviceToken,
+        'environment': environment.toJson(),
+        if (notifyApprovals != null) 'notifyApprovals': notifyApprovals,
+        if (notifyRunCompleted != null) 'notifyRunCompleted': notifyRunCompleted,
+        if (notifyRunFailed != null) 'notifyRunFailed': notifyRunFailed,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is PushRegisterParams &&
+          bundleId == other.bundleId &&
+          deviceToken == other.deviceToken &&
+          environment == other.environment &&
+          notifyApprovals == other.notifyApprovals &&
+          notifyRunCompleted == other.notifyRunCompleted &&
+          notifyRunFailed == other.notifyRunFailed);
+
+  @override
+  int get hashCode => Object.hash(
+        bundleId.hashCode,
+        deviceToken.hashCode,
+        environment.hashCode,
+        notifyApprovals.hashCode,
+        notifyRunCompleted.hashCode,
+        notifyRunFailed.hashCode,
+      );
+
+  @override
+  String toString() => 'PushRegisterParams(bundleId: $bundleId, deviceToken: $deviceToken, environment: $environment, notifyApprovals: $notifyApprovals, notifyRunCompleted: $notifyRunCompleted, notifyRunFailed: $notifyRunFailed)';
+}
+
+final class PushRegisterResult {
+  const PushRegisterResult({
+    required this.apnsEnabled,
+    this.environments = const <RelayApnsEnvironment>[],
+    required this.registered,
+  });
+
+  factory PushRegisterResult.fromJson(Map<String, Object?> json) {
+    return PushRegisterResult(
+      apnsEnabled: readJsonBool(json, 'apnsEnabled'),
+      environments: readOptionalJsonList<RelayApnsEnvironment>(json, 'environments', RelayApnsEnvironment.fromJson) ?? const <RelayApnsEnvironment>[],
+      registered: readJsonBool(json, 'registered'),
+    );
+  }
+
+  final bool apnsEnabled;
+  final List<RelayApnsEnvironment> environments;
+  final bool registered;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'apnsEnabled': apnsEnabled,
+        if (environments.isNotEmpty) 'environments': environments.map((item) => item.toJson()).toList(),
+        'registered': registered,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is PushRegisterResult &&
+          apnsEnabled == other.apnsEnabled &&
+          jsonDeepEquals(environments, other.environments) &&
+          registered == other.registered);
+
+  @override
+  int get hashCode => Object.hash(
+        apnsEnabled.hashCode,
+        jsonDeepHash(environments),
+        registered.hashCode,
+      );
+
+  @override
+  String toString() => 'PushRegisterResult(apnsEnabled: $apnsEnabled, environments: $environments, registered: $registered)';
+}
+
+final class PushUnregisterParams {
+  const PushUnregisterParams();
+
+  factory PushUnregisterParams.fromJson(Map<String, Object?> json) {
+    return const PushUnregisterParams();
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+      };
+
+  @override
+  bool operator ==(Object other) => identical(this, other) || other is PushUnregisterParams;
+
+  @override
+  int get hashCode => (PushUnregisterParams).hashCode;
+
+  @override
+  String toString() => 'PushUnregisterParams()';
+}
+
+final class PushUnregisterResult {
+  const PushUnregisterResult({
+    required this.unregistered,
+  });
+
+  factory PushUnregisterResult.fromJson(Map<String, Object?> json) {
+    return PushUnregisterResult(
+      unregistered: readJsonBool(json, 'unregistered'),
+    );
+  }
+
+  final bool unregistered;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'unregistered': unregistered,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is PushUnregisterResult &&
+          unregistered == other.unregistered);
+
+  @override
+  int get hashCode => unregistered.hashCode;
+
+  @override
+  String toString() => 'PushUnregisterResult(unregistered: $unregistered)';
 }
 
 final class RelayAcknowledgeParams {
@@ -3997,6 +4172,410 @@ final class SkillUpsertResult {
 
   @override
   String toString() => 'SkillUpsertResult(skill: $skill)';
+}
+
+final class TerminalCloseParams {
+  const TerminalCloseParams({
+    required this.sessionId,
+  });
+
+  factory TerminalCloseParams.fromJson(Map<String, Object?> json) {
+    return TerminalCloseParams(
+      sessionId: readJsonString(json, 'sessionId'),
+    );
+  }
+
+  final String sessionId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'sessionId': sessionId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is TerminalCloseParams &&
+          sessionId == other.sessionId);
+
+  @override
+  int get hashCode => sessionId.hashCode;
+
+  @override
+  String toString() => 'TerminalCloseParams(sessionId: $sessionId)';
+}
+
+final class TerminalCloseResult {
+  const TerminalCloseResult({
+    required this.closed,
+  });
+
+  factory TerminalCloseResult.fromJson(Map<String, Object?> json) {
+    return TerminalCloseResult(
+      closed: readJsonBool(json, 'closed'),
+    );
+  }
+
+  final bool closed;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'closed': closed,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is TerminalCloseResult &&
+          closed == other.closed);
+
+  @override
+  int get hashCode => closed.hashCode;
+
+  @override
+  String toString() => 'TerminalCloseResult(closed: $closed)';
+}
+
+final class TerminalExitNotification {
+  const TerminalExitNotification({
+    this.exitCode,
+    required this.sessionId,
+  });
+
+  factory TerminalExitNotification.fromJson(Map<String, Object?> json) {
+    return TerminalExitNotification(
+      exitCode: readOptionalJsonInt(json, 'exitCode'),
+      sessionId: readJsonString(json, 'sessionId'),
+    );
+  }
+
+  final int? exitCode;
+  final String sessionId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (exitCode != null) 'exitCode': exitCode,
+        'sessionId': sessionId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is TerminalExitNotification &&
+          exitCode == other.exitCode &&
+          sessionId == other.sessionId);
+
+  @override
+  int get hashCode => Object.hash(
+        exitCode.hashCode,
+        sessionId.hashCode,
+      );
+
+  @override
+  String toString() => 'TerminalExitNotification(exitCode: $exitCode, sessionId: $sessionId)';
+}
+
+final class TerminalOpenParams {
+  const TerminalOpenParams({
+    required this.cols,
+    required this.projectId,
+    required this.rows,
+    this.worktreeId,
+  });
+
+  factory TerminalOpenParams.fromJson(Map<String, Object?> json) {
+    return TerminalOpenParams(
+      cols: readJsonInt(json, 'cols'),
+      projectId: readJsonString(json, 'projectId'),
+      rows: readJsonInt(json, 'rows'),
+      worktreeId: readOptionalJsonString(json, 'worktreeId'),
+    );
+  }
+
+  final int cols;
+  final ProjectId projectId;
+  final int rows;
+  final WorktreeId? worktreeId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'cols': cols,
+        'projectId': projectId,
+        'rows': rows,
+        if (worktreeId != null) 'worktreeId': worktreeId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is TerminalOpenParams &&
+          cols == other.cols &&
+          projectId == other.projectId &&
+          rows == other.rows &&
+          worktreeId == other.worktreeId);
+
+  @override
+  int get hashCode => Object.hash(
+        cols.hashCode,
+        projectId.hashCode,
+        rows.hashCode,
+        worktreeId.hashCode,
+      );
+
+  @override
+  String toString() => 'TerminalOpenParams(cols: $cols, projectId: $projectId, rows: $rows, worktreeId: $worktreeId)';
+}
+
+final class TerminalOpenResult {
+  const TerminalOpenResult({
+    required this.cols,
+    required this.cwdLabel,
+    required this.projectId,
+    required this.rows,
+    required this.sessionId,
+    this.worktreeId,
+  });
+
+  factory TerminalOpenResult.fromJson(Map<String, Object?> json) {
+    return TerminalOpenResult(
+      cols: readJsonInt(json, 'cols'),
+      cwdLabel: readJsonString(json, 'cwdLabel'),
+      projectId: readJsonString(json, 'projectId'),
+      rows: readJsonInt(json, 'rows'),
+      sessionId: readJsonString(json, 'sessionId'),
+      worktreeId: readOptionalJsonString(json, 'worktreeId'),
+    );
+  }
+
+  final int cols;
+  final String cwdLabel;
+  final ProjectId projectId;
+  final int rows;
+  final String sessionId;
+  final WorktreeId? worktreeId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'cols': cols,
+        'cwdLabel': cwdLabel,
+        'projectId': projectId,
+        'rows': rows,
+        'sessionId': sessionId,
+        if (worktreeId != null) 'worktreeId': worktreeId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is TerminalOpenResult &&
+          cols == other.cols &&
+          cwdLabel == other.cwdLabel &&
+          projectId == other.projectId &&
+          rows == other.rows &&
+          sessionId == other.sessionId &&
+          worktreeId == other.worktreeId);
+
+  @override
+  int get hashCode => Object.hash(
+        cols.hashCode,
+        cwdLabel.hashCode,
+        projectId.hashCode,
+        rows.hashCode,
+        sessionId.hashCode,
+        worktreeId.hashCode,
+      );
+
+  @override
+  String toString() => 'TerminalOpenResult(cols: $cols, cwdLabel: $cwdLabel, projectId: $projectId, rows: $rows, sessionId: $sessionId, worktreeId: $worktreeId)';
+}
+
+final class TerminalOutputNotification {
+  const TerminalOutputNotification({
+    required this.data,
+    required this.seq,
+    required this.sessionId,
+  });
+
+  factory TerminalOutputNotification.fromJson(Map<String, Object?> json) {
+    return TerminalOutputNotification(
+      data: readJsonString(json, 'data'),
+      seq: readJsonInt(json, 'seq'),
+      sessionId: readJsonString(json, 'sessionId'),
+    );
+  }
+
+  final String data;
+  final int seq;
+  final String sessionId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'data': data,
+        'seq': seq,
+        'sessionId': sessionId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is TerminalOutputNotification &&
+          data == other.data &&
+          seq == other.seq &&
+          sessionId == other.sessionId);
+
+  @override
+  int get hashCode => Object.hash(
+        data.hashCode,
+        seq.hashCode,
+        sessionId.hashCode,
+      );
+
+  @override
+  String toString() => 'TerminalOutputNotification(data: $data, seq: $seq, sessionId: $sessionId)';
+}
+
+final class TerminalResizeParams {
+  const TerminalResizeParams({
+    required this.cols,
+    required this.rows,
+    required this.sessionId,
+  });
+
+  factory TerminalResizeParams.fromJson(Map<String, Object?> json) {
+    return TerminalResizeParams(
+      cols: readJsonInt(json, 'cols'),
+      rows: readJsonInt(json, 'rows'),
+      sessionId: readJsonString(json, 'sessionId'),
+    );
+  }
+
+  final int cols;
+  final int rows;
+  final String sessionId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'cols': cols,
+        'rows': rows,
+        'sessionId': sessionId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is TerminalResizeParams &&
+          cols == other.cols &&
+          rows == other.rows &&
+          sessionId == other.sessionId);
+
+  @override
+  int get hashCode => Object.hash(
+        cols.hashCode,
+        rows.hashCode,
+        sessionId.hashCode,
+      );
+
+  @override
+  String toString() => 'TerminalResizeParams(cols: $cols, rows: $rows, sessionId: $sessionId)';
+}
+
+final class TerminalResizeResult {
+  const TerminalResizeResult({
+    required this.cols,
+    required this.rows,
+  });
+
+  factory TerminalResizeResult.fromJson(Map<String, Object?> json) {
+    return TerminalResizeResult(
+      cols: readJsonInt(json, 'cols'),
+      rows: readJsonInt(json, 'rows'),
+    );
+  }
+
+  final int cols;
+  final int rows;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'cols': cols,
+        'rows': rows,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is TerminalResizeResult &&
+          cols == other.cols &&
+          rows == other.rows);
+
+  @override
+  int get hashCode => Object.hash(
+        cols.hashCode,
+        rows.hashCode,
+      );
+
+  @override
+  String toString() => 'TerminalResizeResult(cols: $cols, rows: $rows)';
+}
+
+final class TerminalWriteParams {
+  const TerminalWriteParams({
+    required this.data,
+    required this.sessionId,
+  });
+
+  factory TerminalWriteParams.fromJson(Map<String, Object?> json) {
+    return TerminalWriteParams(
+      data: readJsonString(json, 'data'),
+      sessionId: readJsonString(json, 'sessionId'),
+    );
+  }
+
+  final String data;
+  final String sessionId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'data': data,
+        'sessionId': sessionId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is TerminalWriteParams &&
+          data == other.data &&
+          sessionId == other.sessionId);
+
+  @override
+  int get hashCode => Object.hash(
+        data.hashCode,
+        sessionId.hashCode,
+      );
+
+  @override
+  String toString() => 'TerminalWriteParams(data: $data, sessionId: $sessionId)';
+}
+
+final class TerminalWriteResult {
+  const TerminalWriteResult({
+    required this.accepted,
+  });
+
+  factory TerminalWriteResult.fromJson(Map<String, Object?> json) {
+    return TerminalWriteResult(
+      accepted: readJsonBool(json, 'accepted'),
+    );
+  }
+
+  final bool accepted;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'accepted': accepted,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is TerminalWriteResult &&
+          accepted == other.accepted);
+
+  @override
+  int get hashCode => accepted.hashCode;
+
+  @override
+  String toString() => 'TerminalWriteResult(accepted: $accepted)';
 }
 
 final class ThreadChangedParams {

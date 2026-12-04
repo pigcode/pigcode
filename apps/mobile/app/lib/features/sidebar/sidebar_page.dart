@@ -5,9 +5,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
 import '../../app/theme.dart';
+import '../../core/agent_accent_badge.dart';
 import '../../core/formatters.dart';
 import '../../state/providers.dart';
 import '../pairing/host_detail_page.dart';
+import '../terminal/terminal_page.dart';
 import '../thread/thread_page.dart';
 import 'new_thread_sheet.dart';
 
@@ -170,7 +172,30 @@ class SidebarPage extends ConsumerWidget {
               },
               icon: Icon(Icons.sync_rounded, size: 20, color: c.textSecondary),
             ),
-          if (canCreateThread)
+          if (canCreateThread) ...<Widget>[
+            IconButton(
+              key: const ValueKey<String>('sidebar-terminal-button'),
+              tooltip: '远程终端',
+              visualDensity: VisualDensity.compact,
+              onPressed: () {
+                final targetProjectId =
+                    sidebar.selectedProjectId ??
+                    sidebar.activeProjects.first.id;
+                unawaited(
+                  Navigator.of(context).push<void>(
+                    MaterialPageRoute<void>(
+                      builder: (_) =>
+                          TerminalPage(initialProjectId: targetProjectId),
+                    ),
+                  ),
+                );
+              },
+              icon: Icon(
+                Icons.terminal_rounded,
+                size: 19,
+                color: c.textSecondary,
+              ),
+            ),
             IconButton(
               key: const ValueKey<String>('sidebar-new-thread-fab'),
               tooltip: '新建会话',
@@ -178,6 +203,7 @@ class SidebarPage extends ConsumerWidget {
               onPressed: () => _openNewThreadSheet(context, ref),
               icon: Icon(Icons.edit_square, size: 19, color: c.textPrimary),
             ),
+          ],
           const SizedBox(width: 6),
         ],
       ),
@@ -433,6 +459,7 @@ class SidebarPage extends ConsumerWidget {
             for (final group in groups)
               _ProjectSection(
                 group: group,
+                sidebar: sidebar,
                 approval: approval,
                 now: now,
                 onOpenThread: (thread) => _openThread(context, thread),
@@ -630,6 +657,7 @@ class _QuietFilterPill extends StatelessWidget {
 class _ProjectSection extends StatelessWidget {
   const _ProjectSection({
     required this.group,
+    required this.sidebar,
     required this.approval,
     required this.now,
     required this.onOpenThread,
@@ -638,6 +666,7 @@ class _ProjectSection extends StatelessWidget {
   });
 
   final ProjectThreadGroup group;
+  final SidebarState sidebar;
   final ApprovalState approval;
   final DateTime now;
   final void Function(ThreadSummary thread) onOpenThread;
@@ -673,6 +702,19 @@ class _ProjectSection extends StatelessWidget {
             if (i > 0) const PigcodeHairline(indent: 34, endIndent: 16),
             _ThreadRow(
               thread: group.threads[i],
+              instance: sidebar.findAgentInstance(
+                group.threads[i].defaultInstanceId,
+              ),
+              showInstanceBadge:
+                  sidebar.hasMultipleAgentInstances ||
+                  parseHexAccentColor(
+                        sidebar
+                            .findAgentInstance(
+                              group.threads[i].defaultInstanceId,
+                            )
+                            ?.accentColor,
+                      ) !=
+                      null,
               pendingCount: approval
                   .pendingForThread(group.threads[i].id)
                   .length,
@@ -690,6 +732,8 @@ class _ProjectSection extends StatelessWidget {
 class _ThreadRow extends StatelessWidget {
   const _ThreadRow({
     required this.thread,
+    required this.instance,
+    required this.showInstanceBadge,
     required this.pendingCount,
     required this.now,
     required this.onTap,
@@ -698,6 +742,8 @@ class _ThreadRow extends StatelessWidget {
   });
 
   final ThreadSummary thread;
+  final AgentInstanceOption? instance;
+  final bool showInstanceBadge;
   final int pendingCount;
   final DateTime now;
   final VoidCallback onTap;
@@ -715,7 +761,10 @@ class _ThreadRow extends StatelessWidget {
         : threadStatusColor(thread.status, scheme);
     final dotHollow = !hasPending && threadStatusDotHollow(thread.status);
     final timeLabel = formatRelativeTimestamp(thread.updatedAt, now: now);
-    final agentLabel = formatAgentDisplayName(thread.defaultAgentId);
+    final agentLabel = resolveInstanceDisplayLabel(
+      instance: instance,
+      fallbackAgentId: thread.defaultAgentId,
+    );
 
     final secondaryParts = <String>[
       if (thread.status != ThreadStatus.idle) threadStatusLabel(thread.status),
@@ -857,6 +906,18 @@ class _ThreadRow extends StatelessWidget {
                     const SizedBox(height: 3),
                     Row(
                       children: <Widget>[
+                        if (showInstanceBadge && instance != null) ...<Widget>[
+                          AgentAccentBadge.fromInstance(
+                            instance!,
+                            key: ValueKey<String>(
+                              'thread-instance-badge-${thread.id}',
+                            ),
+                            size: 16,
+                            dotSize: 5.5,
+                            ringColor: c.canvas,
+                          ),
+                          const SizedBox(width: 6),
+                        ],
                         Expanded(
                           child: Text(
                             secondaryParts.join(' · '),

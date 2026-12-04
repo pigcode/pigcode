@@ -9,6 +9,7 @@ import 'package:pigcode_transport/pigcode_transport.dart';
 import '../../app/theme.dart';
 import '../../core/formatters.dart';
 import '../../state/thread.dart';
+import 'attachment_widgets.dart';
 import 'timeline_turns.dart';
 
 export 'timeline_turns.dart';
@@ -59,6 +60,8 @@ class TimelineTurnTile extends StatefulWidget {
     this.nowProvider,
     this.forceExpandWork = false,
     this.forceExpandSummaryGroups = false,
+    this.attachmentCache = const <AttachmentId, CachedAttachmentEntry>{},
+    this.onLoadAttachment,
   });
 
   final TimelineTurn turn;
@@ -69,6 +72,12 @@ class TimelineTurnTile extends StatefulWidget {
 
   /// Optional inspection flag to expand Layer-2 `SummaryGroup`s initially.
   final bool forceExpandSummaryGroups;
+
+  /// Cached image attachment bytes/status from `ThreadNotifier`.
+  final Map<AttachmentId, CachedAttachmentEntry> attachmentCache;
+
+  /// Callback to lazily fetch an uncached attachment via `attachment.read`.
+  final void Function(AttachmentId id, {bool forceRetry})? onLoadAttachment;
 
   @override
   State<TimelineTurnTile> createState() => _TimelineTurnTileState();
@@ -134,8 +143,17 @@ class _TimelineTurnTileState extends State<TimelineTurnTile> {
       children.add(child);
     }
 
-    if (turn.userText != null && turn.userText!.isNotEmpty) {
-      addBlock(_UserMessageBubble(text: turn.userText!), topGap: 0);
+    if ((turn.userText != null && turn.userText!.isNotEmpty) ||
+        turn.userAttachments.isNotEmpty) {
+      addBlock(
+        _UserMessageBubble(
+          text: turn.userText,
+          attachments: turn.userAttachments,
+          attachmentCache: widget.attachmentCache,
+          onLoadAttachment: widget.onLoadAttachment,
+        ),
+        topGap: 0,
+      );
     }
 
     if (turn.showWorkHeader) {
@@ -1100,13 +1118,23 @@ class _StreamingAnswerView extends StatelessWidget {
 }
 
 class _UserMessageBubble extends StatelessWidget {
-  const _UserMessageBubble({required this.text});
+  const _UserMessageBubble({
+    this.text,
+    this.attachments = const <ImageAttachmentRef>[],
+    this.attachmentCache = const <AttachmentId, CachedAttachmentEntry>{},
+    this.onLoadAttachment,
+  });
 
-  final String text;
+  final String? text;
+  final List<ImageAttachmentRef> attachments;
+  final Map<AttachmentId, CachedAttachmentEntry> attachmentCache;
+  final void Function(AttachmentId id, {bool forceRetry})? onLoadAttachment;
 
   @override
   Widget build(BuildContext context) {
     final c = PigcodeColors.of(context);
+    final hasText = text != null && text!.isNotEmpty;
+    final hasAttachments = attachments.isNotEmpty;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -1116,19 +1144,46 @@ class _UserMessageBubble extends StatelessWidget {
           child: ConstrainedBox(
             constraints: BoxConstraints(maxWidth: maxWidth),
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 10),
+              padding: hasText
+                  ? const EdgeInsets.symmetric(horizontal: 15, vertical: 10)
+                  : const EdgeInsets.all(8),
               decoration: BoxDecoration(
                 color: c.field,
                 borderRadius: BorderRadius.circular(18),
               ),
-              child: Text(
-                text,
-                style: TextStyle(
-                  fontSize: 15,
-                  height: 22 / 15,
-                  fontWeight: FontWeight.w400,
-                  color: c.textPrimary,
-                ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  if (hasAttachments)
+                    SelectionContainer.disabled(
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        alignment: WrapAlignment.end,
+                        children: <Widget>[
+                          for (final ref in attachments)
+                            UserAttachmentThumbnail(
+                              attachment: ref,
+                              cacheEntry: attachmentCache[ref.id],
+                              single: attachments.length == 1,
+                              onLoad: onLoadAttachment,
+                            ),
+                        ],
+                      ),
+                    ),
+                  if (hasAttachments && hasText) const SizedBox(height: 8),
+                  if (hasText)
+                    Text(
+                      text!,
+                      style: TextStyle(
+                        fontSize: 15,
+                        height: 22 / 15,
+                        fontWeight: FontWeight.w400,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                ],
               ),
             ),
           ),

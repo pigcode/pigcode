@@ -72,25 +72,44 @@ void main() {
       },
     );
 
-    test('enforces Mobile (263,168 B) vs Desktop (16 MiB) role limits', () {
-      final mobileMax = Uint8List.fromList(
-        List<int>.filled(ProtocolConstants.mobileMaxMessageBytes, 0x6d),
+    test('enforces Mobile (16 MiB) and Desktop (16 MiB) role limits', () {
+      expect(
+        ProtocolConstants.mobileMaxMessageBytes,
+        equals(16 * 1024 * 1024),
       );
-      final mobileFrames = encodeFramesForRole(mobileMax, DeviceRole.mobile);
-      expect(mobileFrames, hasLength(5));
+      expect(
+        ProtocolConstants.desktopMaxMessageBytes,
+        equals(16 * 1024 * 1024),
+      );
+
+      // Roundtrip a ~7 MiB Mobile payload (large enough for a 5 MiB base64 image upload).
+      final mobileLarge = Uint8List.fromList(
+        List<int>.filled(7 * 1024 * 1024, 0x6d),
+      );
+      final mobileFrames = encodeFramesForRole(mobileLarge, DeviceRole.mobile);
+      expect(mobileFrames.length, greaterThan(100));
 
       final mobileRx = FrameReassembler.forRole(DeviceRole.mobile);
       Uint8List? out;
       for (final frame in mobileFrames) {
         out = mobileRx.pushFrame(frame);
       }
-      expect(out, equals(mobileMax));
+      expect(out, equals(mobileLarge));
 
-      final mobileOver = Uint8List.fromList(
-        List<int>.filled(ProtocolConstants.mobileMaxMessageBytes + 1, 0x6d),
+      // Payloads exceeding 16 MiB must be rejected on encode for both roles.
+      final overLimit = Uint8List(ProtocolConstants.mobileMaxMessageBytes + 1);
+      expect(
+        () => encodeFramesForRole(overLimit, DeviceRole.mobile),
+        throwsA(
+          isA<FramingException>().having(
+            (e) => e.code,
+            'code',
+            FramingErrorCode.messageTooLarge,
+          ),
+        ),
       );
       expect(
-        () => encodeFramesForRole(mobileOver, DeviceRole.mobile),
+        () => encodeFramesForRole(overLimit, DeviceRole.desktop),
         throwsA(
           isA<FramingException>().having(
             (e) => e.code,
@@ -100,10 +119,19 @@ void main() {
         ),
       );
 
-      // Desktop accepts > 257 KiB, but Mobile reassembler must reject it.
-      final desktopFrames = encodeFramesForRole(mobileOver, DeviceRole.desktop);
+      // Forged first fragment claiming > 16 MiB total_length must be rejected immediately.
+      final forgedOver = Uint8List(10)
+        ..[0] = fragmentMarker
+        ..[9] = 0x7b;
+      ByteData.sublistView(forgedOver, 0, 9)
+        ..setUint32(
+          1,
+          ProtocolConstants.mobileMaxMessageBytes + 1,
+          Endian.big,
+        )
+        ..setUint32(5, 0, Endian.big);
       expect(
-        () => mobileRx.pushFrame(desktopFrames[0]),
+        () => mobileRx.pushFrame(forgedOver),
         throwsA(
           isA<FramingException>().having(
             (e) => e.code,
@@ -113,26 +141,26 @@ void main() {
         ),
       );
 
-      final desktopRx = FrameReassembler.forRole(DeviceRole.desktop);
-      Uint8List? desktopOut;
-      for (final frame in desktopFrames) {
-        desktopOut = desktopRx.pushFrame(frame);
-      }
-      expect(desktopOut, equals(mobileOver));
-
+      // Custom smaller limit reassembler rejects frames above its configured ceiling.
+      final strictRx = FrameReassembler(maxMessageBytes: 128 * 1024);
+      final medium = Uint8List.fromList(List<int>.filled(200 * 1024, 0x64));
+      final mediumFrames = encodeFramesForRole(medium, DeviceRole.desktop);
       expect(
-        () => encodeFrames(
-          Uint8List(ProtocolConstants.desktopMaxMessageBytes + 1),
-          maxMessageBytes: ProtocolConstants.desktopMaxMessageBytes,
-        ),
+        () => strictRx.pushFrame(mediumFrames[0]),
         throwsA(
           isA<FramingException>().having(
             (e) => e.code,
             'code',
-            FramingErrorCode.messageTooLarge,
+            FramingErrorCode.invalidTotalLength,
           ),
         ),
       );
+      final desktopRx = FrameReassembler.forRole(DeviceRole.desktop);
+      Uint8List? desktopOut;
+      for (final frame in mediumFrames) {
+        desktopOut = desktopRx.pushFrame(frame);
+      }
+      expect(desktopOut, equals(medium));
     });
 
     test(

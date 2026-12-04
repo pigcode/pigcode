@@ -13,15 +13,16 @@ use pigcode_protocol::domain::HostId;
 use pigcode_protocol::noise::is_valid_hex_id;
 use pigcode_protocol::pairing::TransportChannel;
 use pigcode_protocol::relay::{
-    RELAY_CAPABILITY_STATUS, RELAY_FIRST_FRAME_TIMEOUT_SECS, RELAY_HEARTBEAT_SECONDS,
-    RELAY_MAX_CONTROL_FRAME_BYTES, RELAY_MAX_HOST_BINARY_FRAME_BYTES, RELAY_PROTOCOL_VERSION,
-    RelayControlFrame, RelayExtensions, RelayFrameError, RelayHostLifecycleState, RelayProbeStatus,
-    RelayResultStatus, RelayUrlError, decode_host_binary_frame, encode_host_binary_frame,
-    normalize_relay_url, parse_control_frame,
+    RELAY_CAPABILITY_APNS, RELAY_CAPABILITY_STATUS, RELAY_FIRST_FRAME_TIMEOUT_SECS,
+    RELAY_HEARTBEAT_SECONDS, RELAY_MAX_CONTROL_FRAME_BYTES, RELAY_MAX_HOST_BINARY_FRAME_BYTES,
+    RELAY_PROTOCOL_VERSION, RelayApnsEnvironment, RelayControlFrame, RelayExtensions,
+    RelayFrameError, RelayHostLifecycleState, RelayProbeStatus, RelayResultStatus, RelayUrlError,
+    decode_host_binary_frame, encode_host_binary_frame, normalize_relay_url, parse_control_frame,
 };
 use rand::Rng;
 use rand::rngs::OsRng;
 use rustls::ClientConfig;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::net::TcpStream;
@@ -261,14 +262,17 @@ impl fmt::Debug for RelayClientConfig {
 
 impl RelayClientConfig {
     /// Creates a [`RelayClientConfig`] with RFC 01 §4.2 production defaults
-    /// (`capabilities: ["status"]`, 25s ping / 50s timeout, 1s..30s jittered backoff).
+    /// (`capabilities: ["status", "apns"]`, 25s ping / 50s timeout, 1s..30s jittered backoff).
     #[must_use]
     pub fn new(relay_url: impl Into<String>, token: Zeroizing<String>, host_id: HostId) -> Self {
         Self {
             relay_url: relay_url.into(),
             token,
             host_id,
-            capabilities: vec![RELAY_CAPABILITY_STATUS.to_owned()],
+            capabilities: vec![
+                RELAY_CAPABILITY_STATUS.to_owned(),
+                RELAY_CAPABILITY_APNS.to_owned(),
+            ],
             connect_options: RelayConnectOptions::default(),
             default_heartbeat_interval: Duration::from_secs(u64::from(RELAY_HEARTBEAT_SECONDS)),
             heartbeat_interval_override: None,
@@ -280,6 +284,49 @@ impl RelayClientConfig {
     }
 }
 
+/// Canonical APNs push event categories defined in the Relay <-> Host wire contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApnsPushEvent {
+    ApprovalRequired,
+    QuestionRequired,
+    RunCompleted,
+    RunFailed,
+}
+
+/// Target APNs recipient metadata carried inside `relay.push.target`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApnsPushTarget {
+    pub device_token: String,
+    pub environment: RelayApnsEnvironment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+}
+
+/// Privacy-preserving APNs notification payload carried inside `relay.push.notification`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApnsPushNotification {
+    pub event: ApnsPushEvent,
+    pub title: String,
+    pub body: String,
+    pub host_id: String,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Outbound `relay.push` envelope dispatched by [`RelayClient::send_push`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApnsPushRequest {
+    pub request_id: String,
+    pub target: ApnsPushTarget,
+    pub notification: ApnsPushNotification,
+}
+
 /// Metadata negotiated on successful `relay.host` registration (`relay.result { status: "ok" }`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayRegistrationInfo {
@@ -287,7 +334,7 @@ pub struct RelayRegistrationInfo {
     pub version: u32,
     pub heartbeat_seconds: u32,
     pub capabilities: Vec<String>,
-    /// Preserved extension negotiation payload (e.g. `extensions.apns`; unused in M1).
+    /// Negotiated extension metadata (e.g. `extensions.apns`).
     pub extensions: Option<RelayExtensions>,
 }
 
@@ -303,6 +350,7 @@ pub enum RelayConnectionState {
 
 enum RelayClientCommand {
     SendHostState(RelayHostLifecycleState),
+    SendPush(Box<ApnsPushRequest>),
     Shutdown(Option<RelayHostLifecycleState>),
 }
 
@@ -382,6 +430,14 @@ impl RelayClient {
     ) -> Result<(), RelayClientError> {
         self.cmd_tx
             .send(RelayClientCommand::SendHostState(state))
+            .await
+            .map_err(|_| RelayClientError::ConnectorStopped)
+    }
+
+    /// Sends an APNs `relay.push` delivery request to the Relay.
+    pub async fn send_push(&self, request: ApnsPushRequest) -> Result<(), RelayClientError> {
+        self.cmd_tx
+            .send(RelayClientCommand::SendPush(Box::new(request)))
             .await
             .map_err(|_| RelayClientError::ConnectorStopped)
     }
@@ -557,7 +613,8 @@ async fn run_relay_loop(
                                     let _prev = state_tx.send_replace(RelayConnectionState::Stopped);
                                     return;
                                 }
-                                Some(RelayClientCommand::SendHostState(_)) => {
+                                Some(RelayClientCommand::SendHostState(_))
+                                | Some(RelayClientCommand::SendPush(_)) => {
                                     // Not currently connected; ignore while waiting to reconnect.
                                 }
                             }
@@ -602,18 +659,25 @@ async fn run_single_relay_connection(
     cmd_rx: &mut mpsc::Receiver<RelayClientCommand>,
     parent_shutdown: &mut watch::Receiver<bool>,
 ) -> AttemptOutcome {
-    let dial_result = tokio::select! {
-        biased;
-        () = wait_watch_true(parent_shutdown) => return AttemptOutcome::Shutdown,
-        cmd = cmd_rx.recv() => {
-            match cmd {
-                Some(RelayClientCommand::Shutdown(_)) | None => return AttemptOutcome::Shutdown,
-                Some(RelayClientCommand::SendHostState(_)) => {
-                    return AttemptOutcome::Transient { was_connected: false };
+    let dial_fut = dial_relay_ws(normalized_url, &config.connect_options);
+    tokio::pin!(dial_fut);
+    let dial_result = loop {
+        tokio::select! {
+            biased;
+            () = wait_watch_true(parent_shutdown) => return AttemptOutcome::Shutdown,
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(RelayClientCommand::Shutdown(_)) | None => return AttemptOutcome::Shutdown,
+                    Some(RelayClientCommand::SendHostState(_)) => {
+                        return AttemptOutcome::Transient { was_connected: false };
+                    }
+                    Some(RelayClientCommand::SendPush(_)) => {
+                        debug!("dropping APNs push while relay connection is dialing");
+                    }
                 }
             }
+            res = &mut dial_fut => break res,
         }
-        res = dial_relay_ws(normalized_url, &config.connect_options) => res,
     };
 
     let (_, mut ws) = match dial_result {
@@ -653,22 +717,31 @@ async fn run_single_relay_connection(
     }
 
     // Await `relay.result` (interruptible on shutdown).
-    let reg_result = tokio::select! {
-        biased;
-        () = wait_watch_true(parent_shutdown) => return AttemptOutcome::Shutdown,
-        cmd = cmd_rx.recv() => {
-            match cmd {
-                Some(RelayClientCommand::Shutdown(_)) | None => return AttemptOutcome::Shutdown,
-                Some(RelayClientCommand::SendHostState(_)) => {
-                    return AttemptOutcome::Transient { was_connected: false };
-                }
-            }
-        }
-        res = read_host_registration_result(
+    let reg_result = {
+        let reg_fut = read_host_registration_result(
             &mut ws,
             normalized_url,
             config.connect_options.handshake_timeout,
-        ) => res,
+        );
+        tokio::pin!(reg_fut);
+        loop {
+            tokio::select! {
+                biased;
+                () = wait_watch_true(parent_shutdown) => return AttemptOutcome::Shutdown,
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(RelayClientCommand::Shutdown(_)) | None => return AttemptOutcome::Shutdown,
+                        Some(RelayClientCommand::SendHostState(_)) => {
+                            return AttemptOutcome::Transient { was_connected: false };
+                        }
+                        Some(RelayClientCommand::SendPush(_)) => {
+                            debug!("dropping APNs push while relay host registration is pending");
+                        }
+                    }
+                }
+                res = &mut reg_fut => break res,
+            }
+        }
     };
     let reg_info = match reg_result {
         Ok(info) => info,
@@ -787,6 +860,44 @@ async fn run_single_relay_connection(
                             break;
                         }
                         sessions.clear();
+                    }
+                    Some(RelayClientCommand::SendPush(push_req)) => {
+                        let target_val = serde_json::to_value(&push_req.target);
+                        let notif_val = serde_json::to_value(&push_req.notification);
+                        match (target_val, notif_val) {
+                            (Ok(target), Ok(notification)) => {
+                                let frame = RelayControlFrame::Push {
+                                    request_id: Some(push_req.request_id),
+                                    public_key: None,
+                                    proof: None,
+                                    target: Some(target),
+                                    notification: Some(notification),
+                                };
+                                match serde_json::to_string(&frame) {
+                                    Ok(json) if json.len() <= RELAY_MAX_CONTROL_FRAME_BYTES => {
+                                        if ws_write_tx.try_send(WsWriteCmd::Text(json)).is_err() {
+                                            warn!(
+                                                url = %normalized_url,
+                                                "dropping relay.push: outbound queue full or closed"
+                                            );
+                                        }
+                                    }
+                                    Ok(json) => {
+                                        warn!(
+                                            len = json.len(),
+                                            max = RELAY_MAX_CONTROL_FRAME_BYTES,
+                                            "dropping oversized relay.push control frame"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "failed serializing relay.push frame");
+                                    }
+                                }
+                            }
+                            (Err(err), _) | (_, Err(err)) => {
+                                warn!(error = %err, "failed encoding relay.push payload");
+                            }
+                        }
                     }
                     Some(RelayClientCommand::Shutdown(departure_state)) => {
                         requested_shutdown = true;
@@ -948,11 +1059,57 @@ async fn run_single_relay_connection(
                                     break;
                                 }
                             }
-                            Ok(ParsedRelayText::Known(
-                                RelayControlFrame::PushResult { .. }
-                                | RelayControlFrame::PushInvalid { .. },
-                            )) => {
-                                debug!("ignoring reserved APNs relay control frame in M1");
+                            Ok(ParsedRelayText::Known(RelayControlFrame::PushResult {
+                                request_id,
+                                status,
+                                message,
+                            })) => {
+                                debug!(
+                                    url = %normalized_url,
+                                    request_id = ?request_id,
+                                    status = ?status,
+                                    message = ?message,
+                                    "received relay.pushResult"
+                                );
+                            }
+                            Ok(ParsedRelayText::Known(RelayControlFrame::PushInvalid {
+                                device_token,
+                                reason,
+                            })) => {
+                                if let Some(token) =
+                                    device_token.filter(|t| !t.trim().is_empty())
+                                {
+                                    let store = Arc::clone(&session_ctx.device_store);
+                                    let reason_copy = reason.clone();
+                                    tokio::spawn(async move {
+                                        match tokio::task::spawn_blocking(move || {
+                                            store.prune_apns_device_token(&token)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(pruned)) => {
+                                                info!(
+                                                    pruned,
+                                                    reason = ?reason_copy,
+                                                    "pruned invalid APNs device token reported by relay"
+                                                );
+                                            }
+                                            Ok(Err(err)) => {
+                                                warn!(
+                                                    error = %err,
+                                                    reason = ?reason_copy,
+                                                    "failed pruning invalid APNs device token"
+                                                );
+                                            }
+                                            Err(err) => {
+                                                warn!(
+                                                    error = %err,
+                                                    "spawn_blocking failed while pruning APNs token"
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
                             }
                             Ok(ParsedRelayText::UnknownExtension(frame_type)) => {
                                 debug!(frame_type, "ignoring forward-compatible unknown relay frame");

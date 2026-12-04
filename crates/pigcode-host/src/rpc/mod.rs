@@ -34,7 +34,7 @@ use crate::capabilities::{
 };
 use crate::crypto::AgentSecretStore;
 use crate::rpc::desktop::management::{
-    KEY_AGENT_INSTANCES, KEY_DISMISSED_PRESETS, StoredAgentInstanceConfig,
+    KEY_AGENT_INSTANCES, KEY_DISMISSED_PRESETS, StoredAgentInstanceConfig, extract_preset_id,
     filter_default_model_placeholder, is_builtin_default_claude_id, is_legacy_bare_acp_placeholder,
     normalize_legacy_preset_display_name, registry_matches_preset, stored_record_from_preset,
 };
@@ -218,6 +218,11 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
             }
         };
 
+        let preset_id = extract_preset_id(&entry.extra).or_else(|| {
+            find_acp_preset(&entry.instance_id)
+                .filter(|p| p.id == entry.instance_id)
+                .map(|p| p.id)
+        });
         let launch_config = AgentLaunchConfig {
             instance_id: Some(entry.instance_id.clone()),
             binary_path: entry.binary_path,
@@ -240,6 +245,8 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
             agent_id: entry.agent_id,
             display_name: entry.display_name,
             default_model_id: filter_default_model_placeholder(entry.default_model_id),
+            accent_color: entry.accent_color,
+            preset_id,
             launch_config,
         });
     }
@@ -272,6 +279,8 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
                 agent_id: CLAUDE_ADAPTER_ID.to_owned(),
                 display_name: None,
                 default_model_id: None,
+                accent_color: None,
+                preset_id: None,
                 launch_config: AgentLaunchConfig {
                     instance_id: Some(CLAUDE_ADAPTER_ID.to_owned()),
                     binary_path: None,
@@ -343,6 +352,8 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
             agent_id: transient.agent_id,
             display_name: transient.display_name,
             default_model_id: None,
+            accent_color: transient.accent_color,
+            preset_id: Some(preset.id.clone()),
             launch_config: AgentLaunchConfig {
                 instance_id: Some(transient.instance_id),
                 binary_path: transient.binary_path,

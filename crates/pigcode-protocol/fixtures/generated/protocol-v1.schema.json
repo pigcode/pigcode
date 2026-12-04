@@ -2497,6 +2497,16 @@
           "minimum": 0,
           "type": "integer"
         },
+        "apnsEnabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "apnsEnvironments": {
+          "items": {
+            "$ref": "#/$defs/RelayApnsEnvironment"
+          },
+          "type": "array"
+        },
         "deviceId": {
           "anyOf": [
             {
@@ -2522,6 +2532,10 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "remoteTerminalEnabled": {
+          "default": false,
+          "type": "boolean"
         },
         "runtime": {
           "type": "string"
@@ -3804,6 +3818,80 @@
         "createdAt",
         "id",
         "name"
+      ],
+      "type": "object"
+    },
+    "PushRegisterParams": {
+      "properties": {
+        "bundleId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deviceToken": {
+          "type": "string"
+        },
+        "environment": {
+          "$ref": "#/$defs/RelayApnsEnvironment"
+        },
+        "notifyApprovals": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "notifyRunCompleted": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "notifyRunFailed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "deviceToken",
+        "environment"
+      ],
+      "type": "object"
+    },
+    "PushRegisterResult": {
+      "properties": {
+        "apnsEnabled": {
+          "type": "boolean"
+        },
+        "environments": {
+          "items": {
+            "$ref": "#/$defs/RelayApnsEnvironment"
+          },
+          "type": "array"
+        },
+        "registered": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "apnsEnabled",
+        "registered"
+      ],
+      "type": "object"
+    },
+    "PushUnregisterParams": {
+      "type": "object"
+    },
+    "PushUnregisterResult": {
+      "properties": {
+        "unregistered": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "unregistered"
       ],
       "type": "object"
     },
@@ -5415,6 +5503,217 @@
       },
       "required": [
         "skill"
+      ],
+      "type": "object"
+    },
+    "TerminalCloseParams": {
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "TerminalCloseResult": {
+      "properties": {
+        "closed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "closed"
+      ],
+      "type": "object"
+    },
+    "TerminalExitNotification": {
+      "properties": {
+        "exitCode": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "TerminalOpenParams": {
+      "properties": {
+        "cols": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "rows": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "worktreeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorktreeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "cols",
+        "projectId",
+        "rows"
+      ],
+      "type": "object"
+    },
+    "TerminalOpenResult": {
+      "properties": {
+        "cols": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cwdLabel": {
+          "type": "string"
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "rows": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "worktreeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorktreeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "cols",
+        "cwdLabel",
+        "projectId",
+        "rows",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "TerminalOutputNotification": {
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "data",
+        "seq",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "TerminalResizeParams": {
+      "properties": {
+        "cols": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rows": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cols",
+        "rows",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "TerminalResizeResult": {
+      "properties": {
+        "cols": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rows": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cols",
+        "rows"
+      ],
+      "type": "object"
+    },
+    "TerminalWriteParams": {
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "data",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "TerminalWriteResult": {
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "accepted"
       ],
       "type": "object"
     },
@@ -7098,6 +7397,18 @@
     "projectSummary": {
       "$ref": "#/$defs/ProjectSummary"
     },
+    "pushRegisterParams": {
+      "$ref": "#/$defs/PushRegisterParams"
+    },
+    "pushRegisterResult": {
+      "$ref": "#/$defs/PushRegisterResult"
+    },
+    "pushUnregisterParams": {
+      "$ref": "#/$defs/PushUnregisterParams"
+    },
+    "pushUnregisterResult": {
+      "$ref": "#/$defs/PushUnregisterResult"
+    },
     "questionAnswer": {
       "$ref": "#/$defs/QuestionAnswer"
     },
@@ -7274,6 +7585,36 @@
     },
     "skillUpsertResult": {
       "$ref": "#/$defs/SkillUpsertResult"
+    },
+    "terminalCloseParams": {
+      "$ref": "#/$defs/TerminalCloseParams"
+    },
+    "terminalCloseResult": {
+      "$ref": "#/$defs/TerminalCloseResult"
+    },
+    "terminalExitNotification": {
+      "$ref": "#/$defs/TerminalExitNotification"
+    },
+    "terminalOpenParams": {
+      "$ref": "#/$defs/TerminalOpenParams"
+    },
+    "terminalOpenResult": {
+      "$ref": "#/$defs/TerminalOpenResult"
+    },
+    "terminalOutputNotification": {
+      "$ref": "#/$defs/TerminalOutputNotification"
+    },
+    "terminalResizeParams": {
+      "$ref": "#/$defs/TerminalResizeParams"
+    },
+    "terminalResizeResult": {
+      "$ref": "#/$defs/TerminalResizeResult"
+    },
+    "terminalWriteParams": {
+      "$ref": "#/$defs/TerminalWriteParams"
+    },
+    "terminalWriteResult": {
+      "$ref": "#/$defs/TerminalWriteResult"
     },
     "threadChangedParams": {
       "$ref": "#/$defs/ThreadChangedParams"
@@ -7513,6 +7854,10 @@
     "projectRemoveParams",
     "projectRemoveResult",
     "projectSummary",
+    "pushRegisterParams",
+    "pushRegisterResult",
+    "pushUnregisterParams",
+    "pushUnregisterResult",
     "questionAnswer",
     "questionItem",
     "questionOption",
@@ -7572,6 +7917,16 @@
     "skillToggleResult",
     "skillUpsertParams",
     "skillUpsertResult",
+    "terminalCloseParams",
+    "terminalCloseResult",
+    "terminalExitNotification",
+    "terminalOpenParams",
+    "terminalOpenResult",
+    "terminalOutputNotification",
+    "terminalResizeParams",
+    "terminalResizeResult",
+    "terminalWriteParams",
+    "terminalWriteResult",
     "threadChangedParams",
     "threadCreateParams",
     "threadCreateResult",

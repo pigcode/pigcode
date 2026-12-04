@@ -404,6 +404,8 @@ final class ApprovalNotifier extends Notifier<ApprovalState> {
       case ProjectChangedNotification() ||
           ThreadChangedNotification() ||
           ThreadDeltaNotification() ||
+          TerminalOutputHostNotification() ||
+          TerminalExitHostNotification() ||
           UnknownHostNotification():
         break;
     }

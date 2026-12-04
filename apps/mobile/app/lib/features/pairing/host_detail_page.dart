@@ -8,6 +8,7 @@ import 'package:pigcode_transport/pigcode_transport.dart';
 import '../../app/theme.dart';
 import '../../core/formatters.dart';
 import '../../state/providers.dart';
+import '../terminal/terminal_page.dart';
 import 'pairing_page.dart';
 
 /// Host detail & settings screen built with ChatGPT-style flat hairline
@@ -23,6 +24,8 @@ class HostDetailPage extends ConsumerWidget {
     final scheme = Theme.of(context).colorScheme;
     final profiles = ref.watch(hostProfilesProvider);
     final connection = ref.watch(connectionProvider);
+    final pushState = ref.watch(pushProvider);
+    final sidebar = ref.watch(sidebarProvider);
     final host = profiles.findById(hostId);
 
     if (host == null) {
@@ -255,21 +258,68 @@ class HostDetailPage extends ConsumerWidget {
             ),
           ),
 
-          // Section 2: D4 reserved extension slots
+          // Section 2: Remote Terminal & APNs Offline Push
           const PigcodeSectionHeader(
-            title: '后续能力预留',
+            title: '远程终端与推送',
             padding: EdgeInsets.fromLTRB(16, 24, 16, 0),
           ),
-          const _ReservedSlotRow(
-            icon: Icons.terminal_rounded,
-            title: '远程终端',
-            subtitle: '协议已预留 terminal 扩展命名空间，暂未启用终端桥接。',
+          _RemoteTerminalActionRow(
+            enabled:
+                !host.revoked &&
+                isActive &&
+                connection.isReady &&
+                (connection.hostStatus == null ||
+                    connection.hostStatus!.remoteTerminalEnabled),
+            isConnectedToHost: isActive && connection.isReady,
+            hostSupported:
+                connection.hostStatus == null ||
+                connection.hostStatus!.remoteTerminalEnabled,
+            onTap: () {
+              final initialProjectId =
+                  sidebar.selectedProjectId ??
+                  (sidebar.activeProjects.isNotEmpty
+                      ? sidebar.activeProjects.first.id
+                      : null);
+              unawaited(
+                Navigator.of(context).push<void>(
+                  MaterialPageRoute<void>(
+                    builder: (_) =>
+                        TerminalPage(initialProjectId: initialProjectId),
+                  ),
+                ),
+              );
+            },
           ),
           const PigcodeHairline(indent: 16, endIndent: 16),
-          const _ReservedSlotRow(
-            icon: Icons.notifications_none_rounded,
-            title: '离线推送提醒（APNs）',
-            subtitle: '中继协议已预留 push.apns 扩展位，当前仅在线实时提醒。',
+          _ApnsPushSection(
+            host: host,
+            isConnectedToHost: isActive && connection.isReady,
+            hostStatus: isActive ? connection.hostStatus : null,
+            pushState: pushState,
+            onToggleEnabled: (next) {
+              unawaited(
+                ref
+                    .read(pushProvider.notifier)
+                    .setHostPushEnabled(host.hostId, next),
+              );
+            },
+            onUpdatePreferences:
+                ({
+                  bool? notifyApprovals,
+                  bool? notifyRunCompleted,
+                  bool? notifyRunFailed,
+                }) {
+                  unawaited(
+                    ref
+                        .read(pushProvider.notifier)
+                        .updateHostPreferences(
+                          host.hostId,
+                          notifyApprovals: notifyApprovals,
+                          notifyRunCompleted: notifyRunCompleted,
+                          notifyRunFailed: notifyRunFailed,
+                        ),
+                  );
+                },
           ),
           const PigcodeHairline(indent: 16, endIndent: 16),
 
@@ -440,30 +490,305 @@ class _FlatMetaRow extends StatelessWidget {
   }
 }
 
-class _ReservedSlotRow extends StatelessWidget {
-  const _ReservedSlotRow({
-    required this.icon,
-    required this.title,
-    required this.subtitle,
+class _RemoteTerminalActionRow extends StatelessWidget {
+  const _RemoteTerminalActionRow({
+    required this.enabled,
+    required this.isConnectedToHost,
+    required this.hostSupported,
+    required this.onTap,
   });
 
-  final IconData icon;
+  final bool enabled;
+  final bool isConnectedToHost;
+  final bool hostSupported;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PigcodeColors.of(context);
+    final String subtitle;
+    final String badgeLabel;
+    if (!isConnectedToHost) {
+      subtitle = '连接此主机后可直接打开项目远程 Shell 终端。';
+      badgeLabel = '需连接';
+    } else if (!hostSupported) {
+      subtitle = '当前主机未启用远程终端能力。';
+      badgeLabel = '未启用';
+    } else {
+      subtitle = '按主机项目与 Worktree 隔离打开加密 PTY 终端。';
+      badgeLabel = '可用';
+    }
+
+    return InkWell(
+      key: const ValueKey<String>('host-detail-terminal-row'),
+      onTap: enabled ? onTap : null,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+        child: Row(
+          children: <Widget>[
+            Icon(
+              Icons.terminal_rounded,
+              size: 18,
+              color: enabled ? c.textPrimary : c.textMuted,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    '远程终端',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                      color: enabled ? c.textPrimary : c.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle,
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 1.4,
+                      color: c.textMuted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: c.field,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: c.hairline, width: 0.5),
+              ),
+              child: Text(
+                badgeLabel,
+                style: TextStyle(
+                  fontSize: 11,
+                  color: enabled ? c.textSecondary : c.textMuted,
+                ),
+              ),
+            ),
+            if (enabled) ...<Widget>[
+              const SizedBox(width: 4),
+              Icon(Icons.chevron_right_rounded, size: 18, color: c.textMuted),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ApnsPushSection extends StatelessWidget {
+  const _ApnsPushSection({
+    required this.host,
+    required this.isConnectedToHost,
+    required this.hostStatus,
+    required this.pushState,
+    required this.onToggleEnabled,
+    required this.onUpdatePreferences,
+  });
+
+  final HostProfile host;
+  final bool isConnectedToHost;
+  final HostStatusResult? hostStatus;
+  final PushState pushState;
+  final ValueChanged<bool> onToggleEnabled;
+  final void Function({
+    bool? notifyApprovals,
+    bool? notifyRunCompleted,
+    bool? notifyRunFailed,
+  })
+  onUpdatePreferences;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PigcodeColors.of(context);
+    final prefs = pushState.preferencesFor(host.hostId);
+    final isBusy = pushState.isBusy(host.hostId);
+    final apnsEnabled = hostStatus?.apnsEnabled == true;
+    final envs = hostStatus?.apnsEnvironments ?? const <RelayApnsEnvironment>[];
+    final envLabel = envs
+        .where((e) => e != RelayApnsEnvironment.unknown)
+        .map((e) => e.wireValue)
+        .join(' / ');
+
+    final String availabilityText;
+    if (!isConnectedToHost) {
+      availabilityText = '连接主机后自动同步中继 APNs 状态并注册令牌。';
+    } else if (apnsEnabled) {
+      availabilityText = envLabel.isNotEmpty
+          ? '中继 APNs 已就绪（$envLabel），仅在离线时发送隐私摘要提醒。'
+          : '中继 APNs 已就绪，仅在离线时发送隐私摘要提醒。';
+    } else {
+      availabilityText = '当前中继尚未开启 APNs 推送，可先保存偏好待中继启用后生效。';
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              Icon(
+                Icons.notifications_none_rounded,
+                size: 18,
+                color: host.revoked ? c.textMuted : c.textPrimary,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Flexible(
+                          child: Text(
+                            '离线推送提醒（APNs）',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                              color: host.revoked ? c.textMuted : c.textPrimary,
+                            ),
+                          ),
+                        ),
+                        if (isConnectedToHost) ...<Widget>[
+                          const SizedBox(width: 8),
+                          PigcodeStatusDot(
+                            color: apnsEnabled ? c.success : c.textMuted,
+                            hollow: !apnsEnabled,
+                            size: 5.5,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            apnsEnabled ? '中继可用' : '中继未启用',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: apnsEnabled ? c.success : c.textMuted,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      availabilityText,
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.4,
+                        color: c.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              if (isBusy)
+                SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.8,
+                    color: c.textPrimary,
+                  ),
+                )
+              else
+                Switch(
+                  key: const ValueKey<String>('host-detail-apns-enable-switch'),
+                  value: prefs.enabled,
+                  onChanged: host.revoked ? null : onToggleEnabled,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+            ],
+          ),
+        ),
+        if (prefs.enabled) ...<Widget>[
+          const PigcodeHairline(indent: 46, endIndent: 16),
+          _ApnsFilterSwitchRow(
+            switchKey: const ValueKey<String>(
+              'host-detail-apns-approvals-switch',
+            ),
+            title: '工具审批与提问提醒',
+            subtitle: 'Agent 请求受保护工具审批或等待回答时推送',
+            value: prefs.notifyApprovals,
+            onChanged: host.revoked
+                ? null
+                : (v) => onUpdatePreferences(notifyApprovals: v),
+          ),
+          const PigcodeHairline(indent: 46, endIndent: 16),
+          _ApnsFilterSwitchRow(
+            switchKey: const ValueKey<String>(
+              'host-detail-apns-completed-switch',
+            ),
+            title: '任务完成提醒',
+            subtitle: '后台运行正常结束时发送通知',
+            value: prefs.notifyRunCompleted,
+            onChanged: host.revoked
+                ? null
+                : (v) => onUpdatePreferences(notifyRunCompleted: v),
+          ),
+          const PigcodeHairline(indent: 46, endIndent: 16),
+          _ApnsFilterSwitchRow(
+            switchKey: const ValueKey<String>('host-detail-apns-failed-switch'),
+            title: '任务失败提醒',
+            subtitle: '运行异常终止时及时通知查看详情',
+            value: prefs.notifyRunFailed,
+            onChanged: host.revoked
+                ? null
+                : (v) => onUpdatePreferences(notifyRunFailed: v),
+          ),
+        ],
+        if (pushState.errorMessage != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(46, 0, 16, 12),
+            child: Text(
+              pushState.errorMessage!,
+              key: const ValueKey<String>('host-detail-apns-error'),
+              style: TextStyle(fontSize: 12, color: c.danger),
+            ),
+          )
+        else if (pushState.statusNotice != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(46, 0, 16, 12),
+            child: Text(
+              pushState.statusNotice!,
+              key: const ValueKey<String>('host-detail-apns-notice'),
+              style: TextStyle(fontSize: 12, color: c.textMuted),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _ApnsFilterSwitchRow extends StatelessWidget {
+  const _ApnsFilterSwitchRow({
+    required this.switchKey,
+    required this.title,
+    required this.subtitle,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final Key switchKey;
   final String title;
   final String subtitle;
+  final bool value;
+  final ValueChanged<bool>? onChanged;
 
   @override
   Widget build(BuildContext context) {
     final c = PigcodeColors.of(context);
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+      padding: const EdgeInsets.fromLTRB(46, 10, 16, 10),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Icon(icon, size: 17, color: c.textMuted),
-          ),
-          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -471,35 +796,25 @@ class _ReservedSlotRow extends StatelessWidget {
                 Text(
                   title,
                   style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w500,
-                    color: c.textSecondary,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w400,
+                    color: c.textPrimary,
                   ),
                 ),
-                const SizedBox(height: 2),
+                const SizedBox(height: 1),
                 Text(
                   subtitle,
-                  style: TextStyle(
-                    fontSize: 12,
-                    height: 1.4,
-                    color: c.textMuted,
-                  ),
+                  style: TextStyle(fontSize: 11.5, color: c.textMuted),
                 ),
               ],
             ),
           ),
           const SizedBox(width: 10),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            decoration: BoxDecoration(
-              color: c.field,
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: c.hairline, width: 0.5),
-            ),
-            child: Text(
-              '预留',
-              style: TextStyle(fontSize: 11, color: c.textMuted),
-            ),
+          Switch(
+            key: switchKey,
+            value: value,
+            onChanged: onChanged,
+            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
           ),
         ],
       ),

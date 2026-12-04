@@ -5,8 +5,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
 import '../../app/theme.dart';
+import '../../core/agent_accent_badge.dart';
 import '../../core/formatters.dart';
+import '../../core/image_attachment_picker.dart';
 import '../../state/providers.dart';
+import '../thread/attachment_widgets.dart';
 
 /// Flat hairline modal bottom sheet to create a new Thread (`thread.create`)
 /// with Project, Agent instance, Model, PermissionMode, PlanMode, and prompt.
@@ -26,6 +29,10 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
   String? _selectedModelId;
   String? _selectedEffort;
   final Map<String, String?> _modelEffortPrefs = <String, String?>{};
+  final List<StagedImageAttachment> _stagedAttachments =
+      <StagedImageAttachment>[];
+  String? _attachmentError;
+  int _nextAttachmentSeq = 0;
   PermissionMode _permissionMode = PermissionMode.fullAccess;
   bool _planMode = false;
 
@@ -195,11 +202,130 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
     return null;
   }
 
+  Future<void> _pickAttachments() async {
+    final remaining = mobileMaxComposerAttachments - _stagedAttachments.length;
+    if (remaining <= 0) {
+      setState(() {
+        _attachmentError = '单条消息最多附加 $mobileMaxComposerAttachments 张图片。';
+      });
+      return;
+    }
+    final source = await showImageSourceSheet(context);
+    if (source == null || !mounted) {
+      return;
+    }
+    final picker = ref.read(imageAttachmentPickerProvider);
+    List<PickedImageAttachment> picked;
+    try {
+      picked = await picker.pickImages(source: source, maxRemaining: remaining);
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _attachmentError = '选择图片失败：${describeError(err)}';
+        });
+      }
+      return;
+    }
+    if (!mounted || picked.isEmpty) {
+      return;
+    }
+
+    setState(() {
+      _attachmentError = null;
+    });
+
+    for (final item in picked.take(remaining)) {
+      final sizeError = validateMobileImageSize(item.bytes.length);
+      if (sizeError != null) {
+        setState(() {
+          _attachmentError = sizeError;
+        });
+        continue;
+      }
+      final localId = 'new-att-${++_nextAttachmentSeq}';
+      setState(() {
+        _stagedAttachments.add(
+          StagedImageAttachment(
+            localId: localId,
+            fileName: item.fileName,
+            previewBytes: item.bytes,
+            isUploading: true,
+          ),
+        );
+      });
+      unawaited(_uploadStagedAttachment(localId, item));
+    }
+  }
+
+  Future<void> _uploadStagedAttachment(
+    String localId,
+    PickedImageAttachment item,
+  ) async {
+    try {
+      final uploaded = await ref
+          .read(sidebarProvider.notifier)
+          .uploadAttachment(
+            bytes: item.bytes,
+            fileName: item.fileName,
+            mimeType: item.mimeType,
+          );
+      if (!mounted) {
+        return;
+      }
+      ref
+          .read(threadProvider.notifier)
+          .seedAttachmentBytes(uploaded.id, item.bytes);
+      final idx = _stagedAttachments.indexWhere((e) => e.localId == localId);
+      if (idx == -1) {
+        return;
+      }
+      setState(() {
+        _stagedAttachments[idx] = _stagedAttachments[idx].copyWith(
+          attachment: uploaded,
+          isUploading: false,
+          clearError: true,
+        );
+      });
+    } catch (err) {
+      if (!mounted) {
+        return;
+      }
+      final idx = _stagedAttachments.indexWhere((e) => e.localId == localId);
+      final msg = describeError(err);
+      setState(() {
+        _attachmentError = msg;
+        if (idx != -1) {
+          _stagedAttachments[idx] = _stagedAttachments[idx].copyWith(
+            isUploading: false,
+            errorMessage: msg,
+          );
+        }
+      });
+    }
+  }
+
+  void _removeStagedAttachment(String localId) {
+    setState(() {
+      _stagedAttachments.removeWhere((item) => item.localId == localId);
+      if (_stagedAttachments.every((item) => item.errorMessage == null)) {
+        _attachmentError = null;
+      }
+    });
+  }
+
   Future<void> _submit() async {
     final projectId = _selectedProjectId;
     final instanceId = _selectedInstanceId;
     final text = _promptController.text.trim();
-    if (projectId == null || instanceId == null || text.isEmpty) {
+    final hasUploading = _stagedAttachments.any((item) => item.isUploading);
+    final uploadedIds = _stagedAttachments
+        .where((item) => item.attachment != null)
+        .map((item) => item.attachment!.id)
+        .toList(growable: false);
+    if (projectId == null ||
+        instanceId == null ||
+        hasUploading ||
+        (text.isEmpty && uploadedIds.isEmpty)) {
       return;
     }
     final currentInstance = _currentInstance(
@@ -216,6 +342,7 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
           permissionMode: _permissionMode,
           planMode: _planMode,
           text: text,
+          attachmentIds: uploadedIds,
         );
     if (result != null && mounted) {
       Navigator.of(context).pop<ThreadCreateResult>(result);
@@ -244,11 +371,16 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
             PermissionMode.approvalRequired,
           ];
 
+    final hasUploading = _stagedAttachments.any((item) => item.isUploading);
+    final hasReadyAttachments = _stagedAttachments.any(
+      (item) => item.attachment != null,
+    );
     final canSubmit =
         !sidebar.isCreatingThread &&
+        !hasUploading &&
         _selectedProjectId != null &&
         _selectedInstanceId != null &&
-        _promptController.text.trim().isNotEmpty;
+        (_promptController.text.trim().isNotEmpty || hasReadyAttachments);
 
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
 
@@ -360,11 +492,24 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                             .map(
                               (inst) => DropdownMenuItem<String>(
                                 value: inst.id,
-                                child: Text(
-                                  inst.available
-                                      ? inst.displayName
-                                      : '${inst.displayName}（暂不可用）',
-                                  overflow: TextOverflow.ellipsis,
+                                child: Row(
+                                  children: <Widget>[
+                                    AgentAccentBadge.fromInstance(
+                                      inst,
+                                      size: 18,
+                                      dotSize: 5.5,
+                                      ringColor: c.elevated,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        inst.available
+                                            ? inst.displayName
+                                            : '${inst.displayName}（暂不可用）',
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             )
@@ -471,14 +616,66 @@ class _NewThreadSheetState extends ConsumerState<NewThreadSheet> {
                       ),
                       const PigcodeHairline(),
                       const SizedBox(height: 14),
-                      Text(
-                        '首条消息',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
-                          color: c.textSecondary,
-                        ),
+                      Row(
+                        children: <Widget>[
+                          Text(
+                            '首条消息',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w500,
+                              color: c.textSecondary,
+                            ),
+                          ),
+                          const Spacer(),
+                          TextButton.icon(
+                            key: const ValueKey<String>(
+                              'new-thread-attach-image-button',
+                            ),
+                            style: TextButton.styleFrom(
+                              foregroundColor: c.textSecondary,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                              minimumSize: const Size(0, 28),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            onPressed:
+                                _stagedAttachments.length >=
+                                    mobileMaxComposerAttachments
+                                ? null
+                                : () => unawaited(_pickAttachments()),
+                            icon: const Icon(
+                              Icons.add_photo_alternate_outlined,
+                              size: 16,
+                            ),
+                            label: Text(
+                              _stagedAttachments.isEmpty
+                                  ? '添加图片'
+                                  : '图片（${_stagedAttachments.length}/$mobileMaxComposerAttachments）',
+                              style: const TextStyle(fontSize: 12.5),
+                            ),
+                          ),
+                        ],
                       ),
+                      if (_attachmentError != null) ...<Widget>[
+                        const SizedBox(height: 6),
+                        Text(
+                          _attachmentError!,
+                          key: const ValueKey<String>(
+                            'new-thread-attachment-error',
+                          ),
+                          style: TextStyle(fontSize: 12, color: c.danger),
+                        ),
+                      ],
+                      if (_stagedAttachments.isNotEmpty) ...<Widget>[
+                        const SizedBox(height: 6),
+                        StagedAttachmentStrip(
+                          attachments: _stagedAttachments,
+                          onRemove: _removeStagedAttachment,
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                        ),
+                      ],
                       const SizedBox(height: 8),
                       TextField(
                         key: const ValueKey<String>('new-thread-prompt-input'),

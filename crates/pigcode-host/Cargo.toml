@@ -24,6 +24,7 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 if-addrs = { workspace = true }
 pigcode-protocol = { workspace = true }
+portable-pty = { workspace = true }
 qrcode = { workspace = true }
 rand = { workspace = true }
 rusqlite = { workspace = true }

@@ -46,7 +46,7 @@ use pigcode_protocol::domain::{
 use pigcode_protocol::methods::{
     AttachmentReadParams, AttachmentReadResult, AttachmentUploadParams, AttachmentUploadResult,
     RunStartParams, RunStartResult, ThreadCreateParams, ThreadCreateResult, ThreadEventsParams,
-    ThreadEventsResult, desktop_only, shared,
+    ThreadEventsResult, shared,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcMessage, RpcRequest};
 use pigcode_protocol::{DESKTOP_MAX_IMAGE_BYTES, HostId, TransportChannel};
@@ -749,7 +749,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
     let png_b64 = BASE64_STANDARD.encode(&png_bytes);
     let uploaded: AttachmentUploadResult = call_ok(
         &desktop,
-        desktop_only::ATTACHMENT_UPLOAD,
+        shared::ATTACHMENT_UPLOAD,
         Some(
             serde_json::to_value(AttachmentUploadParams {
                 data_base64: png_b64.clone(),
@@ -769,7 +769,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
 
     let read_staging: AttachmentReadResult = call_ok(
         &desktop,
-        desktop_only::ATTACHMENT_READ,
+        shared::ATTACHMENT_READ,
         Some(
             serde_json::to_value(AttachmentReadParams {
                 attachment_id: uploaded.attachment.id.clone(),
@@ -786,7 +786,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
     assert_eq!(
         call_err(
             &desktop,
-            desktop_only::ATTACHMENT_UPLOAD,
+            shared::ATTACHMENT_UPLOAD,
             Some(json!({ "dataBase64": "!!!not-base64!!!" })),
         )
         .await,
@@ -795,7 +795,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
     assert_eq!(
         call_err(
             &desktop,
-            desktop_only::ATTACHMENT_UPLOAD,
+            shared::ATTACHMENT_UPLOAD,
             Some(json!({ "dataBase64": png_b64, "mimeType": "image/jpeg" })),
         )
         .await,
@@ -897,7 +897,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
     // Strict thread isolation via `attachment.read` after commit!
     let read_bound: AttachmentReadResult = call_ok(
         &desktop,
-        desktop_only::ATTACHMENT_READ,
+        shared::ATTACHMENT_READ,
         Some(
             serde_json::to_value(AttachmentReadParams {
                 attachment_id: uploaded.attachment.id.clone(),
@@ -911,7 +911,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
     assert_eq!(
         call_err(
             &desktop,
-            desktop_only::ATTACHMENT_READ,
+            shared::ATTACHMENT_READ,
             Some(
                 serde_json::to_value(AttachmentReadParams {
                     attachment_id: uploaded.attachment.id.clone(),
@@ -926,7 +926,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
     assert_eq!(
         call_err(
             &desktop,
-            desktop_only::ATTACHMENT_READ,
+            shared::ATTACHMENT_READ,
             Some(
                 serde_json::to_value(AttachmentReadParams {
                     attachment_id: uploaded.attachment.id.clone(),
@@ -954,7 +954,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
     let jpg_bytes = sample_jpeg(0xC0, 200, 100);
     let uploaded_jpg: AttachmentUploadResult = call_ok(
         &desktop,
-        desktop_only::ATTACHMENT_UPLOAD,
+        shared::ATTACHMENT_UPLOAD,
         Some(
             serde_json::to_value(AttachmentUploadParams {
                 data_base64: BASE64_STANDARD.encode(&jpg_bytes),
@@ -1003,8 +1003,10 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
         assert!(turns[0].prompt.contains("(error-screen.jpg)]"));
     }
 
-    // 4. Mobile dispatcher MUST reject `attachment.upload`, `attachment.read`, and non-empty
-    //    `attachmentIds` on `thread.create` / `run.start` with `FORBIDDEN`!
+    // 4. Mobile dispatcher now supports `attachment.upload`, `attachment.read`, and
+    //    `attachmentIds` under strict per-session staging isolation:
+    //    - Mobile CAN read thread-bound Desktop attachments via `attachment.read`.
+    //    - Mobile MUST get `FORBIDDEN` if trying to hijack an unowned Desktop-staged attachment.
     let mobile = MobileRpcDispatcher::new(
         storage.clone(),
         scheduler.clone(),
@@ -1025,16 +1027,76 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
         capabilities: Vec::new(),
     };
 
-    for method in [
-        desktop_only::ATTACHMENT_UPLOAD,
-        desktop_only::ATTACHMENT_READ,
-    ] {
-        let resp = mobile
-            .dispatch(&mobile_peer, RpcRequest::new("m1", method, Some(json!({}))))
-            .await;
-        match resp {
-            RpcMessage::Failure(fail) => assert_eq!(fail.error.code, ErrorCode::Forbidden),
-            other => panic!("expected FORBIDDEN for mobile `{method}`, got {other:?}"),
+    // Mobile can read the thread-bound Desktop screenshot via `attachment.read`.
+    let mobile_read_resp = mobile
+        .dispatch(
+            &mobile_peer,
+            RpcRequest::new(
+                "m1",
+                shared::ATTACHMENT_READ,
+                Some(
+                    serde_json::to_value(AttachmentReadParams {
+                        attachment_id: uploaded.attachment.id.clone(),
+                        thread_id: Some(created.thread.id.clone()),
+                    })
+                    .expect("mobile read params"),
+                ),
+            ),
+        )
+        .await;
+    match mobile_read_resp {
+        RpcMessage::Success(ok) => {
+            let parsed: AttachmentReadResult =
+                serde_json::from_value(ok.result).expect("decode mobile attachment.read");
+            assert_eq!(parsed.attachment.id, uploaded.attachment.id);
+            assert_eq!(
+                BASE64_STANDARD
+                    .decode(parsed.data_base64.as_bytes())
+                    .expect("decode b64"),
+                png_bytes
+            );
+        }
+        other => panic!(
+            "expected mobile attachment.read to succeed on thread-bound image, got {other:?}"
+        ),
+    }
+
+    // Desktop stages a brand-new attachment (`thread_id: None`) — Mobile must NOT read or hijack it.
+    let desktop_staged: AttachmentUploadResult = call_ok(
+        &desktop,
+        shared::ATTACHMENT_UPLOAD,
+        Some(
+            serde_json::to_value(AttachmentUploadParams {
+                data_base64: BASE64_STANDARD.encode(&png_bytes),
+                file_name: Some("desktop-private.png".to_owned()),
+                mime_type: Some("image/png".to_owned()),
+                thread_id: None,
+            })
+            .expect("desktop staged params"),
+        ),
+    )
+    .await;
+
+    let mobile_hijack_read = mobile
+        .dispatch(
+            &mobile_peer,
+            RpcRequest::new(
+                "m1b",
+                shared::ATTACHMENT_READ,
+                Some(
+                    serde_json::to_value(AttachmentReadParams {
+                        attachment_id: desktop_staged.attachment.id.clone(),
+                        thread_id: None,
+                    })
+                    .expect("hijack read params"),
+                ),
+            ),
+        )
+        .await;
+    match mobile_hijack_read {
+        RpcMessage::Failure(fail) => assert_eq!(fail.error.code, ErrorCode::Forbidden),
+        other => {
+            panic!("expected FORBIDDEN for mobile reading unowned staged attachment, got {other:?}")
         }
     }
 
@@ -1055,7 +1117,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
                         permission_mode: PermissionMode::FullAccess,
                         plan_mode: Some(false),
                         text: "hello".to_owned(),
-                        attachment_ids: vec![uploaded.attachment.id.clone()],
+                        attachment_ids: vec![desktop_staged.attachment.id.clone()],
                         skill_refs: Vec::new(),
                     })
                     .expect("mobile create params"),
@@ -1066,7 +1128,9 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
     match mobile_create_resp {
         RpcMessage::Failure(fail) => assert_eq!(fail.error.code, ErrorCode::Forbidden),
         other => {
-            panic!("expected FORBIDDEN for mobile thread.create with attachments, got {other:?}")
+            panic!(
+                "expected FORBIDDEN for mobile thread.create hijacking unowned staged attachment, got {other:?}"
+            )
         }
     }
 
@@ -1086,7 +1150,7 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
                         effort: None,
                         permission_mode: None,
                         plan_mode: None,
-                        attachment_ids: vec![uploaded.attachment.id],
+                        attachment_ids: vec![desktop_staged.attachment.id],
                         skill_refs: Vec::new(),
                     })
                     .expect("mobile run params"),
@@ -1096,7 +1160,9 @@ async fn desktop_attachment_rpcs_pure_image_runs_and_mobile_rejection() {
         .await;
     match mobile_run_resp {
         RpcMessage::Failure(fail) => assert_eq!(fail.error.code, ErrorCode::Forbidden),
-        other => panic!("expected FORBIDDEN for mobile run.start with attachments, got {other:?}"),
+        other => panic!(
+            "expected FORBIDDEN for mobile run.start hijacking unowned staged attachment, got {other:?}"
+        ),
     }
 
     desktop.shutdown();

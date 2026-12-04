@@ -128,6 +128,12 @@ sealed class HostNotification {
       RpcNotifications.requestResolved => RequestResolvedNotification(
         RequestResolvedParams.fromJson(requireMap()),
       ),
+      RpcNotifications.terminalOutput => TerminalOutputHostNotification(
+        TerminalOutputNotification.fromJson(requireMap()),
+      ),
+      RpcNotifications.terminalExit => TerminalExitHostNotification(
+        TerminalExitNotification.fromJson(requireMap()),
+      ),
       _ => UnknownHostNotification(method: notification.method, params: params),
     };
   }
@@ -185,6 +191,24 @@ final class RequestResolvedNotification extends HostNotification {
 
   @override
   String get method => RpcNotifications.requestResolved;
+}
+
+final class TerminalOutputHostNotification extends HostNotification {
+  const TerminalOutputHostNotification(this.params);
+
+  final TerminalOutputNotification params;
+
+  @override
+  String get method => RpcNotifications.terminalOutput;
+}
+
+final class TerminalExitHostNotification extends HostNotification {
+  const TerminalExitHostNotification(this.params);
+
+  final TerminalExitNotification params;
+
+  @override
+  String get method => RpcNotifications.terminalExit;
 }
 
 /// Forward-compatible wrapper for unrecognized future Host notification methods.
@@ -633,6 +657,118 @@ final class PigcodeRpcClient {
       RpcMethods.runAnswerQuestion,
       params: params.toJson(),
       fromJson: RunAnswerQuestionResult.fromJson,
+      timeout: timeout,
+      cancelToken: cancelToken,
+    );
+  }
+
+  Future<AttachmentUploadResult> attachmentUpload(
+    AttachmentUploadParams params, {
+    Duration? timeout,
+    RpcCancelToken? cancelToken,
+  }) {
+    return callTyped(
+      RpcMethods.attachmentUpload,
+      params: params.toJson(),
+      fromJson: AttachmentUploadResult.fromJson,
+      timeout: timeout,
+      cancelToken: cancelToken,
+    );
+  }
+
+  Future<AttachmentReadResult> attachmentRead(
+    AttachmentReadParams params, {
+    Duration? timeout,
+    RpcCancelToken? cancelToken,
+  }) {
+    return callTyped(
+      RpcMethods.attachmentRead,
+      params: params.toJson(),
+      fromJson: AttachmentReadResult.fromJson,
+      timeout: timeout,
+      cancelToken: cancelToken,
+    );
+  }
+
+  Future<PushRegisterResult> pushRegister(
+    PushRegisterParams params, {
+    Duration? timeout,
+    RpcCancelToken? cancelToken,
+  }) {
+    return callTyped(
+      RpcMethods.pushRegister,
+      params: params.toJson(),
+      fromJson: PushRegisterResult.fromJson,
+      timeout: timeout,
+      cancelToken: cancelToken,
+    );
+  }
+
+  Future<PushUnregisterResult> pushUnregister({
+    PushUnregisterParams params = const PushUnregisterParams(),
+    Duration? timeout,
+    RpcCancelToken? cancelToken,
+  }) {
+    return callTyped(
+      RpcMethods.pushUnregister,
+      params: params.toJson(),
+      fromJson: PushUnregisterResult.fromJson,
+      timeout: timeout,
+      cancelToken: cancelToken,
+    );
+  }
+
+  Future<TerminalOpenResult> terminalOpen(
+    TerminalOpenParams params, {
+    Duration? timeout,
+    RpcCancelToken? cancelToken,
+  }) {
+    return callTyped(
+      RpcMethods.terminalOpen,
+      params: params.toJson(),
+      fromJson: TerminalOpenResult.fromJson,
+      timeout: timeout,
+      cancelToken: cancelToken,
+    );
+  }
+
+  Future<TerminalWriteResult> terminalWrite(
+    TerminalWriteParams params, {
+    Duration? timeout,
+    RpcCancelToken? cancelToken,
+  }) {
+    return callTyped(
+      RpcMethods.terminalWrite,
+      params: params.toJson(),
+      fromJson: TerminalWriteResult.fromJson,
+      timeout: timeout,
+      cancelToken: cancelToken,
+    );
+  }
+
+  Future<TerminalResizeResult> terminalResize(
+    TerminalResizeParams params, {
+    Duration? timeout,
+    RpcCancelToken? cancelToken,
+  }) {
+    return callTyped(
+      RpcMethods.terminalResize,
+      params: params.toJson(),
+      fromJson: TerminalResizeResult.fromJson,
+      timeout: timeout,
+      cancelToken: cancelToken,
+    );
+  }
+
+  Future<TerminalCloseResult> terminalClose(
+    TerminalCloseParams params, {
+    Duration? timeout,
+    RpcCancelToken? cancelToken,
+  }) {
+    return callTyped(
+      RpcMethods.terminalClose,
+      params: params.toJson(),
+      fromJson: TerminalCloseResult.fromJson,
       timeout: timeout,
       cancelToken: cancelToken,
     );
