@@ -438,6 +438,20 @@ pub static UNDO: Icon = Icon {
     body: r#"<path d="M9 14L4 9L9 4" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 9H14.5C17.5 9 20 11.5 20 14.5C20 17.5 17.5 20 14.5 20H11" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+/// Usage filter bar: All providers (`LayoutGrid`, matching cc-switch top filter bar).
+pub static LAYOUT_GRID: Icon = Icon {
+    name: "pigcode-layout-grid",
+    view: 24.0,
+    body: r#"<rect x="3.5" y="3.5" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.65"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.65"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.65"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.65"/>"#,
+};
+
+/// Usage Hero overview: telemetry activity pulse (`Activity`).
+pub static ACTIVITY: Icon = Icon {
+    name: "pigcode-activity",
+    view: 24.0,
+    body: r#"<path d="M21 12H17.5L15 19.5L9 4.5L6.5 12H3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// Crisp thin-stroke monochrome mark for generic ACP protocol adapters (replaces faint `(A)` circle).
 pub static AGENT_ACP: Icon = Icon {
     name: "agent-brand-acp",

@@ -85,8 +85,8 @@ pub enum PrimaryNav {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UsageTopTab {
     #[default]
-    Analytics,
     Quotas,
+    Analytics,
 }
 
 /// Active trend chart metric toggle on the dedicated Usage dashboard (`Token | 费用 | 请求数`).
@@ -222,7 +222,7 @@ impl Default for UsageDashboardState {
         let now = Local::now();
         let start = now - ChronoDuration::days(6);
         Self {
-            top_tab: UsageTopTab::Analytics,
+            top_tab: UsageTopTab::Quotas,
             range: UsageRange::Last7Days,
             custom_start_ms: None,
             custom_end_ms: None,
@@ -6082,10 +6082,21 @@ pub(crate) fn sample_usage_summary(range: UsageRange) -> UsageSummaryResult {
             let c_cost = c as f64 / 1_000_000.0 * 1.45;
             let x_cost = x as f64 / 1_000_000.0 * 0.85;
             let o_cost = o as f64 / 1_000_000.0 * 0.42;
+            let input_toks = (total as f64 * 0.08) as u64;
+            let output_toks = (total as f64 * 0.03) as u64;
+            let cache_write_toks = (total as f64 * 0.06) as u64;
+            let cache_read_toks = total
+                .saturating_sub(input_toks)
+                .saturating_sub(output_toks)
+                .saturating_sub(cache_write_toks);
             UsageTimeBucket {
                 start_ms: start,
                 end_ms: start + day_ms,
                 label: labels[i].into(),
+                input_tokens: input_toks,
+                output_tokens: output_toks,
+                cached_input_tokens: cache_read_toks,
+                cache_creation_tokens: cache_write_toks,
                 total_tokens: total,
                 cost_usd: a_cost + c_cost + x_cost + o_cost,
                 turns: 28 + (i as u64) * 5,

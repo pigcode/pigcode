@@ -12,8 +12,6 @@
 //! - Strict adherence to `agents/desktop-settings-style.md` (ChatGPT flat hairline style, zero
 //!   outer bordered cards, uniform font weight across states, zero double hover, instant transitions).
 
-use std::collections::HashMap;
-
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use pigcode_protocol::methods::UsageSummaryResult;
 use pigcode_protocol::{
@@ -21,7 +19,8 @@ use pigcode_protocol::{
     UsageLogEntry, UsageLogSortBy, UsageModelBreakdown, UsageRange,
 };
 use rune::{
-    Color, El, ScrollSpec, Shape, Tx, canvas_with, col, el, hairline, icon, row, text,
+    Color, El, LineCap, ScrollSpec, Shape, TextStyle, Tx, canvas_with, col, el, hairline, icon,
+    row, text,
 };
 use rune_kit::{Placement, Switch, TextInput, popover, scrim};
 
@@ -31,9 +30,7 @@ use crate::state::{
     UsageDropdownKind, UsageTopTab,
 };
 use crate::ui::icons;
-use crate::ui::settings::{
-    instant_interactive, pill_secondary_btn, quiet_badge, settings_group_header,
-};
+use crate::ui::settings::{instant_interactive, quiet_badge, settings_group_header};
 use crate::ui::settings_agents::{
     format_compact_tokens, format_cost_usd, format_remaining_percent, format_reset_countdown,
 };
@@ -222,29 +219,36 @@ fn build_header(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> 
         }
     });
 
-    // Top-level inline switcher: `用量分析 | 账号额度` (uniform `ty_caption` weight, zero jump).
-    let mut top_tabs = row().key("usage-top-tabs").gap(4.0).center_y();
+    // Top-level segmented switcher: `账号额度 | 用量分析` (Quotas first, uniform `ty_caption` weight).
+    let mut top_tabs = segmented_track("usage-top-tabs", t);
     let tab_specs: [(&'static str, &'static str, UsageTopTab, Option<Color>); 2] = [
-        ("usage-top-tab-analytics", "用量分析", UsageTopTab::Analytics, None),
         ("usage-top-tab-quotas", "账号额度", UsageTopTab::Quotas, quota_alert_dot),
+        ("usage-top-tab-analytics", "用量分析", UsageTopTab::Analytics, None),
     ];
     for (el_key, label, tab, dot_color) in tab_specs {
         let active = state.usage.top_tab == tab;
+        let active_fill = if t.dark { t.elevated_bg } else { t.content_bg };
         let mut btn = instant_interactive(
             row()
                 .key(el_key)
                 .role("tab")
                 .label(label)
-                .h(28.0)
-                .px(11.0)
-                .radius(8.0)
+                .h(26.0)
+                .px(12.0)
+                .radius(7.0)
                 .gap(6.0)
                 .center_y()
                 .cursor(t.interactive_cursor())
-                .fill(if active { t.selected } else { Color::TRANSPARENT })
+                .fill(if active {
+                    active_fill
+                } else {
+                    Color::TRANSPARENT
+                })
                 .on_press(move |s: &mut DesktopState| s.set_usage_top_tab(tab)),
         );
-        if !active {
+        if active {
+            btn = btn.border(0.5, t.control_border);
+        } else {
             btn = btn.hover(t.hover).press(t.selected);
         }
         btn = btn.child(text(label).font(t.ty_caption).color(if active {
@@ -291,13 +295,28 @@ fn build_header(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> 
     }
 
     let refresh_busy = state.usage.loading || state.settings.agent_usage_checking;
-    let refresh_btn = pill_secondary_btn(
-        "usage-refresh-btn",
-        if refresh_busy { "同步中…" } else { "刷新" },
-        Some(&icons::REFRESH),
-        false,
-        t,
-        |s| s.refresh_usage_page(),
+    let refresh_btn = instant_interactive(
+        row()
+            .key("usage-refresh-btn")
+            .role("button")
+            .label("刷新用量数据")
+            .h(32.0)
+            .px(12.0)
+            .radius(8.0)
+            .gap(6.0)
+            .center_y()
+            .fill(t.content_bg)
+            .border(0.5, t.control_border)
+            .hover(t.hover)
+            .press(t.selected)
+            .cursor(t.interactive_cursor())
+            .on_press(|s: &mut DesktopState| s.refresh_usage_page()),
+    )
+    .child(icon(&icons::REFRESH, 13.0).color(t.text_secondary))
+    .child(
+        text(if refresh_busy { "同步中…" } else { "刷新" })
+            .font(t.ty_caption)
+            .color(t.text_primary),
     );
     right_controls = right_controls.child(refresh_btn);
 
@@ -333,9 +352,9 @@ fn build_auto_refresh_dropdown(
             .key("usage-auto-refresh-dd")
             .role("button")
             .label("自动刷新间隔")
-            .h(30.0)
+            .h(32.0)
             .px(10.0)
-            .radius(15.0)
+            .radius(8.0)
             .gap(5.0)
             .center_y()
             .fill(if open { t.selected } else { t.content_bg })
@@ -411,9 +430,9 @@ fn build_date_range_trigger(
             .key("usage-date-range-trigger")
             .role("button")
             .label("选择时间范围")
-            .h(30.0)
-            .px(11.0)
-            .radius(15.0)
+            .h(32.0)
+            .px(12.0)
+            .radius(8.0)
             .gap(6.0)
             .center_y()
             .fill(if open { t.selected } else { t.content_bg })
@@ -842,9 +861,9 @@ fn build_ring_binding_dropdown(
             .key("usage-ring-selector-dd")
             .role("button")
             .label("配置左下角圆环显示的账号")
-            .h(30.0)
-            .px(11.0)
-            .radius(15.0)
+            .h(32.0)
+            .px(12.0)
+            .radius(8.0)
             .gap(6.0)
             .center_y()
             .fill(if ring_open { t.selected } else { t.content_bg })
@@ -918,24 +937,76 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
     let agents = state.usage_host_agents();
     let active_brands = active_brand_list(state, &agents);
 
-    let mut brand_row = row().key("usage-brand-filter").gap(2.0).center_y();
-    brand_row = brand_row.child(build_inline_pill(
-        "usage-brand-all",
-        "全部",
-        state.usage.provider_filter.is_none(),
-        t,
-        |s| s.set_usage_provider_filter(None),
-    ));
+    // Pure-icon compact segmented provider switcher (matching cc-switch top filter bar):
+    // `[⊞] [A] [✳] [◎] [▣]` with native hover tooltips and crisp elevated active tile.
+    let active_fill = if t.dark { t.elevated_bg } else { t.content_bg };
+    let mut brand_row = segmented_track("usage-brand-filter", t);
+
+    let all_active = state.usage.provider_filter.is_none();
+    let mut all_btn = instant_interactive(
+        el().key("usage-brand-all")
+            .role("tab")
+            .label("全部数据源")
+            .help("全部")
+            .w(34.0)
+            .h(26.0)
+            .radius(7.0)
+            .center()
+            .cursor(t.interactive_cursor())
+            .fill(if all_active {
+                active_fill
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(|s: &mut DesktopState| s.set_usage_provider_filter(None)),
+    );
+    if all_active {
+        all_btn = all_btn.border(0.5, t.control_border);
+    } else {
+        all_btn = all_btn.hover(t.hover).press(t.selected);
+    }
+    all_btn = all_btn.child(icon(&icons::LAYOUT_GRID, 15.0).color(if all_active {
+        t.text_primary
+    } else {
+        t.text_muted
+    }));
+    brand_row = brand_row.child(all_btn);
+
     for (label, key_str) in active_brands {
         let active = state.usage.provider_filter.as_deref() == Some(key_str);
         let key_owned = key_str.to_owned();
-        brand_row = brand_row.child(build_inline_pill(
-            format!("usage-brand-{key_str}"),
+        let mut b_btn = instant_interactive(
+            el().key(format!("usage-brand-{key_str}"))
+                .role("tab")
+                .label(label)
+                .help(label)
+                .w(34.0)
+                .h(26.0)
+                .radius(7.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .fill(if active {
+                    active_fill
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut DesktopState| {
+                    s.set_usage_provider_filter(Some(key_owned.clone()))
+                }),
+        );
+        if active {
+            b_btn = b_btn.border(0.5, t.control_border);
+        } else {
+            b_btn = b_btn.hover(t.hover).press(t.selected);
+        }
+        b_btn = b_btn.child(icons::agent_brand_icon(
+            key_str,
+            Some(key_str),
             label,
-            active,
+            15.0,
             t,
-            move |s| s.set_usage_provider_filter(Some(key_owned.clone())),
         ));
+        brand_row = brand_row.child(b_btn);
     }
 
     // Cascading Instance dropdown
@@ -949,11 +1020,12 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
                 .is_none_or(|pf| DesktopState::provider_kind_for_agent(a) == pf)
         })
         .collect();
-    let inst_label = state
+    let selected_agent = state
         .usage
         .instance_filter
         .as_deref()
-        .and_then(|id| agents.iter().find(|a| a.id == id))
+        .and_then(|id| agents.iter().find(|a| a.id == id));
+    let inst_label = selected_agent
         .map_or_else(|| "全部实例".to_owned(), |a| a.display_name.clone());
     let inst_open = state.usage.open_dropdown == Some(UsageDropdownKind::Instance);
     let mut inst_dd = instant_interactive(
@@ -961,10 +1033,10 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
             .key("usage-filter-instance-dd")
             .role("button")
             .label("按实例筛选")
-            .h(28.0)
+            .h(32.0)
             .px(10.0)
-            .radius(14.0)
-            .gap(5.0)
+            .radius(8.0)
+            .gap(6.0)
             .center_y()
             .fill(if inst_open { t.selected } else { t.content_bg })
             .border(0.5, t.control_border)
@@ -981,6 +1053,15 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
     if !inst_open {
         inst_dd = inst_dd.hover(t.hover).press(t.selected);
     }
+    if let Some(a) = selected_agent {
+        inst_dd = inst_dd.child(icons::agent_brand_icon(
+            &a.agent_id,
+            Some(&a.id),
+            &a.display_name,
+            13.0,
+            t,
+        ));
+    }
     inst_dd = inst_dd
         .child(
             text(inst_label)
@@ -996,7 +1077,7 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
     if inst_open {
         let mut menu = col()
             .key("usage-instance-popover")
-            .w(212.0)
+            .w(224.0)
             .max_h(280.0)
             .padding(6.0)
             .gap(2.0)
@@ -1014,8 +1095,16 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
         for inst in &filtered_agents {
             let iid = inst.id.clone();
             let selected = state.usage.instance_filter.as_deref() == Some(inst.id.as_str());
-            menu = menu.child(build_dropdown_item(
+            let brand_el = icons::agent_brand_icon(
+                &inst.agent_id,
+                Some(&inst.id),
+                &inst.display_name,
+                14.0,
+                t,
+            );
+            menu = menu.child(build_dropdown_item_with_icon(
                 format!("usage-inst-opt-{}", inst.id),
+                Some(brand_el),
                 &inst.display_name,
                 selected,
                 None,
@@ -1051,11 +1140,11 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
             .key("usage-filter-model-dd")
             .role("button")
             .label("按模型筛选")
-            .h(28.0)
-            .max_w(204.0)
+            .h(32.0)
+            .max_w(212.0)
             .px(10.0)
-            .radius(14.0)
-            .gap(5.0)
+            .radius(8.0)
+            .gap(6.0)
             .center_y()
             .fill(if model_open { t.selected } else { t.content_bg })
             .border(0.5, t.control_border)
@@ -1134,7 +1223,7 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
         .placeholder("搜索模型 / 会话 ID")
         .leading_icon(&icons::SEARCH)
         .text_style(t.ty_caption)
-        .height(24.0)
+        .height(26.0)
         .width(None)
         .on_edit(|s: &mut DesktopState| &mut s.usage.search_edit)
         .on_submit(|s: &mut DesktopState, _| s.submit_usage_search())
@@ -1142,10 +1231,10 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
 
     let mut search_wrap = row()
         .key("usage-search-input")
-        .w(208.0)
-        .h(28.0)
-        .px(9.0)
-        .radius(14.0)
+        .w(224.0)
+        .h(32.0)
+        .px(10.0)
+        .radius(8.0)
         .gap(4.0)
         .center_y()
         .fill(t.content_bg)
@@ -1174,7 +1263,6 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
         .gap(8.0)
         .center_y()
         .child(brand_row)
-        .child(el().w(0.5).h(16.0).fill(t.hairline))
         .child(inst_dd)
         .child(model_dd)
         .child(el().grow(1.0).shrink().min_w(4.0))
@@ -1184,9 +1272,9 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
         bar = bar.child(
             instant_interactive(
                 el().key("usage-reset-filters-btn")
-                    .h(28.0)
-                    .px(8.0)
-                    .radius(6.0)
+                    .h(32.0)
+                    .px(10.0)
+                    .radius(8.0)
                     .center()
                     .hover(t.hover)
                     .press(t.selected)
@@ -1201,52 +1289,89 @@ fn build_filter_bar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>)
 }
 
 // ============================================================================
-// 3. Five-Column Flat Hairline Hero KPI Strip
+// 3. cc-switch-Inspired Structured Hero Overview (Brand Anchor + 5-Cell Breakdown)
 // ============================================================================
+
+fn usage_channel_colors(dark: bool) -> (Color, Color, Color, Color) {
+    // Calibrated 4-channel palette shared across Hero breakdown, smooth area chart, and drawer:
+    // (Fresh Input = Cobalt, Output = Emerald, Cache Write = Amber, Cache Read = Violet)
+    if dark {
+        (
+            hex_rgb(0x60, 0xA5, 0xFA),
+            hex_rgb(0x34, 0xD3, 0x99),
+            hex_rgb(0xFB, 0xBF, 0x24),
+            hex_rgb(0xA7, 0x8B, 0xFA),
+        )
+    } else {
+        (
+            hex_rgb(0x25, 0x63, 0xEB),
+            hex_rgb(0x10, 0xB9, 0x81),
+            hex_rgb(0xD9, 0x77, 0x06),
+            hex_rgb(0x7C, 0x3A, 0xED),
+        )
+    }
+}
 
 fn build_hero_kpi_strip(state: &DesktopState, t: &PigcodeTheme) -> El {
     let summary = state.usage.summary.as_ref();
     let range_sub = active_range_button_label(state);
+    let agents = state.usage_host_agents();
+    let (c_input, c_output, c_write, c_read) = usage_channel_colors(t.dark);
+    let inner_surface = if t.dark { t.elevated_bg } else { t.content_bg };
+
+    // Resolve active context anchor (specific instance -> specific provider -> All).
+    let (anchor_icon, scope_prefix): (El, String) = if let Some(iid) =
+        state.usage.instance_filter.as_deref()
+        && let Some(inst) = agents.iter().find(|a| a.id == iid)
+    {
+        (
+            icons::agent_brand_icon(&inst.agent_id, Some(&inst.id), &inst.display_name, 20.0, t),
+            inst.display_name.clone(),
+        )
+    } else if let Some(pf) = state.usage.provider_filter.as_deref() {
+        let lbl = match pf {
+            "antigravity" => "Antigravity",
+            "claude" => "Claude",
+            "codex" => "Codex",
+            "opencode" => "OpenCode",
+            other => other,
+        };
+        (
+            icons::agent_brand_icon(pf, Some(pf), lbl, 20.0, t),
+            lbl.to_owned(),
+        )
+    } else {
+        (
+            icon(&icons::ACTIVITY, 19.0).color(t.text_primary),
+            "全部数据源".to_owned(),
+        )
+    };
 
     let (
-        total_tok_val,
-        total_tok_sub,
+        total_short,
+        total_exact,
         cost_val,
         cost_sub,
-        cache_val,
-        cache_sub,
         speed_val,
         speed_sub,
         turns_val,
-        turns_sub,
+        input_val,
+        output_val,
+        write_val,
+        write_muted,
+        read_val,
+        hit_pct_val,
+        hit_pct_label,
     ) = if let Some(s) = summary {
         let k = &s.kpis;
-        let tok_val = format_compact_tokens(k.total_tokens);
-        let tok_sub = format!(
-            "净输入 {} · 输出 {}",
-            format_compact_tokens(k.input_tokens),
-            format_compact_tokens(k.output_tokens),
-        );
+        let t_short = format_compact_tokens(k.total_tokens);
+        let t_exact = format!("{} tokens", format_int_commas(k.total_tokens));
         let c_val = k
             .estimated_cost_usd
             .map_or_else(|| "—".to_owned(), format_cost_usd);
         let c_sub = match (k.estimated_cost_usd, k.total_turns) {
             (Some(c), n) if n > 0 => format!("均单次 {}", format_usd_4(c / n as f64)),
             _ => "按公开费率估算".to_owned(),
-        };
-        let cache_v = if k.input_tokens + k.cache_creation_tokens + k.cached_input_tokens > 0 {
-            format!("{:.1}%", k.cache_hit_rate * 100.0)
-        } else {
-            "—".to_owned()
-        };
-        let cache_s = if k.cache_creation_tokens > 0 {
-            format!(
-                "读 {} · 写 {}",
-                format_compact_tokens(k.cached_input_tokens),
-                format_compact_tokens(k.cache_creation_tokens),
-            )
-        } else {
-            format!("缓存读 {}", format_compact_tokens(k.cached_input_tokens))
         };
         let sp_val = k.avg_output_tps.map_or_else(|| "—".to_owned(), format_tps);
         let sp_sub = match (k.avg_latency_ms, k.avg_first_token_ms) {
@@ -1258,14 +1383,35 @@ fn build_hero_kpi_strip(state: &DesktopState, t: &PigcodeTheme) -> El {
             (Some(l), None) => format!("均耗时 {}", format_latency_short(l.round() as u64)),
             _ => "暂无耗时样本".to_owned(),
         };
-        let t_val = format_int_commas(k.total_turns);
+        let turns_v = format_int_commas(k.total_turns);
+        let in_v = format_compact_tokens(k.input_tokens);
+        let out_v = format_compact_tokens(k.output_tokens);
+        let w_muted = k.cache_creation_tokens == 0;
+        let w_v = if w_muted {
+            "—".to_owned()
+        } else {
+            format_compact_tokens(k.cache_creation_tokens)
+        };
+        let r_v = format_compact_tokens(k.cached_input_tokens);
+        let has_cache_denom = k.input_tokens + k.cache_creation_tokens + k.cached_input_tokens > 0;
+        let hit_pct = if has_cache_denom {
+            (k.cache_hit_rate * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let hit_lbl = if has_cache_denom {
+            format!("{hit_pct:.1}%")
+        } else {
+            "—".to_owned()
+        };
         (
-            tok_val, tok_sub, c_val, c_sub, cache_v, cache_s, sp_val, sp_sub, t_val, range_sub,
+            t_short, t_exact, c_val, c_sub, sp_val, sp_sub, turns_v, in_v, out_v, w_v, w_muted,
+            r_v, hit_pct, hit_lbl,
         )
     } else {
         (
             "—".into(),
-            "加载中…".into(),
+            "正在加载…".into(),
             "—".into(),
             "—".into(),
             "—".into(),
@@ -1273,63 +1419,267 @@ fn build_hero_kpi_strip(state: &DesktopState, t: &PigcodeTheme) -> El {
             "—".into(),
             "—".into(),
             "—".into(),
-            range_sub,
+            "—".into(),
+            true,
+            "—".into(),
+            0.0,
+            "—".into(),
         )
     };
+
+    let hero_anchor = row()
+        .gap(12.0)
+        .center_y()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(
+            el().size(40.0, 40.0)
+                .radius(10.0)
+                .center()
+                .fill(inner_surface)
+                .border(0.5, t.control_border)
+                .child(anchor_icon),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .min_w(0.0)
+                .child(
+                    text(format!("{scope_prefix} · {range_sub}真实消耗"))
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(total_short)
+                                .font(TextStyle::new(26.0, 600.0))
+                                .color(t.text_primary),
+                        )
+                        .child(
+                            el().px(6.0)
+                                .py(2.0)
+                                .radius(5.0)
+                                .fill(inner_surface)
+                                .border(0.5, t.hairline)
+                                .child(
+                                    text(total_exact)
+                                        .font(t.ty_cv_mono_sm)
+                                        .color(t.text_muted),
+                                ),
+                        ),
+                ),
+        );
+
+    let right_strip = row()
+        .px(16.0)
+        .py(10.0)
+        .gap(16.0)
+        .center_y()
+        .radius(10.0)
+        .fill(inner_surface)
+        .border(0.5, t.control_border)
+        .child(build_hero_summary_cell(
+            "估算费用",
+            &cost_val,
+            &cost_sub,
+            c_output,
+            t,
+        ))
+        .child(el().w(1.0).h(32.0).fill(t.hairline))
+        .child(build_hero_summary_cell(
+            "平均速率",
+            &speed_val,
+            &speed_sub,
+            t.text_primary,
+            t,
+        ))
+        .child(el().w(1.0).h(32.0).fill(t.hairline))
+        .child(build_hero_summary_cell(
+            "请求数",
+            &turns_val,
+            &range_sub,
+            t.text_primary,
+            t,
+        ));
+
+    let hit_track = t.text_muted.alpha(if t.dark { 0.22 } else { 0.16 });
+    let hit_bar = build_remaining_quota_bar(
+        hit_pct_val as f32,
+        None,
+        c_output,
+        hit_track,
+        Color::TRANSPARENT,
+        4.0,
+    );
+
+    let hit_rate_tile = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(inner_surface)
+        .border(0.5, t.hairline)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text("缓存命中率")
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text(hit_pct_label)
+                        .font(t.ty_cv_mono_sm)
+                        .color(if hit_pct_val > 0.0 {
+                            c_output
+                        } else {
+                            t.text_muted
+                        }),
+                ),
+        )
+        .child(hit_bar);
+
+    let breakdown_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(build_hero_channel_tile(
+            "新增输入",
+            &input_val,
+            c_input,
+            false,
+            inner_surface,
+            t,
+        ))
+        .child(build_hero_channel_tile(
+            "输出",
+            &output_val,
+            c_output,
+            false,
+            inner_surface,
+            t,
+        ))
+        .child(build_hero_channel_tile(
+            "缓存写入",
+            &write_val,
+            c_write,
+            write_muted,
+            inner_surface,
+            t,
+        ))
+        .child(build_hero_channel_tile(
+            "缓存命中",
+            &read_val,
+            c_read,
+            false,
+            inner_surface,
+            t,
+        ))
+        .child(hit_rate_tile);
 
     col()
         .key("usage-hero-kpi-strip")
         .w_full()
         .min_w(0.0)
+        .px(16.0)
+        .py(16.0)
+        .gap(14.0)
+        .radius(12.0)
+        .fill(t.field_bg)
+        .border(0.5, t.control_border)
         .child(
             row()
                 .w_full()
                 .min_w(0.0)
-                .py(14.0)
                 .gap(16.0)
                 .center_y()
-                .child(build_kpi_cell("总 Token", &total_tok_val, &total_tok_sub, t))
-                .child(el().w(0.5).h(44.0).fill(t.hairline))
-                .child(build_kpi_cell("估算费用", &cost_val, &cost_sub, t))
-                .child(el().w(0.5).h(44.0).fill(t.hairline))
-                .child(build_kpi_cell("缓存效率", &cache_val, &cache_sub, t))
-                .child(el().w(0.5).h(44.0).fill(t.hairline))
-                .child(build_kpi_cell("平均速率", &speed_val, &speed_sub, t))
-                .child(el().w(0.5).h(44.0).fill(t.hairline))
-                .child(build_kpi_cell("请求数", &turns_val, &turns_sub, t)),
+                .child(hero_anchor)
+                .child(right_strip),
         )
-        .child(hairline(t.hairline))
+        .child(breakdown_row)
 }
 
-fn build_kpi_cell(label: &str, value: &str, sub: &str, t: &PigcodeTheme) -> El {
+fn build_hero_summary_cell(
+    label: &str,
+    value: &str,
+    sub: &str,
+    value_color: Color,
+    t: &PigcodeTheme,
+) -> El {
+    col()
+        .gap(2.0)
+        .min_w(72.0)
+        .child(text(label).font(t.ty_small).color(t.text_muted))
+        .child(text(value).font(t.ty_ui_semibold).color(value_color))
+        .child(text(sub).font(t.ty_small).color(t.text_muted).truncate())
+}
+
+fn build_hero_channel_tile(
+    label: &str,
+    value: &str,
+    dot_color: Color,
+    muted: bool,
+    surface: Color,
+    t: &PigcodeTheme,
+) -> El {
     col()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
         .gap(4.0)
-        .child(text(label).font(t.ty_small).color(t.text_muted).truncate())
+        .radius(8.0)
+        .fill(surface)
+        .border(0.5, t.hairline)
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+                .child(
+                    text(label)
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .truncate(),
+                ),
+        )
         .child(
             text(value)
-                .font(t.ty_page_title)
-                .color(t.text_primary)
+                .font(t.ty_ui_semibold)
+                .color(if muted { t.text_muted } else { t.text_primary })
                 .truncate(),
         )
-        .child(text(sub).font(t.ty_small).color(t.text_muted).truncate())
 }
 
 // ============================================================================
-// 4. Dominant Stacked Trend Chart (`Token | 费用 | 请求数`)
+// 4. Smooth 4-Channel Area / Line Trend Chart (`Token 构成 | 费用 | 请求数`)
 // ============================================================================
 
 fn build_trend_chart_section(state: &DesktopState, t: &PigcodeTheme) -> El {
-    let mut metric_toggle = row().gap(2.0).center_y();
+    let mut metric_toggle = segmented_track("usage-metric-tabs", t);
     for (slug, lbl, metric) in [
-        ("tokens", "Token", UsageChartMetric::Tokens),
+        ("tokens", "Token 构成", UsageChartMetric::Tokens),
         ("cost", "费用", UsageChartMetric::Cost),
         ("turns", "请求数", UsageChartMetric::Turns),
     ] {
         let active = state.usage.chart_metric == metric;
-        metric_toggle = metric_toggle.child(build_inline_pill(
+        metric_toggle = metric_toggle.child(build_segmented_item(
             format!("usage-metric-{slug}"),
             lbl,
             active,
@@ -1340,11 +1690,29 @@ fn build_trend_chart_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         ));
     }
 
+    let range_sub = active_range_button_label(state);
+    let header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(text("消耗趋势").font(t.ty_ui_medium).color(t.text_primary))
+                .child(text(range_sub).font(t.ty_small).color(t.text_muted)),
+        )
+        .child(metric_toggle);
+
     let chart_body = match state.usage.summary.as_ref() {
-        Some(s) if !s.buckets.is_empty() => build_stacked_bar_chart(state, s, t),
+        Some(s) if !s.buckets.is_empty() => build_smooth_area_chart(state, s, t),
         _ => el()
             .w_full()
-            .h(140.0)
+            .h(180.0)
             .center()
             .child(
                 text(if state.usage.loading {
@@ -1361,12 +1729,121 @@ fn build_trend_chart_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .key("usage-trend-chart-block")
         .w_full()
         .min_w(0.0)
-        .gap(10.0)
-        .child(settings_group_header("消耗趋势", Some(metric_toggle), t))
+        .px(16.0)
+        .py(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(t.content_bg)
+        .border(0.5, t.control_border)
+        .child(header)
         .child(chart_body)
 }
 
-fn build_stacked_bar_chart(
+/// Evaluates a Fritsch-Carlson monotone cubic spline through `pts` (`x` strictly increasing),
+/// clamping `y` inside `[min_y, max_y]` so curves stay organic without ever dipping below zero.
+fn sample_monotone_curve(
+    pts: &[[f32; 2]],
+    min_y: f32,
+    max_y: f32,
+    steps_per_seg: usize,
+) -> Vec<[f32; 2]> {
+    let n = pts.len();
+    if n < 2 {
+        return pts.to_vec();
+    }
+    let mut slopes = vec![0.0_f32; n - 1];
+    for i in 0..(n - 1) {
+        let dx = (pts[i + 1][0] - pts[i][0]).max(1e-4);
+        slopes[i] = (pts[i + 1][1] - pts[i][1]) / dx;
+    }
+    let mut tangents = vec![0.0_f32; n];
+    tangents[0] = slopes[0];
+    tangents[n - 1] = slopes[n - 2];
+    for i in 1..(n - 1) {
+        if slopes[i - 1] * slopes[i] <= 0.0 {
+            tangents[i] = 0.0;
+        } else {
+            tangents[i] = 0.5 * (slopes[i - 1] + slopes[i]);
+        }
+    }
+    for i in 0..(n - 1) {
+        let m = slopes[i];
+        if m.abs() < 1e-6 {
+            tangents[i] = 0.0;
+            tangents[i + 1] = 0.0;
+        } else {
+            let alpha = tangents[i] / m;
+            let beta = tangents[i + 1] / m;
+            let s2 = alpha * alpha + beta * beta;
+            if s2 > 9.0 {
+                let tau = 3.0 / s2.sqrt();
+                tangents[i] = tau * alpha * m;
+                tangents[i + 1] = tau * beta * m;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity((n - 1) * steps_per_seg + 1);
+    for i in 0..(n - 1) {
+        let [x0, y0] = pts[i];
+        let [x1, y1] = pts[i + 1];
+        let h = x1 - x0;
+        let m0 = tangents[i];
+        let m1 = tangents[i + 1];
+        for step in 0..steps_per_seg {
+            let u = step as f32 / steps_per_seg as f32;
+            let u2 = u * u;
+            let u3 = u2 * u;
+            let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+            let h10 = u3 - 2.0 * u2 + u;
+            let h01 = -2.0 * u3 + 3.0 * u2;
+            let h11 = u3 - u2;
+            let x = x0 + h * u;
+            let y = (h00 * y0 + h10 * h * m0 + h01 * y1 + h11 * h * m1).clamp(min_y, max_y);
+            out.push([x, y]);
+        }
+    }
+    out.push([pts[n - 1][0], pts[n - 1][1].clamp(min_y, max_y)]);
+    out
+}
+
+/// Rounds a positive chart peak up to a clean human-readable axis ceiling
+/// so top and mid (50%) Y-axis ticks stay free of awkward decimals (e.g. `6.00M / 3.00M`).
+fn nice_chart_ceiling(raw_max: f64) -> f64 {
+    if raw_max <= 0.0 || !raw_max.is_finite() {
+        return 0.0;
+    }
+    let target = raw_max * 1.08;
+    let exp = target.log10().floor();
+    let mag = 10.0_f64.powf(exp);
+    let norm = target / mag;
+    let nice = if norm <= 1.0 {
+        1.0
+    } else if norm <= 1.2 {
+        1.2
+    } else if norm <= 1.5 {
+        1.5
+    } else if norm <= 2.0 {
+        2.0
+    } else if norm <= 2.5 {
+        2.5
+    } else if norm <= 3.0 {
+        3.0
+    } else if norm <= 4.0 {
+        4.0
+    } else if norm <= 5.0 {
+        5.0
+    } else if norm <= 6.0 {
+        6.0
+    } else if norm <= 8.0 {
+        8.0
+    } else {
+        10.0
+    };
+    nice * mag
+}
+
+fn build_smooth_area_chart(
     state: &DesktopState,
     summary: &UsageSummaryResult,
     t: &PigcodeTheme,
@@ -1374,27 +1851,75 @@ fn build_stacked_bar_chart(
     let metric = state.usage.chart_metric;
     let buckets = &summary.buckets;
     let hovered = state.usage.hovered_bucket.filter(|&i| i < buckets.len());
+    let (c_input, c_output, c_write, c_read) = usage_channel_colors(t.dark);
 
-    let mut color_by_inst: HashMap<&str, Color> = HashMap::new();
-    let mut name_by_inst: HashMap<&str, &str> = HashMap::new();
-    for inst in &summary.by_instance {
-        color_by_inst.insert(
-            inst.instance_id.as_str(),
-            instance_chart_color(&inst.provider_kind, inst.accent_color.as_deref(), t.dark),
-        );
-        name_by_inst.insert(inst.instance_id.as_str(), inst.display_name.as_str());
-    }
+    // Check whether buckets carry 4-channel token detail (fall back to total_tokens if legacy).
+    let has_channel_detail = buckets.iter().any(|b| {
+        b.input_tokens > 0
+            || b.output_tokens > 0
+            || b.cached_input_tokens > 0
+            || b.cache_creation_tokens > 0
+    });
 
-    let bucket_val = |b: &pigcode_protocol::UsageTimeBucket| -> f64 {
+    // Build series list ordered back-to-front (largest background curve first, crisp foreground curves on top).
+    let series: Vec<(&'static str, Color, Vec<f64>)> = match metric {
+        UsageChartMetric::Tokens if has_channel_detail => vec![
+            (
+                "缓存命中",
+                c_read,
+                buckets.iter().map(|b| b.cached_input_tokens as f64).collect(),
+            ),
+            (
+                "新增输入",
+                c_input,
+                buckets.iter().map(|b| b.input_tokens as f64).collect(),
+            ),
+            (
+                "缓存写入",
+                c_write,
+                buckets.iter().map(|b| b.cache_creation_tokens as f64).collect(),
+            ),
+            (
+                "输出",
+                c_output,
+                buckets.iter().map(|b| b.output_tokens as f64).collect(),
+            ),
+        ],
+        UsageChartMetric::Tokens => vec![(
+            "总 Token",
+            c_input,
+            buckets.iter().map(|b| b.total_tokens as f64).collect(),
+        )],
+        UsageChartMetric::Cost => vec![(
+            "估算费用",
+            c_output,
+            buckets.iter().map(|b| b.cost_usd).collect(),
+        )],
+        UsageChartMetric::Turns => vec![(
+            "请求次数",
+            c_input,
+            buckets.iter().map(|b| b.turns as f64).collect(),
+        )],
+    };
+
+    let raw_max = series
+        .iter()
+        .flat_map(|(_, _, vals)| vals.iter().copied())
+        .fold(0.0_f64, f64::max);
+    let max_val = nice_chart_ceiling(raw_max);
+
+    let format_axis_val = |v: f64| -> String {
+        if v <= 0.0 {
+            return "0".to_owned();
+        }
         match metric {
-            UsageChartMetric::Tokens => b.total_tokens as f64,
-            UsageChartMetric::Cost => b.cost_usd,
-            UsageChartMetric::Turns => b.turns as f64,
+            UsageChartMetric::Tokens => format_compact_tokens(v.round() as u64),
+            UsageChartMetric::Cost => format_cost_usd(v),
+            UsageChartMetric::Turns => format!("{}", v.round() as u64),
         }
     };
-    let max_val = buckets.iter().map(bucket_val).fold(0.0_f64, f64::max);
 
-    // Top readout or compact legend bar
+    // Legend bar (rest) or live per-bucket breakdown (hover)
     let readout_row = if let Some(idx) = hovered {
         let b = &buckets[idx];
         let mut r = row()
@@ -1402,80 +1927,64 @@ fn build_stacked_bar_chart(
             .h(22.0)
             .gap(12.0)
             .center_y()
-            .child(text(b.label.clone()).font(t.ty_small).color(t.text_primary))
-            .child(
-                text(format!(
-                    "{} · {} · {} 次",
-                    format_compact_tokens(b.total_tokens),
-                    format_cost_usd(b.cost_usd),
-                    b.turns
-                ))
-                .font(t.ty_small)
-                .color(t.text_secondary),
-            );
-        if metric != UsageChartMetric::Turns {
-            let mut slices = b.by_instance.clone();
-            slices.sort_by_key(|c| std::cmp::Reverse(c.total_tokens));
-            for sl in slices.into_iter().take(3) {
-                let c = color_by_inst
-                    .get(sl.instance_id.as_str())
-                    .copied()
-                    .unwrap_or_else(|| instance_chart_color(&sl.provider_kind, None, t.dark));
-                let nm = name_by_inst
-                    .get(sl.instance_id.as_str())
-                    .copied()
-                    .unwrap_or(sl.instance_id.as_str());
-                let sv = match metric {
-                    UsageChartMetric::Tokens => format_compact_tokens(sl.total_tokens),
-                    UsageChartMetric::Cost => format_cost_usd(sl.cost_usd),
-                    UsageChartMetric::Turns => String::new(),
-                };
+            .child(text(b.label.clone()).font(t.ty_cv_mono_sm).color(t.text_primary));
+        match metric {
+            UsageChartMetric::Tokens if has_channel_detail => {
+                for (lbl, col_c, val) in [
+                    ("输入", c_input, b.input_tokens),
+                    ("输出", c_output, b.output_tokens),
+                    ("缓写", c_write, b.cache_creation_tokens),
+                    ("命中", c_read, b.cached_input_tokens),
+                ] {
+                    r = r.child(
+                        row()
+                            .gap(4.0)
+                            .center_y()
+                            .child(el().size(7.0, 2.5).radius(1.25).fill(col_c))
+                            .child(
+                                text(format!("{lbl} {}", format_compact_tokens(val)))
+                                    .font(t.ty_cv_mono_sm)
+                                    .color(t.text_secondary),
+                            ),
+                    );
+                }
+                r = r.child(el().grow(1.0)).child(
+                    text(format!(
+                        "合计 {} · {}",
+                        format_compact_tokens(b.total_tokens),
+                        format_cost_usd(b.cost_usd)
+                    ))
+                    .font(t.ty_cv_mono_sm)
+                    .color(t.text_muted),
+                );
+            }
+            _ => {
                 r = r.child(
-                    row()
-                        .gap(4.0)
-                        .center_y()
-                        .child(el().size(6.0, 6.0).radius(3.0).fill(c))
-                        .child(text(format!("{nm} {sv}")).font(t.ty_small).color(t.text_muted)),
+                    text(format!(
+                        "{} · {} · {} 次",
+                        format_compact_tokens(b.total_tokens),
+                        format_cost_usd(b.cost_usd),
+                        b.turns
+                    ))
+                    .font(t.ty_cv_mono_sm)
+                    .color(t.text_secondary),
                 );
             }
         }
         r
     } else {
-        let mut legend = row().gap(12.0).center_y().grow(1.0).shrink().min_w(0.0);
-        if metric == UsageChartMetric::Turns {
+        let mut legend = row().gap(14.0).center_y().grow(1.0).shrink().min_w(0.0);
+        for (lbl, col_c, _) in &series {
             legend = legend.child(
                 row()
                     .gap(5.0)
                     .center_y()
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(t.primary_bg))
-                    .child(text("按时段请求次数").font(t.ty_small).color(t.text_muted)),
+                    .child(el().w(10.0).h(2.5).radius(1.25).fill(*col_c))
+                    .child(text(*lbl).font(t.ty_small).color(t.text_secondary)),
             );
-        } else {
-            for inst in summary.by_instance.iter().take(5) {
-                let c = color_by_inst
-                    .get(inst.instance_id.as_str())
-                    .copied()
-                    .unwrap_or(t.primary_bg);
-                legend = legend.child(
-                    row()
-                        .gap(5.0)
-                        .center_y()
-                        .child(el().size(6.0, 6.0).radius(3.0).fill(c))
-                        .child(
-                            text(inst.display_name.clone())
-                                .font(t.ty_small)
-                                .color(t.text_muted)
-                                .truncate(),
-                        ),
-                );
-            }
         }
-        let peak_label = if max_val > 0.0 {
-            match metric {
-                UsageChartMetric::Tokens => format!("峰值 {}", format_compact_tokens(max_val as u64)),
-                UsageChartMetric::Cost => format!("峰值 {}", format_cost_usd(max_val)),
-                UsageChartMetric::Turns => format!("峰值 {} 次", max_val as u64),
-            }
+        let peak_label = if raw_max > 0.0 {
+            format!("峰值 {}", format_axis_val(raw_max))
         } else {
             "暂无消耗".to_owned()
         };
@@ -1485,100 +1994,89 @@ fn build_stacked_bar_chart(
             .gap(10.0)
             .center_y()
             .child(legend)
-            .child(text(peak_label).font(t.ty_small).color(t.text_muted))
+            .child(text(peak_label).font(t.ty_cv_mono_sm).color(t.text_muted))
     };
 
-    // Prepare owned stacked column data for vector canvas
-    let columns: Vec<Vec<(f64, Color)>> = buckets
+    // Clone owned series vectors for vector canvas closure
+    let canvas_series: Vec<(Color, Vec<f64>)> = series
         .iter()
-        .map(|b| {
-            if metric == UsageChartMetric::Turns {
-                return if b.turns > 0 {
-                    vec![(b.turns as f64, t.primary_bg)]
-                } else {
-                    Vec::new()
-                };
-            }
-            let mut segs: Vec<(f64, Color)> = b
-                .by_instance
-                .iter()
-                .filter_map(|sl| {
-                    let v = match metric {
-                        UsageChartMetric::Tokens => sl.total_tokens as f64,
-                        UsageChartMetric::Cost => sl.cost_usd,
-                        UsageChartMetric::Turns => 0.0,
-                    };
-                    (v > 0.0).then(|| {
-                        let c = color_by_inst
-                            .get(sl.instance_id.as_str())
-                            .copied()
-                            .unwrap_or_else(|| {
-                                instance_chart_color(&sl.provider_kind, None, t.dark)
-                            });
-                        (v, c)
-                    })
-                })
-                .collect();
-            segs.sort_by(|a, c| c.0.total_cmp(&a.0));
-            segs
-        })
+        .map(|(_, col_c, vals)| (*col_c, vals.clone()))
         .collect();
+    let grid_color = t.hairline.alpha(if t.dark { 0.85 } else { 0.75 });
+    let guide_color = t.text_muted.alpha(0.35);
+    let halo_color = t.content_bg;
+    let dark_mode = t.dark;
+    let chart_h = 188.0_f32;
+    let n_pts = buckets.len().max(1);
 
-    let grid_color = t.hairline;
-    let hover_bg = t.hover;
-    let empty_bar_color = t.hairline.alpha(0.5);
-    let chart_h = 148.0_f32;
-    let n_cols = columns.len().max(1);
-
-    let bars_canvas = canvas_with(move |size, _scale| {
+    let area_canvas = canvas_with(move |size, _scale| {
         let w = size[0].max(1.0);
         let h = size[1].max(1.0);
-        let top_pad = 6.0_f32;
-        let bottom_pad = 2.0_f32;
+        let top_pad = 8.0_f32;
+        let bottom_pad = 6.0_f32;
+        let left_pad = 8.0_f32;
+        let right_pad = 8.0_f32;
+        let plot_w = (w - left_pad - right_pad).max(1.0);
         let plot_h = (h - top_pad - bottom_pad).max(1.0);
+        let base_y = top_pad + plot_h;
         let mut shape = Shape::new();
 
-        // Subtle 0% / 50% / 100% hairline reference lines
+        // Subtle horizontal hairline grid (0%, 50%, 100%)
         for frac in [0.0_f32, 0.5, 1.0] {
             let y = top_pad + plot_h * (1.0 - frac);
             shape = shape.rect([0.0, y, w, 0.5], grid_color);
         }
 
-        let col_w = w / n_cols as f32;
-        let bar_w = (col_w * 0.54).clamp(4.0, 34.0);
-        let radius = (bar_w * 0.16).clamp(1.5, 3.5);
+        let x_for = |idx: usize| -> f32 {
+            if n_pts <= 1 {
+                left_pad + plot_w * 0.5
+            } else {
+                left_pad + (idx as f32 / (n_pts - 1) as f32) * plot_w
+            }
+        };
 
-        for (i, segs) in columns.iter().enumerate() {
-            let cx = col_w * i as f32;
-            if hovered == Some(i) {
-                shape = shape.rounded_rect(
-                    [cx + 1.0, 0.0, (col_w - 2.0).max(2.0), h],
-                    4.0,
-                    hover_bg,
-                );
-            }
-            let bx = cx + (col_w - bar_w) * 0.5;
-            if max_val <= 0.0 || segs.is_empty() {
-                shape = shape.rect([bx, top_pad + plot_h - 1.5, bar_w, 1.5], empty_bar_color);
-                continue;
-            }
-            let mut y_cursor = top_pad + plot_h;
-            let seg_count = segs.len();
-            for (si, (val, color)) in segs.iter().enumerate() {
-                let seg_h = ((*val / max_val) as f32 * plot_h).max(1.5);
-                let y0 = (y_cursor - seg_h).max(top_pad);
-                let actual_h = (y_cursor - y0).max(1.0);
-                let draw_color = if hovered.is_some() && hovered != Some(i) {
-                    color.alpha(0.55)
-                } else {
-                    *color
-                };
-                if si + 1 == seg_count {
-                    shape = shape.rounded_rect([bx, y0, bar_w, actual_h], radius, draw_color);
-                } else {
-                    shape = shape.rect([bx, y0, bar_w, actual_h], draw_color);
+        // Vertical hover hairline guide
+        if let Some(h_idx) = hovered {
+            let hx = x_for(h_idx);
+            shape = shape.rect([hx - 0.5, top_pad, 1.0, plot_h], guide_color);
+        }
+
+        if max_val > 0.0 {
+            let area_alpha = if dark_mode { 0.14 } else { 0.10 };
+            for (color, vals) in &canvas_series {
+                if !vals.iter().any(|&v| v > 0.0) {
+                    continue;
                 }
-                y_cursor = y0;
+                let pts: Vec<[f32; 2]> = vals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        let frac = (v / max_val).clamp(0.0, 1.0) as f32;
+                        [x_for(i), base_y - frac * plot_h]
+                    })
+                    .collect();
+
+                if pts.len() >= 2 {
+                    let curve = sample_monotone_curve(&pts, top_pad, base_y, 12);
+                    let mut poly = Vec::with_capacity(curve.len() + 2);
+                    poly.push([curve[0][0], base_y]);
+                    poly.extend_from_slice(&curve);
+                    poly.push([curve[curve.len() - 1][0], base_y]);
+                    shape = shape.fill(poly, color.alpha(area_alpha));
+                    shape = shape.stroke_with(curve, false, 2.0, LineCap::Round, *color);
+                }
+
+                // Draw crisp point nodes on sparse series (<= 10 buckets) and on hovered index
+                for (i, &[px, py]) in pts.iter().enumerate() {
+                    let is_hov = hovered == Some(i);
+                    if is_hov {
+                        shape = shape.rounded_rect([px - 4.5, py - 4.5, 9.0, 9.0], 4.5, halo_color);
+                        shape = shape.rounded_rect([px - 3.0, py - 3.0, 6.0, 6.0], 3.0, *color);
+                    } else if n_pts <= 10 && vals[i] > 0.0 {
+                        shape = shape.rounded_rect([px - 2.5, py - 2.5, 5.0, 5.0], 2.5, halo_color);
+                        shape = shape.rounded_rect([px - 1.75, py - 1.75, 3.5, 3.5], 1.75, *color);
+                    }
+                }
             }
         }
         shape
@@ -1587,14 +2085,20 @@ fn build_stacked_bar_chart(
     .h(chart_h)
     .a11y_hidden();
 
-    // Transparent hover-tracking hit columns layered over the vector chart
+    // Transparent hover-tracking hit columns aligned to each point's Voronoi band
     let mut hit_row = row()
         .key("usage-chart-hit-overlay")
+        .px(8.0)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     for idx in 0..buckets.len() {
+        let weight = if buckets.len() > 1 && (idx == 0 || idx + 1 == buckets.len()) {
+            0.5
+        } else {
+            1.0
+        };
         hit_row = hit_row.child(
             el().key(format!("usage-chart-col-{idx}"))
-                .grow(1.0)
+                .grow(weight)
                 .h_full()
                 .hit()
                 .cursor(t.interactive_cursor())
@@ -1610,12 +2114,41 @@ fn build_stacked_bar_chart(
 
     let plot_stack = el()
         .key("usage-chart-stage")
-        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .h(chart_h)
-        .child(bars_canvas)
+        .child(area_canvas)
         .child(hit_row);
 
-    // X-axis tick labels (smart decimation so labels never overlap)
+    // Quiet left Y-axis column (peak / 50% / 0)
+    let y_axis = col()
+        .w(48.0)
+        .h(chart_h)
+        .py(2.0)
+        .items_end()
+        .child(
+            text(format_axis_val(max_val))
+                .font(t.ty_cv_mono_sm)
+                .color(t.text_muted),
+        )
+        .child(el().grow(1.0))
+        .child(
+            text(format_axis_val(max_val * 0.5))
+                .font(t.ty_cv_mono_sm)
+                .color(t.text_muted),
+        )
+        .child(el().grow(1.0))
+        .child(text("0").font(t.ty_cv_mono_sm).color(t.text_muted));
+
+    let chart_with_y = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(y_axis)
+        .child(plot_stack);
+
+    // X-axis tick labels aligned directly beneath each point (`0.5 / 1.0 / ... / 0.5` weights)
     let tick_step = if buckets.len() <= 8 {
         1
     } else if buckets.len() <= 16 {
@@ -1625,7 +2158,7 @@ fn build_stacked_bar_chart(
     } else {
         5
     };
-    let mut axis_row = row().w_full().h(18.0);
+    let mut axis_labels = row().grow(1.0).shrink().min_w(0.0).h(18.0).px(8.0);
     for (i, b) in buckets.iter().enumerate() {
         let show = i % tick_step == 0 || i + 1 == buckets.len() || hovered == Some(i);
         let lbl = if show { b.label.clone() } else { String::new() };
@@ -1634,19 +2167,31 @@ fn build_stacked_bar_chart(
         } else {
             t.text_muted
         };
-        axis_row = axis_row.child(
-            el().grow(1.0)
-                .center()
-                .child(text(lbl).font(t.ty_small).color(fg).truncate()),
-        );
+        let is_first = i == 0 && buckets.len() > 1;
+        let is_last = i + 1 == buckets.len() && buckets.len() > 1;
+        let weight = if is_first || is_last { 0.5 } else { 1.0 };
+        let cell = if is_first {
+            row().grow(weight).h_full().center_y().justify_start()
+        } else if is_last {
+            row().grow(weight).h_full().center_y().justify_end()
+        } else {
+            row().grow(weight).h_full().center()
+        };
+        axis_labels = axis_labels.child(cell.child(text(lbl).font(t.ty_small).color(fg).truncate()));
     }
+    let axis_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(el().w(48.0))
+        .child(axis_labels);
 
     col()
         .w_full()
         .min_w(0.0)
         .gap(6.0)
         .child(readout_row)
-        .child(plot_stack)
+        .child(chart_with_y)
         .child(axis_row)
 }
 
@@ -1660,14 +2205,14 @@ fn build_detail_section(
     layer: &mut Vec<El>,
     compact_cols: bool,
 ) -> El {
-    let mut tab_row = row().gap(2.0).center_y();
+    let mut tab_row = segmented_track("usage-detail-tabs", t);
     for (el_key, lbl, tab) in [
         ("usage-tab-logs", "请求明细", UsageDetailTab::RecentLogs),
         ("usage-tab-models", "按模型", UsageDetailTab::ByModel),
         ("usage-tab-instances", "按实例", UsageDetailTab::ByInstance),
     ] {
         let active = state.usage.detail_tab == tab;
-        tab_row = tab_row.child(build_inline_pill(el_key, lbl, active, t, move |s| {
+        tab_row = tab_row.child(build_segmented_item(el_key, lbl, active, t, move |s| {
             s.usage.detail_tab = tab;
             s.usage.open_dropdown = None;
         }));
@@ -1732,10 +2277,10 @@ fn build_log_sort_dropdown(
             .key("usage-log-sort-dd")
             .role("button")
             .label("请求排序方式")
-            .h(26.0)
-            .px(9.0)
-            .radius(13.0)
-            .gap(4.0)
+            .h(32.0)
+            .px(10.0)
+            .radius(8.0)
+            .gap(5.0)
             .center_y()
             .fill(if open { t.selected } else { t.content_bg })
             .border(0.5, t.control_border)
@@ -1807,10 +2352,10 @@ fn build_agg_sort_dropdown(
             .key("usage-agg-sort-dd")
             .role("button")
             .label("汇总排序方式")
-            .h(26.0)
-            .px(9.0)
-            .radius(13.0)
-            .gap(4.0)
+            .h(32.0)
+            .px(10.0)
+            .radius(8.0)
+            .gap(5.0)
             .center_y()
             .fill(if open { t.selected } else { t.content_bg })
             .border(0.5, t.control_border)
@@ -1924,7 +2469,6 @@ fn build_recent_logs_table(state: &DesktopState, t: &PigcodeTheme, compact: bool
 
     for (idx, entry) in summary.recent_logs.iter().enumerate() {
         let selected = state.usage.selected_log_id.as_deref() == Some(entry.id.as_str());
-        let dot_color = instance_chart_color(&entry.provider_kind, None, t.dark);
         let log_id = entry.id.clone();
 
         let cache_sub = if entry.cache_creation_tokens > 0 && entry.cached_input_tokens > 0 {
@@ -2007,7 +2551,7 @@ fn build_recent_logs_table(state: &DesktopState, t: &PigcodeTheme, compact: bool
         let in_col = {
             let mut c = col().w(w_in).items_end().gap(1.0).child(
                 text(format_compact_tokens(entry.input_tokens))
-                    .font(t.ty_caption)
+                    .font(t.ty_cv_mono_sm)
                     .color(t.text_primary),
             );
             if !cache_sub.is_empty() {
@@ -2019,7 +2563,7 @@ fn build_recent_logs_table(state: &DesktopState, t: &PigcodeTheme, compact: bool
         let out_col = {
             let mut c = col().w(w_out).items_end().gap(1.0).child(
                 text(format_compact_tokens(entry.output_tokens))
-                    .font(t.ty_caption)
+                    .font(t.ty_cv_mono_sm)
                     .color(t.text_primary),
             );
             if !out_sub.is_empty() {
@@ -2031,7 +2575,7 @@ fn build_recent_logs_table(state: &DesktopState, t: &PigcodeTheme, compact: bool
         let perf_col = {
             let mut c = col().w(w_perf).items_end().gap(1.0).child(
                 text(perf_primary)
-                    .font(t.ty_caption)
+                    .font(t.ty_cv_mono_sm)
                     .color(if entry.output_tps.is_some() || entry.latency_ms.is_some() {
                         t.text_primary
                     } else {
@@ -2048,7 +2592,7 @@ fn build_recent_logs_table(state: &DesktopState, t: &PigcodeTheme, compact: bool
             .child(
                 el().w(w_time).child(
                     text(format_timestamp_short(entry.created_at_ms))
-                        .font(t.ty_small)
+                        .font(t.ty_cv_mono_sm)
                         .color(t.text_secondary)
                         .truncate(),
                 ),
@@ -2056,9 +2600,15 @@ fn build_recent_logs_table(state: &DesktopState, t: &PigcodeTheme, compact: bool
             .child(
                 row()
                     .w(w_inst)
-                    .gap(6.0)
+                    .gap(7.0)
                     .center_y()
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+                    .child(icons::agent_brand_icon(
+                        &entry.provider_kind,
+                        Some(&entry.instance_id),
+                        &entry.display_name,
+                        14.0,
+                        t,
+                    ))
                     .child(
                         text(entry.display_name.clone())
                             .font(t.ty_caption)
@@ -2082,7 +2632,7 @@ fn build_recent_logs_table(state: &DesktopState, t: &PigcodeTheme, compact: bool
             .child(
                 el().w(w_cost)
                     .justify_end()
-                    .child(text(cost_text).font(t.ty_caption).color(cost_color)),
+                    .child(text(cost_text).font(t.ty_cv_mono_sm).color(cost_color)),
             );
 
         list = list.child(r);
@@ -2798,26 +3348,7 @@ fn build_request_detail_drawer(
         "—".to_owned()
     };
 
-    let c_fresh = if t.dark {
-        hex_rgb(0x60, 0xA5, 0xFA)
-    } else {
-        hex_rgb(0x25, 0x63, 0xEB)
-    };
-    let c_cwrite = if t.dark {
-        hex_rgb(0xF5, 0x9E, 0x0B)
-    } else {
-        hex_rgb(0xD9, 0x77, 0x06)
-    };
-    let c_cread = if t.dark {
-        hex_rgb(0x34, 0xD3, 0x99)
-    } else {
-        hex_rgb(0x05, 0x96, 0x69)
-    };
-    let c_out = if t.dark {
-        hex_rgb(0xA7, 0x8B, 0xFA)
-    } else {
-        hex_rgb(0x7C, 0x3A, 0xED)
-    };
+    let (c_fresh, c_out, c_cwrite, c_cread) = usage_channel_colors(t.dark);
 
     let token_bar = build_token_composition_bar(
         log.input_tokens,
@@ -3453,30 +3984,45 @@ fn mount_dropdown_surface(
     layer.push(popover::anchored(&t.kit, surface, anchor_key, placement, 6.0));
 }
 
-fn build_inline_pill(
+fn segmented_track(key: impl Into<String>, t: &PigcodeTheme) -> El {
+    row()
+        .key(key.into())
+        .h(32.0)
+        .padding(3.0)
+        .gap(2.0)
+        .center_y()
+        .radius(10.0)
+        .fill(t.field_bg)
+        .border(0.5, t.control_border)
+}
+
+fn build_segmented_item(
     key: impl Into<String>,
     label: &str,
     active: bool,
     t: &PigcodeTheme,
     on_press: impl Fn(&mut DesktopState) + 'static,
 ) -> El {
+    let active_fill = if t.dark { t.elevated_bg } else { t.content_bg };
     let mut btn = instant_interactive(
         el().key(key.into())
             .role("tab")
             .label(label)
-            .h(28.0)
-            .px(10.0)
-            .radius(8.0)
+            .h(26.0)
+            .px(11.0)
+            .radius(7.0)
             .center()
             .fill(if active {
-                t.selected
+                active_fill
             } else {
                 Color::TRANSPARENT
             })
             .cursor(t.interactive_cursor())
             .on_press(on_press),
     );
-    if !active {
+    if active {
+        btn = btn.border(0.5, t.control_border);
+    } else {
         btn = btn.hover(t.hover).press(t.selected);
     }
     btn.child(text(label).font(t.ty_caption).color(if active {
@@ -3488,6 +4034,18 @@ fn build_inline_pill(
 
 fn build_dropdown_item(
     key: String,
+    label: &str,
+    selected: bool,
+    hint: Option<&str>,
+    t: &PigcodeTheme,
+    on_press: impl Fn(&mut DesktopState) + 'static,
+) -> El {
+    build_dropdown_item_with_icon(key, None, label, selected, hint, t, on_press)
+}
+
+fn build_dropdown_item_with_icon(
+    key: String,
+    leading: Option<El>,
     label: &str,
     selected: bool,
     hint: Option<&str>,
@@ -3515,6 +4073,9 @@ fn build_dropdown_item(
     );
     if !selected {
         item = item.hover(t.hover).press(t.selected);
+    }
+    if let Some(lead) = leading {
+        item = item.child(lead);
     }
 
     item = item.child(

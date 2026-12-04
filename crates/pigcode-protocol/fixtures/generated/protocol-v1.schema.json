@@ -7754,6 +7754,18 @@
           },
           "type": "array"
         },
+        "cacheCreationTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cachedInputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "costUsd": {
           "default": 0.0,
           "format": "double",
@@ -7763,8 +7775,20 @@
           "format": "int64",
           "type": "integer"
         },
+        "inputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "label": {
           "type": "string"
+        },
+        "outputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "startMs": {
           "format": "int64",

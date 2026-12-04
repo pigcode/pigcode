@@ -945,6 +945,10 @@ fn build_time_buckets(
 
 #[derive(Default)]
 struct BucketAcc {
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_input_tokens: u64,
+    cache_creation_tokens: u64,
     total_tokens: u64,
     cost_usd: f64,
     turns: u64,
@@ -1312,6 +1316,14 @@ pub(crate) fn query_usage_summary_conn(
             let spec = &bucket_specs[idx];
             if row.created_at_ms >= spec.0 && row.created_at_ms < spec.1 {
                 let acc = &mut bucket_acc[idx];
+                acc.input_tokens = acc.input_tokens.saturating_add(row.input_tokens);
+                acc.output_tokens = acc.output_tokens.saturating_add(row.output_tokens);
+                acc.cached_input_tokens = acc
+                    .cached_input_tokens
+                    .saturating_add(row.cached_input_tokens);
+                acc.cache_creation_tokens = acc
+                    .cache_creation_tokens
+                    .saturating_add(row.cache_creation_tokens);
                 acc.total_tokens = acc.total_tokens.saturating_add(total);
                 acc.cost_usd += row.cost_usd.unwrap_or(0.0);
                 acc.turns = acc.turns.saturating_add(1);
@@ -1408,6 +1420,10 @@ pub(crate) fn query_usage_summary_conn(
                 start_ms,
                 end_ms,
                 label,
+                input_tokens: acc.input_tokens,
+                output_tokens: acc.output_tokens,
+                cached_input_tokens: acc.cached_input_tokens,
+                cache_creation_tokens: acc.cache_creation_tokens,
                 total_tokens: acc.total_tokens,
                 cost_usd: round_usd(acc.cost_usd),
                 turns: acc.turns,

@@ -4074,9 +4074,13 @@ final class UsageModelBreakdown {
 final class UsageTimeBucket {
   const UsageTimeBucket({
     this.byInstance = const <UsageBucketSlice>[],
+    required this.cacheCreationTokens,
+    required this.cachedInputTokens,
     required this.costUsd,
     required this.endMs,
+    required this.inputTokens,
     required this.label,
+    required this.outputTokens,
     required this.startMs,
     required this.totalTokens,
     required this.turns,
@@ -4085,9 +4089,13 @@ final class UsageTimeBucket {
   factory UsageTimeBucket.fromJson(Map<String, Object?> json) {
     return UsageTimeBucket(
       byInstance: readOptionalJsonList<UsageBucketSlice>(json, 'byInstance', (item) => UsageBucketSlice.fromJson(coerceJsonObject(item, 'byInstance'))) ?? const <UsageBucketSlice>[],
+      cacheCreationTokens: readJsonInt(json, 'cacheCreationTokens'),
+      cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
       costUsd: readJsonDouble(json, 'costUsd'),
       endMs: readJsonInt(json, 'endMs'),
+      inputTokens: readJsonInt(json, 'inputTokens'),
       label: readJsonString(json, 'label'),
+      outputTokens: readJsonInt(json, 'outputTokens'),
       startMs: readJsonInt(json, 'startMs'),
       totalTokens: readJsonInt(json, 'totalTokens'),
       turns: readJsonInt(json, 'turns'),
@@ -4095,18 +4103,26 @@ final class UsageTimeBucket {
   }
 
   final List<UsageBucketSlice> byInstance;
+  final int cacheCreationTokens;
+  final int cachedInputTokens;
   final double costUsd;
   final int endMs;
+  final int inputTokens;
   final String label;
+  final int outputTokens;
   final int startMs;
   final int totalTokens;
   final int turns;
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (byInstance.isNotEmpty) 'byInstance': byInstance.map((item) => item.toJson()).toList(),
+        'cacheCreationTokens': cacheCreationTokens,
+        'cachedInputTokens': cachedInputTokens,
         'costUsd': costUsd,
         'endMs': endMs,
+        'inputTokens': inputTokens,
         'label': label,
+        'outputTokens': outputTokens,
         'startMs': startMs,
         'totalTokens': totalTokens,
         'turns': turns,
@@ -4117,9 +4133,13 @@ final class UsageTimeBucket {
       identical(this, other) ||
       (other is UsageTimeBucket &&
           jsonDeepEquals(byInstance, other.byInstance) &&
+          cacheCreationTokens == other.cacheCreationTokens &&
+          cachedInputTokens == other.cachedInputTokens &&
           costUsd == other.costUsd &&
           endMs == other.endMs &&
+          inputTokens == other.inputTokens &&
           label == other.label &&
+          outputTokens == other.outputTokens &&
           startMs == other.startMs &&
           totalTokens == other.totalTokens &&
           turns == other.turns);
@@ -4127,16 +4147,20 @@ final class UsageTimeBucket {
   @override
   int get hashCode => Object.hash(
         jsonDeepHash(byInstance),
+        cacheCreationTokens.hashCode,
+        cachedInputTokens.hashCode,
         costUsd.hashCode,
         endMs.hashCode,
+        inputTokens.hashCode,
         label.hashCode,
+        outputTokens.hashCode,
         startMs.hashCode,
         totalTokens.hashCode,
         turns.hashCode,
       );
 
   @override
-  String toString() => 'UsageTimeBucket(byInstance: $byInstance, costUsd: $costUsd, endMs: $endMs, label: $label, startMs: $startMs, totalTokens: $totalTokens, turns: $turns)';
+  String toString() => 'UsageTimeBucket(byInstance: $byInstance, cacheCreationTokens: $cacheCreationTokens, cachedInputTokens: $cachedInputTokens, costUsd: $costUsd, endMs: $endMs, inputTokens: $inputTokens, label: $label, outputTokens: $outputTokens, startMs: $startMs, totalTokens: $totalTokens, turns: $turns)';
 }
 
 /// Session workspace Git worktree summary.
