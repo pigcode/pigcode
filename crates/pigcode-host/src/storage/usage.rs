@@ -270,17 +270,23 @@ pub(crate) fn load_usage_sync_states_conn(
 }
 
 /// Atomically upserts a batch of external CLI usage records and sync watermarks inside a single
-/// `IMMEDIATE` transaction.
+/// `IMMEDIATE` transaction. When `replace_all` is true, existing cached rows and watermarks are
+/// cleared inside the same transaction (used on one-time scanner schema-version upgrades).
 pub(crate) fn apply_external_usage_batch_conn(
     conn: &mut Connection,
     records: &[ExternalUsageRecord],
     watermarks: &[UsageSyncWatermark],
+    replace_all: bool,
 ) -> Result<usize, StorageError> {
-    if records.is_empty() && watermarks.is_empty() {
+    if !replace_all && records.is_empty() && watermarks.is_empty() {
         return Ok(0);
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if replace_all {
+        tx.execute("DELETE FROM external_usage_records", [])?;
+        tx.execute("DELETE FROM usage_sync_state", [])?;
+    }
     let mut written = 0usize;
     if !records.is_empty() {
         let mut stmt = tx.prepare(

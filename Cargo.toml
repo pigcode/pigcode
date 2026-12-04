@@ -40,6 +40,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "server", "client"] }
 if-addrs = "0.15"
+memchr = "2"
 portable-pty = "0.9"
 qrcode = { version = "0.15", default-features = false }
 rand = "0.8"
@@ -76,6 +77,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 webpki-roots = "1.0"
 zeroize = { version = "1.9", features = ["derive"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+zstd = "0.13"
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "8705dbea5c4a9adfd65772ea768e14fc0dda45ef" }
@@ -92,6 +94,9 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.dev.package.memchr]
+opt-level = 3
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

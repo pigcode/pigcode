@@ -581,7 +581,20 @@ impl StorageHandle {
         watermarks: Vec<super::usage::UsageSyncWatermark>,
     ) -> Result<usize, StorageError> {
         self.run(move |conn| {
-            super::usage::apply_external_usage_batch_conn(conn, &records, &watermarks)
+            super::usage::apply_external_usage_batch_conn(conn, &records, &watermarks, false)
+        })
+        .await
+    }
+
+    /// Atomically clears cached external usage rows/watermarks and persists a fresh batch inside a
+    /// single SQLite `IMMEDIATE` transaction (used when the usage scanner schema version upgrades).
+    pub async fn replace_external_usage_cache(
+        &self,
+        records: Vec<super::usage::ExternalUsageRecord>,
+        watermarks: Vec<super::usage::UsageSyncWatermark>,
+    ) -> Result<usize, StorageError> {
+        self.run(move |conn| {
+            super::usage::apply_external_usage_batch_conn(conn, &records, &watermarks, true)
         })
         .await
     }

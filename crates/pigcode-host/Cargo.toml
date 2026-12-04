@@ -23,6 +23,7 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 if-addrs = { workspace = true }
+memchr = { workspace = true }
 pigcode-protocol = { workspace = true }
 portable-pty = { workspace = true }
 qrcode = { workspace = true }
@@ -48,6 +49,7 @@ uuid = { workspace = true }
 webpki-roots = { workspace = true }
 zeroize = { workspace = true }
 zip = { workspace = true }
+zstd = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
