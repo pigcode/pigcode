@@ -979,13 +979,10 @@ fn extract_npm_package_from_path(normalized_path: &str) -> Option<String> {
 }
 
 fn extract_custom_npm_prefix(orig: &str, lower: &str) -> Option<PathBuf> {
-    let prefix_str = if let Some(idx) = lower.rfind("/lib/node_modules/") {
-        orig.get(..idx)?
-    } else if let Some(idx) = lower.rfind("/node_modules/") {
-        orig.get(..idx)?
-    } else {
-        return None;
-    };
+    let idx = lower
+        .rfind("/lib/node_modules/")
+        .or_else(|| lower.rfind("/node_modules/"))?;
+    let prefix_str = orig.get(..idx)?;
     let trimmed = prefix_str.trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
