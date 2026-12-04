@@ -2774,6 +2774,14 @@ fn desktop_single_instance_id() -> String {
     desktop_single_instance_id_for_paths(&resolved, default_dir.as_deref())
 }
 
+fn handle_app_reopen(s: &mut DesktopState, has_visible: bool, _tx: &mut rune::Tx) -> bool {
+    if has_visible && let Some(cb) = s.focus_window_cb.as_ref() {
+        cb();
+        return true;
+    }
+    false
+}
+
 fn main() {
     let is_snap_mode = std::env::args().any(|arg| arg == "--snap" || arg == "--scene");
     if !is_snap_mode {
@@ -3104,6 +3112,7 @@ fn main() {
         .on_focus(|s: &mut DesktopState, focused, _tx| {
             s.window_focused = focused;
         })
+        .on_reopen(handle_app_reopen)
         .on_ime(DesktopState::on_ime);
 
     // Enable native transparent window surface on macOS (for `NSVisualEffectView(.sidebar)`)
@@ -3120,12 +3129,15 @@ fn main() {
 
     let handle = app.handle();
     let wake_handle = handle.clone();
+    let focus_handle = handle.clone();
 
     app.on_ready(move |_| {
         let wh = wake_handle.clone();
+        let fh = focus_handle.clone();
         handle.update(move |s, _tx| {
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wh.wake());
             s.wake_cb = Some(Arc::clone(&wake_cb));
+            s.focus_window_cb = Some(Arc::new(move || fh.focus()));
             s.workbench.files.attach_wake_cb(Arc::clone(&wake_cb));
             s.attach_attachment_wake_cb(Arc::clone(&wake_cb));
             if !is_snap_mode {
@@ -15077,5 +15089,30 @@ new file mode 100644
             id_a.len() <= 40,
             "single-instance id must stay short for macOS/Linux unix socket limits: {id_a}"
         );
+    }
+
+    #[test]
+    fn reopen_focuses_visible_window_and_delegates_hidden_window_to_rune() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let mut state = DesktopState::new_live();
+        state.focus_window_cb = Some(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(false, 2.0));
+        rt.update(|s, tx| {
+            assert!(
+                !handle_app_reopen(s, false, tx),
+                "when no window is visible, reopen must fall through to Rune restore"
+            );
+            assert!(
+                handle_app_reopen(s, true, tx),
+                "when a window is already visible (e.g. behind another app), reopen must focus it"
+            );
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

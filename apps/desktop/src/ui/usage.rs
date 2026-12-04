@@ -188,7 +188,13 @@ fn build_header(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> 
         .as_ref()
         .filter(|s| s.synced_at_ms > 0)
         .map(|s| format!("最近同步：{}", format_relative_ms(s.synced_at_ms)))
-        .unwrap_or_else(|| "准备同步本地记录".to_owned());
+        .unwrap_or_else(|| {
+            if state.usage.loading {
+                "正在同步本地记录（首次升级约需 10–15 秒）…".to_owned()
+            } else {
+                "准备同步本地记录".to_owned()
+            }
+        });
 
     let source_count = active_brand_list(state, &agents).len();
     let subtitle = if let Some(ref err) = state.usage.error {

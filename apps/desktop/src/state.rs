@@ -3893,6 +3893,7 @@ pub struct DesktopState {
     pub terminal_drawer_frac: f32,
     pub pty_status: String,
     pub wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub focus_window_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     pub window_size: [f32; 2],
     // Composer & transcript image attachments cache + full-window lightbox
     pub attachment_image_cache: ImageCache,
@@ -4366,6 +4367,7 @@ impl Default for DesktopState {
             terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
             pty_status: "Headless 确定性仿真器".into(),
             wake_cb: None,
+            focus_window_cb: None,
             window_size: [1360.0, 860.0],
             attachment_image_cache: ImageCache::new(Arc::new(|| {})),
             composer_image_handles: HashMap::new(),
@@ -4602,6 +4604,7 @@ impl DesktopState {
             terminal_drawer_frac: TERMINAL_DRAWER_DEFAULT_FRAC,
             pty_status: "正在启动本机 PTY…".into(),
             wake_cb: None,
+            focus_window_cb: None,
             window_size: [1360.0, 860.0],
             attachment_image_cache: ImageCache::new(Arc::new(|| {})),
             composer_image_handles: HashMap::new(),
