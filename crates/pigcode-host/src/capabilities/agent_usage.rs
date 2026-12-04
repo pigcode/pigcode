@@ -84,6 +84,7 @@ pub struct AgentUsageConfig {
     pub claude_native_dir: Option<PathBuf>,
     pub codex_native_dir: Option<PathBuf>,
     pub opencode_native_data_dir: Option<PathBuf>,
+    pub gemini_native_dir: Option<PathBuf>,
     pub inherit_process_opencode_env: bool,
     pub claude_cli_override: Option<PathBuf>,
     pub codex_cli_override: Option<PathBuf>,
@@ -103,6 +104,10 @@ impl Default for AgentUsageConfig {
             claude_native_dir: default_home_dir().map(|h| h.join(".claude")),
             codex_native_dir: default_home_dir().map(|h| h.join(".codex")),
             opencode_native_data_dir: default_opencode_data_dir(),
+            gemini_native_dir: std::env::var_os("GEMINI_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| default_home_dir().map(|h| h.join(".gemini"))),
             inherit_process_opencode_env: true,
             claude_cli_override: None,
             codex_cli_override: None,
@@ -284,6 +289,7 @@ impl AgentUsageManager {
             claude_native_dir: self.inner.config.claude_native_dir.clone(),
             codex_native_dir: self.inner.config.codex_native_dir.clone(),
             opencode_native_data_dir: self.inner.config.opencode_native_data_dir.clone(),
+            gemini_native_dir: self.inner.config.gemini_native_dir.clone(),
         };
         sync_external_usage_sources(
             targets,

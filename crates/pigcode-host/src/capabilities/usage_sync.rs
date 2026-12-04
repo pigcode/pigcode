@@ -1,6 +1,7 @@
 //! Incremental read-only local session usage scanners for Claude Code (`.jsonl`),
-//! OpenCode (`opencode.db` + `-wal`), and Codex (`sessions/**/*.jsonl`), persisted into
-//! Host SQLite (`external_usage_records` + `usage_sync_state`) for fast `usage.summary` queries.
+//! OpenCode (`opencode.db` + `-wal`), Codex (`sessions/**/*.jsonl`), and Antigravity
+//! (`~/.gemini/{antigravity,antigravity-cli,antigravity-acp}/conversations/*.db`), persisted
+//! into Host SQLite (`external_usage_records` + `usage_sync_state`) for fast `usage.summary` queries.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -24,6 +25,9 @@ const MAX_JSONL_FILES: usize = 250;
 /// Maximum aggregate bytes read across JSONL files in one scan pass (`64 MiB`).
 const MAX_JSONL_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum Antigravity conversation SQLite files scanned per `conversations/` directory in one pass.
+const MAX_ANTIGRAVITY_DBS: usize = 400;
+
 /// Maximum depth when walking session subdirectories.
 const MAX_WALK_DEPTH: usize = 6;
 
@@ -44,6 +48,7 @@ pub struct UsageSyncRoots {
     pub claude_native_dir: Option<PathBuf>,
     pub codex_native_dir: Option<PathBuf>,
     pub opencode_native_data_dir: Option<PathBuf>,
+    pub gemini_native_dir: Option<PathBuf>,
 }
 
 impl UsageSyncRoots {
@@ -54,10 +59,15 @@ impl UsageSyncRoots {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|h| h.join(".local").join("share")));
+        let gemini_native_dir = std::env::var_os("GEMINI_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".gemini")));
         Self {
             claude_native_dir: home.as_ref().map(|h| h.join(".claude")),
             codex_native_dir: home.as_ref().map(|h| h.join(".codex")),
             opencode_native_data_dir: xdg_data.map(|d| d.join("opencode")),
+            gemini_native_dir,
         }
     }
 }
@@ -147,11 +157,41 @@ fn scan_all_targets_blocking(
     let mut ordered: Vec<&UsageSyncTarget> = targets.iter().collect();
     ordered.sort_by_key(|t| (!t.is_default_slot, t.instance_id.as_str()));
 
+    let has_unisolated_antigravity = ordered.iter().any(|t| {
+        t.provider == InstanceProviderKind::Antigravity
+            && t.config_dir.is_none()
+            && t.env
+                .get("GEMINI_HOME")
+                .is_none_or(|v| v.trim().is_empty())
+    });
+
     let mut claimed_dirs: HashSet<(InstanceProviderKind, PathBuf)> = HashSet::new();
     let mut all_records = Vec::new();
     let mut all_watermarks = Vec::new();
 
     for target in ordered {
+        if target.provider == InstanceProviderKind::Antigravity {
+            for conv_dir in resolve_antigravity_conversation_dirs(
+                target,
+                roots,
+                has_unisolated_antigravity,
+            ) {
+                let canonical = fs::canonicalize(&conv_dir).unwrap_or_else(|_| conv_dir.clone());
+                if !claimed_dirs.insert((InstanceProviderKind::Antigravity, canonical)) {
+                    continue;
+                }
+                scan_antigravity_conversations_dir_incremental(
+                    &target.instance_id,
+                    &conv_dir,
+                    watermarks,
+                    now_ms,
+                    &mut all_records,
+                    &mut all_watermarks,
+                );
+            }
+            continue;
+        }
+
         let Some(dir) = resolve_target_data_dir(target, roots) else {
             continue;
         };
@@ -740,6 +780,432 @@ pub fn scan_codex_dir_incremental(
     }
 }
 
+/// Resolves Antigravity `conversations/` directories for a target instance.
+///
+/// Always includes the instance's own isolated `config_dir` subdirectories when configured,
+/// and attributes native `~/.gemini/{antigravity,antigravity-cli,antigravity-acp}/conversations`
+/// once to either an un-isolated instance or (when all Antigravity instances have isolated OAuth
+/// directories) the canonical default `antigravity-acp` slot.
+fn resolve_antigravity_conversation_dirs(
+    target: &UsageSyncTarget,
+    roots: &UsageSyncRoots,
+    has_unisolated_antigravity: bool,
+) -> Vec<PathBuf> {
+    let mut gemini_roots: Vec<PathBuf> = Vec::new();
+    if let Some(custom_home) = target
+        .env
+        .get("GEMINI_HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        gemini_roots.push(PathBuf::from(custom_home));
+    } else if let Some(cfg) = target.config_dir.as_ref() {
+        gemini_roots.push(cfg.clone());
+        if target.is_default_slot
+            && !has_unisolated_antigravity
+            && let Some(native) = roots.gemini_native_dir.as_ref()
+        {
+            gemini_roots.push(native.clone());
+        }
+    } else if let Some(native) = roots.gemini_native_dir.as_ref() {
+        gemini_roots.push(native.clone());
+    }
+
+    let mut conv_dirs = Vec::new();
+    for root in gemini_roots {
+        for sub in ["antigravity", "antigravity-cli", "antigravity-acp"] {
+            let candidate = root.join(sub).join("conversations");
+            if candidate.is_dir() {
+                conv_dirs.push(candidate);
+            }
+        }
+        let direct = root.join("conversations");
+        if direct.is_dir() {
+            conv_dirs.push(direct);
+        }
+    }
+    conv_dirs
+}
+
+enum PbVal<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+}
+
+fn pb_read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while *pos < buf.len() && shift < 64 {
+        let b = buf[*pos];
+        *pos += 1;
+        val |= u64::from(b & 0x7f) << shift;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn pb_decode_fields(buf: &[u8]) -> Vec<(u32, PbVal<'_>)> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < buf.len() {
+        let Some(key) = pb_read_varint(buf, &mut pos) else {
+            break;
+        };
+        let field = (key >> 3) as u32;
+        let wire = (key & 0x7) as u8;
+        match wire {
+            0 => {
+                let Some(v) = pb_read_varint(buf, &mut pos) else {
+                    break;
+                };
+                out.push((field, PbVal::Varint(v)));
+            }
+            1 => {
+                if pos.saturating_add(8) > buf.len() {
+                    break;
+                }
+                pos += 8;
+            }
+            2 => {
+                let Some(len_u64) = pb_read_varint(buf, &mut pos) else {
+                    break;
+                };
+                let Ok(len) = usize::try_from(len_u64) else {
+                    break;
+                };
+                if len > buf.len().saturating_sub(pos) {
+                    break;
+                }
+                let slice = &buf[pos..pos + len];
+                pos += len;
+                out.push((field, PbVal::Bytes(slice)));
+            }
+            5 => {
+                if pos.saturating_add(4) > buf.len() {
+                    break;
+                }
+                pos += 4;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn pb_extract_timestamp_ms(buf: &[u8]) -> Option<i64> {
+    for (f, val) in pb_decode_fields(buf) {
+        if f == 1
+            && let PbVal::Varint(secs) = val
+            && secs > 1_000_000_000
+        {
+            return i64::try_from(secs).ok().and_then(|s| s.checked_mul(1000));
+        }
+    }
+    None
+}
+
+/// Scans an Antigravity `conversations/` directory (`*.db` + `-wal`) incrementally by file mtime,
+/// decoding per-turn token telemetry from `gen_metadata` and matching exact turn timestamps from
+/// `steps.metadata` / `trajectory_metadata_blob`.
+pub fn scan_antigravity_conversations_dir_incremental(
+    instance_id: &str,
+    conv_dir: &Path,
+    watermarks: &HashMap<String, (i64, i64)>,
+    now_ms: i64,
+    out_records: &mut Vec<ExternalUsageRecord>,
+    out_watermarks: &mut Vec<UsageSyncWatermark>,
+) {
+    let Ok(entries) = fs::read_dir(conv_dir) else {
+        return;
+    };
+
+    let mut db_files: Vec<(i64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("db") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let db_mtime_ns = meta.modified().map(system_time_to_nanos).unwrap_or(0);
+        let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+        let wal_mtime_ns = fs::metadata(&wal_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(system_time_to_nanos)
+            .unwrap_or(0);
+        let eff_mtime_ns = db_mtime_ns.max(wal_mtime_ns);
+        db_files.push((eff_mtime_ns, path));
+    }
+
+    db_files.sort_by_key(|b| std::cmp::Reverse(b.0));
+    db_files.truncate(MAX_ANTIGRAVITY_DBS);
+
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+
+    for (eff_mtime_ns, path) in db_files {
+        let sync_key = format!("antigravity:{instance_id}:{}", path.display());
+        if let Some((prev_mtime, _)) = watermarks.get(&sync_key)
+            && eff_mtime_ns <= *prev_mtime
+        {
+            continue;
+        }
+
+        let Ok(conn) = rusqlite::Connection::open_with_flags(&path, flags) else {
+            continue;
+        };
+        drop(conn.busy_timeout(Duration::from_millis(100)));
+
+        // Fast check: skip conversation DBs without any `gen_metadata` rows.
+        let gm_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM gen_metadata", [], |row| row.get(0))
+            .unwrap_or(0);
+        if gm_count <= 0 {
+            out_watermarks.push(UsageSyncWatermark {
+                sync_key,
+                last_mtime_ns: eff_mtime_ns,
+                last_offset: 0,
+                updated_at_ms: now_ms,
+            });
+            continue;
+        }
+
+        // Index exact per-turn timestamps from `steps.metadata` keyed by `response_id` & `step_idx`.
+        let mut resp_ts: HashMap<String, i64> = HashMap::new();
+        let mut step_ts: HashMap<i64, i64> = HashMap::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL")
+            && let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+        {
+            for (step_idx, meta_blob) in rows.flatten() {
+                let mut best_ts: Option<i64> = None;
+                let mut resp_id: Option<String> = None;
+                for (f, val) in pb_decode_fields(&meta_blob) {
+                    match (f, val) {
+                        (7 | 8, PbVal::Bytes(b)) => {
+                            if let Some(ts) = pb_extract_timestamp_ms(b) {
+                                best_ts = Some(ts);
+                            }
+                        }
+                        (6 | 1, PbVal::Bytes(b)) if best_ts.is_none() => {
+                            if let Some(ts) = pb_extract_timestamp_ms(b) {
+                                best_ts = Some(ts);
+                            }
+                        }
+                        (35, PbVal::Bytes(b)) => {
+                            if let Ok(s) = std::str::from_utf8(b)
+                                && !s.is_empty()
+                            {
+                                resp_id = Some(s.to_owned());
+                            }
+                        }
+                        (9, PbVal::Bytes(b)) if resp_id.is_none() => {
+                            for (sf, sval) in pb_decode_fields(b) {
+                                if sf == 7
+                                    && let PbVal::Bytes(rb) = sval
+                                    && let Ok(s) = std::str::from_utf8(rb)
+                                    && !s.is_empty()
+                                {
+                                    resp_id = Some(s.to_owned());
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(ts) = best_ts {
+                    step_ts.insert(step_idx, ts);
+                    if let Some(rid) = resp_id {
+                        resp_ts.insert(rid, ts);
+                    }
+                }
+            }
+        }
+
+        // Conversation-level fallback timestamp from `trajectory_metadata_blob`.
+        let traj_ts_ms: Option<i64> = conn
+            .query_row(
+                "SELECT data FROM trajectory_metadata_blob LIMIT 1",
+                [],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .ok()
+            .and_then(|blob| {
+                pb_decode_fields(&blob).into_iter().find_map(|(f, val)| {
+                    if f == 2
+                        && let PbVal::Bytes(b) = val
+                    {
+                        pb_extract_timestamp_ms(b)
+                    } else {
+                        None
+                    }
+                })
+            });
+        let file_mtime_ms = if eff_mtime_ns > 0 {
+            eff_mtime_ns / 1_000_000
+        } else {
+            now_ms
+        };
+        let conv_stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("conv");
+
+        if let Ok(mut stmt) = conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
+            && let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+        {
+            for (gm_idx, data_blob) in rows.flatten() {
+                let Some(meta_slice) = pb_decode_fields(&data_blob).into_iter().find_map(|(f, v)| {
+                    if f == 1
+                        && let PbVal::Bytes(b) = v
+                    {
+                        Some(b)
+                    } else {
+                        None
+                    }
+                }) else {
+                    continue;
+                };
+
+                let mut usage_blob: Option<&[u8]> = None;
+                let mut model_19: Option<String> = None;
+                let mut model_21: Option<String> = None;
+                let mut last_step_index: Option<i64> = None;
+
+                for (f, val) in pb_decode_fields(meta_slice) {
+                    match (f, val) {
+                        (4, PbVal::Bytes(b)) => usage_blob = Some(b),
+                        (19, PbVal::Bytes(b)) => {
+                            if let Ok(s) = std::str::from_utf8(b) {
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty() {
+                                    model_19 = Some(trimmed.to_owned());
+                                }
+                            }
+                        }
+                        (21, PbVal::Bytes(b)) => {
+                            if let Ok(s) = std::str::from_utf8(b) {
+                                let trimmed = s.trim();
+                                if !trimmed.is_empty() {
+                                    model_21 = Some(trimmed.to_owned());
+                                }
+                            }
+                        }
+                        (20, PbVal::Bytes(b)) => {
+                            let mut k = None;
+                            let mut v = None;
+                            for (ef, ev) in pb_decode_fields(b) {
+                                if ef == 1
+                                    && let PbVal::Bytes(kb) = ev
+                                {
+                                    k = std::str::from_utf8(kb).ok();
+                                } else if ef == 2
+                                    && let PbVal::Bytes(vb) = ev
+                                {
+                                    v = std::str::from_utf8(vb).ok();
+                                }
+                            }
+                            if k == Some("last_step_index")
+                                && let Some(vs) = v
+                                && let Ok(parsed) = vs.parse::<i64>()
+                            {
+                                last_step_index = Some(parsed);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let Some(ub) = usage_blob else {
+                    continue;
+                };
+                let mut input_tokens = 0u64;
+                let mut output_tokens = 0u64;
+                let mut cached_input_tokens = 0u64;
+                let mut resp_id: Option<String> = None;
+                for (uf, uval) in pb_decode_fields(ub) {
+                    match (uf, uval) {
+                        (2, PbVal::Varint(v)) => input_tokens = v,
+                        (3, PbVal::Varint(v)) => output_tokens = v,
+                        (5, PbVal::Varint(v)) => cached_input_tokens = v,
+                        (7, PbVal::Bytes(b)) => {
+                            if let Ok(s) = std::str::from_utf8(b)
+                                && !s.is_empty()
+                            {
+                                resp_id = Some(s.to_owned());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                if input_tokens
+                    .saturating_add(output_tokens)
+                    .saturating_add(cached_input_tokens)
+                    == 0
+                {
+                    continue;
+                }
+
+                let model_id = model_19
+                    .or(model_21)
+                    .unwrap_or_else(|| "antigravity-unknown".to_owned());
+                let created_at_ms = resp_id
+                    .as_deref()
+                    .and_then(|rid| resp_ts.get(rid).copied())
+                    .or_else(|| {
+                        last_step_index.and_then(|si| {
+                            step_ts
+                                .get(&si)
+                                .or_else(|| step_ts.get(&(si + 1)))
+                                .copied()
+                        })
+                    })
+                    .or(traj_ts_ms)
+                    .unwrap_or(file_mtime_ms);
+                let cost_usd = estimate_cost_usd(
+                    &model_id,
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens,
+                );
+
+                out_records.push(ExternalUsageRecord {
+                    record_key: format!("antigravity:{instance_id}:{conv_stem}:{gm_idx}"),
+                    instance_id: instance_id.to_owned(),
+                    provider_kind: "antigravity".to_owned(),
+                    model_id,
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens,
+                    cost_usd,
+                    created_at_ms,
+                });
+            }
+        }
+
+        out_watermarks.push(UsageSyncWatermark {
+            sync_key,
+            last_mtime_ns: eff_mtime_ns,
+            last_offset: 0,
+            updated_at_ms: now_ms,
+        });
+    }
+}
+
 /// Normalizes Codex model slugs (lowercase, strip `provider/` prefix, strip `-YYYY-MM-DD` / `-YYYYMMDD`).
 #[must_use]
 pub fn normalize_codex_model(raw: &str) -> String {
@@ -1027,6 +1493,7 @@ mod tests {
             claude_native_dir: Some(claude_dir),
             codex_native_dir: Some(codex_dir),
             opencode_native_data_dir: Some(oc_dir),
+            gemini_native_dir: None,
         };
         let targets = vec![
             UsageSyncTarget {
@@ -1117,6 +1584,154 @@ mod tests {
         assert_eq!(oc_only.kpis.total_turns, 1);
         assert_eq!(oc_only.kpis.total_tokens, 5000);
         assert_eq!(oc_only.available_models, vec!["opencode-go/glm-5"]);
+
+        storage.shutdown().await.unwrap();
+    }
+
+    fn pb_encode_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_field_varint(out: &mut Vec<u8>, field: u32, v: u64) {
+        pb_encode_varint(out, u64::from(field) << 3);
+        pb_encode_varint(out, v);
+    }
+
+    fn pb_field_bytes(out: &mut Vec<u8>, field: u32, payload: &[u8]) {
+        pb_encode_varint(out, (u64::from(field) << 3) | 2);
+        pb_encode_varint(out, payload.len() as u64);
+        out.extend_from_slice(payload);
+    }
+
+    #[tokio::test]
+    async fn sync_antigravity_native_dirs_even_when_default_slot_has_isolated_oauth_config_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = StorageHandle::open(temp.path().join("host.db")).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let now_sec = (now_ms / 1000) as u64;
+
+        // Native `~/.gemini/antigravity/conversations/<id>.db` with protobuf steps + gen_metadata
+        let gemini_native = temp.path().join("native-gemini");
+        let native_conv_dir = gemini_native.join("antigravity").join("conversations");
+        fs::create_dir_all(&native_conv_dir).unwrap();
+        let isolated_dir = temp.path().join("isolated-antigravity");
+        fs::create_dir_all(isolated_dir.join("antigravity-acp").join("conversations")).unwrap();
+
+        let db_path = native_conv_dir.join("conv-001.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+
+            let mut ts_pb = Vec::new();
+            pb_field_varint(&mut ts_pb, 1, now_sec);
+            let mut step_meta = Vec::new();
+            pb_field_bytes(&mut step_meta, 7, &ts_pb);
+            pb_field_bytes(&mut step_meta, 35, b"resp-agy-1");
+            conn.execute(
+                "INSERT INTO steps (idx, metadata) VALUES (1, ?1)",
+                rusqlite::params![step_meta],
+            )
+            .unwrap();
+
+            let mut usage_pb = Vec::new();
+            pb_field_varint(&mut usage_pb, 2, 12_000);
+            pb_field_varint(&mut usage_pb, 3, 1_500);
+            pb_field_varint(&mut usage_pb, 5, 48_000);
+            pb_field_bytes(&mut usage_pb, 7, b"resp-agy-1");
+
+            let mut m1 = Vec::new();
+            pb_field_bytes(&mut m1, 4, &usage_pb);
+            pb_field_bytes(&mut m1, 19, b"gemini-4-neon");
+
+            let mut gm_pb = Vec::new();
+            pb_field_bytes(&mut gm_pb, 1, &m1);
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
+                rusqlite::params![gm_pb],
+            )
+            .unwrap();
+        }
+
+        let roots = UsageSyncRoots {
+            claude_native_dir: None,
+            codex_native_dir: None,
+            opencode_native_data_dir: None,
+            gemini_native_dir: Some(gemini_native),
+        };
+        let targets = vec![UsageSyncTarget {
+            instance_id: "antigravity-acp".to_owned(),
+            provider: InstanceProviderKind::Antigravity,
+            config_dir: Some(isolated_dir),
+            shadow_home: None,
+            env: BTreeMap::new(),
+            is_default_slot: true,
+        }];
+
+        let synced_at = sync_external_usage_sources(&targets, &roots, &storage, None, true).await;
+        let summary = storage
+            .query_usage_summary(
+                UsageSummaryParams {
+                    range: UsageRange::Today,
+                    provider_kind: Some("antigravity".to_owned()),
+                    ..UsageSummaryParams::default()
+                },
+                vec![UsageInstanceMeta {
+                    instance_id: "antigravity-acp".to_owned(),
+                    display_name: "Antigravity".to_owned(),
+                    provider_kind: "antigravity".to_owned(),
+                    accent_color: None,
+                }],
+                now_ms,
+                synced_at,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(summary.kpis.total_turns, 1);
+        assert_eq!(summary.kpis.input_tokens, 12_000);
+        assert_eq!(summary.kpis.output_tokens, 1_500);
+        assert_eq!(summary.kpis.cached_input_tokens, 48_000);
+        assert_eq!(summary.kpis.total_tokens, 61_500);
+        assert_eq!(summary.available_models, vec!["gemini-4-neon"]);
+        assert!(summary.kpis.estimated_cost_usd.is_some_and(|c| c > 0.0));
+
+        // Second sync without file modification hits watermark and keeps exact totals.
+        let synced_at_2 = sync_external_usage_sources(&targets, &roots, &storage, None, true).await;
+        let summary_2 = storage
+            .query_usage_summary(
+                UsageSummaryParams {
+                    range: UsageRange::Today,
+                    provider_kind: Some("antigravity".to_owned()),
+                    ..UsageSummaryParams::default()
+                },
+                vec![UsageInstanceMeta {
+                    instance_id: "antigravity-acp".to_owned(),
+                    display_name: "Antigravity".to_owned(),
+                    provider_kind: "antigravity".to_owned(),
+                    accent_color: None,
+                }],
+                now_ms,
+                synced_at_2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary_2.kpis.total_turns, 1);
+        assert_eq!(summary_2.kpis.total_tokens, 61_500);
 
         storage.shutdown().await.unwrap();
     }
