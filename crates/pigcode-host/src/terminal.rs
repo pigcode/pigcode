@@ -17,8 +17,9 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use pigcode_protocol::domain::{DeviceId, ProjectId, WorktreeId, WorktreeStatus};
 use pigcode_protocol::methods::{
@@ -53,6 +54,22 @@ pub const MAX_TERMINALS_PER_PEER: usize = 4;
 
 /// Maximum concurrent remote terminals allowed across the entire Host.
 pub const MAX_TERMINALS_GLOBAL: usize = 16;
+
+/// ANSI Device Status Report (DSR) cursor-position query emitted by Windows ConPTY at startup when
+/// `PSEUDOCONSOLE_INHERIT_CURSOR` is enabled (as in `portable-pty 0.9+`).
+const DSR_CURSOR_POSITION_QUERY: &[u8] = b"\x1b[6n";
+
+/// ANSI Cursor Position Report (CPR) origin reply (`row=1, col=1`) written once to unblock Windows
+/// ConPTY's initial cursor-inheritance handshake.
+const CPR_ORIGIN_REPLY: &[u8] = b"\x1b[1;1R";
+
+/// Maximum non-DSR startup bytes inspected before auto-disarming the one-shot startup DSR filter
+/// so subsequent interactive TUI cursor queries always pass through untouched.
+const MAX_INITIAL_DSR_SCAN_BYTES: usize = 256;
+
+/// Bounded wait before the first `terminal.write` on Windows so `\x1b[1;1R` is flushed to ConPTY
+/// before caller input arrives.
+const STARTUP_HANDSHAKE_WAIT: Duration = Duration::from_millis(1_500);
 
 /// Non-blocking notification sink callback for one remote terminal owner connection.
 pub type TerminalNotificationSink =
@@ -171,18 +188,179 @@ pub fn drain_valid_utf8_prefix(buf: &mut Vec<u8>, flush_incomplete: bool) -> Str
     out
 }
 
+/// Result of filtering one raw PTY read chunk through [`InitialDsrFilter`].
+struct DsrFilterResult {
+    /// Bytes to forward into the UTF-8 stream for the remote peer.
+    output: Vec<u8>,
+    /// True iff the initial `\x1b[6n` query was matched and stripped in this chunk, meaning the
+    /// caller must write [`CPR_ORIGIN_REPLY`] to the PTY input pipe.
+    reply_cpr: bool,
+    /// True iff startup probing is complete (either `\x1b[6n` was handled or the filter disarmed
+    /// after observing normal non-DSR shell output).
+    settled: bool,
+}
+
+/// One-shot filter for Windows ConPTY's initial `PSEUDOCONSOLE_INHERIT_CURSOR` DSR query
+/// (`\x1b[6n`).
+///
+/// `portable-pty 0.9+` creates Windows ConPTY sessions with `PSEUDOCONSOLE_INHERIT_CURSOR`, which
+/// causes `conhost.exe` to emit `\x1b[6n` and block all shell I/O until it receives a Cursor
+/// Position Report (`\x1b[row;colR`) on the input pipe. Because `RemoteTerminalManager` streams
+/// raw PTY bytes without a local VT emulator, intercepting and answering ONLY the initial startup
+/// `\x1b[6n` unblocks Windows shells immediately while letting all later TUI `\x1b[6n` queries
+/// flow straight to the remote terminal emulator.
+struct InitialDsrFilter {
+    active: bool,
+    carry: Vec<u8>,
+    observed_bytes: usize,
+}
+
+impl InitialDsrFilter {
+    fn new(enabled: bool) -> Self {
+        Self {
+            active: enabled,
+            carry: Vec::new(),
+            observed_bytes: 0,
+        }
+    }
+
+    fn process(&mut self, input: &[u8]) -> DsrFilterResult {
+        if !self.active {
+            return DsrFilterResult {
+                output: input.to_vec(),
+                reply_cpr: false,
+                settled: true,
+            };
+        }
+
+        let mut combined = Vec::with_capacity(self.carry.len() + input.len());
+        combined.extend_from_slice(&self.carry);
+        combined.extend_from_slice(input);
+        self.carry.clear();
+
+        if let Some(pos) = find_subslice(&combined, DSR_CURSOR_POSITION_QUERY) {
+            let mut output = Vec::with_capacity(combined.len() - DSR_CURSOR_POSITION_QUERY.len());
+            output.extend_from_slice(&combined[..pos]);
+            output.extend_from_slice(&combined[pos + DSR_CURSOR_POSITION_QUERY.len()..]);
+            self.active = false;
+            return DsrFilterResult {
+                output,
+                reply_cpr: true,
+                settled: true,
+            };
+        }
+
+        let tail_len = trailing_prefix_len(&combined, DSR_CURSOR_POSITION_QUERY);
+        let emit_len = combined.len() - tail_len;
+        self.observed_bytes = self.observed_bytes.saturating_add(emit_len);
+
+        if self.observed_bytes >= MAX_INITIAL_DSR_SCAN_BYTES {
+            self.active = false;
+            return DsrFilterResult {
+                output: combined,
+                reply_cpr: false,
+                settled: true,
+            };
+        }
+
+        self.carry.extend_from_slice(&combined[emit_len..]);
+        combined.truncate(emit_len);
+        DsrFilterResult {
+            output: combined,
+            reply_cpr: false,
+            settled: false,
+        }
+    }
+
+    fn flush(&mut self) -> Vec<u8> {
+        self.active = false;
+        std::mem::take(&mut self.carry)
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn trailing_prefix_len(buf: &[u8], needle: &[u8]) -> usize {
+    let max_prefix = needle.len().saturating_sub(1).min(buf.len());
+    for len in (1..=max_prefix).rev() {
+        if buf[buf.len() - len..] == needle[..len] {
+            return len;
+        }
+    }
+    0
+}
+
+/// Synchronizes initial Windows ConPTY DSR handshake completion with the first `terminal.write`
+/// call so `\x1b[1;1R` always precedes caller input; zero-cost atomic fast-path once ready.
+struct StartupHandshakeGate {
+    ready_fast: AtomicBool,
+    ready_lock: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl StartupHandshakeGate {
+    fn new(initially_ready: bool) -> Self {
+        Self {
+            ready_fast: AtomicBool::new(initially_ready),
+            ready_lock: Mutex::new(initially_ready),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn mark_ready(&self) {
+        if self.ready_fast.load(Ordering::Acquire) {
+            return;
+        }
+        let mut ready = self
+            .ready_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*ready {
+            *ready = true;
+            self.ready_fast.store(true, Ordering::Release);
+            self.condvar.notify_all();
+        }
+    }
+
+    fn wait_ready(&self, timeout: Duration) {
+        if self.ready_fast.load(Ordering::Acquire) {
+            return;
+        }
+        let guard = self
+            .ready_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard {
+            return;
+        }
+        let (_guard, _wait_result) = self
+            .condvar
+            .wait_timeout_while(guard, timeout, |ready| !*ready)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
 struct ActiveTerminalSession {
     owner_connection_id: Uuid,
     owner_device_id: DeviceId,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     closed: Arc<AtomicBool>,
+    startup_gate: Arc<StartupHandshakeGate>,
 }
 
 impl ActiveTerminalSession {
     fn terminate(&self) {
         self.closed.store(true, Ordering::Release);
+        self.startup_gate.mark_ready();
         if let Ok(mut child) = self.child.lock() {
             let _kill = child.kill();
         }
@@ -296,14 +474,17 @@ impl RemoteTerminalManager {
                 })??;
 
         let closed = Arc::new(AtomicBool::new(false));
+        let writer = Arc::new(Mutex::new(spawned.writer));
         let child = Arc::new(Mutex::new(spawned.child));
+        let startup_gate = Arc::new(StartupHandshakeGate::new(!cfg!(windows)));
         let session = Arc::new(ActiveTerminalSession {
             owner_connection_id: connection_id,
             owner_device_id: device_id,
             master: Mutex::new(spawned.master),
-            writer: Mutex::new(spawned.writer),
+            writer: Arc::clone(&writer),
             child: Arc::clone(&child),
             closed: Arc::clone(&closed),
+            startup_gate: Arc::clone(&startup_gate),
         });
 
         // Re-check capacity atomically under lock before inserting to prevent TOCTOU races.
@@ -330,7 +511,9 @@ impl RemoteTerminalManager {
         let reader_session_id = session_id.clone();
         let reader_closed = Arc::clone(&closed);
         let reader_child = Arc::clone(&child);
-        let mut reader = spawned.reader;
+        let reader_writer = Arc::clone(&writer);
+        let reader_startup_gate = Arc::clone(&startup_gate);
+        let reader = spawned.reader;
 
         if let Err(err) = thread::Builder::new()
             .name(format!(
@@ -340,9 +523,11 @@ impl RemoteTerminalManager {
             .spawn(move || {
                 run_pty_reader_loop(
                     reader_session_id,
-                    &mut reader,
+                    reader,
+                    reader_writer,
                     reader_child,
                     reader_closed,
+                    reader_startup_gate,
                     sink,
                     sessions_map,
                 );
@@ -392,6 +577,7 @@ impl RemoteTerminalManager {
         }
 
         let session = self.lookup_owned_session(connection_id, device_id, session_id)?;
+        session.startup_gate.wait_ready(STARTUP_HANDSHAKE_WAIT);
         let mut writer = session
             .writer
             .lock()
@@ -683,36 +869,72 @@ fn build_shell_command(cwd: &PathBuf, effective_path: Option<OsString>) -> Shell
     ShellCmd(Some(cmd))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_pty_reader_loop(
     session_id: String,
-    reader: &mut Box<dyn Read + Send>,
+    mut reader: Box<dyn Read + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     closed: Arc<AtomicBool>,
+    startup_gate: Arc<StartupHandshakeGate>,
     sink: TerminalNotificationSink,
     sessions: Arc<Mutex<HashMap<String, Arc<ActiveTerminalSession>>>>,
 ) {
     let mut read_buf = [0u8; 4096];
     let mut utf8_pending: Vec<u8> = Vec::with_capacity(8192);
+    let mut dsr_filter = InitialDsrFilter::new(cfg!(windows));
     let mut seq: u64 = 0;
 
     loop {
-        if closed.load(Ordering::Acquire) {
+        if cfg!(unix) && closed.load(Ordering::Acquire) {
             break;
         }
         match reader.read(&mut read_buf) {
             Ok(0) => break,
             Ok(n) => {
-                utf8_pending.extend_from_slice(&read_buf[..n]);
+                let filtered = dsr_filter.process(&read_buf[..n]);
+                if filtered.reply_cpr {
+                    if let Ok(mut w) = writer.lock()
+                        && let Err(err) = w.write_all(CPR_ORIGIN_REPLY).and_then(|()| w.flush())
+                    {
+                        debug!(
+                            session_id = %session_id,
+                            error = %err,
+                            "failed replying to initial Windows ConPTY DSR query"
+                        );
+                    }
+                    startup_gate.mark_ready();
+                } else if filtered.settled {
+                    startup_gate.mark_ready();
+                }
+
+                if closed.load(Ordering::Acquire) {
+                    // On Unix, closing the master fd never blocks; exit immediately.
+                    // On Windows, keep draining until EOF so `ClosePseudoConsole` never deadlocks
+                    // waiting on an unread ConPTY output pipe.
+                    if cfg!(unix) {
+                        break;
+                    }
+                    continue;
+                }
+
+                if filtered.output.is_empty() {
+                    continue;
+                }
+                utf8_pending.extend_from_slice(&filtered.output);
                 let text = drain_valid_utf8_prefix(&mut utf8_pending, false);
                 if text.is_empty() {
                     continue;
                 }
                 if emit_chunked_output(&session_id, &text, &mut seq, &sink).is_err() {
                     closed.store(true, Ordering::Release);
+                    startup_gate.mark_ready();
                     if let Ok(mut ch) = child.lock() {
                         let _kill = ch.kill();
                     }
-                    break;
+                    if cfg!(unix) {
+                        break;
+                    }
                 }
             }
             Err(err) => {
@@ -722,7 +944,13 @@ fn run_pty_reader_loop(
         }
     }
 
+    startup_gate.mark_ready();
+
     if !closed.load(Ordering::Acquire) {
+        let trailing_dsr = dsr_filter.flush();
+        if !trailing_dsr.is_empty() {
+            utf8_pending.extend_from_slice(&trailing_dsr);
+        }
         let leftover = drain_valid_utf8_prefix(&mut utf8_pending, true);
         if !leftover.is_empty()
             && emit_chunked_output(&session_id, &leftover, &mut seq, &sink).is_err()
@@ -730,6 +958,11 @@ fn run_pty_reader_loop(
             debug!(session_id = %session_id, "terminal sink closed while flushing trailing output");
         }
     }
+
+    // Explicitly close PTY reader & writer handles BEFORE waiting on the child or removing the
+    // session from `sessions` (which may drop `MasterPty` -> `ClosePseudoConsole` on Windows).
+    drop(reader);
+    drop(writer);
 
     let exit_code = child
         .lock()
@@ -846,5 +1079,89 @@ mod tests {
         let eof = drain_valid_utf8_prefix(&mut pending, true);
         assert_eq!(eof, "\u{FFFD}");
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn initial_dsr_filter_answers_and_strips_only_first_startup_query() {
+        let mut filter = InitialDsrFilter::new(true);
+
+        let first = filter.process(b"\x1b[6n");
+        assert!(first.reply_cpr);
+        assert!(first.settled);
+        assert!(first.output.is_empty());
+
+        // Later TUI apps emitting `\x1b[6n` must pass straight through to the remote terminal.
+        let second = filter.process(b"vim:\x1b[6n:end");
+        assert!(!second.reply_cpr);
+        assert!(second.settled);
+        assert_eq!(second.output, b"vim:\x1b[6n:end");
+    }
+
+    #[test]
+    fn initial_dsr_filter_handles_split_chunks_and_preserves_surrounding_bytes() {
+        let mut filter = InitialDsrFilter::new(true);
+
+        let c1 = filter.process(b"\x1b[?9001h\x1b[");
+        assert!(!c1.reply_cpr);
+        assert!(!c1.settled);
+        assert_eq!(c1.output, b"\x1b[?9001h");
+
+        let c2 = filter.process(b"6");
+        assert!(!c2.reply_cpr);
+        assert!(!c2.settled);
+        assert!(c2.output.is_empty());
+
+        let c3 = filter.process(b"nC:\\>echo hi\x1b[6n");
+        assert!(c3.reply_cpr);
+        assert!(c3.settled);
+        assert_eq!(c3.output, b"C:\\>echo hi\x1b[6n");
+    }
+
+    #[test]
+    fn initial_dsr_filter_disarms_after_normal_output_and_flushes_eof_prefix() {
+        let mut filter = InitialDsrFilter::new(true);
+        let banner = vec![b'A'; MAX_INITIAL_DSR_SCAN_BYTES];
+        let res = filter.process(&banner);
+        assert!(!res.reply_cpr);
+        assert!(res.settled);
+        assert_eq!(res.output, banner);
+
+        // Once auto-disarmed, any later `\x1b[6n` passes through untouched.
+        let later = filter.process(b"\x1b[6n");
+        assert!(!later.reply_cpr);
+        assert_eq!(later.output, b"\x1b[6n");
+
+        // Partial prefix held at EOF is flushed without losing bytes.
+        let mut eof_filter = InitialDsrFilter::new(true);
+        let partial = eof_filter.process(b"ok\x1b[6");
+        assert_eq!(partial.output, b"ok");
+        assert_eq!(eof_filter.flush(), b"\x1b[6");
+
+        // Disabled mode (Unix) passes `\x1b[6n` through immediately.
+        let mut disabled = InitialDsrFilter::new(false);
+        let unix_res = disabled.process(b"\x1b[6n");
+        assert!(!unix_res.reply_cpr);
+        assert!(unix_res.settled);
+        assert_eq!(unix_res.output, b"\x1b[6n");
+    }
+
+    #[test]
+    fn startup_handshake_gate_wakes_waiter_when_marked_ready() {
+        let already = StartupHandshakeGate::new(true);
+        already.wait_ready(Duration::from_secs(1));
+
+        let gate = Arc::new(StartupHandshakeGate::new(false));
+        let signaler = Arc::clone(&gate);
+        let start = std::time::Instant::now();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            signaler.mark_ready();
+        });
+        gate.wait_ready(Duration::from_secs(2));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "startup gate must wake promptly when marked ready"
+        );
+        handle.join().expect("join signaler");
     }
 }

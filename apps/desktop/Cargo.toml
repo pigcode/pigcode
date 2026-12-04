@@ -8,7 +8,12 @@ description = "Native GPU desktop client for Pigcode built on anomalyco/rune."
 
 [dependencies]
 base64 = { workspace = true }
+bytes = { workspace = true }
 chrono = { workspace = true }
+hex = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 pigcode-client = { workspace = true }
 pigcode-host = { workspace = true }
 pigcode-protocol = { workspace = true }
@@ -16,12 +21,18 @@ pigcode-terminal = { workspace = true }
 qrcode = { workspace = true }
 rune = { workspace = true, features = ["native-file-dialog"] }
 rune-kit = { workspace = true }
+rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
 sysinfo = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
+webpki-roots = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

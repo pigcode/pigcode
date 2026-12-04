@@ -56,10 +56,10 @@ use pigcode_protocol::methods::{
     DevicesListResult, HostStatusResult, ProjectListResult, PushRegisterResult,
     PushUnregisterResult, RelayAcknowledgeResult, RequestDetailsResult, RunAnswerQuestionResult,
     RunInterruptResult, RunRespondApprovalResult, RunStartResult, TerminalCloseResult,
-    TerminalOpenResult, TerminalOutputNotification, TerminalResizeResult, TerminalWriteResult,
-    ThreadCreateResult, ThreadDeltaParams, ThreadDraftOptionsResult, ThreadEventsResult,
-    ThreadListResult, ThreadSubscribeResult, ThreadUnsubscribeResult, ThreadUpdateResult,
-    desktop_only, notifications, shared,
+    TerminalExitNotification, TerminalOpenResult, TerminalOutputNotification, TerminalResizeResult,
+    TerminalWriteResult, ThreadCreateResult, ThreadDeltaParams, ThreadDraftOptionsResult,
+    ThreadEventsResult, ThreadListResult, ThreadSubscribeResult, ThreadUnsubscribeResult,
+    ThreadUpdateResult, desktop_only, notifications, shared,
 };
 use pigcode_protocol::noise::{NoiseHandshake, StaticKeypair};
 use pigcode_protocol::pairing::{HandshakeControlFrame, NoiseMsg0Payload, TransportChannel};
@@ -3518,9 +3518,17 @@ async fn mobile_remote_terminal_pty_lifecycle_cjk_isolation_limits_and_disconnec
     assert!(write_res.accepted);
 
     let mut collected = String::new();
+    let mut exit_events: Vec<Option<i32>> = Vec::new();
     let mut last_seq = 0u64;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    while tokio::time::Instant::now() < deadline && !collected.contains(marker) {
+    let output_timeout = if cfg!(windows) {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(8)
+    };
+    let deadline = tokio::time::Instant::now() + output_timeout;
+    while tokio::time::Instant::now() < deadline
+        && !strip_ansi_sequences(&collected).contains(marker)
+    {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match timeout(remaining, rx_a.recv()).await {
             Ok(Some(notif)) if notif.method == notifications::TERMINAL_OUTPUT => {
@@ -3535,13 +3543,22 @@ async fn mobile_remote_terminal_pty_lifecycle_cjk_isolation_limits_and_disconnec
                     collected.push_str(&payload.data);
                 }
             }
+            Ok(Some(notif)) if notif.method == notifications::TERMINAL_EXIT => {
+                let payload: TerminalExitNotification =
+                    serde_json::from_value(notif.params).expect("decode TerminalExitNotification");
+                if payload.session_id == opened.session_id {
+                    exit_events.push(payload.exit_code);
+                    break;
+                }
+            }
             Ok(Some(_)) => {}
             _ => break,
         }
     }
+    let plain_output = strip_ansi_sequences(&collected);
     assert!(
-        collected.contains(marker),
-        "expected terminal.output to contain `{marker}`, got `{collected}`"
+        plain_output.contains(marker),
+        "expected terminal.output to contain `{marker}`, plain={plain_output:?}, raw={collected:?}, exit_events={exit_events:?}"
     );
 
     // 6. Per-peer 4-session limit: open 3 more (total 4), 5th must fail with CONFLICT.
@@ -3610,4 +3627,53 @@ async fn recv_decrypted_message(
             return full;
         }
     }
+}
+
+/// Strips ANSI CSI (`ESC [ ... final`), OSC (`ESC ] ... BEL/ST`), and 2-byte ESC sequences while
+/// preserving UTF-8 characters intact so terminal assertions stay resilient to Windows ConPTY VT
+/// framing.
+fn strip_ansi_sequences(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

@@ -1508,9 +1508,11 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
         )
         .child(icon(&icons::CHEVRON_DOWN, 13.0).color(t.text_muted));
 
+    let has_app_update = state.settings.app_update.has_available_update();
     let sec_row = |sec: SettingsSection, glyph: &'static Icon| {
         let active = state.settings.section == sec;
-        flat_nav_row(
+        let show_dot = sec == SettingsSection::General && has_app_update;
+        let mut r = flat_nav_row(
             format!("settings-nav-{sec:?}"),
             glyph,
             sec.label(),
@@ -1520,7 +1522,17 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
         )
         .on_press(move |s: &mut DesktopState| {
             s.open_settings(sec);
-        })
+        });
+        if show_dot {
+            r = r.child(
+                el().key("settings-nav-general-update-dot")
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(t.primary_bg)
+                    .a11y_hidden(),
+            );
+        }
+        r
     };
 
     col()

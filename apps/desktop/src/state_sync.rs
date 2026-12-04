@@ -27,25 +27,26 @@ use pigcode_protocol::{
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
+use crate::app_update::{self, AppUpdateCheckOutcome};
 use crate::composer::{
     ComposerImageDraft, ThreadMentionRef, TriggerKind, parse_slash_command, path_looks_like_image,
 };
 use crate::host_bridge::{
-    BridgeCommand, BridgeEvent, DesktopUiPrefs, HostBridge, UploadImagePayload,
-    format_relative_timestamp,
+    BridgeCommand, BridgeEvent, DesktopUiPrefs, HostBridge, HostM3Status, UploadImagePayload,
+    format_relative_timestamp, open_external_https_url,
 };
 use crate::state::{
     AGENT_ACCENT_PALETTE, ActivePairingState, AddAgentMoreSourceTab, AddAgentWizardState,
     AddAgentWizardStep, AgentAuthFlowUiState, AgentConfigItem, AgentDetailDraft, AgentModelItem,
-    AntigravityAuthMode, AppearanceFontSizeField, AppearanceHexField, CLAUDE_GATEWAY_PRESETS,
-    CheckpointItem, CheckpointPhase, ClaudeAuthMode, CodexAuthMode, CodexCreateAuthMode,
-    CustomAcpDraft, DesktopState, HomeView, HostUiMeta, ImageLightboxState,
+    AntigravityAuthMode, AppUpdatePhase, AppearanceFontSizeField, AppearanceHexField,
+    CLAUDE_GATEWAY_PRESETS, CheckpointItem, CheckpointPhase, ClaudeAuthMode, CodexAuthMode,
+    CodexCreateAuthMode, CustomAcpDraft, DesktopState, HomeView, HostUiMeta, ImageLightboxState,
     LocalPreviewProbeStatus, McpEditorDraft, McpImportDraft, McpModal, McpTransportChoice,
-    MultiInstanceProvider, NewInstanceDraft, OptimisticUserMessage, PrimaryNav, ProjectUiItem,
-    RemoteHostDialog, RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow,
-    SettingsSection, SkillEditorDraft, SkillImportDraft, ThreadDisplay, TurnCheckpointDiff,
-    WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind, detect_claude_gateway_preset,
-    schedule_label_for_mins,
+    MultiInstanceProvider, NewInstanceDraft, OnboardingStep, OptimisticUserMessage, PrimaryNav,
+    ProjectUiItem, RemoteHostDialog, RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask,
+    SecretKvRow, SettingsSection, SkillEditorDraft, SkillImportDraft, ThreadDisplay,
+    TurnCheckpointDiff, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind,
+    detect_claude_gateway_preset, schedule_label_for_mins,
 };
 use crate::ui::theme::{
     AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
@@ -254,6 +255,9 @@ impl DesktopState {
                     slot.pairing_view = payload.pairing_view;
                     slot.devices = payload.devices;
                 }
+                self.settings
+                    .host_m3_status
+                    .insert(host_id.0.clone(), payload.host_status);
                 if self.settings.active_host_id == host_id.0 {
                     self.settings.host_name_edit.replace_text(&host_name);
                 }
@@ -274,6 +278,10 @@ impl DesktopState {
                 {
                     self.restored_initial_thread = true;
                     self.open_thread(&target_tid);
+                }
+
+                if !is_remote {
+                    self.evaluate_startup_onboarding_and_updates();
                 }
 
                 if is_remote {
@@ -1590,6 +1598,71 @@ impl DesktopState {
                 }
                 self.show_toast(error);
             }
+            BridgeEvent::HostStatusLoaded { host_id, status } => {
+                self.settings.host_m3_status.insert(host_id.0, status);
+            }
+            BridgeEvent::AppUpdateChecked { silent, result } => match result {
+                Ok(AppUpdateCheckOutcome::UpToDate { latest_version, .. }) => {
+                    self.settings.app_update.phase = AppUpdatePhase::UpToDate { latest_version };
+                    if !silent {
+                        self.show_toast("当前已是最新版本");
+                    }
+                }
+                Ok(AppUpdateCheckOutcome::UpdateAvailable(release)) => {
+                    let ver = release.version.clone();
+                    self.settings.app_update.phase = AppUpdatePhase::Available(release);
+                    if !silent {
+                        self.show_toast(format!("发现新版本 v{ver}"));
+                    }
+                }
+                Err(err) => {
+                    if silent {
+                        if matches!(self.settings.app_update.phase, AppUpdatePhase::Checking) {
+                            self.settings.app_update.phase = AppUpdatePhase::Idle;
+                        }
+                    } else {
+                        self.settings.app_update.phase = AppUpdatePhase::Error(err);
+                    }
+                }
+            },
+            BridgeEvent::AppUpdateDownloadProgress {
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                if let AppUpdatePhase::Downloading {
+                    downloaded_bytes: ref mut done,
+                    total_bytes: ref mut total,
+                    ..
+                } = self.settings.app_update.phase
+                {
+                    *done = downloaded_bytes;
+                    if total_bytes.is_some() {
+                        *total = total_bytes;
+                    }
+                }
+            }
+            BridgeEvent::AppUpdateDownloaded { result } => match result {
+                Ok(download) => {
+                    let release = self.settings.app_update.available_release().cloned();
+                    let name = download.file_name.clone();
+                    let verified = download.verified_checksum;
+                    if let Some(release) = release {
+                        self.settings.app_update.phase =
+                            AppUpdatePhase::Downloaded { release, download };
+                    } else {
+                        self.settings.app_update.phase = AppUpdatePhase::Idle;
+                    }
+                    self.show_toast(if verified {
+                        format!("已下载并完成 SHA-256 校验：{name}")
+                    } else {
+                        format!("更新包已下载：{name}")
+                    });
+                }
+                Err(err) => {
+                    self.settings.app_update.phase = AppUpdatePhase::Error(err.clone());
+                    self.show_toast(err);
+                }
+            },
             BridgeEvent::Toast(msg) => self.show_toast(msg),
             BridgeEvent::Error(err) => {
                 self.settings.pending_auto_auth_instance_id = None;
@@ -4457,6 +4530,8 @@ impl DesktopState {
             appearance: Some(self.appearance.clone()),
             thread_details_open: Some(self.thread_details_open),
             favorite_models,
+            onboarding_completed: Some(self.settings.onboarding_completed),
+            auto_check_app_updates: Some(self.settings.auto_check_app_updates),
         })));
     }
 
@@ -4517,6 +4592,12 @@ impl DesktopState {
         if let Some(perm) = prefs.default_permission_mode {
             self.settings.default_permission_mode = perm;
             self.selected_permission_mode = perm;
+        }
+        if let Some(completed) = prefs.onboarding_completed {
+            self.settings.onboarding_completed = completed;
+        }
+        if let Some(auto_check) = prefs.auto_check_app_updates {
+            self.settings.auto_check_app_updates = auto_check;
         }
         self.pending_restore_thread_id = prefs.last_thread_id;
         for (k, v) in prefs.host_colors {
@@ -5025,6 +5106,10 @@ impl DesktopState {
             return;
         }
         match section {
+            SettingsSection::Mobile => {
+                let host_id = self.settings_target_host_id();
+                self.send_bridge(BridgeCommand::RefreshHostStatus { host_id });
+            }
             SettingsSection::Mcp => self.refresh_settings_mcp(),
             SettingsSection::Skills => self.refresh_settings_skills(),
             SettingsSection::Agents => {
@@ -9715,6 +9800,205 @@ impl DesktopState {
                 slot.agents.push(opt);
             }
         }
+    }
+
+    // ---- First-Launch Onboarding Wizard & Self-Update actions ----
+
+    /// Evaluates first-launch onboarding auto-trigger and optional passive startup update check
+    /// once the local host has hydrated.
+    pub fn evaluate_startup_onboarding_and_updates(&mut self) {
+        if !self.onboarding_checked_on_startup {
+            self.onboarding_checked_on_startup = true;
+            if !self.settings.onboarding_completed {
+                if !self.projects.is_empty() {
+                    // Existing users with projects are silently marked complete and never interrupted.
+                    self.settings.onboarding_completed = true;
+                    self.persist_ui_prefs();
+                } else if self.live_mode {
+                    self.open_onboarding_modal();
+                }
+            }
+        }
+
+        if self.live_mode
+            && self.allow_startup_update_check
+            && self.settings.auto_check_app_updates
+            && !self.startup_update_check_triggered
+        {
+            self.startup_update_check_triggered = true;
+            self.check_app_updates(true);
+        }
+    }
+
+    /// Opens the 3-step Onboarding Modal starting at Step 1 (`Welcome`).
+    pub fn open_onboarding_modal(&mut self) {
+        self.onboarding.open = true;
+        self.onboarding.step = OnboardingStep::Welcome;
+    }
+
+    /// Advances the Onboarding Modal to the next step (or finishes on the last step).
+    pub fn onboarding_next(&mut self) {
+        match self.onboarding.step {
+            OnboardingStep::Welcome => self.onboarding.step = OnboardingStep::SetupAgent,
+            OnboardingStep::SetupAgent => self.onboarding.step = OnboardingStep::AddProject,
+            OnboardingStep::AddProject => self.complete_onboarding(),
+        }
+    }
+
+    /// Moves the Onboarding Modal back one step.
+    pub fn onboarding_prev(&mut self) {
+        match self.onboarding.step {
+            OnboardingStep::Welcome => {}
+            OnboardingStep::SetupAgent => self.onboarding.step = OnboardingStep::Welcome,
+            OnboardingStep::AddProject => self.onboarding.step = OnboardingStep::SetupAgent,
+        }
+    }
+
+    /// Jumps directly to an earlier/target Onboarding step.
+    pub fn onboarding_go_to_step(&mut self, step: OnboardingStep) {
+        self.onboarding.step = step;
+    }
+
+    /// Marks onboarding as completed, persists UI prefs, and closes the modal.
+    pub fn complete_onboarding(&mut self) {
+        self.onboarding.open = false;
+        self.onboarding.step = OnboardingStep::Welcome;
+        if !self.settings.onboarding_completed {
+            self.settings.onboarding_completed = true;
+            self.persist_ui_prefs();
+        }
+    }
+
+    /// Skips onboarding cleanly, marking it completed so future launches won't re-open it.
+    pub fn skip_onboarding(&mut self) {
+        self.complete_onboarding();
+    }
+
+    /// Closes the Onboarding Modal and jumps directly to `设置 → Agent`.
+    pub fn onboarding_open_agent_settings(&mut self) {
+        self.onboarding.open = false;
+        self.open_settings(SettingsSection::Agents);
+    }
+
+    /// Triggers a live Agent CLI discovery rescan from Onboarding Step 2.
+    pub fn onboarding_rescan_agents(&mut self) {
+        self.refresh_settings_agents();
+    }
+
+    /// Triggers the native directory picker to add the user's first project from Onboarding Step 3.
+    pub fn onboarding_pick_first_project(&mut self) {
+        self.pick_and_add_project();
+    }
+
+    /// Checks for a newer Pigcode desktop version against `PIGCODE_UPDATE_CHECK_URL` or GitHub Releases.
+    pub fn check_app_updates(&mut self, silent: bool) {
+        if matches!(
+            self.settings.app_update.phase,
+            AppUpdatePhase::Checking | AppUpdatePhase::Downloading { .. }
+        ) {
+            return;
+        }
+        if !silent {
+            self.settings.app_update.phase = AppUpdatePhase::Checking;
+        }
+        if !self.live_mode {
+            if !silent {
+                self.settings.app_update.phase = AppUpdatePhase::UpToDate {
+                    latest_version: app_update::CURRENT_APP_VERSION.to_owned(),
+                };
+            }
+            return;
+        }
+        let url_override = self.settings.app_update.test_url_override.clone();
+        self.send_bridge(BridgeCommand::CheckAppUpdate {
+            silent,
+            url_override,
+        });
+    }
+
+    /// Starts streaming & SHA-256 verifying the discovered desktop release archive.
+    pub fn download_app_update(&mut self) {
+        let Some(release) = self.settings.app_update.available_release().cloned() else {
+            return;
+        };
+        let Some(asset) = release.asset.clone() else {
+            self.show_toast("当前发布版本未包含本机架构的更新包，请前往发布说明页手动下载");
+            return;
+        };
+        let allow_loopback_http = release.allow_loopback_http;
+        let total_bytes = asset.size_bytes;
+        self.settings.app_update.phase = AppUpdatePhase::Downloading {
+            release,
+            downloaded_bytes: 0,
+            total_bytes,
+        };
+        self.send_bridge(BridgeCommand::DownloadAppUpdate {
+            asset,
+            allow_loopback_http,
+        });
+    }
+
+    /// Opens the verified `<profileDir>/updates/` directory in the OS file manager.
+    pub fn open_downloaded_update_dir(&mut self) {
+        let dir = match &self.settings.app_update.phase {
+            AppUpdatePhase::Downloaded { download, .. } => Some(download.directory.clone()),
+            _ => None,
+        };
+        let Some(dir) = dir else {
+            return;
+        };
+        if let Err(err) = app_update::open_local_directory(&dir) {
+            self.show_toast(err);
+        }
+    }
+
+    /// Opens the release notes URL in the system default browser (HTTPS enforced).
+    pub fn open_app_update_notes(&mut self) {
+        let url = self
+            .settings
+            .app_update
+            .available_release()
+            .and_then(|r| r.notes_url.clone());
+        let Some(url) = url else {
+            return;
+        };
+        if let Err(err) = open_external_https_url(&url) {
+            self.show_toast(err);
+        }
+    }
+
+    /// Toggles passive startup update checks and persists into desktop UI prefs.
+    pub fn set_auto_check_app_updates(&mut self, enabled: bool) {
+        self.settings.auto_check_app_updates = enabled;
+        self.persist_ui_prefs();
+    }
+
+    /// Returns the active host's M3 capability status (`host.status` APNs & remote terminal).
+    #[must_use]
+    pub fn active_host_m3_status(&self) -> HostM3Status {
+        if let Some(st) = self
+            .settings
+            .host_m3_status
+            .get(&self.settings.active_host_id)
+        {
+            return st.clone();
+        }
+        if let Some(local_id) = &self.local_host_id
+            && let Some(st) = self.settings.host_m3_status.get(&local_id.0)
+        {
+            return st.clone();
+        }
+        if !self.live_mode {
+            return HostM3Status {
+                apns_enabled: true,
+                apns_environments: vec![
+                    pigcode_protocol::relay::RelayApnsEnvironment::Production,
+                    pigcode_protocol::relay::RelayApnsEnvironment::Sandbox,
+                ],
+                remote_terminal_enabled: true,
+            };
+        }
+        HostM3Status::default()
     }
 }
 

@@ -1,0 +1,552 @@
+//! First-launch 3-step Onboarding Modal Wizard (`Welcome -> SetupAgent -> AddProject`).
+//!
+//! Styled in exact parity with the centered 4-step Add Agent Modal (`mount_settings_modal`)
+//! and `agents/desktop-settings-style.md` (flat hairline rows, zero nested cards, fixed
+//! `TextStyle` on every interactive control, instant hover/press feedback, and live pointer cursor).
+
+use rune::{Cursor, El, ScrollSpec, col, el, hairline, icon, row, text};
+
+use crate::app_update::{CURRENT_APP_VERSION, current_arch_badge};
+use crate::state::{DesktopState, OnboardingStep};
+use crate::ui::icons;
+use crate::ui::settings::{
+    instant_interactive, mount_settings_modal, pill_primary_btn, pill_secondary_btn, quiet_badge,
+    quiet_text_btn, status_dot_label,
+};
+use crate::ui::theme::PigcodeTheme;
+
+/// Mounts the centered 3-step Onboarding modal into the root overlay layer when active.
+pub fn mount_onboarding_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    if !state.onboarding.open {
+        return;
+    }
+
+    let cursor = t.interactive_cursor();
+    let title = match state.onboarding.step {
+        OnboardingStep::Welcome => "欢迎使用 Pigcode",
+        OnboardingStep::SetupAgent => "确认可用 Agent",
+        OnboardingStep::AddProject => "添加第一个项目",
+    };
+
+    let header = row()
+        .key("onboarding-modal-header")
+        .w_full()
+        .px(22.0)
+        .pt(18.0)
+        .pb(10.0)
+        .center_y()
+        .gap(12.0)
+        .child(
+            text(title)
+                .font(t.ty_page_title)
+                .color(t.text_primary)
+                .grow(1.0),
+        )
+        .child(instant_interactive(
+            el().key("onboarding-close-btn")
+                .role("button")
+                .label("关闭新手引导")
+                .cursor(cursor)
+                .size(28.0, 28.0)
+                .radius(14.0)
+                .center()
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| s.skip_onboarding())
+                .child(icon(&icons::CLOSE, 14.0).color(t.text_secondary)),
+        ));
+
+    let breadcrumb = build_onboarding_breadcrumb(state.onboarding.step, t, cursor);
+
+    let (step_body, footer) = match state.onboarding.step {
+        OnboardingStep::Welcome => build_step_welcome(state, t),
+        OnboardingStep::SetupAgent => build_step_setup_agent(state, t),
+        OnboardingStep::AddProject => build_step_add_project(state, t, cursor),
+    };
+
+    let modal_body = col()
+        .key("onboarding-modal-body")
+        .w_full()
+        .child(header)
+        .child(breadcrumb)
+        .child(hairline(t.hairline).w_full())
+        .child(col().w_full().px(22.0).py(18.0).gap(14.0).child(step_body))
+        .child(hairline(t.hairline).w_full())
+        .child(
+            row()
+                .key("onboarding-modal-footer")
+                .w_full()
+                .px(22.0)
+                .py(14.0)
+                .gap(8.0)
+                .center_y()
+                .child(footer),
+        );
+
+    mount_settings_modal(
+        "onboarding-modal",
+        560.0,
+        true,
+        |s| s.skip_onboarding(),
+        modal_body,
+        t,
+        layer,
+    );
+}
+
+fn build_onboarding_breadcrumb(current: OnboardingStep, t: &PigcodeTheme, cursor: Cursor) -> El {
+    let rank = step_rank(current);
+    let steps = [
+        (OnboardingStep::Welcome, 0u8, "1 欢迎"),
+        (OnboardingStep::SetupAgent, 1u8, "2 确认 Agent"),
+        (OnboardingStep::AddProject, 2u8, "3 添加项目"),
+    ];
+
+    let mut bar = row()
+        .key("onboarding-breadcrumb")
+        .w_full()
+        .px(22.0)
+        .pb(12.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap();
+
+    for (idx, (step, step_idx, label)) in steps.into_iter().enumerate() {
+        if idx > 0 {
+            bar = bar.child(text("›").font(t.ty_caption).color(t.text_muted));
+        }
+        let is_active = step_idx == rank;
+        let is_done = step_idx < rank;
+        let color = if is_active {
+            t.text_primary
+        } else if is_done {
+            t.text_secondary
+        } else {
+            t.text_muted
+        };
+        let label_el = text(label).font(t.ty_caption).color(color);
+        if is_done {
+            bar = bar.child(instant_interactive(
+                el().key(format!("onboarding-crumb-{idx}"))
+                    .role("button")
+                    .cursor(cursor)
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(6.0)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press(move |s: &mut DesktopState| s.onboarding_go_to_step(step))
+                    .child(label_el),
+            ));
+        } else {
+            bar = bar.child(
+                el().key(format!("onboarding-crumb-{idx}"))
+                    .px(4.0)
+                    .py(2.0)
+                    .child(label_el),
+            );
+        }
+    }
+    bar
+}
+
+const fn step_rank(step: OnboardingStep) -> u8 {
+    match step {
+        OnboardingStep::Welcome => 0,
+        OnboardingStep::SetupAgent => 1,
+        OnboardingStep::AddProject => 2,
+    }
+}
+
+fn build_step_welcome(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
+    let feature_row = |glyph: &'static rune::Icon, title: &'static str, desc: &'static str| {
+        row()
+            .w_full()
+            .py(10.0)
+            .gap(12.0)
+            .center_y()
+            .child(icon(glyph, 16.0).color(t.text_secondary))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text(title).font(t.ty_ui_medium).color(t.text_primary))
+                    .child(text(desc).font(t.ty_caption).color(t.text_muted).wrap()),
+            )
+    };
+
+    let local_ready =
+        !state.live_mode || (state.local_host_id.is_some() && state.local_host_error.is_none());
+    let host_status_el = if let Some(err) = &state.local_host_error {
+        status_dot_label(Some(t.danger), err.clone(), t.danger, t)
+    } else if local_ready {
+        status_dot_label(Some(t.success), "本地主机已就绪", t.success, t)
+    } else {
+        status_dot_label(Some(t.warning), "正在启动本地主机…", t.text_secondary, t)
+    };
+
+    let status_strip = row()
+        .key("onboarding-welcome-status")
+        .w_full()
+        .pt(6.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(format!("Pigcode v{CURRENT_APP_VERSION}"))
+                .font(t.ty_caption)
+                .color(t.text_secondary),
+        )
+        .child(quiet_badge(current_arch_badge(), t.text_muted, t))
+        .child(el().grow(1.0))
+        .child(host_status_el);
+
+    let body = col()
+        .key("onboarding-step-welcome")
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("在单一原生工作台中驱动本机与远程主机上的编码 Agent，完整掌控会话、变更审阅、检查点与内嵌终端。")
+                .font(t.ty_ui)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(el().h(4.0))
+        .child(feature_row(
+            &icons::HOST_NODE,
+            "本地主机驱动",
+            "会话历史、检查点与工作区文件留在你的主机上，凭据永不上传至中继。",
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(feature_row(
+            &icons::BOT,
+            "多 Agent 并发实例",
+            "在同一窗口并行管理 Claude、Codex、Antigravity 与 OpenCode 等多账号隔离实例。",
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(feature_row(
+            &icons::SMARTPHONE,
+            "手机端远程协同",
+            "局域网直连或端到端加密中继随时查看会话、审批执行、打开受限终端与接收离线推送。",
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(status_strip);
+
+    let footer = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(quiet_text_btn(
+            "onboarding-skip-btn",
+            "跳过引导",
+            t.text_secondary,
+            t,
+            |s| s.skip_onboarding(),
+        ))
+        .child(el().grow(1.0))
+        .child(pill_primary_btn(
+            "onboarding-start-btn",
+            "开始配置",
+            t,
+            |s| s.onboarding_next(),
+        ));
+
+    (body, footer)
+}
+
+fn build_step_setup_agent(state: &DesktopState, t: &PigcodeTheme) -> (El, El) {
+    let ready_count = state
+        .settings
+        .agents
+        .iter()
+        .filter(|a| a.installed && a.enabled)
+        .count();
+    let total_count = state.settings.agents.len();
+
+    let summary_text = if ready_count > 0 {
+        format!("当前已就绪 {ready_count} / {total_count} 个 Agent 实例，随时可开启会话。")
+    } else if total_count > 0 {
+        "尚未检测到可直接启动的 Agent CLI，可在 Agent 设置页配置路径、登录或一键安装。".into()
+    } else {
+        "尚未发现 Agent 实例，可点击重新扫描或前往 Agent 设置页添加。".into()
+    };
+
+    let top_bar = row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(
+            text(summary_text)
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .wrap()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(pill_secondary_btn(
+            "onboarding-rescan-agents-btn",
+            "重新扫描",
+            Some(&icons::REFRESH),
+            false,
+            t,
+            |s| s.onboarding_rescan_agents(),
+        ));
+
+    let brand_tuples: Vec<(&str, Option<&str>, &str)> = state
+        .settings
+        .agents
+        .iter()
+        .map(|a| (a.agent_id.as_str(), Some(a.id.as_str()), a.name.as_str()))
+        .collect();
+
+    let mut list_col = col().key("onboarding-agent-list").w_full();
+    if state.settings.agents.is_empty() {
+        list_col = list_col.child(
+            el().w_full().py(20.0).child(
+                text(
+                    "暂无已发现的 Agent 实例，点击下方「前往 Agent 设置」可快速安装或自定义接入。",
+                )
+                .font(t.ty_caption)
+                .color(t.text_muted)
+                .wrap(),
+            ),
+        );
+    } else {
+        for (idx, agent) in state.settings.agents.iter().enumerate() {
+            if idx > 0 {
+                list_col = list_col.child(hairline(t.hairline).w_full());
+            }
+            let same_brand = icons::count_same_brand(
+                &agent.agent_id,
+                Some(&agent.id),
+                &agent.name,
+                brand_tuples.iter().copied(),
+            );
+            let show_badge =
+                icons::should_show_instance_badge(same_brand, agent.accent_color.as_deref());
+            let brand_icon = icons::agent_instance_icon(
+                &agent.agent_id,
+                Some(&agent.id),
+                &agent.name,
+                agent.accent_color.as_deref(),
+                show_badge,
+                18.0,
+                t.elevated_bg,
+                t,
+            );
+            let version_label = agent
+                .version
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| {
+                    let trimmed = v.trim();
+                    if trimmed.starts_with('v') || trimmed.starts_with('V') {
+                        trimmed.to_owned()
+                    } else {
+                        format!("v{trimmed}")
+                    }
+                });
+
+            let (dot_color, status_text, text_color) = if agent.installed && agent.enabled {
+                (Some(t.success), "已就绪", t.success)
+            } else if !agent.installed {
+                (Some(t.warning), "未安装", t.text_muted)
+            } else {
+                (None, "已停用", t.text_muted)
+            };
+
+            let mut title_row = row().gap(8.0).center_y().child(
+                text(agent.name.clone())
+                    .font(t.ty_ui_medium)
+                    .color(t.text_primary)
+                    .truncate(),
+            );
+            if let Some(ver) = version_label {
+                title_row = title_row.child(quiet_badge(ver, t.text_muted, t));
+            }
+
+            let row_el = row()
+                .key(format!("onboarding-agent-row-{}", agent.id))
+                .w_full()
+                .min_h(44.0)
+                .py(8.0)
+                .gap(10.0)
+                .center_y()
+                .child(brand_icon)
+                .child(el().grow(1.0).shrink().min_w(0.0).child(title_row))
+                .child(status_dot_label(dot_color, status_text, text_color, t));
+            list_col = list_col.child(row_el);
+        }
+    }
+
+    let scroll_list = col()
+        .w_full()
+        .max_h(248.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(list_col);
+
+    let body = col()
+        .key("onboarding-step-agent")
+        .w_full()
+        .gap(10.0)
+        .child(top_bar)
+        .child(hairline(t.hairline).w_full())
+        .child(scroll_list);
+
+    let footer = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(pill_secondary_btn(
+            "onboarding-open-agent-settings-btn",
+            "前往 Agent 设置",
+            Some(&icons::SLIDERS),
+            false,
+            t,
+            |s| s.onboarding_open_agent_settings(),
+        ))
+        .child(el().grow(1.0))
+        .child(pill_secondary_btn(
+            "onboarding-prev-btn",
+            "上一步",
+            None,
+            false,
+            t,
+            |s| s.onboarding_prev(),
+        ))
+        .child(pill_primary_btn(
+            "onboarding-next-btn",
+            "下一步",
+            t,
+            |s| s.onboarding_next(),
+        ));
+
+    (body, footer)
+}
+
+fn build_step_add_project(state: &DesktopState, t: &PigcodeTheme, cursor: Cursor) -> (El, El) {
+    let pick_btn = instant_interactive(
+        row()
+            .key("onboarding-pick-folder-btn")
+            .role("button")
+            .label("选择本地目录")
+            .cursor(cursor)
+            .h(34.0)
+            .px(14.0)
+            .gap(7.0)
+            .center_y()
+            .radius(17.0)
+            .fill(t.primary_bg)
+            .on_press(|s: &mut DesktopState| s.onboarding_pick_first_project())
+            .child(icon(&icons::FOLDER_PLUS, 14.0).color(t.primary_fg))
+            .child(text("选择本地目录").font(t.ty_caption).color(t.primary_fg)),
+    );
+
+    let mut body = col()
+        .key("onboarding-step-project")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("添加一个本地代码目录到本机主机，Pigcode 将自动识别 Git 分支与工作区文件树，准备就绪后即可直接对话。")
+                .font(t.ty_ui)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .py(4.0)
+                .gap(10.0)
+                .center_y()
+                .child(pick_btn)
+                .child(
+                    text("不会修改或移动你的原有项目文件")
+                        .font(t.ty_caption)
+                        .color(t.text_muted),
+                ),
+        );
+
+    if state.projects.is_empty() {
+        body = body.child(hairline(t.hairline).w_full()).child(
+            el().w_full().py(10.0).child(
+                text("尚未添加项目。你也可以先点击「进入工作台」，之后随时在左侧栏添加本地或远程主机项目。")
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
+                    .wrap(),
+            ),
+        );
+    } else {
+        let mut proj_list = col().key("onboarding-added-projects").w_full();
+        for (idx, proj) in state.projects.iter().take(4).enumerate() {
+            if idx > 0 {
+                proj_list = proj_list.child(hairline(t.hairline).w_full());
+            }
+            let path_text = proj.root_path.clone().unwrap_or_else(|| "本地项目".into());
+            proj_list = proj_list.child(
+                row()
+                    .key(format!("onboarding-proj-{}", proj.id))
+                    .w_full()
+                    .min_h(44.0)
+                    .py(8.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(icon(&icons::FOLDER, 15.0).color(t.text_secondary))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(proj.name.clone())
+                                    .font(t.ty_ui_medium)
+                                    .color(t.text_primary)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(path_text)
+                                    .font(t.ty_caption)
+                                    .color(t.text_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(status_dot_label(Some(t.success), "已添加", t.success, t)),
+            );
+        }
+        body = body.child(hairline(t.hairline).w_full()).child(proj_list);
+    }
+
+    let footer = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(quiet_text_btn(
+            "onboarding-later-btn",
+            "稍后再说",
+            t.text_secondary,
+            t,
+            |s| s.complete_onboarding(),
+        ))
+        .child(el().grow(1.0))
+        .child(pill_secondary_btn(
+            "onboarding-prev-3-btn",
+            "上一步",
+            None,
+            false,
+            t,
+            |s| s.onboarding_prev(),
+        ))
+        .child(pill_primary_btn(
+            "onboarding-finish-btn",
+            "进入工作台",
+            t,
+            |s| s.complete_onboarding(),
+        ));
+
+    (body, footer)
+}

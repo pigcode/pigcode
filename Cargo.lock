@@ -3300,7 +3300,12 @@ name = "pigcode-desktop"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "bytes",
  "chrono",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "pigcode-client",
  "pigcode-host",
  "pigcode-protocol",
@@ -3308,13 +3313,19 @@ dependencies = [
  "qrcode",
  "rune",
  "rune-kit",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "sysinfo",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
+ "url",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

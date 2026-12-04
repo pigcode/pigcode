@@ -6,7 +6,8 @@
 //! - Unified controls: `Switch::flat()`, quiet inline choice pills, rounded capsule dropdowns/buttons,
 //!   anchored popovers, zero secondary hover on active items, and live `t.interactive_cursor()`.
 
-use pigcode_protocol::{DevicePlatform, DeviceRole, PermissionMode};
+use pigcode_protocol::relay::RelayApnsEnvironment;
+use pigcode_protocol::{DevicePlatform, DeviceRole, DeviceSummary, PermissionMode};
 use qrcode::QrCode;
 use rune::{
     Anim, Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, Transition, Tx, col, el, hairline,
@@ -14,9 +15,10 @@ use rune::{
 };
 use rune_kit::{Placement, Slider, Switch, TextInput, popover, scrim};
 
+use crate::app_update::{CURRENT_APP_VERSION, current_arch_badge, format_download_bytes};
 use crate::host_bridge::format_relative_timestamp;
 use crate::state::{
-    AppearanceFontSizeField, AppearanceHexField, AppearanceMenuKind, DesktopState,
+    AppUpdatePhase, AppearanceFontSizeField, AppearanceHexField, AppearanceMenuKind, DesktopState,
     RemoteHostDialog, RemotePairingBanner, SettingsSection,
 };
 use crate::state_sync::parse_pair_link_preview;
@@ -3019,12 +3021,14 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                     DeviceRole::Mobile => "手机端",
                     DeviceRole::Desktop => "桌面端",
                 };
+                let apns_configured = dev.role == DeviceRole::Mobile && device_has_apns_token(dev);
                 grants_col = grants_col.child(paired_device_row(
                     dev.device_id.0.clone(),
                     glyph,
                     dev.name.clone(),
                     format!("{role_txt} · {}", if dev.online { "在线" } else { "离线" }),
                     dev.online,
+                    apns_configured,
                     t,
                 ));
             }
@@ -3035,6 +3039,7 @@ fn mount_share_computer_modal(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             &icons::SMARTPHONE,
             "iPhone 16 Pro".into(),
             "手机端 · 3 分钟前活跃".into(),
+            true,
             true,
             t,
         ));
@@ -3214,6 +3219,29 @@ fn mount_remove_host_confirm_modal(
     );
 }
 
+fn device_has_apns_token(dev: &DeviceSummary) -> bool {
+    dev.extensions
+        .as_ref()
+        .and_then(|ext| ext.get("apns"))
+        .and_then(|apns| apns.get("tokenConfigured"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn format_apns_environments(envs: &[RelayApnsEnvironment]) -> String {
+    if envs.is_empty() {
+        return "production".into();
+    }
+    let labels: Vec<&'static str> = envs
+        .iter()
+        .map(|e| match e {
+            RelayApnsEnvironment::Production => "production",
+            RelayApnsEnvironment::Sandbox => "sandbox",
+        })
+        .collect();
+    labels.join(" / ")
+}
+
 fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
     let lan_desc = state
         .local_lan_addr
@@ -3244,6 +3272,21 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .relay_view
         .as_ref()
         .is_some_and(|r| r.configured);
+
+    let host_m3 = state.active_host_m3_status();
+    let apns_desc = if host_m3.apns_enabled {
+        format!(
+            "中继已启用（{}），手机端离线时自动推送隐私安全的审批与运行提醒",
+            format_apns_environments(&host_m3.apns_environments)
+        )
+    } else {
+        "当前中继未开启 APNs；在中继服务端配置 Apple 推送密钥后自动生效".into()
+    };
+    let remote_term_desc = if host_m3.remote_terminal_enabled {
+        "已就绪（按项目目录隔离），手机端可安全打开受限交互式终端"
+    } else {
+        "当前主机未开启远程终端能力"
+    };
 
     let channel_group = col()
         .w_full()
@@ -3284,7 +3327,55 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                 t,
             ),
             t,
-        ));
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(
+            el().key("mobile-apns-row")
+                .w_full()
+                .child(settings_flat_row(
+                    "离线推送（APNs）",
+                    apns_desc,
+                    status_dot_label(
+                        host_m3.apns_enabled.then_some(t.success),
+                        if host_m3.apns_enabled {
+                            "已启用"
+                        } else {
+                            "未启用"
+                        },
+                        if host_m3.apns_enabled {
+                            t.success
+                        } else {
+                            t.text_muted
+                        },
+                        t,
+                    ),
+                    t,
+                )),
+        )
+        .child(hairline(t.hairline).w_full())
+        .child(
+            el().key("mobile-remote-terminal-row")
+                .w_full()
+                .child(settings_flat_row(
+                    "远程终端",
+                    remote_term_desc,
+                    status_dot_label(
+                        host_m3.remote_terminal_enabled.then_some(t.success),
+                        if host_m3.remote_terminal_enabled {
+                            "已就绪"
+                        } else {
+                            "未启用"
+                        },
+                        if host_m3.remote_terminal_enabled {
+                            t.success
+                        } else {
+                            t.text_muted
+                        },
+                        t,
+                    ),
+                    t,
+                )),
+        );
 
     let mut devices_group = col()
         .w_full()
@@ -3321,12 +3412,14 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                 } else {
                     "离线".into()
                 };
+                let apns_configured = dev.role == DeviceRole::Mobile && device_has_apns_token(dev);
                 devices_group = devices_group.child(paired_device_row(
                     dev.device_id.0.clone(),
                     glyph,
                     dev.name.clone(),
                     format!("{role_txt} · {seen_txt}"),
                     dev.online,
+                    apns_configured,
                     t,
                 ));
             }
@@ -3339,6 +3432,7 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                 "iPhone 16 Pro".into(),
                 "手机端 · 受限权限 · 3 分钟前活跃".into(),
                 true,
+                true,
                 t,
             ))
             .child(hairline(t.hairline).w_full())
@@ -3347,6 +3441,7 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
                 &icons::LAPTOP,
                 "Studio Mac".into(),
                 "远程桌面 · 完整控制 · 昨天活跃".into(),
+                false,
                 false,
                 t,
             ));
@@ -3466,16 +3561,243 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             t,
         ));
 
+    let about_group = build_general_about_and_update_group(state, t);
+
     col()
         .w_full()
         .gap(22.0)
         .child(section_header(
             "通用",
-            "桌面端基础行为与默认会话偏好",
+            "桌面端基础行为、版本更新与首次引导",
             None,
             t,
         ))
         .child(behavior_group)
+        .child(about_group)
+}
+
+fn build_general_about_and_update_group(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let phase = &state.settings.app_update.phase;
+    let checking = matches!(phase, AppUpdatePhase::Checking);
+    let downloading = matches!(phase, AppUpdatePhase::Downloading { .. });
+
+    let status_el = match phase {
+        AppUpdatePhase::Idle => status_dot_label(None, "点击右侧按钮检查新版本", t.text_muted, t),
+        AppUpdatePhase::Checking => status_dot_label(None, "检查中…", t.text_secondary, t),
+        AppUpdatePhase::UpToDate { .. } => {
+            status_dot_label(Some(t.success), "已是最新版本", t.success, t)
+        }
+        AppUpdatePhase::Available(rel) => status_dot_label(
+            Some(t.primary_bg),
+            format!("发现新版本 v{}", rel.version),
+            t.text_primary,
+            t,
+        ),
+        AppUpdatePhase::Downloading {
+            release,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let progress_txt = match total_bytes {
+                Some(total) if *total > 0 => {
+                    let pct =
+                        ((*downloaded_bytes as f64 / *total as f64) * 100.0).clamp(0.0, 100.0);
+                    format!(
+                        "正在下载 v{}（{pct:.0}% · {} / {}）",
+                        release.version,
+                        format_download_bytes(*downloaded_bytes),
+                        format_download_bytes(*total)
+                    )
+                }
+                _ => format!(
+                    "正在下载 v{}（{}）",
+                    release.version,
+                    format_download_bytes(*downloaded_bytes)
+                ),
+            };
+            status_dot_label(Some(t.primary_bg), progress_txt, t.text_secondary, t)
+        }
+        AppUpdatePhase::Downloaded { release, download } => status_dot_label(
+            Some(t.success),
+            if download.verified_checksum {
+                format!("v{} 更新包已下载并完成 SHA-256 校验", release.version)
+            } else {
+                format!("v{} 更新包已下载", release.version)
+            },
+            t.success,
+            t,
+        ),
+        AppUpdatePhase::Error(err) => status_dot_label(Some(t.danger), err.clone(), t.danger, t),
+    };
+
+    let version_row = row()
+        .key("general-current-version-row")
+        .w_full()
+        .min_h(56.0)
+        .py(11.0)
+        .gap(16.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(
+                            text(format!("Pigcode v{CURRENT_APP_VERSION}"))
+                                .font(t.ty_ui_medium)
+                                .color(t.text_primary),
+                        )
+                        .child(quiet_badge(current_arch_badge(), t.text_muted, t)),
+                )
+                .child(status_el),
+        )
+        .child(pill_secondary_btn(
+            "general-check-update-btn",
+            if checking {
+                "检查中…"
+            } else {
+                "检查更新"
+            },
+            Some(&icons::REFRESH),
+            checking || downloading,
+            t,
+            |s| s.check_app_updates(false),
+        ));
+
+    let mut group = col()
+        .key("general-about-update-group")
+        .w_full()
+        .child(settings_group_header("关于与更新", None, t))
+        .child(version_row);
+
+    if let Some(release) = state.settings.app_update.available_release() {
+        let mut action_btns = row().gap(8.0).center_y();
+        match phase {
+            AppUpdatePhase::Available(rel) => {
+                if rel.asset.is_some() {
+                    action_btns = action_btns.child(pill_primary_btn(
+                        "general-download-update-btn",
+                        "下载并校验",
+                        t,
+                        |s| s.download_app_update(),
+                    ));
+                }
+            }
+            AppUpdatePhase::Downloading { .. } => {
+                action_btns = action_btns.child(
+                    el().key("general-downloading-pill")
+                        .h(32.0)
+                        .px(12.0)
+                        .radius(16.0)
+                        .center()
+                        .fill(t.field_bg)
+                        .child(text("下载中…").font(t.ty_caption).color(t.text_muted)),
+                );
+            }
+            AppUpdatePhase::Downloaded { .. } => {
+                action_btns = action_btns.child(pill_primary_btn(
+                    "general-open-update-dir-btn",
+                    "打开更新包目录",
+                    t,
+                    |s| s.open_downloaded_update_dir(),
+                ));
+            }
+            _ => {}
+        }
+        if release.notes_url.is_some() {
+            action_btns = action_btns.child(pill_secondary_btn(
+                "general-release-notes-btn",
+                "发布说明",
+                Some(&icons::EXTERNAL_LINK),
+                false,
+                t,
+                |s| s.open_app_update_notes(),
+            ));
+        }
+
+        let summary_desc = match phase {
+            AppUpdatePhase::Downloaded { download, .. } => {
+                format!("已保存至 {}", download.file_path.display())
+            }
+            _ if !release.summary.is_empty() => release.summary.clone(),
+            _ => "包含当前系统架构安装包，下载完成后将自动校验 SHA-256。".into(),
+        };
+
+        let mut title_line = row().gap(8.0).center_y().flex_wrap().child(
+            text(format!("新版本 v{}", release.version))
+                .font(t.ty_ui_medium)
+                .color(t.text_primary),
+        );
+        if let Some(asset) = &release.asset
+            && asset.sha256.is_some()
+        {
+            title_line = title_line.child(quiet_badge("SHA-256 校验", t.text_secondary, t));
+        }
+
+        let update_detail_row = row()
+            .key("general-update-available-row")
+            .w_full()
+            .min_h(56.0)
+            .py(11.0)
+            .gap(16.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(title_line)
+                    .child(
+                        text(summary_desc)
+                            .font(t.ty_caption)
+                            .color(t.text_muted)
+                            .wrap(),
+                    ),
+            )
+            .child(action_btns);
+
+        group = group
+            .child(hairline(t.hairline).w_full())
+            .child(update_detail_row);
+    }
+
+    group
+        .child(hairline(t.hairline).w_full())
+        .child(settings_flat_row(
+            "启动时自动检查更新",
+            "桌面端启动后在后台静默检查新版本，不阻塞工作台启动",
+            Switch::new(state.settings.auto_check_app_updates)
+                .flat()
+                .label("启动时自动检查更新")
+                .hide_label()
+                .on_toggle(|s: &mut DesktopState| {
+                    let next = !s.settings.auto_check_app_updates;
+                    s.set_auto_check_app_updates(next);
+                })
+                .build(&t.kit),
+            t,
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(settings_flat_row(
+            "首次使用引导",
+            "随时重新打开引导向导，核对本地主机、可用 Agent 与首个项目目录",
+            pill_secondary_btn(
+                "general-reopen-onboarding-btn",
+                "重新查看新手引导",
+                Some(&icons::SPARK),
+                false,
+                t,
+                |s| s.open_onboarding_modal(),
+            ),
+            t,
+        ))
 }
 
 fn build_daemon_section(state: &DesktopState, t: &PigcodeTheme) -> El {
@@ -3700,9 +4022,22 @@ fn paired_device_row(
     name: String,
     meta: String,
     online: bool,
+    apns_token_configured: bool,
     t: &PigcodeTheme,
 ) -> El {
     let revoke_id = device_id.clone();
+    let mut name_row = row()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(text(name).font(t.ty_ui_medium).color(t.text_primary))
+        .children(online.then(|| el().size(6.0, 6.0).radius(3.0).fill(t.success)));
+    if apns_token_configured {
+        name_row = name_row.child(
+            el().key(format!("paired-dev-apns-pill-{device_id}"))
+                .child(quiet_badge("已开启离线推送", t.text_secondary, t)),
+        );
+    }
     row()
         .key(format!("paired-dev-{device_id}"))
         .w_full()
@@ -3717,13 +4052,7 @@ fn paired_device_row(
                 .shrink()
                 .min_w(0.0)
                 .gap(2.0)
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(text(name).font(t.ty_ui_medium).color(t.text_primary))
-                        .children(online.then(|| el().size(6.0, 6.0).radius(3.0).fill(t.success))),
-                )
+                .child(name_row)
                 .child(text(meta).font(t.ty_caption).color(t.text_muted)),
         )
         .child(quiet_text_btn(

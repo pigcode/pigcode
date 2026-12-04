@@ -75,62 +75,18 @@ jobs:
       - name: Package macOS Pigcode.app + pigcode CLI
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.APPLE_NOTARY_KEYCHAIN_PROFILE }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
-          set -euo pipefail
-          VERSION="${{ steps.meta.outputs.version }}"
-          TARGET="${{ matrix.target }}"
-          BIN_DIR="target/${TARGET}/release"
-          DIST_DIR="dist"
-          mkdir -p "${DIST_DIR}"
-
-          # 1. macOS Desktop App bundle (`Pigcode.app`)
-          APP_DIR="${DIST_DIR}/Pigcode.app"
-          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
-          cp "${BIN_DIR}/pigcode-desktop" "${APP_DIR}/Contents/MacOS/pigcode-desktop"
-          chmod +x "${APP_DIR}/Contents/MacOS/pigcode-desktop"
-          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleDevelopmentRegion</key>
-            <string>en</string>
-            <key>CFBundleExecutable</key>
-            <string>pigcode-desktop</string>
-            <key>CFBundleIdentifier</key>
-            <string>dev.pigcode.desktop</string>
-            <key>CFBundleInfoDictionaryVersion</key>
-            <string>6.0</string>
-            <key>CFBundleName</key>
-            <string>Pigcode</string>
-            <key>CFBundleDisplayName</key>
-            <string>Pigcode</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleShortVersionString</key>
-            <string>${VERSION#v}</string>
-            <key>CFBundleVersion</key>
-            <string>${VERSION#v}</string>
-            <key>LSMinimumSystemVersion</key>
-            <string>13.0</string>
-            <key>NSHighResolutionCapable</key>
-            <true/>
-          </dict>
-          </plist>
-          EOF
-          tar -C "${DIST_DIR}" -czf "${DIST_DIR}/pigcode-desktop-${VERSION}-${TARGET}.tar.gz" Pigcode.app
-          rm -rf "${APP_DIR}"
-
-          # 2. Headless host CLI (`pigcode`)
-          CLI_STAGE="${DIST_DIR}/pigcode-cli-${VERSION}-${TARGET}"
-          mkdir -p "${CLI_STAGE}"
-          cp "${BIN_DIR}/pigcode" "${CLI_STAGE}/pigcode"
-          chmod +x "${CLI_STAGE}/pigcode"
-          cp LICENSE README.md "${CLI_STAGE}/"
-          tar -C "${DIST_DIR}" -czf "${DIST_DIR}/pigcode-cli-${VERSION}-${TARGET}.tar.gz" "pigcode-cli-${VERSION}-${TARGET}"
-          rm -rf "${CLI_STAGE}"
-
-          (cd "${DIST_DIR}" && shasum -a 256 *.tar.gz > "SHA256SUMS-${TARGET}.txt")
+          bash scripts/package-macos-app.sh \
+            --version "${{ steps.meta.outputs.version }}" \
+            --target "${{ matrix.target }}" \
+            --bin-dir "target/${{ matrix.target }}/release" \
+            --dist-dir "dist"
 
       - name: Package Linux desktop + pigcode CLI
         if: runner.os == 'Linux'
@@ -169,6 +125,41 @@ jobs:
           rm -rf "${CLI_STAGE}"
 
           (cd "${DIST_DIR}" && sha256sum *.tar.gz > "SHA256SUMS-${TARGET}.txt")
+
+      - name: Sign Windows binaries (optional Authenticode)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_B64)) {
+            Write-Host "WINDOWS_CERT_PFX_B64 not set; skipping Windows Authenticode signing."
+            exit 0
+          }
+          $Target = "${{ matrix.target }}"
+          $BinDir = "target\$Target\release"
+          $PfxPath = Join-Path $env:RUNNER_TEMP "pigcode-signing.pfx"
+          try {
+            [IO.File]::WriteAllBytes($PfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_B64))
+            $SignTool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if (-not $SignTool) {
+              throw "signtool.exe not found on Windows runner"
+            }
+            foreach ($Bin in @("$BinDir\pigcode-desktop.exe", "$BinDir\pigcode.exe")) {
+              & $SignTool.FullName sign /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 /f $PfxPath /p $env:WINDOWS_CERT_PASSWORD $Bin
+              if ($LASTEXITCODE -ne 0) {
+                throw "signtool failed for $Bin with exit code $LASTEXITCODE"
+              }
+            }
+          } finally {
+            if (Test-Path $PfxPath) {
+              Remove-Item -Force $PfxPath
+            }
+          }
 
       - name: Package Windows desktop + pigcode CLI
         if: runner.os == 'Windows'
@@ -213,17 +204,25 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: release-artifacts
           merge-multiple: true
-      - name: Merge SHA256SUMS
+      - name: Merge SHA256SUMS and generate latest.json
         shell: bash
         run: |
           set -euo pipefail
-          cd release-artifacts
-          cat SHA256SUMS-*.txt | sort -k2 > SHA256SUMS.txt
-          rm -f SHA256SUMS-*.txt
+          (
+            cd release-artifacts
+            cat SHA256SUMS-*.txt | tr -d '\r' | sort -k2 > SHA256SUMS.txt
+            rm -f SHA256SUMS-*.txt
+          )
+          python3 scripts/generate-latest-manifest.py \
+            --tag "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --checksums "release-artifacts/SHA256SUMS.txt" \
+            --output "release-artifacts/latest.json"
       - name: Create Draft GitHub Release
         uses: softprops/action-gh-release@v2
         with:

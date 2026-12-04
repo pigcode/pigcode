@@ -12,6 +12,7 @@
 //!   `anomalyco/opencode-rune`-inspired dynamic multi-tab right workbench, collapsible PTY drawer,
 //!   Settings pages (with live Light/Dark/System & Accent switching), and `⌘K` Command Palette.
 
+mod app_update;
 mod composer;
 mod host_bridge;
 mod state;
@@ -2585,6 +2586,86 @@ fn scene_rfc06_model_picker_accounts_dark(s: &mut DesktopState) {
     s.selected_effort = Some("medium".into());
 }
 
+fn scene_onboarding_modal_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.workbench.open = false;
+    s.terminal_drawer_open = false;
+    s.open_onboarding_modal();
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_onboarding_modal_dark(s: &mut DesktopState) {
+    scene_active_thread_dark(s);
+    s.workbench.open = false;
+    s.terminal_drawer_open = false;
+    s.open_onboarding_modal();
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_settings_general_update_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::General);
+    s.settings.app_update.phase = crate::state::AppUpdatePhase::Available(
+        crate::app_update::AppUpdateRelease {
+            version: "0.2.0".into(),
+            tag: "v0.2.0".into(),
+            published_at: Some("2026-12-04T09:00:00Z".into()),
+            notes_url: Some("https://github.com/pigcode/pigcode/releases/tag/v0.2.0".into()),
+            summary: "新增首次使用引导向导、桌面端 SHA-256 校验更新以及手机端离线推送与远程终端状态同步。"
+                .into(),
+            asset: Some(crate::app_update::AppUpdateAsset {
+                file_name: format!(
+                    "pigcode-desktop-v0.2.0-{}.dmg",
+                    crate::app_update::current_target_triple()
+                ),
+                url: "https://github.com/pigcode/pigcode/releases/download/v0.2.0/pigcode-desktop.dmg"
+                    .into(),
+                sha256: Some("a".repeat(64)),
+                size_bytes: Some(24 * 1024 * 1024),
+            }),
+            allow_loopback_http: false,
+        },
+    );
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_settings_general_update_dark(s: &mut DesktopState) {
+    scene_settings_general_update_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_settings_mobile_apns_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::Mobile);
+    s.settings.relay_view = Some(pigcode_protocol::methods::RelayViewResult {
+        configured: true,
+        relay_url: Some("wss://relay.pigcode.dev/ws/v1/connect".into()),
+        relay_revision: Some("rev-2026-12".into()),
+        connected: true,
+    });
+    s.settings.host_m3_status.insert(
+        s.settings.active_host_id.clone(),
+        crate::host_bridge::HostM3Status {
+            apns_enabled: true,
+            apns_environments: vec![
+                pigcode_protocol::relay::RelayApnsEnvironment::Production,
+                pigcode_protocol::relay::RelayApnsEnvironment::Sandbox,
+            ],
+            remote_terminal_enabled: true,
+        },
+    );
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_settings_mobile_apns_dark(s: &mut DesktopState) {
+    scene_settings_mobile_apns_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
 fn main() {
     let is_snap_mode = std::env::args().any(|arg| arg == "--snap");
     rune::text::set_face_weights(ui::theme::BUNDLED_FACE_WEIGHTS);
@@ -2856,6 +2937,21 @@ fn main() {
             "t3mi-model-picker-opencode-dark",
             scene_t3mi_model_picker_opencode_dark,
         ),
+        ("onboarding-modal-light", scene_onboarding_modal_light),
+        ("onboarding-modal-dark", scene_onboarding_modal_dark),
+        (
+            "settings-general-update-light",
+            scene_settings_general_update_light,
+        ),
+        (
+            "settings-general-update-dark",
+            scene_settings_general_update_dark,
+        ),
+        (
+            "settings-mobile-apns-light",
+            scene_settings_mobile_apns_light,
+        ),
+        ("settings-mobile-apns-dark", scene_settings_mobile_apns_dark),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
         let mut changed = s.poll_runtime();
@@ -2899,6 +2995,7 @@ fn main() {
             s.workbench.files.attach_wake_cb(Arc::clone(&wake_cb));
             s.attach_attachment_wake_cb(Arc::clone(&wake_cb));
             if !is_snap_mode {
+                s.allow_startup_update_check = true;
                 let bridge = HostBridge::start_default(Arc::clone(&wake_cb));
                 s.attach_host_bridge(bridge);
             }
@@ -12571,6 +12668,7 @@ new file mode 100644
                 relay_view: None,
                 pairing_view: None,
                 devices: vec![],
+                host_status: crate::host_bridge::HostM3Status::default(),
             }))
         };
 
@@ -14405,5 +14503,299 @@ new file mode 100644
         assert!(!live.settings.agent_usage_checking);
         assert!(live.settings.agent_usage_checking_ids.is_empty());
         assert!(live.settings.agent_usage_errors.is_empty());
+    }
+
+    #[test]
+    fn onboarding_three_step_wizard_transitions_and_auto_skip_when_projects_exist() {
+        use crate::host_bridge::{BridgeCommand, DesktopUiPrefs};
+        use crate::state::{OnboardingStep, ProjectUiItem};
+
+        // 1. Fresh live user with zero projects auto-opens Onboarding on Welcome step.
+        let (bridge_empty, mut cmd_rx_empty) = HostBridge::mock_channel();
+        let mut fresh = DesktopState::new_live();
+        fresh.host_bridge = Some(bridge_empty);
+        assert!(!fresh.onboarding.open);
+        assert!(!fresh.settings.onboarding_completed);
+
+        fresh.evaluate_startup_onboarding_and_updates();
+        assert!(
+            fresh.onboarding.open,
+            "fresh user with 0 projects must see onboarding"
+        );
+        assert_eq!(fresh.onboarding.step, OnboardingStep::Welcome);
+
+        // Render all 3 steps headlessly and verify transitions + breadcrumb jump + completion.
+        let mut rt = Runtime::new(fresh, view, (1360.0, 860.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("onboarding-modal").is_some());
+        assert!(rt.find("onboarding-step-welcome").is_some());
+
+        rt.update(|s, _| s.onboarding_next());
+        rt.frame(0.016);
+        assert_eq!(rt.state.onboarding.step, OnboardingStep::SetupAgent);
+        assert!(rt.find("onboarding-step-agent").is_some());
+
+        rt.update(|s, _| s.onboarding_next());
+        rt.frame(0.032);
+        assert_eq!(rt.state.onboarding.step, OnboardingStep::AddProject);
+        assert!(rt.find("onboarding-step-project").is_some());
+
+        // Step back and jump directly via breadcrumb.
+        rt.update(|s, _| s.onboarding_prev());
+        assert_eq!(rt.state.onboarding.step, OnboardingStep::SetupAgent);
+        rt.update(|s, _| s.onboarding_go_to_step(OnboardingStep::Welcome));
+        assert_eq!(rt.state.onboarding.step, OnboardingStep::Welcome);
+
+        // Completing onboarding closes modal and persists `onboarding_completed = true`.
+        rt.update(|s, _| s.complete_onboarding());
+        rt.frame(0.048);
+        assert!(!rt.state.onboarding.open);
+        assert!(rt.state.settings.onboarding_completed);
+        assert!(rt.find("onboarding-modal").is_none());
+
+        let mut persisted_completed = false;
+        while let Ok(cmd) = cmd_rx_empty.try_recv() {
+            if let BridgeCommand::SaveUiPrefs(prefs) = cmd
+                && prefs.onboarding_completed == Some(true)
+            {
+                persisted_completed = true;
+            }
+        }
+        assert!(
+            persisted_completed,
+            "complete_onboarding must persist onboarding_completed=true"
+        );
+
+        // Re-opening from General settings works and Escape dismisses cleanly.
+        rt.update(|s, _| s.open_onboarding_modal());
+        rt.frame(0.064);
+        assert!(rt.state.onboarding.open);
+        assert!(rt.find("onboarding-modal").is_some());
+        rt.key(key(Key::Escape));
+        rt.frame(0.080);
+        assert!(
+            !rt.state.onboarding.open,
+            "Escape must dismiss onboarding modal"
+        );
+
+        // 2. Existing user who already has projects auto-skips silently and persists completion.
+        let (bridge_existing, mut cmd_rx_existing) = HostBridge::mock_channel();
+        let mut existing = DesktopState::new_live();
+        existing.host_bridge = Some(bridge_existing);
+        existing.projects.push(ProjectUiItem {
+            id: "proj_existing".into(),
+            name: "existing-repo".into(),
+            host_id: "local".into(),
+            root_path: Some("/tmp/existing-repo".into()),
+            is_git: true,
+            default_branch: Some("main".into()),
+        });
+        existing.evaluate_startup_onboarding_and_updates();
+        assert!(
+            !existing.onboarding.open,
+            "existing user with projects must never be interrupted by onboarding"
+        );
+        assert!(
+            existing.settings.onboarding_completed,
+            "existing user must silently be marked onboarding_completed=true"
+        );
+        let mut auto_persisted = false;
+        while let Ok(cmd) = cmd_rx_existing.try_recv() {
+            if let BridgeCommand::SaveUiPrefs(prefs) = cmd
+                && prefs.onboarding_completed == Some(true)
+            {
+                auto_persisted = true;
+            }
+        }
+        assert!(
+            auto_persisted,
+            "auto-skip must persist onboarding_completed=true"
+        );
+
+        // Prefs round-trip applies saved onboarding_completed + auto_check_app_updates.
+        let mut restored = DesktopState::new_live();
+        restored.apply_ui_prefs(DesktopUiPrefs {
+            onboarding_completed: Some(true),
+            auto_check_app_updates: Some(false),
+            ..Default::default()
+        });
+        assert!(restored.settings.onboarding_completed);
+        assert!(!restored.settings.auto_check_app_updates);
+    }
+
+    #[test]
+    fn settings_general_self_update_ui_and_nav_dot_lifecycle() {
+        use crate::app_update::{AppUpdateAsset, AppUpdateDownload, AppUpdateRelease};
+        use crate::host_bridge::BridgeCommand;
+        use crate::state::AppUpdatePhase;
+
+        let (bridge, mut cmd_rx) = HostBridge::mock_channel();
+        let mut state = DesktopState::new_live();
+        state.host_bridge = Some(bridge);
+        state.open_settings(SettingsSection::General);
+
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("general-about-update-group").is_some());
+        assert!(rt.find("general-current-version-row").is_some());
+        assert!(rt.find("general-check-update-btn").is_some());
+        assert!(rt.find("general-reopen-onboarding-btn").is_some());
+        assert!(
+            rt.find("settings-nav-general-update-dot").is_none(),
+            "idle state must not show update dot on General nav row"
+        );
+
+        let sample_release = AppUpdateRelease {
+            version: "0.2.0".into(),
+            tag: "v0.2.0".into(),
+            published_at: Some("2026-12-04T09:00:00Z".into()),
+            notes_url: Some("https://github.com/pigcode/pigcode/releases/tag/v0.2.0".into()),
+            summary: "桌面端引导与校验更新".into(),
+            asset: Some(AppUpdateAsset {
+                file_name: "pigcode-desktop-v0.2.0-aarch64-apple-darwin.dmg".into(),
+                url: "https://github.com/pigcode/pigcode/releases/download/v0.2.0/pigcode.dmg"
+                    .into(),
+                sha256: Some("a".repeat(64)),
+                size_bytes: Some(20_000_000),
+            }),
+            allow_loopback_http: false,
+        };
+
+        // Available phase shows inline row + download button + release notes + General nav update dot.
+        rt.update(|s, _| {
+            s.settings.app_update.phase = AppUpdatePhase::Available(sample_release.clone());
+        });
+        rt.frame(0.016);
+        assert!(rt.find("settings-nav-general-update-dot").is_some());
+        assert!(rt.find("general-update-available-row").is_some());
+        assert!(rt.find("general-download-update-btn").is_some());
+        assert!(rt.find("general-release-notes-btn").is_some());
+
+        // Downloading phase shows progress pill.
+        rt.update(|s, _| {
+            s.settings.app_update.phase = AppUpdatePhase::Downloading {
+                release: sample_release.clone(),
+                downloaded_bytes: 5_000_000,
+                total_bytes: Some(20_000_000),
+            };
+        });
+        rt.frame(0.032);
+        assert!(rt.find("general-downloading-pill").is_some());
+        assert!(rt.find("settings-nav-general-update-dot").is_some());
+
+        // Downloaded phase shows Open Directory button.
+        rt.update(|s, _| {
+            s.settings.app_update.phase = AppUpdatePhase::Downloaded {
+                release: sample_release.clone(),
+                download: AppUpdateDownload {
+                    file_path: std::path::PathBuf::from("/tmp/updates/pigcode.dmg"),
+                    directory: std::path::PathBuf::from("/tmp/updates"),
+                    file_name: "pigcode.dmg".into(),
+                    bytes_downloaded: 20_000_000,
+                    sha256_hex: "a".repeat(64),
+                    verified_checksum: true,
+                },
+            };
+        });
+        rt.frame(0.048);
+        assert!(rt.find("general-open-update-dir-btn").is_some());
+
+        // Toggling auto_check_app_updates persists into DesktopUiPrefs.
+        rt.update(|s, _| s.set_auto_check_app_updates(false));
+        assert!(!rt.state.settings.auto_check_app_updates);
+        let mut saw_auto_check_false = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let BridgeCommand::SaveUiPrefs(prefs) = cmd
+                && prefs.auto_check_app_updates == Some(false)
+            {
+                saw_auto_check_false = true;
+            }
+        }
+        assert!(
+            saw_auto_check_false,
+            "auto_check_app_updates=false must persist"
+        );
+    }
+
+    #[test]
+    fn settings_mobile_m3_apns_and_remote_terminal_badges() {
+        use crate::host_bridge::HostM3Status;
+        use pigcode_protocol::relay::RelayApnsEnvironment;
+        use pigcode_protocol::{DeviceId, DevicePlatform, DeviceRole, DeviceSummary};
+
+        let mut state = DesktopState::new_live();
+        state.settings.active_host_id = "host_local".into();
+        state.settings.host_m3_status.insert(
+            "host_local".into(),
+            HostM3Status {
+                apns_enabled: true,
+                apns_environments: vec![
+                    RelayApnsEnvironment::Production,
+                    RelayApnsEnvironment::Sandbox,
+                ],
+                remote_terminal_enabled: true,
+            },
+        );
+        state.settings.devices = vec![
+            DeviceSummary {
+                device_id: DeviceId("dev-ios-push".into()),
+                name: "iPhone 16 Pro".into(),
+                role: DeviceRole::Mobile,
+                platform: DevicePlatform::Ios,
+                public_key: "pk1".into(),
+                paired_at: "2026-12-04T00:00:00Z".into(),
+                last_seen_at: None,
+                relay_revision: None,
+                online: true,
+                extensions: Some(serde_json::json!({
+                    "apns": { "tokenConfigured": true }
+                })),
+            },
+            DeviceSummary {
+                device_id: DeviceId("dev-ios-nopush".into()),
+                name: "iPad mini".into(),
+                role: DeviceRole::Mobile,
+                platform: DevicePlatform::Ios,
+                public_key: "pk2".into(),
+                paired_at: "2026-12-04T00:00:00Z".into(),
+                last_seen_at: None,
+                relay_revision: None,
+                online: false,
+                extensions: None,
+            },
+            DeviceSummary {
+                device_id: DeviceId("dev-mac".into()),
+                name: "Mac Studio".into(),
+                role: DeviceRole::Desktop,
+                platform: DevicePlatform::Macos,
+                public_key: "pk3".into(),
+                paired_at: "2026-12-04T00:00:00Z".into(),
+                last_seen_at: None,
+                relay_revision: None,
+                online: true,
+                extensions: Some(serde_json::json!({
+                    "apns": { "tokenConfigured": true }
+                })),
+            },
+        ];
+        state.open_settings(SettingsSection::Mobile);
+
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("mobile-apns-row").is_some());
+        assert!(rt.find("mobile-remote-terminal-row").is_some());
+        assert!(
+            rt.find("paired-dev-apns-pill-dev-ios-push").is_some(),
+            "mobile device with tokenConfigured=true must render APNs pill"
+        );
+        assert!(
+            rt.find("paired-dev-apns-pill-dev-ios-nopush").is_none(),
+            "mobile device without APNs token must not render APNs pill"
+        );
+        assert!(
+            rt.find("paired-dev-apns-pill-dev-mac").is_none(),
+            "desktop device must not render mobile APNs pill"
+        );
     }
 }

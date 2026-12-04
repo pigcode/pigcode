@@ -47,6 +47,7 @@ use pigcode_protocol::methods::{
 };
 use pigcode_protocol::noise::{StaticKeypair, StaticPrivateKey};
 use pigcode_protocol::pairing::{DesktopPairPayload, TransportChannel};
+use pigcode_protocol::relay::RelayApnsEnvironment;
 use pigcode_protocol::rpc::{RpcMessage, RpcRequest};
 use pigcode_protocol::{
     AcpProbeResult, AgentAuthPhase, AgentAuthStatusResult, AgentInstanceOption, ApprovalDecision,
@@ -60,6 +61,11 @@ use serde_json::Value;
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
+
+use crate::app_update::{
+    self, AppUpdateAsset, AppUpdateCheckOutcome, AppUpdateDownload, CURRENT_APP_VERSION,
+    UpdateCheckSource, current_target_triple,
+};
 
 const KEY_DESKTOP_UI_PREFS: &str = "desktop.uiPrefs";
 const KEY_DESKTOP_CLIENT_KEY: &str = "desktop.clientIdentity";
@@ -90,6 +96,29 @@ pub struct DesktopUiPrefs {
     pub thread_details_open: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favorite_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_completed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_check_app_updates: Option<bool>,
+}
+
+/// Host M3 capability status surfaced from `host.status` (APNs offline push + remote terminal).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostM3Status {
+    pub apns_enabled: bool,
+    pub apns_environments: Vec<RelayApnsEnvironment>,
+    pub remote_terminal_enabled: bool,
+}
+
+impl HostM3Status {
+    #[must_use]
+    pub fn from_status_result(status: &HostStatusResult) -> Self {
+        Self {
+            apns_enabled: status.apns_enabled,
+            apns_environments: status.apns_environments.clone(),
+            remote_terminal_enabled: status.remote_terminal_enabled,
+        }
+    }
 }
 
 /// Complete initial/refreshed snapshot hydrated from a single Host (local or remote).
@@ -105,6 +134,7 @@ pub struct HostHydrationPayload {
     pub relay_view: Option<RelayViewResult>,
     pub pairing_view: Option<PairingViewResult>,
     pub devices: Vec<DeviceSummary>,
+    pub host_status: HostM3Status,
 }
 
 /// Raw image bytes queued from the UI composer to be uploaded via `attachment.upload`.
@@ -424,6 +454,17 @@ pub enum BridgeCommand {
         branch: String,
         create: bool,
     },
+    RefreshHostStatus {
+        host_id: HostId,
+    },
+    CheckAppUpdate {
+        silent: bool,
+        url_override: Option<String>,
+    },
+    DownloadAppUpdate {
+        asset: AppUpdateAsset,
+        allow_loopback_http: bool,
+    },
     Shutdown,
 }
 
@@ -644,6 +685,21 @@ pub enum BridgeEvent {
     SendFailed {
         local_id: u64,
         error: String,
+    },
+    HostStatusLoaded {
+        host_id: HostId,
+        status: HostM3Status,
+    },
+    AppUpdateChecked {
+        silent: bool,
+        result: Result<AppUpdateCheckOutcome, String>,
+    },
+    AppUpdateDownloadProgress {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    AppUpdateDownloaded {
+        result: Result<AppUpdateDownload, String>,
     },
     Toast(String),
     Error(String),
@@ -2637,10 +2693,23 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         connected: true,
                     });
                     ctx.emitter.send(BridgeEvent::RelayUpdated {
-                        host_id,
+                        host_id: host_id.clone(),
                         view,
                         toast: Some("中继连接测试通过并已保存".into()),
                     });
+                    if let Ok(status) = dispatch_typed::<Value, HostStatusResult>(
+                        ctx,
+                        &host_id,
+                        shared::HOST_STATUS,
+                        None,
+                    )
+                    .await
+                    {
+                        ctx.emitter.send(BridgeEvent::HostStatusLoaded {
+                            host_id,
+                            status: HostM3Status::from_status_result(&status),
+                        });
+                    }
                 }
                 Err(err) => ctx
                     .emitter
@@ -2666,10 +2735,23 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                         connected: false,
                     });
                     ctx.emitter.send(BridgeEvent::RelayUpdated {
-                        host_id,
+                        host_id: host_id.clone(),
                         view,
                         toast: Some("已清除中继配置".into()),
                     });
+                    if let Ok(status) = dispatch_typed::<Value, HostStatusResult>(
+                        ctx,
+                        &host_id,
+                        shared::HOST_STATUS,
+                        None,
+                    )
+                    .await
+                    {
+                        ctx.emitter.send(BridgeEvent::HostStatusLoaded {
+                            host_id,
+                            status: HostM3Status::from_status_result(&status),
+                        });
+                    }
                 }
                 Err(err) => ctx
                     .emitter
@@ -2969,6 +3051,75 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 },
             ));
         }
+        BridgeCommand::RefreshHostStatus { host_id } => {
+            if let Ok(status) =
+                dispatch_typed::<Value, HostStatusResult>(ctx, &host_id, shared::HOST_STATUS, None)
+                    .await
+            {
+                ctx.emitter.send(BridgeEvent::HostStatusLoaded {
+                    host_id: host_id.clone(),
+                    status: HostM3Status::from_status_result(&status),
+                });
+            }
+            if let Ok(list) = dispatch_typed::<Value, DevicesListResult>(
+                ctx,
+                &host_id,
+                desktop_only::DEVICES_LIST,
+                None,
+            )
+            .await
+            {
+                ctx.emitter.send(BridgeEvent::DevicesUpdated {
+                    host_id,
+                    devices: list.devices,
+                });
+            }
+        }
+        BridgeCommand::CheckAppUpdate {
+            silent,
+            url_override,
+        } => {
+            let emitter = ctx.emitter.clone();
+            let source = match url_override {
+                Some(url) if !url.trim().is_empty() => UpdateCheckSource {
+                    url: url.trim().to_owned(),
+                    allow_loopback_http: true,
+                },
+                _ => UpdateCheckSource::from_env_or_default(),
+            };
+            drop(tokio::spawn(async move {
+                let result = app_update::check_for_updates(
+                    &source,
+                    CURRENT_APP_VERSION,
+                    current_target_triple(),
+                )
+                .await;
+                emitter.send(BridgeEvent::AppUpdateChecked { silent, result });
+            }));
+        }
+        BridgeCommand::DownloadAppUpdate {
+            asset,
+            allow_loopback_http,
+        } => {
+            let emitter = ctx.emitter.clone();
+            let profile_dir = ctx.profile_dir.clone();
+            drop(tokio::spawn(async move {
+                let progress_emitter = emitter.clone();
+                let result = app_update::download_and_verify_update(
+                    &profile_dir,
+                    &asset,
+                    allow_loopback_http,
+                    move |downloaded_bytes, total_bytes| {
+                        progress_emitter.send(BridgeEvent::AppUpdateDownloadProgress {
+                            downloaded_bytes,
+                            total_bytes,
+                        });
+                    },
+                )
+                .await;
+                emitter.send(BridgeEvent::AppUpdateDownloaded { result });
+            }));
+        }
         BridgeCommand::Shutdown => {}
     }
 }
@@ -3123,6 +3274,7 @@ async fn hydrate_local_host(
         .map(|d| d.devices)
         .unwrap_or_default();
 
+    let host_status = HostM3Status::from_status_result(&status);
     let summary = HostSummary {
         id: host_id.clone(),
         name: status.host_name.clone(),
@@ -3183,6 +3335,7 @@ async fn hydrate_local_host(
         relay_view,
         pairing_view,
         devices,
+        host_status,
     })
 }
 
@@ -3229,6 +3382,7 @@ async fn hydrate_remote_host(session: &RemoteRpcSession) -> Result<HostHydration
         .map(|d| d.devices)
         .unwrap_or_default();
 
+    let host_status = HostM3Status::from_status_result(&status);
     let channel = match welcome.channel {
         TransportChannel::Lan => HostChannel::LanDirect,
         TransportChannel::Relay => HostChannel::Relay,
@@ -3288,6 +3442,7 @@ async fn hydrate_remote_host(session: &RemoteRpcSession) -> Result<HostHydration
         relay_view,
         pairing_view,
         devices,
+        host_status,
     })
 }
 

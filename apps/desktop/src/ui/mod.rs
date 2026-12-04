@@ -8,6 +8,7 @@ pub mod command_palette;
 pub mod file_viewer;
 pub mod icons;
 pub mod model_picker;
+pub mod onboarding;
 pub mod settings;
 pub mod settings_agents;
 pub mod settings_mcp;
@@ -280,6 +281,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     }
 
     command_palette::mount_command_palette(state, &t, &mut layer);
+    onboarding::mount_onboarding_modal(state, &t, &mut layer);
     mount_image_lightbox(state, &t, &mut layer);
 
     if let Some(msg) = &state.toast_message {
@@ -614,6 +616,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
         }
         if state.thread_details_popover_open {
             state.thread_details_popover_open = false;
+            return true;
+        }
+        if state.onboarding.open {
+            state.skip_onboarding();
             return true;
         }
         if state.settings.remote_host_dialog.is_some() {

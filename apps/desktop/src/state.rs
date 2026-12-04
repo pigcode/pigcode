@@ -34,8 +34,9 @@ use rune::{Anim, Curve, Easing, Image, ImageCache, Ime, Live, PointerPress, Spri
 use rune_kit::ImageZoom;
 use rune_kit::diff::{DiffMode, DiffState, parse as parse_diff};
 
+use crate::app_update::{AppUpdateDownload, AppUpdateRelease};
 use crate::composer::{ComposerImageDraft, ComposerState};
-use crate::host_bridge::HostBridge;
+use crate::host_bridge::{HostBridge, HostM3Status};
 use crate::terminal_view::TerminalViewState;
 use crate::ui::theme::{AccentPreset, AppearanceConfig, HostDotColor, MotionPref, ThemeMode};
 use crate::workspace_fs::{WorkspaceFilesState, diff_stats, load_workspace_git_diff};
@@ -1817,6 +1818,76 @@ impl Default for CustomAcpDraft {
     }
 }
 
+/// Steps for the First-Launch Onboarding 3-step centered modal wizard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnboardingStep {
+    #[default]
+    Welcome,
+    SetupAgent,
+    AddProject,
+}
+
+/// First-launch onboarding modal state.
+#[derive(Debug, Clone, Default)]
+pub struct OnboardingState {
+    pub open: bool,
+    pub step: OnboardingStep,
+}
+
+/// Lifecycle phase for Desktop app self-update checks and verified downloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AppUpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        latest_version: String,
+    },
+    Available(AppUpdateRelease),
+    Downloading {
+        release: AppUpdateRelease,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Downloaded {
+        release: AppUpdateRelease,
+        download: AppUpdateDownload,
+    },
+    Error(String),
+}
+
+/// Desktop self-update UI state inside `设置 → 通用 → 关于与更新`.
+#[derive(Debug, Clone, Default)]
+pub struct AppUpdateState {
+    pub phase: AppUpdatePhase,
+    /// Optional explicit update manifest URL override used by deterministic integration tests.
+    pub test_url_override: Option<String>,
+}
+
+impl AppUpdateState {
+    /// Returns true whenever a newer version is available, downloading, or downloaded.
+    #[must_use]
+    pub fn has_available_update(&self) -> bool {
+        matches!(
+            self.phase,
+            AppUpdatePhase::Available(_)
+                | AppUpdatePhase::Downloading { .. }
+                | AppUpdatePhase::Downloaded { .. }
+        )
+    }
+
+    /// Returns the discovered newer release metadata if any.
+    #[must_use]
+    pub fn available_release(&self) -> Option<&AppUpdateRelease> {
+        match &self.phase {
+            AppUpdatePhase::Available(rel)
+            | AppUpdatePhase::Downloading { release: rel, .. }
+            | AppUpdatePhase::Downloaded { release: rel, .. } => Some(rel),
+            _ => None,
+        }
+    }
+}
+
 pub struct SettingsState {
     pub section: SettingsSection,
     pub search_edit: TextEdit,
@@ -1903,8 +1974,12 @@ pub struct SettingsState {
     pub active_pairing: Option<ActivePairingState>,
     pub confirm_code_edit: TextEdit,
     pub devices: Vec<DeviceSummary>,
+    pub host_m3_status: HashMap<String, HostM3Status>,
     pub restore_last_thread: bool,
     pub default_permission_mode: PermissionMode,
+    pub onboarding_completed: bool,
+    pub auto_check_app_updates: bool,
+    pub app_update: AppUpdateState,
     pub relay_enabled: bool,
     pub pairing_role_mobile: bool,
     pub appearance_advanced_open: bool,
@@ -3047,8 +3122,12 @@ impl SettingsState {
             active_pairing: None,
             confirm_code_edit: TextEdit::new(""),
             devices: Vec::new(),
+            host_m3_status: HashMap::new(),
             restore_last_thread: true,
             default_permission_mode: PermissionMode::FullAccess,
+            onboarding_completed: true,
+            auto_check_app_updates: true,
+            app_update: AppUpdateState::default(),
             relay_enabled: true,
             pairing_role_mobile: true,
             appearance_advanced_open: false,
@@ -3633,8 +3712,12 @@ pub struct DesktopState {
     pub scheduled_tasks: Vec<ScheduledTask>,
     pub schedule_form: ScheduleDraftForm,
     pub last_schedule_check: Instant,
-    // Settings, command palette & Windows app menu
+    // Settings, onboarding, command palette & Windows app menu
     pub settings: SettingsState,
+    pub onboarding: OnboardingState,
+    pub onboarding_checked_on_startup: bool,
+    pub allow_startup_update_check: bool,
+    pub startup_update_check_triggered: bool,
     pub palette: CommandPaletteState,
     pub app_menu: AppMenuState,
     pub toast_message: Option<String>,
@@ -4117,6 +4200,10 @@ impl Default for DesktopState {
             schedule_form: ScheduleDraftForm::default(),
             last_schedule_check: Instant::now(),
             settings,
+            onboarding: OnboardingState::default(),
+            onboarding_checked_on_startup: true,
+            allow_startup_update_check: false,
+            startup_update_check_triggered: false,
             palette: CommandPaletteState::default(),
             app_menu: AppMenuState::default(),
             toast_message: None,
@@ -4146,6 +4233,10 @@ impl DesktopState {
         settings.pending_probe_agent_id = None;
         settings.pending_confirm_delete_agent_id = None;
         settings.devices.clear();
+        settings.host_m3_status.clear();
+        settings.onboarding_completed = false;
+        settings.auto_check_app_updates = true;
+        settings.app_update = AppUpdateState::default();
         settings.mcp_servers.clear();
         settings.mcp_discovered_files.clear();
         settings.mcp_expanded_ids.clear();
@@ -4311,6 +4402,10 @@ impl DesktopState {
             schedule_form: ScheduleDraftForm::default(),
             last_schedule_check: Instant::now(),
             settings,
+            onboarding: OnboardingState::default(),
+            onboarding_checked_on_startup: false,
+            allow_startup_update_check: false,
+            startup_update_check_triggered: false,
             palette: CommandPaletteState::default(),
             app_menu: AppMenuState::default(),
             toast_message: None,
@@ -4439,6 +4534,9 @@ impl DesktopState {
     }
 
     pub fn open_new_thread(&mut self, tx: &mut Tx) {
+        if self.onboarding.open {
+            self.complete_onboarding();
+        }
         self.nav = PrimaryNav::Home;
         self.home_view = HomeView::NewThread;
         self.thread_details_popover_open = false;
@@ -4628,6 +4726,9 @@ impl DesktopState {
     }
 
     pub fn open_thread(&mut self, thread_id: &str) {
+        if self.onboarding.open {
+            self.complete_onboarding();
+        }
         self.nav = PrimaryNav::Home;
         self.home_view = HomeView::Thread(thread_id.to_owned());
         self.active_thread_tab = "main".into();
