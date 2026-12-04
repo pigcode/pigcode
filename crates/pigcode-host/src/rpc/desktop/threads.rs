@@ -468,11 +468,18 @@ pub(crate) async fn thread_subscribe(
             .map_err(map_storage_error)?
             .map(|run| run.to_summary());
 
-        Ok((page, active_run))
+        let context_usage = inner
+            .deps
+            .storage
+            .get_thread_context_usage(parsed.thread_id.clone())
+            .await
+            .map_err(map_storage_error)?;
+
+        Ok((page, active_run, context_usage))
     }
     .await;
 
-    let (page, active_run) = match snapshot {
+    let (page, active_run, context_usage) = match snapshot {
         Ok(res) => res,
         Err(err) => {
             if newly_subscribed && let Some(conn_id) = ctx.peer_connection_id {
@@ -487,6 +494,7 @@ pub(crate) async fn thread_subscribe(
         latest_seq: page.latest_seq,
         has_more: page.has_more,
         active_run,
+        context_usage,
     })
 }
 

@@ -2508,6 +2508,26 @@
         },
         {
           "properties": {
+            "threadId": {
+              "$ref": "#/$defs/ThreadId"
+            },
+            "type": {
+              "const": "thread-context-usage-updated",
+              "type": "string"
+            },
+            "usage": {
+              "$ref": "#/$defs/ThreadContextUsage"
+            }
+          },
+          "required": [
+            "threadId",
+            "type",
+            "usage"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "request": {
               "$ref": "#/$defs/PendingRequestView"
             },
@@ -5876,6 +5896,147 @@
       ],
       "type": "object"
     },
+    "ThreadContextUsage": {
+      "description": "Real-time and cumulative context window telemetry for a conversation thread.",
+      "properties": {
+        "contextUsedTokens": {
+          "default": 0,
+          "description": "Current context window occupancy in tokens (latest turn's `input + cache_read + cache_creation`,\nor the adapter's direct `used` window count).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "contextWindow": {
+          "description": "Active model context window limit in tokens, when known.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "lastCacheCreationTokens": {
+          "default": 0,
+          "description": "Cache creation (write) tokens on the most recent turn.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lastCacheReadTokens": {
+          "default": 0,
+          "description": "Cache read tokens on the most recent turn.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lastInputTokens": {
+          "default": 0,
+          "description": "Fresh (uncached) input tokens on the most recent turn.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lastOutputTokens": {
+          "default": 0,
+          "description": "Output tokens on the most recent turn.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lastReasoningTokens": {
+          "default": 0,
+          "description": "Reasoning / thinking tokens on the most recent turn, when reported separately.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "modelId": {
+          "description": "Model identifier associated with the latest context reading.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/ThreadContextUsageSource",
+          "default": "live",
+          "description": "Provenance of the telemetry snapshot."
+        },
+        "totalCostUsd": {
+          "description": "Cumulative estimated cost in USD across the thread, when known.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "totalInputTokens": {
+          "default": 0,
+          "description": "Cumulative input tokens across the thread (fresh + cache read + cache creation).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "totalOutputTokens": {
+          "default": 0,
+          "description": "Cumulative output tokens across the thread.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turnCount": {
+          "default": 0,
+          "description": "Total turns counted for this thread.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updatedAtMs": {
+          "description": "Unix timestamp in milliseconds of the latest reading.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ThreadContextUsageParams": {
+      "properties": {
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "usage": {
+          "$ref": "#/$defs/ThreadContextUsage"
+        }
+      },
+      "required": [
+        "threadId",
+        "usage"
+      ],
+      "type": "object"
+    },
+    "ThreadContextUsageSource": {
+      "description": "Origin of a thread's [`ThreadContextUsage`] telemetry snapshot.",
+      "oneOf": [
+        {
+          "const": "live",
+          "description": "Reported live by the active agent adapter during or at the end of a turn.",
+          "type": "string"
+        },
+        {
+          "const": "run-usage",
+          "description": "Aggregated from persisted local `run_usage` records for this thread.",
+          "type": "string"
+        },
+        {
+          "const": "session-log",
+          "description": "Backfilled from locally indexed native agent session logs (`external_usage_records`).",
+          "type": "string"
+        }
+      ]
+    },
     "ThreadCreateParams": {
       "properties": {
         "attachmentIds": {
@@ -6761,6 +6922,16 @@
           "anyOf": [
             {
               "$ref": "#/$defs/RunSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "contextUsage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadContextUsage"
             },
             {
               "type": "null"
@@ -8458,6 +8629,15 @@
     "threadChangedParams": {
       "$ref": "#/$defs/ThreadChangedParams"
     },
+    "threadContextUsage": {
+      "$ref": "#/$defs/ThreadContextUsage"
+    },
+    "threadContextUsageParams": {
+      "$ref": "#/$defs/ThreadContextUsageParams"
+    },
+    "threadContextUsageSource": {
+      "$ref": "#/$defs/ThreadContextUsageSource"
+    },
     "threadCreateParams": {
       "$ref": "#/$defs/ThreadCreateParams"
     },
@@ -8806,6 +8986,9 @@
     "terminalWriteParams",
     "terminalWriteResult",
     "threadChangedParams",
+    "threadContextUsage",
+    "threadContextUsageParams",
+    "threadContextUsageSource",
     "threadCreateParams",
     "threadCreateResult",
     "threadDeltaParams",

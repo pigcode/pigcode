@@ -68,6 +68,7 @@ pub use threads::{
 pub use usage::{
     DEFAULT_USAGE_PAGE_SIZE, ExternalUsageRecord, MAX_BY_MODEL_SUMMARY, MAX_USAGE_PAGE_SIZE,
     NewRunUsage, ROLLING_DAY_MS, ROLLING_WEEK_MS, UsageInstanceMeta, UsageSyncWatermark,
+    infer_model_context_window,
 };
 pub use worktrees::NewWorktree;
 

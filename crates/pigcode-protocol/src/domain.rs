@@ -1035,6 +1035,68 @@ pub struct UsageLogEntry {
     pub created_at_ms: i64,
 }
 
+/// Origin of a thread's [`ThreadContextUsage`] telemetry snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThreadContextUsageSource {
+    /// Reported live by the active agent adapter during or at the end of a turn.
+    #[default]
+    Live,
+    /// Aggregated from persisted local `run_usage` records for this thread.
+    RunUsage,
+    /// Backfilled from locally indexed native agent session logs (`external_usage_records`).
+    SessionLog,
+}
+
+/// Real-time and cumulative context window telemetry for a conversation thread.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadContextUsage {
+    /// Current context window occupancy in tokens (latest turn's `input + cache_read + cache_creation`,
+    /// or the adapter's direct `used` window count).
+    #[serde(default)]
+    pub context_used_tokens: u64,
+    /// Active model context window limit in tokens, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// Fresh (uncached) input tokens on the most recent turn.
+    #[serde(default)]
+    pub last_input_tokens: u64,
+    /// Cache read tokens on the most recent turn.
+    #[serde(default)]
+    pub last_cache_read_tokens: u64,
+    /// Cache creation (write) tokens on the most recent turn.
+    #[serde(default)]
+    pub last_cache_creation_tokens: u64,
+    /// Output tokens on the most recent turn.
+    #[serde(default)]
+    pub last_output_tokens: u64,
+    /// Reasoning / thinking tokens on the most recent turn, when reported separately.
+    #[serde(default)]
+    pub last_reasoning_tokens: u64,
+    /// Total turns counted for this thread.
+    #[serde(default)]
+    pub turn_count: u32,
+    /// Cumulative input tokens across the thread (fresh + cache read + cache creation).
+    #[serde(default)]
+    pub total_input_tokens: u64,
+    /// Cumulative output tokens across the thread.
+    #[serde(default)]
+    pub total_output_tokens: u64,
+    /// Cumulative estimated cost in USD across the thread, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_usd: Option<f64>,
+    /// Model identifier associated with the latest context reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Provenance of the telemetry snapshot.
+    #[serde(default)]
+    pub source: ThreadContextUsageSource,
+    /// Unix timestamp in milliseconds of the latest reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
 /// Concrete Agent instance + optional model selection used for global/project defaults & fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -1733,6 +1795,10 @@ pub enum HostEvent {
         delta: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_id: Option<String>,
+    },
+    ThreadContextUsageUpdated {
+        thread_id: ThreadId,
+        usage: ThreadContextUsage,
     },
     RequestPending {
         request: PendingRequestView,

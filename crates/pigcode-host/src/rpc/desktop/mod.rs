@@ -24,8 +24,8 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use pigcode_protocol::domain::{CommandId, DeviceId, DeviceRole, HostEvent, HostId, ThreadId};
 use pigcode_protocol::methods::{
     self, CapabilitiesChangedParams, ProjectChangedParams, RequestPendingParams,
-    RequestResolvedParams, ThreadChangedParams, ThreadDeltaParams, ThreadEventParams, desktop_only,
-    notifications, shared,
+    RequestResolvedParams, ThreadChangedParams, ThreadContextUsageParams, ThreadDeltaParams,
+    ThreadEventParams, desktop_only, notifications, shared,
 };
 use pigcode_protocol::rpc::{
     ErrorCode, RpcError, RpcFailure, RpcMessage, RpcNotification, RpcRequest, RpcSuccess,
@@ -212,7 +212,8 @@ impl DesktopRpcInner {
 
         let target_thread = match event {
             HostEvent::ThreadEvent { event } => Some(&event.thread_id),
-            HostEvent::ThreadDelta { thread_id, .. } => Some(thread_id),
+            HostEvent::ThreadDelta { thread_id, .. }
+            | HostEvent::ThreadContextUsageUpdated { thread_id, .. } => Some(thread_id),
             HostEvent::ProjectChanged { .. }
             | HostEvent::ThreadChanged { .. }
             | HostEvent::RequestPending { .. }
@@ -651,6 +652,13 @@ pub fn host_event_to_notification(event: &HostEvent) -> Result<RpcNotification, 
                 kind: *kind,
                 delta: delta.clone(),
                 tool_id: tool_id.clone(),
+            },
+        ),
+        HostEvent::ThreadContextUsageUpdated { thread_id, usage } => RpcNotification::from_typed(
+            notifications::THREAD_CONTEXT_USAGE,
+            &ThreadContextUsageParams {
+                thread_id: thread_id.clone(),
+                usage: usage.clone(),
             },
         ),
         HostEvent::RequestPending { request } => RpcNotification::from_typed(

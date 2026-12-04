@@ -732,6 +732,9 @@ impl ClientStore {
                     tool_id.as_deref(),
                 );
             }
+            HostEvent::ThreadContextUsageUpdated { thread_id, usage } => {
+                self.timeline_mut(&thread_id).apply_context_usage(usage);
+            }
             HostEvent::RequestPending { request } => {
                 if let Some(thread) = self.threads.get_mut(&request.thread_id.0) {
                     thread.status = ThreadStatus::WaitingApproval;

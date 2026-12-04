@@ -14,7 +14,7 @@ use crate::domain::{
     HostId, ImageAttachmentRef, McpDiscoveredFile, McpProbeSummary, McpServerEntry,
     McpServerScope, McpTransport, PendingRequestView, PermissionMode, ProjectId, ProjectSummary,
     QuestionAnswer, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
-    SkillRef, SkillScope, SkillSummary, ThreadEvent, ThreadId, ThreadSummary,
+    SkillRef, SkillScope, SkillSummary, ThreadContextUsage, ThreadEvent, ThreadId, ThreadSummary,
     UsageInstanceBreakdown, UsageKpiSummary, UsageLogEntry, UsageLogSortBy, UsageModelBreakdown,
     UsageRange, UsageTimeBucket, WorktreeId, WorktreeSummary,
 };
@@ -58,6 +58,7 @@ pub mod notifications {
     pub const THREAD_CHANGED: &str = "thread.changed";
     pub const THREAD_EVENT: &str = "thread.event";
     pub const THREAD_DELTA: &str = "thread.delta";
+    pub const THREAD_CONTEXT_USAGE: &str = "thread.contextUsage";
     pub const REQUEST_PENDING: &str = "request.pending";
     pub const REQUEST_RESOLVED: &str = "request.resolved";
     pub const CAPABILITIES_CHANGED: &str = "capabilities.changed";
@@ -388,6 +389,8 @@ pub struct ThreadSubscribeResult {
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run: Option<RunSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ThreadContextUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -556,6 +559,13 @@ pub struct ThreadDeltaParams {
     pub delta: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadContextUsageParams {
+    pub thread_id: ThreadId,
+    pub usage: ThreadContextUsage,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

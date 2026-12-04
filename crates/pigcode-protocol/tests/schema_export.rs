@@ -203,6 +203,7 @@ fn generated_dart_files_are_deterministic_zero_dep_and_cover_all_constants() {
         notifications::THREAD_CHANGED,
         notifications::THREAD_EVENT,
         notifications::THREAD_DELTA,
+        notifications::THREAD_CONTEXT_USAGE,
         notifications::REQUEST_PENDING,
         notifications::REQUEST_RESOLVED,
     ] {
@@ -438,8 +439,8 @@ fn protocol_v1_golden_fixture_roundtrips_and_validates_forward_compatibility() {
     let host_events = domain["hostEvents"].as_array().expect("hostEvents");
     assert_eq!(
         host_events.len(),
-        7,
-        "golden fixture must cover all 7 HostEvent variants"
+        8,
+        "golden fixture must cover all 8 HostEvent variants"
     );
     for case in host_events {
         let _: HostEvent = assert_roundtrip(case["name"].as_str().unwrap(), &case["value"]);

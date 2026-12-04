@@ -19,7 +19,8 @@ use pigcode_protocol::methods::{
     RequestResolvedParams, SkillDeleteParams, SkillDeleteResult, SkillImportParams,
     SkillImportResult, SkillListParams, SkillListResult, SkillReadParams, SkillReadResult,
     SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
-    ThreadChangedParams, ThreadDeltaParams, ThreadEventParams, desktop_only, notifications, shared,
+    ThreadChangedParams, ThreadContextUsageParams, ThreadDeltaParams, ThreadEventParams,
+    desktop_only, notifications, shared,
 };
 use pigcode_protocol::noise::{
     NoiseError, NoiseHandshake, NoiseTransport, StaticPrivateKey, StaticPublicKey,
@@ -620,6 +621,13 @@ pub fn notification_to_host_event(notification: &RpcNotification) -> Option<Host
                 kind: p.kind,
                 delta: p.delta,
                 tool_id: p.tool_id,
+            })
+        }
+        notifications::THREAD_CONTEXT_USAGE => {
+            let p: ThreadContextUsageParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::ThreadContextUsageUpdated {
+                thread_id: p.thread_id,
+                usage: p.usage,
             })
         }
         notifications::REQUEST_PENDING => {

@@ -4718,6 +4718,44 @@ final class ThreadChangedParams {
   String toString() => 'ThreadChangedParams(thread: $thread)';
 }
 
+final class ThreadContextUsageParams {
+  const ThreadContextUsageParams({
+    required this.threadId,
+    required this.usage,
+  });
+
+  factory ThreadContextUsageParams.fromJson(Map<String, Object?> json) {
+    return ThreadContextUsageParams(
+      threadId: readJsonString(json, 'threadId'),
+      usage: ThreadContextUsage.fromJson(readJsonObject(json, 'usage')),
+    );
+  }
+
+  final ThreadId threadId;
+  final ThreadContextUsage usage;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'threadId': threadId,
+        'usage': usage.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ThreadContextUsageParams &&
+          threadId == other.threadId &&
+          usage == other.usage);
+
+  @override
+  int get hashCode => Object.hash(
+        threadId.hashCode,
+        usage.hashCode,
+      );
+
+  @override
+  String toString() => 'ThreadContextUsageParams(threadId: $threadId, usage: $usage)';
+}
+
 final class ThreadCreateParams {
   const ThreadCreateParams({
     this.attachmentIds = const <AttachmentId>[],
@@ -5255,6 +5293,7 @@ final class ThreadSubscribeParams {
 final class ThreadSubscribeResult {
   const ThreadSubscribeResult({
     this.activeRun,
+    this.contextUsage,
     required this.events,
     required this.hasMore,
     required this.latestSeq,
@@ -5263,6 +5302,7 @@ final class ThreadSubscribeResult {
   factory ThreadSubscribeResult.fromJson(Map<String, Object?> json) {
     return ThreadSubscribeResult(
       activeRun: readOptionalJsonModel(json, 'activeRun', RunSummary.fromJson),
+      contextUsage: readOptionalJsonModel(json, 'contextUsage', ThreadContextUsage.fromJson),
       events: readJsonList<ThreadEvent>(json, 'events', (item) => ThreadEvent.fromJson(coerceJsonObject(item, 'events'))),
       hasMore: readJsonBool(json, 'hasMore'),
       latestSeq: readJsonInt(json, 'latestSeq'),
@@ -5270,12 +5310,14 @@ final class ThreadSubscribeResult {
   }
 
   final RunSummary? activeRun;
+  final ThreadContextUsage? contextUsage;
   final List<ThreadEvent> events;
   final bool hasMore;
   final int latestSeq;
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (activeRun case final value?) 'activeRun': value.toJson(),
+        if (contextUsage case final value?) 'contextUsage': value.toJson(),
         'events': events.map((item) => item.toJson()).toList(),
         'hasMore': hasMore,
         'latestSeq': latestSeq,
@@ -5286,6 +5328,7 @@ final class ThreadSubscribeResult {
       identical(this, other) ||
       (other is ThreadSubscribeResult &&
           activeRun == other.activeRun &&
+          contextUsage == other.contextUsage &&
           jsonDeepEquals(events, other.events) &&
           hasMore == other.hasMore &&
           latestSeq == other.latestSeq);
@@ -5293,13 +5336,14 @@ final class ThreadSubscribeResult {
   @override
   int get hashCode => Object.hash(
         activeRun.hashCode,
+        contextUsage.hashCode,
         jsonDeepHash(events),
         hasMore.hashCode,
         latestSeq.hashCode,
       );
 
   @override
-  String toString() => 'ThreadSubscribeResult(activeRun: $activeRun, events: $events, hasMore: $hasMore, latestSeq: $latestSeq)';
+  String toString() => 'ThreadSubscribeResult(activeRun: $activeRun, contextUsage: $contextUsage, events: $events, hasMore: $hasMore, latestSeq: $latestSeq)';
 }
 
 final class ThreadUnsubscribeParams {

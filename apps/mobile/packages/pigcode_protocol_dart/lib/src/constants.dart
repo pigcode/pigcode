@@ -142,6 +142,7 @@ abstract final class RpcNotifications {
   static const String threadChanged = 'thread.changed';
   static const String threadEvent = 'thread.event';
   static const String threadDelta = 'thread.delta';
+  static const String threadContextUsage = 'thread.contextUsage';
   static const String requestPending = 'request.pending';
   static const String requestResolved = 'request.resolved';
   static const String capabilitiesChanged = 'capabilities.changed';

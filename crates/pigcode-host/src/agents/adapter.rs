@@ -622,16 +622,40 @@ pub enum AgentEvent {
         window: AgentUsageWindow,
         plan: Option<String>,
     },
+    /// Ephemeral live context window occupancy & token breakdown observed mid-turn
+    /// (e.g. Claude `assistant.message.usage` or ACP `usage_update`), forwarded via
+    /// `HostEvent::ThreadContextUsageUpdated`.
+    ContextUsageUpdated(TurnUsageStats),
     /// Non-visible liveness pulse resetting the run stall timer.
     Activity,
 }
 
-/// Token & cost telemetry captured on completion of a single agent turn.
+/// Token & cost telemetry captured during or on completion of an agent turn.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnUsageStats {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
+    /// Cache creation (write) token portion when reported separately.
+    pub cache_creation_tokens: u64,
+    /// Reasoning / thinking token portion when reported separately.
+    pub reasoning_tokens: u64,
+    /// Exact single-request context window occupancy (`input + cache_read + cache_creation`
+    /// of the latest main-thread API turn, or ACP `usage_update.used`).
+    pub context_used_tokens: Option<u64>,
+    /// Model context window limit in tokens reported by the adapter (`modelUsage.contextWindow`
+    /// or ACP `usage_update.size`).
+    pub context_window: Option<u64>,
+    /// Fresh input tokens of the most recent single API request in this turn.
+    pub last_input_tokens: Option<u64>,
+    /// Cache read tokens of the most recent single API request in this turn.
+    pub last_cache_read_tokens: Option<u64>,
+    /// Cache creation tokens of the most recent single API request in this turn.
+    pub last_cache_creation_tokens: Option<u64>,
+    /// Output tokens of the most recent single API request in this turn.
+    pub last_output_tokens: Option<u64>,
+    /// Reasoning tokens of the most recent single API request in this turn.
+    pub last_reasoning_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
     pub model_id: Option<String>,
 }
@@ -643,7 +667,28 @@ impl TurnUsageStats {
         self.input_tokens > 0
             || self.output_tokens > 0
             || self.cached_input_tokens > 0
+            || self.cache_creation_tokens > 0
+            || self.reasoning_tokens > 0
+            || self.context_used_tokens.is_some_and(|v| v > 0)
             || self.cost_usd.is_some()
+    }
+
+    /// Returns the effective current context occupancy in tokens.
+    #[must_use]
+    pub fn effective_context_used(&self) -> u64 {
+        self.context_used_tokens.unwrap_or_else(|| {
+            if self.last_input_tokens.is_some()
+                || self.last_cache_read_tokens.is_some()
+                || self.last_cache_creation_tokens.is_some()
+            {
+                self.last_input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(self.last_cache_read_tokens.unwrap_or(0))
+                    .saturating_add(self.last_cache_creation_tokens.unwrap_or(0))
+            } else {
+                self.input_tokens.saturating_add(self.cached_input_tokens)
+            }
+        })
     }
 }
 

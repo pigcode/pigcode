@@ -553,6 +553,7 @@ impl DesktopState {
                 self.home_view = HomeView::Thread(tid.clone());
                 self.active_thread_tab = "main".into();
                 self.thread_details_popover_open = false;
+                self.composer_context_popover_open = false;
                 self.sync_workspace_for_thread(&tid);
                 self.ensure_thread_attachments_loaded(&tid_typed);
                 self.persist_ui_prefs();
@@ -3195,6 +3196,7 @@ impl DesktopState {
                 self.home_view = HomeView::PendingThread(local_id);
                 self.active_thread_tab = "main".into();
                 self.thread_details_popover_open = false;
+                self.composer_context_popover_open = false;
                 self.transcript_motion.clear();
                 self.reset_transcript_follow_bottom();
                 let row_key = format!("u-local-{local_id}");
@@ -7321,6 +7323,7 @@ impl DesktopState {
         self.sidebar_context_menu = None;
         self.user_message_menu = None;
         self.thread_details_popover_open = false;
+        self.composer_context_popover_open = false;
         self.request_usage_summary(false);
         if self.live_mode {
             let host_id = self.usage_host_id();
@@ -7976,6 +7979,61 @@ impl DesktopState {
             );
         }
         self.selected_instance_id.clone()
+    }
+
+    /// Resolves current context window occupancy and cumulative token/cost telemetry for the
+    /// active conversation thread, enriching missing `context_window` values from the host's
+    /// discovered model catalog (`AgentModelOption.context_window`).
+    #[must_use]
+    pub fn active_thread_context_usage(&self) -> Option<pigcode_protocol::ThreadContextUsage> {
+        let HomeView::Thread(tid) = &self.home_view else {
+            return None;
+        };
+        let mut usage = self
+            .store
+            .timeline(&ThreadId(tid.clone()))?
+            .context_usage
+            .clone()?;
+        if usage.context_used_tokens == 0
+            && usage.total_input_tokens == 0
+            && usage.total_output_tokens == 0
+        {
+            return None;
+        }
+        if usage.context_window.is_none()
+            && let Some(th) = self.store.thread(&ThreadId(tid.clone()))
+        {
+            let target_model = usage
+                .model_id
+                .as_deref()
+                .or(th.last_model_id.as_deref())
+                .map(|m| m.trim().to_ascii_lowercase());
+            if let (Some(target), Some(slot)) = (target_model, self.store.host_slot(&th.host_id)) {
+                let target_base = target.rsplit('/').next().unwrap_or(&target);
+                let preferred_inst = th
+                    .default_instance_id
+                    .as_deref()
+                    .unwrap_or(th.default_agent_id.as_str());
+                let find_ctx = |inst: &AgentInstanceOption| -> Option<u64> {
+                    inst.models.iter().find_map(|m| {
+                        let mid = m.id.trim().to_ascii_lowercase();
+                        let mbase = mid.rsplit('/').next().unwrap_or(&mid);
+                        if mid == target || mbase == target_base {
+                            m.context_window.filter(|&w| w > 0).map(u64::from)
+                        } else {
+                            None
+                        }
+                    })
+                };
+                usage.context_window = slot
+                    .agents
+                    .iter()
+                    .find(|a| a.id == preferred_inst)
+                    .and_then(find_ctx)
+                    .or_else(|| slot.agents.iter().find_map(find_ctx));
+            }
+        }
+        Some(usage)
     }
 
     /// Resolves the active thread's Agent instance metadata (for `ThreadDetails` remaining quota block).

@@ -183,7 +183,10 @@ impl TurnNormalizer {
             }
             "usage_update" => {
                 if let Some(stats) = extract_usage_from_acp_value(update) {
-                    self.latest_usage = Some(stats);
+                    let merged = merge_acp_usage(Some(stats), self.latest_usage.clone())
+                        .expect("non-empty usage");
+                    self.latest_usage = Some(merged.clone());
+                    out.events.push(AgentEvent::ContextUsageUpdated(merged));
                 }
                 out.events.push(AgentEvent::Activity);
             }
@@ -236,6 +239,15 @@ pub fn extract_usage_from_acp_value(val: &Value) -> Option<TurnUsageStats> {
             .unwrap_or(0)
     };
 
+    let read_opt_u64 = |keys: &[&str]| -> Option<u64> {
+        keys.iter().find_map(|k| {
+            usage_obj
+                .get(*k)
+                .or_else(|| val.get(*k))
+                .and_then(Value::as_u64)
+        })
+    };
+
     let mut input_tokens = read_u64(&[
         "inputTokens",
         "input_tokens",
@@ -262,12 +274,43 @@ pub fn extract_usage_from_acp_value(val: &Value) -> Option<TurnUsageStats> {
         "cacheCreationInputTokens",
         "cache_creation_input_tokens",
     ]);
+    let reasoning_tokens = read_u64(&[
+        "reasoningTokens",
+        "reasoning_tokens",
+        "thoughtTokens",
+        "thought_tokens",
+    ]);
     let cached_input_tokens = cached_read.saturating_add(cached_write);
 
+    let explicit_used = read_opt_u64(&[
+        "used",
+        "contextUsed",
+        "context_used",
+        "contextUsedTokens",
+        "context_used_tokens",
+    ])
+    .filter(|&v| v > 0);
+    let context_window = read_opt_u64(&[
+        "size",
+        "contextWindow",
+        "context_window",
+        "maxTokens",
+        "max_tokens",
+    ])
+    .filter(|&v| v > 0);
+
+    let has_breakdown = input_tokens > 0 || output_tokens > 0 || cached_input_tokens > 0;
     // Some ACP agents report only `totalTokens` / `used` without input/output breakdown.
-    if input_tokens == 0 && output_tokens == 0 && cached_input_tokens == 0 {
-        input_tokens = read_u64(&["totalTokens", "total_tokens", "used"]);
+    if !has_breakdown {
+        input_tokens = explicit_used
+            .or_else(|| read_opt_u64(&["totalTokens", "total_tokens"]))
+            .unwrap_or(0);
     }
+
+    let context_used_tokens = explicit_used.or_else(|| {
+        let sum = input_tokens.saturating_add(cached_input_tokens);
+        (sum > 0).then_some(sum)
+    });
 
     let cost_usd = usage_obj
         .get("cost")
@@ -295,6 +338,8 @@ pub fn extract_usage_from_acp_value(val: &Value) -> Option<TurnUsageStats> {
         .get("modelId")
         .or_else(|| usage_obj.get("model_id"))
         .or_else(|| usage_obj.get("model"))
+        .or_else(|| val.get("modelId"))
+        .or_else(|| val.get("model"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -304,10 +349,75 @@ pub fn extract_usage_from_acp_value(val: &Value) -> Option<TurnUsageStats> {
         input_tokens,
         output_tokens,
         cached_input_tokens,
+        cache_creation_tokens: cached_write,
+        reasoning_tokens,
+        context_used_tokens,
+        context_window,
+        last_input_tokens: has_breakdown.then_some(input_tokens),
+        last_cache_read_tokens: has_breakdown.then_some(cached_read),
+        last_cache_creation_tokens: (has_breakdown && cached_write > 0).then_some(cached_write),
+        last_output_tokens: (output_tokens > 0).then_some(output_tokens),
+        last_reasoning_tokens: (reasoning_tokens > 0).then_some(reasoning_tokens),
         cost_usd,
         model_id,
     };
     stats.has_data().then_some(stats)
+}
+
+/// Merges two ACP [`TurnUsageStats`] readings (e.g. final `session/prompt` result + mid-turn
+/// `usage_update` window counters), preferring non-zero / present fields from `primary` while
+/// retaining `context_used_tokens`, `context_window`, or token breakdowns from `fallback`.
+#[must_use]
+pub fn merge_acp_usage(
+    primary: Option<TurnUsageStats>,
+    fallback: Option<TurnUsageStats>,
+) -> Option<TurnUsageStats> {
+    match (primary, fallback) {
+        (Some(p), Some(f)) => {
+            let merged = TurnUsageStats {
+                input_tokens: if p.input_tokens > 0 {
+                    p.input_tokens
+                } else {
+                    f.input_tokens
+                },
+                output_tokens: if p.output_tokens > 0 {
+                    p.output_tokens
+                } else {
+                    f.output_tokens
+                },
+                cached_input_tokens: if p.cached_input_tokens > 0 {
+                    p.cached_input_tokens
+                } else {
+                    f.cached_input_tokens
+                },
+                cache_creation_tokens: if p.cache_creation_tokens > 0 {
+                    p.cache_creation_tokens
+                } else {
+                    f.cache_creation_tokens
+                },
+                reasoning_tokens: if p.reasoning_tokens > 0 {
+                    p.reasoning_tokens
+                } else {
+                    f.reasoning_tokens
+                },
+                context_used_tokens: p.context_used_tokens.or(f.context_used_tokens),
+                context_window: p.context_window.or(f.context_window),
+                last_input_tokens: p.last_input_tokens.or(f.last_input_tokens),
+                last_cache_read_tokens: p.last_cache_read_tokens.or(f.last_cache_read_tokens),
+                last_cache_creation_tokens: p
+                    .last_cache_creation_tokens
+                    .or(f.last_cache_creation_tokens),
+                last_output_tokens: p.last_output_tokens.or(f.last_output_tokens),
+                last_reasoning_tokens: p.last_reasoning_tokens.or(f.last_reasoning_tokens),
+                cost_usd: p.cost_usd.or(f.cost_usd),
+                model_id: p.model_id.or(f.model_id),
+            };
+            merged.has_data().then_some(merged)
+        }
+        (Some(p), None) => Some(p),
+        (None, Some(f)) => Some(f),
+        (None, None) => None,
+    }
 }
 
 impl TurnNormalizer {
@@ -1653,4 +1763,50 @@ fn is_error_tool_status(status: &str) -> bool {
         status.trim().to_ascii_lowercase().as_str(),
         "failed" | "error" | "cancelled" | "canceled"
     )
+}
+
+#[cfg(test)]
+mod context_usage_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn acp_usage_update_emits_live_context_and_merges_with_prompt_result() {
+        let mut norm = TurnNormalizer::new();
+        let out = norm.handle_session_update(&json!({
+            "sessionUpdate": "usage_update",
+            "used": 42_500,
+            "size": 200_000,
+            "cost": { "amount": 0.015, "currency": "USD" }
+        }));
+        let live = out
+            .events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ContextUsageUpdated(u) => Some(u),
+                _ => None,
+            })
+            .expect("usage_update must emit ContextUsageUpdated");
+        assert_eq!(live.context_used_tokens, Some(42_500));
+        assert_eq!(live.context_window, Some(200_000));
+        assert_eq!(live.cost_usd, Some(0.015));
+
+        let prompt_usage = extract_usage_from_acp_value(&json!({
+            "usage": {
+                "inputTokens": 2_500,
+                "cachedReadTokens": 40_000,
+                "outputTokens": 600,
+                "reasoningTokens": 120
+            }
+        }));
+        let merged = merge_acp_usage(prompt_usage, norm.take_usage()).expect("merged usage");
+        assert_eq!(merged.context_used_tokens, Some(42_500));
+        assert_eq!(merged.context_window, Some(200_000));
+        assert_eq!(merged.last_input_tokens, Some(2_500));
+        assert_eq!(merged.last_cache_read_tokens, Some(40_000));
+        assert_eq!(merged.last_output_tokens, Some(600));
+        assert_eq!(merged.last_reasoning_tokens, Some(120));
+        assert_eq!(merged.cost_usd, Some(0.015));
+    }
 }

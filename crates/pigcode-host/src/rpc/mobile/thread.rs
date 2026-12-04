@@ -511,10 +511,19 @@ pub(crate) async fn handle_thread_subscribe(
 
     let active_run = match inner
         .storage
-        .get_active_run_for_thread(parsed.thread_id)
+        .get_active_run_for_thread(parsed.thread_id.clone())
         .await
     {
         Ok(run) => run.map(|rec| rec.to_summary()),
+        Err(err) => return map_storage_error(id, err),
+    };
+
+    let context_usage = match inner
+        .storage
+        .get_thread_context_usage(parsed.thread_id)
+        .await
+    {
+        Ok(usage) => usage,
         Err(err) => return map_storage_error(id, err),
     };
 
@@ -523,6 +532,7 @@ pub(crate) async fn handle_thread_subscribe(
         latest_seq: page.latest_seq,
         has_more: page.has_more,
         active_run,
+        context_usage,
     };
     rpc_ok(id, &result)
 }

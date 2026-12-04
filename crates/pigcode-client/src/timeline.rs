@@ -7,7 +7,7 @@ use pigcode_protocol::methods::{ThreadEventsResult, ThreadSubscribeResult};
 use pigcode_protocol::{
     CheckpointId, CheckpointPhase, CheckpointSummary, DeltaKind, ImageAttachmentRef, NoticeLevel,
     PendingRequestKind, PendingRequestView, PlanStep, QuestionAnswer, QuestionItem, RequestId,
-    RunId, RunStatus, RunSummary, SkillRef, ThreadEvent, ThreadEventPayload,
+    RunId, RunStatus, RunSummary, SkillRef, ThreadContextUsage, ThreadEvent, ThreadEventPayload,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -356,6 +356,8 @@ pub struct ThreadTimeline {
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run: Option<RunSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ThreadContextUsage>,
     #[serde(default)]
     pub checkpoints: Vec<CheckpointSummary>,
     #[serde(default)]
@@ -381,10 +383,18 @@ impl ThreadTimeline {
         self.latest_seq = self.latest_seq.max(res.latest_seq);
         self.has_more = res.has_more;
         self.active_run = res.active_run;
+        if res.context_usage.is_some() {
+            self.context_usage = res.context_usage;
+        }
         self.rebuild_derived_state();
         if self.active_run.is_none() {
             self.clear_streaming();
         }
+    }
+
+    /// Updates the live or post-run context window telemetry for this thread.
+    pub fn apply_context_usage(&mut self, usage: ThreadContextUsage) {
+        self.context_usage = Some(usage);
     }
 
     /// Applies a backward/forward page returned by `thread.events`.

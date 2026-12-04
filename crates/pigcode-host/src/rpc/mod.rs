@@ -850,6 +850,7 @@ async fn run_desktop_to_mobile_event_bridge(
                 // Strictly scheduler-originated streams already consumed by MobileRpcDispatcher.
                 HostEvent::ThreadEvent { .. }
                 | HostEvent::ThreadDelta { .. }
+                | HostEvent::ThreadContextUsageUpdated { .. }
                 | HostEvent::RequestPending { .. }
                 | HostEvent::RequestResolved { .. } => {}
             },

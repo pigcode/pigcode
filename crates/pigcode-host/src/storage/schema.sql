@@ -195,19 +195,30 @@ CREATE INDEX IF NOT EXISTS idx_attachments_staging
 
 -- 13. Per-run token & cost usage telemetry
 CREATE TABLE IF NOT EXISTS run_usage (
-    run_id              TEXT PRIMARY KEY,
-    thread_id           TEXT NOT NULL,
-    instance_id         TEXT NOT NULL,
-    agent_id            TEXT NOT NULL,
-    model_id            TEXT,
-    input_tokens        INTEGER NOT NULL DEFAULT 0,
-    output_tokens       INTEGER NOT NULL DEFAULT 0,
-    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
-    cost_usd            REAL,
-    created_at_ms       INTEGER NOT NULL
+    run_id                     TEXT PRIMARY KEY,
+    thread_id                  TEXT NOT NULL,
+    instance_id                TEXT NOT NULL,
+    agent_id                   TEXT NOT NULL,
+    model_id                   TEXT,
+    input_tokens               INTEGER NOT NULL DEFAULT 0,
+    output_tokens              INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens        INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens      INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens           INTEGER NOT NULL DEFAULT 0,
+    context_used_tokens        INTEGER,
+    context_window             INTEGER,
+    last_input_tokens          INTEGER,
+    last_cache_read_tokens     INTEGER,
+    last_cache_creation_tokens INTEGER,
+    last_output_tokens         INTEGER,
+    last_reasoning_tokens      INTEGER,
+    cost_usd                   REAL,
+    created_at_ms              INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_run_usage_instance_time
     ON run_usage(instance_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_run_usage_thread_time
+    ON run_usage(thread_id, created_at_ms);
 
 -- 14. Cached external CLI usage records (Claude JSONL, OpenCode SQLite, Codex JSONL/.zst, Antigravity DB)
 CREATE TABLE IF NOT EXISTS external_usage_records (
@@ -236,6 +247,8 @@ CREATE INDEX IF NOT EXISTS idx_ext_usage_time
     ON external_usage_records(created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_ext_usage_inst_time
     ON external_usage_records(instance_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_ext_usage_session_time
+    ON external_usage_records(session_id, created_at_ms);
 
 -- 15. Incremental scan watermarks for external CLI usage sources
 CREATE TABLE IF NOT EXISTS usage_sync_state (

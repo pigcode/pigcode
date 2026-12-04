@@ -561,6 +561,15 @@ done
             input_tokens: 400,
             output_tokens: 200,
             cached_input_tokens: 25,
+            cache_creation_tokens: 0,
+            reasoning_tokens: 0,
+            context_used_tokens: None,
+            context_window: None,
+            last_input_tokens: None,
+            last_cache_read_tokens: None,
+            last_cache_creation_tokens: None,
+            last_output_tokens: None,
+            last_reasoning_tokens: None,
             cost_usd: Some(0.03),
             created_at_ms: Utc::now().timestamp_millis(),
         })
@@ -950,6 +959,15 @@ async fn opencode_unsupported_limits_with_full_sqlite_local_usage() {
                 input_tokens: in_tok,
                 output_tokens: out_tok,
                 cached_input_tokens: cache_tok,
+                cache_creation_tokens: 0,
+                reasoning_tokens: 0,
+                context_used_tokens: None,
+                context_window: None,
+                last_input_tokens: None,
+                last_cache_read_tokens: None,
+                last_cache_creation_tokens: None,
+                last_output_tokens: None,
+                last_reasoning_tokens: None,
                 cost_usd: cost,
                 created_at_ms: ts,
             })
@@ -1312,6 +1330,7 @@ impl AgentAdapter for UsageTelemetryMockAdapter {
                     cached_input_tokens: 300,
                     cost_usd: Some(0.0125),
                     model_id: None,
+                    ..TurnUsageStats::default()
                 }),
             })
         })

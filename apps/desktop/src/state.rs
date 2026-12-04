@@ -3884,6 +3884,8 @@ pub struct DesktopState {
     /// Transient narrow-mode `ThreadDetails` popover state (closed on scrim click / Esc / thread
     /// switch / clicking diff without clobbering `thread_details_open`).
     pub thread_details_popover_open: bool,
+    /// Transient composer context-window details popover open state.
+    pub composer_context_popover_open: bool,
     pub pending_restore_thread_id: Option<String>,
     pub restored_initial_thread: bool,
     pub pairing_poll_counter: u32,
@@ -4359,6 +4361,7 @@ impl Default for DesktopState {
             active_thread_tab: "main".into(),
             thread_details_open: false,
             thread_details_popover_open: false,
+            composer_context_popover_open: false,
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -4596,6 +4599,7 @@ impl DesktopState {
             active_thread_tab: "main".into(),
             thread_details_open: false,
             thread_details_popover_open: false,
+            composer_context_popover_open: false,
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -4771,6 +4775,7 @@ impl DesktopState {
         self.branch_picker_open = false;
         self.agent_picker_open = false;
         self.composer_attach_menu_open = false;
+        self.composer_context_popover_open = false;
         self.usage.ring_menu_open = false;
         self.unfocus_all_terminals();
         self.composer.edit.focused = true;
@@ -4852,6 +4857,7 @@ impl DesktopState {
         self.nav = PrimaryNav::Home;
         self.home_view = HomeView::Schedules;
         self.thread_details_popover_open = false;
+        self.composer_context_popover_open = false;
         self.user_message_menu = None;
         self.unfocus_all_terminals();
     }
@@ -4967,6 +4973,8 @@ impl DesktopState {
         self.branch_picker_open = false;
         self.agent_picker_open = false;
         self.composer_attach_menu_open = false;
+        self.composer_context_popover_open = false;
+        self.usage.ring_menu_open = false;
         self.workbench.diff_base_checkpoint_id = None;
         self.workbench.diff_to_checkpoint_id = None;
         self.workbench.diff_base_picker_open = false;

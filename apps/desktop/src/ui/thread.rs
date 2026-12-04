@@ -9,11 +9,11 @@
 use chrono::Timelike;
 use pigcode_protocol::{
     ApprovalDecision as ProtoApprovalDecision, PendingRequestKind, PendingRequestView,
-    PlanStepStatus, ProjectId, QuestionItem,
+    PlanStepStatus, ProjectId, QuestionItem, ThreadContextUsage, ThreadContextUsageSource,
 };
 use rune::{
-    Anim, Color, Cursor, Drag, El, FileDialogOptions, Icon, Phase, ScrollSpec, Spring, SurfaceFit,
-    Transition, Tx, col, el, hairline, icon, row, text,
+    Anim, Color, Cursor, Drag, El, FileDialogOptions, Icon, LineCap, Phase, ScrollSpec, Shape,
+    Spring, SurfaceFit, Transition, Tx, canvas, col, el, hairline, icon, row, text,
 };
 use rune_kit::{Placement, Switch, TextArea, TextInput, popover, scrim};
 
@@ -2643,6 +2643,7 @@ fn build_composer_attach_trigger(key: &'static str, state: &DesktopState, t: &Pi
             s.branch_picker_open = false;
             s.agent_picker_open = false;
             s.model_picker_permission_open = false;
+            s.composer_context_popover_open = false;
         })
         .child(icon(&icons::PLUS, 13.0).color(if open {
             t.text_primary
@@ -3259,6 +3260,7 @@ fn build_composer_controls(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
 
 fn build_agent_and_send_cluster(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let agent_selector = build_composer_agent_selector(state, t, layer);
+    let context_chip = build_composer_context_indicator(state, t, layer);
     let can_send = state.composer.has_content();
 
     let action_btn = if state.is_active_thread_running() {
@@ -3301,11 +3303,468 @@ fn build_agent_and_send_cluster(state: &DesktopState, t: &PigcodeTheme, layer: &
             .child(icon(&icons::ARROW_UP, 13.0).color(t.text_muted))
     };
 
-    row()
-        .gap(6.0)
+    let mut cluster = row().gap(5.0).center_y().child(agent_selector);
+    if let Some(chip) = context_chip {
+        cluster = cluster.child(chip);
+    }
+    cluster.child(action_btn)
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let m = tokens as f64 / 1_000_000.0;
+        if (m - m.round()).abs() < 0.005 {
+            format!("{:.0}M", m.round())
+        } else {
+            format!("{m:.2}M")
+        }
+    } else if tokens >= 1_000 {
+        let k = tokens as f64 / 1_000.0;
+        if k >= 100.0 || (k - k.round()).abs() < 0.05 {
+            format!("{:.0}K", k.round())
+        } else {
+            format!("{k:.1}K")
+        }
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_context_window_cap(window: u64) -> String {
+    match window {
+        1_047_576 | 1_048_576 => "1M".to_owned(),
+        262_144 => "256K".to_owned(),
+        131_072 => "128K".to_owned(),
+        204_800 => "200K".to_owned(),
+        w if w >= 1_000_000 && w.is_multiple_of(1_000_000) => format!("{}M", w / 1_000_000),
+        w if w >= 1_000 && w.is_multiple_of(1_000) => format!("{}K", w / 1_000),
+        other => format_compact_tokens(other),
+    }
+}
+
+fn format_context_usd(cost: f64) -> String {
+    if cost >= 1.0 {
+        format!("${cost:.2}")
+    } else if cost >= 0.01 {
+        format!("${cost:.3}")
+    } else {
+        format!("${cost:.4}")
+    }
+}
+
+fn build_context_ring_icon(
+    used_pct: Option<f32>,
+    ring_color: Color,
+    track_color: Color,
+    size: f32,
+) -> El {
+    let cx = size * 0.5;
+    let cy = size * 0.5;
+    let stroke_w = 1.6_f32;
+    let r = (size - stroke_w) * 0.5 - 0.5;
+    let segments = 32usize;
+
+    let full_ring: Vec<[f32; 2]> = (0..segments)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2
+                + (i as f32 / segments as f32) * std::f32::consts::TAU;
+            [cx + r * a.cos(), cy + r * a.sin()]
+        })
+        .collect();
+
+    let mut shape = Shape::new().stroke_with(
+        full_ring.clone(),
+        true,
+        stroke_w,
+        LineCap::Round,
+        track_color,
+    );
+
+    if let Some(pct) = used_pct {
+        let clamped = pct.clamp(0.0, 100.0);
+        if clamped >= 99.5 {
+            shape = shape.stroke_with(full_ring, true, stroke_w, LineCap::Round, ring_color);
+        } else if clamped > 0.0 {
+            let frac = (clamped / 100.0).max(0.04);
+            let steps = ((frac * segments as f32).ceil() as usize).max(5);
+            let sweep = frac * std::f32::consts::TAU;
+            let arc_pts: Vec<[f32; 2]> = (0..=steps)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / steps as f32) * sweep;
+                    [cx + r * a.cos(), cy + r * a.sin()]
+                })
+                .collect();
+            shape = shape.stroke(arc_pts, stroke_w, ring_color);
+        }
+    }
+
+    canvas(shape).size(size, size).a11y_hidden()
+}
+
+fn build_context_usage_bar(
+    used_pct: f32,
+    bar_color: Color,
+    track_color: Color,
+    height: f32,
+) -> El {
+    crate::ui::usage::build_remaining_quota_bar(
+        used_pct,
+        None,
+        bar_color,
+        track_color,
+        Color::TRANSPARENT,
+        height,
+    )
+}
+
+fn build_composer_context_indicator(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let usage = state.active_thread_context_usage()?;
+    let open = state.composer_context_popover_open;
+
+    let used_pct = usage
+        .context_window
+        .filter(|&w| w > 0)
+        .map(|w| ((usage.context_used_tokens as f64 / w as f64) * 100.0).clamp(0.0, 100.0));
+
+    let accent_color = match used_pct {
+        Some(p) if p >= 85.0 => t.danger,
+        Some(p) if p >= 70.0 => t.warning,
+        _ if open => t.text_primary,
+        _ => t.text_secondary,
+    };
+    let track_color = t.text_muted.alpha(if t.dark { 0.28 } else { 0.22 });
+    let ring = build_context_ring_icon(
+        used_pct.map(|p| p as f32),
+        accent_color,
+        track_color,
+        13.0,
+    );
+
+    let chip_label = match used_pct {
+        Some(p) if p > 0.0 && p < 1.0 => "<1%".to_owned(),
+        Some(p) => format!("{:.0}%", p.round()),
+        None => format_compact_tokens(usage.context_used_tokens),
+    };
+
+    let mut chip = row()
+        .key("composer-context-chip")
+        .role("button")
+        .label("查看当前会话上下文详情")
+        .help("当前会话上下文详情")
+        .help_above()
+        .h(26.0)
+        .px(6.0)
+        .gap(4.0)
         .center_y()
-        .child(agent_selector)
-        .child(action_btn)
+        .radius(13.0)
+        .cursor(t.interactive_cursor())
+        .transition(Transition::none())
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .fill(if open { t.selected } else { Color::TRANSPARENT })
+        .on_press(|s: &mut DesktopState| {
+            let next = !s.composer_context_popover_open;
+            s.composer_context_popover_open = next;
+            s.agent_picker_open = false;
+            s.model_picker_permission_open = false;
+            s.composer_attach_menu_open = false;
+            s.project_picker_open = false;
+            s.host_picker_open = false;
+            s.workdir_picker_open = false;
+            s.branch_picker_open = false;
+            s.thread_details_popover_open = false;
+        })
+        .child(ring)
+        .child(text(chip_label).font(t.ty_cv_mono_sm).color(accent_color));
+    if !open {
+        chip = chip.hover(t.hover).press(t.selected);
+    }
+
+    if open {
+        mount_composer_context_popover(&usage, used_pct, t, layer);
+    }
+
+    Some(chip)
+}
+
+fn mount_composer_context_popover(
+    usage: &ThreadContextUsage,
+    used_pct: Option<f64>,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
+    let status_color = match used_pct {
+        Some(p) if p >= 85.0 => t.danger,
+        Some(p) if p >= 70.0 => t.warning,
+        _ => t.text_primary,
+    };
+    let bar_color = match used_pct {
+        Some(p) if p >= 85.0 => t.danger,
+        Some(p) if p >= 70.0 => t.warning,
+        _ => t.text_primary.alpha(if t.dark { 0.85 } else { 0.78 }),
+    };
+    let track_color = t.text_muted.alpha(if t.dark { 0.22 } else { 0.16 });
+
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(8.0)
+        .child(
+            text("当前上下文")
+                .font(t.ty_ui_medium)
+                .color(t.text_primary)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    if let Some(win) = usage.context_window.filter(|&w| w > 0) {
+        header = header.child(
+            el().px(5.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(t.field_bg)
+                .child(
+                    text(format!("{} 上限", format_context_window_cap(win)))
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
+        );
+    }
+
+    let hero_left = match usage.context_window.filter(|&w| w > 0) {
+        Some(win) => format!(
+            "{} / {}",
+            format_compact_tokens(usage.context_used_tokens),
+            format_context_window_cap(win)
+        ),
+        None => format!("{} tokens", format_compact_tokens(usage.context_used_tokens)),
+    };
+    let mut hero_row = row()
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(hero_left)
+                .font(t.ty_ui_semibold)
+                .color(t.text_primary)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    if let Some(p) = used_pct {
+        let pct_str = if p > 0.0 && p < 1.0 {
+            "<1%".to_owned()
+        } else if p < 10.0 {
+            format!("{p:.1}%")
+        } else {
+            format!("{:.0}%", p.round())
+        };
+        hero_row = hero_row.child(text(pct_str).font(t.ty_cv_mono).color(status_color));
+    }
+
+    let mut summary_sec = col().w_full().min_w(0.0).gap(6.0).child(header).child(hero_row);
+    if let (Some(win), Some(p)) = (usage.context_window.filter(|&w| w > 0), used_pct) {
+        summary_sec = summary_sec.child(build_context_usage_bar(
+            p as f32,
+            bar_color,
+            track_color,
+            4.0,
+        ));
+        let remaining = win.saturating_sub(usage.context_used_tokens);
+        let mut sub_row = row().w_full().min_w(0.0).center_y().gap(8.0).child(
+            text(format!("剩余 {} 可用", format_compact_tokens(remaining)))
+                .font(t.ty_small)
+                .color(t.text_muted),
+        );
+        if let Some(model) = usage
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sub_row = sub_row.child(el().grow(1.0).shrink().min_w(0.0)).child(
+                text(model)
+                    .font(t.ty_small)
+                    .color(t.text_muted)
+                    .truncate(),
+            );
+        }
+        summary_sec = summary_sec.child(sub_row);
+    } else {
+        let sub_text = match usage
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(model) => format!("模型 {model} · 未声明窗口上限"),
+            None => "当前模型未声明窗口上限".to_owned(),
+        };
+        summary_sec = summary_sec.child(
+            text(sub_text)
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .truncate(),
+        );
+    }
+
+    let kv_row = |label: &str, value: String, value_color: Color| {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .center_y()
+            .gap(8.0)
+            .child(
+                text(label)
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(text(value).font(t.ty_cv_mono_sm).color(value_color))
+    };
+
+    // Breakdown of latest single-turn context occupancy.
+    let mut turn_sec = col().w_full().min_w(0.0).gap(5.0).child(
+        text("本轮上下文构成")
+            .font(t.ty_small)
+            .color(t.text_muted),
+    );
+    let has_turn_breakdown = usage.last_input_tokens > 0
+        || usage.last_cache_read_tokens > 0
+        || usage.last_cache_creation_tokens > 0
+        || usage.last_output_tokens > 0;
+    if has_turn_breakdown {
+        turn_sec = turn_sec.child(kv_row(
+            "新输入",
+            format_compact_tokens(usage.last_input_tokens),
+            t.text_primary,
+        ));
+        let input_denom = usage
+            .last_input_tokens
+            .saturating_add(usage.last_cache_read_tokens)
+            .saturating_add(usage.last_cache_creation_tokens);
+        let cache_read_val = if usage.last_cache_read_tokens > 0 && input_denom > 0 {
+            let hit_pct = ((usage.last_cache_read_tokens as f64 / input_denom as f64) * 100.0)
+                .clamp(0.0, 100.0)
+                .round();
+            format!(
+                "{} · {:.0}%",
+                format_compact_tokens(usage.last_cache_read_tokens),
+                hit_pct
+            )
+        } else {
+            format_compact_tokens(usage.last_cache_read_tokens)
+        };
+        turn_sec = turn_sec.child(kv_row(
+            "缓存读取",
+            cache_read_val,
+            if usage.last_cache_read_tokens > 0 {
+                t.text_primary
+            } else {
+                t.text_muted
+            },
+        ));
+        if usage.last_cache_creation_tokens > 0 {
+            turn_sec = turn_sec.child(kv_row(
+                "缓存写入",
+                format_compact_tokens(usage.last_cache_creation_tokens),
+                t.text_primary,
+            ));
+        }
+        let output_val = if usage.last_reasoning_tokens > 0 {
+            format!(
+                "{} · 思考 {}",
+                format_compact_tokens(usage.last_output_tokens),
+                format_compact_tokens(usage.last_reasoning_tokens)
+            )
+        } else {
+            format_compact_tokens(usage.last_output_tokens)
+        };
+        turn_sec = turn_sec.child(kv_row("最近输出", output_val, t.text_primary));
+    } else {
+        turn_sec = turn_sec.child(kv_row(
+            "上下文占用",
+            format_compact_tokens(usage.context_used_tokens),
+            t.text_primary,
+        ));
+    }
+
+    // Cumulative thread totals & provenance.
+    let total_tokens = usage
+        .total_input_tokens
+        .saturating_add(usage.total_output_tokens);
+    let total_display = match usage.total_cost_usd.filter(|c| c.is_finite() && *c > 0.0) {
+        Some(cost) => format!(
+            "{} · {}",
+            format_compact_tokens(total_tokens),
+            format_context_usd(cost)
+        ),
+        None => format_compact_tokens(total_tokens),
+    };
+    let source_label = match usage.source {
+        ThreadContextUsageSource::Live => "实时上报",
+        ThreadContextUsageSource::RunUsage => "运行记录",
+        ThreadContextUsageSource::SessionLog => "会话日志同步",
+    };
+
+    let totals_sec = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .child(text("本会话累计").font(t.ty_small).color(t.text_muted))
+        .child(kv_row(
+            "请求轮次",
+            format!("{} 轮", usage.turn_count.max(1)),
+            t.text_primary,
+        ))
+        .child(kv_row("累计消耗", total_display, t.text_primary))
+        .child(kv_row("数据来源", source_label.to_owned(), t.text_muted));
+
+    let mut body = col()
+        .key("composer-context-popover")
+        .w(284.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(summary_sec)
+        .child(hairline(t.hairline).w_full())
+        .child(turn_sec)
+        .child(hairline(t.hairline).w_full())
+        .child(totals_sec);
+
+    if let Some(p) = used_pct
+        && p >= 80.0
+    {
+        let hint_color = if p >= 85.0 { t.danger } else { t.warning };
+        body = body.child(hairline(t.hairline).w_full()).child(
+            text("上下文接近上限，可输入 /compact 压缩或开启新会话")
+                .font(t.ty_small)
+                .color(hint_color),
+        );
+    }
+
+    layer.push(
+        scrim::<DesktopState>("composer-context-scrim", |s| {
+            s.composer_context_popover_open = false;
+        })
+        .fill(Color::TRANSPARENT),
+    );
+    let surface = popover::raised(&t.kit, body, 10.0).on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "composer-context-chip",
+        Placement::TopEnd,
+        8.0,
+    ));
 }
 
 fn mount_composer_popup(

@@ -15,7 +15,7 @@ use pigcode_protocol::methods::RunInterruptResult;
 use pigcode_protocol::{
     CheckpointId, CheckpointPhase, ErrorCode, HostEvent, HostId, ImageAttachmentRef,
     MAX_MESSAGE_ATTACHMENTS, NoticeLevel, PermissionMode, ProjectId, RunId, RunStatus, SkillRef,
-    ThreadEventPayload, ThreadId,
+    ThreadContextUsage, ThreadContextUsageSource, ThreadEventPayload, ThreadId,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
@@ -46,7 +46,7 @@ use crate::git::{
 use crate::storage::{
     AgentSessionRecord, AgentSessionStatus, HandoffStrategy, ItemAttribution, NewAgentSession,
     NewCheckpoint, NewRun, NewRunUsage, NewThreadEvent, RunStatusUpdate, StorageError,
-    StorageHandle, ThreadPatch,
+    StorageHandle, ThreadPatch, infer_model_context_window,
 };
 
 /// Default maximum number of concurrently executing runs across distinct threads (RFC 02 §5.1).
@@ -1852,6 +1852,14 @@ impl RunScheduler {
                         Some(Arc::clone(interaction_hook)),
                     );
 
+                    let prior_context_usage = self
+                        .inner
+                        .storage
+                        .get_thread_context_usage(job.thread_id.clone())
+                        .await
+                        .ok()
+                        .flatten();
+
                     let sink = Arc::new(SchedulerEventSink {
                         inner: Arc::clone(&self.inner),
                         thread_id: job.thread_id.clone(),
@@ -1862,6 +1870,8 @@ impl RunScheduler {
                         delta_revision: AtomicU64::new(0),
                         emitted_assistant_message: Mutex::new(false),
                         observed_model_id: Mutex::new(None),
+                        policy_model_id: job.policy.model_id.clone(),
+                        prior_context_usage,
                     });
 
                     let send_prompt = if !job.adapter.handles_images()
@@ -1948,8 +1958,15 @@ impl RunScheduler {
                             .unwrap_or_else(|| job.agent_id.clone());
                         let effective_model_id = usage
                             .model_id
+                            .clone()
                             .or(observed_model_id)
                             .or_else(|| job.policy.model_id.clone());
+                        let effective_context_used = usage.effective_context_used();
+                        let effective_context_window = usage.context_window.or_else(|| {
+                            effective_model_id
+                                .as_deref()
+                                .and_then(infer_model_context_window)
+                        });
                         if let Err(err) = self
                             .inner
                             .storage
@@ -1962,6 +1979,16 @@ impl RunScheduler {
                                 input_tokens: usage.input_tokens,
                                 output_tokens: usage.output_tokens,
                                 cached_input_tokens: usage.cached_input_tokens,
+                                cache_creation_tokens: usage.cache_creation_tokens,
+                                reasoning_tokens: usage.reasoning_tokens,
+                                context_used_tokens: (effective_context_used > 0)
+                                    .then_some(effective_context_used),
+                                context_window: effective_context_window,
+                                last_input_tokens: usage.last_input_tokens,
+                                last_cache_read_tokens: usage.last_cache_read_tokens,
+                                last_cache_creation_tokens: usage.last_cache_creation_tokens,
+                                last_output_tokens: usage.last_output_tokens,
+                                last_reasoning_tokens: usage.last_reasoning_tokens,
                                 cost_usd: usage.cost_usd,
                                 created_at_ms: Utc::now().timestamp_millis(),
                             })
@@ -1973,6 +2000,22 @@ impl RunScheduler {
                                 "failed to persist per-run usage telemetry"
                             );
                         }
+                    }
+                    if let Ok(Some(ctx_usage)) = self
+                        .inner
+                        .storage
+                        .get_thread_context_usage(job.thread_id.clone())
+                        .await
+                        && self
+                            .inner
+                            .events_tx
+                            .send(HostEvent::ThreadContextUsageUpdated {
+                                thread_id: job.thread_id.clone(),
+                                usage: ctx_usage,
+                            })
+                            .is_err()
+                    {
+                        debug!("no subscribers for final thread context usage");
                     }
                     if outcome.dispose_after_turn
                         && let Err(err) = job.adapter.dispose(&adapter_session_id).await
@@ -2379,6 +2422,8 @@ struct SchedulerEventSink {
     delta_revision: AtomicU64,
     emitted_assistant_message: Mutex<bool>,
     observed_model_id: Mutex<Option<String>>,
+    policy_model_id: Option<String>,
+    prior_context_usage: Option<ThreadContextUsage>,
 }
 
 impl SchedulerEventSink {
@@ -2629,6 +2674,73 @@ impl RunEventSink for SchedulerEventSink {
                             .or(self.attribution.agent_id.as_deref())
                     {
                         mgr.ingest_live_rate_limit(instance_id, window, plan);
+                    }
+                    Ok(())
+                }
+                AgentEvent::ContextUsageUpdated(stats) => {
+                    let prior = self.prior_context_usage.as_ref();
+                    let last_input = stats.last_input_tokens.unwrap_or(stats.input_tokens);
+                    let last_cache_creation = stats
+                        .last_cache_creation_tokens
+                        .unwrap_or(stats.cache_creation_tokens);
+                    let last_cache_read = stats.last_cache_read_tokens.unwrap_or_else(|| {
+                        stats.cached_input_tokens.saturating_sub(last_cache_creation)
+                    });
+                    let last_output = stats.last_output_tokens.unwrap_or(stats.output_tokens);
+                    let last_reasoning = stats
+                        .last_reasoning_tokens
+                        .unwrap_or(stats.reasoning_tokens);
+                    let context_used_tokens = stats.effective_context_used();
+                    let model_id = stats
+                        .model_id
+                        .clone()
+                        .or_else(|| self.observed_model_id())
+                        .or_else(|| self.policy_model_id.clone())
+                        .or_else(|| prior.and_then(|p| p.model_id.clone()));
+                    let context_window = stats
+                        .context_window
+                        .or_else(|| prior.and_then(|p| p.context_window))
+                        .or_else(|| model_id.as_deref().and_then(infer_model_context_window));
+                    let total_cost_usd = match (
+                        prior.and_then(|p| p.total_cost_usd),
+                        stats.cost_usd.filter(|c| c.is_finite() && *c >= 0.0),
+                    ) {
+                        (Some(a), Some(b)) => Some(a + b),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    let usage = ThreadContextUsage {
+                        context_used_tokens,
+                        context_window,
+                        last_input_tokens: last_input,
+                        last_cache_read_tokens: last_cache_read,
+                        last_cache_creation_tokens: last_cache_creation,
+                        last_output_tokens: last_output,
+                        last_reasoning_tokens: last_reasoning,
+                        turn_count: prior.map_or(1, |p| p.turn_count.saturating_add(1)),
+                        total_input_tokens: prior
+                            .map_or(0, |p| p.total_input_tokens)
+                            .saturating_add(stats.input_tokens)
+                            .saturating_add(stats.cached_input_tokens),
+                        total_output_tokens: prior
+                            .map_or(0, |p| p.total_output_tokens)
+                            .saturating_add(stats.output_tokens),
+                        total_cost_usd,
+                        model_id,
+                        source: ThreadContextUsageSource::Live,
+                        updated_at_ms: Some(Utc::now().timestamp_millis()),
+                    };
+                    if self
+                        .inner
+                        .events_tx
+                        .send(HostEvent::ThreadContextUsageUpdated {
+                            thread_id: self.thread_id.clone(),
+                            usage,
+                        })
+                        .is_err()
+                    {
+                        debug!("no subscribers for live thread context usage");
                     }
                     Ok(())
                 }

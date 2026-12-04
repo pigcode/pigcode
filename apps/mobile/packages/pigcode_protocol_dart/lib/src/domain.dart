@@ -577,6 +577,32 @@ enum RunStatus {
   String toJson() => wireValue;
 }
 
+/// Origin of a thread's `ThreadContextUsage` telemetry snapshot.
+enum ThreadContextUsageSource {
+  live('live'),
+  runUsage('run-usage'),
+  sessionLog('session-log'),
+  unknown('unknown');
+
+  const ThreadContextUsageSource(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static ThreadContextUsageSource fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// High-level lifecycle status of a thread.
 enum ThreadStatus {
   idle('idle'),
@@ -3222,6 +3248,117 @@ final class SkillSummary {
   String toString() => 'SkillSummary(description: $description, diagnostic: $diagnostic, editable: $editable, enabled: $enabled, fileCount: $fileCount, id: $id, name: $name, pack: $pack, scope: $scope, shadowedBy: $shadowedBy, slug: $slug, source: $source)';
 }
 
+/// Real-time and cumulative context window telemetry for a conversation thread.
+final class ThreadContextUsage {
+  const ThreadContextUsage({
+    required this.contextUsedTokens,
+    this.contextWindow,
+    required this.lastCacheCreationTokens,
+    required this.lastCacheReadTokens,
+    required this.lastInputTokens,
+    required this.lastOutputTokens,
+    required this.lastReasoningTokens,
+    this.modelId,
+    required this.source,
+    this.totalCostUsd,
+    required this.totalInputTokens,
+    required this.totalOutputTokens,
+    required this.turnCount,
+    this.updatedAtMs,
+  });
+
+  factory ThreadContextUsage.fromJson(Map<String, Object?> json) {
+    return ThreadContextUsage(
+      contextUsedTokens: readJsonInt(json, 'contextUsedTokens'),
+      contextWindow: readOptionalJsonInt(json, 'contextWindow'),
+      lastCacheCreationTokens: readJsonInt(json, 'lastCacheCreationTokens'),
+      lastCacheReadTokens: readJsonInt(json, 'lastCacheReadTokens'),
+      lastInputTokens: readJsonInt(json, 'lastInputTokens'),
+      lastOutputTokens: readJsonInt(json, 'lastOutputTokens'),
+      lastReasoningTokens: readJsonInt(json, 'lastReasoningTokens'),
+      modelId: readOptionalJsonString(json, 'modelId'),
+      source: ThreadContextUsageSource.fromJson(readJsonString(json, 'source')),
+      totalCostUsd: readOptionalJsonDouble(json, 'totalCostUsd'),
+      totalInputTokens: readJsonInt(json, 'totalInputTokens'),
+      totalOutputTokens: readJsonInt(json, 'totalOutputTokens'),
+      turnCount: readJsonInt(json, 'turnCount'),
+      updatedAtMs: readOptionalJsonInt(json, 'updatedAtMs'),
+    );
+  }
+
+  final int contextUsedTokens;
+  final int? contextWindow;
+  final int lastCacheCreationTokens;
+  final int lastCacheReadTokens;
+  final int lastInputTokens;
+  final int lastOutputTokens;
+  final int lastReasoningTokens;
+  final String? modelId;
+  final ThreadContextUsageSource source;
+  final double? totalCostUsd;
+  final int totalInputTokens;
+  final int totalOutputTokens;
+  final int turnCount;
+  final int? updatedAtMs;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'contextUsedTokens': contextUsedTokens,
+        if (contextWindow != null) 'contextWindow': contextWindow,
+        'lastCacheCreationTokens': lastCacheCreationTokens,
+        'lastCacheReadTokens': lastCacheReadTokens,
+        'lastInputTokens': lastInputTokens,
+        'lastOutputTokens': lastOutputTokens,
+        'lastReasoningTokens': lastReasoningTokens,
+        if (modelId != null) 'modelId': modelId,
+        'source': source.toJson(),
+        if (totalCostUsd != null) 'totalCostUsd': totalCostUsd,
+        'totalInputTokens': totalInputTokens,
+        'totalOutputTokens': totalOutputTokens,
+        'turnCount': turnCount,
+        if (updatedAtMs != null) 'updatedAtMs': updatedAtMs,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ThreadContextUsage &&
+          contextUsedTokens == other.contextUsedTokens &&
+          contextWindow == other.contextWindow &&
+          lastCacheCreationTokens == other.lastCacheCreationTokens &&
+          lastCacheReadTokens == other.lastCacheReadTokens &&
+          lastInputTokens == other.lastInputTokens &&
+          lastOutputTokens == other.lastOutputTokens &&
+          lastReasoningTokens == other.lastReasoningTokens &&
+          modelId == other.modelId &&
+          source == other.source &&
+          totalCostUsd == other.totalCostUsd &&
+          totalInputTokens == other.totalInputTokens &&
+          totalOutputTokens == other.totalOutputTokens &&
+          turnCount == other.turnCount &&
+          updatedAtMs == other.updatedAtMs);
+
+  @override
+  int get hashCode => Object.hash(
+        contextUsedTokens.hashCode,
+        contextWindow.hashCode,
+        lastCacheCreationTokens.hashCode,
+        lastCacheReadTokens.hashCode,
+        lastInputTokens.hashCode,
+        lastOutputTokens.hashCode,
+        lastReasoningTokens.hashCode,
+        modelId.hashCode,
+        source.hashCode,
+        totalCostUsd.hashCode,
+        totalInputTokens.hashCode,
+        totalOutputTokens.hashCode,
+        turnCount.hashCode,
+        updatedAtMs.hashCode,
+      );
+
+  @override
+  String toString() => 'ThreadContextUsage(contextUsedTokens: $contextUsedTokens, contextWindow: $contextWindow, lastCacheCreationTokens: $lastCacheCreationTokens, lastCacheReadTokens: $lastCacheReadTokens, lastInputTokens: $lastInputTokens, lastOutputTokens: $lastOutputTokens, lastReasoningTokens: $lastReasoningTokens, modelId: $modelId, source: $source, totalCostUsd: $totalCostUsd, totalInputTokens: $totalInputTokens, totalOutputTokens: $totalOutputTokens, turnCount: $turnCount, updatedAtMs: $updatedAtMs)';
+}
+
 /// Append-only thread timeline event paginated strictly by monotonic `seq`.
 final class ThreadEvent {
   const ThreadEvent({
@@ -4102,6 +4239,7 @@ sealed class HostEvent {
       'thread-changed' => HostEventThreadChanged.fromJson(json),
       'thread-event' => HostEventThreadEvent.fromJson(json),
       'thread-delta' => HostEventThreadDelta.fromJson(json),
+      'thread-context-usage-updated' => HostEventThreadContextUsageUpdated.fromJson(json),
       'request-pending' => HostEventRequestPending.fromJson(json),
       'request-resolved' => HostEventRequestResolved.fromJson(json),
       'capabilities-changed' => HostEventCapabilitiesChanged.fromJson(json),
@@ -4289,6 +4427,48 @@ final class HostEventThreadDelta extends HostEvent {
 
   @override
   String toString() => 'HostEventThreadDelta(delta: $delta, kind: $kind, revision: $revision, runId: $runId, threadId: $threadId, toolId: $toolId)';
+}
+
+final class HostEventThreadContextUsageUpdated extends HostEvent {
+  const HostEventThreadContextUsageUpdated({
+    required this.threadId,
+    required this.usage,
+  });
+
+  factory HostEventThreadContextUsageUpdated.fromJson(Map<String, Object?> json) {
+    return HostEventThreadContextUsageUpdated(
+      threadId: readJsonString(json, 'threadId'),
+      usage: ThreadContextUsage.fromJson(readJsonObject(json, 'usage')),
+    );
+  }
+
+  @override
+  String get type => 'thread-context-usage-updated';
+  final ThreadId threadId;
+  final ThreadContextUsage usage;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'thread-context-usage-updated',
+        'threadId': threadId,
+        'usage': usage.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventThreadContextUsageUpdated &&
+          threadId == other.threadId &&
+          usage == other.usage);
+
+  @override
+  int get hashCode => Object.hash(
+        threadId.hashCode,
+        usage.hashCode,
+      );
+
+  @override
+  String toString() => 'HostEventThreadContextUsageUpdated(threadId: $threadId, usage: $usage)';
 }
 
 final class HostEventRequestPending extends HostEvent {

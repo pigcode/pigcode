@@ -74,6 +74,7 @@
       "thread.changed",
       "thread.event",
       "thread.delta",
+      "thread.contextUsage",
       "request.pending",
       "request.resolved",
       "capabilities.changed",
@@ -938,6 +939,29 @@
           "type": "capabilities-changed",
           "kind": "mcp",
           "projectId": "proj_001"
+        }
+      },
+      {
+        "name": "thread-context-usage-updated",
+        "value": {
+          "type": "thread-context-usage-updated",
+          "threadId": "th_002",
+          "usage": {
+            "contextUsedTokens": 29616,
+            "contextWindow": 200000,
+            "lastInputTokens": 1952,
+            "lastCacheReadTokens": 27664,
+            "lastCacheCreationTokens": 0,
+            "lastOutputTokens": 532,
+            "lastReasoningTokens": 0,
+            "turnCount": 3,
+            "totalInputTokens": 87500,
+            "totalOutputTokens": 1722,
+            "totalCostUsd": 0.0127,
+            "modelId": "claude-sonnet-4-6",
+            "source": "live",
+            "updatedAtMs": 1796196979366
+          }
         }
       }
     ],

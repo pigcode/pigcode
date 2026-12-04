@@ -223,6 +223,8 @@ pub struct AssistantMessageBody {
     pub model: Option<String>,
     #[serde(default)]
     pub content: Vec<Value>,
+    #[serde(default)]
+    pub usage: Option<Value>,
 }
 
 /// `type: "user"` message frame carrying `tool_result` blocks (or echoed user text).
@@ -462,6 +464,7 @@ pub struct StreamNormalizer {
     subagent_tool_ids: HashSet<String>,
     stream_tool_blocks: HashMap<(Option<String>, usize), String>,
     last_assistant_error: Option<String>,
+    last_context_usage: Option<TurnUsageStats>,
 }
 
 impl StreamNormalizer {
@@ -602,6 +605,14 @@ impl StreamNormalizer {
         }
         let parent_tool_use_id = non_empty_trimmed(env.parent_tool_use_id);
         let mut events = Vec::new();
+        if parent_tool_use_id.is_none()
+            && let Some(usage_val) = env.message.usage.as_ref()
+            && let Some(stats) =
+                extract_claude_assistant_usage(usage_val, self.model_id.as_deref())
+        {
+            self.last_context_usage = Some(stats.clone());
+            events.push(AgentEvent::ContextUsageUpdated(stats));
+        }
         let mut text_parts = Vec::new();
         let mut thinking_parts = Vec::new();
 
@@ -809,7 +820,11 @@ impl StreamNormalizer {
             }
         }
 
-        let usage = extract_claude_result_usage(&res, self.model_id.as_deref());
+        let usage = extract_claude_result_usage(
+            &res,
+            self.model_id.as_deref(),
+            self.last_context_usage.as_ref(),
+        );
         let outcome = TurnOutcome {
             native_session_id: self.native_session_id.clone(),
             final_text: None,
@@ -834,9 +849,73 @@ impl StreamNormalizer {
     }
 }
 
+fn extract_claude_assistant_usage(
+    usage_val: &Value,
+    tracked_model_id: Option<&str>,
+) -> Option<TurnUsageStats> {
+    let u = usage_val.as_object()?;
+    let input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = u
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_create = u
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cached_input_tokens = cache_read.saturating_add(cache_create);
+    let context_used = input_tokens.saturating_add(cached_input_tokens);
+    if context_used == 0 && output_tokens == 0 {
+        return None;
+    }
+    let model_id = tracked_model_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some(TurnUsageStats {
+        input_tokens,
+        output_tokens,
+        cached_input_tokens,
+        cache_creation_tokens: cache_create,
+        reasoning_tokens: 0,
+        context_used_tokens: Some(context_used),
+        context_window: None,
+        last_input_tokens: Some(input_tokens),
+        last_cache_read_tokens: Some(cache_read),
+        last_cache_creation_tokens: Some(cache_create),
+        last_output_tokens: Some(output_tokens),
+        last_reasoning_tokens: None,
+        cost_usd: None,
+        model_id,
+    })
+}
+
+fn extract_claude_context_window(
+    model_usage: Option<&Value>,
+    preferred_model: Option<&str>,
+) -> Option<u64> {
+    let map = model_usage.and_then(Value::as_object)?;
+    let read_window = |entry: &Value| -> Option<u64> {
+        entry
+            .get("contextWindow")
+            .or_else(|| entry.get("context_window"))
+            .and_then(Value::as_u64)
+            .filter(|&w| w > 0)
+    };
+    if let Some(model) = preferred_model
+        && let Some(entry) = map.get(model)
+        && let Some(w) = read_window(entry)
+    {
+        return Some(w);
+    }
+    map.values().find_map(read_window)
+}
+
 fn extract_claude_result_usage(
     res: &ResultMessage,
     tracked_model_id: Option<&str>,
+    last_context: Option<&TurnUsageStats>,
 ) -> Option<TurnUsageStats> {
     let usage_obj = res.usage.as_ref().and_then(Value::as_object);
     let input_tokens = usage_obj
@@ -864,11 +943,41 @@ fn extract_claude_result_usage(
                 .and_then(Value::as_object)
                 .and_then(|m| m.keys().next().cloned())
         });
+    let context_window = extract_claude_context_window(res.model_usage.as_ref(), model_id.as_deref());
+
+    let context_used_tokens = last_context
+        .and_then(|c| c.context_used_tokens)
+        .filter(|&v| v > 0)
+        .or_else(|| {
+            let sum = input_tokens.saturating_add(cached_input_tokens);
+            (sum > 0).then_some(sum)
+        });
+    let last_input_tokens = last_context
+        .and_then(|c| c.last_input_tokens)
+        .or((input_tokens > 0 || cached_input_tokens > 0).then_some(input_tokens));
+    let last_cache_read_tokens = last_context
+        .and_then(|c| c.last_cache_read_tokens)
+        .or((cache_read > 0 || cache_create > 0 || input_tokens > 0).then_some(cache_read));
+    let last_cache_creation_tokens = last_context
+        .and_then(|c| c.last_cache_creation_tokens)
+        .or((cache_create > 0).then_some(cache_create));
+    let last_output_tokens = last_context
+        .and_then(|c| c.last_output_tokens)
+        .or((output_tokens > 0).then_some(output_tokens));
 
     let stats = TurnUsageStats {
         input_tokens,
         output_tokens,
         cached_input_tokens,
+        cache_creation_tokens: cache_create,
+        reasoning_tokens: 0,
+        context_used_tokens,
+        context_window,
+        last_input_tokens,
+        last_cache_read_tokens,
+        last_cache_creation_tokens,
+        last_output_tokens,
+        last_reasoning_tokens: None,
         cost_usd,
         model_id,
     };
@@ -1443,5 +1552,69 @@ mod tests {
         assert!(!matches_session_not_found_message(
             "Rate limit exceeded, retry later"
         ));
+    }
+
+    #[test]
+    fn tracks_main_thread_assistant_context_usage_and_ignores_subagent_usage() {
+        let mut norm = StreamNormalizer::new(Some("sess-ctx".to_owned()));
+
+        // First main-thread assistant message reports current single-request context occupancy.
+        let asst1 = parse_wire_message(
+            r#"{"type":"assistant","session_id":"sess-ctx","message":{"id":"m1","model":"claude-sonnet-4-6","content":[{"type":"text","text":"step 1"}],"usage":{"input_tokens":1200,"cache_read_input_tokens":38000,"cache_creation_input_tokens":800,"output_tokens":300}}}"#,
+        )
+        .expect("parse assistant 1");
+        match norm.normalize_message(asst1) {
+            NormalizedAction::Events(ev) => {
+                let ctx = ev
+                    .iter()
+                    .find_map(|e| match e {
+                        AgentEvent::ContextUsageUpdated(u) => Some(u),
+                        _ => None,
+                    })
+                    .expect("main-thread assistant must emit ContextUsageUpdated");
+                assert_eq!(ctx.context_used_tokens, Some(40_000));
+                assert_eq!(ctx.last_input_tokens, Some(1200));
+                assert_eq!(ctx.last_cache_read_tokens, Some(38_000));
+                assert_eq!(ctx.last_cache_creation_tokens, Some(800));
+                assert_eq!(ctx.last_output_tokens, Some(300));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Subagent assistant message must NOT overwrite parent thread context occupancy.
+        let sub = parse_wire_message(
+            r#"{"type":"assistant","session_id":"sess-ctx","parent_tool_use_id":"toolu_sub_1","message":{"id":"m2","model":"claude-haiku-4-5","content":[{"type":"text","text":"sub"}],"usage":{"input_tokens":100,"cache_read_input_tokens":500,"output_tokens":50}}}"#,
+        )
+        .expect("parse subagent assistant");
+        match norm.normalize_message(sub) {
+            NormalizedAction::Events(ev) => {
+                assert!(
+                    !ev.iter()
+                        .any(|e| matches!(e, AgentEvent::ContextUsageUpdated(_))),
+                    "subagent assistant must not emit main-thread ContextUsageUpdated"
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Terminal result has cumulative multi-turn usage (3x bigger) + modelUsage.contextWindow.
+        let res = parse_wire_message(
+            r#"{"type":"result","subtype":"success","session_id":"sess-ctx","total_cost_usd":0.042,"usage":{"input_tokens":3600,"output_tokens":950,"cache_read_input_tokens":114000,"cache_creation_input_tokens":2400},"modelUsage":{"claude-sonnet-4-6":{"contextWindow":200000}}}"#,
+        )
+        .expect("parse result");
+        match norm.normalize_message(res) {
+            NormalizedAction::Completed { outcome, .. } => {
+                let usage = outcome.usage.expect("result usage");
+                assert_eq!(usage.input_tokens, 3600);
+                assert_eq!(usage.cached_input_tokens, 116_400);
+                assert_eq!(usage.context_used_tokens, Some(40_000));
+                assert_eq!(usage.context_window, Some(200_000));
+                assert_eq!(usage.last_input_tokens, Some(1200));
+                assert_eq!(usage.last_cache_read_tokens, Some(38_000));
+                assert_eq!(usage.last_cache_creation_tokens, Some(800));
+                assert_eq!(usage.last_output_tokens, Some(300));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }

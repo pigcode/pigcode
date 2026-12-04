@@ -621,6 +621,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.thread_details_popover_open = false;
             return true;
         }
+        if state.composer_context_popover_open {
+            state.composer_context_popover_open = false;
+            return true;
+        }
         if state.onboarding.open {
             state.skip_onboarding();
             return true;
@@ -663,6 +667,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             || state.branch_picker_open
             || state.agent_picker_open
             || state.composer_attach_menu_open
+            || state.composer_context_popover_open
             || state.settings.appearance_open_menu.is_some()
             || state.settings.add_agent_menu_open
             || state.settings.default_host_menu_open
@@ -678,6 +683,7 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.branch_picker_open = false;
             state.agent_picker_open = false;
             state.composer_attach_menu_open = false;
+            state.composer_context_popover_open = false;
             state.model_picker_permission_open = false;
             state.settings.appearance_open_menu = None;
             state.settings.add_agent_menu_open = false;

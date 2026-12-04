@@ -6,9 +6,9 @@ use std::collections::{BTreeSet, HashMap};
 use chrono::{Datelike, Duration as ChronoDuration, Local, LocalResult, TimeZone, Timelike};
 use pigcode_protocol::methods::{UsageSummaryParams, UsageSummaryResult};
 use pigcode_protocol::{
-    AgentLocalUsageSummary, AgentModelUsageSummary, RunId, ThreadId, UsageBucketSlice,
-    UsageInstanceBreakdown, UsageKpiSummary, UsageLogEntry, UsageLogSortBy, UsageModelBreakdown,
-    UsageRange, UsageTimeBucket,
+    AgentLocalUsageSummary, AgentModelUsageSummary, RunId, ThreadContextUsage,
+    ThreadContextUsageSource, ThreadId, UsageBucketSlice, UsageInstanceBreakdown, UsageKpiSummary,
+    UsageLogEntry, UsageLogSortBy, UsageModelBreakdown, UsageRange, UsageTimeBucket,
 };
 use rusqlite::{Connection, TransactionBehavior, params};
 
@@ -40,6 +40,15 @@ pub struct NewRunUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub context_used_tokens: Option<u64>,
+    pub context_window: Option<u64>,
+    pub last_input_tokens: Option<u64>,
+    pub last_cache_read_tokens: Option<u64>,
+    pub last_cache_creation_tokens: Option<u64>,
+    pub last_output_tokens: Option<u64>,
+    pub last_reasoning_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
     pub created_at_ms: i64,
 }
@@ -110,11 +119,17 @@ pub(crate) fn record_run_usage_conn(
         .filter(|s| !s.is_empty());
     let clean_cost = record.cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
 
+    let opt_u64 = |v: Option<u64>| v.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
     conn.execute(
         "INSERT OR REPLACE INTO run_usage (
             run_id, thread_id, instance_id, agent_id, model_id,
-            input_tokens, output_tokens, cached_input_tokens, cost_usd, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            input_tokens, output_tokens, cached_input_tokens,
+            cache_creation_tokens, reasoning_tokens,
+            context_used_tokens, context_window,
+            last_input_tokens, last_cache_read_tokens, last_cache_creation_tokens,
+            last_output_tokens, last_reasoning_tokens,
+            cost_usd, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             record.run_id.0,
             record.thread_id.0,
@@ -124,11 +139,346 @@ pub(crate) fn record_run_usage_conn(
             i64::try_from(record.input_tokens).unwrap_or(i64::MAX),
             i64::try_from(record.output_tokens).unwrap_or(i64::MAX),
             i64::try_from(record.cached_input_tokens).unwrap_or(i64::MAX),
+            i64::try_from(record.cache_creation_tokens).unwrap_or(i64::MAX),
+            i64::try_from(record.reasoning_tokens).unwrap_or(i64::MAX),
+            opt_u64(record.context_used_tokens),
+            opt_u64(record.context_window),
+            opt_u64(record.last_input_tokens),
+            opt_u64(record.last_cache_read_tokens),
+            opt_u64(record.last_cache_creation_tokens),
+            opt_u64(record.last_output_tokens),
+            opt_u64(record.last_reasoning_tokens),
             clean_cost,
             record.created_at_ms,
         ],
     )?;
     Ok(())
+}
+
+/// Infers a well-known model's context window size (in tokens) from its identifier when the
+/// adapter or model catalog did not supply one explicitly.
+#[must_use]
+pub fn infer_model_context_window(model_id: &str) -> Option<u64> {
+    let raw = model_id.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    let m = raw.rsplit('/').next().unwrap_or(&raw);
+    if m.contains("[1m]") || m.ends_with("-1m") || m.contains("1000k") {
+        return Some(1_000_000);
+    }
+    if m.contains("claude") {
+        if m.contains("1m") {
+            return Some(1_000_000);
+        }
+        return Some(200_000);
+    }
+    if m.contains("gemini") {
+        if m.contains("1.5-pro") {
+            return Some(2_000_000);
+        }
+        return Some(1_000_000);
+    }
+    if m.contains("gpt-4.1") {
+        return Some(1_047_576);
+    }
+    if m.contains("gpt-5") {
+        return Some(400_000);
+    }
+    if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.contains("-o3") || m.contains("-o4") {
+        return Some(200_000);
+    }
+    if m.contains("gpt-4o") || m.contains("gpt-4-turbo") || m.contains("chatgpt-4o") {
+        return Some(128_000);
+    }
+    if m.contains("deepseek") {
+        return Some(128_000);
+    }
+    if m.contains("qwen") {
+        if m.contains("qwen3-coder") || m.contains("qwen3.5") || m.contains("256k") {
+            return Some(262_144);
+        }
+        return Some(131_072);
+    }
+    if m.contains("glm") {
+        if m.contains("glm-5") || m.contains("glm-4.5") || m.contains("glm-4.6") || m.contains("glm-4.7") {
+            return Some(200_000);
+        }
+        return Some(128_000);
+    }
+    if m.contains("kimi") || m.contains("moonshot") {
+        if m.contains("k2") {
+            return Some(256_000);
+        }
+        return Some(128_000);
+    }
+    if m.contains("minimax") {
+        if m.contains("m2") {
+            return Some(204_800);
+        }
+        return Some(1_000_000);
+    }
+    if m.contains("grok-4") {
+        return Some(256_000);
+    }
+    if m.contains("grok-3") {
+        return Some(131_072);
+    }
+    if m.contains("llama-4") || m.contains("llama4") {
+        return Some(1_000_000);
+    }
+    if m.contains("llama-3") || m.contains("llama3") {
+        return Some(128_000);
+    }
+    None
+}
+
+struct RunUsageThreadRow {
+    model_id: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_input_tokens: u64,
+    cache_creation_tokens: u64,
+    reasoning_tokens: u64,
+    context_used_tokens: Option<u64>,
+    context_window: Option<u64>,
+    last_input_tokens: Option<u64>,
+    last_cache_read_tokens: Option<u64>,
+    last_cache_creation_tokens: Option<u64>,
+    last_output_tokens: Option<u64>,
+    last_reasoning_tokens: Option<u64>,
+    cost_usd: Option<f64>,
+    created_at_ms: i64,
+}
+
+struct ExternalSessionRow {
+    model_id: String,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_input_tokens: u64,
+    cache_creation_tokens: u64,
+    reasoning_tokens: u64,
+    cost_usd: Option<f64>,
+    created_at_ms: i64,
+}
+
+/// Computes current context window occupancy and cumulative token/cost totals for a single thread.
+///
+/// Prefers persisted Pigcode `run_usage` rows when they are at least as recent as locally indexed
+/// `external_usage_records` for the thread's native agent session(s); otherwise backfills from
+/// `external_usage_records` so existing historical threads and ACP agents without live `usage_update`
+/// show accurate real token details immediately.
+pub(crate) fn get_thread_context_usage_conn(
+    conn: &Connection,
+    thread_id: &ThreadId,
+) -> Result<Option<ThreadContextUsage>, StorageError> {
+    let to_u64 = |v: i64| u64::try_from(v.max(0)).unwrap_or(0);
+    let opt_u64 = |v: Option<i64>| v.and_then(|n| (n >= 0).then_some(n as u64));
+
+    let thread_model_id: Option<String> = conn
+        .query_row(
+            "SELECT last_model_id FROM threads WHERE id = ?1",
+            params![thread_id.0],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let mut run_stmt = conn.prepare(
+        "SELECT model_id, input_tokens, output_tokens, cached_input_tokens,
+                cache_creation_tokens, reasoning_tokens,
+                context_used_tokens, context_window,
+                last_input_tokens, last_cache_read_tokens, last_cache_creation_tokens,
+                last_output_tokens, last_reasoning_tokens,
+                cost_usd, created_at_ms
+         FROM run_usage
+         WHERE thread_id = ?1
+         ORDER BY created_at_ms ASC",
+    )?;
+    let run_rows: Vec<RunUsageThreadRow> = run_stmt
+        .query_map(params![thread_id.0], |row| {
+            Ok(RunUsageThreadRow {
+                model_id: row.get::<_, Option<String>>(0)?,
+                input_tokens: to_u64(row.get::<_, i64>(1)?),
+                output_tokens: to_u64(row.get::<_, i64>(2)?),
+                cached_input_tokens: to_u64(row.get::<_, i64>(3)?),
+                cache_creation_tokens: to_u64(row.get::<_, i64>(4)?),
+                reasoning_tokens: to_u64(row.get::<_, i64>(5)?),
+                context_used_tokens: opt_u64(row.get::<_, Option<i64>>(6)?),
+                context_window: opt_u64(row.get::<_, Option<i64>>(7)?),
+                last_input_tokens: opt_u64(row.get::<_, Option<i64>>(8)?),
+                last_cache_read_tokens: opt_u64(row.get::<_, Option<i64>>(9)?),
+                last_cache_creation_tokens: opt_u64(row.get::<_, Option<i64>>(10)?),
+                last_output_tokens: opt_u64(row.get::<_, Option<i64>>(11)?),
+                last_reasoning_tokens: opt_u64(row.get::<_, Option<i64>>(12)?),
+                cost_usd: row
+                    .get::<_, Option<f64>>(13)?
+                    .filter(|c| c.is_finite() && *c >= 0.0),
+                created_at_ms: row.get::<_, i64>(14)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut sess_stmt = conn.prepare(
+        "SELECT DISTINCT native_session_id
+         FROM agent_sessions
+         WHERE thread_id = ?1
+           AND native_session_id IS NOT NULL
+           AND TRIM(native_session_id) != ''",
+    )?;
+    let session_ids: Vec<String> = sess_stmt
+        .query_map(params![thread_id.0], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut ext_rows: Vec<ExternalSessionRow> = Vec::new();
+    if !session_ids.is_empty() {
+        let mut ext_stmt = conn.prepare(
+            "SELECT model_id, input_tokens, output_tokens, cached_input_tokens,
+                    cache_creation_tokens, reasoning_tokens, cost_usd, created_at_ms
+             FROM external_usage_records
+             WHERE session_id = ?1
+             ORDER BY created_at_ms ASC",
+        )?;
+        for sid in &session_ids {
+            let mut rows = ext_stmt
+                .query_map(params![sid], |row| {
+                    Ok(ExternalSessionRow {
+                        model_id: row.get::<_, String>(0)?,
+                        input_tokens: to_u64(row.get::<_, i64>(1)?),
+                        output_tokens: to_u64(row.get::<_, i64>(2)?),
+                        cached_input_tokens: to_u64(row.get::<_, i64>(3)?),
+                        cache_creation_tokens: to_u64(row.get::<_, i64>(4)?),
+                        reasoning_tokens: to_u64(row.get::<_, i64>(5)?),
+                        cost_usd: row
+                            .get::<_, Option<f64>>(6)?
+                            .filter(|c| c.is_finite() && *c >= 0.0),
+                        created_at_ms: row.get::<_, i64>(7)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            ext_rows.append(&mut rows);
+        }
+        ext_rows.sort_by_key(|r| r.created_at_ms);
+    }
+
+    let use_run_usage = match (run_rows.last(), ext_rows.last()) {
+        (Some(run_last), Some(ext_last)) => {
+            run_last.created_at_ms >= ext_last.created_at_ms.saturating_sub(5_000)
+        }
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+
+    if use_run_usage && let Some(last) = run_rows.last() {
+        let last_input = last.last_input_tokens.unwrap_or(last.input_tokens);
+        let last_cache_creation = last
+            .last_cache_creation_tokens
+            .unwrap_or(last.cache_creation_tokens);
+        let last_cache_read = last
+            .last_cache_read_tokens
+            .unwrap_or_else(|| last.cached_input_tokens.saturating_sub(last_cache_creation));
+        let last_output = last.last_output_tokens.unwrap_or(last.output_tokens);
+        let last_reasoning = last.last_reasoning_tokens.unwrap_or(last.reasoning_tokens);
+        let context_used = last.context_used_tokens.unwrap_or_else(|| {
+            last_input
+                .saturating_add(last_cache_read)
+                .saturating_add(last_cache_creation)
+        });
+
+        let mut total_input = 0_u64;
+        let mut total_output = 0_u64;
+        let mut cost_sum = 0.0_f64;
+        let mut has_cost = false;
+        for r in &run_rows {
+            total_input = total_input
+                .saturating_add(r.input_tokens)
+                .saturating_add(r.cached_input_tokens);
+            total_output = total_output.saturating_add(r.output_tokens);
+            if let Some(c) = r.cost_usd {
+                cost_sum += c;
+                has_cost = true;
+            }
+        }
+
+        let model_id = last
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(thread_model_id);
+        let context_window = last
+            .context_window
+            .filter(|&w| w > 0)
+            .or_else(|| model_id.as_deref().and_then(infer_model_context_window));
+
+        return Ok(Some(ThreadContextUsage {
+            context_used_tokens: context_used,
+            context_window,
+            last_input_tokens: last_input,
+            last_cache_read_tokens: last_cache_read,
+            last_cache_creation_tokens: last_cache_creation,
+            last_output_tokens: last_output,
+            last_reasoning_tokens: last_reasoning,
+            turn_count: u32::try_from(run_rows.len()).unwrap_or(u32::MAX),
+            total_input_tokens: total_input,
+            total_output_tokens: total_output,
+            total_cost_usd: has_cost.then_some(cost_sum),
+            model_id,
+            source: ThreadContextUsageSource::RunUsage,
+            updated_at_ms: Some(last.created_at_ms),
+        }));
+    }
+
+    if let Some(last) = ext_rows.last() {
+        let context_used = last
+            .input_tokens
+            .saturating_add(last.cached_input_tokens)
+            .saturating_add(last.cache_creation_tokens);
+
+        let mut total_input = 0_u64;
+        let mut total_output = 0_u64;
+        let mut cost_sum = 0.0_f64;
+        let mut has_cost = false;
+        for r in &ext_rows {
+            total_input = total_input
+                .saturating_add(r.input_tokens)
+                .saturating_add(r.cached_input_tokens)
+                .saturating_add(r.cache_creation_tokens);
+            total_output = total_output.saturating_add(r.output_tokens);
+            if let Some(c) = r.cost_usd {
+                cost_sum += c;
+                has_cost = true;
+            }
+        }
+
+        let model_id = Some(last.model_id.trim())
+            .filter(|s| !s.is_empty() && *s != "unknown")
+            .map(ToOwned::to_owned)
+            .or(thread_model_id);
+        let context_window = model_id.as_deref().and_then(infer_model_context_window);
+
+        return Ok(Some(ThreadContextUsage {
+            context_used_tokens: context_used,
+            context_window,
+            last_input_tokens: last.input_tokens,
+            last_cache_read_tokens: last.cached_input_tokens,
+            last_cache_creation_tokens: last.cache_creation_tokens,
+            last_output_tokens: last.output_tokens,
+            last_reasoning_tokens: last.reasoning_tokens,
+            turn_count: u32::try_from(ext_rows.len()).unwrap_or(u32::MAX),
+            total_input_tokens: total_input,
+            total_output_tokens: total_output,
+            total_cost_usd: has_cost.then_some(cost_sum),
+            model_id,
+            source: ThreadContextUsageSource::SessionLog,
+            updated_at_ms: Some(last.created_at_ms),
+        }));
+    }
+
+    Ok(None)
 }
 
 /// Aggregates `today` (last 24h), `week` (last 7d), `total`, and top-5 per-model token/cost stats
@@ -1242,4 +1592,129 @@ pub(crate) fn query_usage_summary_conn(
         available_models,
         synced_at_ms,
     })
+}
+
+#[cfg(test)]
+mod thread_context_usage_tests {
+    use pigcode_protocol::{RunId, ThreadContextUsageSource, ThreadId};
+    use rusqlite::Connection;
+
+    use super::*;
+
+    fn setup_mem_db() -> Connection {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(include_str!("schema.sql"))
+            .expect("apply schema");
+        conn
+    }
+
+    #[test]
+    fn infers_known_model_context_windows_and_returns_none_for_unknown() {
+        assert_eq!(infer_model_context_window("claude-sonnet-4-6"), Some(200_000));
+        assert_eq!(
+            infer_model_context_window("claude-opus-4-6[1m]"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            infer_model_context_window("deepseek/deepseek-flash"),
+            Some(128_000)
+        );
+        assert_eq!(
+            infer_model_context_window("gemini-2.5-pro"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            infer_model_context_window("qwen3-coder-plus"),
+            Some(262_144)
+        );
+        assert_eq!(infer_model_context_window("custom-private-v1"), None);
+    }
+
+    #[test]
+    fn backfills_historical_thread_from_external_usage_records_and_prefers_newer_run_usage() {
+        let conn = setup_mem_db();
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, created_at)
+             VALUES ('p1', 'demo', '/tmp/demo', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads (id, project_id, title, default_agent_id, last_model_id, permission_mode, created_at, updated_at)
+             VALUES ('th_hist', 'p1', 'hist', 'acp', 'deepseek/deepseek-flash', 'default', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_sessions (id, thread_id, agent_id, native_session_id, cwd, status, created_at)
+             VALUES ('as_1', 'th_hist', 'acp', 'ses_native_1', '/tmp/demo', 'orphaned', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO external_usage_records (
+                record_key, instance_id, provider_kind, model_id,
+                input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens, reasoning_tokens,
+                cost_usd, session_id, created_at_ms
+             ) VALUES
+             ('k1', 'opencode', 'opencode', 'deepseek-flash', 8000, 100, 0, 0, 30, 0.001, 'ses_native_1', 10000),
+             ('k2', 'opencode', 'opencode', 'deepseek-flash', 210, 350, 7936, 0, 91, 0.0005, 'ses_native_1', 20000)",
+            [],
+        )
+        .unwrap();
+
+        // 1. Historical thread with empty run_usage backfills cleanly from external_usage_records.
+        let hist = get_thread_context_usage_conn(&conn, &ThreadId("th_hist".to_owned()))
+            .unwrap()
+            .expect("backfilled context usage");
+        assert_eq!(hist.source, ThreadContextUsageSource::SessionLog);
+        assert_eq!(hist.context_used_tokens, 8146);
+        assert_eq!(hist.context_window, Some(128_000));
+        assert_eq!(hist.last_input_tokens, 210);
+        assert_eq!(hist.last_cache_read_tokens, 7936);
+        assert_eq!(hist.last_output_tokens, 350);
+        assert_eq!(hist.last_reasoning_tokens, 91);
+        assert_eq!(hist.turn_count, 2);
+        assert_eq!(hist.total_input_tokens, 16_146);
+        assert_eq!(hist.total_output_tokens, 450);
+
+        // 2. Newer persisted run_usage row takes priority over older external logs.
+        record_run_usage_conn(
+            &conn,
+            &NewRunUsage {
+                run_id: RunId("run_new".to_owned()),
+                thread_id: ThreadId("th_hist".to_owned()),
+                instance_id: "claude".to_owned(),
+                agent_id: "claude".to_owned(),
+                model_id: Some("claude-sonnet-4-6".to_owned()),
+                input_tokens: 5000,
+                output_tokens: 900,
+                cached_input_tokens: 90_000,
+                cache_creation_tokens: 2000,
+                reasoning_tokens: 0,
+                context_used_tokens: Some(32_000),
+                context_window: Some(200_000),
+                last_input_tokens: Some(1500),
+                last_cache_read_tokens: Some(29_500),
+                last_cache_creation_tokens: Some(1000),
+                last_output_tokens: Some(420),
+                last_reasoning_tokens: None,
+                cost_usd: Some(0.024),
+                created_at_ms: 30_000,
+            },
+        )
+        .unwrap();
+
+        let latest = get_thread_context_usage_conn(&conn, &ThreadId("th_hist".to_owned()))
+            .unwrap()
+            .expect("run_usage context");
+        assert_eq!(latest.source, ThreadContextUsageSource::RunUsage);
+        assert_eq!(latest.context_used_tokens, 32_000);
+        assert_eq!(latest.context_window, Some(200_000));
+        assert_eq!(latest.last_input_tokens, 1500);
+        assert_eq!(latest.last_cache_read_tokens, 29_500);
+        assert_eq!(latest.last_cache_creation_tokens, 1000);
+        assert_eq!(latest.last_output_tokens, 420);
+        assert_eq!(latest.turn_count, 1);
+    }
 }

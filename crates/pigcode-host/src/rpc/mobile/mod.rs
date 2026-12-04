@@ -26,8 +26,8 @@ use pigcode_protocol::domain::{AttachmentId, DeviceRole, HostEvent, HostId, Thre
 use pigcode_protocol::methods::{
     CapabilitiesChangedParams, HostStatusResult, McpListParams, McpListResult,
     ProjectChangedParams, RequestPendingParams, RequestResolvedParams, SkillListParams,
-    SkillListResult, ThreadChangedParams, ThreadDeltaParams, ThreadEventParams, authorize_method,
-    notifications, shared,
+    SkillListResult, ThreadChangedParams, ThreadContextUsageParams, ThreadDeltaParams,
+    ThreadEventParams, authorize_method, notifications, shared,
 };
 use pigcode_protocol::relay::RelayApnsEnvironment;
 use pigcode_protocol::rpc::{
@@ -1146,6 +1146,17 @@ impl SubscriptionHubState {
                     tool_id,
                 };
                 self.handle_thread_delta(params);
+            }
+            HostEvent::ThreadContextUsageUpdated { thread_id, usage } => {
+                let payload = ThreadContextUsageParams {
+                    thread_id: thread_id.clone(),
+                    usage,
+                };
+                if let Some(notif) =
+                    encode_notification(notifications::THREAD_CONTEXT_USAGE, &payload)
+                {
+                    self.send_to_thread_subscribers(&thread_id, &notif);
+                }
             }
             HostEvent::RequestPending { request } => {
                 let flush_thread = request.thread_id.clone();

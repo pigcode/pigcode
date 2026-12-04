@@ -129,6 +129,7 @@ void main() {
           RpcNotifications.threadChanged,
           RpcNotifications.threadEvent,
           RpcNotifications.threadDelta,
+          RpcNotifications.threadContextUsage,
           RpcNotifications.requestPending,
           RpcNotifications.requestResolved,
           RpcNotifications.capabilitiesChanged,
@@ -164,7 +165,7 @@ void main() {
       expect((successNull as RpcSuccess).result, isNull);
     });
 
-    test('all domain entities, all 19 ThreadEventPayloads, and all 7 HostEvents roundtrip', () {
+    test('all domain entities, all 19 ThreadEventPayloads, and all 8 HostEvents roundtrip', () {
       final domain = _asMap(fixture['domain']);
 
       for (final entry in _asList(domain['projects'])) {
@@ -231,7 +232,7 @@ void main() {
       }
 
       final hostEvents = _asList(domain['hostEvents']);
-      expect(hostEvents, hasLength(7));
+      expect(hostEvents, hasLength(8));
       for (final entry in hostEvents) {
         final map = _asMap(entry);
         final name = map['name'] as String;

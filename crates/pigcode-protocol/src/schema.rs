@@ -32,7 +32,8 @@ use crate::domain::{
     ModelEffortOption, NoticeLevel, PendingRequestKind, PendingRequestView, PermissionMode,
     PlanStep, PlanStepStatus, ProjectId, ProjectSummary, QuestionAnswer, QuestionItem,
     QuestionOption, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
-    SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent, ThreadEventPayload, ThreadId,
+    SkillRef, SkillScope, SkillSource, SkillSummary, ThreadContextUsage, ThreadContextUsageSource,
+    ThreadEvent, ThreadEventPayload, ThreadId,
     ThreadStatus, ThreadSummary, UsageBucketSlice, UsageInstanceBreakdown, UsageKpiSummary,
     UsageLogEntry, UsageLogSortBy, UsageModelBreakdown, UsageRange, UsageTimeBucket, WorktreeId,
     WorktreeStatus,
@@ -69,7 +70,8 @@ use crate::methods::{
     SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
     TerminalCloseParams, TerminalCloseResult, TerminalExitNotification, TerminalOpenParams,
     TerminalOpenResult, TerminalOutputNotification, TerminalResizeParams, TerminalResizeResult,
-    TerminalWriteParams, TerminalWriteResult, ThreadChangedParams, ThreadCreateParams,
+    TerminalWriteParams, TerminalWriteResult, ThreadChangedParams, ThreadContextUsageParams,
+    ThreadCreateParams,
     ThreadCreateResult, ThreadDeltaParams, ThreadDraftOptionsParams, ThreadDraftOptionsResult,
     ThreadEventParams, ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
     ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
@@ -254,6 +256,8 @@ struct ProtocolV1Schema {
     usage_instance_breakdown: UsageInstanceBreakdown,
     usage_model_breakdown: UsageModelBreakdown,
     usage_log_entry: UsageLogEntry,
+    thread_context_usage_source: ThreadContextUsageSource,
+    thread_context_usage: ThreadContextUsage,
     agent_model_selection: AgentModelSelection,
     agent_defaults_config: AgentDefaultsConfig,
     agent_fallback_notice: AgentFallbackNotice,
@@ -336,6 +340,7 @@ struct ProtocolV1Schema {
     thread_changed_params: ThreadChangedParams,
     thread_event_params: ThreadEventParams,
     thread_delta_params: ThreadDeltaParams,
+    thread_context_usage_params: ThreadContextUsageParams,
     request_pending_params: RequestPendingParams,
     request_resolved_params: RequestResolvedParams,
     capabilities_changed_params: CapabilitiesChangedParams,
@@ -805,6 +810,8 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "UsageInstanceBreakdown"
         | "UsageModelBreakdown"
         | "UsageLogEntry"
+        | "ThreadContextUsageSource"
+        | "ThreadContextUsage"
         | "AgentModelSelection"
         | "AgentDefaultsConfig"
         | "AgentFallbackNotice"
@@ -868,6 +875,7 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "ThreadChangedParams"
         | "ThreadEventParams"
         | "ThreadDeltaParams"
+        | "ThreadContextUsageParams"
         | "RequestPendingParams"
         | "RequestResolvedParams"
         | "ProjectAddParams"
@@ -2357,6 +2365,7 @@ fn render_dart_constants() -> String {
         ("threadChanged", notifications::THREAD_CHANGED),
         ("threadEvent", notifications::THREAD_EVENT),
         ("threadDelta", notifications::THREAD_DELTA),
+        ("threadContextUsage", notifications::THREAD_CONTEXT_USAGE),
         ("requestPending", notifications::REQUEST_PENDING),
         ("requestResolved", notifications::REQUEST_RESOLVED),
         ("capabilitiesChanged", notifications::CAPABILITIES_CHANGED),

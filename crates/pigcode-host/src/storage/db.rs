@@ -50,19 +50,30 @@ CREATE INDEX IF NOT EXISTS idx_attachments_staging
 /// table and index without changing `CURRENT_SCHEMA_VERSION`.
 pub const RUN_USAGE_TABLE_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS run_usage (
-    run_id              TEXT PRIMARY KEY,
-    thread_id           TEXT NOT NULL,
-    instance_id         TEXT NOT NULL,
-    agent_id            TEXT NOT NULL,
-    model_id            TEXT,
-    input_tokens        INTEGER NOT NULL DEFAULT 0,
-    output_tokens       INTEGER NOT NULL DEFAULT 0,
-    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
-    cost_usd            REAL,
-    created_at_ms       INTEGER NOT NULL
+    run_id                     TEXT PRIMARY KEY,
+    thread_id                  TEXT NOT NULL,
+    instance_id                TEXT NOT NULL,
+    agent_id                   TEXT NOT NULL,
+    model_id                   TEXT,
+    input_tokens               INTEGER NOT NULL DEFAULT 0,
+    output_tokens              INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens        INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens      INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens           INTEGER NOT NULL DEFAULT 0,
+    context_used_tokens        INTEGER,
+    context_window             INTEGER,
+    last_input_tokens          INTEGER,
+    last_cache_read_tokens     INTEGER,
+    last_cache_creation_tokens INTEGER,
+    last_output_tokens         INTEGER,
+    last_reasoning_tokens      INTEGER,
+    cost_usd                   REAL,
+    created_at_ms              INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_run_usage_instance_time
     ON run_usage(instance_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_run_usage_thread_time
+    ON run_usage(thread_id, created_at_ms);
 "#;
 
 /// Additive idempotent DDL ensuring existing v1 databases automatically gain the external usage
@@ -94,6 +105,8 @@ CREATE INDEX IF NOT EXISTS idx_ext_usage_time
     ON external_usage_records(created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_ext_usage_inst_time
     ON external_usage_records(instance_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_ext_usage_session_time
+    ON external_usage_records(session_id, created_at_ms);
 
 CREATE TABLE IF NOT EXISTS usage_sync_state (
     sync_key       TEXT PRIMARY KEY,
@@ -132,7 +145,39 @@ fn ensure_run_usage_table(conn: &mut Connection) -> Result<(), StorageError> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(RUN_USAGE_TABLE_SQL)?;
         tx.commit()?;
+        return Ok(());
     }
+
+    const EXTRA_RUN_COLS: &[(&str, &str)] = &[
+        ("cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("context_used_tokens", "INTEGER"),
+        ("context_window", "INTEGER"),
+        ("last_input_tokens", "INTEGER"),
+        ("last_cache_read_tokens", "INTEGER"),
+        ("last_cache_creation_tokens", "INTEGER"),
+        ("last_output_tokens", "INTEGER"),
+        ("last_reasoning_tokens", "INTEGER"),
+    ];
+    let existing_cols: std::collections::HashSet<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(run_usage)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.flatten().collect()
+    };
+    let missing: Vec<(&str, &str)> = EXTRA_RUN_COLS
+        .iter()
+        .copied()
+        .filter(|(name, _)| !existing_cols.contains(*name))
+        .collect();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (name, def) in missing {
+        tx.execute(&format!("ALTER TABLE run_usage ADD COLUMN {name} {def}"), [])?;
+    }
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_run_usage_thread_time ON run_usage(thread_id, created_at_ms)",
+        [],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -180,7 +225,16 @@ fn ensure_external_usage_tables(conn: &mut Connection) -> Result<(), StorageErro
                 [],
             )?;
         }
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ext_usage_session_time ON external_usage_records(session_id, created_at_ms)",
+            [],
+        )?;
         tx.commit()?;
+    } else {
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ext_usage_session_time ON external_usage_records(session_id, created_at_ms)",
+            [],
+        )?;
     }
     Ok(())
 }
@@ -596,6 +650,17 @@ impl StorageHandle {
         record: super::usage::NewRunUsage,
     ) -> Result<(), StorageError> {
         self.run(move |conn| super::usage::record_run_usage_conn(conn, &record))
+            .await
+    }
+
+    /// Computes current context window occupancy and cumulative token/cost totals for a thread
+    /// from `run_usage`, automatically backfilling from `external_usage_records` via
+    /// `agent_sessions.native_session_id` when needed.
+    pub async fn get_thread_context_usage(
+        &self,
+        thread_id: pigcode_protocol::ThreadId,
+    ) -> Result<Option<pigcode_protocol::ThreadContextUsage>, StorageError> {
+        self.run(move |conn| super::usage::get_thread_context_usage_conn(conn, &thread_id))
             .await
     }
 

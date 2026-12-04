@@ -2426,6 +2426,80 @@ fn scene_usage_ring_menu_light(s: &mut DesktopState) {
     s.usage.ring_menu_open = true;
 }
 
+fn scene_usage_hover_card_collapsed_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.nav = crate::state::PrimaryNav::Home;
+    s.workbench.open = false;
+    s.rail_width = crate::state::RAIL_COLLAPSED_W;
+    s.usage_ring_instance_id = Some("antigravity".to_owned());
+    s.usage.ring_menu_open = false;
+    s.rail_hovered = Some(crate::state::PrimaryNav::Usage);
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_usage_hover_card_collapsed_dark(s: &mut DesktopState) {
+    scene_usage_hover_card_collapsed_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_usage_hover_card_expanded_light(s: &mut DesktopState) {
+    scene_usage_hover_card_collapsed_light(s);
+    s.rail_width = crate::state::RAIL_EXPANDED_W;
+}
+
+fn seed_showcase_thread_context_usage(s: &mut DesktopState, used: u64, window: u64) {
+    let tid = pigcode_protocol::ThreadId("th_showcase".to_owned());
+    let cache_read = used.saturating_mul(84) / 100;
+    let cache_create = used.saturating_mul(10) / 100;
+    let fresh_input = used
+        .saturating_sub(cache_read)
+        .saturating_sub(cache_create);
+    s.store
+        .apply_event(pigcode_protocol::HostEvent::ThreadContextUsageUpdated {
+            thread_id: tid,
+            usage: pigcode_protocol::ThreadContextUsage {
+                context_used_tokens: used,
+                context_window: Some(window),
+                last_input_tokens: fresh_input,
+                last_cache_read_tokens: cache_read,
+                last_cache_creation_tokens: cache_create,
+                last_output_tokens: 680,
+                last_reasoning_tokens: 140,
+                turn_count: 4,
+                total_input_tokens: used.saturating_mul(2),
+                total_output_tokens: 2_340,
+                total_cost_usd: Some(0.0186),
+                model_id: Some("claude-sonnet-4-6".to_owned()),
+                source: pigcode_protocol::ThreadContextUsageSource::Live,
+                updated_at_ms: Some(crate::state::now_unix_ms()),
+            },
+        });
+}
+
+fn scene_composer_context_popover_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.nav = crate::state::PrimaryNav::Home;
+    s.workbench.open = false;
+    s.usage.ring_menu_open = false;
+    s.rail_hovered = None;
+    s.approval_decision = crate::state::ApprovalDecision::AllowedOnce;
+    seed_showcase_thread_context_usage(s, 42_300, 200_000);
+    s.composer_context_popover_open = true;
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_composer_context_popover_dark(s: &mut DesktopState) {
+    scene_composer_context_popover_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_composer_context_high_light(s: &mut DesktopState) {
+    scene_composer_context_popover_light(s);
+    seed_showcase_thread_context_usage(s, 174_000, 200_000);
+}
+
 fn scene_usage_thread_details_light(s: &mut DesktopState) {
     scene_active_thread_light(s);
     s.nav = crate::state::PrimaryNav::Home;
@@ -3011,6 +3085,27 @@ fn main() {
         ("usage-quotas-dark", scene_usage_quotas_dark),
         ("usage-date-picker-light", scene_usage_date_picker_light),
         ("usage-ring-menu-light", scene_usage_ring_menu_light),
+        (
+            "usage-hover-card-collapsed-light",
+            scene_usage_hover_card_collapsed_light,
+        ),
+        (
+            "usage-hover-card-collapsed-dark",
+            scene_usage_hover_card_collapsed_dark,
+        ),
+        (
+            "usage-hover-card-expanded-light",
+            scene_usage_hover_card_expanded_light,
+        ),
+        (
+            "composer-context-popover-light",
+            scene_composer_context_popover_light,
+        ),
+        (
+            "composer-context-popover-dark",
+            scene_composer_context_popover_dark,
+        ),
+        ("composer-context-high-light", scene_composer_context_high_light),
         (
             "usage-thread-details-light",
             scene_usage_thread_details_light,
@@ -15114,5 +15209,87 @@ new file mode 100644
             );
         });
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn rail_usage_hover_card_and_composer_context_popover_work() {
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+
+        // 1. Collapsed left-rail usage hover shows the structured 256px hover card.
+        rt.update(|s, _| scene_usage_hover_card_collapsed_light(s));
+        rt.frame(0.05);
+        assert!(
+            rt.find("rail-usage-hover-card").is_some(),
+            "hovering collapsed rail usage button must mount structured hover card"
+        );
+        assert!(
+            rt.find("rail-usage-hover-win-gemini-5h").is_some(),
+            "hover card must render active quota window rows"
+        );
+
+        // 2. Expanded left-rail usage hover ALSO shows the structured hover card.
+        rt.update(|s, _| scene_usage_hover_card_expanded_light(s));
+        rt.frame(0.05);
+        assert!(
+            rt.find("rail-usage-hover-card").is_some(),
+            "hovering expanded rail usage row must also mount structured hover card"
+        );
+
+        // Opening the right-click account menu hides the hover card cleanly.
+        rt.update(|s, _| s.usage.ring_menu_open = true);
+        rt.frame(0.05);
+        assert!(rt.find("rail-usage-ring-menu").is_some());
+        assert!(rt.find("rail-usage-hover-card").is_none());
+
+        // 3. Active thread composer mounts context ring strictly to the RIGHT of model picker
+        //    and LEFT of send button, and clicking toggles the context details popover.
+        rt.update(|s, _| {
+            scene_composer_context_popover_light(s);
+            s.composer_context_popover_open = false;
+        });
+        rt.frame(1.0);
+        let (agent_x, _) = rt
+            .find("composer-agent-chip")
+            .expect("composer model selector chip");
+        let (ctx_x, ctx_y) = rt
+            .find("composer-context-chip")
+            .expect("composer context ring chip");
+        let (send_x, _) = rt.find("composer-send-btn").expect("composer send button");
+        assert!(
+            agent_x < ctx_x && ctx_x < send_x,
+            "context chip ({ctx_x}) must sit right of model selector ({agent_x}) and left of send button ({send_x})"
+        );
+        assert!(rt.find("composer-context-popover").is_none());
+
+        // Click context chip -> popover opens; Escape -> popover closes.
+        rt.pointer_move(ctx_x, ctx_y);
+        rt.pointer_down(ctx_x, ctx_y);
+        rt.pointer_up(ctx_x, ctx_y);
+        rt.frame(1.05);
+        assert!(
+            rt.state.composer_context_popover_open,
+            "clicking composer-context-chip at ({ctx_x}, {ctx_y}) must open popover (agent_x={agent_x}, send_x={send_x})"
+        );
+        assert!(rt.find("composer-context-popover").is_some());
+
+        rt.update(|s, tx| {
+            assert!(ui::handle_global_shortcut(s, &key(Key::Escape), tx));
+        });
+        rt.frame(1.10);
+        assert!(!rt.state.composer_context_popover_open);
+        assert!(rt.find("composer-context-popover").is_none());
+
+        // 4. New-thread empty composer must not show the context chip.
+        rt.update(|s, tx| s.open_new_thread(tx));
+        rt.frame(1.15);
+        assert!(
+            rt.find("composer-context-chip").is_none(),
+            "new empty thread must not show stale context chip"
+        );
     }
 }

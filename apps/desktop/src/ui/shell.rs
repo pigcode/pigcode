@@ -15,9 +15,10 @@ use rune_kit::{
 
 use crate::state::{
     AppSubmenu, DesktopState, PrimaryNav, RAIL_COLLAPSED_W, RAIL_EXPANDED_W, SettingsSection,
+    UsageRingDisplay,
 };
 use crate::ui::icons;
-use crate::ui::settings_agents::format_reset_countdown;
+use crate::ui::settings_agents::{format_remaining_percent, format_reset_countdown};
 use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 
 pub const TOPBAR_H: f32 = 40.0;
@@ -653,29 +654,6 @@ fn rail_usage_item(
         19.0,
     );
 
-    let tooltip_label = match ring.remaining_pct {
-        Some(rem) => {
-            let win_part = ring
-                .window_label
-                .as_deref()
-                .map(|w| format!(" · {w}"))
-                .unwrap_or_default();
-            let cd_part = ring
-                .resets_at_ms
-                .and_then(|ms| format_reset_countdown(ms, now_ms))
-                .map(|cd| format!(" · {cd}"))
-                .unwrap_or_default();
-            format!(
-                "{}{} 剩余 {:.0}%{}（右键切换账号）",
-                ring.instance_name,
-                win_part,
-                rem.round(),
-                cd_part
-            )
-        }
-        None => "用量 · 查看全部账号用量与剩余额度（右键切换账号）".to_owned(),
-    };
-
     let mut btn = row()
         .key("rail-nav-usage")
         .role("tab")
@@ -750,22 +728,213 @@ fn rail_usage_item(
         }
         r
     } else {
-        btn = btn.w(32.0).justify_center().child(ring_icon);
-        let tip_open = state.rail_hovered == Some(PrimaryNav::Usage) && !state.usage.ring_menu_open;
-        Tooltip::new("rail-nav-usage-tip")
-            .trigger(btn)
-            .appearance(TooltipAppearance::Compact)
-            .placement(Placement::Right)
-            .label(tooltip_label)
-            .open(tip_open)
-            .build(&t.kit, layer)
+        btn.w(32.0).justify_center().child(ring_icon)
     };
 
     if state.usage.ring_menu_open {
         mount_usage_ring_account_menu(state, t, layer);
+    } else if state.rail_hovered == Some(PrimaryNav::Usage) {
+        mount_usage_ring_hover_card(state, t, &ring, now_ms, layer);
     }
 
     trigger_el
+}
+
+const MAX_USAGE_HOVER_WINDOWS: usize = 3;
+
+fn mount_usage_ring_hover_card(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    ring: &UsageRingDisplay,
+    now_ms: i64,
+    layer: &mut Vec<El>,
+) {
+    let target_inst = ring.instance_id.as_deref().and_then(|id| {
+        state
+            .usage_host_agents()
+            .into_iter()
+            .find(|inst| inst.id == id)
+    });
+
+    let header_icon = if let Some(inst) = target_inst.as_ref() {
+        icons::agent_brand_icon(&inst.agent_id, Some(&inst.id), &inst.display_name, 14.0, t)
+    } else {
+        let track_color = t.text_muted.alpha(if t.dark { 0.26 } else { 0.22 });
+        build_usage_ring_icon(
+            ring.remaining_pct,
+            t.text_secondary,
+            track_color,
+            t.text_muted.alpha(0.45),
+            14.0,
+        )
+    };
+
+    let plan_label = target_inst
+        .as_ref()
+        .and_then(|inst| inst.usage_limits.as_ref())
+        .and_then(|limits| limits.plan.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mode_badge = if ring.is_auto { "自动" } else { "已固定" };
+
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(6.0)
+        .child(header_icon)
+        .child(
+            text(ring.instance_name.clone())
+                .font(t.ty_ui_medium)
+                .color(t.text_primary)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    if let Some(plan) = plan_label {
+        header = header.child(
+            el().px(5.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(t.field_bg)
+                .child(text(plan).font(t.ty_small).color(t.text_muted)),
+        );
+    }
+    header = header.child(
+        el().px(5.0)
+            .py(1.5)
+            .radius(4.0)
+            .fill(t.field_bg)
+            .child(text(mode_badge).font(t.ty_small).color(t.text_muted)),
+    );
+
+    let mut windows_col = col().w_full().min_w(0.0).gap(9.0);
+    let mut rendered_count = 0usize;
+
+    if let Some(limits) = target_inst
+        .as_ref()
+        .and_then(|inst| inst.usage_limits.as_ref())
+        && !limits.windows.is_empty()
+    {
+        let mut active_windows: Vec<&pigcode_protocol::AgentUsageWindow> = limits
+            .windows
+            .iter()
+            .filter(|w| w.resets_at_ms.is_none_or(|ms| ms > now_ms))
+            .collect();
+        if active_windows.is_empty() {
+            active_windows = limits.windows.iter().collect();
+        }
+        active_windows.sort_by(|a, b| b.used_percent.total_cmp(&a.used_percent));
+        let total_windows = active_windows.len();
+
+        let track_color = t.text_muted.alpha(if t.dark { 0.22 } else { 0.16 });
+        let tick_color = t.text_primary.alpha(if t.dark { 0.62 } else { 0.48 });
+
+        for win in active_windows.into_iter().take(MAX_USAGE_HOVER_WINDOWS) {
+            rendered_count += 1;
+            let used = win.used_percent.clamp(0.0, 100.0);
+            let remaining = (100.0 - used).clamp(0.0, 100.0);
+            let bar_color = crate::ui::usage::remaining_quota_color(remaining, t);
+            let pct_color = if remaining <= 10.0 {
+                t.danger
+            } else if remaining <= 25.0 {
+                t.warning
+            } else {
+                t.text_primary
+            };
+            let pct_label = if remaining <= 0.5 {
+                "已用尽".to_owned()
+            } else {
+                format!("剩余 {}", format_remaining_percent(used))
+            };
+            let pacing = crate::ui::usage::compute_pacing_fraction(win, now_ms);
+            let bar = crate::ui::usage::build_remaining_quota_bar(
+                remaining as f32,
+                pacing,
+                bar_color,
+                track_color,
+                tick_color,
+                4.0,
+            );
+            let countdown = win
+                .resets_at_ms
+                .and_then(|ms| format_reset_countdown(ms, now_ms));
+
+            let mut win_block = col()
+                .key(format!("rail-usage-hover-win-{}", win.id))
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text(win.label.clone())
+                                .font(t.ty_caption)
+                                .color(t.text_secondary)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(text(pct_label).font(t.ty_cv_mono_sm).color(pct_color)),
+                )
+                .child(bar);
+            if let Some(cd) = countdown {
+                win_block = win_block.child(text(cd).font(t.ty_small).color(t.text_muted));
+            }
+            windows_col = windows_col.child(win_block);
+        }
+        if total_windows > MAX_USAGE_HOVER_WINDOWS {
+            windows_col = windows_col.child(
+                text(format!(
+                    "还有 {} 个配额窗口",
+                    total_windows - MAX_USAGE_HOVER_WINDOWS
+                ))
+                .font(t.ty_small)
+                .color(t.text_muted),
+            );
+        }
+    }
+
+    if rendered_count == 0 {
+        windows_col = windows_col.child(
+            text("暂无远程配额窗口，点击查看本地用量详情")
+                .font(t.ty_small)
+                .color(t.text_muted),
+        );
+    }
+
+    let body = col()
+        .key("rail-usage-hover-card")
+        .w(256.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .child(header)
+        .child(hairline(t.hairline).w_full())
+        .child(windows_col)
+        .child(hairline(t.hairline).w_full())
+        .child(
+            text("点击查看用量 · 右键切换账号")
+                .font(t.ty_small)
+                .color(t.text_muted),
+        );
+
+    let surface = popover::raised(&t.kit, body, 10.0);
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "rail-nav-usage",
+        Placement::RightEnd,
+        8.0,
+    ));
 }
 
 fn mount_usage_ring_account_menu(
