@@ -37,6 +37,7 @@ use crate::admin_socket::{
 };
 use crate::agents::acp::AcpAdapter;
 use crate::agents::claude::ClaudeAdapter;
+use crate::agents::codex::CodexAdapter;
 use crate::agents::{
     AgentAdapter, AgentRegistry, DEFAULT_TERMINATE_GRACE, McpBridge, McpBridgeEndpoint,
     McpBridgeError, ProcessTreeError, ProcessTreeRegistry, RunScheduler, SchedulerConfig,
@@ -530,13 +531,15 @@ impl HostRuntime {
             );
         }
 
-        // Step 9: Assemble AgentRegistry (`ClaudeAdapter` + `AcpAdapter`) and start RunScheduler.
+        // Step 9: Assemble AgentRegistry (`ClaudeAdapter` + `CodexAdapter` + `AcpAdapter`) and start RunScheduler.
         let process_tree = ProcessTreeRegistry::new(&config.profile_dir);
         let claude_adapter = Arc::new(ClaudeAdapter::with_process_tree(process_tree.clone()));
+        let codex_adapter = Arc::new(CodexAdapter::with_process_tree(process_tree.clone()));
         let acp_adapter = Arc::new(AcpAdapter::new());
 
         let registry = AgentRegistry::new();
         registry.register(claude_adapter);
+        registry.register(codex_adapter);
         registry.register(Arc::clone(&acp_adapter) as Arc<dyn AgentAdapter>);
         for extra in options.extra_adapters {
             registry.register(extra);

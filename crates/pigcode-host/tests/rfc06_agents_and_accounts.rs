@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use pigcode_host::agents::acp::AcpAdapter;
 use pigcode_host::agents::claude::ClaudeAdapter;
+use pigcode_host::agents::codex::CodexAdapter;
 use pigcode_host::agents::process_tree::ProcessTreeRegistry;
 use pigcode_host::agents::{AgentAdapter, AgentRegistry, RunScheduler, SchedulerConfig};
 use pigcode_host::capabilities::{
@@ -98,6 +99,7 @@ impl Rfc06Fixture {
 
         let registry = AgentRegistry::new();
         registry.register(Arc::new(ClaudeAdapter::new()) as Arc<dyn AgentAdapter>);
+        registry.register(Arc::new(CodexAdapter::new()) as Arc<dyn AgentAdapter>);
         registry.register(Arc::new(AcpAdapter::new()) as Arc<dyn AgentAdapter>);
 
         let transport = Arc::new(
@@ -232,7 +234,7 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
     assert!(!claude.customized);
     assert!(claude.can_sign_in);
     assert!(!claude.can_sign_out);
-    for slot_id in ["codex-acp", "opencode-acp", "antigravity-acp", "kiro-acp", "goose-acp"] {
+    for slot_id in ["codex", "opencode-acp", "antigravity-acp", "kiro-acp", "goose-acp"] {
         let slot = initial
             .instances
             .iter()

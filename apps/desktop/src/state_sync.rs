@@ -11290,6 +11290,7 @@ fn agent_option_to_config_item(opt: &AgentInstanceOption) -> AgentConfigItem {
             .clone()
             .unwrap_or_else(|| match opt.agent_id.as_str() {
                 "claude" => "未检测到 claude CLI：安装 Claude Code 后即可直接在本页登录".into(),
+                "codex" => "未检测到 codex CLI：安装 @openai/codex 后即可直接在本页登录".into(),
                 "acp" => "未检测到对应的 ACP 可执行文件：可在下方填写二进制路径或从目录安装".into(),
                 _ => "未检测到该 Agent 可执行文件".into(),
             })

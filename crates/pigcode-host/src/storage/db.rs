@@ -236,6 +236,64 @@ fn ensure_external_usage_tables(conn: &mut Connection) -> Result<(), StorageErro
             [],
         )?;
     }
+
+    // Idempotently migrate legacy default `codex-acp` external usage rows & sync watermarks to the
+    // native `codex` slot so upgrading from ACP-bridged Codex to native `codex app-server` never
+    // double-counts `~/.codex/sessions` telemetry.
+    let legacy_rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM external_usage_records WHERE instance_id = 'codex-acp' AND record_key LIKE 'codex:codex-acp:%'",
+        [],
+        |row| row.get(0),
+    )?;
+    let legacy_wm: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM usage_sync_state WHERE sync_key LIKE 'codex:codex-acp:%'",
+        [],
+        |row| row.get(0),
+    )?;
+    if legacy_rows > 0 || legacy_wm > 0 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if legacy_rows > 0 {
+            tx.execute(
+                "INSERT OR IGNORE INTO external_usage_records (
+                    record_key, instance_id, provider_kind, model_id,
+                    input_tokens, output_tokens, cached_input_tokens,
+                    cache_creation_tokens, reasoning_tokens,
+                    cost_usd, input_cost_usd, output_cost_usd,
+                    cache_read_cost_usd, cache_creation_cost_usd,
+                    latency_ms, first_token_ms, output_tps,
+                    session_id, data_source, created_at_ms
+                 )
+                 SELECT 'codex:codex:' || substr(record_key, 17), 'codex', provider_kind, model_id,
+                        input_tokens, output_tokens, cached_input_tokens,
+                        cache_creation_tokens, reasoning_tokens,
+                        cost_usd, input_cost_usd, output_cost_usd,
+                        cache_read_cost_usd, cache_creation_cost_usd,
+                        latency_ms, first_token_ms, output_tps,
+                        session_id, data_source, created_at_ms
+                 FROM external_usage_records
+                 WHERE instance_id = 'codex-acp' AND record_key LIKE 'codex:codex-acp:%'",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM external_usage_records WHERE instance_id = 'codex-acp' AND record_key LIKE 'codex:codex-acp:%'",
+                [],
+            )?;
+        }
+        if legacy_wm > 0 {
+            tx.execute(
+                "INSERT OR IGNORE INTO usage_sync_state (sync_key, last_mtime_ns, last_offset, updated_at_ms)
+                 SELECT 'codex:codex:' || substr(sync_key, 17), last_mtime_ns, last_offset, updated_at_ms
+                 FROM usage_sync_state
+                 WHERE sync_key LIKE 'codex:codex-acp:%'",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM usage_sync_state WHERE sync_key LIKE 'codex:codex-acp:%'",
+                [],
+            )?;
+        }
+        tx.commit()?;
+    }
     Ok(())
 }
 

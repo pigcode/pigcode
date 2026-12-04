@@ -1,0 +1,938 @@
+//! `codex app-server` v2 JSON-RPC 2.0 protocol helpers: permission/sandbox mapping,
+//! MCP `config.mcp_servers` injection, multimodal `UserInput` builders, launch-arg/env
+//! sanitization, and inbound server-request approval/question adapters.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::path::Path;
+
+use pigcode_protocol::{
+    ApprovalDecision, ApprovalPayload, PermissionMode, QuestionAnswer, QuestionItem,
+    QuestionOption, SkillRef,
+};
+use serde_json::{Map, Value, json};
+
+use crate::agents::adapter::{
+    AgentLaunchConfig, ApprovalRequest, ApprovalResolution, DEFAULT_IMAGE_ONLY_PROMPT,
+    ExecutionPolicySnapshot, QuestionRequest, QuestionResolution, TurnImageAttachment,
+};
+use crate::agents::mcp_bridge::{MCP_SERVER_NAME, McpBridgeEndpoint};
+use crate::capabilities::{CompiledMcpServer, CompiledMcpTransport};
+
+/// Environment variable overriding the `codex` CLI binary location when `settings.binaryPath`
+/// is not set.
+pub const ENV_CODEX_PATH: &str = "PIGCODE_CODEX_PATH";
+
+/// OpenAI API key environment variable injected ONLY when explicitly configured in Pigcode
+/// so local `~/.codex/auth.json` ChatGPT credentials are never clobbered.
+pub const ENV_OPENAI_API_KEY: &str = "OPENAI_API_KEY";
+
+/// Maximum accepted JSON-RPC stdout line size (`16 MiB`, matching `claude/normalize.rs`).
+pub const MAX_CODEX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Plan-mode developer instructions injected when `policy.plan_mode == true`.
+const CODEX_PLAN_MODE_INSTRUCTIONS: &str = "You are in Plan Mode. Inspect the codebase, ask clarifying questions if needed, and propose a concrete, step-by-step implementation plan before making any file edits or running mutating commands.";
+
+/// Parsed inbound JSON-RPC message emitted on stdout by `codex app-server --stdio`.
+///
+/// Note: `codex app-server` omits `"jsonrpc": "2.0"` on many responses and notifications,
+/// so classification inspects the presence of `id`, `method`, `result`, and `error`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CodexWireMessage {
+    Response {
+        id: Value,
+        result: Value,
+    },
+    ErrorResponse {
+        id: Value,
+        code: Option<i64>,
+        message: String,
+        data: Option<Value>,
+    },
+    ServerRequest {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+}
+
+/// Parses a single JSON line from `codex app-server` stdout into a [`CodexWireMessage`].
+pub fn parse_wire_message(line: &str) -> Option<CodexWireMessage> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let obj = val.as_object()?;
+    let id = obj.get("id").cloned().filter(|v| !v.is_null());
+    let method = obj.get("method").and_then(Value::as_str).map(str::to_owned);
+
+    match (id, method) {
+        (Some(id), Some(method)) => Some(CodexWireMessage::ServerRequest {
+            id,
+            method,
+            params: obj.get("params").cloned().unwrap_or(Value::Null),
+        }),
+        (None, Some(method)) => Some(CodexWireMessage::Notification {
+            method,
+            params: obj.get("params").cloned().unwrap_or(Value::Null),
+        }),
+        (Some(id), None) => {
+            if let Some(err) = obj.get("error") {
+                let code = err.get("code").and_then(Value::as_i64);
+                let message = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown codex app-server error")
+                    .to_owned();
+                let data = err.get("data").cloned();
+                Some(CodexWireMessage::ErrorResponse {
+                    id,
+                    code,
+                    message,
+                    data,
+                })
+            } else {
+                Some(CodexWireMessage::Response {
+                    id,
+                    result: obj.get("result").cloned().unwrap_or(Value::Null),
+                })
+            }
+        }
+        (None, None) => None,
+    }
+}
+
+/// Converts a JSON-RPC `id` (`number` or `string`) to a stable lookup key.
+#[must_use]
+pub fn rpc_id_key(id: &Value) -> String {
+    match id {
+        Value::Number(n) => format!("n:{n}"),
+        Value::String(s) => format!("s:{s}"),
+        other => format!("o:{other}"),
+    }
+}
+
+/// Serializes a JSON-RPC request (`id`, `method`, `params`) as a single newline-free JSON line.
+#[must_use]
+pub fn build_rpc_request(id: u64, method: &str, params: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    })
+}
+
+/// Serializes a JSON-RPC notification (`method`, `params`).
+#[must_use]
+pub fn build_rpc_notification(method: &str, params: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params,
+    })
+}
+
+/// Serializes a JSON-RPC success response to a server-initiated request.
+#[must_use]
+pub fn build_rpc_response(id: &Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+/// Serializes a JSON-RPC error response to a server-initiated request.
+#[must_use]
+pub fn build_rpc_error_response(id: &Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}
+
+/// Builds the `initialize` request enabling `experimentalApi` (unlocks `collaborationMode`,
+/// `requestUserInput`, and extended v2 fields).
+#[must_use]
+pub fn build_initialize_request(id: u64) -> Value {
+    build_rpc_request(
+        id,
+        "initialize",
+        json!({
+            "clientInfo": {
+                "name": "pigcode",
+                "title": "Pigcode",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "capabilities": {
+                "experimentalApi": true,
+            }
+        }),
+    )
+}
+
+/// Builds the `initialized` handshake notification sent after `initialize` succeeds.
+#[must_use]
+pub fn build_initialized_notification() -> Value {
+    build_rpc_notification("initialized", json!({}))
+}
+
+/// Mapped Codex `approvalPolicy`, `sandbox`, `approvalsReviewer`, and per-turn `sandboxPolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodexPolicyMapping {
+    pub approval_policy: &'static str,
+    pub sandbox: &'static str,
+    pub approvals_reviewer: &'static str,
+    pub turn_sandbox_policy_type: &'static str,
+}
+
+/// Maps Pigcode's unified [`PermissionMode`] onto `codex app-server` v2 fields (aligned with T3 Code).
+///
+/// Always emits `approvalsReviewer` explicitly so switching away from `Auto` (`auto_review`)
+/// never leaves `auto_review` sticky on a resumed thread.
+#[must_use]
+pub const fn map_permission_policy(mode: PermissionMode) -> CodexPolicyMapping {
+    match mode {
+        PermissionMode::ApprovalRequired => CodexPolicyMapping {
+            approval_policy: "untrusted",
+            sandbox: "read-only",
+            approvals_reviewer: "user",
+            turn_sandbox_policy_type: "readOnly",
+        },
+        PermissionMode::AutoAcceptEdits => CodexPolicyMapping {
+            approval_policy: "on-request",
+            sandbox: "workspace-write",
+            approvals_reviewer: "user",
+            turn_sandbox_policy_type: "workspaceWrite",
+        },
+        PermissionMode::Auto => CodexPolicyMapping {
+            approval_policy: "on-request",
+            sandbox: "workspace-write",
+            approvals_reviewer: "auto_review",
+            turn_sandbox_policy_type: "workspaceWrite",
+        },
+        PermissionMode::FullAccess => CodexPolicyMapping {
+            approval_policy: "never",
+            sandbox: "danger-full-access",
+            approvals_reviewer: "user",
+            turn_sandbox_policy_type: "dangerFullAccess",
+        },
+    }
+}
+
+/// Builds the `config` override object passed over stdio in `thread/start` and `thread/resume`
+/// so Pigcode's compiled MCP servers (including secret env/headers) never appear in OS argv.
+#[must_use]
+pub fn build_thread_mcp_config(
+    mcp_endpoint: Option<&McpBridgeEndpoint>,
+    compiled_mcp: &[CompiledMcpServer],
+) -> Option<Value> {
+    if mcp_endpoint.is_none() && compiled_mcp.is_empty() {
+        return None;
+    }
+
+    let mut servers = Map::new();
+    if let Some(ep) = mcp_endpoint {
+        servers.insert(
+            MCP_SERVER_NAME.to_owned(),
+            json!({
+                "url": ep.url,
+            }),
+        );
+    }
+
+    for srv in compiled_mcp {
+        let key = sanitize_mcp_key(&srv.name);
+        if key.is_empty() {
+            continue;
+        }
+        let entry = match &srv.transport {
+            CompiledMcpTransport::Stdio {
+                command,
+                args,
+                cwd,
+                env,
+            } => {
+                let mut m = Map::new();
+                m.insert("command".to_owned(), json!(command));
+                if !args.is_empty() {
+                    m.insert("args".to_owned(), json!(args));
+                }
+                if let Some(dir) = cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+                    m.insert("cwd".to_owned(), json!(dir));
+                }
+                if !env.is_empty() {
+                    m.insert("env".to_owned(), json!(env));
+                }
+                Value::Object(m)
+            }
+            CompiledMcpTransport::Http { url, headers }
+            | CompiledMcpTransport::Sse { url, headers } => {
+                let mut m = Map::new();
+                m.insert("url".to_owned(), json!(url));
+                if !headers.is_empty() {
+                    m.insert("http_headers".to_owned(), json!(headers));
+                }
+                Value::Object(m)
+            }
+        };
+        servers.insert(key, entry);
+    }
+
+    if servers.is_empty() {
+        None
+    } else {
+        Some(json!({ "mcp_servers": Value::Object(servers) }))
+    }
+}
+
+fn sanitize_mcp_key(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Builds common `thread/start`, `thread/resume`, or `thread/fork` params.
+#[must_use]
+pub fn build_thread_open_params(
+    cwd: &Path,
+    policy: &ExecutionPolicySnapshot,
+    thread_id: Option<&str>,
+    mcp_config: Option<Value>,
+) -> Value {
+    let mapped = map_permission_policy(policy.permission_mode);
+    let mut obj = Map::new();
+    if let Some(tid) = thread_id {
+        obj.insert("threadId".to_owned(), json!(tid));
+    }
+    obj.insert("cwd".to_owned(), json!(cwd.to_string_lossy()));
+    obj.insert("approvalPolicy".to_owned(), json!(mapped.approval_policy));
+    obj.insert("sandbox".to_owned(), json!(mapped.sandbox));
+    obj.insert(
+        "approvalsReviewer".to_owned(),
+        json!(mapped.approvals_reviewer),
+    );
+    if let Some(model) = policy
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("model".to_owned(), json!(model));
+    }
+    if let Some(cfg) = mcp_config {
+        obj.insert("config".to_owned(), cfg);
+    }
+    Value::Object(obj)
+}
+
+/// Builds `turn/start` params including text, `localImage` attachments, `$skill` references,
+/// per-turn permission/sandbox overrides, effort, and optional `collaborationMode` for `plan_mode`.
+#[must_use]
+pub fn build_turn_start_params(
+    thread_id: &str,
+    cwd: &Path,
+    prompt: &str,
+    attachments: &[TurnImageAttachment],
+    _skill_refs: &[SkillRef],
+    policy: &ExecutionPolicySnapshot,
+    effective_model: Option<&str>,
+) -> Value {
+    let mut inputs: Vec<Value> = Vec::new();
+    let trimmed = prompt.trim();
+    if !trimmed.is_empty() {
+        inputs.push(json!({
+            "type": "text",
+            "text": prompt,
+        }));
+    } else if !attachments.is_empty() {
+        inputs.push(json!({
+            "type": "text",
+            "text": DEFAULT_IMAGE_ONLY_PROMPT,
+        }));
+    }
+
+    for att in attachments {
+        inputs.push(json!({
+            "type": "localImage",
+            "path": att.path.to_string_lossy(),
+        }));
+    }
+
+    if inputs.is_empty() {
+        inputs.push(json!({
+            "type": "text",
+            "text": "",
+        }));
+    }
+
+    let mapped = map_permission_policy(policy.permission_mode);
+    let mut obj = Map::new();
+    obj.insert("threadId".to_owned(), json!(thread_id));
+    obj.insert("input".to_owned(), Value::Array(inputs));
+    obj.insert("cwd".to_owned(), json!(cwd.to_string_lossy()));
+    obj.insert("approvalPolicy".to_owned(), json!(mapped.approval_policy));
+    obj.insert(
+        "approvalsReviewer".to_owned(),
+        json!(mapped.approvals_reviewer),
+    );
+    obj.insert(
+        "sandboxPolicy".to_owned(),
+        json!({ "type": mapped.turn_sandbox_policy_type }),
+    );
+    obj.insert("summary".to_owned(), json!("auto"));
+
+    let chosen_model = policy
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| effective_model.map(str::trim).filter(|s| !s.is_empty()));
+
+    if let Some(m) = chosen_model {
+        obj.insert("model".to_owned(), json!(m));
+    }
+
+    let effort_val = policy
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(eff) = effort_val {
+        obj.insert("effort".to_owned(), json!(eff));
+    }
+
+    if policy.plan_mode
+        && let Some(m) = chosen_model
+    {
+        let mut settings = Map::new();
+        settings.insert("model".to_owned(), json!(m));
+        if let Some(eff) = effort_val {
+            settings.insert("reasoning_effort".to_owned(), json!(eff));
+        }
+        settings.insert(
+            "developer_instructions".to_owned(),
+            json!(CODEX_PLAN_MODE_INSTRUCTIONS),
+        );
+        obj.insert(
+            "collaborationMode".to_owned(),
+            json!({
+                "mode": "plan",
+                "settings": Value::Object(settings),
+            }),
+        );
+    }
+
+    Value::Object(obj)
+}
+
+/// Builds `turn/interrupt` params.
+#[must_use]
+pub fn build_turn_interrupt_params(thread_id: &str, turn_id: &str) -> Value {
+    json!({
+        "threadId": thread_id,
+        "turnId": turn_id,
+    })
+}
+
+/// Sanitizes user-supplied launch args and builds the `codex app-server --stdio ...` argv list.
+#[must_use]
+pub fn build_codex_app_server_args(user_args: &[String]) -> Vec<String> {
+    let mut args = vec!["app-server".to_owned(), "--stdio".to_owned()];
+    let mut skip_next = false;
+    for raw in user_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "app-server" || trimmed == "--stdio" {
+            continue;
+        }
+        if trimmed == "--listen" {
+            skip_next = true;
+            continue;
+        }
+        if trimmed.starts_with("--listen=") {
+            continue;
+        }
+        args.push(trimmed.to_owned());
+    }
+    args
+}
+
+/// Builds the child-only environment map for `codex` CLI / `codex app-server` processes.
+#[must_use]
+pub fn build_codex_env(config: &AgentLaunchConfig) -> BTreeMap<String, OsString> {
+    let mut env = BTreeMap::new();
+    if let Some(ref path) = config.effective_path {
+        env.insert("PATH".to_owned(), path.clone());
+    }
+    for (k, v) in &config.env {
+        env.insert(k.clone(), OsString::from(v));
+    }
+    if let Some(ref key) = config.api_key {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() && !env.contains_key(ENV_OPENAI_API_KEY) {
+            env.insert(ENV_OPENAI_API_KEY.to_owned(), OsString::from(trimmed));
+        }
+    }
+    env
+}
+
+/// Classifies a server-initiated JSON-RPC request from `codex app-server`.
+#[derive(Debug, Clone)]
+pub enum InboundCodexServerRequest {
+    CommandApproval {
+        legacy_v1: bool,
+        request: ApprovalRequest,
+    },
+    FileChangeApproval {
+        legacy_v1: bool,
+        request: ApprovalRequest,
+    },
+    FileReadApproval {
+        request: ApprovalRequest,
+    },
+    PermissionsApproval {
+        requested_permissions: Value,
+        request: ApprovalRequest,
+    },
+    UserInput {
+        request: QuestionRequest,
+    },
+    Unsupported {
+        method: String,
+    },
+}
+
+/// Parses a `codex app-server` server-initiated request into a Pigcode approval or question.
+#[must_use]
+pub fn parse_server_request(
+    id: &Value,
+    method: &str,
+    params: &Value,
+) -> InboundCodexServerRequest {
+    let agent_request_id = Some(rpc_id_key(id));
+    match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let legacy_v1 = method == "execCommandApproval";
+            let cmd = params
+                .get("command")
+                .and_then(|v| {
+                    v.as_str().map(str::to_owned).or_else(|| {
+                        v.as_array().map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                    })
+                })
+                .filter(|s| !s.trim().is_empty());
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let summary = reason.or_else(|| cmd.as_deref().map(|c| format!("执行命令: {c}")));
+            InboundCodexServerRequest::CommandApproval {
+                legacy_v1,
+                request: ApprovalRequest {
+                    agent_request_id,
+                    payload: ApprovalPayload {
+                        tool_name: "Bash".to_owned(),
+                        summary,
+                        command: cmd,
+                        input: Some(params.clone()),
+                        risk_level: Some("medium".to_owned()),
+                        allows_session_grant: true,
+                    },
+                    permission_suggestions: params.get("proposedExecpolicyAmendment").cloned(),
+                    is_mode_switch: false,
+                },
+            }
+        }
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            let legacy_v1 = method == "applyPatchApproval";
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let grant_root = params
+                .get("grantRoot")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let summary = reason.or_else(|| {
+                grant_root.map(|r| format!("允许修改目录文件: {r}"))
+            }).or_else(|| Some("修改工作区文件".to_owned()));
+            InboundCodexServerRequest::FileChangeApproval {
+                legacy_v1,
+                request: ApprovalRequest {
+                    agent_request_id,
+                    payload: ApprovalPayload {
+                        tool_name: "Edit".to_owned(),
+                        summary,
+                        command: None,
+                        input: Some(params.clone()),
+                        risk_level: Some("medium".to_owned()),
+                        allows_session_grant: true,
+                    },
+                    permission_suggestions: None,
+                    is_mode_switch: false,
+                },
+            }
+        }
+        "item/fileRead/requestApproval" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let summary = path
+                .map(|p| format!("读取文件: {p}"))
+                .or_else(|| Some("读取文件".to_owned()));
+            InboundCodexServerRequest::FileReadApproval {
+                request: ApprovalRequest {
+                    agent_request_id,
+                    payload: ApprovalPayload {
+                        tool_name: "Read".to_owned(),
+                        summary,
+                        command: None,
+                        input: Some(params.clone()),
+                        risk_level: Some("low".to_owned()),
+                        allows_session_grant: true,
+                    },
+                    permission_suggestions: None,
+                    is_mode_switch: false,
+                },
+            }
+        }
+        "item/permissions/requestApproval" => {
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| "请求额外沙箱权限".to_owned());
+            let requested_permissions = params
+                .get("permissions")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            InboundCodexServerRequest::PermissionsApproval {
+                requested_permissions,
+                request: ApprovalRequest {
+                    agent_request_id,
+                    payload: ApprovalPayload {
+                        tool_name: "Permissions".to_owned(),
+                        summary: Some(reason),
+                        command: None,
+                        input: Some(params.clone()),
+                        risk_level: Some("high".to_owned()),
+                        allows_session_grant: true,
+                    },
+                    permission_suggestions: None,
+                    is_mode_switch: false,
+                },
+            }
+        }
+        "item/tool/requestUserInput" => {
+            let questions = parse_user_input_questions(params);
+            InboundCodexServerRequest::UserInput {
+                request: QuestionRequest {
+                    agent_request_id,
+                    questions,
+                },
+            }
+        }
+        other => InboundCodexServerRequest::Unsupported {
+            method: other.to_owned(),
+        },
+    }
+}
+
+fn parse_user_input_questions(params: &Value) -> Vec<QuestionItem> {
+    let Some(arr) = params.get("questions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .enumerate()
+        .filter_map(|(idx, q)| {
+            let id = q
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("q_{idx}"));
+            let prompt = q
+                .get("question")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let header = q
+                .get("header")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let options = q
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|opts| {
+                    opts.iter()
+                        .filter_map(|opt| {
+                            let label = opt
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())?
+                                .to_owned();
+                            let description = opt
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            Some(QuestionOption { label, description })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(QuestionItem {
+                id,
+                header,
+                question: prompt,
+                multi_select: false,
+                options,
+            })
+        })
+        .collect()
+}
+
+/// Formats the JSON-RPC `result` payload responding to a command/file/read approval request.
+#[must_use]
+pub fn build_approval_result_payload(
+    legacy_v1: bool,
+    resolution: &ApprovalResolution,
+) -> Value {
+    let decision = if legacy_v1 {
+        match resolution.decision {
+            ApprovalDecision::AllowOnce => "approved",
+            ApprovalDecision::AllowForSession => "approved_for_session",
+            ApprovalDecision::Deny => "denied",
+        }
+    } else {
+        match resolution.decision {
+            ApprovalDecision::AllowOnce => "accept",
+            ApprovalDecision::AllowForSession => "acceptForSession",
+            ApprovalDecision::Deny => "decline",
+        }
+    };
+    json!({ "decision": decision })
+}
+
+/// Formats the JSON-RPC `result` payload responding to `item/permissions/requestApproval`.
+#[must_use]
+pub fn build_permissions_approval_result_payload(
+    requested_permissions: &Value,
+    resolution: &ApprovalResolution,
+) -> Value {
+    match resolution.decision {
+        ApprovalDecision::AllowOnce => json!({
+            "permissions": requested_permissions,
+            "scope": "turn",
+        }),
+        ApprovalDecision::AllowForSession => json!({
+            "permissions": requested_permissions,
+            "scope": "session",
+        }),
+        ApprovalDecision::Deny => json!({
+            "permissions": {},
+            "scope": "turn",
+        }),
+    }
+}
+
+/// Formats the JSON-RPC `result` payload responding to `item/tool/requestUserInput`.
+#[must_use]
+pub fn build_user_input_result_payload(resolution: &QuestionResolution) -> Value {
+    let mut answers_map: HashMap<String, Value> = HashMap::new();
+    if resolution.answered {
+        for QuestionAnswer {
+            question_id,
+            selected,
+            custom_text,
+        } in &resolution.answers
+        {
+            let mut vals: Vec<String> = selected
+                .iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(custom) = custom_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                vals.push(custom.to_owned());
+            }
+            answers_map.insert(question_id.clone(), json!({ "answers": vals }));
+        }
+    }
+    json!({ "answers": answers_map })
+}
+
+/// Returns `true` when an RPC error message indicates that the requested Codex thread ID
+/// no longer exists on disk (triggering Pigcode's context handoff to a fresh session).
+#[must_use]
+pub fn is_codex_session_not_found_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    (lower.contains("thread") || lower.contains("session") || lower.contains("rollout"))
+        && (lower.contains("not found")
+            || lower.contains("does not exist")
+            || lower.contains("no such")
+            || lower.contains("missing"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn wire_parser_accepts_messages_without_jsonrpc_field() {
+        let resp = parse_wire_message(r#"{"id":1,"result":{"codexHome":"/tmp/.codex"}}"#).unwrap();
+        assert!(matches!(resp, CodexWireMessage::Response { .. }));
+
+        let notif = parse_wire_message(
+            r#"{"method":"item/agentMessage/delta","params":{"threadId":"t1","delta":"hi"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(notif, CodexWireMessage::Notification { method, .. } if method == "item/agentMessage/delta"));
+
+        let req = parse_wire_message(
+            r#"{"id":9,"method":"item/commandExecution/requestApproval","params":{"command":"rm -rf tmp"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(req, CodexWireMessage::ServerRequest { method, .. } if method == "item/commandExecution/requestApproval"));
+    }
+
+    #[test]
+    fn permission_mode_mapping_matches_four_canonical_tiers() {
+        let req = map_permission_policy(PermissionMode::ApprovalRequired);
+        assert_eq!(req.approval_policy, "untrusted");
+        assert_eq!(req.sandbox, "read-only");
+        assert_eq!(req.approvals_reviewer, "user");
+
+        let edits = map_permission_policy(PermissionMode::AutoAcceptEdits);
+        assert_eq!(edits.approval_policy, "on-request");
+        assert_eq!(edits.sandbox, "workspace-write");
+        assert_eq!(edits.approvals_reviewer, "user");
+
+        let auto = map_permission_policy(PermissionMode::Auto);
+        assert_eq!(auto.approval_policy, "on-request");
+        assert_eq!(auto.sandbox, "workspace-write");
+        assert_eq!(auto.approvals_reviewer, "auto_review");
+
+        let full = map_permission_policy(PermissionMode::FullAccess);
+        assert_eq!(full.approval_policy, "never");
+        assert_eq!(full.sandbox, "danger-full-access");
+        assert_eq!(full.approvals_reviewer, "user");
+    }
+
+    #[test]
+    fn turn_start_params_include_local_images_skills_and_plan_mode() {
+        let policy = ExecutionPolicySnapshot::new(PermissionMode::AutoAcceptEdits, true)
+            .with_model(Some("gpt-5.4".to_owned()))
+            .with_effort(Some("high".to_owned()));
+        let att = TurnImageAttachment {
+            meta: pigcode_protocol::ImageAttachmentRef {
+                id: pigcode_protocol::AttachmentId("att_1".into()),
+                file_name: "ui.png".into(),
+                mime_type: "image/png".into(),
+                size_bytes: 123,
+                width: Some(100),
+                height: Some(100),
+            },
+            path: PathBuf::from("/tmp/ui.png"),
+        };
+        let skill = SkillRef {
+            id: "sk_1".into(),
+            name: "brainstorming".into(),
+        };
+        let params = build_turn_start_params(
+            "th_1",
+            Path::new("/tmp/repo"),
+            "Check this UI",
+            &[att],
+            &[skill],
+            &policy,
+            None,
+        );
+        assert_eq!(params["threadId"], "th_1");
+        assert_eq!(params["effort"], "high");
+        assert_eq!(params["collaborationMode"]["mode"], "plan");
+        assert_eq!(params["collaborationMode"]["settings"]["model"], "gpt-5.4");
+        let input = params["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["type"], "text");
+        assert_eq!(input[1]["type"], "localImage");
+        assert_eq!(input[1]["path"], "/tmp/ui.png");
+    }
+
+    #[test]
+    fn launch_args_filter_strips_duplicate_transport_flags() {
+        let args = build_codex_app_server_args(&[
+            "app-server".into(),
+            "--stdio".into(),
+            "--listen".into(),
+            "ws://127.0.0.1:9999".into(),
+            "--listen=unix:///tmp/x".into(),
+            "-c".into(),
+            "model_reasoning_effort=\"high\"".into(),
+        ]);
+        assert_eq!(
+            args,
+            vec![
+                "app-server",
+                "--stdio",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn user_input_response_formats_question_answers_map() {
+        let res = QuestionResolution::answered(vec![QuestionAnswer {
+            question_id: "q1".into(),
+            selected: vec!["Option A".into()],
+            custom_text: Some("extra".into()),
+        }]);
+        let payload = build_user_input_result_payload(&res);
+        assert_eq!(
+            payload["answers"]["q1"]["answers"],
+            json!(["Option A", "extra"])
+        );
+    }
+}

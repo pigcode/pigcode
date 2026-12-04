@@ -6,6 +6,7 @@ pub mod acp;
 pub mod adapter;
 pub mod approval;
 pub mod claude;
+pub mod codex;
 pub mod handoff;
 pub mod mcp_bridge;
 pub mod process_tree;

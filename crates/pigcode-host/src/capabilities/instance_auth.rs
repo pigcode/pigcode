@@ -2412,6 +2412,9 @@ pub fn detect_instance_provider(
     if agent_id == "claude" || matches!(instance_id, "claude" | "claude-default" | "claude-acp") {
         return InstanceProviderKind::Claude;
     }
+    if agent_id == "codex" || matches!(instance_id, "codex" | "codex-default" | "codex-acp") {
+        return InstanceProviderKind::Codex;
+    }
 
     let normalized_preset = preset_id
         .map(str::trim)

@@ -26,6 +26,7 @@ use tracing::{debug, warn};
 
 use crate::agents::acp::{builtin_acp_presets, find_acp_preset};
 use crate::agents::claude::CLAUDE_ADAPTER_ID;
+use crate::agents::codex::CODEX_ADAPTER_ID;
 use crate::agents::{AgentLaunchConfig, ProcessTreeRegistry, RunScheduler};
 use crate::capabilities::instance_auth::find_executable_in_path;
 use crate::capabilities::{
@@ -35,8 +36,9 @@ use crate::capabilities::{
 use crate::crypto::AgentSecretStore;
 use crate::rpc::desktop::management::{
     KEY_AGENT_INSTANCES, KEY_DISMISSED_PRESETS, StoredAgentInstanceConfig, extract_preset_id,
-    filter_default_model_placeholder, is_builtin_default_claude_id, is_legacy_bare_acp_placeholder,
-    normalize_legacy_preset_display_name, registry_matches_preset, stored_record_from_preset,
+    filter_default_model_placeholder, is_builtin_default_claude_id, is_builtin_default_codex_id,
+    is_legacy_bare_acp_placeholder, normalize_legacy_preset_display_name, registry_matches_preset,
+    stored_record_from_preset,
 };
 use crate::settings::SettingsStore;
 use crate::transport::{AuthenticatedPeer, BoxFuture, PeerMessageSender, ReadySessionHandler};
@@ -136,8 +138,9 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
         }
     };
 
-    let mut instances = Vec::with_capacity(stored.len().saturating_add(1));
+    let mut instances = Vec::with_capacity(stored.len().saturating_add(2));
     let mut has_default_claude = false;
+    let mut has_default_codex = false;
     let mut covered_preset_ids: HashSet<String> = HashSet::new();
     let mut covered_registry_ids: HashSet<String> = HashSet::new();
 
@@ -148,6 +151,9 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
         }
         if is_builtin_default_claude_id(&entry.instance_id) && entry.agent_id == CLAUDE_ADAPTER_ID {
             has_default_claude = true;
+        }
+        if is_builtin_default_codex_id(&entry.instance_id) && entry.agent_id == CODEX_ADAPTER_ID {
+            has_default_codex = true;
         }
         // Only suppress auto-discovery of `preset.id` when the default preset slot itself is
         // stored; extra multi-instances (e.g. `opencode-work`) MUST coexist side-by-side!
@@ -251,15 +257,21 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
         });
     }
 
-    // Synthesize the built-in default `claude` slot when absent from `agents.instances` so Mobile
-    // always receives a canonical `claude` entry instead of falling back to bare `registry.list()`.
-    if !has_default_claude {
+    // Synthesize built-in default `codex` and `claude` slots when absent from `agents.instances`
+    // so Mobile always receives canonical native entries instead of falling back to bare registry.
+    for (present, adapter_id) in [
+        (has_default_codex, CODEX_ADAPTER_ID),
+        (has_default_claude, CLAUDE_ADAPTER_ID),
+    ] {
+        if present {
+            continue;
+        }
         let empty_env = BTreeMap::new();
         let empty_extra = Value::Object(Map::new());
         let resolved_auth = auth_mgr
             .resolve_instance_launch(&InstanceLaunchAuthInput {
-                agent_id: CLAUDE_ADAPTER_ID,
-                instance_id: CLAUDE_ADAPTER_ID,
+                agent_id: adapter_id,
+                instance_id: adapter_id,
                 binary_path: None,
                 launch_args: &[],
                 config_dir: None,
@@ -275,14 +287,14 @@ pub fn load_mobile_agent_instances(sync: &InstanceSyncConfig) -> Vec<AgentInstan
         instances.insert(
             0,
             AgentInstanceConfig {
-                id: CLAUDE_ADAPTER_ID.to_owned(),
-                agent_id: CLAUDE_ADAPTER_ID.to_owned(),
+                id: adapter_id.to_owned(),
+                agent_id: adapter_id.to_owned(),
                 display_name: None,
                 default_model_id: None,
                 accent_color: None,
                 preset_id: None,
                 launch_config: AgentLaunchConfig {
-                    instance_id: Some(CLAUDE_ADAPTER_ID.to_owned()),
+                    instance_id: Some(adapter_id.to_owned()),
                     binary_path: None,
                     launch_args: Vec::new(),
                     env: resolved_auth

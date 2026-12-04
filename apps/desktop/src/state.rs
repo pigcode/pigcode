@@ -1293,17 +1293,17 @@ impl MultiInstanceProvider {
     pub const fn agent_id(self) -> &'static str {
         match self {
             Self::Claude => "claude",
-            Self::Antigravity | Self::OpenCode | Self::Codex => "acp",
+            Self::Codex => "codex",
+            Self::Antigravity | Self::OpenCode => "acp",
         }
     }
 
     #[must_use]
     pub const fn preset_id(self) -> Option<&'static str> {
         match self {
-            Self::Claude => None,
+            Self::Claude | Self::Codex => None,
             Self::Antigravity => Some("antigravity-acp"),
             Self::OpenCode => Some("opencode-acp"),
-            Self::Codex => Some("codex-acp"),
         }
     }
 
@@ -1355,7 +1355,7 @@ impl MultiInstanceProvider {
             Self::Claude => "留空使用默认 claude",
             Self::Antigravity => "留空使用默认 agy",
             Self::OpenCode => "留空使用默认 opencode",
-            Self::Codex => "留空使用默认 codex-acp",
+            Self::Codex => "留空使用默认 codex",
         }
     }
 

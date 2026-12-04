@@ -41,6 +41,11 @@ use crate::agents::acp::{
 use crate::agents::claude::CLAUDE_ADAPTER_ID;
 use crate::agents::claude::detect::detect_claude;
 use crate::agents::claude::models::probe_claude_initialize;
+use crate::agents::codex::CODEX_ADAPTER_ID;
+use crate::agents::codex::detect::{
+    CodexProbeCache, DEFAULT_CODEX_DETECT_TIMEOUT, DEFAULT_CODEX_PROBE_TIMEOUT, detect_codex,
+    probe_codex_app_server,
+};
 use crate::agents::{AgentAdapter, AgentDetection, AgentLaunchConfig, build_instance_option};
 use crate::capabilities::instance_auth::find_executable_in_path;
 use crate::capabilities::{
@@ -1155,8 +1160,8 @@ pub(crate) async fn delete_agent_instance_inner(
         return Ok((false, false));
     }
 
-    if let Some(acp_adapter) = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID) {
-        acp_adapter.invalidate_model_cache(None);
+    for adapter in inner.deps.scheduler.registry().list() {
+        adapter.invalidate_model_cache(None);
     }
 
     inner.emit_host_event(HostEvent::CapabilitiesChanged {
@@ -1200,28 +1205,8 @@ pub(crate) async fn agent_auth_start(
             instances[pos].clone()
         } else if let Some(preset) = find_acp_preset(&instance_id).filter(|p| p.id == instance_id) {
             stored_record_from_preset(&preset)
-        } else if is_builtin_default_claude_id(&instance_id) {
-            StoredAgentInstanceConfig {
-                instance_id: instance_id.clone(),
-                agent_id: CLAUDE_ADAPTER_ID.to_owned(),
-                display_name: None,
-                enabled: true,
-                accent_color: None,
-                binary_path: None,
-                config_dir: None,
-                shadow_home: None,
-                gcp_project: None,
-                gcp_location: None,
-                launch_args: Vec::new(),
-                env: BTreeMap::new(),
-                default_model_id: None,
-                custom_models: Vec::new(),
-                hidden_models: Vec::new(),
-                secret_slot_id: None,
-                secret_env_slot_id: None,
-                secret_env_keys: Vec::new(),
-                extra: Value::Object(Map::new()),
-            }
+        } else if let Some(native_adapter) = builtin_default_native_adapter_id(&instance_id) {
+            default_native_stored_record(&instance_id, native_adapter)
         } else {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
@@ -1318,8 +1303,8 @@ pub(crate) async fn agent_auth_start(
             target,
             Some(Arc::new(move |inst_id| {
                 inner_cb.deps.agent_usage.invalidate_instance(inst_id);
-                if let Some(acp_adapter) = inner_cb.deps.scheduler.registry().get(ACP_ADAPTER_ID) {
-                    acp_adapter.invalidate_model_cache(None);
+                for adapter in inner_cb.deps.scheduler.registry().list() {
+                    adapter.invalidate_model_cache(None);
                 }
                 inner_cb.emit_host_event(HostEvent::CapabilitiesChanged {
                     kind: CapabilityChangeKind::Agents,
@@ -1407,27 +1392,8 @@ pub(crate) async fn agent_auth_logout(inner: &DesktopRpcInner, params: Option<Va
                     .map(|p| stored_record_from_preset(&p))
             })
             .or_else(|| {
-                is_builtin_default_claude_id(&instance_id).then(|| StoredAgentInstanceConfig {
-                    instance_id: instance_id.clone(),
-                    agent_id: CLAUDE_ADAPTER_ID.to_owned(),
-                    display_name: None,
-                    enabled: true,
-                    accent_color: None,
-                    binary_path: None,
-                    config_dir: None,
-                    shadow_home: None,
-                    gcp_project: None,
-                    gcp_location: None,
-                    launch_args: Vec::new(),
-                    env: BTreeMap::new(),
-                    default_model_id: None,
-                    custom_models: Vec::new(),
-                    hidden_models: Vec::new(),
-                    secret_slot_id: None,
-                    secret_env_slot_id: None,
-                    secret_env_keys: Vec::new(),
-                    extra: Value::Object(Map::new()),
-                })
+                builtin_default_native_adapter_id(&instance_id)
+                    .map(|aid| default_native_stored_record(&instance_id, aid))
             })
             .ok_or_else(|| {
                 RpcError::new(
@@ -1458,8 +1424,8 @@ pub(crate) async fn agent_auth_logout(inner: &DesktopRpcInner, params: Option<Va
         .map_err(super::capabilities::map_instance_auth_error)?;
 
     inner.deps.agent_usage.invalidate_instance(&instance_id);
-    if let Some(acp_adapter) = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID) {
-        acp_adapter.invalidate_model_cache(None);
+    for adapter in inner.deps.scheduler.registry().list() {
+        adapter.invalidate_model_cache(None);
     }
     inner.emit_host_event(HostEvent::CapabilitiesChanged {
         kind: CapabilityChangeKind::Agents,
@@ -1758,27 +1724,8 @@ fn build_usage_probe_target(
                 .map(|p| stored_record_from_preset(&p))
         })
         .or_else(|| {
-            is_builtin_default_claude_id(&opt.id).then(|| StoredAgentInstanceConfig {
-                instance_id: opt.id.clone(),
-                agent_id: CLAUDE_ADAPTER_ID.to_owned(),
-                display_name: None,
-                enabled: true,
-                accent_color: None,
-                binary_path: None,
-                config_dir: None,
-                shadow_home: None,
-                gcp_project: None,
-                gcp_location: None,
-                launch_args: Vec::new(),
-                env: BTreeMap::new(),
-                default_model_id: None,
-                custom_models: Vec::new(),
-                hidden_models: Vec::new(),
-                secret_slot_id: None,
-                secret_env_slot_id: None,
-                secret_env_keys: Vec::new(),
-                extra: Value::Object(Map::new()),
-            })
+            builtin_default_native_adapter_id(&opt.id)
+                .map(|aid| default_native_stored_record(&opt.id, aid))
         });
 
     let resolved_binary = opt
@@ -2318,15 +2265,20 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
             .or_else(|| {
                 requested_instance_id
                     .as_deref()
-                    .filter(|id| is_builtin_default_claude_id(id))
-                    .map(|_| CLAUDE_ADAPTER_ID.to_owned())
+                    .and_then(builtin_default_native_adapter_id)
+                    .map(ToOwned::to_owned)
             })
             .unwrap_or_else(|| ACP_ADAPTER_ID.to_owned());
 
-        if target_agent != ACP_ADAPTER_ID && target_agent != CLAUDE_ADAPTER_ID {
+        if target_agent != ACP_ADAPTER_ID
+            && target_agent != CLAUDE_ADAPTER_ID
+            && target_agent != CODEX_ADAPTER_ID
+        {
             return Err(RpcError::new(
                 ErrorCode::InvalidParams,
-                format!("agent.probe supports Claude and ACP agents only (got `{target_agent}`)"),
+                format!(
+                    "agent.probe supports Claude, Codex, and ACP agents only (got `{target_agent}`)"
+                ),
             ));
         }
 
@@ -2505,11 +2457,14 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
         (target_agent, cfg)
     } else if let Some(ref inst_id) = requested_instance_id {
         let resolved = resolve_agent_instance(inner, inst_id)?;
-        if resolved.agent_id != ACP_ADAPTER_ID && resolved.agent_id != CLAUDE_ADAPTER_ID {
+        if resolved.agent_id != ACP_ADAPTER_ID
+            && resolved.agent_id != CLAUDE_ADAPTER_ID
+            && resolved.agent_id != CODEX_ADAPTER_ID
+        {
             return Err(RpcError::new(
                 ErrorCode::InvalidParams,
                 format!(
-                    "agent.probe supports Claude and ACP instances only (`{inst_id}` uses adapter `{}`)",
+                    "agent.probe supports Claude, Codex, and ACP instances only (`{inst_id}` uses adapter `{}`)",
                     resolved.agent_id
                 ),
             ));
@@ -2524,6 +2479,28 @@ pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) 
 
     let probe = if target_agent_id == CLAUDE_ADAPTER_ID {
         probe_claude_instance(inner, &launch_cfg).await
+    } else if target_agent_id == CODEX_ADAPTER_ID {
+        let codex_adapter = inner.deps.scheduler.registry().get(CODEX_ADAPTER_ID);
+        if !is_draft_probe && let Some(ref adapter) = codex_adapter {
+            adapter.invalidate_model_cache(Some(&launch_cfg));
+        }
+        let res = probe_codex_instance(&launch_cfg).await;
+        if !is_draft_probe && res.ok && requested_instance_id.is_some() {
+            if let Some(ref adapter) = codex_adapter
+                && let Err(err) = adapter.list_models(&launch_cfg).await
+            {
+                warn!(
+                    instance_id = ?requested_instance_id,
+                    error = %err,
+                    "Codex model discovery refresh after agent.probe failed"
+                );
+            }
+            inner.emit_host_event(HostEvent::CapabilitiesChanged {
+                kind: CapabilityChangeKind::Agents,
+                project_id: None,
+            });
+        }
+        res
     } else {
         let acp_adapter = inner.deps.scheduler.registry().get(ACP_ADAPTER_ID);
         if !is_draft_probe && let Some(ref adapter) = acp_adapter {
@@ -2612,6 +2589,84 @@ async fn probe_claude_instance(
             latency_ms,
             protocol_version: None,
             agent_name: Some("Claude Code".to_owned()),
+            agent_version: det.version,
+            capabilities: AcpProbeCapabilities::default(),
+            auth_methods: Vec::new(),
+            error: Some(err.to_string()),
+            stderr_tail: None,
+            probed_at_ms: Utc::now().timestamp_millis(),
+        },
+    }
+}
+
+async fn probe_codex_instance(launch_cfg: &AgentLaunchConfig) -> AcpProbeResult {
+    let started = Instant::now();
+    let cache = CodexProbeCache::new();
+    let det = detect_codex(
+        launch_cfg,
+        &cache,
+        DEFAULT_CODEX_DETECT_TIMEOUT,
+        DEFAULT_CODEX_PROBE_TIMEOUT,
+    )
+    .await;
+    if !det.available {
+        return AcpProbeResult {
+            ok: false,
+            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            protocol_version: None,
+            agent_name: Some("Codex".to_owned()),
+            agent_version: det.version,
+            capabilities: AcpProbeCapabilities::default(),
+            auth_methods: Vec::new(),
+            error: det
+                .reason
+                .or_else(|| Some("Codex CLI unavailable".to_owned())),
+            stderr_tail: None,
+            probed_at_ms: Utc::now().timestamp_millis(),
+        };
+    }
+
+    let Some(binary) = det.binary_path.as_deref() else {
+        return AcpProbeResult {
+            ok: false,
+            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            protocol_version: None,
+            agent_name: Some("Codex".to_owned()),
+            agent_version: det.version,
+            capabilities: AcpProbeCapabilities::default(),
+            auth_methods: Vec::new(),
+            error: Some("Codex binary path unresolved".to_owned()),
+            stderr_tail: None,
+            probed_at_ms: Utc::now().timestamp_millis(),
+        };
+    };
+
+    let probe_res = probe_codex_app_server(binary, launch_cfg, DEFAULT_CODEX_PROBE_TIMEOUT).await;
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match probe_res {
+        Ok(_) => AcpProbeResult {
+            ok: true,
+            latency_ms,
+            protocol_version: Some("codex-app-server-v2".to_owned()),
+            agent_name: Some("Codex".to_owned()),
+            agent_version: det.version,
+            capabilities: AcpProbeCapabilities {
+                load_session: true,
+                resume_session: true,
+                mcp_http: true,
+                mcp_sse: true,
+                image_prompt: true,
+            },
+            auth_methods: Vec::new(),
+            error: None,
+            stderr_tail: None,
+            probed_at_ms: Utc::now().timestamp_millis(),
+        },
+        Err(err) => AcpProbeResult {
+            ok: false,
+            latency_ms,
+            protocol_version: None,
+            agent_name: Some("Codex".to_owned()),
             agent_version: det.version,
             capabilities: AcpProbeCapabilities::default(),
             auth_methods: Vec::new(),
@@ -2805,6 +2860,7 @@ pub(crate) async fn collect_agent_instances(
     let registry = inner.deps.scheduler.registry();
     let mut configured_agents: HashSet<String> = HashSet::new();
     let mut has_default_claude = false;
+    let mut has_default_codex = false;
     let mut covered_preset_ids: HashSet<String> = HashSet::new();
     let mut covered_registry_ids: HashSet<String> = HashSet::new();
     let mut results = Vec::new();
@@ -2819,6 +2875,9 @@ pub(crate) async fn collect_agent_instances(
         configured_agents.insert(entry.agent_id.clone());
         if is_builtin_default_claude_id(&entry.instance_id) && entry.agent_id == CLAUDE_ADAPTER_ID {
             has_default_claude = true;
+        }
+        if is_builtin_default_codex_id(&entry.instance_id) && entry.agent_id == CODEX_ADAPTER_ID {
+            has_default_codex = true;
         }
         // Only suppress auto-discovery of `preset.id` when the default preset slot itself
         // (`entry.instance_id == preset.id`) is stored; extra multi-instances (e.g.
@@ -2875,8 +2934,15 @@ pub(crate) async fn collect_agent_instances(
         if adapter.id() == ACP_ADAPTER_ID {
             continue;
         }
-        if adapter.id() == CLAUDE_ADAPTER_ID {
-            if has_default_claude {
+        if adapter.id() == CLAUDE_ADAPTER_ID || adapter.id() == CODEX_ADAPTER_ID {
+            let native_id: &'static str = if adapter.id() == CLAUDE_ADAPTER_ID {
+                CLAUDE_ADAPTER_ID
+            } else {
+                CODEX_ADAPTER_ID
+            };
+            if (native_id == CLAUDE_ADAPTER_ID && has_default_claude)
+                || (native_id == CODEX_ADAPTER_ID && has_default_codex)
+            {
                 continue;
             }
             let empty_env = BTreeMap::new();
@@ -2885,8 +2951,8 @@ pub(crate) async fn collect_agent_instances(
                 .deps
                 .instance_auth
                 .resolve_instance_launch(&InstanceLaunchAuthInput {
-                    agent_id: CLAUDE_ADAPTER_ID,
-                    instance_id: CLAUDE_ADAPTER_ID,
+                    agent_id: native_id,
+                    instance_id: native_id,
                     binary_path: None,
                     launch_args: &[],
                     config_dir: None,
@@ -2899,7 +2965,7 @@ pub(crate) async fn collect_agent_instances(
                     extra: &empty_extra,
                 })
                 .ok();
-            let mut launch_cfg = default_launch_config(inner, CLAUDE_ADAPTER_ID);
+            let mut launch_cfg = default_launch_config(inner, native_id);
             if let Some(ref auth) = resolved_auth {
                 launch_cfg.env = auth.env.clone();
                 launch_cfg.env_remove = auth.env_remove.clone();
@@ -2908,7 +2974,7 @@ pub(crate) async fn collect_agent_instances(
             pending_probes.push(Box::pin(async move {
                 let (mut option, detection) = probe_adapter_option_with_detection(
                     adapter.as_ref(),
-                    CLAUDE_ADAPTER_ID.to_owned(),
+                    native_id.to_owned(),
                     None,
                     None,
                     &launch_cfg,
@@ -3281,7 +3347,7 @@ pub(crate) fn resolve_agent_instance(
 
     if registry.contains(trimmed) {
         let mut launch_config = default_launch_config(inner, trimmed);
-        if trimmed == CLAUDE_ADAPTER_ID {
+        if trimmed == CLAUDE_ADAPTER_ID || trimmed == CODEX_ADAPTER_ID {
             let empty_env = BTreeMap::new();
             let empty_extra = Value::Object(Map::new());
             if let Ok(resolved) =
@@ -3289,8 +3355,8 @@ pub(crate) fn resolve_agent_instance(
                     .deps
                     .instance_auth
                     .resolve_instance_launch(&InstanceLaunchAuthInput {
-                        agent_id: CLAUDE_ADAPTER_ID,
-                        instance_id: CLAUDE_ADAPTER_ID,
+                        agent_id: trimmed,
+                        instance_id: trimmed,
                         binary_path: None,
                         launch_args: &[],
                         config_dir: None,
@@ -3523,6 +3589,8 @@ fn enrich_option_from_stored(
         option.customized = true;
     } else if (is_builtin_default_claude_id(&stored.instance_id)
         && stored.agent_id == CLAUDE_ADAPTER_ID)
+        || (is_builtin_default_codex_id(&stored.instance_id)
+            && stored.agent_id == CODEX_ADAPTER_ID)
         || is_builtin_default_acp_preset_id(&stored.instance_id)
     {
         option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
@@ -3815,18 +3883,57 @@ pub(crate) fn is_builtin_default_claude_id(id: &str) -> bool {
     matches!(id, "claude" | "claude-default")
 }
 
-/// Canonical built-in ACP preset IDs promoted to permanent `BuiltinDefault` slots (RFC 07 §4.1).
-/// `claude-acp` is intentionally excluded so it does not duplicate native `claude`.
-pub(crate) fn is_builtin_default_acp_preset_id(id: &str) -> bool {
-    matches!(
-        id,
-        "codex-acp" | "opencode-acp" | "antigravity-acp" | "kiro-acp" | "goose-acp"
-    )
+pub(crate) fn is_builtin_default_codex_id(id: &str) -> bool {
+    matches!(id, "codex" | "codex-default")
 }
 
-/// True for any permanent `BuiltinDefault` Agent slot (native `claude` or canonical ACP presets).
+fn builtin_default_native_adapter_id(id: &str) -> Option<&'static str> {
+    if is_builtin_default_claude_id(id) {
+        Some(CLAUDE_ADAPTER_ID)
+    } else if is_builtin_default_codex_id(id) {
+        Some(CODEX_ADAPTER_ID)
+    } else {
+        None
+    }
+}
+
+fn default_native_stored_record(instance_id: &str, agent_id: &str) -> StoredAgentInstanceConfig {
+    StoredAgentInstanceConfig {
+        instance_id: instance_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+        display_name: None,
+        enabled: true,
+        accent_color: None,
+        binary_path: None,
+        config_dir: None,
+        shadow_home: None,
+        gcp_project: None,
+        gcp_location: None,
+        launch_args: Vec::new(),
+        env: BTreeMap::new(),
+        default_model_id: None,
+        custom_models: Vec::new(),
+        hidden_models: Vec::new(),
+        secret_slot_id: None,
+        secret_env_slot_id: None,
+        secret_env_keys: Vec::new(),
+        extra: Value::Object(Map::new()),
+    }
+}
+
+/// Canonical built-in ACP preset IDs promoted to permanent `BuiltinDefault` slots (RFC 07 §4.1).
+/// Both `claude-acp` and `codex-acp` are intentionally excluded so they do not duplicate
+/// native `claude` (`ClaudeAdapter`) and native `codex` (`CodexAdapter` over `codex app-server`).
+pub(crate) fn is_builtin_default_acp_preset_id(id: &str) -> bool {
+    matches!(id, "opencode-acp" | "antigravity-acp" | "kiro-acp" | "goose-acp")
+}
+
+/// True for any permanent `BuiltinDefault` Agent slot (native `claude`, native `codex`,
+/// or canonical ACP presets).
 pub(crate) fn is_builtin_default_slot_id(id: &str) -> bool {
-    is_builtin_default_claude_id(id) || is_builtin_default_acp_preset_id(id)
+    is_builtin_default_claude_id(id)
+        || is_builtin_default_codex_id(id)
+        || is_builtin_default_acp_preset_id(id)
 }
 
 fn has_acp_launch_spec(entry: &StoredAgentInstanceConfig) -> bool {

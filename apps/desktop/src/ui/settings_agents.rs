@@ -2731,7 +2731,9 @@ fn build_agent_launch_section(
                 "可执行路径"
             },
             if is_acp {
-                "ACP 可执行文件名或绝对路径（如 opencode、agy、codex-acp）"
+                "ACP 可执行文件名或绝对路径（如 opencode、agy）"
+            } else if agent.agent_id == "codex" {
+                "留空将自动从系统 PATH 解析 codex 可执行文件"
             } else {
                 "留空将自动从系统 PATH 解析 claude 可执行文件"
             },
@@ -2742,6 +2744,8 @@ fn build_agent_launch_section(
                 "可执行路径",
                 if is_acp {
                     "例如 opencode 或 /usr/local/bin/my-agent"
+                } else if agent.agent_id == "codex" {
+                    "默认：codex"
                 } else {
                     "默认：claude"
                 },

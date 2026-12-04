@@ -1,0 +1,909 @@
+//! Stateful normalizer mapping `codex app-server` v2 server notifications onto Pigcode's
+//! canonical [`AgentEvent`] stream and [`TurnUsageStats`].
+
+use std::collections::{HashMap, HashSet};
+
+use pigcode_protocol::{
+    AgentUsageWindow, AgentUsageWindowKind, DeltaKind, NoticeLevel, PlanStep, PlanStepStatus,
+};
+use serde_json::{Value, json};
+
+use crate::agents::adapter::{AgentEvent, TurnUsageStats};
+use crate::storage::infer_model_context_window;
+
+/// Terminal turn state observed when `turn/completed` arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexTurnStatus {
+    Completed,
+    Interrupted,
+    Failed(String),
+}
+
+/// Stateful per-turn event normalizer for `codex app-server` notifications.
+#[derive(Debug, Default)]
+pub struct CodexTurnNormalizer {
+    active_thread_id: String,
+    active_turn_id: Option<String>,
+    model_id: Option<String>,
+    /// Tracks item IDs that already emitted streaming text deltas.
+    streamed_text_items: HashSet<String>,
+    /// Accumulated assistant text per item for fallback final_text reporting.
+    assistant_text_by_item: HashMap<String, String>,
+    /// Last completed assistant text (used if `MessageAssistant` wasn't emitted).
+    last_assistant_text: Option<String>,
+    /// Tracks whether at least one `MessageAssistant` event was emitted during the turn.
+    emitted_assistant_message: bool,
+    /// Tracks item IDs that already emitted streaming reasoning deltas.
+    streamed_reasoning_items: HashSet<String>,
+    /// Tracks active tool names by `item_id` so `item/completed` uses matching names.
+    tool_names: HashMap<String, String>,
+    /// Tracks collab subagent thread IDs spawned by the active turn so child lifecycle
+    /// notifications don't prematurely complete or pollute the parent turn.
+    child_thread_ids: HashSet<String>,
+    /// Latest token & context usage snapshot received from `thread/tokenUsage/updated`.
+    usage: TurnUsageStats,
+    /// Terminal turn status once `turn/completed` is observed for the active thread.
+    terminal_status: Option<CodexTurnStatus>,
+}
+
+impl CodexTurnNormalizer {
+    #[must_use]
+    pub fn new(active_thread_id: String, model_id: Option<String>) -> Self {
+        let mut usage = TurnUsageStats::default();
+        if let Some(ref m) = model_id {
+            usage.model_id = Some(m.clone());
+            usage.context_window = infer_model_context_window(m);
+        }
+        Self {
+            active_thread_id,
+            model_id,
+            usage,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_active_turn_id(&mut self, turn_id: String) {
+        self.active_turn_id = Some(turn_id);
+    }
+
+    #[must_use]
+    pub fn active_turn_id(&self) -> Option<&str> {
+        self.active_turn_id.as_deref()
+    }
+
+    #[must_use]
+    pub fn terminal_status(&self) -> Option<&CodexTurnStatus> {
+        self.terminal_status.as_ref()
+    }
+
+    #[must_use]
+    pub fn final_usage(&self) -> Option<TurnUsageStats> {
+        self.usage.has_data().then(|| self.usage.clone())
+    }
+
+    #[must_use]
+    pub fn fallback_final_text(&self) -> Option<String> {
+        if self.emitted_assistant_message {
+            None
+        } else {
+            self.last_assistant_text.clone()
+        }
+    }
+
+    /// Processes one inbound `codex app-server` notification and returns zero or more
+    /// normalized Pigcode [`AgentEvent`]s.
+    pub fn handle_notification(&mut self, method: &str, params: &Value) -> Vec<AgentEvent> {
+        // Rate limit updates are account-scoped (no threadId).
+        if method == "account/rateLimits/updated" {
+            return parse_rate_limit_events(params);
+        }
+
+        // Ignore notifications from child collab subagent threads for thread/turn lifecycle.
+        if let Some(tid) = notification_thread_id(method, params)
+            && tid != self.active_thread_id
+            && (self.child_thread_ids.contains(tid) || is_thread_scoped_lifecycle(method))
+        {
+            return Vec::new();
+        }
+
+        match method {
+            "turn/started" => {
+                if let Some(tid) = params
+                    .get("turn")
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    self.active_turn_id = Some(tid.to_owned());
+                }
+                vec![AgentEvent::Activity]
+            }
+            "item/agentMessage/delta" => {
+                let Some(delta) = params.get("delta").and_then(Value::as_str) else {
+                    return Vec::new();
+                };
+                if delta.is_empty() {
+                    return Vec::new();
+                }
+                if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
+                    self.streamed_text_items.insert(item_id.to_owned());
+                    self.assistant_text_by_item
+                        .entry(item_id.to_owned())
+                        .or_default()
+                        .push_str(delta);
+                }
+                vec![AgentEvent::Delta {
+                    kind: DeltaKind::Text,
+                    delta: delta.to_owned(),
+                    tool_id: None,
+                    parent_tool_use_id: None,
+                }]
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                let Some(delta) = params.get("delta").and_then(Value::as_str) else {
+                    return Vec::new();
+                };
+                if delta.is_empty() {
+                    return Vec::new();
+                }
+                if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
+                    self.streamed_reasoning_items.insert(item_id.to_owned());
+                }
+                vec![AgentEvent::Delta {
+                    kind: DeltaKind::Reasoning,
+                    delta: delta.to_owned(),
+                    tool_id: None,
+                    parent_tool_use_id: None,
+                }]
+            }
+            "item/reasoning/summaryPartAdded" => {
+                vec![AgentEvent::Delta {
+                    kind: DeltaKind::Reasoning,
+                    delta: "\n\n".to_owned(),
+                    tool_id: None,
+                    parent_tool_use_id: None,
+                }]
+            }
+            "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                let Some(delta) = params.get("delta").and_then(Value::as_str) else {
+                    return Vec::new();
+                };
+                if delta.is_empty() {
+                    return Vec::new();
+                }
+                let tool_id = params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                vec![AgentEvent::Delta {
+                    kind: DeltaKind::Tool,
+                    delta: delta.to_owned(),
+                    tool_id,
+                    parent_tool_use_id: None,
+                }]
+            }
+            "item/started" => {
+                let Some(item) = params.get("item") else {
+                    return Vec::new();
+                };
+                self.handle_item_started(item)
+            }
+            "item/completed" => {
+                let Some(item) = params.get("item") else {
+                    return Vec::new();
+                };
+                self.handle_item_completed(item)
+            }
+            "turn/plan/updated" => {
+                let steps = parse_plan_steps(params);
+                if steps.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![AgentEvent::PlanUpdated { steps }]
+                }
+            }
+            "thread/tokenUsage/updated" => self.handle_token_usage(params),
+            "turn/completed" => {
+                let turn = params.get("turn").unwrap_or(&Value::Null);
+                let status = turn
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("completed");
+                match status {
+                    "interrupted" | "cancelled" => {
+                        self.terminal_status = Some(CodexTurnStatus::Interrupted);
+                    }
+                    "failed" => {
+                        let msg = turn
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Codex 回合执行失败")
+                            .to_owned();
+                        self.terminal_status = Some(CodexTurnStatus::Failed(msg));
+                    }
+                    _ => {
+                        self.terminal_status = Some(CodexTurnStatus::Completed);
+                    }
+                }
+                Vec::new()
+            }
+            "error" => {
+                let will_retry = params
+                    .get("willRetry")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let msg = params
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .or_else(|| params.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Codex 运行错误")
+                    .to_owned();
+                if will_retry {
+                    vec![AgentEvent::Notice {
+                        key: Some("codex_retry".to_owned()),
+                        message: msg,
+                        level: Some(NoticeLevel::Warning),
+                    }]
+                } else {
+                    self.terminal_status = Some(CodexTurnStatus::Failed(msg.clone()));
+                    vec![AgentEvent::Notice {
+                        key: Some("codex_error".to_owned()),
+                        message: msg,
+                        level: Some(NoticeLevel::Error),
+                    }]
+                }
+            }
+            "warning" | "configWarning" => {
+                if let Some(msg) = params.get("message").and_then(Value::as_str)
+                    && !msg.trim().is_empty()
+                {
+                    return vec![AgentEvent::Notice {
+                        key: None,
+                        message: msg.trim().to_owned(),
+                        level: Some(NoticeLevel::Warning),
+                    }];
+                }
+                Vec::new()
+            }
+            "model/rerouted" => {
+                if let Some(to_model) = params
+                    .get("toModel")
+                    .or_else(|| params.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.model_id = Some(to_model.to_owned());
+                    self.usage.model_id = Some(to_model.to_owned());
+                }
+                vec![AgentEvent::Activity]
+            }
+            _ => vec![AgentEvent::Activity],
+        }
+    }
+
+    fn handle_item_started(&mut self, item: &Value) -> Vec<AgentEvent> {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        let item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if item_id.is_empty() {
+            return Vec::new();
+        }
+
+        match item_type {
+            "commandExecution" => {
+                let cmd = item
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                self.tool_names.insert(item_id.clone(), "Bash".to_owned());
+                vec![AgentEvent::ToolStarted {
+                    tool_id: item_id,
+                    tool_name: "Bash".to_owned(),
+                    summary: cmd.clone(),
+                    input: Some(json!({
+                        "command": cmd,
+                        "cwd": item.get("cwd"),
+                    })),
+                    parent_tool_use_id: None,
+                }]
+            }
+            "fileChange" => {
+                let paths = extract_file_change_paths(item);
+                let summary = if paths.is_empty() {
+                    Some("修改文件".to_owned())
+                } else {
+                    Some(paths.join(", "))
+                };
+                self.tool_names.insert(item_id.clone(), "Edit".to_owned());
+                vec![AgentEvent::ToolStarted {
+                    tool_id: item_id,
+                    tool_name: "Edit".to_owned(),
+                    summary,
+                    input: Some(json!({ "changes": item.get("changes") })),
+                    parent_tool_use_id: None,
+                }]
+            }
+            "mcpToolCall" => {
+                let server = item.get("server").and_then(Value::as_str).unwrap_or("mcp");
+                let tool = item.get("tool").and_then(Value::as_str).unwrap_or("call");
+                let tool_name = format!("mcp__{server}__{tool}");
+                self.tool_names.insert(item_id.clone(), tool_name.clone());
+                vec![AgentEvent::ToolStarted {
+                    tool_id: item_id,
+                    tool_name: tool_name.clone(),
+                    summary: Some(format!("{server}.{tool}")),
+                    input: item.get("arguments").cloned(),
+                    parent_tool_use_id: None,
+                }]
+            }
+            "dynamicToolCall" => {
+                let tool_name = item
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_owned();
+                self.tool_names.insert(item_id.clone(), tool_name.clone());
+                vec![AgentEvent::ToolStarted {
+                    tool_id: item_id,
+                    tool_name: tool_name.clone(),
+                    summary: Some(tool_name),
+                    input: item.get("arguments").cloned(),
+                    parent_tool_use_id: None,
+                }]
+            }
+            "webSearch" => {
+                let query = item
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                self.tool_names
+                    .insert(item_id.clone(), "WebSearch".to_owned());
+                vec![AgentEvent::ToolStarted {
+                    tool_id: item_id,
+                    tool_name: "WebSearch".to_owned(),
+                    summary: query.clone(),
+                    input: Some(json!({ "query": query })),
+                    parent_tool_use_id: None,
+                }]
+            }
+            "imageView" => {
+                let path = item.get("path").and_then(Value::as_str).map(str::to_owned);
+                self.tool_names.insert(item_id.clone(), "Read".to_owned());
+                vec![AgentEvent::ToolStarted {
+                    tool_id: item_id,
+                    tool_name: "Read".to_owned(),
+                    summary: path.clone(),
+                    input: Some(json!({ "file_path": path })),
+                    parent_tool_use_id: None,
+                }]
+            }
+            "collabAgentToolCall" => {
+                if let Some(arr) = item.get("receiverThreadIds").and_then(Value::as_array) {
+                    for tid in arr.iter().filter_map(Value::as_str) {
+                        self.child_thread_ids.insert(tid.to_owned());
+                    }
+                }
+                let name = item
+                    .get("tool")
+                    .or_else(|| item.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let prompt = item
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                vec![AgentEvent::SubagentStarted {
+                    tool_id: item_id,
+                    name,
+                    prompt,
+                }]
+            }
+            _ => vec![AgentEvent::Activity],
+        }
+    }
+
+    fn handle_item_completed(&mut self, item: &Value) -> Vec<AgentEvent> {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        let item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+
+        match item_type {
+            "agentMessage" => {
+                let text = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| self.assistant_text_by_item.remove(&item_id));
+                let Some(text) = text else {
+                    return Vec::new();
+                };
+                self.last_assistant_text = Some(text.clone());
+                self.emitted_assistant_message = true;
+                vec![AgentEvent::MessageAssistant {
+                    text,
+                    parent_tool_use_id: None,
+                }]
+            }
+            "plan" => {
+                let text = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(t) = text {
+                    self.last_assistant_text = Some(t.to_owned());
+                    self.emitted_assistant_message = true;
+                    vec![AgentEvent::MessageAssistant {
+                        text: t.to_owned(),
+                        parent_tool_use_id: None,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            "reasoning" => {
+                let text = extract_reasoning_text(item);
+                if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![AgentEvent::Reasoning {
+                        text,
+                        parent_tool_use_id: None,
+                    }]
+                }
+            }
+            "commandExecution" => {
+                let tool_name = self
+                    .tool_names
+                    .remove(&item_id)
+                    .unwrap_or_else(|| "Bash".to_owned());
+                let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+                let exit_code = item.get("exitCode").and_then(Value::as_i64);
+                let is_error = status == "failed"
+                    || status == "declined"
+                    || exit_code.is_some_and(|c| c != 0);
+                let output = item
+                    .get("aggregatedOutput")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                vec![AgentEvent::ToolCompleted {
+                    tool_id: item_id,
+                    tool_name,
+                    is_error,
+                    output,
+                    parent_tool_use_id: None,
+                }]
+            }
+            "fileChange" => {
+                let tool_name = self
+                    .tool_names
+                    .remove(&item_id)
+                    .unwrap_or_else(|| "Edit".to_owned());
+                let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+                let is_error = status == "failed" || status == "declined";
+                let paths = extract_file_change_paths(item);
+                let output = (!paths.is_empty()).then(|| paths.join("\n"));
+                vec![AgentEvent::ToolCompleted {
+                    tool_id: item_id,
+                    tool_name,
+                    is_error,
+                    output,
+                    parent_tool_use_id: None,
+                }]
+            }
+            "mcpToolCall" => {
+                let tool_name = self.tool_names.remove(&item_id).unwrap_or_else(|| {
+                    let server = item.get("server").and_then(Value::as_str).unwrap_or("mcp");
+                    let tool = item.get("tool").and_then(Value::as_str).unwrap_or("call");
+                    format!("mcp__{server}__{tool}")
+                });
+                let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+                let err_msg = item
+                    .get("error")
+                    .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                    .map(str::to_owned);
+                let is_error = status == "failed" || err_msg.is_some();
+                let output = err_msg.or_else(|| {
+                    item.get("result")
+                        .filter(|v| !v.is_null())
+                        .map(|v| serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()))
+                });
+                vec![AgentEvent::ToolCompleted {
+                    tool_id: item_id,
+                    tool_name,
+                    is_error,
+                    output,
+                    parent_tool_use_id: None,
+                }]
+            }
+            "dynamicToolCall" => {
+                let tool_name = self.tool_names.remove(&item_id).unwrap_or_else(|| {
+                    item.get("tool")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_owned()
+                });
+                let is_error = item.get("success").and_then(Value::as_bool) == Some(false)
+                    || item.get("status").and_then(Value::as_str) == Some("failed");
+                let output = item
+                    .get("contentItems")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.to_string());
+                vec![AgentEvent::ToolCompleted {
+                    tool_id: item_id,
+                    tool_name,
+                    is_error,
+                    output,
+                    parent_tool_use_id: None,
+                }]
+            }
+            "webSearch" => {
+                let tool_name = self
+                    .tool_names
+                    .remove(&item_id)
+                    .unwrap_or_else(|| "WebSearch".to_owned());
+                vec![AgentEvent::ToolCompleted {
+                    tool_id: item_id,
+                    tool_name,
+                    is_error: false,
+                    output: item.get("query").and_then(Value::as_str).map(str::to_owned),
+                    parent_tool_use_id: None,
+                }]
+            }
+            "imageView" => {
+                let tool_name = self
+                    .tool_names
+                    .remove(&item_id)
+                    .unwrap_or_else(|| "Read".to_owned());
+                vec![AgentEvent::ToolCompleted {
+                    tool_id: item_id,
+                    tool_name,
+                    is_error: false,
+                    output: item.get("path").and_then(Value::as_str).map(str::to_owned),
+                    parent_tool_use_id: None,
+                }]
+            }
+            "collabAgentToolCall" => {
+                let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+                let is_error = status == "failed";
+                vec![AgentEvent::SubagentCompleted {
+                    tool_id: item_id,
+                    is_error,
+                    summary: item
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_token_usage(&mut self, params: &Value) -> Vec<AgentEvent> {
+        let Some(tu) = params.get("tokenUsage") else {
+            return Vec::new();
+        };
+        if let Some(cw) = tu
+            .get("modelContextWindow")
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+        {
+            self.usage.context_window = Some(cw);
+        }
+
+        if let Some(total) = tu.get("total") {
+            let raw_in = u64_field(total, "inputTokens");
+            let cached = u64_field(total, "cachedInputTokens");
+            let cache_write = u64_field(total, "cacheWriteInputTokens");
+            let fresh_in = raw_in.saturating_sub(cached).saturating_sub(cache_write);
+            let output = u64_field(total, "outputTokens");
+            let reasoning = u64_field(total, "reasoningOutputTokens");
+            self.usage.input_tokens = fresh_in;
+            self.usage.cached_input_tokens = cached;
+            self.usage.cache_creation_tokens = cache_write;
+            self.usage.output_tokens = output;
+            self.usage.reasoning_tokens = reasoning.min(output);
+        }
+
+        if let Some(last) = tu.get("last") {
+            let raw_in = u64_field(last, "inputTokens");
+            let cached = u64_field(last, "cachedInputTokens");
+            let cache_write = u64_field(last, "cacheWriteInputTokens");
+            let fresh_in = raw_in.saturating_sub(cached).saturating_sub(cache_write);
+            let output = u64_field(last, "outputTokens");
+            let reasoning = u64_field(last, "reasoningOutputTokens");
+            let ctx_used = fresh_in
+                .saturating_add(cached)
+                .saturating_add(cache_write);
+            if ctx_used > 0 {
+                self.usage.context_used_tokens = Some(ctx_used);
+            }
+            self.usage.last_input_tokens = Some(fresh_in);
+            self.usage.last_cache_read_tokens = Some(cached);
+            self.usage.last_cache_creation_tokens = Some(cache_write);
+            self.usage.last_output_tokens = Some(output);
+            self.usage.last_reasoning_tokens = Some(reasoning.min(output));
+        }
+
+        if self.usage.has_data() {
+            vec![AgentEvent::ContextUsageUpdated(self.usage.clone())]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn u64_field(obj: &Value, key: &str) -> u64 {
+    obj.get(key)
+        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n.max(0) as u64)))
+        .unwrap_or(0)
+}
+
+fn notification_thread_id<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
+    if method == "thread/started" {
+        params
+            .get("thread")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+    } else {
+        params.get("threadId").and_then(Value::as_str)
+    }
+}
+
+fn is_thread_scoped_lifecycle(method: &str) -> bool {
+    matches!(
+        method,
+        "thread/started"
+            | "thread/status/changed"
+            | "thread/archived"
+            | "thread/closed"
+            | "thread/tokenUsage/updated"
+            | "turn/started"
+            | "turn/completed"
+            | "turn/plan/updated"
+            | "item/started"
+            | "item/completed"
+            | "item/agentMessage/delta"
+            | "item/plan/delta"
+            | "item/reasoning/summaryTextDelta"
+            | "item/reasoning/textDelta"
+            | "item/commandExecution/outputDelta"
+            | "item/fileChange/outputDelta"
+    )
+}
+
+fn extract_file_change_paths(item: &Value) -> Vec<String> {
+    let Some(changes) = item.get("changes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    changes
+        .iter()
+        .filter_map(|c| {
+            c.get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+fn extract_reasoning_text(item: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for field in ["summary", "content"] {
+        if let Some(arr) = item.get(field).and_then(Value::as_array) {
+            for entry in arr {
+                if let Some(s) = entry.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_owned());
+                    }
+                } else if let Some(s) = entry.get("text").and_then(Value::as_str) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        if !parts.is_empty() {
+            break;
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn parse_plan_steps(params: &Value) -> Vec<PlanStep> {
+    let Some(arr) = params.get("plan").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .enumerate()
+        .filter_map(|(idx, step)| {
+            let title = step
+                .get("step")
+                .or_else(|| step.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let status = match step
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+            {
+                "inProgress" | "in_progress" => PlanStepStatus::InProgress,
+                "completed" => PlanStepStatus::Completed,
+                "skipped" => PlanStepStatus::Skipped,
+                _ => PlanStepStatus::Pending,
+            };
+            Some(PlanStep {
+                id: Some(format!("step_{idx}")),
+                title,
+                status,
+            })
+        })
+        .collect()
+}
+
+fn parse_rate_limit_events(params: &Value) -> Vec<AgentEvent> {
+    let Some(rl) = params.get("rateLimits") else {
+        return Vec::new();
+    };
+    let plan = rl
+        .get("planType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "unknown")
+        .map(|s| {
+            let mut chars = s.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => s.to_owned(),
+            }
+        });
+
+    let mut out = Vec::new();
+    for (field, id, default_kind, default_label) in [
+        ("primary", "five_hour", AgentUsageWindowKind::Session, "5 小时会话"),
+        ("secondary", "weekly", AgentUsageWindowKind::Weekly, "每周限额"),
+    ] {
+        let Some(win) = rl.get(field).filter(|v| v.is_object()) else {
+            continue;
+        };
+        let Some(used_pct) = win.get("usedPercent").and_then(Value::as_f64) else {
+            continue;
+        };
+        let duration_mins = win
+            .get("windowDurationMins")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let resets_at_ms = win.get("resetsAt").and_then(Value::as_i64).map(|ts| {
+            if ts > 0 && ts < 10_000_000_000 {
+                ts.saturating_mul(1000)
+            } else {
+                ts
+            }
+        });
+        let (kind, label) = match duration_mins {
+            Some(m) if m >= 7 * 24 * 60 - 60 => (AgentUsageWindowKind::Weekly, "每周限额"),
+            Some(m) if m <= 360 => (AgentUsageWindowKind::Session, "5 小时会话"),
+            _ => (default_kind, default_label),
+        };
+        out.push(AgentEvent::RateLimitObserved {
+            window: AgentUsageWindow {
+                id: id.to_owned(),
+                kind,
+                label: label.to_owned(),
+                used_percent: (used_pct.clamp(0.0, 100.0) * 10.0).round() / 10.0,
+                resets_at_ms,
+                window_duration_mins: duration_mins,
+            },
+            plan: plan.clone(),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_streaming_text_reasoning_tools_usage_and_completion() {
+        let mut norm = CodexTurnNormalizer::new("th_1".into(), Some("gpt-5.4".into()));
+
+        let evs = norm.handle_notification(
+            "item/reasoning/summaryTextDelta",
+            &json!({"threadId": "th_1", "itemId": "r1", "delta": "Checking files"}),
+        );
+        assert!(matches!(
+            evs.as_slice(),
+            [AgentEvent::Delta { kind: DeltaKind::Reasoning, delta, .. }] if delta == "Checking files"
+        ));
+
+        let evs = norm.handle_notification(
+            "item/started",
+            &json!({
+                "threadId": "th_1",
+                "item": {"id": "cmd_1", "type": "commandExecution", "command": "cargo test", "cwd": "/tmp"}
+            }),
+        );
+        assert!(matches!(
+            evs.as_slice(),
+            [AgentEvent::ToolStarted { tool_id, tool_name, .. }] if tool_id == "cmd_1" && tool_name == "Bash"
+        ));
+
+        let evs = norm.handle_notification(
+            "item/completed",
+            &json!({
+                "threadId": "th_1",
+                "item": {"id": "cmd_1", "type": "commandExecution", "status": "completed", "exitCode": 0, "aggregatedOutput": "ok"}
+            }),
+        );
+        assert!(matches!(
+            evs.as_slice(),
+            [AgentEvent::ToolCompleted { tool_id, is_error: false, .. }] if tool_id == "cmd_1"
+        ));
+
+        let evs = norm.handle_notification(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "th_1",
+                "tokenUsage": {
+                    "modelContextWindow": 400000,
+                    "total": {"inputTokens": 50000, "cachedInputTokens": 40000, "cacheWriteInputTokens": 2000, "outputTokens": 1200, "reasoningOutputTokens": 400},
+                    "last": {"inputTokens": 30000, "cachedInputTokens": 25000, "cacheWriteInputTokens": 1000, "outputTokens": 600, "reasoningOutputTokens": 200}
+                }
+            }),
+        );
+        assert!(matches!(evs.as_slice(), [AgentEvent::ContextUsageUpdated(_)]));
+        let usage = norm.final_usage().unwrap();
+        assert_eq!(usage.input_tokens, 8000);
+        assert_eq!(usage.cached_input_tokens, 40000);
+        assert_eq!(usage.cache_creation_tokens, 2000);
+        assert_eq!(usage.context_used_tokens, Some(30000));
+        assert_eq!(usage.context_window, Some(400000));
+
+        norm.handle_notification(
+            "turn/completed",
+            &json!({"threadId": "th_1", "turn": {"id": "turn_1", "status": "completed"}}),
+        );
+        assert_eq!(norm.terminal_status(), Some(&CodexTurnStatus::Completed));
+    }
+
+    #[test]
+    fn suppresses_child_collab_thread_notifications() {
+        let mut norm = CodexTurnNormalizer::new("parent_th".into(), None);
+        norm.handle_notification(
+            "item/started",
+            &json!({
+                "threadId": "parent_th",
+                "item": {
+                    "id": "sub_1",
+                    "type": "collabAgentToolCall",
+                    "tool": "spawn_agent",
+                    "receiverThreadIds": ["child_th"],
+                    "prompt": "inspect tests"
+                }
+            }),
+        );
+        let evs = norm.handle_notification(
+            "turn/completed",
+            &json!({"threadId": "child_th", "turn": {"id": "t_child", "status": "completed"}}),
+        );
+        assert!(evs.is_empty());
+        assert_eq!(norm.terminal_status(), None);
+    }
+}
