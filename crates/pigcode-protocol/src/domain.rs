@@ -840,6 +840,167 @@ pub struct AgentInstanceUsageSnapshot {
     pub local_usage: AgentLocalUsageSummary,
 }
 
+/// Time window preset for the desktop Usage dashboard (`usage.summary`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum UsageRange {
+    #[default]
+    Today,
+    Last7Days,
+    Last30Days,
+    All,
+}
+
+/// Top-level Hero KPI rollup returned by `usage.summary`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageKpiSummary {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    /// Cache hit rate in `0.0..=1.0` (`cached_input_tokens / (input_tokens + cached_input_tokens)`).
+    #[serde(default)]
+    pub cache_hit_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub total_turns: u64,
+}
+
+/// Per-instance contribution slice inside a [`UsageTimeBucket`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBucketSlice {
+    pub instance_id: String,
+    pub provider_kind: String,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+/// Single time-series bucket returned by `usage.summary` (hourly for `Today`, daily/weekly otherwise).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTimeBucket {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub label: String,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub turns: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_instance: Vec<UsageBucketSlice>,
+}
+
+/// Per-instance aggregated usage breakdown row returned by `usage.summary`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageInstanceBreakdown {
+    pub instance_id: String,
+    pub display_name: String,
+    pub provider_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cache_hit_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub turns: u64,
+    /// Percentage share (`0.0..=100.0`) of filtered total tokens.
+    #[serde(default)]
+    pub share_percent: f64,
+}
+
+/// Per-model aggregated usage breakdown row returned by `usage.summary`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageModelBreakdown {
+    pub model_id: String,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub turns: u64,
+}
+
+/// Single recent invocation log entry returned by `usage.summary`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLogEntry {
+    pub id: String,
+    pub instance_id: String,
+    pub display_name: String,
+    pub provider_kind: String,
+    pub model_id: String,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    pub created_at_ms: i64,
+}
+
+/// Concrete Agent instance + optional model selection used for global/project defaults & fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModelSelection {
+    pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+}
+
+/// Host-persisted global default Agent selection, quota-exhaustion fallback, and per-project overrides.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDefaultsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_selection: Option<AgentModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_selection: Option<AgentModelSelection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_overrides: BTreeMap<String, AgentModelSelection>,
+}
+
+/// Quiet notification metadata emitted on `thread.draftOptions` when quota exhaustion triggered
+/// automatic fallback from the configured default instance to the fallback instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFallbackNotice {
+    pub from_instance_id: String,
+    pub from_display_name: String,
+    pub to_instance_id: String,
+    pub to_display_name: String,
+    pub window_label: String,
+}
+
 /// Desktop-only sanitized Agent launch configuration summary returned on [`AgentInstanceOption`]
 /// (never includes plaintext secrets; omitted for [`DeviceRole::Mobile`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

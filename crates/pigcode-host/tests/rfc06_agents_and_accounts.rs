@@ -222,8 +222,8 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
     assert_eq!(
         initial.instances.len(),
-        1,
-        "only built-in claude should be returned when PATH is empty: {:?}",
+        6,
+        "all 6 canonical BuiltinDefault slots should be returned even when PATH is empty: {:?}",
         initial.instances
     );
     let claude = &initial.instances[0];
@@ -232,6 +232,16 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
     assert!(!claude.customized);
     assert!(claude.can_sign_in);
     assert!(!claude.can_sign_out);
+    for slot_id in ["codex-acp", "opencode-acp", "antigravity-acp", "kiro-acp", "goose-acp"] {
+        let slot = initial
+            .instances
+            .iter()
+            .find(|i| i.id == slot_id)
+            .expect("canonical built-in slot must exist");
+        assert_eq!(slot.origin, Some(AgentInstanceOrigin::BuiltinDefault));
+        assert!(!slot.available);
+        assert!(!slot.customized);
+    }
     assert!(!initial.instances.iter().any(|i| i.id == "acp"));
 
     // Inject a legacy bare `acp` placeholder without command/presetId into `settings.json`.
@@ -253,7 +263,7 @@ async fn agent_list_omits_phantom_acp_and_ignores_legacy_bare_acp_placeholder() 
 
     let after_legacy: AgentListResult =
         call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
-    assert_eq!(after_legacy.instances.len(), 1);
+    assert_eq!(after_legacy.instances.len(), 6);
     assert_eq!(after_legacy.instances[0].id, "claude");
     assert!(!after_legacy.instances.iter().any(|i| i.id == "acp"));
 
@@ -367,8 +377,8 @@ async fn auto_discovers_local_acp_presets_supports_dismiss_and_reconfigure() {
         .instances
         .iter()
         .find(|i| i.id == "opencode-acp")
-        .expect("opencode-acp should be auto-discovered");
-    assert_eq!(oc.origin, Some(AgentInstanceOrigin::AutoDiscovered));
+        .expect("opencode-acp should be present as BuiltinDefault");
+    assert_eq!(oc.origin, Some(AgentInstanceOrigin::BuiltinDefault));
     assert_eq!(oc.display_name, "OpenCode");
     assert_eq!(oc.preset_id.as_deref(), Some("opencode-acp"));
     assert_eq!(oc.version.as_deref(), Some("1.2.3"));
@@ -383,17 +393,17 @@ async fn auto_discovers_local_acp_presets_supports_dismiss_and_reconfigure() {
         .instances
         .iter()
         .find(|i| i.id == "antigravity-acp")
-        .expect("antigravity-acp should be auto-discovered");
-    assert_eq!(agy.origin, Some(AgentInstanceOrigin::AutoDiscovered));
+        .expect("antigravity-acp should be present as BuiltinDefault");
+    assert_eq!(agy.origin, Some(AgentInstanceOrigin::BuiltinDefault));
     assert_eq!(agy.display_name, "Antigravity");
     assert_eq!(agy.version.as_deref(), Some("0.9.0"));
     assert!(
         !discovered.instances.iter().any(|i| i.id == "gemini-acp"),
-        "gemini-acp must NOT be auto-discovered even when `gemini` is in PATH"
+        "gemini-acp must NOT be synthesized even when `gemini` is in PATH"
     );
 
-    // Deleting an auto-discovered preset dismisses it into `agents.dismissedPresets`.
-    let del: AgentDeleteResult = call_ok(
+    // Uncustomized built-in default slots (`opencode-acp`) cannot be deleted.
+    let del_err = call_err(
         &fixture.dispatcher,
         desktop_only::AGENT_DELETE,
         Some(
@@ -405,19 +415,10 @@ async fn auto_discovers_local_acp_presets_supports_dismiss_and_reconfigure() {
         ),
     )
     .await;
-    assert!(del.deleted);
+    assert_eq!(del_err, ErrorCode::InvalidParams);
 
-    let after_dismiss: AgentListResult =
-        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
-    assert!(
-        !after_dismiss
-            .instances
-            .iter()
-            .any(|i| i.id == "opencode-acp"),
-        "dismissed preset must stay hidden in agent.list"
-    );
-
-    // Re-configuring `opencode-acp` with a partial patch un-dismisses it and seeds preset launch cmd.
+    // Customizing `opencode-acp` promotes it to `agents.instances` (`customized = true`) while
+    // preserving `BuiltinDefault` origin and preset launch command.
     let readded: AgentConfigureResult = call_ok(
         &fixture.dispatcher,
         desktop_only::AGENT_CONFIGURE,
@@ -435,6 +436,8 @@ async fn auto_discovers_local_acp_presets_supports_dismiss_and_reconfigure() {
     )
     .await;
     assert_eq!(readded.instance.id, "opencode-acp");
+    assert_eq!(readded.instance.origin, Some(AgentInstanceOrigin::BuiltinDefault));
+    assert!(readded.instance.customized);
     assert_eq!(readded.instance.accent_color.as_deref(), Some("#2563EB"));
     assert_eq!(
         readded
@@ -444,6 +447,46 @@ async fn auto_discovers_local_acp_presets_supports_dismiss_and_reconfigure() {
             .and_then(|c| c.command.as_deref()),
         Some("opencode")
     );
+
+    // Calling `agent.delete` on a customized built-in default resets it back to clean default!
+    let reset: AgentDeleteResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_DELETE,
+        Some(
+            serde_json::to_value(AgentDeleteParams {
+                instance_id: "opencode-acp".to_owned(),
+                remove_registry_files: false,
+            })
+            .expect("reset params"),
+        ),
+    )
+    .await;
+    assert!(reset.deleted);
+    let after_reset: AgentListResult =
+        call_ok(&fixture.dispatcher, desktop_only::AGENT_LIST, None).await;
+    let oc_reset = after_reset
+        .instances
+        .iter()
+        .find(|i| i.id == "opencode-acp")
+        .expect("reset built-in slot must remain present");
+    assert_eq!(oc_reset.origin, Some(AgentInstanceOrigin::BuiltinDefault));
+    assert!(!oc_reset.customized);
+    assert!(oc_reset.accent_color.is_none());
+    // Re-apply customization so downstream assertions in this test remain valid.
+    let _reapplied: AgentConfigureResult = call_ok(
+        &fixture.dispatcher,
+        desktop_only::AGENT_CONFIGURE,
+        Some(
+            serde_json::to_value(AgentConfigureParams {
+                agent_id: "acp".to_owned(),
+                instance_id: Some("opencode-acp".to_owned()),
+                display_name: None,
+                config: json!({ "accentColor": "#2563EB" }),
+            })
+            .expect("reapply params"),
+        ),
+    )
+    .await;
     assert_eq!(
         readded
             .instance
@@ -2158,7 +2201,7 @@ exit 0
         .iter()
         .find(|i| i.id == "opencode-acp")
         .expect("opencode-acp should be auto-discovered");
-    assert_eq!(oc.origin, Some(AgentInstanceOrigin::AutoDiscovered));
+    assert_eq!(oc.origin, Some(AgentInstanceOrigin::BuiltinDefault));
     assert_eq!(oc.display_name, "OpenCode");
     assert_eq!(oc.version.as_deref(), Some("2.4.1"));
     let oc_ids: Vec<&str> = oc.models.iter().map(|m| m.id.as_str()).collect();
@@ -2181,7 +2224,7 @@ exit 0
         .iter()
         .find(|i| i.id == "antigravity-acp")
         .expect("antigravity-acp should be auto-discovered");
-    assert_eq!(agy.origin, Some(AgentInstanceOrigin::AutoDiscovered));
+    assert_eq!(agy.origin, Some(AgentInstanceOrigin::BuiltinDefault));
     assert_eq!(agy.display_name, "Antigravity");
     assert_eq!(agy.version.as_deref(), Some("1.5.23"));
     let agy_ids: Vec<&str> = agy.models.iter().map(|m| m.id.as_str()).collect();
@@ -2444,7 +2487,7 @@ for raw in sys.stdin:
         .find(|i| i.id == "opencode-acp")
         .expect("opencode-acp should be auto-discovered");
     assert_eq!(oc.display_name, "OpenCode");
-    assert_eq!(oc.origin, Some(AgentInstanceOrigin::AutoDiscovered));
+    assert_eq!(oc.origin, Some(AgentInstanceOrigin::BuiltinDefault));
     assert_eq!(oc.version.as_deref(), Some("2.5.0"));
     assert_eq!(oc.models.len(), 2);
 
@@ -2755,7 +2798,7 @@ for raw in sys.stdin:
         .iter()
         .find(|i| i.id == "opencode-acp")
         .expect("default opencode-acp must coexist alongside opencode-work");
-    assert_eq!(oc_default.origin, Some(AgentInstanceOrigin::AutoDiscovered));
+    assert_eq!(oc_default.origin, Some(AgentInstanceOrigin::BuiltinDefault));
     assert_eq!(oc_default.display_name, "OpenCode");
 
     let oc_work = listed
@@ -2781,7 +2824,7 @@ for raw in sys.stdin:
         .expect("default antigravity-acp must coexist alongside antigravity-work");
     assert_eq!(
         agy_default.origin,
-        Some(AgentInstanceOrigin::AutoDiscovered)
+        Some(AgentInstanceOrigin::BuiltinDefault)
     );
     assert_eq!(agy_default.display_name, "Antigravity");
 

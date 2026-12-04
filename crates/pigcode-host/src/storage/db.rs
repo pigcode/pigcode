@@ -65,6 +65,33 @@ CREATE INDEX IF NOT EXISTS idx_run_usage_instance_time
     ON run_usage(instance_id, created_at_ms);
 "#;
 
+/// Additive idempotent DDL ensuring existing v1 databases automatically gain the external usage
+/// cache tables without changing `CURRENT_SCHEMA_VERSION`.
+pub const EXTERNAL_USAGE_TABLES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS external_usage_records (
+    record_key          TEXT PRIMARY KEY,
+    instance_id         TEXT NOT NULL,
+    provider_kind       TEXT NOT NULL,
+    model_id            TEXT NOT NULL,
+    input_tokens        INTEGER NOT NULL DEFAULT 0,
+    output_tokens       INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd            REAL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ext_usage_time
+    ON external_usage_records(created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_ext_usage_inst_time
+    ON external_usage_records(instance_id, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS usage_sync_state (
+    sync_key       TEXT PRIMARY KEY,
+    last_mtime_ns  INTEGER NOT NULL DEFAULT 0,
+    last_offset    INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms  INTEGER NOT NULL
+);
+"#;
+
 pub(crate) fn is_in_memory_db_path(path: &Path) -> bool {
     path.to_str()
         .is_some_and(|raw| raw == ":memory:" || raw.starts_with("file::memory:"))
@@ -93,6 +120,20 @@ fn ensure_run_usage_table(conn: &mut Connection) -> Result<(), StorageError> {
     if exists == 0 {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(RUN_USAGE_TABLE_SQL)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn ensure_external_usage_tables(conn: &mut Connection) -> Result<(), StorageError> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('external_usage_records', 'usage_sync_state')",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists < 2 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(EXTERNAL_USAGE_TABLES_SQL)?;
         tx.commit()?;
     }
     Ok(())
@@ -251,6 +292,7 @@ pub fn open_connection(db_path: &Path) -> Result<Connection, StorageError> {
         // Additive table bootstrap for pre-existing v1 databases without bumping user_version.
         ensure_attachments_table(&mut conn)?;
         ensure_run_usage_table(&mut conn)?;
+        ensure_external_usage_tables(&mut conn)?;
     }
 
     if !in_memory {
@@ -519,6 +561,42 @@ impl StorageHandle {
     ) -> Result<pigcode_protocol::AgentLocalUsageSummary, StorageError> {
         self.run(move |conn| {
             super::usage::summarize_instance_usage_conn(conn, &instance_id, now_ms)
+        })
+        .await
+    }
+
+    /// Loads all stored external usage scan watermarks (`sync_key -> (mtime_ns, offset)`).
+    pub async fn load_usage_sync_states(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (i64, i64)>, StorageError> {
+        self.run(|conn| super::usage::load_usage_sync_states_conn(conn))
+            .await
+    }
+
+    /// Atomically persists a batch of incrementally scanned external CLI usage records and
+    /// updated watermarks into SQLite.
+    pub async fn apply_external_usage_batch(
+        &self,
+        records: Vec<super::usage::ExternalUsageRecord>,
+        watermarks: Vec<super::usage::UsageSyncWatermark>,
+    ) -> Result<usize, StorageError> {
+        self.run(move |conn| {
+            super::usage::apply_external_usage_batch_conn(conn, &records, &watermarks)
+        })
+        .await
+    }
+
+    /// Queries merged (`run_usage` + deduplicated `external_usage_records`) usage dashboard
+    /// KPIs, time-series buckets, per-instance & per-model breakdowns, and recent logs.
+    pub async fn query_usage_summary(
+        &self,
+        params: pigcode_protocol::methods::UsageSummaryParams,
+        instances: Vec<super::usage::UsageInstanceMeta>,
+        now_ms: i64,
+        synced_at_ms: i64,
+    ) -> Result<pigcode_protocol::methods::UsageSummaryResult, StorageError> {
+        self.run(move |conn| {
+            super::usage::query_usage_summary_conn(conn, &params, &instances, now_ms, synced_at_ms)
         })
         .await
     }

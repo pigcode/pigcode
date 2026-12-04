@@ -2376,14 +2376,44 @@ fn scene_version_control_picker_dark(s: &mut DesktopState) {
 
 fn scene_usage_limits_detail_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
-    s.open_settings(SettingsSection::Agents);
-    s.select_agent_instance("antigravity");
+    s.open_usage_page();
     s.toast_message = None;
     s.toast_expires_at = None;
 }
 
 fn scene_usage_limits_detail_dark(s: &mut DesktopState) {
     scene_usage_limits_detail_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_usage_ring_menu_light(s: &mut DesktopState) {
+    scene_usage_limits_detail_light(s);
+    s.usage.ring_menu_open = true;
+}
+
+fn scene_usage_thread_details_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.nav = crate::state::PrimaryNav::Home;
+    s.workbench.open = false;
+    s.thread_details_open = true;
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_usage_thread_details_dark(s: &mut DesktopState) {
+    scene_usage_thread_details_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_settings_general_defaults_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::General);
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_settings_general_defaults_dark(s: &mut DesktopState) {
+    scene_settings_general_defaults_light(s);
     s.theme_mode = ThemeMode::Dark;
 }
 
@@ -2882,6 +2912,20 @@ fn main() {
         ),
         ("usage-limits-detail-light", scene_usage_limits_detail_light),
         ("usage-limits-detail-dark", scene_usage_limits_detail_dark),
+        ("usage-ring-menu-light", scene_usage_ring_menu_light),
+        (
+            "usage-thread-details-light",
+            scene_usage_thread_details_light,
+        ),
+        ("usage-thread-details-dark", scene_usage_thread_details_dark),
+        (
+            "settings-general-defaults-light",
+            scene_settings_general_defaults_light,
+        ),
+        (
+            "settings-general-defaults-dark",
+            scene_settings_general_defaults_dark,
+        ),
         (
             "usage-composer-banner-light",
             scene_usage_composer_banner_light,
@@ -12665,6 +12709,9 @@ new file mode 100644
                 project_git_info: HashMap::new(),
                 agents: vec![inst],
                 default_instance_id: Some("claude".into()),
+                default_model_id: None,
+                fallback_notice: None,
+                agent_defaults: Default::default(),
                 relay_view: None,
                 pairing_view: None,
                 devices: vec![],
@@ -14103,6 +14150,9 @@ new file mode 100644
         assert!(!live.settings.agent_version_picker_open);
         live.close_add_agent_wizard();
 
+        // Drain any background section-refresh commands emitted by switching to General/Agents above.
+        while cmd_rx.try_recv().is_ok() {}
+
         // AgentVersionUpdated(Err) records error notice cleanly and clears updating flag.
         live.update_agent_version("claude", Some("9.9.9".into()));
         assert!(matches!(
@@ -14173,26 +14223,77 @@ new file mode 100644
             Some("4 天 5 小时后重置")
         );
 
-        // 2. Settings -> Agent renders multi-window `用量与配额` bars & local metrics cleanly.
+        // 2. Dedicated Usage page renders multi-window remaining-quota overview, Hero KPIs,
+        //    trend chart & detail tabs, while old `settings-agent-usage-*` is gone from Settings -> Agent.
         let mut rt = Runtime::new(
             DesktopState::default(),
             view,
             (1440.0, 920.0),
             Env::new(false, 2.0),
         );
-        rt.update(|s, _| scene_usage_limits_detail_light(s));
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::Agents);
+            s.select_agent_instance("antigravity");
+        });
         rt.frame(0.05);
-        assert!(rt.find("settings-agent-usage-antigravity").is_some());
-        assert!(rt.find("agent-usage-refresh-btn").is_some());
         assert!(
-            rt.find("agent-usage-window-antigravity-gemini-5h")
-                .is_some()
+            rt.find("settings-agent-usage-antigravity").is_none(),
+            "old usage section must be completely removed from Settings -> Agent"
         );
         assert!(
-            rt.find("agent-usage-window-antigravity-claude-gpt-5h")
-                .is_some()
+            rt.find("rail-nav-usage").is_some(),
+            "bottom-rail remaining-quota ring must be mounted above Settings"
         );
-        assert!(rt.find("agent-local-usage-antigravity").is_some());
+
+        let (ux, uy) = rt.find("rail-nav-usage").expect("rail usage ring button");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(0.05);
+        assert_eq!(rt.state.nav, PrimaryNav::Usage);
+        assert!(rt.find("usage-remaining-quota-section").is_some());
+        assert!(rt.find("usage-win-antigravity-gemini-5h").is_some());
+        assert!(rt.find("usage-win-opencode-go_rolling").is_some());
+        assert!(rt.find("usage-hero-kpi-strip").is_some());
+        assert!(rt.find("usage-trend-chart-block").is_some());
+        assert!(rt.find("usage-detail-section").is_some());
+        assert!(rt.find("usage-refresh-btn").is_some());
+
+        // Pin OpenCode to the bottom-rail ring via pin button and verify ring resolves to OpenCode.
+        let (px, py) = rt
+            .find("usage-pin-ring-opencode")
+            .expect("pin opencode to ring");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.05);
+        assert_eq!(rt.state.usage_ring_instance_id.as_deref(), Some("opencode"));
+        let ring = rt.state.resolve_usage_ring_state();
+        assert!(!ring.is_auto);
+        assert_eq!(ring.instance_id.as_deref(), Some("opencode"));
+        assert!(ring.remaining_pct.is_some());
+
+        // 2b. ThreadDetails renders compact remaining-quota block and clicking jumps to Usage page.
+        rt.update(|s, _| scene_usage_thread_details_light(s));
+        rt.frame(0.08);
+        assert!(rt.find("details-remaining-quota-section").is_some());
+        assert!(rt.find("details-quota-win-five_hour").is_some());
+        let (qx, qy) = rt
+            .find("details-remaining-quota-section")
+            .expect("ThreadDetails remaining quota block");
+        rt.pointer_down(qx, qy);
+        rt.pointer_up(qx, qy);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.nav,
+            PrimaryNav::Usage,
+            "clicking ThreadDetails remaining quota must jump directly to Usage page"
+        );
+
+        // 2c. Settings -> General mounts the flat hairline `默认 Agent 与回退` group.
+        rt.update(|s, _| scene_settings_general_defaults_light(s));
+        rt.frame(0.05);
+        assert!(rt.find("general-agent-defaults-group").is_some());
+        assert!(rt.find("general-default-agent-dd").is_some());
+        assert!(rt.find("general-fallback-agent-dd").is_some());
 
         // 3. Composer quota warning banner mounts when `Claude Code` is >= 95% used,
         //    offers 1-click switch to healthy sibling `Claude · GLM`, and hides on switch/dismiss.

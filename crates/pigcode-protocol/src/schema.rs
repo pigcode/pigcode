@@ -20,20 +20,22 @@ use crate::admin::{
 use crate::domain::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
-    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentInstanceUsageSnapshot,
-    AgentLocalUsageSummary, AgentModelOption, AgentModelUsageSummary, AgentUsageLimits,
-    AgentUsageUnavailableReason, AgentUsageWindow, AgentUsageWindowKind, AgentVersionInfo,
-    AgentVersionStatus, ApprovalDecision, ApprovalPayload, AttachmentId, CapabilityChangeKind,
-    CheckpointId, CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt,
-    DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary,
-    HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS,
-    MOBILE_MAX_IMAGE_BYTES, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
-    McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, NoticeLevel,
-    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
-    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
-    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
-    ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId,
-    WorktreeStatus, WorktreeSummary,
+    AgentDefaultsConfig, AgentFallbackNotice, AgentInstallMethod, AgentInstanceOption,
+    AgentInstanceOrigin, AgentInstanceUsageSnapshot, AgentLocalUsageSummary, AgentModelOption,
+    AgentModelSelection, AgentModelUsageSummary, AgentUsageLimits, AgentUsageUnavailableReason,
+    AgentUsageWindow, AgentUsageWindowKind, AgentVersionInfo, AgentVersionStatus, ApprovalDecision,
+    ApprovalPayload, AttachmentId, CapabilityChangeKind, CheckpointId, CheckpointPhase,
+    CheckpointSummary, CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId,
+    DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef,
+    MAX_MESSAGE_ATTACHMENTS, MOBILE_MAX_IMAGE_BYTES, McpDiscoveredFile, McpProbeSummary,
+    McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
+    ModelEffortOption, NoticeLevel, PendingRequestKind, PendingRequestView, PermissionMode,
+    PlanStep, PlanStepStatus, ProjectId, ProjectSummary, QuestionAnswer, QuestionItem,
+    QuestionOption, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
+    SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent, ThreadEventPayload, ThreadId,
+    ThreadStatus, ThreadSummary, UsageBucketSlice, UsageInstanceBreakdown, UsageKpiSummary,
+    UsageLogEntry, UsageModelBreakdown, UsageRange, UsageTimeBucket, WorktreeId, WorktreeStatus,
+    WorktreeSummary,
 };
 use crate::framing::FRAGMENT_MARKER;
 use crate::methods::{
@@ -41,18 +43,18 @@ use crate::methods::{
     AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
     AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
     AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentConfigureParams,
-    AgentConfigureResult, AgentDeleteParams, AgentDeleteResult, AgentListResult, AgentProbeParams,
-    AgentProbeResult, AgentUsageCheckParams, AgentUsageCheckResult, AgentVersionCheckParams,
-    AgentVersionCheckResult, AgentVersionUpdateParams, AgentVersionUpdateResult,
-    AttachmentReadParams, AttachmentReadResult, AttachmentUploadParams, AttachmentUploadResult,
-    CapabilitiesChangedParams, CheckpointCreateParams, CheckpointCreateResult,
-    CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams, CheckpointListResult,
-    CheckpointRestoreParams, CheckpointRestoreResult, CommandReceiptParams, CommandReceiptResult,
-    DESKTOP_ONLY_METHODS, DevicesListResult, DevicesRevokeParams, DevicesRevokeResult,
-    HostSetNameParams, HostSetNameResult, HostStatusResult, MOBILE_ALLOWED_METHODS,
-    McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult, McpListParams,
-    McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
-    McpUpsertParams, McpUpsertResult, PairingCancelParams, PairingCancelResult,
+    AgentConfigureResult, AgentDefaultsGetResult, AgentDefaultsSetParams, AgentDefaultsSetResult,
+    AgentDeleteParams, AgentDeleteResult, AgentListResult, AgentProbeParams, AgentProbeResult,
+    AgentUsageCheckParams, AgentUsageCheckResult, AgentVersionCheckParams, AgentVersionCheckResult,
+    AgentVersionUpdateParams, AgentVersionUpdateResult, AttachmentReadParams, AttachmentReadResult,
+    AttachmentUploadParams, AttachmentUploadResult, CapabilitiesChangedParams,
+    CheckpointCreateParams, CheckpointCreateResult, CheckpointDiffParams, CheckpointDiffResult,
+    CheckpointListParams, CheckpointListResult, CheckpointRestoreParams, CheckpointRestoreResult,
+    CommandReceiptParams, CommandReceiptResult, DESKTOP_ONLY_METHODS, DevicesListResult,
+    DevicesRevokeParams, DevicesRevokeResult, HostSetNameParams, HostSetNameResult,
+    HostStatusResult, MOBILE_ALLOWED_METHODS, McpDeleteParams, McpDeleteResult, McpImportParams,
+    McpImportResult, McpListParams, McpListResult, McpProbeParams, McpProbeResult, McpToggleParams,
+    McpToggleResult, McpUpsertParams, McpUpsertResult, PairingCancelParams, PairingCancelResult,
     PairingConfirmParams, PairingConfirmResult, PairingStartParams, PairingStartResult,
     PairingViewResult, ProjectAddParams, ProjectAddResult, ProjectChangedParams, ProjectListParams,
     ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, PushRegisterParams,
@@ -67,12 +69,12 @@ use crate::methods::{
     TerminalCloseParams, TerminalCloseResult, TerminalExitNotification, TerminalOpenParams,
     TerminalOpenResult, TerminalOutputNotification, TerminalResizeParams, TerminalResizeResult,
     TerminalWriteParams, TerminalWriteResult, ThreadChangedParams, ThreadCreateParams,
-    ThreadCreateResult, ThreadDeltaParams, ThreadDraftOptionsResult, ThreadEventParams,
-    ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
+    ThreadCreateResult, ThreadDeltaParams, ThreadDraftOptionsParams, ThreadDraftOptionsResult,
+    ThreadEventParams, ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
     ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
-    ThreadUpdateParams, ThreadUpdateResult, WorktreeCreateParams, WorktreeCreateResult,
-    WorktreeListParams, WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult,
-    desktop_only, notifications, shared,
+    ThreadUpdateParams, ThreadUpdateResult, UsageSummaryParams, UsageSummaryResult,
+    WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
+    WorktreeRemoveParams, WorktreeRemoveResult, desktop_only, notifications, shared,
 };
 use crate::noise::{
     FINGERPRINT_HEX_LEN, NOISE_DEFAULT_PROLOGUE, NOISE_PROTOCOL_NAME, PAIRING_CHECK_DOMAIN,
@@ -243,6 +245,16 @@ struct ProtocolV1Schema {
     agent_model_usage_summary: AgentModelUsageSummary,
     agent_local_usage_summary: AgentLocalUsageSummary,
     agent_instance_usage_snapshot: AgentInstanceUsageSnapshot,
+    usage_range: UsageRange,
+    usage_kpi_summary: UsageKpiSummary,
+    usage_bucket_slice: UsageBucketSlice,
+    usage_time_bucket: UsageTimeBucket,
+    usage_instance_breakdown: UsageInstanceBreakdown,
+    usage_model_breakdown: UsageModelBreakdown,
+    usage_log_entry: UsageLogEntry,
+    agent_model_selection: AgentModelSelection,
+    agent_defaults_config: AgentDefaultsConfig,
+    agent_fallback_notice: AgentFallbackNotice,
     agent_config_summary: AgentConfigSummary,
     agent_instance_option: AgentInstanceOption,
     worktree_summary: WorktreeSummary,
@@ -276,6 +288,7 @@ struct ProtocolV1Schema {
     project_list_result: ProjectListResult,
     thread_list_params: ThreadListParams,
     thread_list_result: ThreadListResult,
+    thread_draft_options_params: ThreadDraftOptionsParams,
     thread_draft_options_result: ThreadDraftOptionsResult,
     thread_create_params: ThreadCreateParams,
     thread_create_result: ThreadCreateResult,
@@ -412,6 +425,11 @@ struct ProtocolV1Schema {
     agent_version_update_result: AgentVersionUpdateResult,
     agent_usage_check_params: AgentUsageCheckParams,
     agent_usage_check_result: AgentUsageCheckResult,
+    usage_summary_params: UsageSummaryParams,
+    usage_summary_result: UsageSummaryResult,
+    agent_defaults_get_result: AgentDefaultsGetResult,
+    agent_defaults_set_params: AgentDefaultsSetParams,
+    agent_defaults_set_result: AgentDefaultsSetResult,
 
     // --- relay.rs ---
     relay_health_response: RelayHealthResponse,
@@ -777,6 +795,16 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "AgentModelUsageSummary"
         | "AgentLocalUsageSummary"
         | "AgentInstanceUsageSnapshot"
+        | "UsageRange"
+        | "UsageKpiSummary"
+        | "UsageBucketSlice"
+        | "UsageTimeBucket"
+        | "UsageInstanceBreakdown"
+        | "UsageModelBreakdown"
+        | "UsageLogEntry"
+        | "AgentModelSelection"
+        | "AgentDefaultsConfig"
+        | "AgentFallbackNotice"
         | "AgentConfigSummary"
         | "AgentInstanceOption"
         | "WorktreeSummary"
@@ -809,6 +837,7 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "ProjectListResult"
         | "ThreadListParams"
         | "ThreadListResult"
+        | "ThreadDraftOptionsParams"
         | "ThreadDraftOptionsResult"
         | "ThreadCreateParams"
         | "ThreadCreateResult"
@@ -927,6 +956,11 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "AgentVersionUpdateResult"
         | "AgentUsageCheckParams"
         | "AgentUsageCheckResult"
+        | "UsageSummaryParams"
+        | "UsageSummaryResult"
+        | "AgentDefaultsGetResult"
+        | "AgentDefaultsSetParams"
+        | "AgentDefaultsSetResult"
         | "PushRegisterParams"
         | "PushRegisterResult"
         | "PushUnregisterParams"
@@ -2388,6 +2422,9 @@ fn render_dart_constants() -> String {
         ("agentVersionCheck", desktop_only::AGENT_VERSION_CHECK),
         ("agentVersionUpdate", desktop_only::AGENT_VERSION_UPDATE),
         ("agentUsageCheck", desktop_only::AGENT_USAGE_CHECK),
+        ("usageSummary", desktop_only::USAGE_SUMMARY),
+        ("agentDefaultsGet", desktop_only::AGENT_DEFAULTS_GET),
+        ("agentDefaultsSet", desktop_only::AGENT_DEFAULTS_SET),
     ];
     writeln!(
         out,

@@ -5,15 +5,20 @@
 //! - Primary rail currently carries ONLY **首页** (top) and **设置** (pinned to bottom).
 
 use rune::{
-    Color, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Mods, Phase, Tx, col, el, icon, row, text,
+    Anim, Color, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, LineCap, Mods, Phase, Shape,
+    Transition, Tx, canvas, col, el, hairline, icon, row, text,
 };
-use rune_kit::{Menu, MenuEntry, MenuItem, Placement, Tooltip, TooltipAppearance, WindowTitlebar};
+use rune_kit::{
+    Menu, MenuEntry, MenuItem, Placement, Tooltip, TooltipAppearance, WindowTitlebar, popover,
+    scrim,
+};
 
 use crate::state::{
     AppSubmenu, DesktopState, PrimaryNav, RAIL_COLLAPSED_W, RAIL_EXPANDED_W, SettingsSection,
 };
 use crate::ui::icons;
-use crate::ui::theme::PigcodeTheme;
+use crate::ui::settings_agents::format_reset_countdown;
+use crate::ui::theme::{PigcodeTheme, hex_rgb, parse_hex_rgb};
 
 pub const TOPBAR_H: f32 = 40.0;
 pub const RING_MARGIN: f32 = 6.0;
@@ -381,7 +386,7 @@ pub fn build_windows_app_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
         .build(&t.kit, layer)
 }
 
-/// Drag-resizable left primary icon rail: ONLY **首页** (top) + **设置** (pinned bottom).
+/// Drag-resizable left primary icon rail: **首页** (top) + **使用量圆环** & **设置** (pinned bottom).
 pub fn build_icon_rail(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let expanded = state.rail_is_expanded();
 
@@ -396,8 +401,11 @@ pub fn build_icon_rail(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         |s: &mut DesktopState| {
             s.nav = PrimaryNav::Home;
             s.rail_hovered = None;
+            s.usage.ring_menu_open = false;
         },
     );
+
+    let usage_btn = rail_usage_item(state, t, layer, expanded);
 
     let settings_btn = rail_nav_item(
         state,
@@ -453,6 +461,7 @@ pub fn build_icon_rail(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<E
         .gap(4.0)
         .child(home_btn)
         .child(el().grow(1.0))
+        .child(usage_btn)
         .child(settings_btn);
 
     row()
@@ -477,6 +486,7 @@ fn rail_nav_item(
     let active = state.nav == item;
     let key = match item {
         PrimaryNav::Home => "rail-nav-home",
+        PrimaryNav::Usage => "rail-nav-usage",
         PrimaryNav::Settings => "rail-nav-settings",
     };
 
@@ -484,9 +494,13 @@ fn rail_nav_item(
         .key(key)
         .role("tab")
         .label(title)
+        .cursor(t.interactive_cursor())
         .h(32.0)
         .radius(8.0)
         .center_y()
+        .transition(Transition::none())
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
         .fill(if active {
             t.rail_active
         } else {
@@ -533,4 +547,368 @@ fn rail_nav_item(
             .open(tip_open)
             .build(&t.kit, layer)
     }
+}
+
+/// Vector remaining-quota ring with subtle centered soft diamond (`rune::canvas`).
+/// Full circle = 100% remaining, clockwise from 12 o'clock, shrinking as quota is spent.
+pub fn build_usage_ring_icon(
+    remaining_pct: Option<f32>,
+    ring_color: Color,
+    track_color: Color,
+    center_color: Color,
+    size: f32,
+) -> El {
+    let cx = size * 0.5;
+    let cy = size * 0.5;
+    let stroke_w = (size * 0.105).clamp(1.6, 2.1);
+    let r = (size * 0.5 - stroke_w * 0.85).max(3.0);
+    let segments: usize = 48;
+
+    let full_ring: Vec<[f32; 2]> = (0..segments)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2
+                + (i as f32 / segments as f32) * std::f32::consts::TAU;
+            [cx + r * a.cos(), cy + r * a.sin()]
+        })
+        .collect();
+
+    let mut shape = Shape::new().stroke_with(
+        full_ring.clone(),
+        true,
+        stroke_w,
+        LineCap::Round,
+        track_color,
+    );
+
+    if let Some(rem) = remaining_pct {
+        let clamped = rem.clamp(0.0, 100.0);
+        if clamped >= 99.5 {
+            shape = shape.stroke_with(full_ring, true, stroke_w, LineCap::Round, ring_color);
+        } else if clamped > 0.5 {
+            let frac = clamped / 100.0;
+            let steps = ((frac * segments as f32).ceil() as usize).max(6);
+            let sweep = frac * std::f32::consts::TAU;
+            let arc_pts: Vec<[f32; 2]> = (0..=steps)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / steps as f32) * sweep;
+                    [cx + r * a.cos(), cy + r * a.sin()]
+                })
+                .collect();
+            shape = shape.stroke(arc_pts, stroke_w, ring_color);
+        }
+    }
+
+    // Subtle soft-cornered diamond at center (matching reference icon silhouette).
+    let d = size * 0.20;
+    let c = d * 0.20;
+    let diamond = vec![
+        [cx - c, cy - d + c],
+        [cx + c, cy - d + c],
+        [cx + d - c, cy - c],
+        [cx + d - c, cy + c],
+        [cx + c, cy + d - c],
+        [cx - c, cy + d - c],
+        [cx - d + c, cy + c],
+        [cx - d + c, cy - c],
+    ];
+    shape = shape.fill(diamond, center_color);
+
+    canvas(shape).size(size, size).a11y_hidden()
+}
+
+fn rail_usage_item(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+    expanded: bool,
+) -> El {
+    let active = state.nav == PrimaryNav::Usage;
+    let ring = state.resolve_usage_ring_state();
+    let now_ms = crate::state::now_unix_ms();
+
+    let ring_color = match ring.remaining_pct {
+        Some(rem) if rem <= 10.0 => t.danger,
+        Some(rem) if rem <= 25.0 => t.warning,
+        Some(_) if active => t.text_primary,
+        Some(_) => t.text_secondary,
+        None => t.text_muted.alpha(0.55),
+    };
+    let track_color = t.text_muted.alpha(if t.dark { 0.26 } else { 0.22 });
+    let center_color = if ring.remaining_pct.is_some_and(|rem| rem <= 10.0) {
+        t.danger.alpha(0.72)
+    } else if !ring.is_auto
+        && let Some(hex) = ring.accent_color.as_deref()
+        && let Some((r, g, b)) = parse_hex_rgb(hex)
+    {
+        hex_rgb(r, g, b).alpha(0.78)
+    } else {
+        t.text_muted.alpha(if t.dark { 0.50 } else { 0.42 })
+    };
+
+    let ring_icon = build_usage_ring_icon(
+        ring.remaining_pct,
+        ring_color,
+        track_color,
+        center_color,
+        19.0,
+    );
+
+    let tooltip_label = match ring.remaining_pct {
+        Some(rem) => {
+            let win_part = ring
+                .window_label
+                .as_deref()
+                .map(|w| format!(" · {w}"))
+                .unwrap_or_default();
+            let cd_part = ring
+                .resets_at_ms
+                .and_then(|ms| format_reset_countdown(ms, now_ms))
+                .map(|cd| format!(" · {cd}"))
+                .unwrap_or_default();
+            format!(
+                "{}{} 剩余 {:.0}%{}（右键切换账号）",
+                ring.instance_name,
+                win_part,
+                rem.round(),
+                cd_part
+            )
+        }
+        None => "用量 · 查看全部账号用量与剩余额度（右键切换账号）".to_owned(),
+    };
+
+    let mut btn = row()
+        .key("rail-nav-usage")
+        .role("tab")
+        .label("用量")
+        .cursor(t.interactive_cursor())
+        .h(32.0)
+        .radius(8.0)
+        .center_y()
+        .transition(Transition::none())
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .fill(if active {
+            t.rail_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(|s: &mut DesktopState| {
+            s.open_usage_page();
+        })
+        .on_secondary_press(|s: &mut DesktopState, _point, _tx: &mut Tx| {
+            s.rail_hovered = None;
+            s.usage.ring_menu_open = !s.usage.ring_menu_open;
+        })
+        .on_hover_change(|s: &mut DesktopState, inside, _tx: &mut Tx| {
+            if inside {
+                s.rail_hovered = Some(PrimaryNav::Usage);
+            } else if s.rail_hovered == Some(PrimaryNav::Usage) {
+                s.rail_hovered = None;
+            }
+        });
+    if !active {
+        btn = btn.hover(t.hover).press(t.selected);
+    }
+
+    let trigger_el = if expanded {
+        let title_str = if ring.is_auto {
+            "用量".to_owned()
+        } else {
+            ring.instance_name.clone()
+        };
+        let mut r = btn
+            .w_full()
+            .px(8.0)
+            .gap(10.0)
+            .child(ring_icon)
+            .child(
+                text(title_str)
+                    .font(t.ty_ui)
+                    .color(if active {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            );
+        if let Some(rem) = ring.remaining_pct {
+            let pct_color = if rem <= 10.0 {
+                t.danger
+            } else if rem <= 25.0 {
+                t.warning
+            } else {
+                t.text_muted
+            };
+            r = r.child(
+                text(format!("{:.0}%", rem.round()))
+                    .font(t.ty_small)
+                    .color(pct_color),
+            );
+        }
+        r
+    } else {
+        btn = btn.w(32.0).justify_center().child(ring_icon);
+        let tip_open = state.rail_hovered == Some(PrimaryNav::Usage) && !state.usage.ring_menu_open;
+        Tooltip::new("rail-nav-usage-tip")
+            .trigger(btn)
+            .appearance(TooltipAppearance::Compact)
+            .placement(Placement::Right)
+            .label(tooltip_label)
+            .open(tip_open)
+            .build(&t.kit, layer)
+    };
+
+    if state.usage.ring_menu_open {
+        mount_usage_ring_account_menu(state, t, layer);
+    }
+
+    trigger_el
+}
+
+fn mount_usage_ring_account_menu(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) {
+    let cursor = t.interactive_cursor();
+    let agents = state.usage_host_agents();
+    let pinned_id = state.usage_ring_instance_id.as_deref();
+    let now_ms = crate::state::now_unix_ms();
+
+    let menu_item_row = |key: String,
+                         selected: bool,
+                         title: String,
+                         trailing_text: Option<String>,
+                         dot: Option<Color>,
+                         on_select: Box<dyn Fn(&mut DesktopState)>| {
+        let mut r = row()
+            .key(key)
+            .role("menuitem")
+            .cursor(cursor)
+            .w_full()
+            .h(30.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .transition(Transition::none())
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+            .fill(if selected {
+                t.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut DesktopState| on_select(s));
+        if !selected {
+            r = r.hover(t.hover).press(t.selected);
+        }
+        if let Some(c) = dot {
+            r = r.child(el().size(7.0, 7.0).radius(3.5).fill(c));
+        }
+        r = r.child(
+            text(title)
+                .font(t.ty_caption)
+                .color(if selected {
+                    t.text_primary
+                } else {
+                    t.text_secondary
+                })
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+        if let Some(tr) = trailing_text {
+            r = r.child(text(tr).font(t.ty_small).color(t.text_muted));
+        }
+        if selected {
+            r = r.child(icon(&icons::CHECK, 12.0).color(t.text_primary));
+        }
+        r
+    };
+
+    let mut body = col()
+        .key("rail-usage-ring-menu")
+        .w(232.0)
+        .padding(6.0)
+        .gap(2.0)
+        .child(
+            el().px(8.0)
+                .py(4.0)
+                .child(text("圆环显示账号").font(t.ty_small).color(t.text_muted)),
+        )
+        .child(menu_item_row(
+            "rail-ring-opt-auto".into(),
+            pinned_id.is_none(),
+            "自动（当前会话 / 最低余量）".into(),
+            None,
+            None,
+            Box::new(|s: &mut DesktopState| s.set_usage_ring_instance(None)),
+        ));
+
+    if !agents.is_empty() {
+        body = body.child(el().py(3.0).child(hairline(t.hairline).w_full()));
+    }
+
+    for inst in agents {
+        let is_sel = pinned_id == Some(inst.id.as_str());
+        let rem_label = inst
+            .usage_limits
+            .as_ref()
+            .and_then(|l| {
+                l.windows
+                    .iter()
+                    .filter(|w| w.resets_at_ms.is_none_or(|ms| ms > now_ms))
+                    .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+                    .or_else(|| l.windows.first())
+            })
+            .map(|w| {
+                let rem = (100.0 - w.used_percent.clamp(0.0, 100.0)).clamp(0.0, 100.0);
+                format!("剩 {:.0}%", rem.round())
+            });
+        let dot = inst
+            .accent_color
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .map(|(r, g, b)| hex_rgb(r, g, b));
+        let iid = inst.id.clone();
+        body = body.child(menu_item_row(
+            format!("rail-ring-opt-{}", inst.id),
+            is_sel,
+            inst.display_name,
+            rem_label,
+            dot,
+            Box::new(move |s: &mut DesktopState| s.set_usage_ring_instance(Some(iid.clone()))),
+        ));
+    }
+
+    body = body
+        .child(el().py(3.0).child(hairline(t.hairline).w_full()))
+        .child(menu_item_row(
+            "rail-ring-open-usage-page".into(),
+            false,
+            "打开用量详情页".into(),
+            None,
+            None,
+            Box::new(|s: &mut DesktopState| s.open_usage_page()),
+        ));
+
+    layer.push(
+        scrim::<DesktopState>("rail-usage-ring-scrim", |s| {
+            s.usage.ring_menu_open = false;
+        })
+        .fill(Color::TRANSPARENT),
+    );
+    let surface = popover::raised(&t.kit, body, 10.0).on_press(|_: &mut DesktopState| {});
+    layer.push(popover::anchored(
+        &t.kit,
+        surface,
+        "rail-nav-usage",
+        Placement::RightEnd,
+        6.0,
+    ));
 }

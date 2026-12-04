@@ -23,25 +23,26 @@ use pigcode_protocol::methods::{
     AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
     AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
     AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentConfigureParams,
-    AgentConfigureResult, AgentDeleteParams, AgentDeleteResult, AgentListResult, AgentProbeParams,
-    AgentProbeResult, AgentUsageCheckParams, AgentUsageCheckResult, AgentVersionCheckParams,
-    AgentVersionCheckResult, AgentVersionUpdateParams, AgentVersionUpdateResult,
-    AttachmentReadParams, AttachmentReadResult, AttachmentUploadParams, AttachmentUploadResult,
-    CheckpointCreateParams, CheckpointCreateResult, CheckpointDiffParams, CheckpointDiffResult,
-    CheckpointListParams, CheckpointListResult, CheckpointRestoreParams, CheckpointRestoreResult,
-    DevicesListResult, DevicesRevokeParams, HostSetNameParams, HostSetNameResult, HostStatusResult,
-    McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult, McpListParams,
-    McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
-    McpUpsertParams, McpUpsertResult, PairingCancelParams, PairingConfirmParams,
-    PairingConfirmResult, PairingStartParams, PairingStartResult, PairingViewResult,
-    ProjectAddParams, ProjectAddResult, ProjectListResult, ProjectRemoveParams, RelayClearResult,
-    RelayTestAndSaveParams, RelayTestAndSaveResult, RelayViewResult, RunAnswerQuestionParams,
-    RunInterruptParams, RunRespondApprovalParams, RunStartParams, RunStartResult,
-    SkillDeleteParams, SkillDeleteResult, SkillImportParams, SkillImportResult, SkillListParams,
-    SkillListResult, SkillReadParams, SkillReadResult, SkillToggleParams, SkillToggleResult,
-    SkillUpsertParams, SkillUpsertResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult, ThreadListParams,
-    ThreadListResult, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams,
+    AgentConfigureResult, AgentDefaultsGetResult, AgentDefaultsSetParams, AgentDefaultsSetResult,
+    AgentDeleteParams, AgentDeleteResult, AgentListResult, AgentProbeParams, AgentProbeResult,
+    AgentUsageCheckParams, AgentUsageCheckResult, AgentVersionCheckParams, AgentVersionCheckResult,
+    AgentVersionUpdateParams, AgentVersionUpdateResult, AttachmentReadParams, AttachmentReadResult,
+    AttachmentUploadParams, AttachmentUploadResult, CheckpointCreateParams, CheckpointCreateResult,
+    CheckpointDiffParams, CheckpointDiffResult, CheckpointListParams, CheckpointListResult,
+    CheckpointRestoreParams, CheckpointRestoreResult, DevicesListResult, DevicesRevokeParams,
+    HostSetNameParams, HostSetNameResult, HostStatusResult, McpDeleteParams, McpDeleteResult,
+    McpImportParams, McpImportResult, McpListParams, McpListResult, McpProbeParams, McpProbeResult,
+    McpToggleParams, McpToggleResult, McpUpsertParams, McpUpsertResult, PairingCancelParams,
+    PairingConfirmParams, PairingConfirmResult, PairingStartParams, PairingStartResult,
+    PairingViewResult, ProjectAddParams, ProjectAddResult, ProjectListResult, ProjectRemoveParams,
+    RelayClearResult, RelayTestAndSaveParams, RelayTestAndSaveResult, RelayViewResult,
+    RunAnswerQuestionParams, RunInterruptParams, RunRespondApprovalParams, RunStartParams,
+    RunStartResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams, SkillImportResult,
+    SkillListParams, SkillListResult, SkillReadParams, SkillReadResult, SkillToggleParams,
+    SkillToggleResult, SkillUpsertParams, SkillUpsertResult, ThreadCreateParams,
+    ThreadCreateResult, ThreadDraftOptionsParams, ThreadDraftOptionsResult, ThreadEventsParams,
+    ThreadEventsResult, ThreadListParams, ThreadListResult, ThreadSubscribeParams,
+    ThreadSubscribeResult, ThreadUpdateParams, UsageSummaryParams, UsageSummaryResult,
     WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
     desktop_only, shared,
 };
@@ -50,11 +51,12 @@ use pigcode_protocol::pairing::{DesktopPairPayload, TransportChannel};
 use pigcode_protocol::relay::RelayApnsEnvironment;
 use pigcode_protocol::rpc::{RpcMessage, RpcRequest};
 use pigcode_protocol::{
-    AcpProbeResult, AgentAuthPhase, AgentAuthStatusResult, AgentInstanceOption, ApprovalDecision,
-    AttachmentId, CheckpointId, CheckpointSummary, CommandId, DeviceId, DeviceRole, DeviceSummary,
-    HostEvent, HostId, HostSummary, McpProbeSummary, McpServerEntry, PROTOCOL_VERSION,
-    PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestId, RunId, SkillDetail,
-    SkillRef, SkillSummary, ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
+    AcpProbeResult, AgentAuthPhase, AgentAuthStatusResult, AgentDefaultsConfig,
+    AgentFallbackNotice, AgentInstanceOption, ApprovalDecision, AttachmentId, CheckpointId,
+    CheckpointSummary, CommandId, DeviceId, DeviceRole, DeviceSummary, HostEvent, HostId,
+    HostSummary, McpProbeSummary, McpServerEntry, PROTOCOL_VERSION, PermissionMode, ProjectId,
+    ProjectSummary, QuestionAnswer, RequestId, RunId, SkillDetail, SkillRef, SkillSummary,
+    ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -100,6 +102,8 @@ pub struct DesktopUiPrefs {
     pub onboarding_completed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_check_app_updates: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_ring_instance_id: Option<String>,
 }
 
 /// Host M3 capability status surfaced from `host.status` (APNs offline push + remote terminal).
@@ -131,6 +135,9 @@ pub struct HostHydrationPayload {
     pub project_git_info: HashMap<ProjectId, (bool, Option<String>)>,
     pub agents: Vec<AgentInstanceOption>,
     pub default_instance_id: Option<String>,
+    pub default_model_id: Option<String>,
+    pub fallback_notice: Option<AgentFallbackNotice>,
+    pub agent_defaults: AgentDefaultsConfig,
     pub relay_view: Option<RelayViewResult>,
     pub pairing_view: Option<PairingViewResult>,
     pub devices: Vec<DeviceSummary>,
@@ -326,6 +333,21 @@ pub enum BridgeCommand {
         host_id: HostId,
         instance_id: Option<String>,
         force_refresh: bool,
+    },
+    UsageSummary {
+        host_id: HostId,
+        params: UsageSummaryParams,
+    },
+    AgentDefaultsGet {
+        host_id: HostId,
+    },
+    AgentDefaultsSet {
+        host_id: HostId,
+        params: AgentDefaultsSetParams,
+    },
+    FetchDraftOptions {
+        host_id: HostId,
+        project_id: Option<ProjectId>,
     },
     AcpRegistryList {
         host_id: HostId,
@@ -592,6 +614,23 @@ pub enum BridgeEvent {
         host_id: HostId,
         instance_id: Option<String>,
         result: Result<AgentUsageCheckResult, String>,
+    },
+    UsageSummaryLoaded {
+        host_id: HostId,
+        result: Result<UsageSummaryResult, String>,
+    },
+    AgentDefaultsLoaded {
+        host_id: HostId,
+        result: Result<AgentDefaultsConfig, String>,
+    },
+    AgentDefaultsUpdated {
+        host_id: HostId,
+        result: Result<AgentDefaultsConfig, String>,
+    },
+    DraftOptionsLoaded {
+        host_id: HostId,
+        project_id: Option<ProjectId>,
+        result: Result<ThreadDraftOptionsResult, String>,
     },
     AcpRegistryLoaded {
         host_id: HostId,
@@ -980,6 +1019,27 @@ async fn run_bridge_actor(
     if let Ok(hydrated) = hydrate_local_host(&ctx.local_rpc, &ctx.local_host_id).await {
         ctx.emitter
             .send(BridgeEvent::HostHydrated(Box::new(hydrated)));
+        // Non-blocking warm-up so the bottom-rail remaining-quota ring populates shortly after launch.
+        let warm_rpc = ctx.local_rpc.clone();
+        let warm_host_id = ctx.local_host_id.clone();
+        let warm_emitter = ctx.emitter.clone();
+        drop(tokio::spawn(async move {
+            let params = AgentUsageCheckParams {
+                instance_id: None,
+                force_refresh: false,
+            };
+            let result = local_call::<_, AgentUsageCheckResult>(
+                &warm_rpc,
+                desktop_only::AGENT_USAGE_CHECK,
+                Some(&params),
+            )
+            .await;
+            warm_emitter.send(BridgeEvent::AgentUsageChecked {
+                host_id: warm_host_id,
+                instance_id: None,
+                result,
+            });
+        }));
     }
 
     // Attempt background reconnect to any saved remote hosts.
@@ -1033,6 +1093,24 @@ async fn run_bridge_actor(
                                     hydrated.slot.summary.name = creds.host_name.clone();
                                 }
                                 ctx.emitter.send(BridgeEvent::HostHydrated(Box::new(hydrated)));
+                                let warm_session = session.clone();
+                                let warm_host_id = hid.clone();
+                                let warm_emitter = ctx.emitter.clone();
+                                drop(tokio::spawn(async move {
+                                    let params = AgentUsageCheckParams {
+                                        instance_id: None,
+                                        force_refresh: false,
+                                    };
+                                    let result = warm_session
+                                        .agent_usage_check(&params)
+                                        .await
+                                        .map_err(|e| e.to_string());
+                                    warm_emitter.send(BridgeEvent::AgentUsageChecked {
+                                        host_id: warm_host_id,
+                                        instance_id: None,
+                                        result,
+                                    });
+                                }));
                             }
                             Err(err) => {
                                 ctx.emitter.send(BridgeEvent::Error(format!(
@@ -2129,6 +2207,115 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             Err(err) => ctx.emitter.send(BridgeEvent::AgentUsageChecked {
                 host_id,
                 instance_id,
+                result: Err(err),
+            }),
+        },
+        BridgeCommand::UsageSummary { host_id, params } => match resolve_rpc_target(ctx, &host_id) {
+            Ok(target) => {
+                let emitter = ctx.emitter.clone();
+                drop(tokio::spawn(async move {
+                    let result = match &target {
+                        RpcTarget::Local(_) => {
+                            target
+                                .call_typed::<_, UsageSummaryResult>(
+                                    desktop_only::USAGE_SUMMARY,
+                                    Some(&params),
+                                )
+                                .await
+                        }
+                        RpcTarget::Remote(remote) => remote
+                            .usage_summary(&params)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    };
+                    emitter.send(BridgeEvent::UsageSummaryLoaded { host_id, result });
+                }));
+            }
+            Err(err) => ctx.emitter.send(BridgeEvent::UsageSummaryLoaded {
+                host_id,
+                result: Err(err),
+            }),
+        },
+        BridgeCommand::AgentDefaultsGet { host_id } => match resolve_rpc_target(ctx, &host_id) {
+            Ok(target) => {
+                let emitter = ctx.emitter.clone();
+                drop(tokio::spawn(async move {
+                    let result = match &target {
+                        RpcTarget::Local(_) => target
+                            .call_typed::<Value, AgentDefaultsGetResult>(
+                                desktop_only::AGENT_DEFAULTS_GET,
+                                None,
+                            )
+                            .await
+                            .map(|r| r.defaults),
+                        RpcTarget::Remote(remote) => remote
+                            .agent_defaults_get()
+                            .await
+                            .map(|r| r.defaults)
+                            .map_err(|e| e.to_string()),
+                    };
+                    emitter.send(BridgeEvent::AgentDefaultsLoaded { host_id, result });
+                }));
+            }
+            Err(err) => ctx.emitter.send(BridgeEvent::AgentDefaultsLoaded {
+                host_id,
+                result: Err(err),
+            }),
+        },
+        BridgeCommand::AgentDefaultsSet { host_id, params } => {
+            match resolve_rpc_target(ctx, &host_id) {
+                Ok(target) => {
+                    let emitter = ctx.emitter.clone();
+                    drop(tokio::spawn(async move {
+                        let result = match &target {
+                            RpcTarget::Local(_) => target
+                                .call_typed::<_, AgentDefaultsSetResult>(
+                                    desktop_only::AGENT_DEFAULTS_SET,
+                                    Some(&params),
+                                )
+                                .await
+                                .map(|r| r.defaults),
+                            RpcTarget::Remote(remote) => remote
+                                .agent_defaults_set(&params)
+                                .await
+                                .map(|r| r.defaults)
+                                .map_err(|e| e.to_string()),
+                        };
+                        emitter.send(BridgeEvent::AgentDefaultsUpdated { host_id, result });
+                    }));
+                }
+                Err(err) => ctx.emitter.send(BridgeEvent::AgentDefaultsUpdated {
+                    host_id,
+                    result: Err(err),
+                }),
+            }
+        }
+        BridgeCommand::FetchDraftOptions {
+            host_id,
+            project_id,
+        } => match resolve_rpc_target(ctx, &host_id) {
+            Ok(target) => {
+                let emitter = ctx.emitter.clone();
+                let params = ThreadDraftOptionsParams {
+                    project_id: project_id.clone(),
+                };
+                drop(tokio::spawn(async move {
+                    let result = target
+                        .call_typed::<_, ThreadDraftOptionsResult>(
+                            shared::THREAD_DRAFT_OPTIONS,
+                            Some(&params),
+                        )
+                        .await;
+                    emitter.send(BridgeEvent::DraftOptionsLoaded {
+                        host_id,
+                        project_id,
+                        result,
+                    });
+                }));
+            }
+            Err(err) => ctx.emitter.send(BridgeEvent::DraftOptionsLoaded {
+                host_id,
+                project_id,
                 result: Err(err),
             }),
         },
@@ -3261,7 +3448,17 @@ async fn hydrate_local_host(
             .unwrap_or(ThreadDraftOptionsResult {
                 instances: Vec::new(),
                 default_instance_id: None,
+                default_model_id: None,
+                fallback_notice: None,
             });
+    let agent_defaults = local_call::<Value, AgentDefaultsGetResult>(
+        rpc,
+        desktop_only::AGENT_DEFAULTS_GET,
+        None,
+    )
+    .await
+    .map(|r| r.defaults)
+    .unwrap_or_default();
     let relay_view = local_call::<Value, RelayViewResult>(rpc, desktop_only::RELAY_VIEW, None)
         .await
         .ok();
@@ -3332,6 +3529,9 @@ async fn hydrate_local_host(
         project_git_info,
         agents: draft.instances,
         default_instance_id: draft.default_instance_id,
+        default_model_id: draft.default_model_id,
+        fallback_notice: draft.fallback_notice,
+        agent_defaults,
         relay_view,
         pairing_view,
         devices,
@@ -3367,7 +3567,14 @@ async fn hydrate_remote_host(session: &RemoteRpcSession) -> Result<HostHydration
         .unwrap_or(ThreadDraftOptionsResult {
             instances: Vec::new(),
             default_instance_id: None,
+            default_model_id: None,
+            fallback_notice: None,
         });
+    let agent_defaults = session
+        .agent_defaults_get()
+        .await
+        .map(|r| r.defaults)
+        .unwrap_or_default();
     let relay_view = session
         .call_typed::<Value, RelayViewResult>(desktop_only::RELAY_VIEW, None)
         .await
@@ -3439,6 +3646,9 @@ async fn hydrate_remote_host(session: &RemoteRpcSession) -> Result<HostHydration
         project_git_info,
         agents: draft.instances,
         default_instance_id: draft.default_instance_id,
+        default_model_id: draft.default_model_id,
+        fallback_notice: draft.fallback_notice,
+        agent_defaults,
         relay_view,
         pairing_view,
         devices,

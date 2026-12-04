@@ -124,7 +124,10 @@
       "agent.authLogout",
       "agent.versionCheck",
       "agent.versionUpdate",
-      "agent.usageCheck"
+      "agent.usageCheck",
+      "usage.summary",
+      "agent.defaultsGet",
+      "agent.defaultsSet"
     ],
     "admin": [
       "host.status",

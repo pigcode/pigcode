@@ -607,6 +607,33 @@ enum ThreadStatus {
   String toJson() => wireValue;
 }
 
+/// Time window preset for the desktop Usage dashboard (`usage.summary`).
+enum UsageRange {
+  today('today'),
+  last7Days('last7-days'),
+  last30Days('last30-days'),
+  all('all'),
+  unknown('unknown');
+
+  const UsageRange(this.wireValue);
+
+  final String wireValue;
+
+  /// Parses a wire value, degrading unknown values to [unknown].
+  static UsageRange fromJson(Object? raw) {
+    if (raw is String) {
+      for (final value in values) {
+        if (value.wireValue == raw) {
+          return value;
+        }
+      }
+    }
+    return unknown;
+  }
+
+  String toJson() => wireValue;
+}
+
 /// Status of a session workspace Git worktree.
 enum WorktreeStatus {
   active('active'),
@@ -1089,6 +1116,109 @@ final class AgentConfigSummary {
   String toString() => 'AgentConfigSummary(args: $args, authMethodId: $authMethodId, command: $command, configDir: $configDir, env: $env, gcpLocation: $gcpLocation, gcpProject: $gcpProject, hasApiKey: $hasApiKey, liveOnly: $liveOnly, resolvedBinaryPath: $resolvedBinaryPath, secretEnvKeys: $secretEnvKeys, shadowHome: $shadowHome)';
 }
 
+/// Host-persisted global default Agent selection, quota-exhaustion fallback, and per-project overrides.
+final class AgentDefaultsConfig {
+  const AgentDefaultsConfig({
+    this.defaultSelection,
+    this.fallbackSelection,
+    this.projectOverrides,
+  });
+
+  factory AgentDefaultsConfig.fromJson(Map<String, Object?> json) {
+    return AgentDefaultsConfig(
+      defaultSelection: readOptionalJsonModel(json, 'defaultSelection', AgentModelSelection.fromJson),
+      fallbackSelection: readOptionalJsonModel(json, 'fallbackSelection', AgentModelSelection.fromJson),
+      projectOverrides: json['projectOverrides'],
+    );
+  }
+
+  final AgentModelSelection? defaultSelection;
+  final AgentModelSelection? fallbackSelection;
+  final Object? projectOverrides;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (defaultSelection case final value?) 'defaultSelection': value.toJson(),
+        if (fallbackSelection case final value?) 'fallbackSelection': value.toJson(),
+        'projectOverrides': projectOverrides,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentDefaultsConfig &&
+          defaultSelection == other.defaultSelection &&
+          fallbackSelection == other.fallbackSelection &&
+          jsonDeepEquals(projectOverrides, other.projectOverrides));
+
+  @override
+  int get hashCode => Object.hash(
+        defaultSelection.hashCode,
+        fallbackSelection.hashCode,
+        jsonDeepHash(projectOverrides),
+      );
+
+  @override
+  String toString() => 'AgentDefaultsConfig(defaultSelection: $defaultSelection, fallbackSelection: $fallbackSelection, projectOverrides: $projectOverrides)';
+}
+
+/// Quiet notification metadata emitted on `thread.draftOptions` when quota exhaustion triggered
+/// automatic fallback from the configured default instance to the fallback instance.
+final class AgentFallbackNotice {
+  const AgentFallbackNotice({
+    required this.fromDisplayName,
+    required this.fromInstanceId,
+    required this.toDisplayName,
+    required this.toInstanceId,
+    required this.windowLabel,
+  });
+
+  factory AgentFallbackNotice.fromJson(Map<String, Object?> json) {
+    return AgentFallbackNotice(
+      fromDisplayName: readJsonString(json, 'fromDisplayName'),
+      fromInstanceId: readJsonString(json, 'fromInstanceId'),
+      toDisplayName: readJsonString(json, 'toDisplayName'),
+      toInstanceId: readJsonString(json, 'toInstanceId'),
+      windowLabel: readJsonString(json, 'windowLabel'),
+    );
+  }
+
+  final String fromDisplayName;
+  final String fromInstanceId;
+  final String toDisplayName;
+  final String toInstanceId;
+  final String windowLabel;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'fromDisplayName': fromDisplayName,
+        'fromInstanceId': fromInstanceId,
+        'toDisplayName': toDisplayName,
+        'toInstanceId': toInstanceId,
+        'windowLabel': windowLabel,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentFallbackNotice &&
+          fromDisplayName == other.fromDisplayName &&
+          fromInstanceId == other.fromInstanceId &&
+          toDisplayName == other.toDisplayName &&
+          toInstanceId == other.toInstanceId &&
+          windowLabel == other.windowLabel);
+
+  @override
+  int get hashCode => Object.hash(
+        fromDisplayName.hashCode,
+        fromInstanceId.hashCode,
+        toDisplayName.hashCode,
+        toInstanceId.hashCode,
+        windowLabel.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentFallbackNotice(fromDisplayName: $fromDisplayName, fromInstanceId: $fromInstanceId, toDisplayName: $toDisplayName, toInstanceId: $toInstanceId, windowLabel: $windowLabel)';
+}
+
 /// Configured agent instance offered in thread draft options and agent management.
 final class AgentInstanceOption {
   const AgentInstanceOption({
@@ -1471,6 +1601,45 @@ final class AgentModelOption {
 
   @override
   String toString() => 'AgentModelOption(contextWindow: $contextWindow, defaultEffort: $defaultEffort, displayName: $displayName, efforts: $efforts, id: $id)';
+}
+
+/// Concrete Agent instance + optional model selection used for global/project defaults & fallback.
+final class AgentModelSelection {
+  const AgentModelSelection({
+    required this.instanceId,
+    this.modelId,
+  });
+
+  factory AgentModelSelection.fromJson(Map<String, Object?> json) {
+    return AgentModelSelection(
+      instanceId: readJsonString(json, 'instanceId'),
+      modelId: readOptionalJsonString(json, 'modelId'),
+    );
+  }
+
+  final String instanceId;
+  final String? modelId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'instanceId': instanceId,
+        if (modelId != null) 'modelId': modelId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentModelSelection &&
+          instanceId == other.instanceId &&
+          modelId == other.modelId);
+
+  @override
+  int get hashCode => Object.hash(
+        instanceId.hashCode,
+        modelId.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentModelSelection(instanceId: $instanceId, modelId: $modelId)';
 }
 
 /// Per-model token & cost rollup inside `AgentLocalUsageSummary`.
@@ -3224,6 +3393,450 @@ final class ThreadSummary {
 
   @override
   String toString() => 'ThreadSummary(archived: $archived, defaultAgentId: $defaultAgentId, defaultInstanceId: $defaultInstanceId, hostId: $hostId, id: $id, lastAgentId: $lastAgentId, lastModelId: $lastModelId, lastRunId: $lastRunId, latestSeq: $latestSeq, pendingKind: $pendingKind, permissionMode: $permissionMode, pinned: $pinned, planMode: $planMode, projectId: $projectId, readSeq: $readSeq, status: $status, title: $title, unread: $unread, updatedAt: $updatedAt, worktreeId: $worktreeId)';
+}
+
+/// Per-instance contribution slice inside a `UsageTimeBucket`.
+final class UsageBucketSlice {
+  const UsageBucketSlice({
+    required this.costUsd,
+    required this.instanceId,
+    required this.providerKind,
+    required this.totalTokens,
+  });
+
+  factory UsageBucketSlice.fromJson(Map<String, Object?> json) {
+    return UsageBucketSlice(
+      costUsd: readJsonDouble(json, 'costUsd'),
+      instanceId: readJsonString(json, 'instanceId'),
+      providerKind: readJsonString(json, 'providerKind'),
+      totalTokens: readJsonInt(json, 'totalTokens'),
+    );
+  }
+
+  final double costUsd;
+  final String instanceId;
+  final String providerKind;
+  final int totalTokens;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'costUsd': costUsd,
+        'instanceId': instanceId,
+        'providerKind': providerKind,
+        'totalTokens': totalTokens,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is UsageBucketSlice &&
+          costUsd == other.costUsd &&
+          instanceId == other.instanceId &&
+          providerKind == other.providerKind &&
+          totalTokens == other.totalTokens);
+
+  @override
+  int get hashCode => Object.hash(
+        costUsd.hashCode,
+        instanceId.hashCode,
+        providerKind.hashCode,
+        totalTokens.hashCode,
+      );
+
+  @override
+  String toString() => 'UsageBucketSlice(costUsd: $costUsd, instanceId: $instanceId, providerKind: $providerKind, totalTokens: $totalTokens)';
+}
+
+/// Per-instance aggregated usage breakdown row returned by `usage.summary`.
+final class UsageInstanceBreakdown {
+  const UsageInstanceBreakdown({
+    this.accentColor,
+    required this.cacheHitRate,
+    required this.cachedInputTokens,
+    this.costUsd,
+    required this.displayName,
+    required this.inputTokens,
+    required this.instanceId,
+    required this.outputTokens,
+    required this.providerKind,
+    required this.sharePercent,
+    required this.totalTokens,
+    required this.turns,
+  });
+
+  factory UsageInstanceBreakdown.fromJson(Map<String, Object?> json) {
+    return UsageInstanceBreakdown(
+      accentColor: readOptionalJsonString(json, 'accentColor'),
+      cacheHitRate: readJsonDouble(json, 'cacheHitRate'),
+      cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
+      costUsd: readOptionalJsonDouble(json, 'costUsd'),
+      displayName: readJsonString(json, 'displayName'),
+      inputTokens: readJsonInt(json, 'inputTokens'),
+      instanceId: readJsonString(json, 'instanceId'),
+      outputTokens: readJsonInt(json, 'outputTokens'),
+      providerKind: readJsonString(json, 'providerKind'),
+      sharePercent: readJsonDouble(json, 'sharePercent'),
+      totalTokens: readJsonInt(json, 'totalTokens'),
+      turns: readJsonInt(json, 'turns'),
+    );
+  }
+
+  final String? accentColor;
+  final double cacheHitRate;
+  final int cachedInputTokens;
+  final double? costUsd;
+  final String displayName;
+  final int inputTokens;
+  final String instanceId;
+  final int outputTokens;
+  final String providerKind;
+  final double sharePercent;
+  final int totalTokens;
+  final int turns;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (accentColor != null) 'accentColor': accentColor,
+        'cacheHitRate': cacheHitRate,
+        'cachedInputTokens': cachedInputTokens,
+        if (costUsd != null) 'costUsd': costUsd,
+        'displayName': displayName,
+        'inputTokens': inputTokens,
+        'instanceId': instanceId,
+        'outputTokens': outputTokens,
+        'providerKind': providerKind,
+        'sharePercent': sharePercent,
+        'totalTokens': totalTokens,
+        'turns': turns,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is UsageInstanceBreakdown &&
+          accentColor == other.accentColor &&
+          cacheHitRate == other.cacheHitRate &&
+          cachedInputTokens == other.cachedInputTokens &&
+          costUsd == other.costUsd &&
+          displayName == other.displayName &&
+          inputTokens == other.inputTokens &&
+          instanceId == other.instanceId &&
+          outputTokens == other.outputTokens &&
+          providerKind == other.providerKind &&
+          sharePercent == other.sharePercent &&
+          totalTokens == other.totalTokens &&
+          turns == other.turns);
+
+  @override
+  int get hashCode => Object.hash(
+        accentColor.hashCode,
+        cacheHitRate.hashCode,
+        cachedInputTokens.hashCode,
+        costUsd.hashCode,
+        displayName.hashCode,
+        inputTokens.hashCode,
+        instanceId.hashCode,
+        outputTokens.hashCode,
+        providerKind.hashCode,
+        sharePercent.hashCode,
+        totalTokens.hashCode,
+        turns.hashCode,
+      );
+
+  @override
+  String toString() => 'UsageInstanceBreakdown(accentColor: $accentColor, cacheHitRate: $cacheHitRate, cachedInputTokens: $cachedInputTokens, costUsd: $costUsd, displayName: $displayName, inputTokens: $inputTokens, instanceId: $instanceId, outputTokens: $outputTokens, providerKind: $providerKind, sharePercent: $sharePercent, totalTokens: $totalTokens, turns: $turns)';
+}
+
+/// Top-level Hero KPI rollup returned by `usage.summary`.
+final class UsageKpiSummary {
+  const UsageKpiSummary({
+    required this.cacheHitRate,
+    required this.cachedInputTokens,
+    this.estimatedCostUsd,
+    required this.inputTokens,
+    required this.outputTokens,
+    required this.totalTokens,
+    required this.totalTurns,
+  });
+
+  factory UsageKpiSummary.fromJson(Map<String, Object?> json) {
+    return UsageKpiSummary(
+      cacheHitRate: readJsonDouble(json, 'cacheHitRate'),
+      cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
+      estimatedCostUsd: readOptionalJsonDouble(json, 'estimatedCostUsd'),
+      inputTokens: readJsonInt(json, 'inputTokens'),
+      outputTokens: readJsonInt(json, 'outputTokens'),
+      totalTokens: readJsonInt(json, 'totalTokens'),
+      totalTurns: readJsonInt(json, 'totalTurns'),
+    );
+  }
+
+  final double cacheHitRate;
+  final int cachedInputTokens;
+  final double? estimatedCostUsd;
+  final int inputTokens;
+  final int outputTokens;
+  final int totalTokens;
+  final int totalTurns;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'cacheHitRate': cacheHitRate,
+        'cachedInputTokens': cachedInputTokens,
+        if (estimatedCostUsd != null) 'estimatedCostUsd': estimatedCostUsd,
+        'inputTokens': inputTokens,
+        'outputTokens': outputTokens,
+        'totalTokens': totalTokens,
+        'totalTurns': totalTurns,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is UsageKpiSummary &&
+          cacheHitRate == other.cacheHitRate &&
+          cachedInputTokens == other.cachedInputTokens &&
+          estimatedCostUsd == other.estimatedCostUsd &&
+          inputTokens == other.inputTokens &&
+          outputTokens == other.outputTokens &&
+          totalTokens == other.totalTokens &&
+          totalTurns == other.totalTurns);
+
+  @override
+  int get hashCode => Object.hash(
+        cacheHitRate.hashCode,
+        cachedInputTokens.hashCode,
+        estimatedCostUsd.hashCode,
+        inputTokens.hashCode,
+        outputTokens.hashCode,
+        totalTokens.hashCode,
+        totalTurns.hashCode,
+      );
+
+  @override
+  String toString() => 'UsageKpiSummary(cacheHitRate: $cacheHitRate, cachedInputTokens: $cachedInputTokens, estimatedCostUsd: $estimatedCostUsd, inputTokens: $inputTokens, outputTokens: $outputTokens, totalTokens: $totalTokens, totalTurns: $totalTurns)';
+}
+
+/// Single recent invocation log entry returned by `usage.summary`.
+final class UsageLogEntry {
+  const UsageLogEntry({
+    required this.cachedInputTokens,
+    this.costUsd,
+    required this.createdAtMs,
+    required this.displayName,
+    required this.id,
+    required this.inputTokens,
+    required this.instanceId,
+    required this.modelId,
+    required this.outputTokens,
+    required this.providerKind,
+  });
+
+  factory UsageLogEntry.fromJson(Map<String, Object?> json) {
+    return UsageLogEntry(
+      cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
+      costUsd: readOptionalJsonDouble(json, 'costUsd'),
+      createdAtMs: readJsonInt(json, 'createdAtMs'),
+      displayName: readJsonString(json, 'displayName'),
+      id: readJsonString(json, 'id'),
+      inputTokens: readJsonInt(json, 'inputTokens'),
+      instanceId: readJsonString(json, 'instanceId'),
+      modelId: readJsonString(json, 'modelId'),
+      outputTokens: readJsonInt(json, 'outputTokens'),
+      providerKind: readJsonString(json, 'providerKind'),
+    );
+  }
+
+  final int cachedInputTokens;
+  final double? costUsd;
+  final int createdAtMs;
+  final String displayName;
+  final String id;
+  final int inputTokens;
+  final String instanceId;
+  final String modelId;
+  final int outputTokens;
+  final String providerKind;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'cachedInputTokens': cachedInputTokens,
+        if (costUsd != null) 'costUsd': costUsd,
+        'createdAtMs': createdAtMs,
+        'displayName': displayName,
+        'id': id,
+        'inputTokens': inputTokens,
+        'instanceId': instanceId,
+        'modelId': modelId,
+        'outputTokens': outputTokens,
+        'providerKind': providerKind,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is UsageLogEntry &&
+          cachedInputTokens == other.cachedInputTokens &&
+          costUsd == other.costUsd &&
+          createdAtMs == other.createdAtMs &&
+          displayName == other.displayName &&
+          id == other.id &&
+          inputTokens == other.inputTokens &&
+          instanceId == other.instanceId &&
+          modelId == other.modelId &&
+          outputTokens == other.outputTokens &&
+          providerKind == other.providerKind);
+
+  @override
+  int get hashCode => Object.hash(
+        cachedInputTokens.hashCode,
+        costUsd.hashCode,
+        createdAtMs.hashCode,
+        displayName.hashCode,
+        id.hashCode,
+        inputTokens.hashCode,
+        instanceId.hashCode,
+        modelId.hashCode,
+        outputTokens.hashCode,
+        providerKind.hashCode,
+      );
+
+  @override
+  String toString() => 'UsageLogEntry(cachedInputTokens: $cachedInputTokens, costUsd: $costUsd, createdAtMs: $createdAtMs, displayName: $displayName, id: $id, inputTokens: $inputTokens, instanceId: $instanceId, modelId: $modelId, outputTokens: $outputTokens, providerKind: $providerKind)';
+}
+
+/// Per-model aggregated usage breakdown row returned by `usage.summary`.
+final class UsageModelBreakdown {
+  const UsageModelBreakdown({
+    required this.cachedInputTokens,
+    this.costUsd,
+    required this.inputTokens,
+    required this.modelId,
+    required this.outputTokens,
+    required this.totalTokens,
+    required this.turns,
+  });
+
+  factory UsageModelBreakdown.fromJson(Map<String, Object?> json) {
+    return UsageModelBreakdown(
+      cachedInputTokens: readJsonInt(json, 'cachedInputTokens'),
+      costUsd: readOptionalJsonDouble(json, 'costUsd'),
+      inputTokens: readJsonInt(json, 'inputTokens'),
+      modelId: readJsonString(json, 'modelId'),
+      outputTokens: readJsonInt(json, 'outputTokens'),
+      totalTokens: readJsonInt(json, 'totalTokens'),
+      turns: readJsonInt(json, 'turns'),
+    );
+  }
+
+  final int cachedInputTokens;
+  final double? costUsd;
+  final int inputTokens;
+  final String modelId;
+  final int outputTokens;
+  final int totalTokens;
+  final int turns;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'cachedInputTokens': cachedInputTokens,
+        if (costUsd != null) 'costUsd': costUsd,
+        'inputTokens': inputTokens,
+        'modelId': modelId,
+        'outputTokens': outputTokens,
+        'totalTokens': totalTokens,
+        'turns': turns,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is UsageModelBreakdown &&
+          cachedInputTokens == other.cachedInputTokens &&
+          costUsd == other.costUsd &&
+          inputTokens == other.inputTokens &&
+          modelId == other.modelId &&
+          outputTokens == other.outputTokens &&
+          totalTokens == other.totalTokens &&
+          turns == other.turns);
+
+  @override
+  int get hashCode => Object.hash(
+        cachedInputTokens.hashCode,
+        costUsd.hashCode,
+        inputTokens.hashCode,
+        modelId.hashCode,
+        outputTokens.hashCode,
+        totalTokens.hashCode,
+        turns.hashCode,
+      );
+
+  @override
+  String toString() => 'UsageModelBreakdown(cachedInputTokens: $cachedInputTokens, costUsd: $costUsd, inputTokens: $inputTokens, modelId: $modelId, outputTokens: $outputTokens, totalTokens: $totalTokens, turns: $turns)';
+}
+
+/// Single time-series bucket returned by `usage.summary` (hourly for `Today`, daily/weekly otherwise).
+final class UsageTimeBucket {
+  const UsageTimeBucket({
+    this.byInstance = const <UsageBucketSlice>[],
+    required this.costUsd,
+    required this.endMs,
+    required this.label,
+    required this.startMs,
+    required this.totalTokens,
+    required this.turns,
+  });
+
+  factory UsageTimeBucket.fromJson(Map<String, Object?> json) {
+    return UsageTimeBucket(
+      byInstance: readOptionalJsonList<UsageBucketSlice>(json, 'byInstance', (item) => UsageBucketSlice.fromJson(coerceJsonObject(item, 'byInstance'))) ?? const <UsageBucketSlice>[],
+      costUsd: readJsonDouble(json, 'costUsd'),
+      endMs: readJsonInt(json, 'endMs'),
+      label: readJsonString(json, 'label'),
+      startMs: readJsonInt(json, 'startMs'),
+      totalTokens: readJsonInt(json, 'totalTokens'),
+      turns: readJsonInt(json, 'turns'),
+    );
+  }
+
+  final List<UsageBucketSlice> byInstance;
+  final double costUsd;
+  final int endMs;
+  final String label;
+  final int startMs;
+  final int totalTokens;
+  final int turns;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (byInstance.isNotEmpty) 'byInstance': byInstance.map((item) => item.toJson()).toList(),
+        'costUsd': costUsd,
+        'endMs': endMs,
+        'label': label,
+        'startMs': startMs,
+        'totalTokens': totalTokens,
+        'turns': turns,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is UsageTimeBucket &&
+          jsonDeepEquals(byInstance, other.byInstance) &&
+          costUsd == other.costUsd &&
+          endMs == other.endMs &&
+          label == other.label &&
+          startMs == other.startMs &&
+          totalTokens == other.totalTokens &&
+          turns == other.turns);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(byInstance),
+        costUsd.hashCode,
+        endMs.hashCode,
+        label.hashCode,
+        startMs.hashCode,
+        totalTokens.hashCode,
+        turns.hashCode,
+      );
+
+  @override
+  String toString() => 'UsageTimeBucket(byInstance: $byInstance, costUsd: $costUsd, endMs: $endMs, label: $label, startMs: $startMs, totalTokens: $totalTokens, turns: $turns)';
 }
 
 /// Session workspace Git worktree summary.

@@ -466,7 +466,7 @@ impl DesktopRpcDispatcher {
             shared::RELAY_ACKNOWLEDGE => management::relay_acknowledge(&self.inner, &ctx, params),
             shared::PROJECT_LIST => projects::project_list(&self.inner, params).await,
             shared::THREAD_LIST => threads::thread_list(&self.inner, params).await,
-            shared::THREAD_DRAFT_OPTIONS => threads::thread_draft_options(&self.inner).await,
+            shared::THREAD_DRAFT_OPTIONS => threads::thread_draft_options(&self.inner, params).await,
             shared::THREAD_CREATE => threads::thread_create(&self.inner, params).await,
             shared::THREAD_UPDATE => threads::thread_update(&self.inner, params).await,
             shared::THREAD_SUBSCRIBE => threads::thread_subscribe(&self.inner, &ctx, params).await,
@@ -566,6 +566,9 @@ impl DesktopRpcDispatcher {
             desktop_only::AGENT_USAGE_CHECK => {
                 management::agent_usage_check(&self.inner, params).await
             }
+            desktop_only::USAGE_SUMMARY => management::usage_summary(&self.inner, params).await,
+            desktop_only::AGENT_DEFAULTS_GET => management::agent_defaults_get(&self.inner),
+            desktop_only::AGENT_DEFAULTS_SET => management::agent_defaults_set(&self.inner, params),
 
             unknown => Err(RpcError::new(
                 ErrorCode::MethodNotFound,

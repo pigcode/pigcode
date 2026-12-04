@@ -30,7 +30,8 @@ use crate::agents::process_tree::{
 };
 use crate::capabilities::{
     ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_OAUTH_TOKEN_FILE, ANTIGRAVITY_SSH_CONNECTION_TRICK,
-    ANTIGRAVITY_STRIP_ENV_VARS, InstanceProviderKind,
+    ANTIGRAVITY_STRIP_ENV_VARS, InstanceProviderKind, UsageSyncRoots, UsageSyncTarget,
+    UsageSyncThrottle, send_http_request, sync_external_usage_sources,
 };
 use crate::config::{ensure_private_dir, write_private_file_atomic};
 use crate::storage::{
@@ -52,6 +53,15 @@ pub const CLAUDE_USAGE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Timeout (`8s`) for ephemeral `codex app-server` `account/rateLimits/read` probe.
 pub const CODEX_USAGE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Default OpenCode Go subscription usage endpoint (`GET` with `Authorization: Bearer <key>`).
+pub const DEFAULT_OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
+
+/// Timeout (`6s`) for OpenCode Go HTTPS usage check.
+pub const OPENCODE_USAGE_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Max bytes (`1 MiB`) read from `<data_home>/opencode/auth.json`.
+const MAX_OPENCODE_AUTH_FILE_BYTES: u64 = 1024 * 1024;
+
 /// Hard cap on newest Claude `.jsonl` session files scanned per directory.
 pub const MAX_CLAUDE_JSONL_FILES: usize = 100;
 
@@ -69,8 +79,12 @@ pub struct AgentUsageConfig {
     pub antigravity_timeout: Duration,
     pub claude_timeout: Duration,
     pub codex_timeout: Duration,
+    pub opencode_timeout: Duration,
+    pub opencode_usage_url: String,
     pub claude_native_dir: Option<PathBuf>,
     pub codex_native_dir: Option<PathBuf>,
+    pub opencode_native_data_dir: Option<PathBuf>,
+    pub inherit_process_opencode_env: bool,
     pub claude_cli_override: Option<PathBuf>,
     pub codex_cli_override: Option<PathBuf>,
     pub agy_cli_override: Option<PathBuf>,
@@ -84,8 +98,12 @@ impl Default for AgentUsageConfig {
             antigravity_timeout: ANTIGRAVITY_USAGE_TIMEOUT,
             claude_timeout: CLAUDE_USAGE_TIMEOUT,
             codex_timeout: CODEX_USAGE_TIMEOUT,
+            opencode_timeout: OPENCODE_USAGE_TIMEOUT,
+            opencode_usage_url: DEFAULT_OPENCODE_GO_USAGE_URL.to_owned(),
             claude_native_dir: default_home_dir().map(|h| h.join(".claude")),
             codex_native_dir: default_home_dir().map(|h| h.join(".codex")),
+            opencode_native_data_dir: default_opencode_data_dir(),
+            inherit_process_opencode_env: true,
             claude_cli_override: None,
             codex_cli_override: None,
             agy_cli_override: None,
@@ -129,6 +147,7 @@ struct AgentUsageManagerInner {
     config: AgentUsageConfig,
     limits_cache: StdMutex<HashMap<String, CachedLimitsEntry>>,
     jsonl_cache: StdMutex<HashMap<PathBuf, CachedJsonlEntry>>,
+    sync_throttle: UsageSyncThrottle,
 }
 
 /// Manages per-Agent subscription quota probing (`agent.usageCheck`), live rate-limit ingestion,
@@ -167,6 +186,7 @@ impl AgentUsageManager {
                 config,
                 limits_cache: StdMutex::new(HashMap::new()),
                 jsonl_cache: StdMutex::new(HashMap::new()),
+                sync_throttle: UsageSyncThrottle::new(),
             }),
         }
     }
@@ -249,6 +269,30 @@ impl AgentUsageManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.remove(instance_id);
+    }
+
+    /// Incrementally synchronizes external CLI session logs (Claude `.jsonl`, OpenCode
+    /// `opencode.db`, Codex `sessions/**/*.jsonl`) into Host SQLite using this manager's
+    /// configured native scan roots and throttle.
+    pub async fn sync_external_usage(
+        &self,
+        targets: &[UsageSyncTarget],
+        storage: &StorageHandle,
+        force_sync: bool,
+    ) -> i64 {
+        let roots = UsageSyncRoots {
+            claude_native_dir: self.inner.config.claude_native_dir.clone(),
+            codex_native_dir: self.inner.config.codex_native_dir.clone(),
+            opencode_native_data_dir: self.inner.config.opencode_native_data_dir.clone(),
+        };
+        sync_external_usage_sources(
+            targets,
+            &roots,
+            storage,
+            Some(&self.inner.sync_throttle),
+            force_sync,
+        )
+        .await
     }
 
     /// Checks remote subscription limits (concurrently across targets, with 2m TTL cache &
@@ -344,7 +388,8 @@ impl AgentUsageManager {
             }
             InstanceProviderKind::Claude => self.probe_claude_limits(target, now_ms).await,
             InstanceProviderKind::Codex => self.probe_codex_limits(target, now_ms).await,
-            InstanceProviderKind::OpenCode | InstanceProviderKind::Other => unavailable_limits(
+            InstanceProviderKind::OpenCode => self.probe_opencode_limits(target, now_ms).await,
+            InstanceProviderKind::Other => unavailable_limits(
                 now_ms,
                 AgentUsageUnavailableReason::Unsupported,
                 "此 Agent 暂不提供远程订阅配额窗口",
@@ -933,6 +978,132 @@ impl AgentUsageManager {
                 "Codex 配额查询超时",
             ),
         }
+    }
+
+    async fn probe_opencode_limits(
+        &self,
+        target: &AgentUsageProbeTarget,
+        now_ms: i64,
+    ) -> AgentUsageLimits {
+        if target
+            .env
+            .get("OPENCODE_SERVER_URL")
+            .map(|s| s.trim())
+            .is_some_and(|s| !s.is_empty())
+        {
+            return unavailable_limits(
+                now_ms,
+                AgentUsageUnavailableReason::Unsupported,
+                "外部 OpenCode 服务器由远端管理凭证，不读取本机配额",
+            );
+        }
+
+        let native_data_dir = self.inner.config.opencode_native_data_dir.clone();
+        let inherit_env = self.inner.config.inherit_process_opencode_env;
+        let target_clone = target.clone();
+        let keys = tokio::task::spawn_blocking(move || {
+            discover_opencode_go_keys(&target_clone, native_data_dir.as_deref(), inherit_env)
+        })
+        .await
+        .unwrap_or_default();
+
+        if keys.is_empty() {
+            return unavailable_limits(
+                now_ms,
+                AgentUsageUnavailableReason::Unauthenticated,
+                "未检测到 OpenCode Go 凭证，请在 OpenCode 中运行 /connect 登录",
+            );
+        }
+
+        let url = self.inner.config.opencode_usage_url.clone();
+        let timeout = self.inner.config.opencode_timeout;
+        let mut saw_no_subscription = false;
+        let mut saw_unauthorized = false;
+        let mut last_probe_error: Option<String> = None;
+
+        for key in &keys {
+            let mut headers = BTreeMap::new();
+            headers.insert("Authorization".to_owned(), format!("Bearer {key}"));
+            headers.insert("Accept".to_owned(), "application/json".to_owned());
+
+            match send_http_request(
+                hyper::Method::GET,
+                &url,
+                &headers,
+                None,
+                timeout,
+                MAX_PROBE_OUTPUT_BYTES,
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let body_str = String::from_utf8_lossy(&resp.body);
+                    if resp.status.is_success() {
+                        match parse_opencode_go_usage_json(&body_str, now_ms) {
+                            Some(limits) => return limits,
+                            None => {
+                                let is_html = resp.headers.get("content-type").is_some_and(|ct| {
+                                    ct.to_ascii_lowercase().contains("text/html")
+                                });
+                                if is_html {
+                                    saw_unauthorized = true;
+                                    continue;
+                                }
+                                last_probe_error =
+                                    Some("无法解析 OpenCode Go 额度响应".to_owned());
+                                break;
+                            }
+                        }
+                    }
+
+                    let err_type = parse_opencode_error_type(&body_str);
+                    if err_type.as_deref() == Some("EntitlementError")
+                        || resp.status == hyper::StatusCode::FORBIDDEN
+                    {
+                        saw_no_subscription = true;
+                        continue;
+                    }
+                    if err_type.as_deref() == Some("AuthError")
+                        || resp.status == hyper::StatusCode::UNAUTHORIZED
+                    {
+                        saw_unauthorized = true;
+                        continue;
+                    }
+                    last_probe_error = Some(format!(
+                        "OpenCode Go 额度接口返回 HTTP {}",
+                        resp.status.as_u16()
+                    ));
+                    break;
+                }
+                Err(err) => {
+                    last_probe_error = Some(format!("OpenCode Go 额度请求失败：{err}"));
+                    break;
+                }
+            }
+        }
+
+        if let Some(msg) = last_probe_error {
+            return unavailable_limits(now_ms, AgentUsageUnavailableReason::ProbeFailed, msg);
+        }
+        if saw_no_subscription {
+            return unavailable_limits(
+                now_ms,
+                AgentUsageUnavailableReason::Unsupported,
+                "当前账号未开通 OpenCode Go 订阅",
+            );
+        }
+        if saw_unauthorized {
+            return unavailable_limits(
+                now_ms,
+                AgentUsageUnavailableReason::Unauthenticated,
+                "OpenCode Go 凭证已失效，请在 OpenCode 中重新运行 /connect",
+            );
+        }
+        unavailable_limits(
+            now_ms,
+            AgentUsageUnavailableReason::ProbeFailed,
+            "无法获取 OpenCode Go 额度",
+        )
     }
 
     async fn scan_claude_jsonl_cached(
@@ -1736,6 +1907,291 @@ fn parse_codex_window(id: &str, val: &Value, is_primary: bool) -> Option<AgentUs
     })
 }
 
+/// Parses OpenCode Go `GET /zen/go/v1/usage` JSON body into [`AgentUsageLimits`].
+#[must_use]
+pub fn parse_opencode_go_usage_json(raw: &str, checked_at_ms: i64) -> Option<AgentUsageLimits> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let usage = parsed.get("usage")?.as_object()?;
+
+    let mut windows = Vec::new();
+    let specs: [(&str, &str, AgentUsageWindowKind, &str, Option<u32>); 3] = [
+        (
+            "rolling",
+            "go_rolling",
+            AgentUsageWindowKind::Session,
+            "Go · 5 小时",
+            Some(300),
+        ),
+        (
+            "weekly",
+            "go_weekly",
+            AgentUsageWindowKind::Weekly,
+            "Go · 7 天",
+            Some(10_080),
+        ),
+        (
+            "monthly",
+            "go_monthly",
+            AgentUsageWindowKind::Monthly,
+            "Go · 30 天",
+            Some(43_200),
+        ),
+    ];
+
+    for (field, id, kind, label, mins) in specs {
+        let Some(entry) = usage.get(field).and_then(Value::as_object) else {
+            continue;
+        };
+        let limited = entry
+            .get("limited")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let pct = if limited {
+            100.0
+        } else {
+            let Some(raw_pct) = entry
+                .get("percent")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+            else {
+                continue;
+            };
+            round_percent(raw_pct)
+        };
+        let resets_at_ms = parse_positive_timestamp_ms(
+            entry
+                .get("resetsAt")
+                .or_else(|| entry.get("resets_at")),
+        );
+        windows.push(AgentUsageWindow {
+            id: id.to_owned(),
+            kind,
+            label: label.to_owned(),
+            used_percent: pct,
+            resets_at_ms,
+            window_duration_mins: mins,
+        });
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+
+    Some(AgentUsageLimits {
+        checked_at_ms,
+        windows,
+        plan: Some("Go".to_owned()),
+        unavailable_reason: None,
+        message: None,
+    })
+}
+
+fn parse_opencode_error_type(raw: &str) -> Option<String> {
+    if raw.len() > 8192 {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    parsed
+        .get("error")
+        .and_then(|e| e.get("type"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+/// Resolves the OpenCode data directory (`<XDG_DATA_HOME>/opencode`, `<HOME>/.local/share/opencode`,
+/// or `native_data_dir`) for an OpenCode instance target.
+#[must_use]
+pub fn resolve_opencode_data_dir(
+    target: &AgentUsageProbeTarget,
+    native_data_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = target
+        .env
+        .get("XDG_DATA_HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(xdg).join("opencode"));
+    }
+    if let Some(home) = target
+        .env
+        .get("HOME")
+        .or_else(|| target.env.get("USERPROFILE"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(home).join(".local").join("share").join("opencode"));
+    }
+    if let Some(cfg) = target.config_dir.as_deref() {
+        if cfg.join("opencode.db").is_file() || cfg.join("auth.json").is_file() {
+            return Some(cfg.to_path_buf());
+        }
+        let nested = cfg.join("data").join("opencode");
+        if nested.is_dir() {
+            return Some(nested);
+        }
+    }
+    native_data_dir.map(Path::to_path_buf)
+}
+
+fn default_opencode_data_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return Some(xdg.join("opencode"));
+    }
+    default_home_dir().map(|h| h.join(".local").join("share").join("opencode"))
+}
+
+/// Discovers deduplicated OpenCode Go API keys in priority order:
+/// 1. `OPENCODE_AUTH_CONTENT` (`["opencode-go"]` with `type == "api"`)
+/// 2. `<data_dir>/<OPENCODE_DB|opencode.db>` `credential` table (`active IS NOT 0`)
+/// 3. `<data_dir>/auth.json` (`["opencode-go"]` with `type == "api"`)
+/// 4. `OPENCODE_API_KEY`
+#[must_use]
+pub fn discover_opencode_go_keys(
+    target: &AgentUsageProbeTarget,
+    native_data_dir: Option<&Path>,
+    inherit_process_env: bool,
+) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: Option<String>| {
+        if let Some(raw) = candidate {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !keys.iter().any(|k| k == trimmed) {
+                keys.push(trimmed.to_owned());
+            }
+        }
+    };
+
+    let lookup_env = |name: &str| -> Option<String> {
+        if let Some(v) = target.env.get(name) {
+            let trimmed = v.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if inherit_process_env && !target.env_remove.iter().any(|r| r == name) {
+            return std::env::var(name)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
+        None
+    };
+
+    let auth_content = lookup_env("OPENCODE_AUTH_CONTENT");
+    if let Some(ref raw_auth) = auth_content {
+        push_unique(extract_opencode_go_auth_json_key(raw_auth));
+    }
+
+    let data_dir = resolve_opencode_data_dir(target, native_data_dir);
+    let db_file = lookup_env("OPENCODE_DB").unwrap_or_else(|| "opencode.db".to_owned());
+
+    if auth_content.is_none()
+        && db_file != ":memory:"
+        && let Some(ref dir) = data_dir
+    {
+        let db_path = dir.join(&db_file);
+        if db_path.is_file() {
+            for key in read_opencode_db_credential_keys(&db_path) {
+                push_unique(Some(key));
+            }
+        }
+    }
+
+    if auth_content.is_none()
+        && let Some(ref dir) = data_dir
+    {
+        let auth_path = dir.join("auth.json");
+        if let Ok(meta) = fs::metadata(&auth_path)
+            && meta.len() <= MAX_OPENCODE_AUTH_FILE_BYTES
+            && let Ok(raw) = fs::read_to_string(&auth_path)
+        {
+            push_unique(extract_opencode_go_auth_json_key(&raw));
+        }
+    }
+
+    push_unique(lookup_env("OPENCODE_API_KEY"));
+
+    keys
+}
+
+fn extract_opencode_go_auth_json_key(raw: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let entry = parsed.get("opencode-go")?.as_object()?;
+    if entry.get("type").and_then(Value::as_str) != Some("api") {
+        return None;
+    }
+    entry
+        .get("key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn read_opencode_db_credential_keys(db_path: &Path) -> Vec<String> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
+        return Vec::new();
+    };
+    drop(conn.busy_timeout(Duration::from_millis(100)));
+
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT value FROM credential
+         WHERE integration_id IN ('opencode-go', 'opencode')
+           AND active IS NOT 0
+         ORDER BY
+           CASE integration_id WHEN 'opencode-go' THEN 0 ELSE 1 END,
+           active DESC,
+           time_created DESC,
+           id DESC",
+    ) else {
+        return Vec::new();
+    };
+
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for raw in rows.flatten() {
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if val.get("type").and_then(Value::as_str) != Some("key") {
+            continue;
+        }
+        if let Some(server_str) = val
+            .get("metadata")
+            .and_then(|m| m.get("server"))
+            .and_then(Value::as_str)
+        {
+            let Ok(parsed_url) = url::Url::parse(server_str) else {
+                continue;
+            };
+            let normalized = format!(
+                "{}{}",
+                parsed_url.origin().ascii_serialization(),
+                parsed_url.path().trim_end_matches('/')
+            );
+            if normalized != "https://opencode.ai/console" {
+                continue;
+            }
+        }
+        if let Some(key) = val
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(key.to_owned());
+        }
+    }
+    out
+}
+
 /// Scans up to [`MAX_CLAUDE_JSONL_FILES`] newest `.jsonl` files under `<claude_dir>/projects/`
 /// (bounded to [`MAX_CLAUDE_JSONL_TOTAL_BYTES`]), deduplicating streaming assistant snapshots by
 /// `message.id:requestId`, and aggregates rolling 24h / 7d / total / top-5 model usage.
@@ -2492,5 +2948,219 @@ mod tests {
         assert_eq!(cached.plan.as_deref(), Some("max"));
         assert_eq!(cached.windows.len(), 1);
         assert_eq!(cached.windows[0].used_percent, 28.5);
+    }
+
+    #[test]
+    fn parse_opencode_go_usage_json_maps_three_windows_and_plan() {
+        let raw = json!({
+            "usage": {
+                "rolling": { "percent": 18.44, "resetsAt": "2026-12-04T18:00:00Z" },
+                "weekly":  { "percent": 42.0,  "resetsAt": "2026-12-10T00:00:00Z" },
+                "monthly": { "percent": 61.2,  "resetsAt": "2027-01-01T00:00:00Z", "limited": false }
+            }
+        })
+        .to_string();
+
+        let limits = parse_opencode_go_usage_json(&raw, 1_760_000_000_000).expect("parsed");
+        assert_eq!(limits.plan.as_deref(), Some("Go"));
+        assert_eq!(limits.unavailable_reason, None);
+        assert_eq!(limits.windows.len(), 3);
+        assert_eq!(limits.windows[0].id, "go_rolling");
+        assert_eq!(limits.windows[0].kind, AgentUsageWindowKind::Session);
+        assert_eq!(limits.windows[0].used_percent, 18.4);
+        assert_eq!(limits.windows[0].window_duration_mins, Some(300));
+        assert!(limits.windows[0].resets_at_ms.is_some());
+        assert_eq!(limits.windows[1].id, "go_weekly");
+        assert_eq!(limits.windows[1].kind, AgentUsageWindowKind::Weekly);
+        assert_eq!(limits.windows[1].window_duration_mins, Some(10_080));
+        assert_eq!(limits.windows[2].id, "go_monthly");
+        assert_eq!(limits.windows[2].kind, AgentUsageWindowKind::Monthly);
+        assert_eq!(limits.windows[2].window_duration_mins, Some(43_200));
+    }
+
+    #[test]
+    fn discover_opencode_go_keys_respects_priority_and_null_active_credential_rows() {
+        let dir = TempDir::new().expect("tempdir");
+        let oc_dir = dir.path().join("opencode");
+        fs::create_dir_all(&oc_dir).expect("mkdir opencode");
+
+        let db_path = oc_dir.join("opencode.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE credential (
+                id TEXT PRIMARY KEY,
+                integration_id TEXT NOT NULL,
+                active INTEGER,
+                time_created INTEGER NOT NULL,
+                value TEXT NOT NULL
+            );",
+        )
+        .expect("create table");
+        conn.execute(
+            "INSERT INTO credential VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "c1",
+                "opencode-go",
+                Option::<i64>::None,
+                100,
+                json!({"type":"key","key":"db-go-key","metadata":{"server":"https://opencode.ai/console/"}}).to_string()
+            ],
+        )
+        .expect("insert c1");
+        conn.execute(
+            "INSERT INTO credential VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "c2",
+                "opencode",
+                Some(0i64),
+                200,
+                json!({"type":"key","key":"inactive-key"}).to_string()
+            ],
+        )
+        .expect("insert c2");
+        conn.execute(
+            "INSERT INTO credential VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "c3",
+                "opencode",
+                Some(1i64),
+                300,
+                json!({"type":"key","key":"foreign-server-key","metadata":{"server":"https://evil.example/console"}}).to_string()
+            ],
+        )
+        .expect("insert c3");
+        drop(conn);
+
+        fs::write(
+            oc_dir.join("auth.json"),
+            json!({"opencode-go": {"type": "api", "key": "auth-json-key"}}).to_string(),
+        )
+        .expect("write auth.json");
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "XDG_DATA_HOME".to_owned(),
+            dir.path().to_string_lossy().into_owned(),
+        );
+        env.insert("OPENCODE_API_KEY".to_owned(), "env-fallback-key".to_owned());
+        let target = AgentUsageProbeTarget {
+            instance_id: "opencode-acp".to_owned(),
+            agent_id: "acp".to_owned(),
+            provider: InstanceProviderKind::OpenCode,
+            binary_path: None,
+            config_dir: None,
+            shadow_home: None,
+            auth_method_id: None,
+            auth_state: None,
+            auth_fingerprint: String::new(),
+            env,
+            env_remove: Vec::new(),
+            has_api_key_auth: false,
+        };
+
+        let keys = discover_opencode_go_keys(&target, None, false);
+        assert_eq!(keys, vec!["db-go-key", "auth-json-key", "env-fallback-key"]);
+    }
+
+    #[tokio::test]
+    async fn probe_opencode_limits_retries_next_key_on_401_and_handles_entitlement_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.contains("Bearer good-key") {
+                    (
+                        "200 OK",
+                        json!({
+                            "usage": {
+                                "rolling": { "percent": 25.0, "resetsAt": "2026-12-04T18:00:00Z" },
+                                "weekly":  { "percent": 40.0, "resetsAt": "2026-12-10T00:00:00Z" },
+                                "monthly": { "percent": 50.0, "resetsAt": "2027-01-01T00:00:00Z" }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if req.contains("Bearer no-sub-key") {
+                    (
+                        "403 Forbidden",
+                        json!({"error": {"type": "EntitlementError", "message": "no go"}})
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        "401 Unauthorized",
+                        json!({"error": {"type": "AuthError"}}).to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let dir = TempDir::new().expect("tempdir");
+        let oc_dir = dir.path().join("opencode");
+        fs::create_dir_all(&oc_dir).expect("mkdir");
+        fs::write(
+            oc_dir.join("auth.json"),
+            json!({"opencode-go": {"type": "api", "key": "stale-key"}}).to_string(),
+        )
+        .expect("write auth");
+
+        let cfg = AgentUsageConfig {
+            opencode_usage_url: format!("http://{addr}/zen/go/v1/usage"),
+            opencode_native_data_dir: Some(oc_dir.clone()),
+            inherit_process_opencode_env: false,
+            ..AgentUsageConfig::default()
+        };
+        let mgr = AgentUsageManager::with_config(None, ProcessTreeRegistry::new(dir.path()), cfg);
+
+        let mut env = BTreeMap::new();
+        env.insert("OPENCODE_API_KEY".to_owned(), "good-key".to_owned());
+        let target = AgentUsageProbeTarget {
+            instance_id: "opencode-acp".to_owned(),
+            agent_id: "acp".to_owned(),
+            provider: InstanceProviderKind::OpenCode,
+            binary_path: None,
+            config_dir: None,
+            shadow_home: None,
+            auth_method_id: None,
+            auth_state: None,
+            auth_fingerprint: String::new(),
+            env,
+            env_remove: Vec::new(),
+            has_api_key_auth: false,
+        };
+        let limits = mgr.probe_target_limits(&target).await;
+        assert_eq!(limits.plan.as_deref(), Some("Go"));
+        assert_eq!(limits.windows.len(), 3);
+        assert_eq!(limits.windows[0].used_percent, 25.0);
+
+        let mut env2 = BTreeMap::new();
+        env2.insert(
+            "OPENCODE_AUTH_CONTENT".to_owned(),
+            json!({"opencode-go": {"type": "api", "key": "no-sub-key"}}).to_string(),
+        );
+        let target2 = AgentUsageProbeTarget {
+            env: env2,
+            ..target
+        };
+        let limits2 = mgr.probe_target_limits(&target2).await;
+        assert_eq!(
+            limits2.unavailable_reason,
+            Some(AgentUsageUnavailableReason::Unsupported)
+        );
+
+        server.await.expect("server join");
     }
 }

@@ -18,6 +18,7 @@ pub mod sidebar;
 pub mod theme;
 pub mod thread;
 pub mod transcript;
+pub mod usage;
 pub mod workbench;
 
 use rune::{
@@ -59,10 +60,12 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     let topbar = shell::build_topbar(state, &t, cx, &mut layer);
     let icon_rail = shell::build_icon_rail(state, &t, &mut layer);
 
+    let show_sidebar = state.sidebar_open && state.nav != PrimaryNav::Usage;
+
     // Animated sidebar container (stays mounted so collapse/expand glides in sync with main pane).
     let sidebar_shell = el()
         .key("sidebar-shell")
-        .w(if state.sidebar_open {
+        .w(if show_sidebar {
             state.sidebar_width
         } else {
             0.0
@@ -70,14 +73,14 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .min_w(0.0)
         .h_full()
         .clip_rounded(0.0)
-        .opacity(if state.sidebar_open { 1.0 } else { 0.0 })
+        .opacity(if show_sidebar { 1.0 } else { 0.0 })
         .child(sidebar::build_sidebar(state, &t, &mut layer));
 
-    let sidebar_divider =
-        build_vertical_divider(SplitterId::Sidebar, state.sidebar_open, state, &t);
+    let sidebar_divider = build_vertical_divider(SplitterId::Sidebar, show_sidebar, state, &t);
 
     let main_pane = match state.nav {
         PrimaryNav::Home => thread::build_home_main(state, &t, &mut layer),
+        PrimaryNav::Usage => usage::build_usage_main(state, &t, &mut layer),
         PrimaryNav::Settings => settings::build_settings_main(state, &t, &mut layer),
     };
 
@@ -156,7 +159,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .child(
             el().key("splitter-spacer-sidebar")
-                .w(if state.sidebar_open {
+                .w(if show_sidebar {
                     state.sidebar_width
                 } else {
                     0.0
@@ -167,7 +170,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         )
         .child(build_vertical_splitter_anchor(
             SplitterId::Sidebar,
-            state.sidebar_open,
+            show_sidebar,
             false,
             state,
             &t,
@@ -665,6 +668,9 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             || state.settings.default_host_menu_open
             || state.settings.mcp_project_menu_open
             || state.settings.skills_project_menu_open
+            || state.usage.ring_menu_open
+            || state.usage.open_dropdown.is_some()
+            || state.general_defaults_menu.is_some()
         {
             state.project_picker_open = false;
             state.host_picker_open = false;
@@ -678,6 +684,9 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.settings.default_host_menu_open = false;
             state.settings.mcp_project_menu_open = false;
             state.settings.skills_project_menu_open = false;
+            state.usage.ring_menu_open = false;
+            state.usage.open_dropdown = None;
+            state.general_defaults_menu = None;
             return true;
         }
         if let Some(trig) = state.composer.active_trigger() {

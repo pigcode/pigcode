@@ -7,14 +7,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::{
-    AcpProbeResult, AcpRegistryEntry, AgentAuthState, AgentAuthStatusResult, AgentInstanceOption,
-    AgentInstanceUsageSnapshot, AgentVersionInfo, ApprovalDecision, AttachmentId,
-    CapabilityChangeKind, CheckpointId, CheckpointSummary, CommandId, CommandReceipt, DeltaKind,
-    DeviceId, DeviceRole, DeviceSummary, HostId, ImageAttachmentRef, McpDiscoveredFile,
-    McpProbeSummary, McpServerEntry, McpServerScope, McpTransport, PendingRequestView,
-    PermissionMode, ProjectId, ProjectSummary, QuestionAnswer, RequestActionState, RequestId,
-    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSummary, ThreadEvent,
-    ThreadId, ThreadSummary, WorktreeId, WorktreeSummary,
+    AcpProbeResult, AcpRegistryEntry, AgentAuthState, AgentAuthStatusResult, AgentDefaultsConfig,
+    AgentFallbackNotice, AgentInstanceOption, AgentInstanceUsageSnapshot, AgentModelSelection,
+    AgentVersionInfo, ApprovalDecision, AttachmentId, CapabilityChangeKind, CheckpointId,
+    CheckpointSummary, CommandId, CommandReceipt, DeltaKind, DeviceId, DeviceRole, DeviceSummary,
+    HostId, ImageAttachmentRef, McpDiscoveredFile, McpProbeSummary, McpServerEntry,
+    McpServerScope, McpTransport, PendingRequestView, PermissionMode, ProjectId, ProjectSummary,
+    QuestionAnswer, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
+    SkillRef, SkillScope, SkillSummary, ThreadEvent, ThreadId, ThreadSummary,
+    UsageInstanceBreakdown, UsageKpiSummary, UsageLogEntry, UsageModelBreakdown, UsageRange,
+    UsageTimeBucket, WorktreeId, WorktreeSummary,
 };
 use crate::pairing::HandshakeStage;
 use crate::relay::RelayApnsEnvironment;
@@ -109,6 +111,9 @@ pub mod desktop_only {
     pub const AGENT_VERSION_CHECK: &str = "agent.versionCheck";
     pub const AGENT_VERSION_UPDATE: &str = "agent.versionUpdate";
     pub const AGENT_USAGE_CHECK: &str = "agent.usageCheck";
+    pub const USAGE_SUMMARY: &str = "usage.summary";
+    pub const AGENT_DEFAULTS_GET: &str = "agent.defaultsGet";
+    pub const AGENT_DEFAULTS_SET: &str = "agent.defaultsSet";
 }
 
 /// Explicit Mobile RPC allowlist. Any Desktop-only method is rejected with [`ErrorCode::Forbidden`].
@@ -187,6 +192,9 @@ pub const DESKTOP_ONLY_METHODS: &[&str] = &[
     desktop_only::AGENT_VERSION_CHECK,
     desktop_only::AGENT_VERSION_UPDATE,
     desktop_only::AGENT_USAGE_CHECK,
+    desktop_only::USAGE_SUMMARY,
+    desktop_only::AGENT_DEFAULTS_GET,
+    desktop_only::AGENT_DEFAULTS_SET,
 ];
 
 /// Extension namespaces reserved in `session.welcome.capabilities` / `extensions` for M2+.
@@ -295,12 +303,23 @@ pub struct ThreadListResult {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadDraftOptionsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadDraftOptionsResult {
     pub instances: Vec<AgentInstanceOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_notice: Option<AgentFallbackNotice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1286,6 +1305,67 @@ pub struct AgentUsageCheckParams {
 pub struct AgentUsageCheckResult {
     pub usage: BTreeMap<String, AgentInstanceUsageSnapshot>,
     pub checked_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSummaryParams {
+    #[serde(default)]
+    pub range: UsageRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub force_sync: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSummaryResult {
+    pub range: UsageRange,
+    pub kpis: UsageKpiSummary,
+    #[serde(default)]
+    pub buckets: Vec<UsageTimeBucket>,
+    #[serde(default)]
+    pub by_instance: Vec<UsageInstanceBreakdown>,
+    #[serde(default)]
+    pub by_model: Vec<UsageModelBreakdown>,
+    #[serde(default)]
+    pub recent_logs: Vec<UsageLogEntry>,
+    #[serde(default)]
+    pub available_models: Vec<String>,
+    pub synced_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDefaultsGetResult {
+    pub defaults: AgentDefaultsConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDefaultsSetParams {
+    /// When `Some(inner)`, replaces global `defaultSelection` (`Some(None)` clears it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_selection: Option<Option<AgentModelSelection>>,
+    /// When `Some(inner)`, replaces global `fallbackSelection` (`Some(None)` clears it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_selection: Option<Option<AgentModelSelection>>,
+    /// When `Some(project_id)`, updates or clears (`project_selection = None`) that project's override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_selection: Option<AgentModelSelection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDefaultsSetResult {
+    pub defaults: AgentDefaultsConfig,
 }
 
 // ---------------------------------------------------------------------------

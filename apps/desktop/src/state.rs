@@ -17,18 +17,21 @@ use std::time::{Duration, Instant};
 
 use pigcode_client::ClientStore;
 use pigcode_host::{HostConfig, HostRuntime};
-use pigcode_protocol::methods::{PairingStartResult, PairingViewResult, RelayViewResult};
+use pigcode_protocol::methods::{
+    PairingStartResult, PairingViewResult, RelayViewResult, UsageSummaryResult,
+};
 use pigcode_protocol::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
-    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentLocalUsageSummary,
-    AgentModelOption, AgentModelUsageSummary, AgentUsageLimits, AgentUsageUnavailableReason,
-    AgentUsageWindow, AgentUsageWindowKind, AgentVersionInfo, AgentVersionStatus, DeviceSummary,
-    HostEvent, HostId, HostSummary, McpDiscoveredFile, McpProbeSummary, McpServerEntry,
-    McpServerScope, McpServerSource, McpToolSummary, McpTransport, ModelEffortOption,
-    PROTOCOL_VERSION, PermissionMode, ProjectId, ProjectSummary, SkillRef, SkillScope, SkillSource,
-    SkillSummary, ThreadId, ThreadStatus, ThreadSummary, WorktreeId, WorktreeStatus,
-    WorktreeSummary,
+    AgentDefaultsConfig, AgentFallbackNotice, AgentInstallMethod, AgentInstanceOption,
+    AgentInstanceOrigin, AgentLocalUsageSummary, AgentModelOption, AgentModelUsageSummary,
+    AgentUsageLimits, AgentUsageUnavailableReason, AgentUsageWindow, AgentUsageWindowKind,
+    AgentVersionInfo, AgentVersionStatus, DeviceSummary, HostEvent, HostId, HostSummary,
+    McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
+    McpToolSummary, McpTransport, ModelEffortOption, PROTOCOL_VERSION, PermissionMode, ProjectId,
+    ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadId, ThreadStatus,
+    ThreadSummary, UsageBucketSlice, UsageInstanceBreakdown, UsageKpiSummary, UsageLogEntry,
+    UsageModelBreakdown, UsageRange, UsageTimeBucket, WorktreeId, WorktreeStatus, WorktreeSummary,
 };
 use rune::{Anim, Curve, Easing, Image, ImageCache, Ime, Live, PointerPress, Spring, TextEdit, Tx};
 use rune_kit::ImageZoom;
@@ -68,12 +71,112 @@ pub enum SplitterId {
     FileExplorer,
 }
 
-/// Primary icon rail navigation (first phase: Home + bottom Settings only).
+/// Primary icon rail navigation: Home (top) + bottom Usage ring + Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrimaryNav {
     #[default]
     Home,
+    Usage,
     Settings,
+}
+
+/// Active trend chart metric toggle on the dedicated Usage dashboard (`Token | 费用`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsageChartMetric {
+    #[default]
+    Tokens,
+    Cost,
+}
+
+/// Active detail table tab on the dedicated Usage dashboard (`按实例 | 按模型 | 近期记录`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsageDetailTab {
+    #[default]
+    ByInstance,
+    ByModel,
+    RecentLogs,
+}
+
+/// Which capsule dropdown menu is currently open on the Usage dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageDropdownKind {
+    Instance,
+    Model,
+    Ring,
+}
+
+/// Which capsule dropdown menu is currently open in `设置 → 通用 → 默认 Agent 与回退`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneralDefaultsMenu {
+    DefaultAgent,
+    DefaultModel,
+    FallbackAgent,
+    FallbackModel,
+}
+
+/// Resolved display metadata for the left primary rail remaining-quota ring.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageRingDisplay {
+    /// Remaining quota percentage in `0.0..=100.0` (`None` when no quota windows exist yet).
+    pub remaining_pct: Option<f32>,
+    /// Monitored instance ID, if resolved.
+    pub instance_id: Option<String>,
+    /// Human-readable instance display name.
+    pub instance_name: String,
+    /// Key quota window label (e.g. `5 小时会话`, `Go 5 小时`).
+    pub window_label: Option<String>,
+    /// Reset timestamp of the key quota window (UTC epoch ms).
+    pub resets_at_ms: Option<i64>,
+    /// Whether the ring is currently following automatic selection.
+    pub is_auto: bool,
+    /// Optional instance accent color hex (`#RRGGBB`) for subtle center diamond tinting.
+    pub accent_color: Option<String>,
+}
+
+/// UI state backing the dedicated full-width「用量」dashboard (`PrimaryNav::Usage`).
+#[derive(Debug, Clone)]
+pub struct UsageDashboardState {
+    pub range: UsageRange,
+    pub provider_filter: Option<String>,
+    pub instance_filter: Option<String>,
+    pub model_filter: Option<String>,
+    pub chart_metric: UsageChartMetric,
+    pub detail_tab: UsageDetailTab,
+    pub open_dropdown: Option<UsageDropdownKind>,
+    pub hovered_bucket: Option<usize>,
+    pub ring_menu_open: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub summary: Option<UsageSummaryResult>,
+}
+
+impl Default for UsageDashboardState {
+    fn default() -> Self {
+        Self {
+            range: UsageRange::Last7Days,
+            provider_filter: None,
+            instance_filter: None,
+            model_filter: None,
+            chart_metric: UsageChartMetric::Tokens,
+            detail_tab: UsageDetailTab::ByInstance,
+            open_dropdown: None,
+            hovered_bucket: None,
+            ring_menu_open: false,
+            loading: false,
+            error: None,
+            summary: None,
+        }
+    }
+}
+
+impl UsageDashboardState {
+    #[must_use]
+    pub fn sample() -> Self {
+        Self {
+            summary: Some(sample_usage_summary(UsageRange::Last7Days)),
+            ..Self::default()
+        }
+    }
 }
 
 /// Active view inside Home (New Thread empty state, Schedules view, Pending Thread, or Active Thread).
@@ -3712,7 +3815,16 @@ pub struct DesktopState {
     pub scheduled_tasks: Vec<ScheduledTask>,
     pub schedule_form: ScheduleDraftForm,
     pub last_schedule_check: Instant,
-    // Settings, onboarding, command palette & Windows app menu
+    // Settings, usage dashboard, defaults, onboarding, command palette & Windows app menu
+    pub usage: UsageDashboardState,
+    pub usage_ring_instance_id: Option<String>,
+    pub last_usage_warmup_at: Option<Instant>,
+    pub agent_defaults_by_host: HashMap<String, AgentDefaultsConfig>,
+    pub draft_default_model_by_host: HashMap<String, Option<String>>,
+    pub draft_fallback_notice: Option<AgentFallbackNotice>,
+    pub draft_fallback_dismissed_key: Option<String>,
+    pub general_defaults_menu: Option<GeneralDefaultsMenu>,
+    pub sidebar_project_defaults_submenu_open: bool,
     pub settings: SettingsState,
     pub onboarding: OnboardingState,
     pub onboarding_checked_on_startup: bool,
@@ -4199,6 +4311,15 @@ impl Default for DesktopState {
             ],
             schedule_form: ScheduleDraftForm::default(),
             last_schedule_check: Instant::now(),
+            usage: UsageDashboardState::sample(),
+            usage_ring_instance_id: None,
+            last_usage_warmup_at: None,
+            agent_defaults_by_host: HashMap::new(),
+            draft_default_model_by_host: HashMap::new(),
+            draft_fallback_notice: None,
+            draft_fallback_dismissed_key: None,
+            general_defaults_menu: None,
+            sidebar_project_defaults_submenu_open: false,
             settings,
             onboarding: OnboardingState::default(),
             onboarding_checked_on_startup: true,
@@ -4401,6 +4522,15 @@ impl DesktopState {
             scheduled_tasks: Vec::new(),
             schedule_form: ScheduleDraftForm::default(),
             last_schedule_check: Instant::now(),
+            usage: UsageDashboardState::default(),
+            usage_ring_instance_id: None,
+            last_usage_warmup_at: None,
+            agent_defaults_by_host: HashMap::new(),
+            draft_default_model_by_host: HashMap::new(),
+            draft_fallback_notice: None,
+            draft_fallback_dismissed_key: None,
+            general_defaults_menu: None,
+            sidebar_project_defaults_submenu_open: false,
             settings,
             onboarding: OnboardingState::default(),
             onboarding_checked_on_startup: false,
@@ -4547,8 +4677,10 @@ impl DesktopState {
         self.branch_picker_open = false;
         self.agent_picker_open = false;
         self.composer_attach_menu_open = false;
+        self.usage.ring_menu_open = false;
         self.unfocus_all_terminals();
         self.composer.edit.focused = true;
+        self.request_draft_options_for_active_project();
         tx.focus_when_shown("composer_input", false);
     }
 
@@ -4876,6 +5008,8 @@ impl DesktopState {
         self.sidebar_open = true;
         self.settings.section = section;
         self.settings.agent_version_picker_open = false;
+        self.general_defaults_menu = None;
+        self.usage.ring_menu_open = false;
         self.rail_hovered = None;
         self.sidebar_menu_open = false;
         self.sidebar_context_menu = None;
@@ -5782,6 +5916,38 @@ fn sample_agent_usage_limits(id: &str) -> AgentUsageLimits {
             unavailable_reason: None,
             message: None,
         },
+        "opencode" => AgentUsageLimits {
+            checked_at_ms: now,
+            windows: vec![
+                AgentUsageWindow {
+                    id: "go_rolling".into(),
+                    kind: AgentUsageWindowKind::Session,
+                    label: "Go 5 小时".into(),
+                    used_percent: 32.0,
+                    resets_at_ms: Some(now + (3 * 60 + 18) * 60_000),
+                    window_duration_mins: Some(300),
+                },
+                AgentUsageWindow {
+                    id: "go_weekly".into(),
+                    kind: AgentUsageWindowKind::Weekly,
+                    label: "Go 每周".into(),
+                    used_percent: 44.0,
+                    resets_at_ms: Some(now + ((4 * 24 + 9) * 60) * 60_000),
+                    window_duration_mins: Some(10_080),
+                },
+                AgentUsageWindow {
+                    id: "go_monthly".into(),
+                    kind: AgentUsageWindowKind::Monthly,
+                    label: "Go 每月".into(),
+                    used_percent: 19.0,
+                    resets_at_ms: Some(now + (18 * 24 * 60) * 60_000),
+                    window_duration_mins: Some(43_200),
+                },
+            ],
+            plan: Some("Go".into()),
+            unavailable_reason: None,
+            message: None,
+        },
         _ => AgentUsageLimits {
             checked_at_ms: now,
             windows: Vec::new(),
@@ -5789,6 +5955,193 @@ fn sample_agent_usage_limits(id: &str) -> AgentUsageLimits {
             unavailable_reason: Some(AgentUsageUnavailableReason::Unsupported),
             message: Some("此 Agent 暂不提供远程订阅配额窗口".into()),
         },
+    }
+}
+
+/// Deterministic showcase summary used in demo / headless visual snap mode.
+#[must_use]
+pub(crate) fn sample_usage_summary(range: UsageRange) -> UsageSummaryResult {
+    let now = now_unix_ms();
+    let day_ms: i64 = 24 * 3_600_000;
+    let labels = ["周一", "周二", "周三", "周四", "周五", "周六", "今日"];
+    let claude_toks = [420_000u64, 680_000, 510_000, 890_000, 740_000, 390_000, 610_000];
+    let codex_toks = [210_000u64, 340_000, 290_000, 410_000, 360_000, 180_000, 320_000];
+    let opencode_toks = [180_000u64, 240_000, 430_000, 310_000, 520_000, 290_000, 480_000];
+    let buckets: Vec<UsageTimeBucket> = (0..7)
+        .map(|i| {
+            let start = now - (6 - i as i64) * day_ms;
+            let c = claude_toks[i];
+            let x = codex_toks[i];
+            let o = opencode_toks[i];
+            let total = c + x + o;
+            let c_cost = c as f64 / 1_000_000.0 * 4.2;
+            let x_cost = x as f64 / 1_000_000.0 * 3.1;
+            let o_cost = o as f64 / 1_000_000.0 * 1.4;
+            UsageTimeBucket {
+                start_ms: start,
+                end_ms: start + day_ms,
+                label: labels[i].into(),
+                total_tokens: total,
+                cost_usd: c_cost + x_cost + o_cost,
+                turns: 14 + (i as u64) * 3,
+                by_instance: vec![
+                    UsageBucketSlice {
+                        instance_id: "claude".into(),
+                        provider_kind: "claude".into(),
+                        total_tokens: c,
+                        cost_usd: c_cost,
+                    },
+                    UsageBucketSlice {
+                        instance_id: "codex".into(),
+                        provider_kind: "codex".into(),
+                        total_tokens: x,
+                        cost_usd: x_cost,
+                    },
+                    UsageBucketSlice {
+                        instance_id: "opencode".into(),
+                        provider_kind: "opencode".into(),
+                        total_tokens: o,
+                        cost_usd: o_cost,
+                    },
+                ],
+            }
+        })
+        .collect();
+    let total_tokens: u64 = buckets.iter().map(|b| b.total_tokens).sum();
+    let total_cost: f64 = buckets.iter().map(|b| b.cost_usd).sum();
+    let total_turns: u64 = buckets.iter().map(|b| b.turns).sum();
+    let c_sum: u64 = claude_toks.iter().sum();
+    let x_sum: u64 = codex_toks.iter().sum();
+    let o_sum: u64 = opencode_toks.iter().sum();
+    UsageSummaryResult {
+        range,
+        kpis: UsageKpiSummary {
+            input_tokens: (total_tokens * 54) / 100,
+            output_tokens: (total_tokens * 18) / 100,
+            cached_input_tokens: (total_tokens * 28) / 100,
+            total_tokens,
+            cache_hit_rate: 0.34,
+            estimated_cost_usd: Some(total_cost),
+            total_turns,
+        },
+        buckets,
+        by_instance: vec![
+            UsageInstanceBreakdown {
+                instance_id: "claude".into(),
+                display_name: "Claude Code".into(),
+                provider_kind: "claude".into(),
+                accent_color: Some("#D97757".into()),
+                input_tokens: (c_sum * 55) / 100,
+                output_tokens: (c_sum * 15) / 100,
+                cached_input_tokens: (c_sum * 30) / 100,
+                total_tokens: c_sum,
+                cache_hit_rate: 0.35,
+                cost_usd: Some(c_sum as f64 / 1_000_000.0 * 4.2),
+                turns: 72,
+                share_percent: c_sum as f64 * 100.0 / total_tokens.max(1) as f64,
+            },
+            UsageInstanceBreakdown {
+                instance_id: "opencode".into(),
+                display_name: "OpenCode".into(),
+                provider_kind: "opencode".into(),
+                accent_color: Some("#0F766E".into()),
+                input_tokens: (o_sum * 52) / 100,
+                output_tokens: (o_sum * 20) / 100,
+                cached_input_tokens: (o_sum * 28) / 100,
+                total_tokens: o_sum,
+                cache_hit_rate: 0.35,
+                cost_usd: Some(o_sum as f64 / 1_000_000.0 * 1.4),
+                turns: 54,
+                share_percent: o_sum as f64 * 100.0 / total_tokens.max(1) as f64,
+            },
+            UsageInstanceBreakdown {
+                instance_id: "codex".into(),
+                display_name: "Codex".into(),
+                provider_kind: "codex".into(),
+                accent_color: Some("#2563EB".into()),
+                input_tokens: (x_sum * 56) / 100,
+                output_tokens: (x_sum * 19) / 100,
+                cached_input_tokens: (x_sum * 25) / 100,
+                total_tokens: x_sum,
+                cache_hit_rate: 0.31,
+                cost_usd: Some(x_sum as f64 / 1_000_000.0 * 3.1),
+                turns: 35,
+                share_percent: x_sum as f64 * 100.0 / total_tokens.max(1) as f64,
+            },
+        ],
+        by_model: vec![
+            UsageModelBreakdown {
+                model_id: "claude-sonnet-4-5".into(),
+                input_tokens: 1_920_000,
+                output_tokens: 580_000,
+                cached_input_tokens: 1_140_000,
+                total_tokens: 3_640_000,
+                cost_usd: Some(15.20),
+                turns: 62,
+            },
+            UsageModelBreakdown {
+                model_id: "opencode-go/kimi-k2.5".into(),
+                input_tokens: 1_260_000,
+                output_tokens: 490_000,
+                cached_input_tokens: 700_000,
+                total_tokens: 2_450_000,
+                cost_usd: Some(3.43),
+                turns: 54,
+            },
+            UsageModelBreakdown {
+                model_id: "gpt-5.3-codex".into(),
+                input_tokens: 1_180_000,
+                output_tokens: 400_000,
+                cached_input_tokens: 530_000,
+                total_tokens: 2_110_000,
+                cost_usd: Some(6.54),
+                turns: 35,
+            },
+        ],
+        recent_logs: vec![
+            UsageLogEntry {
+                id: "log-1".into(),
+                instance_id: "opencode".into(),
+                display_name: "OpenCode".into(),
+                provider_kind: "opencode".into(),
+                model_id: "opencode-go/kimi-k2.5".into(),
+                input_tokens: 18_420,
+                output_tokens: 3_120,
+                cached_input_tokens: 9_800,
+                cost_usd: Some(0.04),
+                created_at_ms: now - 4 * 60_000,
+            },
+            UsageLogEntry {
+                id: "log-2".into(),
+                instance_id: "claude".into(),
+                display_name: "Claude Code".into(),
+                provider_kind: "claude".into(),
+                model_id: "claude-sonnet-4-5".into(),
+                input_tokens: 24_600,
+                output_tokens: 4_850,
+                cached_input_tokens: 15_200,
+                cost_usd: Some(0.16),
+                created_at_ms: now - 22 * 60_000,
+            },
+            UsageLogEntry {
+                id: "log-3".into(),
+                instance_id: "codex".into(),
+                display_name: "Codex".into(),
+                provider_kind: "codex".into(),
+                model_id: "gpt-5.3-codex".into(),
+                input_tokens: 14_100,
+                output_tokens: 2_640,
+                cached_input_tokens: 6_100,
+                cost_usd: Some(0.08),
+                created_at_ms: now - 58 * 60_000,
+            },
+        ],
+        available_models: vec![
+            "claude-sonnet-4-5".into(),
+            "opencode-go/kimi-k2.5".into(),
+            "gpt-5.3-codex".into(),
+        ],
+        synced_at_ms: now,
     }
 }
 

@@ -9,10 +9,10 @@ use pigcode_protocol::domain::{
     ThreadId, ThreadSummary, WorktreeId, WorktreeStatus,
 };
 use pigcode_protocol::methods::{
-    self, ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsResult, ThreadEventsParams,
-    ThreadEventsResult, ThreadListParams, ThreadListResult, ThreadSubscribeParams,
-    ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateParams,
-    ThreadUpdateResult,
+    self, ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsParams,
+    ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult, ThreadListParams,
+    ThreadListResult, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams,
+    ThreadUnsubscribeResult, ThreadUpdateParams, ThreadUpdateResult,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde_json::{Value, json};
@@ -65,19 +65,28 @@ pub(crate) async fn thread_list(inner: &DesktopRpcInner, params: Option<Value>) 
     })
 }
 
-/// `thread.draftOptions` — returns available Agent instances, models, and default instance selection.
-pub(crate) async fn thread_draft_options(inner: &DesktopRpcInner) -> RpcResult {
+/// `thread.draftOptions` — returns available Agent instances, models, and resolved default
+/// instance/model selection (honoring project overrides, global defaults, and quota fallback).
+pub(crate) async fn thread_draft_options(
+    inner: &DesktopRpcInner,
+    params: Option<Value>,
+) -> RpcResult {
+    let parsed: ThreadDraftOptionsParams = decode_optional_params(params)?;
     let instances = collect_agent_instances(inner).await?;
-    let default_instance_id = instances
-        .iter()
-        .find(|inst| inst.enabled && inst.available)
-        .or_else(|| instances.iter().find(|inst| inst.enabled))
-        .or_else(|| instances.first())
-        .map(|inst| inst.id.clone());
+    let defaults = super::management::load_agent_defaults(inner).unwrap_or_default();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let resolved = super::management::resolve_new_thread_selection(
+        &instances,
+        &defaults,
+        parsed.project_id.as_ref().map(|p| p.0.as_str()),
+        now_ms,
+    );
 
     encode_result(&ThreadDraftOptionsResult {
         instances,
-        default_instance_id,
+        default_instance_id: resolved.instance_id,
+        default_model_id: resolved.model_id,
+        fallback_notice: resolved.fallback_notice,
     })
 }
 

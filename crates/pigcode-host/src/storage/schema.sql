@@ -208,3 +208,28 @@ CREATE TABLE IF NOT EXISTS run_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_run_usage_instance_time
     ON run_usage(instance_id, created_at_ms);
+
+-- 14. Cached external CLI usage records (Claude JSONL, OpenCode SQLite, Codex JSONL)
+CREATE TABLE IF NOT EXISTS external_usage_records (
+    record_key          TEXT PRIMARY KEY,
+    instance_id         TEXT NOT NULL,
+    provider_kind       TEXT NOT NULL,
+    model_id            TEXT NOT NULL,
+    input_tokens        INTEGER NOT NULL DEFAULT 0,
+    output_tokens       INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd            REAL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ext_usage_time
+    ON external_usage_records(created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_ext_usage_inst_time
+    ON external_usage_records(instance_id, created_at_ms);
+
+-- 15. Incremental scan watermarks for external CLI usage sources
+CREATE TABLE IF NOT EXISTS usage_sync_state (
+    sync_key       TEXT PRIMARY KEY,
+    last_mtime_ns  INTEGER NOT NULL DEFAULT 0,
+    last_offset    INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms  INTEGER NOT NULL
+);

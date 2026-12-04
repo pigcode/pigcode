@@ -12,7 +12,8 @@
 
 use pigcode_protocol::{ProjectId, ThreadStatus, WorktreeStatus};
 use rune::{Anim, Color, El, Icon, ScrollSpec, Tx, col, el, hairline, icon, row, text};
-use rune_kit::{Menu, MenuItem, Placement, TextInput, popover, scrim};
+use pigcode_protocol::{AgentModelSelection, HostId};
+use rune_kit::{Menu, MenuEntry, MenuItem, Placement, TextInput, popover, scrim};
 
 use crate::state::{
     DesktopState, HomeView, PrimaryNav, ProjectUiItem, SettingsSection, SidebarContextMenu,
@@ -25,6 +26,7 @@ use crate::ui::theme::{HostDotColor, PigcodeTheme, hex_rgba};
 pub fn build_sidebar(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     match state.nav {
         PrimaryNav::Home => build_work_sidebar(state, t, layer),
+        PrimaryNav::Usage => el().w_full().h_full().fill(t.content_bg),
         PrimaryNav::Settings => build_settings_sidebar(state, t),
     }
 }
@@ -511,6 +513,7 @@ fn build_project_row(
             s.toggle_project_expanded(&toggle_id);
         })
         .on_secondary_press(move |s: &mut DesktopState, point, _tx: &mut Tx| {
+            s.sidebar_project_defaults_submenu_open = false;
             s.sidebar_context_menu = Some(SidebarContextMenu::Project {
                 project_id: ctx_id.clone(),
                 point,
@@ -1262,7 +1265,67 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             let p_up = pid.clone();
             let p_down = pid.clone();
             let p_remove = pid.clone();
-            let is_git = state.project_by_id(&pid).is_some_and(|p| p.is_git);
+            let proj_meta = state.project_by_id(&pid);
+            let is_git = proj_meta.is_some_and(|p| p.is_git);
+            let proj_host_id = proj_meta
+                .map(|p| p.host_id.clone())
+                .unwrap_or_else(|| state.selected_host_id.clone());
+            let defaults_cfg = state.active_agent_defaults(&proj_host_id);
+            let current_override = defaults_cfg.project_overrides.get(&pid).cloned();
+            let host_agents: Vec<_> = state
+                .store
+                .host_slot(&HostId(proj_host_id.clone()))
+                .map(|slot| {
+                    slot.agents
+                        .iter()
+                        .filter(|a| a.enabled && a.available)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut default_sub: Vec<MenuEntry> = Vec::new();
+            let p_clear = pid.clone();
+            let h_clear = proj_host_id.clone();
+            let follow_label = if current_override.is_none() {
+                "✓ 跟随全局默认"
+            } else {
+                "跟随全局默认"
+            };
+            default_sub.push(MenuEntry::item(MenuItem::new(follow_label).on_select(
+                move |s: &mut DesktopState| {
+                    s.set_project_default_override(&h_clear, &p_clear, None);
+                },
+            )));
+            if !host_agents.is_empty() {
+                default_sub.push(MenuEntry::Separator);
+            }
+            for inst in host_agents {
+                let is_cur = current_override
+                    .as_ref()
+                    .is_some_and(|sel| sel.instance_id == inst.id);
+                let label = if is_cur {
+                    format!("✓ {}", inst.display_name)
+                } else {
+                    inst.display_name.clone()
+                };
+                let h_set = proj_host_id.clone();
+                let p_set = pid.clone();
+                let iid = inst.id.clone();
+                let def_model = inst.default_model_id.clone();
+                default_sub.push(MenuEntry::item(MenuItem::new(label).on_select(
+                    move |s: &mut DesktopState| {
+                        s.set_project_default_override(
+                            &h_set,
+                            &p_set,
+                            Some(AgentModelSelection {
+                                instance_id: iid.clone(),
+                                model_id: def_model.clone(),
+                            }),
+                        );
+                    },
+                )));
+            }
 
             let mut menu = Menu::new("sidebar-project-context-menu")
                 .at(point.x, point.y)
@@ -1304,6 +1367,16 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 );
             }
 
+            menu = menu.item(
+                MenuItem::new("设置默认 Agent")
+                    .icon(&icons::BOT)
+                    .submenu(default_sub, state.sidebar_project_defaults_submenu_open)
+                    .submenu_min_width(190.0)
+                    .on_submenu(|s: &mut DesktopState, open| {
+                        s.sidebar_project_defaults_submenu_open = open;
+                    }),
+            );
+
             if can_up || can_down {
                 menu = menu.separator();
             }
@@ -1334,6 +1407,7 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 )
                 .on_close(|s: &mut DesktopState| {
                     s.sidebar_context_menu = None;
+                    s.sidebar_project_defaults_submenu_open = false;
                 })
                 .build(&t.kit, layer);
         }
@@ -1392,6 +1466,7 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 )
                 .on_close(|s: &mut DesktopState| {
                     s.sidebar_context_menu = None;
+                    s.sidebar_project_defaults_submenu_open = false;
                 })
                 .build(&t.kit, layer);
         }
@@ -1443,6 +1518,7 @@ fn mount_sidebar_context_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 ))
                 .on_close(|s: &mut DesktopState| {
                     s.sidebar_context_menu = None;
+                    s.sidebar_project_defaults_submenu_open = false;
                 })
                 .build(&t.kit, layer);
         }

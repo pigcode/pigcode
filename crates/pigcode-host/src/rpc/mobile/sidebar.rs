@@ -306,6 +306,8 @@ pub(crate) async fn handle_thread_draft_options(
     let result = ThreadDraftOptionsResult {
         instances,
         default_instance_id,
+        default_model_id: None,
+        fallback_notice: None,
     };
     rpc_ok(id, &result)
 }

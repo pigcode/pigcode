@@ -10,20 +10,21 @@ use std::time::{Duration, Instant};
 
 use pigcode_client::{HostChannel, ThreadTimeline};
 use pigcode_protocol::methods::{
-    AcpRegistryInstallParams, AcpRegistryUninstallParams, AgentProbeParams, McpImportParams,
-    McpToggleParams, McpUpsertParams, SkillDeleteParams, SkillImportParams, SkillToggleParams,
-    SkillUpsertParams,
+    AcpRegistryInstallParams, AcpRegistryUninstallParams, AgentDefaultsSetParams, AgentProbeParams,
+    McpImportParams, McpToggleParams, McpUpsertParams, SkillDeleteParams, SkillImportParams,
+    SkillToggleParams, SkillUpsertParams, UsageSummaryParams,
 };
 use pigcode_protocol::pairing::DesktopPairPayload;
 use pigcode_protocol::{
     AcpAuthMethodSummary, AcpProbeCapabilities, AcpProbeResult, AgentAuthPhase, AgentAuthState,
-    AgentConfigSummary, AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin,
-    AgentModelOption, AgentVersionStatus, ApprovalDecision as ProtoApprovalDecision,
+    AgentConfigSummary, AgentDefaultsConfig, AgentFallbackNotice, AgentInstallMethod,
+    AgentInstanceOption, AgentInstanceOrigin, AgentModelOption, AgentModelSelection,
+    AgentUsageLimits, AgentVersionStatus, ApprovalDecision as ProtoApprovalDecision,
     CapabilityChangeKind, CheckpointId, CheckpointPhase as ProtoCheckpointPhase,
     DESKTOP_MAX_IMAGE_BYTES, DeviceRole, HostEvent, HostId, McpProbeSummary, McpServerEntry,
     McpServerScope, McpServerSource, McpToolSummary, McpTransport, PermissionMode, ProjectId,
     QuestionAnswer, RunId, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
-    ThreadEventPayload, ThreadId, ThreadStatus, WorktreeId, WorktreeStatus,
+    ThreadEventPayload, ThreadId, ThreadStatus, UsageRange, WorktreeId, WorktreeStatus,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
@@ -45,8 +46,8 @@ use crate::state::{
     MultiInstanceProvider, NewInstanceDraft, OnboardingStep, OptimisticUserMessage, PrimaryNav,
     ProjectUiItem, RemoteHostDialog, RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask,
     SecretKvRow, SettingsSection, SkillEditorDraft, SkillImportDraft, ThreadDisplay,
-    TurnCheckpointDiff, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind,
-    detect_claude_gateway_preset, schedule_label_for_mins,
+    TurnCheckpointDiff, UsageRingDisplay, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind,
+    detect_claude_gateway_preset, sample_usage_summary, schedule_label_for_mins,
 };
 use crate::ui::theme::{
     AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
@@ -170,6 +171,21 @@ impl DesktopState {
                 self.send_bridge(BridgeCommand::PairingView { host_id });
             }
         }
+        // Gentle background quota refresh every 3 minutes so the rail ring stays current.
+        if self.live_mode
+            && let Some(last_at) = self.last_usage_warmup_at
+            && last_at.elapsed() >= Duration::from_secs(180)
+            && !self.settings.agent_usage_checking
+            && self.local_host_id.is_some()
+        {
+            self.last_usage_warmup_at = Some(Instant::now());
+            let host_id = self.usage_host_id();
+            self.send_bridge(BridgeCommand::AgentUsageCheck {
+                host_id,
+                instance_id: None,
+                force_refresh: false,
+            });
+        }
         changed
     }
 
@@ -250,6 +266,15 @@ impl DesktopState {
                 }
                 self.store
                     .set_host_agents(&host_id, payload.agents, payload.default_instance_id);
+                self.agent_defaults_by_host
+                    .insert(host_id.0.clone(), payload.agent_defaults);
+                self.draft_default_model_by_host
+                    .insert(host_id.0.clone(), payload.default_model_id);
+                if host_id.0 == self.selected_host_id && matches!(self.home_view, HomeView::NewThread)
+                {
+                    self.draft_fallback_notice = payload.fallback_notice;
+                }
+                self.last_usage_warmup_at = Some(Instant::now());
                 if let Some(slot) = self.store.host_slot_mut(&host_id) {
                     slot.relay_view = payload.relay_view;
                     slot.pairing_view = payload.pairing_view;
@@ -1164,12 +1189,12 @@ impl DesktopState {
                     }
                     Err(_) => {}
                 }
+                if let Some(iid) = &instance_id {
+                    self.settings.agent_usage_checking_ids.remove(iid);
+                } else {
+                    self.settings.agent_usage_checking = false;
+                }
                 if self.settings.active_host_id == host_id.0 {
-                    if let Some(iid) = &instance_id {
-                        self.settings.agent_usage_checking_ids.remove(iid);
-                    } else {
-                        self.settings.agent_usage_checking = false;
-                    }
                     match result {
                         Ok(res) => {
                             let mut single_probe_error: Option<String> = None;
@@ -1218,6 +1243,84 @@ impl DesktopState {
                                 self.settings.agent_usage_errors.insert(iid, err.clone());
                             }
                             self.show_toast(format!("查询额度失败：{err}"));
+                        }
+                    }
+                }
+            }
+            BridgeEvent::UsageSummaryLoaded { host_id, result } => {
+                if self.usage_host_id() == host_id {
+                    self.usage.loading = false;
+                    match result {
+                        Ok(summary) => {
+                            self.usage.summary = Some(summary);
+                            self.usage.error = None;
+                        }
+                        Err(err) => {
+                            self.usage.error = Some(err);
+                        }
+                    }
+                }
+            }
+            BridgeEvent::AgentDefaultsLoaded { host_id, result } => {
+                if let Ok(defaults) = result {
+                    self.agent_defaults_by_host.insert(host_id.0, defaults);
+                }
+            }
+            BridgeEvent::AgentDefaultsUpdated { host_id, result } => match result {
+                Ok(defaults) => {
+                    self.agent_defaults_by_host
+                        .insert(host_id.0.clone(), defaults);
+                    self.show_toast("已保存默认 Agent 设置");
+                    if host_id.0 == self.selected_host_id {
+                        self.request_draft_options_for_active_project();
+                    }
+                }
+                Err(err) => {
+                    self.show_toast(format!("保存默认 Agent 设置失败：{err}"));
+                }
+            },
+            BridgeEvent::DraftOptionsLoaded {
+                host_id,
+                project_id,
+                result,
+            } => {
+                if let Ok(draft) = result {
+                    if let Some(slot) = self.store.host_slot_mut(&host_id) {
+                        slot.default_instance_id = draft.default_instance_id.clone();
+                        if !draft.instances.is_empty() {
+                            let existing_limits: std::collections::HashMap<
+                                String,
+                                AgentUsageLimits,
+                            > = slot
+                                .agents
+                                .iter()
+                                .filter_map(|a| {
+                                    a.usage_limits
+                                        .as_ref()
+                                        .map(|l| (a.id.clone(), l.clone()))
+                                })
+                                .collect();
+                            let mut merged = draft.instances;
+                            for inst in &mut merged {
+                                if inst.usage_limits.is_none()
+                                    && let Some(prev) = existing_limits.get(&inst.id)
+                                {
+                                    inst.usage_limits = Some(prev.clone());
+                                }
+                            }
+                            slot.agents = merged;
+                        }
+                    }
+                    self.draft_default_model_by_host
+                        .insert(host_id.0.clone(), draft.default_model_id.clone());
+                    let matches_active = host_id.0 == self.selected_host_id
+                        && project_id.as_ref().map(|p| p.0.as_str())
+                            == self.selected_project_id.as_deref()
+                        && matches!(self.home_view, HomeView::NewThread);
+                    if matches_active {
+                        self.draft_fallback_notice = draft.fallback_notice;
+                        if let Some(default_iid) = draft.default_instance_id {
+                            self.apply_resolved_draft_selection(&default_iid, draft.default_model_id);
                         }
                     }
                 }
@@ -2017,13 +2120,24 @@ impl DesktopState {
         let chosen = self
             .selected_instance_id
             .as_deref()
-            .and_then(|id| slot.agents.iter().find(|a| a.id == id && a.enabled))
+            .and_then(|id| {
+                slot.agents
+                    .iter()
+                    .find(|a| a.id == id && a.enabled && a.available)
+            })
             .or_else(|| {
-                slot.default_instance_id
+                slot.default_instance_id.as_deref().and_then(|id| {
+                    slot.agents
+                        .iter()
+                        .find(|a| a.id == id && a.enabled && a.available)
+                })
+            })
+            .or_else(|| slot.agents.iter().find(|a| a.enabled && a.available))
+            .or_else(|| {
+                self.selected_instance_id
                     .as_deref()
                     .and_then(|id| slot.agents.iter().find(|a| a.id == id && a.enabled))
             })
-            .or_else(|| slot.agents.iter().find(|a| a.enabled && a.available))
             .or_else(|| slot.agents.iter().find(|a| a.enabled))
             .or_else(|| slot.agents.first())
             .cloned();
@@ -2031,6 +2145,14 @@ impl DesktopState {
         if let Some(inst) = chosen {
             let is_visible_model = |mid: &str| {
                 !mid.eq_ignore_ascii_case("default") && !inst.hidden_models.iter().any(|h| h == mid)
+            };
+            let host_default_model = if slot.default_instance_id.as_deref() == Some(inst.id.as_str())
+            {
+                self.draft_default_model_by_host
+                    .get(&self.selected_host_id)
+                    .and_then(|m| m.as_deref())
+            } else {
+                None
             };
             let mut normalized_effort: Option<String> = None;
             let model_id = self
@@ -2047,6 +2169,11 @@ impl DesktopState {
                         return Some(base_id);
                     }
                     None
+                })
+                .or_else(|| {
+                    host_default_model
+                        .filter(|mid| is_visible_model(mid))
+                        .map(ToOwned::to_owned)
                 })
                 .or_else(|| {
                     inst.default_model_id
@@ -2100,9 +2227,15 @@ impl DesktopState {
         self.refresh_composer_mcps();
         if self.live_mode {
             self.send_bridge(BridgeCommand::WorktreeList {
-                host_id: HostId(proj.host_id),
-                project_id: ProjectId(proj.id),
+                host_id: HostId(proj.host_id.clone()),
+                project_id: ProjectId(proj.id.clone()),
             });
+            if matches!(self.home_view, HomeView::NewThread) {
+                self.send_bridge(BridgeCommand::FetchDraftOptions {
+                    host_id: HostId(proj.host_id),
+                    project_id: Some(ProjectId(proj.id)),
+                });
+            }
         }
     }
 
@@ -2365,13 +2498,13 @@ impl DesktopState {
             .map_or(&[], |s| s.agents.as_slice())
     }
 
-    /// Returns only enabled (`enabled == true`) Agent instances for the Model Picker and Composer
-    /// selection rail (RFC 06 §4.2).
+    /// Returns only enabled AND installed (`enabled && available`) Agent instances for the Model
+    /// Picker and Composer selection rail (RFC 06 §4.2 + RFC 07 Layer 1).
     #[must_use]
     pub fn enabled_composer_agent_options(&self) -> Vec<AgentInstanceOption> {
         self.composer_agent_options()
             .iter()
-            .filter(|a| a.enabled)
+            .filter(|a| a.enabled && a.available)
             .cloned()
             .collect()
     }
@@ -2468,7 +2601,13 @@ impl DesktopState {
         let opts = self.composer_agent_options();
         self.selected_instance_id
             .as_deref()
-            .and_then(|id| opts.iter().find(|a| a.id == id && a.enabled))
+            .and_then(|id| opts.iter().find(|a| a.id == id && a.enabled && a.available))
+            .or_else(|| opts.iter().find(|a| a.enabled && a.available))
+            .or_else(|| {
+                self.selected_instance_id
+                    .as_deref()
+                    .and_then(|id| opts.iter().find(|a| a.id == id && a.enabled))
+            })
             .or_else(|| opts.iter().find(|a| a.enabled))
             .or_else(|| opts.first())
     }
@@ -4532,6 +4671,7 @@ impl DesktopState {
             favorite_models,
             onboarding_completed: Some(self.settings.onboarding_completed),
             auto_check_app_updates: Some(self.settings.auto_check_app_updates),
+            usage_ring_instance_id: self.usage_ring_instance_id.clone(),
         })));
     }
 
@@ -4599,6 +4739,7 @@ impl DesktopState {
         if let Some(auto_check) = prefs.auto_check_app_updates {
             self.settings.auto_check_app_updates = auto_check;
         }
+        self.usage_ring_instance_id = prefs.usage_ring_instance_id;
         self.pending_restore_thread_id = prefs.last_thread_id;
         for (k, v) in prefs.host_colors {
             let dot = match v.as_str() {
@@ -5106,6 +5247,10 @@ impl DesktopState {
             return;
         }
         match section {
+            SettingsSection::General => {
+                let host_id = self.settings_target_host_id();
+                self.send_bridge(BridgeCommand::AgentDefaultsGet { host_id });
+            }
             SettingsSection::Mobile => {
                 let host_id = self.settings_target_host_id();
                 self.send_bridge(BridgeCommand::RefreshHostStatus { host_id });
@@ -6992,11 +7137,6 @@ impl DesktopState {
         });
     }
 
-    /// Dismisses the inline usage error strip for `instance_id`.
-    pub fn dismiss_agent_usage_error(&mut self, instance_id: &str) {
-        self.settings.agent_usage_errors.remove(instance_id);
-    }
-
     /// Computes a quiet quota-exhaustion warning banner for the active Composer's selected Agent
     /// instance whenever any subscription rate-limit window reaches `>= 95.0%` used.
     #[must_use]
@@ -7095,6 +7235,441 @@ impl DesktopState {
     /// Dismisses the current Composer quota warning banner for this `(host, instance, window, reset)`.
     pub fn dismiss_composer_quota_banner(&mut self, dismiss_key: String) {
         self.settings.composer_quota_banner_dismissed_key = Some(dismiss_key);
+    }
+
+    // ---- Dedicated Usage Dashboard, Bottom-Rail Quota Ring & Two-Layer Agent Defaults (RFC 07) ----
+
+    /// Target host ID for the Usage dashboard and bottom-rail remaining-quota ring.
+    #[must_use]
+    pub fn usage_host_id(&self) -> HostId {
+        if !self.selected_host_id.is_empty()
+            && self
+                .store
+                .host_slot(&HostId(self.selected_host_id.clone()))
+                .is_some()
+        {
+            return HostId(self.selected_host_id.clone());
+        }
+        if !self.settings.active_host_id.is_empty()
+            && self
+                .store
+                .host_slot(&HostId(self.settings.active_host_id.clone()))
+                .is_some()
+        {
+            return HostId(self.settings.active_host_id.clone());
+        }
+        self.local_host_id
+            .clone()
+            .unwrap_or_else(|| HostId(self.selected_host_id.clone()))
+    }
+
+    /// Returns all enabled Agent instances on the active usage host (for quota overview & ring menu).
+    #[must_use]
+    pub fn usage_host_agents(&self) -> Vec<AgentInstanceOption> {
+        let hid = self.usage_host_id();
+        self.store
+            .host_slot(&hid)
+            .map(|slot| {
+                slot.agents
+                    .iter()
+                    .filter(|a| a.enabled)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Classifies an Agent instance into one of the canonical provider buckets used by `usage.summary`.
+    #[must_use]
+    pub fn provider_kind_for_agent(opt: &AgentInstanceOption) -> &'static str {
+        let aid = opt.agent_id.to_ascii_lowercase();
+        let iid = opt.id.to_ascii_lowercase();
+        let combined = format!("{aid}:{iid}");
+        if combined.contains("claude") {
+            "claude"
+        } else if combined.contains("codex") || combined.contains("openai") {
+            "codex"
+        } else if combined.contains("opencode") {
+            "opencode"
+        } else if combined.contains("antigravity") || combined.contains("gemini") {
+            "antigravity"
+        } else {
+            "other"
+        }
+    }
+
+    /// Navigates to the dedicated full-width「用量」page and refreshes telemetry + limits.
+    pub fn open_usage_page(&mut self) {
+        self.nav = PrimaryNav::Usage;
+        self.rail_hovered = None;
+        self.usage.ring_menu_open = false;
+        self.usage.open_dropdown = None;
+        self.sidebar_menu_open = false;
+        self.sidebar_context_menu = None;
+        self.user_message_menu = None;
+        self.thread_details_popover_open = false;
+        self.request_usage_summary(false);
+        if self.live_mode {
+            let host_id = self.usage_host_id();
+            if !self.settings.agent_usage_checking {
+                self.settings.agent_usage_checking = true;
+                self.send_bridge(BridgeCommand::AgentUsageCheck {
+                    host_id,
+                    instance_id: None,
+                    force_refresh: false,
+                });
+            }
+        }
+    }
+
+    /// Forces an immediate sync of local usage indexes + fresh remote subscription quota checks.
+    pub fn refresh_usage_page(&mut self) {
+        self.usage.open_dropdown = None;
+        self.request_usage_summary(true);
+        if self.live_mode {
+            let host_id = self.usage_host_id();
+            self.settings.agent_usage_checking = true;
+            self.send_bridge(BridgeCommand::AgentUsageCheck {
+                host_id,
+                instance_id: None,
+                force_refresh: true,
+            });
+        } else {
+            self.show_toast("已刷新用量与剩余额度");
+        }
+    }
+
+    /// Requests aggregated usage metrics from Host (`usage.summary`) for the active filter set.
+    pub fn request_usage_summary(&mut self, force_sync: bool) {
+        if !self.live_mode {
+            self.usage.loading = false;
+            self.usage.error = None;
+            self.usage.summary = Some(sample_usage_summary(self.usage.range));
+            return;
+        }
+        let host_id = self.usage_host_id();
+        self.usage.loading = true;
+        self.usage.error = None;
+        self.send_bridge(BridgeCommand::UsageSummary {
+            host_id,
+            params: UsageSummaryParams {
+                range: self.usage.range,
+                provider_kind: self.usage.provider_filter.clone(),
+                instance_id: self.usage.instance_filter.clone(),
+                model_id: self.usage.model_filter.clone(),
+                force_sync,
+            },
+        });
+    }
+
+    pub fn set_usage_range(&mut self, range: UsageRange) {
+        if self.usage.range == range {
+            return;
+        }
+        self.usage.range = range;
+        self.usage.hovered_bucket = None;
+        self.request_usage_summary(false);
+    }
+
+    pub fn set_usage_provider_filter(&mut self, provider: Option<String>) {
+        if self.usage.provider_filter == provider {
+            return;
+        }
+        self.usage.provider_filter = provider;
+        self.usage.instance_filter = None;
+        self.usage.model_filter = None;
+        self.usage.open_dropdown = None;
+        self.usage.hovered_bucket = None;
+        self.request_usage_summary(false);
+    }
+
+    pub fn set_usage_instance_filter(&mut self, instance_id: Option<String>) {
+        if self.usage.instance_filter == instance_id {
+            return;
+        }
+        self.usage.instance_filter = instance_id;
+        self.usage.model_filter = None;
+        self.usage.open_dropdown = None;
+        self.usage.hovered_bucket = None;
+        self.request_usage_summary(false);
+    }
+
+    pub fn set_usage_model_filter(&mut self, model_id: Option<String>) {
+        if self.usage.model_filter == model_id {
+            return;
+        }
+        self.usage.model_filter = model_id;
+        self.usage.open_dropdown = None;
+        self.usage.hovered_bucket = None;
+        self.request_usage_summary(false);
+    }
+
+    /// Pins a specific instance ID (or `None` for automatic mode) to the bottom-rail usage ring.
+    pub fn set_usage_ring_instance(&mut self, instance_id: Option<String>) {
+        self.usage_ring_instance_id = instance_id.clone();
+        self.usage.ring_menu_open = false;
+        self.usage.open_dropdown = None;
+        self.persist_ui_prefs();
+        let label = match instance_id {
+            Some(ref id) => {
+                let name = self
+                    .usage_host_agents()
+                    .into_iter()
+                    .find(|a| a.id == *id)
+                    .map_or_else(|| id.clone(), |a| a.display_name);
+                format!("圆环已固定显示：{name}")
+            }
+            None => "圆环已切换为自动模式".to_owned(),
+        };
+        self.show_toast(label);
+    }
+
+    /// Resolves the active remaining-quota ring state (`remaining_pct = 100 - used_percent`)
+    /// following T3 Code remaining-quota semantics.
+    #[must_use]
+    pub fn resolve_usage_ring_state(&self) -> UsageRingDisplay {
+        let now_ms = crate::state::now_unix_ms();
+        let agents = self.usage_host_agents();
+
+        fn pick_critical_window(
+            inst: &AgentInstanceOption,
+            now_ms: i64,
+        ) -> Option<&pigcode_protocol::AgentUsageWindow> {
+            let limits = inst.usage_limits.as_ref()?;
+            limits
+                .windows
+                .iter()
+                .filter(|w| w.resets_at_ms.is_none_or(|ms| ms > now_ms))
+                .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+                .or_else(|| limits.windows.first())
+        }
+
+        let (chosen, is_auto): (Option<&AgentInstanceOption>, bool) =
+            if let Some(pinned_id) = self.usage_ring_instance_id.as_deref() {
+                let pinned = agents.iter().find(|a| a.id == pinned_id);
+                if pinned.is_some() {
+                    (pinned, false)
+                } else {
+                    (None, true)
+                }
+            } else {
+                (None, true)
+            };
+
+        let target = if let Some(inst) = chosen {
+            Some(inst)
+        } else {
+            // Auto mode: prefer active thread/composer instance if it has quota windows,
+            // otherwise fall back to the enabled instance with the highest used_percent (lowest remaining).
+            let active_id = self.active_thread_instance_id();
+            let active_with_quota = active_id.as_deref().and_then(|aid| {
+                agents
+                    .iter()
+                    .find(|a| a.id == aid && pick_critical_window(a, now_ms).is_some())
+            });
+            active_with_quota
+                .or_else(|| {
+                    agents
+                        .iter()
+                        .filter_map(|a| {
+                            pick_critical_window(a, now_ms).map(|w| (a, w.used_percent))
+                        })
+                        .max_by(|(_, ua), (_, ub)| ua.total_cmp(ub))
+                        .map(|(a, _)| a)
+                })
+                .or_else(|| {
+                    active_id
+                        .as_deref()
+                        .and_then(|aid| agents.iter().find(|a| a.id == aid))
+                })
+                .or_else(|| agents.first())
+        };
+
+        let Some(inst) = target else {
+            return UsageRingDisplay {
+                remaining_pct: None,
+                instance_id: None,
+                instance_name: "用量".to_owned(),
+                window_label: None,
+                resets_at_ms: None,
+                is_auto,
+                accent_color: None,
+            };
+        };
+
+        let win = pick_critical_window(inst, now_ms);
+        let remaining_pct = win.map(|w| (100.0 - w.used_percent.clamp(0.0, 100.0)).clamp(0.0, 100.0) as f32);
+        UsageRingDisplay {
+            remaining_pct,
+            instance_id: Some(inst.id.clone()),
+            instance_name: inst.display_name.clone(),
+            window_label: win.map(|w| w.label.clone()),
+            resets_at_ms: win.and_then(|w| w.resets_at_ms),
+            is_auto,
+            accent_color: inst.accent_color.clone(),
+        }
+    }
+
+    /// Resolves the Agent instance ID for the currently active thread or New Thread composer.
+    #[must_use]
+    pub fn active_thread_instance_id(&self) -> Option<String> {
+        if let HomeView::Thread(tid) = &self.home_view
+            && let Some(th) = self.store.thread(&ThreadId(tid.clone()))
+        {
+            return Some(
+                th.default_instance_id
+                    .clone()
+                    .unwrap_or_else(|| th.default_agent_id.clone()),
+            );
+        }
+        self.selected_instance_id.clone()
+    }
+
+    /// Resolves the active thread's Agent instance metadata (for `ThreadDetails` remaining quota block).
+    #[must_use]
+    pub fn active_thread_agent_option(&self) -> Option<AgentInstanceOption> {
+        let iid = self.active_thread_instance_id()?;
+        let host_id = if let HomeView::Thread(tid) = &self.home_view
+            && let Some(th) = self.threads.iter().find(|t| t.id == *tid)
+        {
+            HostId(th.host_id.clone())
+        } else {
+            HostId(self.selected_host_id.clone())
+        };
+        self.store
+            .host_slot(&host_id)
+            .and_then(|slot| slot.agents.iter().find(|a| a.id == iid).cloned())
+    }
+
+    /// Returns persisted Layer 2 global/project Agent defaults for `host_id`.
+    #[must_use]
+    pub fn active_agent_defaults(&self, host_id: &str) -> AgentDefaultsConfig {
+        self.agent_defaults_by_host
+            .get(host_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Updates global default Agent/model selection on the active Settings host.
+    pub fn set_global_default_selection(&mut self, selection: Option<AgentModelSelection>) {
+        self.general_defaults_menu = None;
+        let host_id = self.settings_target_host_id();
+        if !self.live_mode {
+            let entry = self
+                .agent_defaults_by_host
+                .entry(host_id.0)
+                .or_default();
+            entry.default_selection = selection;
+            self.show_toast("已更新全局默认 Agent");
+            return;
+        }
+        self.send_bridge(BridgeCommand::AgentDefaultsSet {
+            host_id,
+            params: AgentDefaultsSetParams {
+                default_selection: Some(selection),
+                fallback_selection: None,
+                project_id: None,
+                project_selection: None,
+            },
+        });
+    }
+
+    /// Updates global quota-exhaustion fallback Agent/model selection on the active Settings host.
+    pub fn set_fallback_selection(&mut self, selection: Option<AgentModelSelection>) {
+        self.general_defaults_menu = None;
+        let host_id = self.settings_target_host_id();
+        if !self.live_mode {
+            let entry = self
+                .agent_defaults_by_host
+                .entry(host_id.0)
+                .or_default();
+            entry.fallback_selection = selection;
+            self.show_toast("已更新自动回退 Agent");
+            return;
+        }
+        self.send_bridge(BridgeCommand::AgentDefaultsSet {
+            host_id,
+            params: AgentDefaultsSetParams {
+                default_selection: None,
+                fallback_selection: Some(selection),
+                project_id: None,
+                project_selection: None,
+            },
+        });
+    }
+
+    /// Updates or clears a per-project default Agent override (`selection = None` follows global).
+    pub fn set_project_default_override(
+        &mut self,
+        host_id: &str,
+        project_id: &str,
+        selection: Option<AgentModelSelection>,
+    ) {
+        self.sidebar_context_menu = None;
+        self.sidebar_project_defaults_submenu_open = false;
+        if !self.live_mode {
+            let entry = self
+                .agent_defaults_by_host
+                .entry(host_id.to_owned())
+                .or_default();
+            if let Some(sel) = selection {
+                entry.project_overrides.insert(project_id.to_owned(), sel);
+                self.show_toast("已设置项目默认 Agent");
+            } else {
+                entry.project_overrides.remove(project_id);
+                self.show_toast("已恢复跟随全局默认 Agent");
+            }
+            return;
+        }
+        self.send_bridge(BridgeCommand::AgentDefaultsSet {
+            host_id: HostId(host_id.to_owned()),
+            params: AgentDefaultsSetParams {
+                default_selection: None,
+                fallback_selection: None,
+                project_id: Some(ProjectId(project_id.to_owned())),
+                project_selection: selection,
+            },
+        });
+    }
+
+    /// Requests fresh `thread.draftOptions(projectId)` from the selected host so project overrides
+    /// and quota auto-fallback evaluate cleanly for New Thread.
+    pub fn request_draft_options_for_active_project(&mut self) {
+        if !self.live_mode || self.selected_host_id.is_empty() {
+            return;
+        }
+        self.send_bridge(BridgeCommand::FetchDraftOptions {
+            host_id: HostId(self.selected_host_id.clone()),
+            project_id: self.selected_project_id.clone().map(ProjectId),
+        });
+    }
+
+    /// Applies the host-resolved default/fallback instance & optional model to the New Thread composer.
+    fn apply_resolved_draft_selection(&mut self, instance_id: &str, model_id: Option<String>) {
+        self.select_composer_agent_keep_open(instance_id, model_id);
+    }
+
+    /// Returns the active quota auto-fallback notice on New Thread unless dismissed.
+    #[must_use]
+    pub fn active_draft_fallback_notice(&self) -> Option<&AgentFallbackNotice> {
+        let notice = self.draft_fallback_notice.as_ref()?;
+        let key = format!(
+            "{}:{}:{}",
+            notice.from_instance_id, notice.to_instance_id, notice.window_label
+        );
+        if self.draft_fallback_dismissed_key.as_deref() == Some(key.as_str()) {
+            return None;
+        }
+        Some(notice)
+    }
+
+    pub fn dismiss_draft_fallback_notice(&mut self) {
+        if let Some(notice) = &self.draft_fallback_notice {
+            self.draft_fallback_dismissed_key = Some(format!(
+                "{}:{}:{}",
+                notice.from_instance_id, notice.to_instance_id, notice.window_label
+            ));
+        }
     }
 
     /// Opens the T3 Code step-by-step `添加 Agent` modal wizard at Step 1 (`选择类型`).

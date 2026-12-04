@@ -867,6 +867,8 @@ async fn opencode_unsupported_limits_with_full_sqlite_local_usage() {
     let usage_cfg = AgentUsageConfig {
         claude_native_dir: Some(temp.path().join("no-claude")),
         codex_native_dir: Some(temp.path().join("no-codex")),
+        opencode_native_data_dir: Some(temp.path().join("no-opencode")),
+        inherit_process_opencode_env: false,
         ..AgentUsageConfig::default()
     };
     let fixture = UsageFixture::new(usage_cfg, Vec::new()).await;
@@ -971,7 +973,7 @@ async fn opencode_unsupported_limits_with_full_sqlite_local_usage() {
     let snap = res.usage.get("opencode-work").expect("opencode snap");
     assert_eq!(
         snap.limits.unavailable_reason,
-        Some(AgentUsageUnavailableReason::Unsupported)
+        Some(AgentUsageUnavailableReason::Unauthenticated)
     );
     assert!(snap.limits.windows.is_empty());
     assert_eq!(snap.local_usage.today_tokens, 1600);
@@ -1334,6 +1336,8 @@ async fn scheduler_persists_run_usage_and_ingests_live_rate_limit_and_mobile_str
     let usage_cfg = AgentUsageConfig {
         claude_native_dir: Some(temp.path().join("no-claude")),
         codex_native_dir: Some(temp.path().join("no-codex")),
+        opencode_native_data_dir: Some(temp.path().join("no-opencode")),
+        inherit_process_opencode_env: false,
         ..AgentUsageConfig::default()
     };
     let fixture = UsageFixture::new(
@@ -1572,6 +1576,8 @@ async fn unknown_instance_id_returns_not_found() {
     let usage_cfg = AgentUsageConfig {
         claude_native_dir: Some(temp.path().join("no-claude")),
         codex_native_dir: Some(temp.path().join("no-codex")),
+        opencode_native_data_dir: Some(temp.path().join("no-opencode")),
+        inherit_process_opencode_env: false,
         ..AgentUsageConfig::default()
     };
     let fixture = UsageFixture::new(usage_cfg, Vec::new()).await;

@@ -47,20 +47,22 @@ pub use admin::{AdminError, AdminErrorCode, AdminRequest, AdminResponse, HostLoc
 pub use domain::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
-    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentInstanceUsageSnapshot,
-    AgentLocalUsageSummary, AgentModelOption, AgentModelUsageSummary, AgentUsageLimits,
-    AgentUsageUnavailableReason, AgentUsageWindow, AgentUsageWindowKind, AgentVersionInfo,
-    AgentVersionStatus, ApprovalDecision, ApprovalPayload, AttachmentId, CapabilityChangeKind,
-    CheckpointId, CheckpointPhase, CheckpointSummary, CommandId, CommandReceipt,
-    DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId, DevicePlatform, DeviceRole, DeviceSummary,
-    HostEvent, HostId, HostSummary, ImageAttachmentRef, MAX_MESSAGE_ATTACHMENTS,
-    MOBILE_MAX_IMAGE_BYTES, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
-    McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, NoticeLevel,
-    PendingRequestKind, PendingRequestView, PermissionMode, PlanStep, PlanStepStatus, ProjectId,
-    ProjectSummary, QuestionAnswer, QuestionItem, QuestionOption, RequestActionState, RequestId,
-    RunId, RunStatus, RunSummary, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
-    ThreadEvent, ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary, WorktreeId,
-    WorktreeStatus, WorktreeSummary, sanitize_host_paths_for_mobile,
+    AgentDefaultsConfig, AgentFallbackNotice, AgentInstallMethod, AgentInstanceOption,
+    AgentInstanceOrigin, AgentInstanceUsageSnapshot, AgentLocalUsageSummary, AgentModelOption,
+    AgentModelSelection, AgentModelUsageSummary, AgentUsageLimits, AgentUsageUnavailableReason,
+    AgentUsageWindow, AgentUsageWindowKind, AgentVersionInfo, AgentVersionStatus, ApprovalDecision,
+    ApprovalPayload, AttachmentId, CapabilityChangeKind, CheckpointId, CheckpointPhase,
+    CheckpointSummary, CommandId, CommandReceipt, DESKTOP_MAX_IMAGE_BYTES, DeltaKind, DeviceId,
+    DevicePlatform, DeviceRole, DeviceSummary, HostEvent, HostId, HostSummary, ImageAttachmentRef,
+    MAX_MESSAGE_ATTACHMENTS, MOBILE_MAX_IMAGE_BYTES, McpDiscoveredFile, McpProbeSummary,
+    McpServerEntry, McpServerScope, McpServerSource, McpToolSummary, McpTransport,
+    ModelEffortOption, NoticeLevel, PendingRequestKind, PendingRequestView, PermissionMode,
+    PlanStep, PlanStepStatus, ProjectId, ProjectSummary, QuestionAnswer, QuestionItem,
+    QuestionOption, RequestActionState, RequestId, RunId, RunStatus, RunSummary, SkillDetail,
+    SkillRef, SkillScope, SkillSource, SkillSummary, ThreadEvent, ThreadEventPayload, ThreadId,
+    ThreadStatus, ThreadSummary, UsageBucketSlice, UsageInstanceBreakdown, UsageKpiSummary,
+    UsageLogEntry, UsageModelBreakdown, UsageRange, UsageTimeBucket, WorktreeId, WorktreeStatus,
+    WorktreeSummary, sanitize_host_paths_for_mobile,
 };
 pub use framing::{FrameReassembler, FramingError, encode_frames, encode_frames_for_role};
 pub use methods::{authorize_method, is_method_allowed};
@@ -445,6 +447,9 @@ mod tests {
             methods::desktop_only::AGENT_VERSION_CHECK,
             methods::desktop_only::AGENT_VERSION_UPDATE,
             methods::desktop_only::AGENT_USAGE_CHECK,
+            methods::desktop_only::USAGE_SUMMARY,
+            methods::desktop_only::AGENT_DEFAULTS_GET,
+            methods::desktop_only::AGENT_DEFAULTS_SET,
         ] {
             assert_eq!(authorize_method(DeviceRole::Desktop, method), Ok(()));
             assert_eq!(

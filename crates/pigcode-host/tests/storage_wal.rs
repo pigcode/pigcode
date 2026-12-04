@@ -117,6 +117,7 @@ async fn schema_v1_pragmas_tables_indexes_permissions_and_reopen() {
         "attachments",
         "checkpoints",
         "command_receipts",
+        "external_usage_records",
         "pending_requests",
         "projects",
         "run_usage",
@@ -125,6 +126,7 @@ async fn schema_v1_pragmas_tables_indexes_permissions_and_reopen() {
         "thread_handoffs",
         "thread_items",
         "threads",
+        "usage_sync_state",
         "worktrees",
     ]
     .into_iter()
@@ -159,6 +161,8 @@ async fn schema_v1_pragmas_tables_indexes_permissions_and_reopen() {
         "idx_pending_requests_thread_status",
         "idx_checkpoints_thread_created",
         "idx_checkpoints_thread_run",
+        "idx_ext_usage_time",
+        "idx_ext_usage_inst_time",
     ] {
         assert!(
             indexes.contains(expected_idx),

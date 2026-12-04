@@ -12,16 +12,17 @@ use pigcode_protocol::methods::{
     AcpRegistryInstallParams, AcpRegistryInstallResult, AcpRegistryListParams,
     AcpRegistryListResult, AcpRegistryUninstallParams, AcpRegistryUninstallResult,
     AgentAuthCancelParams, AgentAuthCancelResult, AgentAuthLogoutParams, AgentAuthLogoutResult,
-    AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentDeleteParams,
-    AgentDeleteResult, AgentProbeParams, AgentProbeResult, AgentUsageCheckParams,
-    AgentUsageCheckResult, AgentVersionCheckParams, AgentVersionCheckResult,
-    AgentVersionUpdateParams, AgentVersionUpdateResult, McpDeleteParams, McpDeleteResult,
-    McpImportParams, McpImportResult, McpListParams, McpListResult, McpProbeParams, McpProbeResult,
-    McpToggleParams, McpToggleResult, McpUpsertParams, McpUpsertResult, PairingViewResult,
-    RelayViewResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams, SkillImportResult,
-    SkillListParams, SkillListResult, SkillReadParams, SkillReadResult, SkillToggleParams,
-    SkillToggleResult, SkillUpsertParams, SkillUpsertResult, ThreadEventsResult,
-    ThreadSubscribeResult, desktop_only, shared,
+    AgentAuthRespondParams, AgentAuthStartParams, AgentAuthStatusParams, AgentDefaultsGetResult,
+    AgentDefaultsSetParams, AgentDefaultsSetResult, AgentDeleteParams, AgentDeleteResult,
+    AgentProbeParams, AgentProbeResult, AgentUsageCheckParams, AgentUsageCheckResult,
+    AgentVersionCheckParams, AgentVersionCheckResult, AgentVersionUpdateParams,
+    AgentVersionUpdateResult, McpDeleteParams, McpDeleteResult, McpImportParams, McpImportResult,
+    McpListParams, McpListResult, McpProbeParams, McpProbeResult, McpToggleParams, McpToggleResult,
+    McpUpsertParams, McpUpsertResult, PairingViewResult, RelayViewResult, SkillDeleteParams,
+    SkillDeleteResult, SkillImportParams, SkillImportResult, SkillListParams, SkillListResult,
+    SkillReadParams, SkillReadResult, SkillToggleParams, SkillToggleResult, SkillUpsertParams,
+    SkillUpsertResult, ThreadEventsResult, ThreadSubscribeResult, UsageSummaryParams,
+    UsageSummaryResult, desktop_only, shared,
 };
 use pigcode_protocol::{
     AgentInstanceOption, CheckpointSummary, DeviceSummary, HostEvent, HostId, HostSummary,
@@ -35,12 +36,14 @@ use serde_json::Value;
 pub use pigcode_protocol::{
     AcpAuthMethodSummary, AcpDistributionKind, AcpProbeCapabilities, AcpProbeResult,
     AcpRegistryEntry, AgentAuthPhase, AgentAuthState, AgentAuthStatusResult, AgentConfigSummary,
-    AgentInstallMethod, AgentInstanceOrigin, AgentInstanceUsageSnapshot, AgentLocalUsageSummary,
-    AgentModelOption, AgentModelUsageSummary, AgentUsageLimits, AgentUsageUnavailableReason,
-    AgentUsageWindow, AgentUsageWindowKind, AgentVersionInfo, AgentVersionStatus, AttachmentId,
-    CapabilityChangeKind, ImageAttachmentRef, McpDiscoveredFile, McpProbeSummary, McpServerEntry,
-    McpServerScope, McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, SkillDetail,
-    SkillRef, SkillScope, SkillSource, SkillSummary,
+    AgentDefaultsConfig, AgentFallbackNotice, AgentInstallMethod, AgentInstanceOrigin,
+    AgentInstanceUsageSnapshot, AgentLocalUsageSummary, AgentModelOption, AgentModelSelection,
+    AgentModelUsageSummary, AgentUsageLimits, AgentUsageUnavailableReason, AgentUsageWindow,
+    AgentUsageWindowKind, AgentVersionInfo, AgentVersionStatus, AttachmentId, CapabilityChangeKind,
+    ImageAttachmentRef, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
+    McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, SkillDetail, SkillRef,
+    SkillScope, SkillSource, SkillSummary, UsageBucketSlice, UsageInstanceBreakdown,
+    UsageKpiSummary, UsageLogEntry, UsageModelBreakdown, UsageRange, UsageTimeBucket,
 };
 pub use remote::{
     RemoteClientError, RemoteHostCredentials, RemotePairingUpdate, RemoteRpcSession,
@@ -285,6 +288,31 @@ pub trait CapabilityRpcExt: HostRpcCaller {
         params: &'a AgentUsageCheckParams,
     ) -> ClientRpcFuture<'a, Result<AgentUsageCheckResult, Self::Error>> {
         self.call_capability_typed(desktop_only::AGENT_USAGE_CHECK, params)
+    }
+
+    fn usage_summary<'a>(
+        &'a self,
+        params: &'a UsageSummaryParams,
+    ) -> ClientRpcFuture<'a, Result<UsageSummaryResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::USAGE_SUMMARY, params)
+    }
+
+    fn agent_defaults_get<'a>(
+        &'a self,
+    ) -> ClientRpcFuture<'a, Result<AgentDefaultsGetResult, Self::Error>> {
+        Box::pin(async move {
+            let raw = self
+                .call_json_rpc(desktop_only::AGENT_DEFAULTS_GET, Some(serde_json::json!({})))
+                .await?;
+            Ok(serde_json::from_value(raw)?)
+        })
+    }
+
+    fn agent_defaults_set<'a>(
+        &'a self,
+        params: &'a AgentDefaultsSetParams,
+    ) -> ClientRpcFuture<'a, Result<AgentDefaultsSetResult, Self::Error>> {
+        self.call_capability_typed(desktop_only::AGENT_DEFAULTS_SET, params)
     }
 }
 

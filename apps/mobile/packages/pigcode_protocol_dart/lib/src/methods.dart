@@ -578,6 +578,116 @@ final class AgentConfigureResult {
   String toString() => 'AgentConfigureResult(instance: $instance)';
 }
 
+final class AgentDefaultsGetResult {
+  const AgentDefaultsGetResult({
+    required this.defaults,
+  });
+
+  factory AgentDefaultsGetResult.fromJson(Map<String, Object?> json) {
+    return AgentDefaultsGetResult(
+      defaults: AgentDefaultsConfig.fromJson(readJsonObject(json, 'defaults')),
+    );
+  }
+
+  final AgentDefaultsConfig defaults;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'defaults': defaults.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentDefaultsGetResult &&
+          defaults == other.defaults);
+
+  @override
+  int get hashCode => defaults.hashCode;
+
+  @override
+  String toString() => 'AgentDefaultsGetResult(defaults: $defaults)';
+}
+
+final class AgentDefaultsSetParams {
+  const AgentDefaultsSetParams({
+    this.defaultSelection,
+    this.fallbackSelection,
+    this.projectId,
+    this.projectSelection,
+  });
+
+  factory AgentDefaultsSetParams.fromJson(Map<String, Object?> json) {
+    return AgentDefaultsSetParams(
+      defaultSelection: readOptionalJsonModel(json, 'defaultSelection', AgentModelSelection.fromJson),
+      fallbackSelection: readOptionalJsonModel(json, 'fallbackSelection', AgentModelSelection.fromJson),
+      projectId: readOptionalJsonString(json, 'projectId'),
+      projectSelection: readOptionalJsonModel(json, 'projectSelection', AgentModelSelection.fromJson),
+    );
+  }
+
+  final AgentModelSelection? defaultSelection;
+  final AgentModelSelection? fallbackSelection;
+  final ProjectId? projectId;
+  final AgentModelSelection? projectSelection;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (defaultSelection case final value?) 'defaultSelection': value.toJson(),
+        if (fallbackSelection case final value?) 'fallbackSelection': value.toJson(),
+        if (projectId != null) 'projectId': projectId,
+        if (projectSelection case final value?) 'projectSelection': value.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentDefaultsSetParams &&
+          defaultSelection == other.defaultSelection &&
+          fallbackSelection == other.fallbackSelection &&
+          projectId == other.projectId &&
+          projectSelection == other.projectSelection);
+
+  @override
+  int get hashCode => Object.hash(
+        defaultSelection.hashCode,
+        fallbackSelection.hashCode,
+        projectId.hashCode,
+        projectSelection.hashCode,
+      );
+
+  @override
+  String toString() => 'AgentDefaultsSetParams(defaultSelection: $defaultSelection, fallbackSelection: $fallbackSelection, projectId: $projectId, projectSelection: $projectSelection)';
+}
+
+final class AgentDefaultsSetResult {
+  const AgentDefaultsSetResult({
+    required this.defaults,
+  });
+
+  factory AgentDefaultsSetResult.fromJson(Map<String, Object?> json) {
+    return AgentDefaultsSetResult(
+      defaults: AgentDefaultsConfig.fromJson(readJsonObject(json, 'defaults')),
+    );
+  }
+
+  final AgentDefaultsConfig defaults;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'defaults': defaults.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is AgentDefaultsSetResult &&
+          defaults == other.defaults);
+
+  @override
+  int get hashCode => defaults.hashCode;
+
+  @override
+  String toString() => 'AgentDefaultsSetResult(defaults: $defaults)';
+}
+
 final class AgentDeleteParams {
   const AgentDeleteParams({
     required this.instanceId,
@@ -4806,24 +4916,62 @@ final class ThreadDeltaParams {
   String toString() => 'ThreadDeltaParams(delta: $delta, kind: $kind, revision: $revision, runId: $runId, threadId: $threadId, toolId: $toolId)';
 }
 
+final class ThreadDraftOptionsParams {
+  const ThreadDraftOptionsParams({
+    this.projectId,
+  });
+
+  factory ThreadDraftOptionsParams.fromJson(Map<String, Object?> json) {
+    return ThreadDraftOptionsParams(
+      projectId: readOptionalJsonString(json, 'projectId'),
+    );
+  }
+
+  final ProjectId? projectId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (projectId != null) 'projectId': projectId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ThreadDraftOptionsParams &&
+          projectId == other.projectId);
+
+  @override
+  int get hashCode => projectId.hashCode;
+
+  @override
+  String toString() => 'ThreadDraftOptionsParams(projectId: $projectId)';
+}
+
 final class ThreadDraftOptionsResult {
   const ThreadDraftOptionsResult({
     this.defaultInstanceId,
+    this.defaultModelId,
+    this.fallbackNotice,
     required this.instances,
   });
 
   factory ThreadDraftOptionsResult.fromJson(Map<String, Object?> json) {
     return ThreadDraftOptionsResult(
       defaultInstanceId: readOptionalJsonString(json, 'defaultInstanceId'),
+      defaultModelId: readOptionalJsonString(json, 'defaultModelId'),
+      fallbackNotice: readOptionalJsonModel(json, 'fallbackNotice', AgentFallbackNotice.fromJson),
       instances: readJsonList<AgentInstanceOption>(json, 'instances', (item) => AgentInstanceOption.fromJson(coerceJsonObject(item, 'instances'))),
     );
   }
 
   final String? defaultInstanceId;
+  final String? defaultModelId;
+  final AgentFallbackNotice? fallbackNotice;
   final List<AgentInstanceOption> instances;
 
   Map<String, Object?> toJson() => <String, Object?>{
         if (defaultInstanceId != null) 'defaultInstanceId': defaultInstanceId,
+        if (defaultModelId != null) 'defaultModelId': defaultModelId,
+        if (fallbackNotice case final value?) 'fallbackNotice': value.toJson(),
         'instances': instances.map((item) => item.toJson()).toList(),
       };
 
@@ -4832,16 +4980,20 @@ final class ThreadDraftOptionsResult {
       identical(this, other) ||
       (other is ThreadDraftOptionsResult &&
           defaultInstanceId == other.defaultInstanceId &&
+          defaultModelId == other.defaultModelId &&
+          fallbackNotice == other.fallbackNotice &&
           jsonDeepEquals(instances, other.instances));
 
   @override
   int get hashCode => Object.hash(
         defaultInstanceId.hashCode,
+        defaultModelId.hashCode,
+        fallbackNotice.hashCode,
         jsonDeepHash(instances),
       );
 
   @override
-  String toString() => 'ThreadDraftOptionsResult(defaultInstanceId: $defaultInstanceId, instances: $instances)';
+  String toString() => 'ThreadDraftOptionsResult(defaultInstanceId: $defaultInstanceId, defaultModelId: $defaultModelId, fallbackNotice: $fallbackNotice, instances: $instances)';
 }
 
 final class ThreadEventParams {
@@ -5288,6 +5440,136 @@ final class ThreadUpdateResult {
 
   @override
   String toString() => 'ThreadUpdateResult(thread: $thread)';
+}
+
+final class UsageSummaryParams {
+  const UsageSummaryParams({
+    this.forceSync = false,
+    this.instanceId,
+    this.modelId,
+    this.providerKind,
+    required this.range,
+  });
+
+  factory UsageSummaryParams.fromJson(Map<String, Object?> json) {
+    return UsageSummaryParams(
+      forceSync: readOptionalJsonBool(json, 'forceSync') ?? false,
+      instanceId: readOptionalJsonString(json, 'instanceId'),
+      modelId: readOptionalJsonString(json, 'modelId'),
+      providerKind: readOptionalJsonString(json, 'providerKind'),
+      range: UsageRange.fromJson(readJsonString(json, 'range')),
+    );
+  }
+
+  final bool forceSync;
+  final String? instanceId;
+  final String? modelId;
+  final String? providerKind;
+  final UsageRange range;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'forceSync': forceSync,
+        if (instanceId != null) 'instanceId': instanceId,
+        if (modelId != null) 'modelId': modelId,
+        if (providerKind != null) 'providerKind': providerKind,
+        'range': range.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is UsageSummaryParams &&
+          forceSync == other.forceSync &&
+          instanceId == other.instanceId &&
+          modelId == other.modelId &&
+          providerKind == other.providerKind &&
+          range == other.range);
+
+  @override
+  int get hashCode => Object.hash(
+        forceSync.hashCode,
+        instanceId.hashCode,
+        modelId.hashCode,
+        providerKind.hashCode,
+        range.hashCode,
+      );
+
+  @override
+  String toString() => 'UsageSummaryParams(forceSync: $forceSync, instanceId: $instanceId, modelId: $modelId, providerKind: $providerKind, range: $range)';
+}
+
+final class UsageSummaryResult {
+  const UsageSummaryResult({
+    this.availableModels = const <String>[],
+    this.buckets = const <UsageTimeBucket>[],
+    this.byInstance = const <UsageInstanceBreakdown>[],
+    this.byModel = const <UsageModelBreakdown>[],
+    required this.kpis,
+    required this.range,
+    this.recentLogs = const <UsageLogEntry>[],
+    required this.syncedAtMs,
+  });
+
+  factory UsageSummaryResult.fromJson(Map<String, Object?> json) {
+    return UsageSummaryResult(
+      availableModels: readOptionalJsonList<String>(json, 'availableModels', (item) => coerceJsonString(item, 'availableModels')) ?? const <String>[],
+      buckets: readOptionalJsonList<UsageTimeBucket>(json, 'buckets', (item) => UsageTimeBucket.fromJson(coerceJsonObject(item, 'buckets'))) ?? const <UsageTimeBucket>[],
+      byInstance: readOptionalJsonList<UsageInstanceBreakdown>(json, 'byInstance', (item) => UsageInstanceBreakdown.fromJson(coerceJsonObject(item, 'byInstance'))) ?? const <UsageInstanceBreakdown>[],
+      byModel: readOptionalJsonList<UsageModelBreakdown>(json, 'byModel', (item) => UsageModelBreakdown.fromJson(coerceJsonObject(item, 'byModel'))) ?? const <UsageModelBreakdown>[],
+      kpis: UsageKpiSummary.fromJson(readJsonObject(json, 'kpis')),
+      range: UsageRange.fromJson(readJsonString(json, 'range')),
+      recentLogs: readOptionalJsonList<UsageLogEntry>(json, 'recentLogs', (item) => UsageLogEntry.fromJson(coerceJsonObject(item, 'recentLogs'))) ?? const <UsageLogEntry>[],
+      syncedAtMs: readJsonInt(json, 'syncedAtMs'),
+    );
+  }
+
+  final List<String> availableModels;
+  final List<UsageTimeBucket> buckets;
+  final List<UsageInstanceBreakdown> byInstance;
+  final List<UsageModelBreakdown> byModel;
+  final UsageKpiSummary kpis;
+  final UsageRange range;
+  final List<UsageLogEntry> recentLogs;
+  final int syncedAtMs;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'availableModels': availableModels,
+        'buckets': buckets.map((item) => item.toJson()).toList(),
+        'byInstance': byInstance.map((item) => item.toJson()).toList(),
+        'byModel': byModel.map((item) => item.toJson()).toList(),
+        'kpis': kpis.toJson(),
+        'range': range.toJson(),
+        'recentLogs': recentLogs.map((item) => item.toJson()).toList(),
+        'syncedAtMs': syncedAtMs,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is UsageSummaryResult &&
+          jsonDeepEquals(availableModels, other.availableModels) &&
+          jsonDeepEquals(buckets, other.buckets) &&
+          jsonDeepEquals(byInstance, other.byInstance) &&
+          jsonDeepEquals(byModel, other.byModel) &&
+          kpis == other.kpis &&
+          range == other.range &&
+          jsonDeepEquals(recentLogs, other.recentLogs) &&
+          syncedAtMs == other.syncedAtMs);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(availableModels),
+        jsonDeepHash(buckets),
+        jsonDeepHash(byInstance),
+        jsonDeepHash(byModel),
+        kpis.hashCode,
+        range.hashCode,
+        jsonDeepHash(recentLogs),
+        syncedAtMs.hashCode,
+      );
+
+  @override
+  String toString() => 'UsageSummaryResult(availableModels: $availableModels, buckets: $buckets, byInstance: $byInstance, byModel: $byModel, kpis: $kpis, range: $range, recentLogs: $recentLogs, syncedAtMs: $syncedAtMs)';
 }
 
 final class WorktreeCreateParams {

@@ -12,20 +12,22 @@ use futures_util::future::join_all;
 use pigcode_protocol::PROTOCOL_VERSION;
 use pigcode_protocol::domain::{
     AcpProbeCapabilities, AcpProbeResult, AgentAuthPhase, AgentAuthState, AgentConfigSummary,
-    AgentInstallMethod, AgentInstanceOption, AgentInstanceOrigin, AgentModelOption,
+    AgentDefaultsConfig, AgentFallbackNotice, AgentInstallMethod, AgentInstanceOption,
+    AgentInstanceOrigin, AgentModelOption, AgentModelSelection, AgentUsageWindow,
     AgentVersionStatus, CapabilityChangeKind, HostEvent,
 };
 use pigcode_protocol::methods::{
     AgentAuthCancelParams, AgentAuthLogoutParams, AgentAuthRespondParams, AgentAuthStartParams,
-    AgentAuthStatusParams, AgentConfigureParams, AgentConfigureResult, AgentDeleteParams,
-    AgentDeleteResult, AgentListResult, AgentProbeParams, AgentProbeResult, AgentUsageCheckParams,
+    AgentAuthStatusParams, AgentConfigureParams, AgentConfigureResult, AgentDefaultsGetResult,
+    AgentDefaultsSetParams, AgentDefaultsSetResult, AgentDeleteParams, AgentDeleteResult,
+    AgentListResult, AgentProbeParams, AgentProbeResult, AgentUsageCheckParams,
     AgentUsageCheckResult, AgentVersionCheckParams, AgentVersionCheckResult,
     AgentVersionUpdateParams, AgentVersionUpdateResult, DevicesRevokeParams, HostSetNameParams,
     HostStatusResult, PairingCancelParams, PairingConfirmParams, PairingStartParams,
     PushRegisterParams, PushRegisterResult, PushUnregisterParams, PushUnregisterResult,
     RelayAcknowledgeParams, RelayAcknowledgeResult, RelayTestAndSaveParams, TerminalCloseParams,
     TerminalCloseResult, TerminalOpenParams, TerminalResizeParams, TerminalResizeResult,
-    TerminalWriteParams, TerminalWriteResult,
+    TerminalWriteParams, TerminalWriteResult, UsageSummaryParams,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde::{Deserialize, Serialize};
@@ -45,10 +47,11 @@ use crate::capabilities::{
     AgentInstallDetectInput, AgentUsageProbeTarget, AgentVersionError, AgentVersionManager,
     InstalledRegistryAgent, InstalledRegistryInfo, InstanceAuthStartTarget,
     InstanceLaunchAuthInput, InstanceLogoutTarget, InstanceProviderKind,
-    ResolvedInstanceLaunchAuth, compare_semver, detect_agent_install_method,
+    ResolvedInstanceLaunchAuth, UsageSyncTarget, compare_semver, detect_agent_install_method,
     detect_instance_provider, expand_tilde_path, extract_installed_registry_info,
     remove_managed_instance_dir_safely, validate_target_version,
 };
+use crate::storage::UsageInstanceMeta;
 use crate::rpc::desktop::{
     CallContext, DesktopRpcInner, RpcResult, decode_optional_params, decode_required_params,
     encode_result, map_storage_error, map_transport_error,
@@ -59,6 +62,9 @@ pub const KEY_AGENT_INSTANCES: &str = "agents.instances";
 
 /// Top-level `settings.json` key persisting dismissed auto-discovered ACP preset IDs (RFC 06 §4.1).
 pub const KEY_DISMISSED_PRESETS: &str = "agents.dismissedPresets";
+
+/// Top-level `settings.json` key persisting global/project default Agent selection & quota fallback (RFC 07 §4.2).
+pub const KEY_AGENT_DEFAULTS: &str = "agents.defaults";
 
 const MAX_CUSTOM_MODELS: usize = 64;
 const MAX_MODEL_ID_LEN: usize = 128;
@@ -1008,7 +1014,7 @@ pub(crate) async fn delete_agent_instance_inner(
         .await;
     inner.deps.agent_usage.invalidate_instance(instance_id);
 
-    let is_builtin_default = is_builtin_default_claude_id(instance_id);
+    let is_builtin_default = is_builtin_default_slot_id(instance_id);
     let preset_match = find_acp_preset(instance_id).filter(|p| p.id == instance_id);
 
     let (removed, dismissed_added) = {
@@ -1022,10 +1028,10 @@ pub(crate) async fn delete_agent_instance_inner(
             .position(|item| item.instance_id == instance_id);
 
         if is_builtin_default && pos.is_none() {
-            // Uncustomized built-in `claude` default slot cannot be deleted.
+            // Uncustomized built-in default slots cannot be deleted (can be disabled or customized).
             return Err(RpcError::new(
                 ErrorCode::InvalidParams,
-                "cannot delete built-in default Claude agent instance",
+                format!("cannot delete built-in default agent instance `{instance_id}`"),
             ));
         }
 
@@ -1958,6 +1964,310 @@ pub(crate) async fn agent_usage_check(inner: &DesktopRpcInner, params: Option<Va
     })
 }
 
+fn provider_kind_wire_slug(kind: InstanceProviderKind) -> &'static str {
+    match kind {
+        InstanceProviderKind::Claude => "claude",
+        InstanceProviderKind::Codex => "codex",
+        InstanceProviderKind::OpenCode => "opencode",
+        InstanceProviderKind::Antigravity => "antigravity",
+        InstanceProviderKind::Other => "other",
+    }
+}
+
+/// `usage.summary` — incrementally synchronizes external CLI session logs (Claude `.jsonl`,
+/// OpenCode `opencode.db`, Codex `sessions/**/*.jsonl`) into SQLite cache and returns merged
+/// KPIs, time-series buckets, per-instance & per-model breakdowns, and recent invocation logs.
+pub(crate) async fn usage_summary(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: UsageSummaryParams = decode_optional_params(params)?;
+    let all_instances = collect_agent_instances(inner).await?;
+    let stored_instances = {
+        let _lock = inner
+            .agent_config_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        load_stored_instances(inner)?
+    };
+
+    let mut sync_targets = Vec::with_capacity(all_instances.len());
+    let mut instance_metas = Vec::with_capacity(all_instances.len());
+    for opt in &all_instances {
+        let probe_target = build_usage_probe_target(inner, opt, &stored_instances);
+        let is_default_slot = matches!(opt.origin, Some(AgentInstanceOrigin::BuiltinDefault));
+        instance_metas.push(UsageInstanceMeta {
+            instance_id: opt.id.clone(),
+            display_name: opt.display_name.clone(),
+            provider_kind: provider_kind_wire_slug(probe_target.provider).to_owned(),
+            accent_color: opt.accent_color.clone(),
+        });
+        sync_targets.push(UsageSyncTarget {
+            instance_id: probe_target.instance_id,
+            provider: probe_target.provider,
+            config_dir: probe_target.config_dir,
+            shadow_home: probe_target.shadow_home,
+            env: probe_target.env,
+            is_default_slot,
+        });
+    }
+
+    let synced_at_ms = inner
+        .deps
+        .agent_usage
+        .sync_external_usage(&sync_targets, &inner.deps.storage, parsed.force_sync)
+        .await;
+
+    let now_ms = Utc::now().timestamp_millis();
+    let result = inner
+        .deps
+        .storage
+        .query_usage_summary(parsed, instance_metas, now_ms, synced_at_ms)
+        .await
+        .map_err(map_storage_error)?;
+
+    encode_result(&result)
+}
+
+/// Loads persisted global/project default Agent selection and quota-exhaustion fallback config.
+pub(crate) fn load_agent_defaults(inner: &DesktopRpcInner) -> Result<AgentDefaultsConfig, RpcError> {
+    let outcome = inner.deps.settings_store.load().map_err(|err| {
+        RpcError::new(
+            ErrorCode::InternalError,
+            format!("failed to load settings.json: {err}"),
+        )
+    })?;
+    outcome
+        .document
+        .get_typed::<AgentDefaultsConfig>(KEY_AGENT_DEFAULTS)
+        .map(|opt| opt.unwrap_or_default())
+        .map_err(|err| {
+            RpcError::new(
+                ErrorCode::InternalError,
+                format!("failed to decode agents.defaults: {err}"),
+            )
+        })
+}
+
+fn save_agent_defaults(
+    inner: &DesktopRpcInner,
+    defaults: &AgentDefaultsConfig,
+) -> Result<(), RpcError> {
+    let encoded = serde_json::to_value(defaults).map_err(|err| {
+        RpcError::new(
+            ErrorCode::InternalError,
+            format!("failed to encode agents.defaults: {err}"),
+        )
+    })?;
+    inner
+        .deps
+        .settings_store
+        .update(|doc| {
+            doc.set_raw(KEY_AGENT_DEFAULTS, encoded);
+        })
+        .map_err(|err| {
+            RpcError::new(
+                ErrorCode::InternalError,
+                format!("failed to persist agents.defaults: {err}"),
+            )
+        })?;
+    Ok(())
+}
+
+fn sanitize_model_selection(sel: AgentModelSelection) -> Result<AgentModelSelection, RpcError> {
+    let instance_id = sel.instance_id.trim().to_owned();
+    if instance_id.is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "selection.instanceId must not be empty",
+        ));
+    }
+    let model_id = sel
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Ok(AgentModelSelection {
+        instance_id,
+        model_id,
+    })
+}
+
+/// `agent.defaultsGet` — returns persisted global/project default Agent & fallback config.
+pub(crate) fn agent_defaults_get(inner: &DesktopRpcInner) -> RpcResult {
+    let defaults = load_agent_defaults(inner)?;
+    encode_result(&AgentDefaultsGetResult { defaults })
+}
+
+/// `agent.defaultsSet` — updates global default selection, fallback selection, and/or per-project
+/// override, persists to `settings.json`, and broadcasts `capabilities.changed(agents)`.
+pub(crate) fn agent_defaults_set(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: AgentDefaultsSetParams = decode_required_params(params)?;
+    let defaults = {
+        let _lock = inner
+            .agent_config_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut defaults = load_agent_defaults(inner)?;
+        if let Some(next_default) = parsed.default_selection {
+            defaults.default_selection = match next_default {
+                Some(sel) => Some(sanitize_model_selection(sel)?),
+                None => None,
+            };
+        }
+        if let Some(next_fallback) = parsed.fallback_selection {
+            defaults.fallback_selection = match next_fallback {
+                Some(sel) => Some(sanitize_model_selection(sel)?),
+                None => None,
+            };
+        }
+        if let Some(ref project_id) = parsed.project_id {
+            let pid = project_id.0.trim();
+            if pid.is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "projectId must not be empty",
+                ));
+            }
+            match parsed.project_selection {
+                Some(sel) => {
+                    defaults
+                        .project_overrides
+                        .insert(pid.to_owned(), sanitize_model_selection(sel)?);
+                }
+                None => {
+                    defaults.project_overrides.remove(pid);
+                }
+            }
+        }
+        save_agent_defaults(inner, &defaults)?;
+        defaults
+    };
+
+    inner.emit_host_event(HostEvent::CapabilitiesChanged {
+        kind: CapabilityChangeKind::Agents,
+        project_id: parsed.project_id,
+    });
+
+    encode_result(&AgentDefaultsSetResult { defaults })
+}
+
+/// Output of [`resolve_new_thread_selection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedDraftSelection {
+    pub instance_id: Option<String>,
+    pub model_id: Option<String>,
+    pub fallback_notice: Option<AgentFallbackNotice>,
+}
+
+/// Returns the first currently-exhausted (`used_percent >= 100.0` and unexpired) quota window on
+/// `inst` that applies to `model_id`. For OpenCode instances, `go_*` windows only count as
+/// exhausted when `model_id` targets an `opencode-go/` model (matching T3 Code Nightly).
+pub(crate) fn exhausted_usage_window<'a>(
+    inst: &'a AgentInstanceOption,
+    model_id: Option<&str>,
+    now_ms: i64,
+) -> Option<&'a AgentUsageWindow> {
+    let limits = inst.usage_limits.as_ref()?;
+    let is_opencode = inst.preset_id.as_deref() == Some("opencode-acp")
+        || inst.id.to_ascii_lowercase().contains("opencode");
+    let is_opencode_go_model = model_id
+        .map(str::trim)
+        .is_some_and(|m| m.to_ascii_lowercase().starts_with("opencode-go/"));
+
+    limits.windows.iter().find(|w| {
+        if w.used_percent < 100.0 {
+            return false;
+        }
+        if let Some(resets) = w.resets_at_ms
+            && resets <= now_ms
+        {
+            return false;
+        }
+        if is_opencode && w.id.starts_with("go_") && !is_opencode_go_model {
+            return false;
+        }
+        true
+    })
+}
+
+/// Resolves the effective `(instance_id, model_id, fallback_notice)` for a new thread draft:
+/// 1. Project override (`defaults.project_overrides[project_id]`) -> global `defaults.default_selection`
+///    -> first `enabled && available` instance (or first enabled when none are available).
+/// 2. If the primary instance has an exhausted quota window and `defaults.fallback_selection`
+///    points to a distinct `enabled && available` non-exhausted instance, switches to it and emits
+///    an [`AgentFallbackNotice`].
+#[must_use]
+pub(crate) fn resolve_new_thread_selection(
+    instances: &[AgentInstanceOption],
+    defaults: &AgentDefaultsConfig,
+    project_id: Option<&str>,
+    now_ms: i64,
+) -> ResolvedDraftSelection {
+    let preferred = project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|pid| defaults.project_overrides.get(pid))
+        .or(defaults.default_selection.as_ref());
+
+    let primary_pair = preferred
+        .and_then(|sel| {
+            instances
+                .iter()
+                .find(|inst| inst.id == sel.instance_id && inst.enabled && inst.available)
+                .map(|inst| (inst, sel.model_id.clone().or_else(|| inst.default_model_id.clone())))
+        })
+        .or_else(|| {
+            instances
+                .iter()
+                .find(|inst| inst.enabled && inst.available)
+                .or_else(|| instances.iter().find(|inst| inst.enabled))
+                .or_else(|| instances.first())
+                .map(|inst| (inst, inst.default_model_id.clone()))
+        });
+
+    let Some((primary, primary_model)) = primary_pair else {
+        return ResolvedDraftSelection {
+            instance_id: None,
+            model_id: None,
+            fallback_notice: None,
+        };
+    };
+
+    if let Some(exhausted_win) =
+        exhausted_usage_window(primary, primary_model.as_deref(), now_ms)
+        && let Some(fb_sel) = defaults.fallback_selection.as_ref()
+        && let Some(fb_inst) = instances.iter().find(|inst| {
+            inst.id == fb_sel.instance_id
+                && inst.id != primary.id
+                && inst.enabled
+                && inst.available
+        })
+    {
+        let fb_model = fb_sel
+            .model_id
+            .clone()
+            .or_else(|| fb_inst.default_model_id.clone());
+        if exhausted_usage_window(fb_inst, fb_model.as_deref(), now_ms).is_none() {
+            return ResolvedDraftSelection {
+                instance_id: Some(fb_inst.id.clone()),
+                model_id: fb_model,
+                fallback_notice: Some(AgentFallbackNotice {
+                    from_instance_id: primary.id.clone(),
+                    from_display_name: primary.display_name.clone(),
+                    to_instance_id: fb_inst.id.clone(),
+                    to_display_name: fb_inst.display_name.clone(),
+                    window_label: exhausted_win.label.clone(),
+                }),
+            };
+        }
+    }
+
+    ResolvedDraftSelection {
+        instance_id: Some(primary.id.clone()),
+        model_id: primary_model,
+        fallback_notice: None,
+    }
+}
+
 /// `agent.probe` — executes a live probe against BOTH Claude Code and ACP instances (either saved
 /// `instanceId` or unsaved `draftConfig`) carrying effective Account Pool & instance env (RFC 06 §3.3).
 pub(crate) async fn agent_probe(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
@@ -2654,9 +2964,8 @@ pub(crate) async fn collect_agent_instances(
         }));
     }
 
-    // Auto-discover installed local runnable ACP presets via fast `PATH` binary check and
-    // concurrently discover their selectable models via `acp_adapter.list_models(...)`
-    // (only when the ACP adapter is registered on this host).
+    // Synthesize built-in ACP default slots (T3 Layer 1: always visible even when CLI is absent
+    // from `PATH`, non-deletable, editable with reset-to-default; `claude-acp` remains optional).
     if let Some(acp_adapter) = registry.get(ACP_ADAPTER_ID) {
         let search_path = inner
             .deps
@@ -2664,19 +2973,70 @@ pub(crate) async fn collect_agent_instances(
             .clone()
             .or_else(|| std::env::var_os("PATH"));
         for preset in builtin_acp_presets() {
-            if dismissed_presets.contains(&preset.id)
-                || covered_preset_ids.contains(&preset.id)
+            let is_builtin_slot = is_builtin_default_acp_preset_id(&preset.id);
+            if covered_preset_ids.contains(&preset.id)
                 || covered_registry_ids
                     .iter()
                     .any(|reg_id| registry_matches_preset(reg_id, &preset.id))
             {
                 continue;
             }
-            let Some(found_path) = preset
+            if !is_builtin_slot && dismissed_presets.contains(&preset.id) {
+                continue;
+            }
+
+            let found_path = preset
                 .binary_candidates
                 .iter()
-                .find_map(|candidate| find_executable_in_path(candidate, search_path.as_deref()))
-            else {
+                .find_map(|candidate| find_executable_in_path(candidate, search_path.as_deref()));
+
+            let Some(found_path) = found_path else {
+                if !is_builtin_slot {
+                    continue;
+                }
+                let transient = stored_record_from_preset(&preset);
+                let resolved_auth = build_launch_config_with_auth(inner, &transient)
+                    .ok()
+                    .map(|(_, auth)| auth);
+                results.push(AgentInstanceOption {
+                    id: preset.id.clone(),
+                    agent_id: ACP_ADAPTER_ID.to_owned(),
+                    display_name: preset.display_name.clone(),
+                    available: false,
+                    enabled: true,
+                    origin: Some(AgentInstanceOrigin::BuiltinDefault),
+                    version: None,
+                    status_message: Some("未检测到本机 CLI，请安装后重新探测".to_owned()),
+                    auth_state: resolved_auth.as_ref().map(|a| a.inspection.auth_state),
+                    auth_summary: resolved_auth
+                        .as_ref()
+                        .and_then(|a| a.inspection.auth_summary.clone()),
+                    can_sign_in: resolved_auth
+                        .as_ref()
+                        .is_some_and(|a| a.inspection.can_sign_in),
+                    can_sign_out: resolved_auth
+                        .as_ref()
+                        .is_some_and(|a| a.inspection.can_sign_out),
+                    accent_color: None,
+                    preset_id: Some(preset.id.clone()),
+                    registry_id: None,
+                    registry_version: None,
+                    models: Vec::new(),
+                    default_model_id: None,
+                    custom_models: Vec::new(),
+                    hidden_models: Vec::new(),
+                    customized: false,
+                    supported_permission_modes: acp_adapter.execution_modes(),
+                    supports_plan_mode: acp_adapter.features().plan_mode,
+                    config_summary: Some(AgentConfigSummary {
+                        command: preset.binary_candidates.first().cloned(),
+                        args: preset.default_args.clone(),
+                        resolved_binary_path: None,
+                        ..AgentConfigSummary::default()
+                    }),
+                    version_info: None,
+                    usage_limits: None,
+                });
                 continue;
             };
 
@@ -2699,7 +3059,7 @@ pub(crate) async fn collect_agent_instances(
                         warn!(
                             preset_id = %preset.id,
                             error = %err,
-                            "auto-discovered ACP preset model discovery failed; returning empty model list"
+                            "built-in ACP preset model discovery failed; returning empty model list"
                         );
                         Vec::new()
                     }
@@ -2725,9 +3085,17 @@ pub(crate) async fn collect_agent_instances(
                     display_name: preset.display_name.clone(),
                     available: true,
                     enabled: true,
-                    origin: Some(AgentInstanceOrigin::AutoDiscovered),
+                    origin: Some(if is_builtin_slot {
+                        AgentInstanceOrigin::BuiltinDefault
+                    } else {
+                        AgentInstanceOrigin::AutoDiscovered
+                    }),
                     version,
-                    status_message: Some("已自动发现本机 CLI".to_owned()),
+                    status_message: Some(if is_builtin_slot {
+                        "已检测到本机 CLI".to_owned()
+                    } else {
+                        "已自动发现本机 CLI".to_owned()
+                    }),
                     auth_state: refined_auth.as_ref().map(|a| a.auth_state),
                     auth_summary: refined_auth.as_ref().and_then(|a| a.auth_summary.clone()),
                     can_sign_in: refined_auth.as_ref().is_some_and(|a| a.can_sign_in),
@@ -2773,11 +3141,42 @@ pub(crate) async fn collect_agent_instances(
         attach_cached_usage_limits(inner, opt);
     }
 
-    // Deterministic ordering (RFC 06 §4.1):
-    // BuiltinDefault -> enabled & available (by displayName) -> enabled & unavailable -> disabled.
+    // Family-grouped deterministic ordering (RFC 07 §4.1):
+    // Within each provider family, `BuiltinDefault` precedes custom siblings; across families,
+    // families with at least one `enabled && available` instance come first (in canonical core
+    // order), followed by unavailable default slots, then disabled-only instances.
+    let mut family_has_ready: HashSet<u8> = HashSet::new();
+    for opt in &results {
+        if opt.enabled && opt.available {
+            family_has_ready.insert(instance_family_rank(opt));
+        }
+    }
     results.sort_by(|a, b| {
-        instance_sort_bucket(a)
-            .cmp(&instance_sort_bucket(b))
+        let fam_a = instance_family_rank(a);
+        let fam_b = instance_family_rank(b);
+        let ready_tier_a = if !a.enabled {
+            2u8
+        } else if family_has_ready.contains(&fam_a) {
+            0u8
+        } else {
+            1u8
+        };
+        let ready_tier_b = if !b.enabled {
+            2u8
+        } else if family_has_ready.contains(&fam_b) {
+            0u8
+        } else {
+            1u8
+        };
+        ready_tier_a
+            .cmp(&ready_tier_b)
+            .then_with(|| fam_a.cmp(&fam_b))
+            .then_with(|| {
+                let is_def_a = matches!(a.origin, Some(AgentInstanceOrigin::BuiltinDefault));
+                let is_def_b = matches!(b.origin, Some(AgentInstanceOrigin::BuiltinDefault));
+                is_def_b.cmp(&is_def_a)
+            })
+            .then_with(|| instance_sort_bucket(a).cmp(&instance_sort_bucket(b)))
             .then_with(|| {
                 a.display_name
                     .to_ascii_lowercase()
@@ -2788,8 +3187,33 @@ pub(crate) async fn collect_agent_instances(
     Ok(results)
 }
 
+fn instance_family_rank(opt: &AgentInstanceOption) -> u8 {
+    let id = opt.id.to_ascii_lowercase();
+    let preset = opt
+        .preset_id
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if opt.agent_id == CLAUDE_ADAPTER_ID || id.contains("claude") || preset.contains("claude") {
+        0
+    } else if id.contains("codex") || preset.contains("codex") {
+        1
+    } else if id.contains("opencode") || preset.contains("opencode") {
+        2
+    } else if id.contains("antigravity") || id.contains("agy") || preset.contains("antigravity") {
+        3
+    } else if id.contains("kiro") || preset.contains("kiro") {
+        4
+    } else if id.contains("goose") || preset.contains("goose") {
+        5
+    } else {
+        10
+    }
+}
+
 fn instance_sort_bucket(opt: &AgentInstanceOption) -> u8 {
-    if matches!(opt.origin, Some(AgentInstanceOrigin::BuiltinDefault)) {
+    if matches!(opt.origin, Some(AgentInstanceOrigin::BuiltinDefault)) && opt.enabled && opt.available
+    {
         0
     } else if !opt.enabled {
         3
@@ -3097,8 +3521,9 @@ fn enrich_option_from_stored(
         option.registry_id = Some(info.registry_id);
         option.registry_version = Some(info.installed_version);
         option.customized = true;
-    } else if is_builtin_default_claude_id(&stored.instance_id)
-        && stored.agent_id == CLAUDE_ADAPTER_ID
+    } else if (is_builtin_default_claude_id(&stored.instance_id)
+        && stored.agent_id == CLAUDE_ADAPTER_ID)
+        || is_builtin_default_acp_preset_id(&stored.instance_id)
     {
         option.origin = Some(AgentInstanceOrigin::BuiltinDefault);
         option.customized = true;
@@ -3388,6 +3813,20 @@ pub(crate) fn stored_record_from_preset(preset: &AcpAgentPreset) -> StoredAgentI
 
 pub(crate) fn is_builtin_default_claude_id(id: &str) -> bool {
     matches!(id, "claude" | "claude-default")
+}
+
+/// Canonical built-in ACP preset IDs promoted to permanent `BuiltinDefault` slots (RFC 07 §4.1).
+/// `claude-acp` is intentionally excluded so it does not duplicate native `claude`.
+pub(crate) fn is_builtin_default_acp_preset_id(id: &str) -> bool {
+    matches!(
+        id,
+        "codex-acp" | "opencode-acp" | "antigravity-acp" | "kiro-acp" | "goose-acp"
+    )
+}
+
+/// True for any permanent `BuiltinDefault` Agent slot (native `claude` or canonical ACP presets).
+pub(crate) fn is_builtin_default_slot_id(id: &str) -> bool {
+    is_builtin_default_claude_id(id) || is_builtin_default_acp_preset_id(id)
 }
 
 fn has_acp_launch_spec(entry: &StoredAgentInstanceConfig) -> bool {
@@ -4003,5 +4442,189 @@ mod tests {
         );
         normalize_legacy_preset_display_name(&mut custom_acp);
         assert_eq!(custom_acp.display_name.as_deref(), Some("Custom Bot (ACP)"));
+    }
+
+    fn sample_option(
+        id: &str,
+        display_name: &str,
+        available: bool,
+        enabled: bool,
+        default_model: Option<&str>,
+        windows: Vec<AgentUsageWindow>,
+    ) -> AgentInstanceOption {
+        AgentInstanceOption {
+            id: id.to_owned(),
+            agent_id: if id == "claude" {
+                "claude".to_owned()
+            } else {
+                "acp".to_owned()
+            },
+            display_name: display_name.to_owned(),
+            available,
+            enabled,
+            origin: Some(AgentInstanceOrigin::BuiltinDefault),
+            version: None,
+            status_message: None,
+            auth_state: None,
+            auth_summary: None,
+            can_sign_in: false,
+            can_sign_out: false,
+            accent_color: None,
+            preset_id: (id != "claude").then(|| id.to_owned()),
+            registry_id: None,
+            registry_version: None,
+            models: Vec::new(),
+            default_model_id: default_model.map(ToOwned::to_owned),
+            custom_models: Vec::new(),
+            hidden_models: Vec::new(),
+            customized: false,
+            supported_permission_modes: Vec::new(),
+            supports_plan_mode: false,
+            config_summary: None,
+            version_info: None,
+            usage_limits: (!windows.is_empty()).then_some(pigcode_protocol::AgentUsageLimits {
+                checked_at_ms: 1_760_000_000_000,
+                windows,
+                plan: None,
+                unavailable_reason: None,
+                message: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn resolve_new_thread_selection_honors_project_override_global_default_and_quota_fallback() {
+        let now_ms = 1_760_000_000_000_i64;
+        let exhausted_win = AgentUsageWindow {
+            id: "five_hour".to_owned(),
+            kind: pigcode_protocol::AgentUsageWindowKind::Session,
+            label: "5 小时会话".to_owned(),
+            used_percent: 100.0,
+            resets_at_ms: Some(now_ms + 3_600_000),
+            window_duration_mins: Some(300),
+        };
+        let expired_win = AgentUsageWindow {
+            id: "five_hour".to_owned(),
+            kind: pigcode_protocol::AgentUsageWindowKind::Session,
+            label: "5 小时会话".to_owned(),
+            used_percent: 100.0,
+            resets_at_ms: Some(now_ms - 1_000),
+            window_duration_mins: Some(300),
+        };
+        let go_exhausted_win = AgentUsageWindow {
+            id: "go_rolling".to_owned(),
+            kind: pigcode_protocol::AgentUsageWindowKind::Session,
+            label: "Go · 5 小时".to_owned(),
+            used_percent: 100.0,
+            resets_at_ms: Some(now_ms + 3_600_000),
+            window_duration_mins: Some(300),
+        };
+
+        let claude = sample_option(
+            "claude",
+            "Claude Code",
+            true,
+            true,
+            Some("claude-sonnet-4-5"),
+            vec![exhausted_win],
+        );
+        let codex = sample_option(
+            "codex-acp",
+            "Codex",
+            true,
+            true,
+            Some("gpt-5.4"),
+            Vec::new(),
+        );
+        let opencode = sample_option(
+            "opencode-acp",
+            "OpenCode",
+            true,
+            true,
+            Some("opencode/flint-40b-free"),
+            vec![go_exhausted_win],
+        );
+
+        let mut defaults = AgentDefaultsConfig {
+            default_selection: Some(AgentModelSelection {
+                instance_id: "claude".to_owned(),
+                model_id: Some("claude-opus-4-5".to_owned()),
+            }),
+            fallback_selection: Some(AgentModelSelection {
+                instance_id: "codex-acp".to_owned(),
+                model_id: Some("gpt-5.4".to_owned()),
+            }),
+            project_overrides: BTreeMap::new(),
+        };
+
+        // 1. Exhausted global default `claude` falls back to `codex-acp` with notice.
+        let res = resolve_new_thread_selection(
+            &[claude.clone(), codex.clone(), opencode.clone()],
+            &defaults,
+            None,
+            now_ms,
+        );
+        assert_eq!(res.instance_id.as_deref(), Some("codex-acp"));
+        assert_eq!(res.model_id.as_deref(), Some("gpt-5.4"));
+        let notice = res.fallback_notice.expect("fallback notice");
+        assert_eq!(notice.from_instance_id, "claude");
+        assert_eq!(notice.to_instance_id, "codex-acp");
+        assert_eq!(notice.window_label, "5 小时会话");
+
+        // 2. Expired reset timestamp does NOT trigger fallback.
+        let claude_reset = sample_option(
+            "claude",
+            "Claude Code",
+            true,
+            true,
+            Some("claude-sonnet-4-5"),
+            vec![expired_win],
+        );
+        let res_reset = resolve_new_thread_selection(
+            &[claude_reset, codex.clone()],
+            &defaults,
+            None,
+            now_ms,
+        );
+        assert_eq!(res_reset.instance_id.as_deref(), Some("claude"));
+        assert_eq!(res_reset.model_id.as_deref(), Some("claude-opus-4-5"));
+        assert!(res_reset.fallback_notice.is_none());
+
+        // 3. Project override selecting OpenCode with non-Go free model does NOT falsely trigger Go fallback.
+        defaults.project_overrides.insert(
+            "proj-1".to_owned(),
+            AgentModelSelection {
+                instance_id: "opencode-acp".to_owned(),
+                model_id: Some("opencode/flint-40b-free".to_owned()),
+            },
+        );
+        let res_oc_free = resolve_new_thread_selection(
+            &[claude.clone(), codex.clone(), opencode.clone()],
+            &defaults,
+            Some("proj-1"),
+            now_ms,
+        );
+        assert_eq!(res_oc_free.instance_id.as_deref(), Some("opencode-acp"));
+        assert!(res_oc_free.fallback_notice.is_none());
+
+        // 4. Project override selecting OpenCode with `opencode-go/...` model DOES trigger fallback!
+        defaults.project_overrides.insert(
+            "proj-2".to_owned(),
+            AgentModelSelection {
+                instance_id: "opencode-acp".to_owned(),
+                model_id: Some("opencode-go/glm-5".to_owned()),
+            },
+        );
+        let res_oc_go = resolve_new_thread_selection(
+            &[claude, codex, opencode],
+            &defaults,
+            Some("proj-2"),
+            now_ms,
+        );
+        assert_eq!(res_oc_go.instance_id.as_deref(), Some("codex-acp"));
+        assert_eq!(
+            res_oc_go.fallback_notice.as_ref().map(|n| n.window_label.as_str()),
+            Some("Go · 5 小时")
+        );
     }
 }

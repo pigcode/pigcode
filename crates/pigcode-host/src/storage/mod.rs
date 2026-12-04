@@ -65,7 +65,10 @@ pub use threads::{
     DEFAULT_THREAD_LIST_LIMIT, MAX_THREAD_LIST_LIMIT, NewThread, ThreadListQuery, ThreadPage,
     ThreadPatch, ThreadRecord,
 };
-pub use usage::{MAX_BY_MODEL_SUMMARY, NewRunUsage, ROLLING_DAY_MS, ROLLING_WEEK_MS};
+pub use usage::{
+    ExternalUsageRecord, MAX_BY_MODEL_SUMMARY, MAX_RECENT_USAGE_LOGS, NewRunUsage, ROLLING_DAY_MS,
+    ROLLING_WEEK_MS, UsageInstanceMeta, UsageSyncWatermark,
+};
 pub use worktrees::NewWorktree;
 
 /// Errors returned by the SQLite WAL persistence layer and DB actor.

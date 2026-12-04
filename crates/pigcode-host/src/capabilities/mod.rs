@@ -8,6 +8,7 @@ pub mod agent_versions;
 pub mod instance_auth;
 pub mod mcp;
 pub mod skills;
+pub mod usage_sync;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -45,10 +46,12 @@ pub use acp_registry::{
 };
 pub use agent_usage::{
     ANTIGRAVITY_USAGE_TIMEOUT, AgentUsageConfig, AgentUsageManager, AgentUsageProbeTarget,
-    CLAUDE_JSONL_CACHE_TTL, CLAUDE_USAGE_TIMEOUT, CODEX_USAGE_TIMEOUT, DEFAULT_USAGE_CACHE_TTL,
-    MAX_CLAUDE_JSONL_FILES, MAX_CLAUDE_JSONL_TOTAL_BYTES, merge_local_usage_max,
-    parse_antigravity_usage_json, parse_claude_get_usage_response,
-    parse_codex_rate_limits_response, scan_claude_jsonl_usage,
+    CLAUDE_JSONL_CACHE_TTL, CLAUDE_USAGE_TIMEOUT, CODEX_USAGE_TIMEOUT,
+    DEFAULT_OPENCODE_GO_USAGE_URL, DEFAULT_USAGE_CACHE_TTL, MAX_CLAUDE_JSONL_FILES,
+    MAX_CLAUDE_JSONL_TOTAL_BYTES, OPENCODE_USAGE_TIMEOUT, discover_opencode_go_keys,
+    merge_local_usage_max, parse_antigravity_usage_json, parse_claude_get_usage_response,
+    parse_codex_rate_limits_response, parse_opencode_go_usage_json, resolve_opencode_data_dir,
+    scan_claude_jsonl_usage,
 };
 pub use agent_versions::{
     AgentInstallDetectInput, AgentVersionEndpoints, AgentVersionError, AgentVersionManager,
@@ -73,6 +76,11 @@ pub use instance_auth::{
 pub use mcp::{McpError, McpManager, McpScanRoots};
 pub use skills::{
     ResolvedTurnSkill, SkillError, SkillScanRoots, SkillsManager, format_turn_prompt_with_skills,
+};
+pub use usage_sync::{
+    UsageSyncRoots, UsageSyncTarget, UsageSyncThrottle, estimate_cost_usd, normalize_codex_model,
+    scan_claude_dir_incremental, scan_codex_dir_incremental, scan_opencode_db_incremental,
+    sync_external_usage_sources,
 };
 
 /// Subdirectory under `<profileDir>` holding `0o600` ephemeral per-session runtime files

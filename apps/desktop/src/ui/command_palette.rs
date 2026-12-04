@@ -21,6 +21,7 @@ pub enum PaletteAction {
     ToggleTheme,
     OpenDiff,
     ToggleTerminal,
+    OpenUsage,
     OpenSettings,
     OpenMcp,
     OpenSkills,
@@ -149,6 +150,13 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
                 PaletteAction::ToggleTerminal,
             ),
             (
+                "打开用量与剩余额度",
+                "查看所有 Agent 账号剩余额度、Token 趋势、估算费用与调用明细",
+                "",
+                &icons::SLIDERS,
+                PaletteAction::OpenUsage,
+            ),
+            (
                 "打开 Agent 设置",
                 "管理本机与远程主机上的 Agent 实例、独立登录凭证与模型",
                 if cfg!(target_os = "macos") {
@@ -222,6 +230,7 @@ pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut 
         PaletteAction::ToggleTerminal => {
             state.toggle_terminal_drawer();
         }
+        PaletteAction::OpenUsage => state.open_usage_page(),
         PaletteAction::OpenSettings => state.open_settings(SettingsSection::Agents),
         PaletteAction::OpenMcp => state.open_settings(SettingsSection::Mcp),
         PaletteAction::OpenSkills => state.open_settings(SettingsSection::Skills),

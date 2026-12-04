@@ -548,7 +548,22 @@ impl RoleRpcDispatcher {
             return;
         };
         let instances = load_mobile_agent_instances(sync);
-        attached.mobile.set_instances(instances, None);
+        let default_instance_id = sync
+            .settings_store
+            .load()
+            .ok()
+            .and_then(|outcome| {
+                outcome
+                    .document
+                    .get_typed::<pigcode_protocol::AgentDefaultsConfig>(
+                        crate::rpc::desktop::management::KEY_AGENT_DEFAULTS,
+                    )
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|d| d.default_selection)
+            .map(|s| s.instance_id);
+        attached.mobile.set_instances(instances, default_instance_id);
     }
 
     /// Dispatches a local (in-process embedded desktop) JSON-RPC 2.0 request and synchronizes
@@ -615,7 +630,8 @@ impl RoleRpcDispatcher {
             | desktop_only::AGENT_AUTH_START
             | desktop_only::AGENT_AUTH_RESPOND
             | desktop_only::AGENT_AUTH_LOGOUT
-            | desktop_only::AGENT_VERSION_UPDATE => {
+            | desktop_only::AGENT_VERSION_UPDATE
+            | desktop_only::AGENT_DEFAULTS_SET => {
                 self.sync_mobile_instances();
             }
             desktop_only::HOST_SET_NAME => {

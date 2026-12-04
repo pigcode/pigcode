@@ -195,6 +195,9 @@ abstract final class DesktopOnlyRpcMethods {
   static const String agentVersionCheck = 'agent.versionCheck';
   static const String agentVersionUpdate = 'agent.versionUpdate';
   static const String agentUsageCheck = 'agent.usageCheck';
+  static const String usageSummary = 'usage.summary';
+  static const String agentDefaultsGet = 'agent.defaultsGet';
+  static const String agentDefaultsSet = 'agent.defaultsSet';
 
   /// Full list of Desktop-only methods.
   static const List<String> all = <String>[
@@ -242,6 +245,9 @@ abstract final class DesktopOnlyRpcMethods {
     'agent.versionCheck',
     'agent.versionUpdate',
     'agent.usageCheck',
+    'usage.summary',
+    'agent.defaultsGet',
+    'agent.defaultsSet',
   ];
 }
 

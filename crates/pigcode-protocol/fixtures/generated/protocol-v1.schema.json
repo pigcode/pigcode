@@ -665,6 +665,108 @@
       ],
       "type": "object"
     },
+    "AgentDefaultsConfig": {
+      "description": "Host-persisted global default Agent selection, quota-exhaustion fallback, and per-project overrides.",
+      "properties": {
+        "defaultSelection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentModelSelection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fallbackSelection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentModelSelection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "projectOverrides": {
+          "additionalProperties": {
+            "$ref": "#/$defs/AgentModelSelection"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "AgentDefaultsGetResult": {
+      "properties": {
+        "defaults": {
+          "$ref": "#/$defs/AgentDefaultsConfig"
+        }
+      },
+      "required": [
+        "defaults"
+      ],
+      "type": "object"
+    },
+    "AgentDefaultsSetParams": {
+      "properties": {
+        "defaultSelection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentModelSelection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When `Some(inner)`, replaces global `defaultSelection` (`Some(None)` clears it)."
+        },
+        "fallbackSelection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentModelSelection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When `Some(inner)`, replaces global `fallbackSelection` (`Some(None)` clears it)."
+        },
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When `Some(project_id)`, updates or clears (`project_selection = None`) that project's override."
+        },
+        "projectSelection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentModelSelection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AgentDefaultsSetResult": {
+      "properties": {
+        "defaults": {
+          "$ref": "#/$defs/AgentDefaultsConfig"
+        }
+      },
+      "required": [
+        "defaults"
+      ],
+      "type": "object"
+    },
     "AgentDeleteParams": {
       "properties": {
         "instanceId": {
@@ -692,6 +794,34 @@
       },
       "required": [
         "deleted"
+      ],
+      "type": "object"
+    },
+    "AgentFallbackNotice": {
+      "description": "Quiet notification metadata emitted on `thread.draftOptions` when quota exhaustion triggered\nautomatic fallback from the configured default instance to the fallback instance.",
+      "properties": {
+        "fromDisplayName": {
+          "type": "string"
+        },
+        "fromInstanceId": {
+          "type": "string"
+        },
+        "toDisplayName": {
+          "type": "string"
+        },
+        "toInstanceId": {
+          "type": "string"
+        },
+        "windowLabel": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "fromDisplayName",
+        "fromInstanceId",
+        "toDisplayName",
+        "toInstanceId",
+        "windowLabel"
       ],
       "type": "object"
     },
@@ -1053,6 +1183,24 @@
       "required": [
         "displayName",
         "id"
+      ],
+      "type": "object"
+    },
+    "AgentModelSelection": {
+      "description": "Concrete Agent instance + optional model selection used for global/project defaults & fallback.",
+      "properties": {
+        "instanceId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "instanceId"
       ],
       "type": "object"
     },
@@ -5849,12 +5997,43 @@
       ],
       "type": "object"
     },
+    "ThreadDraftOptionsParams": {
+      "properties": {
+        "projectId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ThreadDraftOptionsResult": {
       "properties": {
         "defaultInstanceId": {
           "type": [
             "string",
             "null"
+          ]
+        },
+        "defaultModelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fallbackNotice": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentFallbackNotice"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "instances": {
@@ -6798,6 +6977,404 @@
       ],
       "type": "string"
     },
+    "UsageBucketSlice": {
+      "description": "Per-instance contribution slice inside a [`UsageTimeBucket`].",
+      "properties": {
+        "costUsd": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "instanceId": {
+          "type": "string"
+        },
+        "providerKind": {
+          "type": "string"
+        },
+        "totalTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "instanceId",
+        "providerKind"
+      ],
+      "type": "object"
+    },
+    "UsageInstanceBreakdown": {
+      "description": "Per-instance aggregated usage breakdown row returned by `usage.summary`.",
+      "properties": {
+        "accentColor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cacheHitRate": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "cachedInputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "costUsd": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "inputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "instanceId": {
+          "type": "string"
+        },
+        "outputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "providerKind": {
+          "type": "string"
+        },
+        "sharePercent": {
+          "default": 0.0,
+          "description": "Percentage share (`0.0..=100.0`) of filtered total tokens.",
+          "format": "double",
+          "type": "number"
+        },
+        "totalTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turns": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "displayName",
+        "instanceId",
+        "providerKind"
+      ],
+      "type": "object"
+    },
+    "UsageKpiSummary": {
+      "description": "Top-level Hero KPI rollup returned by `usage.summary`.",
+      "properties": {
+        "cacheHitRate": {
+          "default": 0.0,
+          "description": "Cache hit rate in `0.0..=1.0` (`cached_input_tokens / (input_tokens + cached_input_tokens)`).",
+          "format": "double",
+          "type": "number"
+        },
+        "cachedInputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "estimatedCostUsd": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "inputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "totalTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "totalTurns": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "UsageLogEntry": {
+      "description": "Single recent invocation log entry returned by `usage.summary`.",
+      "properties": {
+        "cachedInputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "costUsd": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "createdAtMs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "inputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "instanceId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
+        },
+        "outputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "providerKind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "createdAtMs",
+        "displayName",
+        "id",
+        "instanceId",
+        "modelId",
+        "providerKind"
+      ],
+      "type": "object"
+    },
+    "UsageModelBreakdown": {
+      "description": "Per-model aggregated usage breakdown row returned by `usage.summary`.",
+      "properties": {
+        "cachedInputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "costUsd": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "inputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "modelId": {
+          "type": "string"
+        },
+        "outputTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "totalTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turns": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "modelId"
+      ],
+      "type": "object"
+    },
+    "UsageRange": {
+      "description": "Time window preset for the desktop Usage dashboard (`usage.summary`).",
+      "enum": [
+        "today",
+        "last7-days",
+        "last30-days",
+        "all"
+      ],
+      "type": "string"
+    },
+    "UsageSummaryParams": {
+      "properties": {
+        "forceSync": {
+          "default": false,
+          "type": "boolean"
+        },
+        "instanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "modelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "providerKind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "range": {
+          "$ref": "#/$defs/UsageRange",
+          "default": "today"
+        }
+      },
+      "type": "object"
+    },
+    "UsageSummaryResult": {
+      "properties": {
+        "availableModels": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "buckets": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/UsageTimeBucket"
+          },
+          "type": "array"
+        },
+        "byInstance": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/UsageInstanceBreakdown"
+          },
+          "type": "array"
+        },
+        "byModel": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/UsageModelBreakdown"
+          },
+          "type": "array"
+        },
+        "kpis": {
+          "$ref": "#/$defs/UsageKpiSummary"
+        },
+        "range": {
+          "$ref": "#/$defs/UsageRange"
+        },
+        "recentLogs": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/UsageLogEntry"
+          },
+          "type": "array"
+        },
+        "syncedAtMs": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kpis",
+        "range",
+        "syncedAtMs"
+      ],
+      "type": "object"
+    },
+    "UsageTimeBucket": {
+      "description": "Single time-series bucket returned by `usage.summary` (hourly for `Today`, daily/weekly otherwise).",
+      "properties": {
+        "byInstance": {
+          "items": {
+            "$ref": "#/$defs/UsageBucketSlice"
+          },
+          "type": "array"
+        },
+        "costUsd": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "endMs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "label": {
+          "type": "string"
+        },
+        "startMs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "totalTokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turns": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "endMs",
+        "label",
+        "startMs"
+      ],
+      "type": "object"
+    },
     "WorktreeCreateParams": {
       "properties": {
         "baseRef": {
@@ -7052,11 +7629,26 @@
     "agentConfigureResult": {
       "$ref": "#/$defs/AgentConfigureResult"
     },
+    "agentDefaultsConfig": {
+      "$ref": "#/$defs/AgentDefaultsConfig"
+    },
+    "agentDefaultsGetResult": {
+      "$ref": "#/$defs/AgentDefaultsGetResult"
+    },
+    "agentDefaultsSetParams": {
+      "$ref": "#/$defs/AgentDefaultsSetParams"
+    },
+    "agentDefaultsSetResult": {
+      "$ref": "#/$defs/AgentDefaultsSetResult"
+    },
     "agentDeleteParams": {
       "$ref": "#/$defs/AgentDeleteParams"
     },
     "agentDeleteResult": {
       "$ref": "#/$defs/AgentDeleteResult"
+    },
+    "agentFallbackNotice": {
+      "$ref": "#/$defs/AgentFallbackNotice"
     },
     "agentInstallMethod": {
       "$ref": "#/$defs/AgentInstallMethod"
@@ -7078,6 +7670,9 @@
     },
     "agentModelOption": {
       "$ref": "#/$defs/AgentModelOption"
+    },
+    "agentModelSelection": {
+      "$ref": "#/$defs/AgentModelSelection"
     },
     "agentModelUsageSummary": {
       "$ref": "#/$defs/AgentModelUsageSummary"
@@ -7628,6 +8223,9 @@
     "threadDeltaParams": {
       "$ref": "#/$defs/ThreadDeltaParams"
     },
+    "threadDraftOptionsParams": {
+      "$ref": "#/$defs/ThreadDraftOptionsParams"
+    },
     "threadDraftOptionsResult": {
       "$ref": "#/$defs/ThreadDraftOptionsResult"
     },
@@ -7681,6 +8279,33 @@
     },
     "transportChannel": {
       "$ref": "#/$defs/TransportChannel"
+    },
+    "usageBucketSlice": {
+      "$ref": "#/$defs/UsageBucketSlice"
+    },
+    "usageInstanceBreakdown": {
+      "$ref": "#/$defs/UsageInstanceBreakdown"
+    },
+    "usageKpiSummary": {
+      "$ref": "#/$defs/UsageKpiSummary"
+    },
+    "usageLogEntry": {
+      "$ref": "#/$defs/UsageLogEntry"
+    },
+    "usageModelBreakdown": {
+      "$ref": "#/$defs/UsageModelBreakdown"
+    },
+    "usageRange": {
+      "$ref": "#/$defs/UsageRange"
+    },
+    "usageSummaryParams": {
+      "$ref": "#/$defs/UsageSummaryParams"
+    },
+    "usageSummaryResult": {
+      "$ref": "#/$defs/UsageSummaryResult"
+    },
+    "usageTimeBucket": {
+      "$ref": "#/$defs/UsageTimeBucket"
     },
     "worktreeCreateParams": {
       "$ref": "#/$defs/WorktreeCreateParams"
@@ -7739,8 +8364,13 @@
     "agentConfigSummary",
     "agentConfigureParams",
     "agentConfigureResult",
+    "agentDefaultsConfig",
+    "agentDefaultsGetResult",
+    "agentDefaultsSetParams",
+    "agentDefaultsSetResult",
     "agentDeleteParams",
     "agentDeleteResult",
+    "agentFallbackNotice",
     "agentInstallMethod",
     "agentInstanceOption",
     "agentInstanceOrigin",
@@ -7748,6 +8378,7 @@
     "agentListResult",
     "agentLocalUsageSummary",
     "agentModelOption",
+    "agentModelSelection",
     "agentModelUsageSummary",
     "agentProbeParams",
     "agentProbeResult",
@@ -7931,6 +8562,7 @@
     "threadCreateParams",
     "threadCreateResult",
     "threadDeltaParams",
+    "threadDraftOptionsParams",
     "threadDraftOptionsResult",
     "threadEvent",
     "threadEventParams",
@@ -7949,6 +8581,15 @@
     "threadUpdateParams",
     "threadUpdateResult",
     "transportChannel",
+    "usageBucketSlice",
+    "usageInstanceBreakdown",
+    "usageKpiSummary",
+    "usageLogEntry",
+    "usageModelBreakdown",
+    "usageRange",
+    "usageSummaryParams",
+    "usageSummaryResult",
+    "usageTimeBucket",
     "worktreeCreateParams",
     "worktreeCreateResult",
     "worktreeId",

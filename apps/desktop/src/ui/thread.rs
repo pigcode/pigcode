@@ -488,6 +488,12 @@ fn build_new_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         );
     }
     stage = stage.child(el().h(6.0));
+    if let Some(mut fallback_banner) = build_draft_fallback_banner(state, t) {
+        if !state.appearance.full_width_page {
+            fallback_banner = fallback_banner.max_w(680.0);
+        }
+        stage = stage.child(fallback_banner);
+    }
     if let Some(mut quota_banner) = build_composer_quota_banner(state, t) {
         if !state.appearance.full_width_page {
             quota_banner = quota_banner.max_w(680.0);
@@ -1652,7 +1658,142 @@ fn build_thread_details_body(
         card = card.child(hairline(t.hairline).w_full()).child(running_sec);
     }
 
+    if let Some(quota_sec) = build_details_remaining_quota_section(state, t) {
+        card = card.child(hairline(t.hairline).w_full()).child(quota_sec);
+    }
+
     card
+}
+
+/// Compact T3-style「账号剩余额度」section inside `ThreadDetails`:
+/// shows the active thread's instance remaining quota bars + pacing tick + reset countdown.
+/// Clicking jumps directly to the dedicated「用量」dashboard.
+fn build_details_remaining_quota_section(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
+    let inst = state.active_thread_agent_option()?;
+    let limits = inst.usage_limits.as_ref()?;
+    if limits.windows.is_empty() {
+        return None;
+    }
+    let now_ms = crate::state::now_unix_ms();
+    let cursor = t.interactive_cursor();
+
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text("账号剩余额度")
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .grow(1.0),
+        )
+        .child(
+            text(inst.display_name.clone())
+                .font(t.ty_small)
+                .color(t.text_secondary)
+                .truncate(),
+        );
+    if let Some(plan) = limits
+        .plan
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        header = header.child(
+            el().px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(t.field_bg)
+                .child(text(plan).font(t.ty_small).color(t.text_muted)),
+        );
+    }
+
+    let mut rows_col = col().w_full().min_w(0.0).gap(7.0);
+    for win in &limits.windows {
+        let used = win.used_percent.clamp(0.0, 100.0);
+        let remaining = (100.0 - used).clamp(0.0, 100.0);
+        let countdown = win
+            .resets_at_ms
+            .and_then(|ms| format_reset_countdown(ms, now_ms));
+        let bar_color = crate::ui::usage::remaining_quota_color(remaining, t);
+        let pct_color = if remaining <= 10.0 {
+            t.danger
+        } else if remaining <= 25.0 {
+            t.warning
+        } else {
+            t.text_secondary
+        };
+        let summary_text = if remaining <= 0.5 {
+            match countdown {
+                Some(cd) => format!("已用尽 · {cd}"),
+                None => "已用尽".to_owned(),
+            }
+        } else {
+            let rem_str = format_remaining_percent(used);
+            match countdown {
+                Some(cd) => format!("剩余 {rem_str} · {cd}"),
+                None => format!("剩余 {rem_str}"),
+            }
+        };
+        let pacing = crate::ui::usage::compute_pacing_fraction(win, now_ms);
+        let track_color = t.text_muted.alpha(if t.dark { 0.22 } else { 0.16 });
+        let bar = crate::ui::usage::build_remaining_quota_bar(
+            remaining as f32,
+            pacing,
+            bar_color,
+            track_color,
+            t.text_primary.alpha(if t.dark { 0.60 } else { 0.48 }),
+            5.0,
+        );
+        rows_col = rows_col.child(
+            col()
+                .key(format!("details-quota-win-{}", win.id))
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(win.label.clone())
+                                .font(t.ty_small)
+                                .color(t.text_primary)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(text(summary_text).font(t.ty_small).color(pct_color)),
+                )
+                .child(bar),
+        );
+    }
+
+    Some(instant_interactive(
+        col()
+            .key("details-remaining-quota-section")
+            .role("button")
+            .label("查看账号剩余额度与用量详情")
+            .w_full()
+            .min_w(0.0)
+            .px(4.0)
+            .py(4.0)
+            .gap(6.0)
+            .radius(7.0)
+            .cursor(cursor)
+            .hover(t.hover)
+            .press(t.selected)
+            .on_press(|s: &mut DesktopState| {
+                s.thread_details_popover_open = false;
+                s.open_usage_page();
+            })
+            .child(header)
+            .child(rows_col),
+    ))
 }
 
 fn build_details_running_section(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
@@ -2748,21 +2889,38 @@ fn build_composer_quota_banner(state: &DesktopState, t: &PigcodeTheme) -> Option
                 .child(text(btn_label).font(t.ty_caption).color(t.text_primary)),
         ));
     }
-    actions = actions.child(instant_interactive(
-        el().key("composer-quota-dismiss-btn")
-            .role("button")
-            .label("关闭配额提示")
-            .cursor(cursor)
-            .size(24.0, 24.0)
-            .radius(6.0)
-            .center()
-            .hover(t.hover)
-            .press(t.selected)
-            .on_press(move |s: &mut DesktopState| {
-                s.dismiss_composer_quota_banner(dismiss_key.clone());
-            })
-            .child(icon(&icons::CLOSE, 12.0).color(t.text_muted)),
-    ));
+    actions = actions
+        .child(instant_interactive(
+            el().key("composer-quota-open-usage-btn")
+                .role("button")
+                .label("查看用量")
+                .cursor(cursor)
+                .h(26.0)
+                .px(8.0)
+                .radius(6.0)
+                .center()
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(|s: &mut DesktopState| {
+                    s.open_usage_page();
+                })
+                .child(text("查看用量 →").font(t.ty_caption).color(t.text_secondary)),
+        ))
+        .child(instant_interactive(
+            el().key("composer-quota-dismiss-btn")
+                .role("button")
+                .label("关闭配额提示")
+                .cursor(cursor)
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press(move |s: &mut DesktopState| {
+                    s.dismiss_composer_quota_banner(dismiss_key.clone());
+                })
+                .child(icon(&icons::CLOSE, 12.0).color(t.text_muted)),
+        ));
 
     Some(
         row()
@@ -2782,6 +2940,69 @@ fn build_composer_quota_banner(state: &DesktopState, t: &PigcodeTheme) -> Option
                 t,
             )))
             .child(actions),
+    )
+}
+
+fn build_draft_fallback_banner(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
+    let notice = state.active_draft_fallback_notice()?;
+    let cursor = t.interactive_cursor();
+    let msg = format!(
+        "{}「{}」额度已满，已自动回退到 {}",
+        notice.from_display_name, notice.window_label, notice.to_display_name
+    );
+    Some(
+        row()
+            .key("composer-fallback-banner")
+            .w_full()
+            .px(12.0)
+            .py(7.0)
+            .gap(10.0)
+            .center_y()
+            .radius(12.0)
+            .fill(t.field_bg)
+            .border(0.5, t.hairline)
+            .child(el().grow(1.0).shrink().min_w(0.0).child(status_dot_label(
+                Some(t.warning),
+                msg,
+                t.text_primary,
+                t,
+            )))
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(instant_interactive(
+                        el().key("composer-fallback-open-usage-btn")
+                            .role("button")
+                            .label("查看用量")
+                            .cursor(cursor)
+                            .h(26.0)
+                            .px(8.0)
+                            .radius(6.0)
+                            .center()
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .on_press(|s: &mut DesktopState| {
+                                s.open_usage_page();
+                            })
+                            .child(text("查看用量 →").font(t.ty_caption).color(t.text_secondary)),
+                    ))
+                    .child(instant_interactive(
+                        el().key("composer-fallback-dismiss-btn")
+                            .role("button")
+                            .label("关闭回退提示")
+                            .cursor(cursor)
+                            .size(24.0, 24.0)
+                            .radius(6.0)
+                            .center()
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .on_press(|s: &mut DesktopState| {
+                                s.dismiss_draft_fallback_notice();
+                            })
+                            .child(icon(&icons::CLOSE, 12.0).color(t.text_muted)),
+                    )),
+            ),
     )
 }
 

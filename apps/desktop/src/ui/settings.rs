@@ -7,7 +7,10 @@
 //!   anchored popovers, zero secondary hover on active items, and live `t.interactive_cursor()`.
 
 use pigcode_protocol::relay::RelayApnsEnvironment;
-use pigcode_protocol::{DevicePlatform, DeviceRole, DeviceSummary, PermissionMode};
+use pigcode_protocol::{
+    AgentInstanceOption, AgentModelSelection, DevicePlatform, DeviceRole, DeviceSummary,
+    PermissionMode,
+};
 use qrcode::QrCode;
 use rune::{
     Anim, Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, Transition, Tx, col, el, hairline,
@@ -19,7 +22,7 @@ use crate::app_update::{CURRENT_APP_VERSION, current_arch_badge, format_download
 use crate::host_bridge::format_relative_timestamp;
 use crate::state::{
     AppUpdatePhase, AppearanceFontSizeField, AppearanceHexField, AppearanceMenuKind, DesktopState,
-    RemoteHostDialog, RemotePairingBanner, SettingsSection,
+    GeneralDefaultsMenu, RemoteHostDialog, RemotePairingBanner, SettingsSection,
 };
 use crate::state_sync::parse_pair_link_preview;
 use crate::ui::icons;
@@ -57,7 +60,7 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
     }
 
     let page = match state.settings.section {
-        SettingsSection::General => build_general_section(state, t),
+        SettingsSection::General => build_general_section(state, t, layer),
         SettingsSection::Appearance => build_appearance_section(state, t, layer),
         SettingsSection::Mobile => build_mobile_section(state, t),
         SettingsSection::RemoteHosts => build_remote_hosts_section(state, t, layer),
@@ -3498,7 +3501,7 @@ fn build_mobile_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(devices_group)
 }
 
-fn build_general_section(state: &DesktopState, t: &PigcodeTheme) -> El {
+fn build_general_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) -> El {
     let current_perm = match state.settings.default_permission_mode {
         PermissionMode::FullAccess => PermissionMode::FullAccess,
         PermissionMode::AutoAcceptEdits => PermissionMode::AutoAcceptEdits,
@@ -3561,6 +3564,7 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme) -> El {
             t,
         ));
 
+    let defaults_group = build_general_agent_defaults_group(state, t, layer);
     let about_group = build_general_about_and_update_group(state, t);
 
     col()
@@ -3568,12 +3572,416 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .gap(22.0)
         .child(section_header(
             "通用",
-            "桌面端基础行为、版本更新与首次引导",
+            "桌面端基础行为、默认 Agent 回退策略与版本更新",
             None,
             t,
         ))
         .child(behavior_group)
+        .child(defaults_group)
         .child(about_group)
+}
+
+fn build_general_agent_defaults_group(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let host_id = state.settings_target_host_id();
+    let defaults = state.active_agent_defaults(&host_id.0);
+    let available_agents: Vec<AgentInstanceOption> = state
+        .store
+        .host_slot(&host_id)
+        .map(|slot| {
+            slot.agents
+                .iter()
+                .filter(|a| a.enabled && a.available)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let find_agent = |id: &str| available_agents.iter().find(|a| a.id == id);
+    let visible_models = |inst: &AgentInstanceOption| -> Vec<(String, String)> {
+        inst.models
+            .iter()
+            .filter(|m| {
+                !m.id.eq_ignore_ascii_case("default")
+                    && !inst.hidden_models.iter().any(|h| h == &m.id)
+            })
+            .map(|m| (m.id.clone(), m.display_name.clone()))
+            .collect()
+    };
+
+    let make_capsule = |key: &'static str,
+                        aria: &'static str,
+                        label: String,
+                        menu_kind: GeneralDefaultsMenu| {
+        let open = state.general_defaults_menu == Some(menu_kind);
+        let mut btn = instant_interactive(
+            row()
+                .key(key)
+                .role("button")
+                .label(aria)
+                .cursor(t.interactive_cursor())
+                .h(32.0)
+                .px(11.0)
+                .gap(6.0)
+                .center_y()
+                .radius(16.0)
+                .fill(if open { t.selected } else { t.content_bg })
+                .border(0.5, t.control_border)
+                .on_press(move |s: &mut DesktopState| {
+                    s.general_defaults_menu = if s.general_defaults_menu == Some(menu_kind) {
+                        None
+                    } else {
+                        Some(menu_kind)
+                    };
+                })
+                .child(
+                    text(label)
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .truncate()
+                        .max_w(160.0),
+                )
+                .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_muted)),
+        );
+        if !open {
+            btn = btn.hover(t.hover).press(t.selected);
+        }
+        btn
+    };
+
+    type DefaultsMenuOption = (String, bool, Box<dyn Fn(&mut DesktopState)>);
+
+    let mount_menu = |anchor_key: &'static str,
+                      scrim_key: &'static str,
+                      items: Vec<DefaultsMenuOption>,
+                      layer: &mut Vec<El>| {
+        let cursor = t.interactive_cursor();
+        let mut body = col()
+            .key(format!("{anchor_key}-popover"))
+            .w(228.0)
+            .max_h(280.0)
+            .padding(6.0)
+            .gap(2.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        for (idx, (label, selected, action)) in items.into_iter().enumerate() {
+            let mut item_row = instant_interactive(
+                row()
+                    .key(format!("{anchor_key}-opt-{idx}"))
+                    .role("menuitem")
+                    .cursor(cursor)
+                    .w_full()
+                    .h(30.0)
+                    .px(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if selected {
+                        t.selected
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .on_press(move |s: &mut DesktopState| action(s))
+                    .child(
+                        text(label)
+                            .font(t.ty_caption)
+                            .color(if selected {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            })
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    ),
+            );
+            if selected {
+                item_row = item_row.child(icon(&icons::CHECK, 12.0).color(t.text_primary));
+            } else {
+                item_row = item_row.hover(t.hover).press(t.selected);
+            }
+            body = body.child(item_row);
+        }
+        layer.push(
+            scrim::<DesktopState>(scrim_key, |s| {
+                s.general_defaults_menu = None;
+            })
+            .fill(Color::TRANSPARENT),
+        );
+        let surface = popover::raised(&t.kit, body, 10.0).on_press(|_: &mut DesktopState| {});
+        layer.push(popover::anchored(
+            &t.kit,
+            surface,
+            anchor_key,
+            Placement::BottomEnd,
+            6.0,
+        ));
+    };
+
+    // Row 1: Global Default Agent + optional Model capsule
+    let def_agent_label = defaults
+        .default_selection
+        .as_ref()
+        .map(|sel| {
+            find_agent(&sel.instance_id)
+                .map_or_else(|| sel.instance_id.clone(), |a| a.display_name.clone())
+        })
+        .unwrap_or_else(|| "自动选择首个可用".to_owned());
+    let def_agent_btn = make_capsule(
+        "general-default-agent-dd",
+        "选择新建会话默认 Agent",
+        def_agent_label,
+        GeneralDefaultsMenu::DefaultAgent,
+    );
+    if state.general_defaults_menu == Some(GeneralDefaultsMenu::DefaultAgent) {
+        let cur_id = defaults
+            .default_selection
+            .as_ref()
+            .map(|s| s.instance_id.as_str());
+        let mut opts: Vec<DefaultsMenuOption> = vec![(
+            "自动选择首个可用".to_owned(),
+            cur_id.is_none(),
+            Box::new(|s| s.set_global_default_selection(None)),
+        )];
+        for inst in &available_agents {
+            let iid = inst.id.clone();
+            let def_m = inst.default_model_id.clone();
+            opts.push((
+                inst.display_name.clone(),
+                cur_id == Some(inst.id.as_str()),
+                Box::new(move |s| {
+                    s.set_global_default_selection(Some(AgentModelSelection {
+                        instance_id: iid.clone(),
+                        model_id: def_m.clone(),
+                    }));
+                }),
+            ));
+        }
+        mount_menu(
+            "general-default-agent-dd",
+            "general-default-agent-scrim",
+            opts,
+            layer,
+        );
+    }
+
+    let mut default_controls = row().gap(8.0).center_y().child(def_agent_btn);
+    if let Some(sel) = &defaults.default_selection
+        && let Some(inst) = find_agent(&sel.instance_id)
+    {
+        let models = visible_models(inst);
+        if !models.is_empty() {
+            let model_label = sel
+                .model_id
+                .as_deref()
+                .map(|mid| {
+                    models
+                        .iter()
+                        .find(|(id, _)| id == mid)
+                        .map_or_else(|| mid.to_owned(), |(_, name)| name.clone())
+                })
+                .unwrap_or_else(|| "跟随实例默认".to_owned());
+            default_controls = default_controls.child(make_capsule(
+                "general-default-model-dd",
+                "选择默认 Agent 模型",
+                model_label,
+                GeneralDefaultsMenu::DefaultModel,
+            ));
+            if state.general_defaults_menu == Some(GeneralDefaultsMenu::DefaultModel) {
+                let iid = sel.instance_id.clone();
+                let iid_none = iid.clone();
+                let cur_mid = sel.model_id.as_deref();
+                let mut opts: Vec<DefaultsMenuOption> = vec![(
+                    "跟随实例默认".to_owned(),
+                    cur_mid.is_none(),
+                    Box::new(move |s| {
+                        s.set_global_default_selection(Some(AgentModelSelection {
+                            instance_id: iid_none.clone(),
+                            model_id: None,
+                        }));
+                    }),
+                )];
+                for (mid, mname) in models {
+                    let iid_m = iid.clone();
+                    let mid_c = mid.clone();
+                    opts.push((
+                        mname,
+                        cur_mid == Some(mid.as_str()),
+                        Box::new(move |s| {
+                            s.set_global_default_selection(Some(AgentModelSelection {
+                                instance_id: iid_m.clone(),
+                                model_id: Some(mid_c.clone()),
+                            }));
+                        }),
+                    ));
+                }
+                mount_menu(
+                    "general-default-model-dd",
+                    "general-default-model-scrim",
+                    opts,
+                    layer,
+                );
+            }
+        }
+    }
+
+    // Row 2: Quota-Exhaustion Auto-Fallback Agent + optional Model capsule
+    let fb_agent_label = defaults
+        .fallback_selection
+        .as_ref()
+        .map(|sel| {
+            find_agent(&sel.instance_id)
+                .map_or_else(|| sel.instance_id.clone(), |a| a.display_name.clone())
+        })
+        .unwrap_or_else(|| "关闭".to_owned());
+    let fb_agent_btn = make_capsule(
+        "general-fallback-agent-dd",
+        "选择限额耗尽自动回退 Agent",
+        fb_agent_label,
+        GeneralDefaultsMenu::FallbackAgent,
+    );
+    if state.general_defaults_menu == Some(GeneralDefaultsMenu::FallbackAgent) {
+        let cur_id = defaults
+            .fallback_selection
+            .as_ref()
+            .map(|s| s.instance_id.as_str());
+        let mut opts: Vec<DefaultsMenuOption> = vec![(
+            "关闭".to_owned(),
+            cur_id.is_none(),
+            Box::new(|s| s.set_fallback_selection(None)),
+        )];
+        for inst in &available_agents {
+            let iid = inst.id.clone();
+            let def_m = inst.default_model_id.clone();
+            opts.push((
+                inst.display_name.clone(),
+                cur_id == Some(inst.id.as_str()),
+                Box::new(move |s| {
+                    s.set_fallback_selection(Some(AgentModelSelection {
+                        instance_id: iid.clone(),
+                        model_id: def_m.clone(),
+                    }));
+                }),
+            ));
+        }
+        mount_menu(
+            "general-fallback-agent-dd",
+            "general-fallback-agent-scrim",
+            opts,
+            layer,
+        );
+    }
+
+    let mut fallback_controls = row().gap(8.0).center_y().child(fb_agent_btn);
+    if let Some(sel) = &defaults.fallback_selection
+        && let Some(inst) = find_agent(&sel.instance_id)
+    {
+        let models = visible_models(inst);
+        if !models.is_empty() {
+            let model_label = sel
+                .model_id
+                .as_deref()
+                .map(|mid| {
+                    models
+                        .iter()
+                        .find(|(id, _)| id == mid)
+                        .map_or_else(|| mid.to_owned(), |(_, name)| name.clone())
+                })
+                .unwrap_or_else(|| "跟随实例默认".to_owned());
+            fallback_controls = fallback_controls.child(make_capsule(
+                "general-fallback-model-dd",
+                "选择自动回退模型",
+                model_label,
+                GeneralDefaultsMenu::FallbackModel,
+            ));
+            if state.general_defaults_menu == Some(GeneralDefaultsMenu::FallbackModel) {
+                let iid = sel.instance_id.clone();
+                let iid_none = iid.clone();
+                let cur_mid = sel.model_id.as_deref();
+                let mut opts: Vec<DefaultsMenuOption> = vec![(
+                    "跟随实例默认".to_owned(),
+                    cur_mid.is_none(),
+                    Box::new(move |s| {
+                        s.set_fallback_selection(Some(AgentModelSelection {
+                            instance_id: iid_none.clone(),
+                            model_id: None,
+                        }));
+                    }),
+                )];
+                for (mid, mname) in models {
+                    let iid_m = iid.clone();
+                    let mid_c = mid.clone();
+                    opts.push((
+                        mname,
+                        cur_mid == Some(mid.as_str()),
+                        Box::new(move |s| {
+                            s.set_fallback_selection(Some(AgentModelSelection {
+                                instance_id: iid_m.clone(),
+                                model_id: Some(mid_c.clone()),
+                            }));
+                        }),
+                    ));
+                }
+                mount_menu(
+                    "general-fallback-model-dd",
+                    "general-fallback-model-scrim",
+                    opts,
+                    layer,
+                );
+            }
+        }
+    }
+
+    let mut group = col()
+        .key("general-agent-defaults-group")
+        .w_full()
+        .child(settings_group_header("默认 Agent 与回退", None, t))
+        .child(settings_flat_row(
+            "新建会话默认 Agent",
+            "未设置项目级覆盖时，新建会话默认选中的 Agent 实例与模型（右键侧栏项目可单独覆盖）",
+            default_controls,
+            t,
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(settings_flat_row(
+            "限额耗尽自动回退",
+            "当默认 Agent 的配额窗口达到 100% 且未重置时，新建会话自动回退到备选实例",
+            fallback_controls,
+            t,
+        ));
+
+    if !defaults.project_overrides.is_empty() {
+        for (pid, sel) in &defaults.project_overrides {
+            let proj_name = state
+                .project_by_id(pid)
+                .map_or_else(|| pid.clone(), |p| p.name.clone());
+            let inst_name = find_agent(&sel.instance_id)
+                .map_or_else(|| sel.instance_id.clone(), |a| a.display_name.clone());
+            let hid_c = host_id.0.clone();
+            let pid_c = pid.clone();
+            group = group
+                .child(hairline(t.hairline).w_full())
+                .child(settings_flat_row(
+                    format!("项目覆盖 · {proj_name}"),
+                    format!("当前默认：{inst_name}"),
+                    quiet_text_btn(
+                        format!("general-clear-proj-default-{pid}"),
+                        "恢复全局",
+                        t.text_secondary,
+                        t,
+                        move |s| s.set_project_default_override(&hid_c, &pid_c, None),
+                    ),
+                    t,
+                ));
+        }
+    }
+
+    group
 }
 
 fn build_general_about_and_update_group(state: &DesktopState, t: &PigcodeTheme) -> El {
