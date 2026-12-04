@@ -488,14 +488,9 @@ pub(crate) fn summarize_instance_usage_conn(
     instance_id: &str,
     now_ms: i64,
 ) -> Result<AgentLocalUsageSummary, StorageError> {
+    let iid = instance_id.trim();
     let day_cutoff = now_ms.saturating_sub(ROLLING_DAY_MS);
     let week_cutoff = now_ms.saturating_sub(ROLLING_WEEK_MS);
-
-    let mut stmt = conn.prepare(
-        "SELECT model_id, input_tokens, output_tokens, cached_input_tokens, cost_usd, created_at_ms
-         FROM run_usage
-         WHERE instance_id = ?1",
-    )?;
 
     let mut summary = AgentLocalUsageSummary::default();
     let mut today_cost_sum = 0.0_f64;
@@ -507,27 +502,20 @@ pub(crate) fn summarize_instance_usage_conn(
 
     // model_id -> (total_tokens, turns, cost_sum, has_cost)
     let mut by_model_map: HashMap<String, (u64, u64, f64, bool)> = HashMap::new();
+    // Dedup index from `run_usage`: total_tokens -> Vec<(norm_model, ts, consumed)>
+    let mut run_dedup: HashMap<u64, Vec<(String, i64, bool)>> = HashMap::new();
 
-    let rows = stmt.query_map(params![instance_id.trim()], |row| {
-        let model_id: Option<String> = row.get(0)?;
-        let input_tokens: i64 = row.get(1)?;
-        let output_tokens: i64 = row.get(2)?;
-        let cached_tokens: i64 = row.get(3)?;
-        let cost_usd: Option<f64> = row.get(4)?;
-        let created_at_ms: i64 = row.get(5)?;
-        Ok((
-            model_id,
-            u64::try_from(input_tokens.max(0)).unwrap_or(0),
-            u64::try_from(output_tokens.max(0)).unwrap_or(0),
-            u64::try_from(cached_tokens.max(0)).unwrap_or(0),
-            cost_usd.filter(|c| c.is_finite() && *c >= 0.0),
-            created_at_ms,
-        ))
-    })?;
-
-    for row in rows {
-        let (model_id, input, output, cached, cost, created_at_ms) = row?;
-        let row_tokens = input.saturating_add(output).saturating_add(cached);
+    let mut accumulate = |model_id: Option<&str>,
+                          input: u64,
+                          output: u64,
+                          cached: u64,
+                          cache_create: u64,
+                          cost: Option<f64>,
+                          created_at_ms: i64| {
+        let row_tokens = input
+            .saturating_add(output)
+            .saturating_add(cached)
+            .saturating_add(cache_create);
 
         summary.total_tokens = summary.total_tokens.saturating_add(row_tokens);
         if let Some(c) = cost {
@@ -547,7 +535,10 @@ pub(crate) fn summarize_instance_usage_conn(
         if created_at_ms >= day_cutoff {
             summary.today_input_tokens = summary.today_input_tokens.saturating_add(input);
             summary.today_output_tokens = summary.today_output_tokens.saturating_add(output);
-            summary.today_cached_tokens = summary.today_cached_tokens.saturating_add(cached);
+            summary.today_cached_tokens = summary
+                .today_cached_tokens
+                .saturating_add(cached)
+                .saturating_add(cache_create);
             summary.today_tokens = summary.today_tokens.saturating_add(row_tokens);
             summary.today_turns = summary.today_turns.saturating_add(1);
             if let Some(c) = cost {
@@ -556,7 +547,7 @@ pub(crate) fn summarize_instance_usage_conn(
             }
         }
 
-        if let Some(model) = model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(model) = model_id.map(str::trim).filter(|s| !s.is_empty()) {
             let entry = by_model_map
                 .entry(model.to_owned())
                 .or_insert((0, 0, 0.0, false));
@@ -565,6 +556,123 @@ pub(crate) fn summarize_instance_usage_conn(
             if let Some(c) = cost {
                 entry.2 += c;
                 entry.3 = true;
+            }
+        }
+    };
+
+    // 1. Pigcode-native `run_usage` rows for this instance.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT model_id, input_tokens, output_tokens, cached_input_tokens,
+                    cache_creation_tokens, cost_usd, created_at_ms
+             FROM run_usage
+             WHERE instance_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![iid], |row| {
+            let model_id: Option<String> = row.get(0)?;
+            let input_tokens: i64 = row.get(1)?;
+            let output_tokens: i64 = row.get(2)?;
+            let cached_tokens: i64 = row.get(3)?;
+            let cache_creation: i64 = row.get(4)?;
+            let cost_usd: Option<f64> = row.get(5)?;
+            let created_at_ms: i64 = row.get(6)?;
+            Ok((
+                model_id,
+                u64::try_from(input_tokens.max(0)).unwrap_or(0),
+                u64::try_from(output_tokens.max(0)).unwrap_or(0),
+                u64::try_from(cached_tokens.max(0)).unwrap_or(0),
+                u64::try_from(cache_creation.max(0)).unwrap_or(0),
+                cost_usd.filter(|c| c.is_finite() && *c >= 0.0),
+                created_at_ms,
+            ))
+        })?;
+        for row in rows {
+            let (model_id, input, output, cached, cache_create, cost, created_at_ms) = row?;
+            let total = input
+                .saturating_add(output)
+                .saturating_add(cached)
+                .saturating_add(cache_create);
+            let norm = model_id
+                .as_deref()
+                .map(normalize_model_for_dedup)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_owned());
+            run_dedup
+                .entry(total)
+                .or_default()
+                .push((norm, created_at_ms, false));
+            accumulate(
+                model_id.as_deref(),
+                input,
+                output,
+                cached,
+                cache_create,
+                cost,
+                created_at_ms,
+            );
+        }
+    }
+
+    // 2. Synced `external_usage_records` for this instance (deduplicated against `run_usage`).
+    {
+        let mut stmt = conn.prepare(
+            "SELECT model_id, input_tokens, output_tokens, cached_input_tokens,
+                    cache_creation_tokens, cost_usd, created_at_ms
+             FROM external_usage_records
+             WHERE instance_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![iid], |row| {
+            let model_id: String = row.get(0)?;
+            let input_tokens: i64 = row.get(1)?;
+            let output_tokens: i64 = row.get(2)?;
+            let cached_tokens: i64 = row.get(3)?;
+            let cache_creation: i64 = row.get(4)?;
+            let cost_usd: Option<f64> = row.get(5)?;
+            let created_at_ms: i64 = row.get(6)?;
+            Ok((
+                model_id,
+                u64::try_from(input_tokens.max(0)).unwrap_or(0),
+                u64::try_from(output_tokens.max(0)).unwrap_or(0),
+                u64::try_from(cached_tokens.max(0)).unwrap_or(0),
+                u64::try_from(cache_creation.max(0)).unwrap_or(0),
+                cost_usd.filter(|c| c.is_finite() && *c >= 0.0),
+                created_at_ms,
+            ))
+        })?;
+        for row in rows {
+            let (model_id, input, output, cached, cache_create, cost, created_at_ms) = row?;
+            let total = input
+                .saturating_add(output)
+                .saturating_add(cached)
+                .saturating_add(cache_create);
+            let norm = normalize_model_for_dedup(&model_id);
+            let mut is_dup = false;
+            if let Some(candidates) = run_dedup.get_mut(&total) {
+                for (run_model, run_ts, consumed) in candidates.iter_mut() {
+                    if *consumed {
+                        continue;
+                    }
+                    let model_ok = *run_model == "unknown"
+                        || norm == "unknown"
+                        || norm.is_empty()
+                        || *run_model == norm;
+                    if model_ok && (*run_ts - created_at_ms).abs() <= 120_000 {
+                        *consumed = true;
+                        is_dup = true;
+                        break;
+                    }
+                }
+            }
+            if !is_dup {
+                accumulate(
+                    Some(model_id.as_str()),
+                    input,
+                    output,
+                    cached,
+                    cache_create,
+                    cost,
+                    created_at_ms,
+                );
             }
         }
     }

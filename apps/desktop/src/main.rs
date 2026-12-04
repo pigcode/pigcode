@@ -2417,6 +2417,22 @@ fn scene_usage_quotas_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
 }
 
+fn scene_usage_quotas_antigravity_light(s: &mut DesktopState) {
+    scene_usage_quotas_light(s);
+    s.select_quota_instance("antigravity".to_owned());
+    s.select_quota_window("gemini-5h".to_owned());
+}
+
+fn scene_usage_quotas_antigravity_dark(s: &mut DesktopState) {
+    scene_usage_quotas_antigravity_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
+fn scene_usage_quotas_unavailable_light(s: &mut DesktopState) {
+    scene_usage_quotas_light(s);
+    s.select_quota_instance("claude-glm".to_owned());
+}
+
 fn scene_usage_date_picker_light(s: &mut DesktopState) {
     scene_usage_limits_detail_light(s);
     s.toggle_usage_date_picker();
@@ -3084,6 +3100,18 @@ fn main() {
         ("usage-detail-drawer-dark", scene_usage_detail_drawer_dark),
         ("usage-quotas-light", scene_usage_quotas_light),
         ("usage-quotas-dark", scene_usage_quotas_dark),
+        (
+            "usage-quotas-antigravity-light",
+            scene_usage_quotas_antigravity_light,
+        ),
+        (
+            "usage-quotas-antigravity-dark",
+            scene_usage_quotas_antigravity_dark,
+        ),
+        (
+            "usage-quotas-unavailable-light",
+            scene_usage_quotas_unavailable_light,
+        ),
         ("usage-date-picker-light", scene_usage_date_picker_light),
         ("usage-ring-menu-light", scene_usage_ring_menu_light),
         (
@@ -14456,7 +14484,7 @@ new file mode 100644
 
         // Verify `账号额度` precedes `用量分析` in the top segmented switcher.
         let (qtx, _) = rt.find("usage-top-tab-quotas").expect("quotas top tab");
-        let (atx, aty) = rt
+        let (atx, _) = rt
             .find("usage-top-tab-analytics")
             .expect("analytics top tab");
         assert!(
@@ -14464,10 +14492,42 @@ new file mode 100644
             "Quotas tab ({qtx}) must sit before Analytics tab ({atx})"
         );
         assert!(rt.find("usage-remaining-quota-section").is_some());
-        assert!(rt.find("usage-win-antigravity-gemini-5h").is_some());
+        assert!(rt.find("usage-quota-account-rail").is_some());
+        assert!(rt.find("usage-quota-cockpit").is_some());
+        assert!(rt.find("usage-quota-gauge-claude").is_some());
+
+        // Switch to Antigravity in the left account rail -> grouped model pools appear and
+        // clicking a window focuses it inside the radial gauge.
+        let (agx, agy) = rt
+            .find("usage-quota-account-antigravity")
+            .expect("antigravity account rail item");
+        rt.pointer_down(agx, agy);
+        rt.pointer_up(agx, agy);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.usage.selected_quota_instance_id.as_deref(),
+            Some("antigravity")
+        );
+        let (gwx, gwy) = rt
+            .find("usage-win-antigravity-gemini-5h")
+            .expect("antigravity gemini 5h window");
+        rt.pointer_down(gwx, gwy);
+        rt.pointer_up(gwx, gwy);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.usage.selected_quota_window_id.as_deref(),
+            Some("gemini-5h")
+        );
+
+        // Switch to OpenCode in the left account rail -> pin to bottom-rail ring and verify.
+        let (ocx, ocy) = rt
+            .find("usage-quota-account-opencode")
+            .expect("opencode account rail item");
+        rt.pointer_down(ocx, ocy);
+        rt.pointer_up(ocx, ocy);
+        rt.frame(0.05);
         assert!(rt.find("usage-win-opencode-go_rolling").is_some());
 
-        // Pin OpenCode to the bottom-rail ring via pin button and verify ring resolves to OpenCode.
         let (px, py) = rt
             .find("usage-pin-ring-opencode")
             .expect("pin opencode to ring");
@@ -14480,11 +14540,22 @@ new file mode 100644
         assert_eq!(ring.instance_id.as_deref(), Some("opencode"));
         assert!(ring.remaining_pct.is_some());
 
-        // Switch to「用量分析」tab and verify pure-icon filter bar, structured Hero, smooth area chart & detail drawer.
-        rt.pointer_down(atx, aty);
-        rt.pointer_up(atx, aty);
-        rt.frame(0.10);
+        // Drill down into「用量分析」pre-filtered to OpenCode, then switch back to All brands.
+        let (dx, dy) = rt
+            .find("usage-quota-open-analytics")
+            .expect("open instance analytics shortcut");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.05);
         assert_eq!(rt.state.usage.top_tab, crate::state::UsageTopTab::Analytics);
+        assert_eq!(
+            rt.state.usage.instance_filter.as_deref(),
+            Some("opencode")
+        );
+        let (allx, ally) = rt.find("usage-brand-all").expect("all brands icon filter");
+        rt.pointer_down(allx, ally);
+        rt.pointer_up(allx, ally);
+        rt.frame(0.10);
         assert!(rt.find("usage-filter-bar").is_some());
         assert!(rt.find("usage-brand-filter").is_some());
         assert!(rt.find("usage-brand-all").is_some());

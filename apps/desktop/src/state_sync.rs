@@ -7338,7 +7338,7 @@ impl DesktopState {
         }
     }
 
-    /// Switches between top-level「用量分析」and「账号额度」tabs.
+    /// Switches between top-level「账号额度」and「用量分析」tabs.
     pub fn set_usage_top_tab(&mut self, tab: UsageTopTab) {
         if self.usage.top_tab == tab {
             return;
@@ -7355,6 +7355,63 @@ impl DesktopState {
                 force_refresh: false,
             });
         }
+    }
+
+    /// Selects an Agent instance inside the「账号额度」Master-Detail cockpit.
+    pub fn select_quota_instance(&mut self, instance_id: String) {
+        if self.usage.selected_quota_instance_id.as_deref() == Some(instance_id.as_str()) {
+            return;
+        }
+        self.usage.selected_quota_instance_id = Some(instance_id);
+        self.usage.selected_quota_window_id = None;
+    }
+
+    /// Focuses a specific quota window in the「账号额度」radial gauge.
+    pub fn select_quota_window(&mut self, window_id: String) {
+        self.usage.selected_quota_window_id = Some(window_id);
+    }
+
+    /// Resolves cached local token/model telemetry for an instance on the active Usage host.
+    #[must_use]
+    pub fn usage_instance_local_usage(
+        &self,
+        instance_id: &str,
+    ) -> Option<&pigcode_protocol::AgentLocalUsageSummary> {
+        let host_id = self.usage_host_id();
+        self.settings
+            .agent_local_usage_cache
+            .get(&(host_id.0, instance_id.to_owned()))
+            .or_else(|| {
+                self.settings
+                    .agents
+                    .iter()
+                    .find(|a| a.id == instance_id)
+                    .and_then(|a| a.local_usage.as_ref())
+            })
+    }
+
+    /// Drills down from the「账号额度」cockpit into「用量分析」pre-filtered to an instance
+    /// (and optionally a specific model).
+    pub fn open_usage_analytics_for_instance(
+        &mut self,
+        instance_id: String,
+        model_id: Option<String>,
+    ) {
+        let provider_kind = self
+            .usage_host_agents()
+            .into_iter()
+            .find(|a| a.id == instance_id)
+            .map(|a| Self::provider_kind_for_agent(&a).to_owned());
+        self.usage.top_tab = UsageTopTab::Analytics;
+        self.usage.open_dropdown = None;
+        self.usage.hovered_bucket = None;
+        self.usage.provider_filter = provider_kind;
+        self.usage.instance_filter = Some(instance_id);
+        self.usage.model_filter = model_id;
+        self.usage.detail_tab = crate::state::UsageDetailTab::RecentLogs;
+        self.usage.selected_log_id = None;
+        self.usage.page = 0;
+        self.request_usage_summary(false);
     }
 
     /// Forces an immediate sync of local usage indexes + fresh remote subscription quota checks.

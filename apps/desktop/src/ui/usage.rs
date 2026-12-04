@@ -15,8 +15,9 @@
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use pigcode_protocol::methods::UsageSummaryResult;
 use pigcode_protocol::{
-    AgentInstanceOption, AgentUsageUnavailableReason, AgentUsageWindow, UsageInstanceBreakdown,
-    UsageLogEntry, UsageLogSortBy, UsageModelBreakdown, UsageRange,
+    AgentInstanceOption, AgentModelUsageSummary, AgentUsageUnavailableReason, AgentUsageWindow,
+    AgentUsageWindowKind, UsageInstanceBreakdown, UsageLogEntry, UsageLogSortBy,
+    UsageModelBreakdown, UsageRange,
 };
 use rune::{
     Color, El, LineCap, ScrollSpec, Shape, TextStyle, Tx, canvas_with, col, el, hairline, icon,
@@ -26,11 +27,11 @@ use rune_kit::{Placement, Switch, TextInput, popover, scrim};
 
 use crate::host_bridge::format_relative_timestamp;
 use crate::state::{
-    DesktopState, UsageAggSortBy, UsageChartMetric, UsageDateField, UsageDetailTab,
-    UsageDropdownKind, UsageTopTab,
+    DesktopState, SettingsSection, UsageAggSortBy, UsageChartMetric, UsageDateField,
+    UsageDetailTab, UsageDropdownKind, UsageTopTab,
 };
 use crate::ui::icons;
-use crate::ui::settings::{instant_interactive, quiet_badge, settings_group_header};
+use crate::ui::settings::{instant_interactive, quiet_badge};
 use crate::ui::settings_agents::{
     format_compact_tokens, format_cost_usd, format_remaining_percent, format_reset_countdown,
 };
@@ -3693,272 +3694,1410 @@ fn build_token_composition_bar(
 }
 
 // ============================================================================
-// 7. Dedicated「账号额度」Tab (T3 Remaining Quotas + Pin-to-Ring)
+// 7. Dedicated「账号额度」Tab — Master-Detail Quota Cockpit + Radial Gauge
 // ============================================================================
+
+/// Picks the tightest (lowest remaining %) quota window for an instance.
+fn tightest_quota_window(inst: &AgentInstanceOption) -> Option<&AgentUsageWindow> {
+    inst.usage_limits.as_ref()?.windows.iter().min_by(|a, b| {
+        let ra = (100.0 - a.used_percent).clamp(0.0, 100.0);
+        let rb = (100.0 - b.used_percent).clamp(0.0, 100.0);
+        ra.total_cmp(&rb)
+    })
+}
+
+/// Resolves which Agent instance is focused in the「账号额度」Master-Detail cockpit.
+fn resolve_selected_quota_instance<'a>(
+    state: &DesktopState,
+    agents: &'a [AgentInstanceOption],
+) -> Option<&'a AgentInstanceOption> {
+    if let Some(sel_id) = state.usage.selected_quota_instance_id.as_deref()
+        && let Some(found) = agents.iter().find(|a| a.id == sel_id)
+    {
+        return Some(found);
+    }
+    if let Some(pin_id) = state.usage_ring_instance_id.as_deref()
+        && let Some(found) = agents.iter().find(|a| a.id == pin_id)
+    {
+        return Some(found);
+    }
+    agents
+        .iter()
+        .find(|a| a.usage_limits.as_ref().is_some_and(|u| !u.windows.is_empty()))
+        .or_else(|| agents.first())
+}
+
+/// Resolves which quota window is focused in the radial gauge for the active instance.
+fn resolve_selected_quota_window<'a>(
+    state: &DesktopState,
+    windows: &'a [AgentUsageWindow],
+) -> Option<&'a AgentUsageWindow> {
+    if let Some(wid) = state.usage.selected_quota_window_id.as_deref()
+        && let Some(found) = windows.iter().find(|w| w.id == wid)
+    {
+        return Some(found);
+    }
+    // Prefer the tightest active window so critical/low limits surface immediately.
+    windows
+        .iter()
+        .min_by(|a, b| {
+            let ra = (100.0 - a.used_percent).clamp(0.0, 100.0);
+            let rb = (100.0 - b.used_percent).clamp(0.0, 100.0);
+            ra.total_cmp(&rb)
+        })
+        .or_else(|| windows.first())
+}
+
+/// Splits a window label like `"Gemini 模型 · 5 小时"` into `(Some("Gemini 模型"), "5 小时")`.
+fn split_quota_pool_label(label: &str) -> (Option<&str>, &str) {
+    if let Some((pool, suffix)) = label.split_once(" · ") {
+        let p = pool.trim();
+        let s = suffix.trim();
+        if !p.is_empty() && !s.is_empty() {
+            return (Some(p), s);
+        }
+    }
+    (None, label.trim())
+}
+
+/// Short chip label for the radial gauge's compact window switcher (`5H` / `周` / `月`).
+fn short_window_chip_label(win: &AgentUsageWindow) -> String {
+    let (_, suffix) = split_quota_pool_label(&win.label);
+    if suffix.contains("5 小时")
+        || suffix.contains("5h")
+        || suffix.contains("5H")
+        || win.window_duration_mins == Some(300)
+        || win.kind == AgentUsageWindowKind::Session
+    {
+        return "5H".to_owned();
+    }
+    if suffix.contains("每周") || suffix.contains("周") || win.kind == AgentUsageWindowKind::Weekly {
+        return "周".to_owned();
+    }
+    if suffix.contains("每月") || suffix.contains("月") || win.kind == AgentUsageWindowKind::Monthly {
+        return "月".to_owned();
+    }
+    suffix.chars().take(4).collect()
+}
+
+struct QuotaWindowPool<'a> {
+    pool_name: Option<&'a str>,
+    windows: Vec<(&'a AgentUsageWindow, &'a str)>,
+}
+
+/// Groups windows by shared `"<Pool> · <Window>"` prefix when 2+ pools exist;
+/// otherwise returns a single flat unnamed pool.
+fn group_quota_windows(windows: &[AgentUsageWindow]) -> Vec<QuotaWindowPool<'_>> {
+    let mut groups: Vec<QuotaWindowPool<'_>> = Vec::new();
+    for win in windows {
+        let (pool_opt, short_lbl) = split_quota_pool_label(&win.label);
+        if let Some(existing) = groups.iter_mut().find(|g| g.pool_name == pool_opt) {
+            existing.windows.push((win, short_lbl));
+        } else {
+            groups.push(QuotaWindowPool {
+                pool_name: pool_opt,
+                windows: vec![(win, short_lbl)],
+            });
+        }
+    }
+    let named_count = groups.iter().filter(|g| g.pool_name.is_some()).count();
+    if named_count < 2 {
+        return vec![QuotaWindowPool {
+            pool_name: None,
+            windows: windows.iter().map(|w| (w, w.label.as_str())).collect(),
+        }];
+    }
+    groups
+}
+
+/// Compact subtitle for an account row in the left rail (Plan badge or short auth status).
+fn quota_account_rail_subtitle(inst: &AgentInstanceOption) -> String {
+    if let Some(plan) = inst
+        .usage_limits
+        .as_ref()
+        .and_then(|u| u.plan.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return plan.to_owned();
+    }
+    inst.auth_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("已配置")
+        .to_owned()
+}
+
+/// Evaluates linear pacing delta (`remaining_frac - time_left_frac`) into a subtle status hint.
+fn pacing_status_hint(remaining_pct: f64, pacing: Option<f32>, t: &PigcodeTheme) -> Option<(&'static str, Color)> {
+    let p = pacing? as f64;
+    let rem_frac = (remaining_pct / 100.0).clamp(0.0, 1.0);
+    let delta = rem_frac - p;
+    if delta < -0.15 {
+        Some(("消耗偏快", t.warning))
+    } else if delta > 0.12 {
+        Some(("额度充裕", t.text_muted))
+    } else {
+        None
+    }
+}
 
 fn build_quotas_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
     let agents = state.usage_host_agents();
     let now_ms = crate::state::now_unix_ms();
 
-    let status_caption = if state.settings.agent_usage_checking {
-        "正在刷新远程额度…".to_owned()
+    let wrap = col()
+        .key("usage-remaining-quota-section")
+        .w_full()
+        .min_w(0.0)
+        .gap(16.0);
+
+    if agents.is_empty() {
+        return wrap.child(build_table_empty("当前主机暂无已启用的 Agent 实例", t));
+    }
+
+    let selected = resolve_selected_quota_instance(state, &agents).expect("non-empty agents");
+    let rail = build_quota_account_rail(state, &agents, &selected.id, t);
+    let cockpit = build_quota_account_cockpit(state, selected, now_ms, t);
+
+    wrap.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(20.0)
+            .child(rail)
+            .child(cockpit),
+    )
+}
+
+/// Left Master rail (`w = 248px`): lists all enabled Agent instances with tightest remaining %
+/// and a quiet 3.5px mini progress bar for instant fleet-wide scanning.
+fn build_quota_account_rail(
+    state: &DesktopState,
+    agents: &[AgentInstanceOption],
+    selected_id: &str,
+    t: &PigcodeTheme,
+) -> El {
+    let inner_surface = if t.dark { t.elevated_bg } else { t.content_bg };
+    let track_color = t.text_muted.alpha(if t.dark { 0.22 } else { 0.14 });
+
+    let latest_caption = if state.settings.agent_usage_checking {
+        "正在刷新…".to_owned()
     } else if let Some(latest_ms) = agents
         .iter()
         .filter_map(|a| a.usage_limits.as_ref().map(|u| u.checked_at_ms))
         .filter(|&ms| ms > 0)
         .max()
     {
-        format!("最近检查：{}", format_relative_ms(latest_ms))
+        format!("更新于 {}", format_relative_ms(latest_ms))
     } else {
-        "点击右上角「刷新」拉取实时额度".to_owned()
+        format!("{} 个实例", agents.len())
     };
 
-    let mut section = col()
-        .key("usage-remaining-quota-section")
-        .w_full()
-        .min_w(0.0)
-        .gap(0.0)
-        .child(settings_group_header(
-            "账号剩余额度",
-            Some(text(status_caption).font(t.ty_small).color(t.text_muted)),
-            t,
-        ));
-
-    if agents.is_empty() {
-        return section.child(build_table_empty("当前主机暂无已启用的 Agent 实例", t));
-    }
-
-    for (idx, inst) in agents.iter().enumerate() {
-        let pinned = state.usage_ring_instance_id.as_deref() == Some(inst.id.as_str());
-        let iid_for_pin = inst.id.clone();
-
-        let mut pin_btn = instant_interactive(
-            row()
-                .key(format!("usage-pin-ring-{}", inst.id))
-                .h(26.0)
-                .px(9.0)
-                .radius(13.0)
-                .gap(5.0)
-                .center_y()
-                .fill(if pinned { t.selected } else { t.content_bg })
-                .border(0.5, t.control_border)
-                .cursor(t.interactive_cursor())
-                .on_press(move |s: &mut DesktopState| {
-                    let next = if s.usage_ring_instance_id.as_deref() == Some(iid_for_pin.as_str())
-                    {
-                        None
-                    } else {
-                        Some(iid_for_pin.clone())
-                    };
-                    s.set_usage_ring_instance(next);
-                }),
-        );
-        if !pinned {
-            pin_btn = pin_btn.hover(t.hover).press(t.selected);
-        }
-        pin_btn = pin_btn
-            .child(icon(&icons::PIN, 11.5).color(if pinned {
-                t.text_primary
-            } else {
-                t.text_muted
-            }))
-            .child(
-                text(if pinned { "圆环已固定" } else { "固定到圆环" })
-                    .font(t.ty_small)
-                    .color(if pinned {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    }),
-            );
-
-        let plan_label = inst
-            .usage_limits
-            .as_ref()
-            .and_then(|u| u.plan.as_deref())
-            .filter(|s| !s.trim().is_empty());
-
-        let mut name_row = row()
-            .gap(8.0)
-            .center_y()
-            .child(icons::agent_brand_icon(
-                &inst.agent_id,
-                Some(&inst.id),
-                &inst.display_name,
-                16.0,
-                t,
-            ))
-            .child(
-                text(inst.display_name.clone())
-                    .font(t.ty_ui_medium)
-                    .color(t.text_primary)
-                    .truncate(),
-            );
-        if let Some(plan) = plan_label {
-            name_row = name_row.child(quiet_badge(plan, t.text_secondary, t));
-        }
-
-        let auth_caption = inst
-            .auth_summary
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("已配置");
-
-        let left_meta = col()
-            .w(248.0)
-            .gap(8.0)
-            .child(name_row)
-            .child(text(auth_caption).font(t.ty_small).color(t.text_muted).truncate())
-            .child(row().child(pin_btn));
-
-        let right_windows = build_instance_quota_windows(inst, now_ms, t);
-
-        section = section.child(
+    let mut rail = col()
+        .key("usage-quota-account-rail")
+        .w(248.0)
+        .min_w(220.0)
+        .gap(6.0)
+        .child(
             row()
                 .w_full()
-                .min_w(0.0)
-                .py(16.0)
-                .gap(24.0)
-                .child(left_meta)
-                .child(right_windows),
+                .px(4.0)
+                .pb(2.0)
+                .center_y()
+                .child(
+                    text("Agent 账号")
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .grow(1.0),
+                )
+                .child(text(latest_caption).font(t.ty_small).color(t.text_muted)),
         );
-        if idx + 1 < agents.len() {
-            section = section.child(hairline(t.hairline));
-        }
-    }
 
-    // Quiet bottom footer link back to Analytics
-    section = section.child(hairline(t.hairline)).child(
-        row()
+    for inst in agents {
+        let is_selected = inst.id == selected_id;
+        let is_pinned = state.usage_ring_instance_id.as_deref() == Some(inst.id.as_str());
+        let tightest = tightest_quota_window(inst);
+        let iid = inst.id.clone();
+
+        let (pct_label, pct_color, bar_opt) = if let Some(win) = tightest {
+            let rem = (100.0 - win.used_percent).clamp(0.0, 100.0);
+            let bar_col = remaining_quota_color(rem, t);
+            let txt_col = if rem <= 10.0 {
+                t.danger
+            } else if rem <= 25.0 {
+                t.warning
+            } else if is_selected {
+                t.text_primary
+            } else {
+                t.text_secondary
+            };
+            (
+                format_remaining_percent(win.used_percent),
+                txt_col,
+                Some((rem as f32, bar_col)),
+            )
+        } else {
+            ("—".to_owned(), t.text_muted, None)
+        };
+
+        let mut right_meta = row().gap(4.0).center_y();
+        if is_pinned {
+            right_meta = right_meta.child(icon(&icons::PIN, 10.5).color(t.text_muted));
+        }
+        right_meta = right_meta.child(text(pct_label).font(t.ty_cv_mono_sm).color(pct_color));
+
+        let icon_tile_bg = if is_selected { inner_surface } else { t.field_bg };
+        let top_line = row()
             .w_full()
-            .py(14.0)
-            .gap(8.0)
+            .min_w(0.0)
+            .gap(10.0)
             .center_y()
             .child(
-                text("需要排查单次请求速率、首字延迟或费用明细？")
-                    .font(t.ty_small)
-                    .color(t.text_muted),
+                el().size(28.0, 28.0)
+                    .radius(7.0)
+                    .center()
+                    .fill(icon_tile_bg)
+                    .border(0.5, t.hairline)
+                    .child(icons::agent_brand_icon(
+                        &inst.agent_id,
+                        Some(&inst.id),
+                        &inst.display_name,
+                        15.0,
+                        t,
+                    )),
             )
             .child(
-                instant_interactive(
-                    el().key("usage-go-analytics-link")
-                        .h(26.0)
-                        .px(8.0)
-                        .radius(6.0)
-                        .center()
-                        .hover(t.hover)
-                        .press(t.selected)
-                        .cursor(t.interactive_cursor())
-                        .on_press(|s: &mut DesktopState| {
-                            s.set_usage_top_tab(UsageTopTab::Analytics);
-                        }),
-                )
-                .child(text("前往用量分析 →").font(t.ty_small).color(t.text_primary)),
-            ),
-    );
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(inst.display_name.clone())
+                            .font(t.ty_caption)
+                            .color(if is_selected {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            })
+                            .truncate(),
+                    )
+                    .child(
+                        text(quota_account_rail_subtitle(inst))
+                            .font(t.ty_small)
+                            .color(t.text_muted)
+                            .truncate(),
+                    ),
+            )
+            .child(right_meta);
 
-    section
+        let mut card = instant_interactive(
+            col()
+                .key(format!("usage-quota-account-{}", inst.id))
+                .role("tab")
+                .label(inst.display_name.clone())
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(9.0)
+                .gap(8.0)
+                .radius(10.0)
+                .fill(if is_selected {
+                    if t.dark { t.elevated_bg } else { t.field_bg }
+                } else {
+                    Color::TRANSPARENT
+                })
+                .cursor(t.interactive_cursor())
+                .on_press(move |s: &mut DesktopState| s.select_quota_instance(iid.clone())),
+        );
+        if is_selected {
+            card = card.border(0.5, t.control_border);
+        } else {
+            card = card.hover(t.hover).press(t.selected);
+        }
+        card = card.child(top_line);
+        if let Some((rem_f32, bar_col)) = bar_opt {
+            card = card.child(build_remaining_quota_bar(
+                rem_f32,
+                None,
+                bar_col,
+                track_color,
+                Color::TRANSPARENT,
+                3.5,
+            ));
+        }
+
+        rail = rail.child(card);
+    }
+
+    rail
 }
 
-fn build_instance_quota_windows(
+/// Right Detail Cockpit for the selected Agent instance:
+/// 1. Account header card (brand anchor, plan/auth, 7D stat, pin-to-ring, analytics drilldown)
+/// 2. Dual-column quota core (32-tick vector radial gauge + grouped model quota pools)
+/// 3. Bottom local consumption & model ranking card (clickable model drilldown)
+fn build_quota_account_cockpit(
+    state: &DesktopState,
     inst: &AgentInstanceOption,
     now_ms: i64,
     t: &PigcodeTheme,
 ) -> El {
-    let mut wrap = col().grow(1.0).shrink().min_w(0.0).gap(12.0);
-    let Some(limits) = inst.usage_limits.as_ref() else {
-        return wrap.child(
-            text("尚未拉取该账号的远程额度窗口")
-                .font(t.ty_caption)
-                .color(t.text_muted),
-        );
+    let header_card = build_quota_account_header_card(state, inst, t);
+    let windows = inst
+        .usage_limits
+        .as_ref()
+        .map(|u| u.windows.as_slice())
+        .unwrap_or(&[]);
+
+    let middle_section = if windows.is_empty() {
+        build_quota_unavailable_card(inst, t)
+    } else {
+        let focused = resolve_selected_quota_window(state, windows).expect("non-empty windows");
+        let pools = group_quota_windows(windows);
+        let gauge_card = build_quota_gauge_card(inst, focused, &pools, now_ms, t);
+        let pools_card = build_quota_pools_card(inst, focused, &pools, now_ms, t);
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(16.0)
+            .child(gauge_card)
+            .child(pools_card)
     };
-    if limits.windows.is_empty() {
-        let reason_msg = limits
-            .message
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(match limits.unavailable_reason {
-                Some(AgentUsageUnavailableReason::Unauthenticated) => {
-                    "未登录订阅账号，暂无法获取额度"
-                }
-                Some(AgentUsageUnavailableReason::Unsupported) => {
-                    "此 Agent 暂不提供远程订阅配额窗口"
-                }
-                Some(AgentUsageUnavailableReason::ProbeFailed) => {
-                    "远程额度查询失败，请稍后刷新重试"
-                }
-                None => "暂无可用额度窗口",
-            });
-        return wrap.child(text(reason_msg).font(t.ty_caption).color(t.text_muted));
+
+    let local_card = build_quota_local_usage_card(state, inst, t);
+
+    col()
+        .key("usage-quota-cockpit")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(16.0)
+        .child(header_card)
+        .child(middle_section)
+        .child(local_card)
+}
+
+fn build_quota_account_header_card(
+    state: &DesktopState,
+    inst: &AgentInstanceOption,
+    t: &PigcodeTheme,
+) -> El {
+    let inner_surface = if t.dark { t.elevated_bg } else { t.content_bg };
+    let pinned = state.usage_ring_instance_id.as_deref() == Some(inst.id.as_str());
+    let iid_pin = inst.id.clone();
+    let iid_analytics = inst.id.clone();
+
+    let plan_label = inst
+        .usage_limits
+        .as_ref()
+        .and_then(|u| u.plan.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let auth_caption = inst
+        .auth_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("已配置");
+
+    let checked_str = inst
+        .usage_limits
+        .as_ref()
+        .map(|u| u.checked_at_ms)
+        .filter(|&ms| ms > 0)
+        .map(|ms| format!(" · 最近检查：{}", format_relative_ms(ms)))
+        .unwrap_or_default();
+
+    let mut title_row = row().gap(8.0).center_y().child(
+        text(inst.display_name.clone())
+            .font(TextStyle::new(17.0, 600.0))
+            .color(t.text_primary)
+            .truncate(),
+    );
+    if let Some(plan) = plan_label {
+        title_row = title_row.child(quiet_badge(plan, t.text_secondary, t));
     }
 
-    let track_color = t.text_muted.alpha(if t.dark { 0.22 } else { 0.14 });
-    let tick_color = t.text_primary.alpha(if t.dark { 0.60 } else { 0.45 });
+    let left_identity = row()
+        .gap(12.0)
+        .center_y()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(
+            el().size(40.0, 40.0)
+                .radius(10.0)
+                .center()
+                .fill(inner_surface)
+                .border(0.5, t.control_border)
+                .child(icons::agent_brand_icon(
+                    &inst.agent_id,
+                    Some(&inst.id),
+                    &inst.display_name,
+                    20.0,
+                    t,
+                )),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(title_row)
+                .child(
+                    text(format!("{auth_caption}{checked_str}"))
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .truncate(),
+                ),
+        );
 
-    for win in &limits.windows {
-        let remaining = (100.0 - win.used_percent).clamp(0.0, 100.0);
-        let bar_color = remaining_quota_color(remaining, t);
-        let pct_color = if remaining <= 10.0 {
-            t.danger
-        } else if remaining <= 25.0 {
-            t.warning
-        } else {
-            t.text_primary
-        };
-        let pacing = compute_pacing_fraction(win, now_ms);
-        let rem_str = format_remaining_percent(win.used_percent);
-        let countdown = win
-            .resets_at_ms
-            .and_then(|ms| format_reset_countdown(ms, now_ms));
-
-        let mut meta_right = row()
-            .gap(8.0)
+    let mut pin_btn = instant_interactive(
+        row()
+            .key(format!("usage-pin-ring-{}", inst.id))
+            .role("button")
+            .label(if pinned { "取消固定圆环" } else { "固定到圆环" })
+            .h(30.0)
+            .px(10.0)
+            .radius(8.0)
+            .gap(5.0)
             .center_y()
+            .fill(if pinned { t.selected } else { inner_surface })
+            .border(0.5, t.control_border)
+            .cursor(t.interactive_cursor())
+            .on_press(move |s: &mut DesktopState| {
+                let next = if s.usage_ring_instance_id.as_deref() == Some(iid_pin.as_str()) {
+                    None
+                } else {
+                    Some(iid_pin.clone())
+                };
+                s.set_usage_ring_instance(next);
+            }),
+    );
+    if !pinned {
+        pin_btn = pin_btn.hover(t.hover).press(t.selected);
+    }
+    pin_btn = pin_btn
+        .child(icon(&icons::PIN, 12.0).color(if pinned {
+            t.text_primary
+        } else {
+            t.text_muted
+        }))
+        .child(
+            text(if pinned { "圆环已固定" } else { "固定到圆环" })
+                .font(t.ty_small)
+                .color(if pinned {
+                    t.text_primary
+                } else {
+                    t.text_secondary
+                }),
+        );
+
+    let analytics_btn = instant_interactive(
+        row()
+            .key("usage-quota-open-analytics")
+            .role("button")
+            .label("前往该实例用量分析")
+            .h(30.0)
+            .px(10.0)
+            .radius(8.0)
+            .gap(4.0)
+            .center_y()
+            .fill(inner_surface)
+            .border(0.5, t.control_border)
+            .hover(t.hover)
+            .press(t.selected)
+            .cursor(t.interactive_cursor())
+            .on_press(move |s: &mut DesktopState| {
+                s.open_usage_analytics_for_instance(iid_analytics.clone(), None);
+            }),
+    )
+    .child(text("用量分析").font(t.ty_small).color(t.text_primary))
+    .child(icon(&icons::CHEVRON_RIGHT, 11.5).color(t.text_muted));
+
+    let mut right_actions = row().gap(8.0).center_y();
+    if let Some(local) = state.usage_instance_local_usage(&inst.id)
+        && local.week_tokens > 0
+    {
+        right_actions = right_actions
             .child(
-                text(format!("剩余 {rem_str}"))
-                    .font(t.ty_caption)
-                    .color(pct_color),
+                col()
+                    .items_end()
+                    .gap(1.0)
+                    .child(
+                        text(format_compact_tokens(local.week_tokens))
+                            .font(t.ty_cv_mono_sm)
+                            .color(t.text_primary),
+                    )
+                    .child(
+                        text(format!("7D · {} 次", format_int_commas(local.week_turns)))
+                            .font(t.ty_small)
+                            .color(t.text_muted),
+                    ),
+            )
+            .child(el().w(1.0).h(24.0).fill(t.hairline));
+    }
+    right_actions = right_actions.child(pin_btn).child(analytics_btn);
+
+    row()
+        .key("usage-quota-header-card")
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(14.0)
+        .gap(16.0)
+        .center_y()
+        .radius(12.0)
+        .fill(t.field_bg)
+        .border(0.5, t.control_border)
+        .child(left_identity)
+        .child(right_actions)
+}
+
+/// Left cockpit card: VibeBar-inspired 32-tick vector semi-circular radial quota gauge
+/// with window quick-switcher, reset countdown capsule, and optional multi-pool glance strip.
+fn build_quota_gauge_card(
+    inst: &AgentInstanceOption,
+    focused: &AgentUsageWindow,
+    pools: &[QuotaWindowPool<'_>],
+    now_ms: i64,
+    t: &PigcodeTheme,
+) -> El {
+    let inner_surface = if t.dark { t.elevated_bg } else { t.content_bg };
+    let remaining = (100.0 - focused.used_percent).clamp(0.0, 100.0);
+    let bar_color = remaining_quota_color(remaining, t);
+    let pct_color = if remaining <= 10.0 {
+        t.danger
+    } else if remaining <= 25.0 {
+        t.warning
+    } else {
+        t.text_primary
+    };
+    let pacing = compute_pacing_fraction(focused, now_ms);
+    let rem_str = format_remaining_percent(focused.used_percent);
+    let countdown = focused
+        .resets_at_ms
+        .and_then(|ms| format_reset_countdown(ms, now_ms));
+
+    // Sibling windows belonging to the currently focused pool for the compact `[ 5H | 周 ]` toggle.
+    let active_pool = pools
+        .iter()
+        .find(|p| p.windows.iter().any(|(w, _)| w.id == focused.id))
+        .unwrap_or(&pools[0]);
+
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(8.0)
+        .child(
+            text("核心额度")
+                .font(t.ty_caption)
+                .color(t.text_primary)
+                .grow(1.0),
+        );
+
+    if active_pool.windows.len() > 1 {
+        let mut switcher = row()
+            .key("usage-quota-gauge-switcher")
+            .h(26.0)
+            .padding(2.0)
+            .gap(2.0)
+            .center_y()
+            .radius(8.0)
+            .fill(inner_surface)
+            .border(0.5, t.hairline);
+        for (win, _) in &active_pool.windows {
+            let is_active = win.id == focused.id;
+            let wid = win.id.clone();
+            let chip_lbl = short_window_chip_label(win);
+            let mut btn = instant_interactive(
+                el().key(format!("usage-quota-gauge-tab-{}", win.id))
+                    .role("tab")
+                    .label(win.label.clone())
+                    .h(22.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .center()
+                    .fill(if is_active {
+                        t.selected
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .cursor(t.interactive_cursor())
+                    .on_press(move |s: &mut DesktopState| s.select_quota_window(wid.clone())),
             );
-        if let Some(cd) = countdown {
-            meta_right = meta_right.child(text(cd).font(t.ty_small).color(t.text_muted));
+            if !is_active {
+                btn = btn.hover(t.hover).press(t.selected);
+            }
+            btn = btn.child(text(chip_lbl).font(t.ty_small).color(if is_active {
+                t.text_primary
+            } else {
+                t.text_muted
+            }));
+            switcher = switcher.child(btn);
+        }
+        header = header.child(switcher);
+    }
+
+    let gauge_visual = build_radial_quota_gauge(
+        remaining as f32,
+        pacing,
+        bar_color,
+        pct_color,
+        &rem_str,
+        &focused.label,
+        t,
+    );
+
+    let reset_pill = row()
+        .h(28.0)
+        .px(11.0)
+        .radius(14.0)
+        .gap(6.0)
+        .center_y()
+        .fill(inner_surface)
+        .border(0.5, t.hairline)
+        .child(icon(&icons::CLOCK, 12.0).color(t.text_muted))
+        .child(
+            text(
+                countdown
+                    .clone()
+                    .unwrap_or_else(|| "当前周期满额可用".to_owned()),
+            )
+            .font(t.ty_small)
+            .color(t.text_secondary)
+            .truncate(),
+        );
+
+    let mut card = col()
+        .key(format!("usage-quota-gauge-{}", inst.id))
+        .w(288.0)
+        .min_w(264.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(t.field_bg)
+        .border(0.5, t.control_border)
+        .child(header)
+        .child(el().grow(1.0))
+        .child(gauge_visual)
+        .child(row().w_full().justify_center().child(reset_pill))
+        .child(el().grow(1.0));
+
+    // When an account exposes multiple model pools (e.g. Antigravity), add a quiet clickable
+    // pool-glance summary footer right underneath the gauge.
+    if pools.len() > 1 {
+        let mut glance = col()
+            .w_full()
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(6.0)
+            .radius(9.0)
+            .fill(inner_surface)
+            .border(0.5, t.hairline);
+
+        for pool in pools {
+            let pool_active = pool.windows.iter().any(|(w, _)| w.id == focused.id);
+            let first_wid = pool.windows[0].0.id.clone();
+            let pool_title = pool
+                .pool_name
+                .unwrap_or("默认池")
+                .trim_end_matches(" 模型")
+                .trim_end_matches("模型")
+                .trim();
+
+            let mut stats_row = row().gap(8.0).center_y();
+            for (w, _) in &pool.windows {
+                let r = (100.0 - w.used_percent).clamp(0.0, 100.0);
+                let col_c = if r <= 10.0 {
+                    t.danger
+                } else if r <= 25.0 {
+                    t.warning
+                } else {
+                    t.text_secondary
+                };
+                stats_row = stats_row.child(
+                    text(format!(
+                        "{} {}",
+                        short_window_chip_label(w),
+                        format_remaining_percent(w.used_percent)
+                    ))
+                    .font(t.ty_cv_mono_sm)
+                    .color(col_c),
+                );
+            }
+
+            let mut row_el = instant_interactive(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(6.0)
+                    .py(4.0)
+                    .radius(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .fill(if pool_active {
+                        t.selected
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .cursor(t.interactive_cursor())
+                    .on_press(move |s: &mut DesktopState| {
+                        s.select_quota_window(first_wid.clone());
+                    }),
+            );
+            if !pool_active {
+                row_el = row_el.hover(t.hover).press(t.selected);
+            }
+            row_el = row_el
+                .child(
+                    text(pool_title)
+                        .font(t.ty_small)
+                        .color(if pool_active {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        })
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(stats_row);
+            glance = glance.child(row_el);
+        }
+        card = card.child(glance);
+    }
+
+    card
+}
+
+/// 32-tick vector semi-circular radial gauge (`rune::canvas_with`) with centered remaining readout.
+fn build_radial_quota_gauge(
+    remaining_pct: f32,
+    pacing_frac: Option<f32>,
+    active_color: Color,
+    pct_text_color: Color,
+    rem_str: &str,
+    window_label: &str,
+    t: &PigcodeTheme,
+) -> El {
+    let clamped = remaining_pct.clamp(0.0, 100.0);
+    let inactive_color = t.text_muted.alpha(if t.dark { 0.22 } else { 0.16 });
+    let pacing_dot_color = t.text_primary.alpha(if t.dark { 0.65 } else { 0.50 });
+
+    let arc = canvas_with(move |size, _scale| {
+        let w = size[0].max(1.0);
+        let h = size[1].max(1.0);
+        let cx = w * 0.5;
+        let cy = h - 10.0;
+        let r_out = (w * 0.44).min(cy - 10.0).max(36.0);
+        let r_in = (r_out - 20.0).max(20.0);
+        let tick_count: usize = 31;
+        let filled_ticks = if clamped <= 0.0 {
+            0
+        } else {
+            ((clamped / 100.0) * tick_count as f32).round().max(1.0) as usize
+        };
+
+        let mut shape = Shape::new();
+        for i in 0..tick_count {
+            let frac = i as f32 / (tick_count - 1) as f32;
+            let theta = std::f32::consts::PI + frac * std::f32::consts::PI;
+            let cos_t = theta.cos();
+            let sin_t = theta.sin();
+            let p_in = [cx + r_in * cos_t, cy + r_in * sin_t];
+            let p_out = [cx + r_out * cos_t, cy + r_out * sin_t];
+            let color = if i < filled_ticks {
+                active_color
+            } else {
+                inactive_color
+            };
+            shape = shape.stroke_with(vec![p_in, p_out], false, 3.6, LineCap::Round, color);
         }
 
-        wrap = wrap.child(
-            col()
-                .key(format!("usage-win-{}-{}", inst.id, win.id))
-                .w_full()
+        // Optional linear pacing marker perched cleanly outside the radial arch
+        if let Some(p) = pacing_frac {
+            let theta = std::f32::consts::PI + p.clamp(0.02, 0.98) * std::f32::consts::PI;
+            let r_dot = r_out + 6.5;
+            let dx = cx + r_dot * theta.cos();
+            let dy = cy + r_dot * theta.sin();
+            shape = shape.rounded_rect([dx - 2.25, dy - 2.25, 4.5, 4.5], 2.25, pacing_dot_color);
+        }
+
+        shape
+    })
+    .w_full()
+    .h(144.0)
+    .a11y_hidden();
+
+    let center_readout = col()
+        .pin(Some(16.0), None, Some(16.0), Some(6.0))
+        .items_center()
+        .gap(3.0)
+        .child(
+            row()
+                .gap(4.0)
+                .items_end()
+                .child(
+                    text(rem_str)
+                        .font(TextStyle::new(28.0, 600.0))
+                        .color(pct_text_color),
+                )
+                .child(
+                    el().pb(4.0)
+                        .child(text("剩余").font(t.ty_small).color(t.text_muted)),
+                ),
+        )
+        .child(
+            text(window_label)
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .truncate(),
+        );
+
+    el().w_full()
+        .h(144.0)
+        .child(arc)
+        .child(center_readout)
+}
+
+/// Right cockpit card: grouped quota pools / windows with hatched progress tracks,
+/// linear pacing ticks, used %, and reset countdowns. Clicking any row focuses it in the gauge.
+fn build_quota_pools_card(
+    inst: &AgentInstanceOption,
+    focused: &AgentUsageWindow,
+    pools: &[QuotaWindowPool<'_>],
+    now_ms: i64,
+    t: &PigcodeTheme,
+) -> El {
+    let inner_surface = if t.dark { t.elevated_bg } else { t.content_bg };
+    let track_color = t.text_muted.alpha(if t.dark { 0.16 } else { 0.10 });
+    let hatch_color = t.text_muted.alpha(if t.dark { 0.20 } else { 0.14 });
+    let tick_color = t.text_primary.alpha(if t.dark { 0.65 } else { 0.50 });
+    let is_grouped = pools.len() > 1;
+
+    let title_str = if is_grouped {
+        "模型额度池"
+    } else {
+        "配额窗口"
+    };
+
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(8.0)
+        .child(text(title_str).font(t.ty_caption).color(t.text_primary));
+    if is_grouped {
+        header = header.child(quiet_badge(
+            format!("{} 个池", pools.len()),
+            t.text_secondary,
+            t,
+        ));
+    }
+    header = header.child(el().grow(1.0)).child(
+        text("点击窗口可切换左侧表盘 · 竖线为时间进度")
+            .font(t.ty_small)
+            .color(t.text_muted)
+            .truncate(),
+    );
+
+    let mut card = col()
+        .key(format!("usage-quota-pools-{}", inst.id))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(t.field_bg)
+        .border(0.5, t.control_border)
+        .child(header);
+
+    for pool in pools {
+        let mut group_box = col()
+            .w_full()
+            .min_w(0.0)
+            .padding(12.0)
+            .gap(10.0)
+            .radius(9.0)
+            .fill(inner_surface)
+            .border(0.5, t.hairline);
+
+        if let Some(pname) = pool.pool_name {
+            group_box = group_box
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text(pname)
+                                .font(t.ty_caption)
+                                .color(t.text_primary)
+                                .grow(1.0),
+                        )
+                        .child(
+                            text(format!("{} 个窗口", pool.windows.len()))
+                                .font(t.ty_small)
+                                .color(t.text_muted),
+                        ),
+                )
+                .child(hairline(t.hairline));
+        }
+
+        for (w_idx, (win, short_lbl)) in pool.windows.iter().enumerate() {
+            let is_focused = win.id == focused.id;
+            let remaining = (100.0 - win.used_percent).clamp(0.0, 100.0);
+            let used = win.used_percent.clamp(0.0, 100.0);
+            let bar_color = remaining_quota_color(remaining, t);
+            let pct_color = if remaining <= 10.0 {
+                t.danger
+            } else if remaining <= 25.0 {
+                t.warning
+            } else {
+                t.text_primary
+            };
+            let pacing = compute_pacing_fraction(win, now_ms);
+            let rem_str = format_remaining_percent(win.used_percent);
+            let countdown = win
+                .resets_at_ms
+                .and_then(|ms| format_reset_countdown(ms, now_ms));
+            let pacing_hint = pacing_status_hint(remaining, pacing, t);
+            let wid = win.id.clone();
+
+            let mut left_title = row().gap(6.0).center_y().grow(1.0).shrink().min_w(0.0);
+            if is_focused {
+                left_title = left_title.child(el().size(5.0, 5.0).radius(2.5).fill(bar_color));
+            }
+            left_title = left_title.child(
+                text(*short_lbl)
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .truncate(),
+            );
+
+            let mut sub_left = row()
+                .gap(8.0)
+                .center_y()
+                .grow(1.0)
+                .shrink()
                 .min_w(0.0)
-                .gap(6.0)
+                .child(
+                    text(format!("已用 {used:.1}%"))
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                );
+            if let Some((hint_lbl, hint_col)) = pacing_hint {
+                sub_left = sub_left
+                    .child(text("·").font(t.ty_small).color(t.text_muted))
+                    .child(text(hint_lbl).font(t.ty_small).color(hint_col));
+            }
+
+            let mut win_row = instant_interactive(
+                col()
+                    .key(format!("usage-win-{}-{}", inst.id, win.id))
+                    .role("button")
+                    .label(win.label.clone())
+                    .w_full()
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(7.0)
+                    .gap(6.0)
+                    .radius(7.0)
+                    .fill(if is_focused {
+                        t.selected
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .cursor(t.interactive_cursor())
+                    .on_press(move |s: &mut DesktopState| s.select_quota_window(wid.clone())),
+            );
+            if !is_focused {
+                win_row = win_row.hover(t.hover).press(t.selected);
+            }
+            win_row = win_row
                 .child(
                     row()
                         .w_full()
                         .min_w(0.0)
                         .gap(12.0)
                         .center_y()
+                        .child(left_title)
                         .child(
-                            text(win.label.clone())
-                                .font(t.ty_caption)
-                                .color(t.text_primary)
-                                .truncate()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0),
-                        )
-                        .child(meta_right),
+                            text(format!("剩余 {rem_str}"))
+                                .font(t.ty_cv_mono_sm)
+                                .color(pct_color),
+                        ),
                 )
-                .child(build_remaining_quota_bar(
+                .child(build_quota_pool_bar(
                     remaining as f32,
                     pacing,
                     bar_color,
                     track_color,
+                    hatch_color,
                     tick_color,
-                    6.0,
-                )),
+                    8.0,
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(sub_left)
+                        .child(
+                            text(countdown.unwrap_or_else(|| "满额可用".to_owned()))
+                                .font(t.ty_small)
+                                .color(t.text_muted),
+                        ),
+                );
+
+            group_box = group_box.child(win_row);
+            if w_idx + 1 < pool.windows.len() {
+                group_box = group_box.child(hairline(t.hairline));
+            }
+        }
+
+        card = card.child(group_box);
+    }
+
+    card
+}
+
+/// 8px vector quota pool progress bar with subtle diagonal hatch on the unfilled track
+/// and a crisp vertical linear-pacing tick.
+fn build_quota_pool_bar(
+    remaining_pct: f32,
+    pacing_frac: Option<f32>,
+    bar_color: Color,
+    track_color: Color,
+    hatch_color: Color,
+    tick_color: Color,
+    height: f32,
+) -> El {
+    let clamped = remaining_pct.clamp(0.0, 100.0);
+    canvas_with(move |size, _scale| {
+        let w = size[0].max(1.0);
+        let h = size[1].max(1.0);
+        let r = h * 0.5;
+        let mut shape = Shape::new().rounded_rect([0.0, 0.0, w, h], r, track_color);
+        let fill_w = (w * (clamped / 100.0)).clamp(0.0, w);
+
+        // Soft diagonal hatch strokes inside the unfilled (used) right-hand track
+        let hatch_start = (fill_w + 5.0).max(r);
+        let hatch_end = w - r - 2.0;
+        let mut x = hatch_start;
+        while x < hatch_end {
+            shape = shape.stroke_with(
+                vec![[x, h - 1.5], [x + 3.2, 1.5]],
+                false,
+                1.1,
+                LineCap::Round,
+                hatch_color,
+            );
+            x += 7.0;
+        }
+
+        if fill_w > 0.5 {
+            shape = shape.rounded_rect([0.0, 0.0, fill_w.max(h.min(w)), h], r, bar_color);
+        }
+
+        if let Some(p) = pacing_frac {
+            let tick_w = 1.5;
+            let tick_x = (w * p - tick_w * 0.5).clamp(1.0, (w - tick_w - 1.0).max(1.0));
+            shape = shape.rect([tick_x, 0.0, tick_w, h], tick_color);
+        }
+        shape
+    })
+    .w_full()
+    .h(height)
+    .a11y_hidden()
+}
+
+/// Calm hairline card rendered when an instance has no remote subscription quota windows
+/// (e.g. API Key gateway, unauthenticated, or probe failure).
+fn build_quota_unavailable_card(inst: &AgentInstanceOption, t: &PigcodeTheme) -> El {
+    let inner_surface = if t.dark { t.elevated_bg } else { t.content_bg };
+    let (title, detail) = match inst.usage_limits.as_ref() {
+        None => (
+            "尚未拉取该账号的远程额度窗口",
+            "点击右上角「刷新」即可尝试同步订阅配额；若为 API Key 模式则仅统计本地消耗。",
+        ),
+        Some(limits) => {
+            let custom = limits.message.as_deref().filter(|s| !s.trim().is_empty());
+            match limits.unavailable_reason {
+                Some(AgentUsageUnavailableReason::Unauthenticated) => (
+                    "未登录订阅账号",
+                    custom.unwrap_or("请先在 Agent 设置中完成订阅账号登录，再查看远程配额窗口。"),
+                ),
+                Some(AgentUsageUnavailableReason::ProbeFailed) => (
+                    "远程额度查询失败",
+                    custom.unwrap_or("网络或本机凭证暂不可用，请稍后点击右上角「刷新」重试。"),
+                ),
+                Some(AgentUsageUnavailableReason::Unsupported) | None => (
+                    "无订阅配额窗口",
+                    custom.unwrap_or("该实例以 API 网关或自定义模式运行，不提供订阅额度窗口；下方仍会实时统计本地 Token 消耗。"),
+                ),
+            }
+        }
+    };
+
+    let settings_btn = instant_interactive(
+        row()
+            .key("usage-quota-open-agent-settings")
+            .role("button")
+            .label("前往 Agent 设置")
+            .h(30.0)
+            .px(10.0)
+            .radius(8.0)
+            .gap(4.0)
+            .center_y()
+            .fill(inner_surface)
+            .border(0.5, t.control_border)
+            .hover(t.hover)
+            .press(t.selected)
+            .cursor(t.interactive_cursor())
+            .on_press(|s: &mut DesktopState| s.open_settings(SettingsSection::Agents)),
+    )
+    .child(text("Agent 设置").font(t.ty_small).color(t.text_primary))
+    .child(icon(&icons::CHEVRON_RIGHT, 11.5).color(t.text_muted));
+
+    row()
+        .key("usage-quota-unavailable-card")
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(16.0)
+        .gap(12.0)
+        .center_y()
+        .radius(12.0)
+        .fill(t.field_bg)
+        .border(0.5, t.control_border)
+        .child(
+            el().size(32.0, 32.0)
+                .radius(8.0)
+                .center()
+                .fill(inner_surface)
+                .border(0.5, t.hairline)
+                .child(icon(&icons::INFO_CIRCLE, 15.0).color(t.text_muted)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(title).font(t.ty_caption).color(t.text_primary))
+                .child(text(detail).font(t.ty_small).color(t.text_muted)),
+        )
+        .child(settings_btn)
+}
+
+/// Bottom cockpit card: displays this instance's local consumption rollups & ranked model list.
+/// Clicking any model row drills straight into「用量分析」filtered by `(instance_id, model_id)`.
+fn build_quota_local_usage_card(
+    state: &DesktopState,
+    inst: &AgentInstanceOption,
+    t: &PigcodeTheme,
+) -> El {
+    let inner_surface = if t.dark { t.elevated_bg } else { t.content_bg };
+    let track_color = t.text_muted.alpha(if t.dark { 0.18 } else { 0.12 });
+    let iid_all = inst.id.clone();
+
+    let local = state.usage_instance_local_usage(&inst.id);
+    let mut stats = row().gap(10.0).center_y();
+    if let Some(lu) = local {
+        stats = stats
+            .child(
+                text(format!("今日 {}", format_compact_tokens(lu.today_tokens)))
+                    .font(t.ty_cv_mono_sm)
+                    .color(t.text_secondary),
+            )
+            .child(text("·").font(t.ty_small).color(t.text_muted))
+            .child(
+                text(format!("近 7 天 {}", format_compact_tokens(lu.week_tokens)))
+                    .font(t.ty_cv_mono_sm)
+                    .color(t.text_primary),
+            );
+        if let Some(cost) = lu.week_cost_usd.filter(|&c| c > 0.0) {
+            stats = stats
+                .child(text("·").font(t.ty_small).color(t.text_muted))
+                .child(
+                    text(format_cost_usd(cost))
+                        .font(t.ty_cv_mono_sm)
+                        .color(t.text_secondary),
+                );
+        }
+    }
+
+    let drill_btn = instant_interactive(
+        row()
+            .key("usage-go-analytics-link")
+            .role("button")
+            .label("查看完整请求明细")
+            .h(26.0)
+            .px(8.0)
+            .radius(6.0)
+            .gap(3.0)
+            .center_y()
+            .hover(t.hover)
+            .press(t.selected)
+            .cursor(t.interactive_cursor())
+            .on_press(move |s: &mut DesktopState| {
+                s.open_usage_analytics_for_instance(iid_all.clone(), None);
+            }),
+    )
+    .child(text("查看请求明细").font(t.ty_small).color(t.text_primary))
+    .child(icon(&icons::CHEVRON_RIGHT, 11.0).color(t.text_muted));
+
+    let header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            text("本实例模型消耗排行")
+                .font(t.ty_caption)
+                .color(t.text_primary)
+                .grow(1.0),
+        )
+        .child(stats)
+        .child(drill_btn);
+
+    let mut card = col()
+        .key(format!("usage-quota-local-{}", inst.id))
+        .w_full()
+        .min_w(0.0)
+        .padding(16.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(t.field_bg)
+        .border(0.5, t.control_border)
+        .child(header)
+        .child(hairline(t.hairline));
+
+    let mut models: Vec<&AgentModelUsageSummary> = local
+        .map(|lu| lu.by_model.iter().collect())
+        .unwrap_or_default();
+    models.sort_by_key(|m| std::cmp::Reverse(m.total_tokens));
+
+    if models.is_empty() {
+        return card.child(
+            el().w_full()
+                .py(18.0)
+                .center()
+                .child(
+                    text("暂无该实例的模型消耗记录，发起对话或点击「刷新」同步本地日志")
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
         );
     }
 
-    wrap
+    let max_tokens = models
+        .first()
+        .map(|m| m.total_tokens.max(1))
+        .unwrap_or(1);
+
+    let mut list = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(4.0)
+        .gap(2.0)
+        .radius(9.0)
+        .fill(inner_surface)
+        .border(0.5, t.hairline);
+
+    for (idx, m) in models.into_iter().take(6).enumerate() {
+        let share_pct = (m.total_tokens as f64 / max_tokens as f64 * 100.0).clamp(0.0, 100.0);
+        let iid = inst.id.clone();
+        let mid = m.model_id.clone();
+        let bar_color = match idx {
+            0 => t.primary_bg,
+            1 => t.primary_bg.alpha(0.55),
+            _ => t.primary_bg.alpha(0.32),
+        };
+
+        let mut right_figs = row().gap(10.0).center_y();
+        right_figs = right_figs.child(
+            el().w(68.0).justify_end().child(
+                text(format_compact_tokens(m.total_tokens))
+                    .font(t.ty_cv_mono_sm)
+                    .color(t.text_primary),
+            ),
+        );
+        right_figs = right_figs.child(
+            el().w(56.0).justify_end().child(
+                text(format!("{} 次", format_int_commas(m.turns)))
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            ),
+        );
+        if let Some(cost) = m.cost_usd.filter(|&c| c > 0.0) {
+            right_figs = right_figs.child(
+                el().w(64.0).justify_end().child(
+                    text(format_cost_usd(cost))
+                        .font(t.ty_cv_mono_sm)
+                        .color(t.text_secondary),
+                ),
+            );
+        }
+
+        let model_row = instant_interactive(
+            row()
+                .key(format!("usage-quota-model-{idx}"))
+                .role("button")
+                .label(format!("按模型 {} 查看明细", m.model_id))
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(8.0)
+                .gap(12.0)
+                .radius(6.0)
+                .center_y()
+                .hover(t.hover)
+                .press(t.selected)
+                .cursor(t.interactive_cursor())
+                .on_press(move |s: &mut DesktopState| {
+                    s.open_usage_analytics_for_instance(iid.clone(), Some(mid.clone()));
+                }),
+        )
+        .child(
+            el().w(196.0).min_w(120.0).child(
+                text(m.model_id.clone())
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .truncate(),
+            ),
+        )
+        .child(
+            el().grow(1.0)
+                .shrink()
+                .min_w(60.0)
+                .child(build_remaining_quota_bar(
+                    share_pct as f32,
+                    None,
+                    bar_color,
+                    track_color,
+                    Color::TRANSPARENT,
+                    5.0,
+                )),
+        )
+        .child(right_figs);
+
+        list = list.child(model_row);
+    }
+
+    card = card.child(list);
+    card
 }
 
 // ============================================================================
