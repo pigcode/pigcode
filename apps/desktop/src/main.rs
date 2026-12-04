@@ -2696,8 +2696,58 @@ fn scene_settings_mobile_apns_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
 }
 
+const BASE_SINGLE_INSTANCE_ID: &str = "dev.pigcode.desktop";
+
+fn desktop_single_instance_id_for_paths(
+    resolved_profile_dir: &std::path::Path,
+    default_profile_dir: Option<&std::path::Path>,
+) -> String {
+    let normalize = |p: &std::path::Path| -> std::path::PathBuf {
+        std::fs::canonicalize(p).unwrap_or_else(|_| {
+            // Strip redundant trailing separators / `.` components so equivalent paths match.
+            p.components().collect()
+        })
+    };
+    let norm_resolved = normalize(resolved_profile_dir);
+    if let Some(def) = default_profile_dir
+        && normalize(def) == norm_resolved
+    {
+        return BASE_SINGLE_INSTANCE_ID.to_owned();
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(norm_resolved.to_string_lossy().as_bytes());
+    let short_hex = hex::encode(&digest[..6]);
+    format!("{BASE_SINGLE_INSTANCE_ID}.p{short_hex}")
+}
+
+fn desktop_single_instance_id() -> String {
+    let Ok(resolved) = pigcode_host::config::resolve_profile_dir(None) else {
+        return BASE_SINGLE_INSTANCE_ID.to_owned();
+    };
+    let default_dir = pigcode_host::config::resolve_profile_dir_with(
+        None,
+        pigcode_host::config::TargetPlatform::current(),
+        |k| {
+            if k == "PIGCODE_PROFILE_DIR" {
+                None
+            } else {
+                std::env::var(k).ok()
+            }
+        },
+    )
+    .ok();
+    desktop_single_instance_id_for_paths(&resolved, default_dir.as_deref())
+}
+
 fn main() {
-    let is_snap_mode = std::env::args().any(|arg| arg == "--snap");
+    let is_snap_mode = std::env::args().any(|arg| arg == "--snap" || arg == "--scene");
+    if !is_snap_mode {
+        rune::url_schemes(["pigcode"]);
+        let instance_id = desktop_single_instance_id();
+        if !rune::single_instance(&instance_id) {
+            return;
+        }
+    }
     rune::text::set_face_weights(ui::theme::BUNDLED_FACE_WEIGHTS);
 
     let mut spec = AppSpec::<DesktopState>::new(
@@ -3054,6 +3104,10 @@ fn main() {
         });
     })
     .run();
+
+    if !is_snap_mode {
+        rune::release_instance();
+    }
 }
 
 #[cfg(test)]
@@ -14897,6 +14951,40 @@ new file mode 100644
         assert!(
             rt.find("paired-dev-apns-pill-dev-mac").is_none(),
             "desktop device must not render mobile APNs pill"
+        );
+    }
+
+    #[test]
+    fn desktop_single_instance_id_scopes_by_profile_dir_and_normalizes_default() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let default_dir = tmp.path().join("default");
+        let profile_a = tmp.path().join("desktop-rust");
+        let profile_b = tmp.path().join("desktop-dev");
+        std::fs::create_dir_all(&default_dir).expect("mkdir default");
+        std::fs::create_dir_all(&profile_a).expect("mkdir a");
+        std::fs::create_dir_all(&profile_b).expect("mkdir b");
+
+        assert_eq!(
+            desktop_single_instance_id_for_paths(&default_dir, Some(&default_dir)),
+            BASE_SINGLE_INSTANCE_ID
+        );
+        assert_eq!(
+            desktop_single_instance_id_for_paths(&default_dir.join("."), Some(&default_dir)),
+            BASE_SINGLE_INSTANCE_ID
+        );
+
+        let id_a = desktop_single_instance_id_for_paths(&profile_a, Some(&default_dir));
+        let id_a_dot =
+            desktop_single_instance_id_for_paths(&profile_a.join("."), Some(&default_dir));
+        let id_b = desktop_single_instance_id_for_paths(&profile_b, Some(&default_dir));
+
+        assert_eq!(id_a, id_a_dot);
+        assert_ne!(id_a, BASE_SINGLE_INSTANCE_ID);
+        assert_ne!(id_a, id_b);
+        assert!(id_a.starts_with("dev.pigcode.desktop.p"));
+        assert!(
+            id_a.len() <= 40,
+            "single-instance id must stay short for macOS/Linux unix socket limits: {id_a}"
         );
     }
 }
