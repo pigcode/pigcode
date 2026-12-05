@@ -377,13 +377,24 @@ pub fn parse_initialize_probe_result(
         .map(ToOwned::to_owned);
 
     let caps_val = result.get("agentCapabilities").unwrap_or(&Value::Null);
-    let session_caps = caps_val.get("sessionCapabilities").unwrap_or(&Value::Null);
-    let mcp_caps = caps_val.get("mcpCapabilities").unwrap_or(&Value::Null);
-    let prompt_caps = caps_val.get("promptCapabilities").unwrap_or(&Value::Null);
+    let session_caps = caps_val
+        .get("sessionCapabilities")
+        .or_else(|| caps_val.get("session_capabilities"))
+        .unwrap_or(&Value::Null);
+    let mcp_caps = caps_val
+        .get("mcpCapabilities")
+        .or_else(|| caps_val.get("mcp_capabilities"))
+        .unwrap_or(&Value::Null);
+    let prompt_caps = caps_val
+        .get("promptCapabilities")
+        .or_else(|| caps_val.get("prompt_capabilities"))
+        .unwrap_or(&Value::Null);
+    let default_remote_mcp = super::session::is_antigravity_acp_initialize(result);
 
     let capabilities = AcpProbeCapabilities {
         load_session: caps_val
             .get("loadSession")
+            .or_else(|| caps_val.get("load_session"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
         resume_session: has_capability_flag(session_caps.get("resume"))
@@ -394,11 +405,11 @@ pub fn parse_initialize_probe_result(
         mcp_http: mcp_caps
             .get("http")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(default_remote_mcp),
         mcp_sse: mcp_caps
             .get("sse")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(default_remote_mcp),
         image_prompt: prompt_caps
             .get("image")
             .and_then(Value::as_bool)

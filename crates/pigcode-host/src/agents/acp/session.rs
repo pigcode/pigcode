@@ -2196,6 +2196,20 @@ fn remaining_timeout(deadline: Instant, method: &str) -> Result<Duration, AgentE
     Ok(deadline.saturating_duration_since(now))
 }
 
+pub(crate) fn is_antigravity_acp_initialize(result: &Value) -> bool {
+    let name_matches = result
+        .get("agentInfo")
+        .and_then(|i| i.get("name"))
+        .and_then(Value::as_str)
+        .is_some_and(|n| n.to_ascii_lowercase().contains("antigravity"));
+    let meta_matches = result
+        .get("agentCapabilities")
+        .and_then(|c| c.get("_meta"))
+        .and_then(|m| m.get("antigravity"))
+        .is_some_and(|v| !v.is_null());
+    name_matches || meta_matches
+}
+
 pub(crate) fn parse_initialize_result(result: &Value) -> AcpInitializeInfo {
     let protocol_version = result
         .get("protocolVersion")
@@ -2204,13 +2218,28 @@ pub(crate) fn parse_initialize_result(result: &Value) -> AcpInitializeInfo {
         .unwrap_or(ACP_PROTOCOL_VERSION);
 
     let caps_val = result.get("agentCapabilities").unwrap_or(&Value::Null);
-    let session_caps = caps_val.get("sessionCapabilities").unwrap_or(&Value::Null);
-    let mcp_caps = caps_val.get("mcpCapabilities").unwrap_or(&Value::Null);
-    let prompt_caps = caps_val.get("promptCapabilities").unwrap_or(&Value::Null);
+    let session_caps = caps_val
+        .get("sessionCapabilities")
+        .or_else(|| caps_val.get("session_capabilities"))
+        .unwrap_or(&Value::Null);
+    let mcp_caps = caps_val
+        .get("mcpCapabilities")
+        .or_else(|| caps_val.get("mcp_capabilities"))
+        .unwrap_or(&Value::Null);
+    let prompt_caps = caps_val
+        .get("promptCapabilities")
+        .or_else(|| caps_val.get("prompt_capabilities"))
+        .unwrap_or(&Value::Null);
+    // Antigravity ACP Server (`agy acp 1.5.x`) supports both HTTP and SSE MCP servers in
+    // `session/new` (sending full MCP `2025-11-25` `initialize` requests), but omits
+    // `mcpCapabilities` from its ACP `initialize` payload. Default missing flags to `true` for
+    // Antigravity while still honoring explicit `false` if ever advertised.
+    let default_remote_mcp = is_antigravity_acp_initialize(result);
 
     let capabilities = AcpAgentCapabilities {
         load_session: caps_val
             .get("loadSession")
+            .or_else(|| caps_val.get("load_session"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
         resume_session: has_capability_flag(session_caps.get("resume"))
@@ -2236,11 +2265,11 @@ pub(crate) fn parse_initialize_result(result: &Value) -> AcpInitializeInfo {
         mcp_http: mcp_caps
             .get("http")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(default_remote_mcp),
         mcp_sse: mcp_caps
             .get("sse")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(default_remote_mcp),
         prompt_image: prompt_caps
             .get("image")
             .and_then(Value::as_bool)
@@ -2460,4 +2489,43 @@ fn resolve_target_mode_id(
         }
     };
     (config_id, canonical.to_owned())
+}
+
+#[cfg(test)]
+mod initialize_capability_tests {
+    use super::parse_initialize_result;
+    use serde_json::json;
+
+    #[test]
+    fn antigravity_omitted_mcp_capabilities_defaults_to_http_and_sse_while_honoring_explicit_false()
+    {
+        let agy_omitted = parse_initialize_result(&json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.24" },
+            "agentCapabilities": {
+                "loadSession": true,
+                "_meta": { "antigravity": { "tier": true } }
+            }
+        }));
+        assert!(agy_omitted.capabilities.mcp_http);
+        assert!(agy_omitted.capabilities.mcp_sse);
+
+        let agy_explicit_false = parse_initialize_result(&json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.24" },
+            "agentCapabilities": {
+                "mcpCapabilities": { "http": false, "sse": true }
+            }
+        }));
+        assert!(!agy_explicit_false.capabilities.mcp_http);
+        assert!(agy_explicit_false.capabilities.mcp_sse);
+
+        let generic_omitted = parse_initialize_result(&json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "Generic ACP", "version": "1.0.0" },
+            "agentCapabilities": { "loadSession": true }
+        }));
+        assert!(!generic_omitted.capabilities.mcp_http);
+        assert!(!generic_omitted.capabilities.mcp_sse);
+    }
 }
