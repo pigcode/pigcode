@@ -23,7 +23,8 @@ use pigcode_browser_engine::{
     BrowserBatchRequest, BrowserCommand, BrowserEngineServerHandle, BrowserProfileKind,
     BrowserRunner, CefOsrConfig, DEFAULT_MAX_AX_BYTES, RecordingSession, SidecarClient,
     SiteAccessDecision, SitePolicy, TabControlState, compile_recording_to_skill_md,
-    default_sidecar_socket_path, probe_cef_runtime, start_browser_engine_server,
+    default_sidecar_socket_path, discover_cef_sidecar_executable, probe_cef_runtime,
+    spawn_cef_sidecar, start_browser_engine_server,
 };
 use pigcode_computer_use::{
     ApprovalGate, ApprovalOutcome, ApprovalPrompt, AuditLogger, BatchRequest, BatchRuntime,
@@ -207,6 +208,7 @@ struct BrowserSidecarManager {
     root_cache_path: PathBuf,
     client: Mutex<Option<SidecarClient>>,
     embedded_server: Mutex<Option<BrowserEngineServerHandle>>,
+    owned_cef_child: Mutex<Option<std::process::Child>>,
     known_tabs: Mutex<HashSet<String>>,
     runners: Mutex<HashMap<String, Arc<BrowserRunner>>>,
     site_policy: Arc<Mutex<SitePolicy>>,
@@ -224,6 +226,7 @@ impl BrowserSidecarManager {
             root_cache_path: profile_dir.join("browser-cache"),
             client: Mutex::new(None),
             embedded_server: Mutex::new(None),
+            owned_cef_child: Mutex::new(None),
             known_tabs: Mutex::new(HashSet::new()),
             runners: Mutex::new(HashMap::new()),
             site_policy,
@@ -246,7 +249,30 @@ impl BrowserSidecarManager {
             return Ok(client);
         }
 
-        // 2. Otherwise start the built-in compliant OSR server bound to the profile socket.
+        // 2. In live runs, prefer launching the real Chromium (CEF 156) OSR Sidecar if installed.
+        if !cfg!(test)
+            && let Some(cef_exe) = discover_cef_sidecar_executable()
+        {
+            let mut child_guard = self.owned_cef_child.lock().await;
+            if child_guard.is_none() {
+                let child =
+                    spawn_cef_sidecar(&cef_exe, &self.socket_path, &self.root_cache_path, true)
+                        .map_err(|e| format!("failed to spawn CEF sidecar: {e}"))?;
+                *child_guard = Some(child);
+            }
+            drop(child_guard);
+
+            for _ in 0..160 {
+                if let Ok(client) = SidecarClient::connect(self.socket_path.clone()).await {
+                    let mut guard = self.client.lock().await;
+                    *guard = Some(client.clone());
+                    return Ok(client);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+
+        // 3. Fallback for unit/integration tests or headless CI without CEF runtime installed.
         let mut srv_guard = self.embedded_server.lock().await;
         if srv_guard.is_none() {
             let cfg = CefOsrConfig::compliant(self.root_cache_path.clone(), true);
@@ -311,7 +337,13 @@ impl BrowserSidecarManager {
     async fn shutdown(&self) {
         self.runners.lock().await.clear();
         self.known_tabs.lock().await.clear();
-        *self.client.lock().await = None;
+        if let Some(client) = self.client.lock().await.take() {
+            drop(client.send_command(BrowserCommand::Shutdown).await);
+        }
+        if let Some(mut child) = self.owned_cef_child.lock().await.take() {
+            drop(child.kill());
+            drop(child.wait());
+        }
         let srv = self.embedded_server.lock().await.take();
         if let Some(handle) = srv {
             handle.shutdown().await;

@@ -394,19 +394,79 @@ fn looks_like_url(raw: &str) -> bool {
     if s.is_empty() || s.contains(char::is_whitespace) {
         return false;
     }
-    s.starts_with("http://")
+    if s.starts_with("http://")
         || s.starts_with("https://")
         || s.starts_with("localhost:")
         || s.starts_with("127.0.0.1:")
         || s.starts_with("www.")
+        || s == "localhost"
+    {
+        return true;
+    }
+    // Match bare domains like `baidu.com`, `github.com/pigcode`, `docs.rs` while excluding
+    // common workspace code filenames (`main.rs`, `Cargo.toml`, `README.md`, `index.ts`).
+    let host_part = s.split('/').next().unwrap_or("");
+    let host_no_port = host_part.split(':').next().unwrap_or("");
+    if let Some((left, tld)) = host_no_port.rsplit_once('.')
+        && !left.is_empty()
+        && tld.len() >= 2
+        && tld.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        let tld_lower = tld.to_ascii_lowercase();
+        let is_code_ext = matches!(
+            tld_lower.as_str(),
+            "rs" | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "py"
+                | "go"
+                | "md"
+                | "toml"
+                | "json"
+                | "yaml"
+                | "yml"
+                | "css"
+                | "scss"
+                | "html"
+                | "sh"
+                | "dart"
+                | "swift"
+                | "kt"
+                | "java"
+                | "c"
+                | "h"
+                | "cpp"
+                | "txt"
+                | "lock"
+                | "sql"
+                | "xml"
+        );
+        return !is_code_ext;
+    }
+    false
 }
 
 fn normalize_browser_url(raw: &str) -> String {
     let s = raw.trim();
-    if s.starts_with("http://") || s.starts_with("https://") {
-        s.to_owned()
-    } else {
+    if s.is_empty() {
+        return "https://www.baidu.com".to_owned();
+    }
+    if s.starts_with("http://") || s.starts_with("https://") || s == "about:blank" {
+        return s.to_owned();
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.starts_with("localhost:")
+        || lower.starts_with("localhost/")
+        || lower.starts_with("127.0.0.1")
+        || lower.starts_with("[::1]")
+        || lower.starts_with("192.168.")
+        || lower.starts_with("10.")
+    {
         format!("http://{s}")
+    } else {
+        format!("https://{s}")
     }
 }
 
@@ -453,6 +513,7 @@ fn submit_new_tab_query(s: &mut DesktopState) {
             closable: true,
             preview: false,
         });
+        s.workbench.browser_pane.navigate(&url);
         s.probe_local_preview_url();
         return;
     }
@@ -544,6 +605,7 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
                         closable: true,
                         preview: false,
                     });
+                    s.workbench.browser_pane.navigate(&url_for_click);
                     s.probe_local_preview_url();
                 })
                 .child(icon(&icons::GLOBE, 14.0).color(t.text_secondary))
@@ -677,7 +739,7 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
             "wb-launch-browser",
             &icons::GLOBE,
             "浏览器",
-            "内置 CEF OSR 与零端口 CDP",
+            "内置 Chromium (CEF 156) 与零端口 CDP",
             None,
             t,
             |s| {
@@ -1377,11 +1439,13 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .hover(t.hover)
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .on_press(|s: &mut DesktopState| s.workbench.browser_pane.go_forward())
-        .child(icon(&icons::CHEVRON_RIGHT, 12.5).color(if bp.can_go_forward {
-            t.text_primary
-        } else {
-            t.text_muted
-        }));
+        .child(
+            icon(&icons::CHEVRON_RIGHT, 12.5).color(if bp.can_go_forward {
+                t.text_primary
+            } else {
+                t.text_muted
+            }),
+        );
 
     let url_bar = row()
         .key("wb-browser-toolbar")
@@ -1433,7 +1497,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                         TextInput::new(&state.workbench.browser_url_edit)
                             .plain()
                             .label("内置浏览器地址栏")
-                            .placeholder("http://localhost:3000")
+                            .placeholder("输入网址（如 baidu.com 或 localhost:3000）按回车打开")
                             .width(None)
                             .on_edit(|s: &mut DesktopState| &mut s.workbench.browser_url_edit)
                             .on_submit(|s: &mut DesktopState, _tx: &mut Tx| {
@@ -1479,10 +1543,14 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 })
                 .child(icon(&icons::SHIELD, 11.5).color(t.text_secondary))
                 .child(
-                    text(if bp.shared_profile { "共享" } else { "隔离" })
-                        .font(t.ty_small)
-                        .color(t.text_secondary)
-                        .single_line(),
+                    text(if bp.shared_profile {
+                        "共享"
+                    } else {
+                        "隔离"
+                    })
+                    .font(t.ty_small)
+                    .color(t.text_secondary)
+                    .single_line(),
                 ),
         )
         .child(
@@ -1659,7 +1727,11 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .fill(t.text_primary)
                         .cursor(t.interactive_cursor())
                         .on_press(|s: &mut DesktopState| s.workbench.browser_pane.take_over())
-                        .child(text("接管 (Take over)").font(t.ty_small).color(t.content_bg)),
+                        .child(
+                            text("接管 (Take over)")
+                                .font(t.ty_small)
+                                .color(t.content_bg),
+                        ),
                 ),
         ),
         TabControlState::AwaitingHumanTakeover { reason, .. } => Some(
@@ -1689,7 +1761,11 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                         .fill(t.text_primary)
                         .cursor(t.interactive_cursor())
                         .on_press(|s: &mut DesktopState| s.workbench.browser_pane.return_control())
-                        .child(text("完成并交还 Agent").font(t.ty_small).color(t.content_bg)),
+                        .child(
+                            text("完成并交还 Agent")
+                                .font(t.ty_small)
+                                .color(t.content_bg),
+                        ),
                 ),
         ),
         TabControlState::HumanTakenOver { .. } => Some(
@@ -1726,8 +1802,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
     };
 
     // Main viewport: live Rune `Pixels::update_rects` / `NativeSurface` canvas when connected,
-    // or crisp status launcher card before first connection.
-    let viewport = if bp.connected && bp.frame_count > 0 {
+    // or crisp status/loading card before first paint. Always measure outer viewport layout so
+    // CEF initializes and resizes to exact Workbench dimensions.
+    let viewport_body = if bp.connected && bp.frame_count > 0 {
         let surface_node = if bp.use_native_surface {
             el().key("wb-browser-surface")
                 .w_full()
@@ -1738,14 +1815,16 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
             el().key("wb-browser-surface")
                 .w_full()
                 .h_full()
-                .pixels_fit(&bp.pixels, SurfaceFit::Fit)
-                .surface_anchor(Align::Start, Align::Start)
+                .pixels(&bp.pixels)
         };
 
         let mut ime_anchor = el()
             .key("wb-browser-ime-anchor")
             .absolute(bp.ime_cursor.x as f32, bp.ime_cursor.y as f32)
-            .size(bp.ime_cursor.width.max(2) as f32, bp.ime_cursor.height.max(18) as f32);
+            .size(
+                bp.ime_cursor.width.max(2) as f32,
+                bp.ime_cursor.height.max(18) as f32,
+            );
         if bp.focused {
             ime_anchor = ime_anchor.ime_cursor();
         }
@@ -1760,9 +1839,6 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
             .min_h(0.0)
             .clip_soft(0.0)
             .cursor(bp.rune_cursor())
-            .on_layout(|s: &mut DesktopState, rect| {
-                s.workbench.browser_pane.handle_layout(rect);
-            })
             .on_pointer_move_local(|s: &mut DesktopState, ev, _tx| {
                 s.workbench.browser_pane.handle_pointer_move(ev);
             })
@@ -1823,112 +1899,127 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         }
         canvas
     } else {
-        let subtitle = match probe {
-            LocalPreviewProbeStatus::Online {
-                status_code,
-                latency_ms,
-                title,
-            } => format!(
-                "服务监听中（HTTP {} · {}ms）{}",
-                status_code.map_or_else(|| "TCP".into(), |c| c.to_string()),
-                latency_ms,
-                title
-                    .as_deref()
-                    .map(|tt| format!(" · {tt}"))
-                    .unwrap_or_default()
-            ),
-            LocalPreviewProbeStatus::Checking => "正在检测本地服务…".to_owned(),
-            LocalPreviewProbeStatus::Offline { reason } => reason.clone(),
-            LocalPreviewProbeStatus::Idle => {
-                if bp.cef_dynamic_lib_present {
-                    "已检测到本地 CEF 动态运行时，点击下方启动内置浏览器视口（支持零端口 CDP 与 Agent 接管）"
-                        .to_owned()
-                } else {
-                    "点击下方启动内置 OSR 浏览器视口，或在地址栏输入网址按回车直连（支持零端口 CDP 与 Agent 接管；安装预签名 CEF 包后自动切换完整 Chromium）"
-                        .to_owned()
+        let subtitle = if bp.is_loading {
+            format!("正在启动 Chromium (CEF 156) 并加载 {}…", bp.url)
+        } else {
+            match probe {
+                LocalPreviewProbeStatus::Online {
+                    status_code,
+                    latency_ms,
+                    title,
+                } => format!(
+                    "服务监听中（HTTP {} · {}ms）{}",
+                    status_code.map_or_else(|| "TCP".into(), |c| c.to_string()),
+                    latency_ms,
+                    title
+                        .as_deref()
+                        .map(|tt| format!(" · {tt}"))
+                        .unwrap_or_default()
+                ),
+                LocalPreviewProbeStatus::Checking => "正在检测服务状态…".to_owned(),
+                LocalPreviewProbeStatus::Offline { reason } => reason.clone(),
+                LocalPreviewProbeStatus::Idle => {
+                    if bp.cef_dynamic_lib_present && bp.cef_runtime_linked {
+                        "已就绪 Chromium (CEF 156 OSR) 引擎；在上方地址栏输入网址（如 baidu.com 或 localhost:3000）按回车打开"
+                            .to_owned()
+                    } else {
+                        "未检测到已安装的 Pigcode Browser Engine.app；运行 ./apps/cef-sidecar/scripts/install-local.sh 安装 CEF 156 后即可浏览任意网站"
+                            .to_owned()
+                    }
                 }
             }
         };
 
-        col()
-            .w_full()
-            .grow(1.0)
-            .center()
-            .px(20.0)
-            .py(24.0)
-            .child(
-                col()
-                    .key("wb-browser-status-card")
-                    .w_full()
-                    .max_w(440.0)
-                    .padding(16.0)
-                    .gap(10.0)
-                    .radius(10.0)
-                    .border(0.5, t.hairline)
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .center_y()
-                            .child(icon(&icons::GLOBE, 15.0).color(t.text_primary))
-                            .child(
-                                text("Pigcode 内置浏览器（Sidecar OSR）")
-                                    .font(t.ty_ui_medium)
-                                    .color(t.text_primary),
-                            ),
-                    )
-                    .child(text(subtitle).font(t.ty_caption).color(t.text_muted).wrap())
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .pt(4.0)
-                            .child(
-                                row()
-                                    .key("wb-browser-launch-osr")
-                                    .role("button")
-                                    .h(28.0)
-                                    .px(12.0)
-                                    .gap(6.0)
-                                    .center_y()
-                                    .radius(6.0)
-                                    .fill(t.text_primary)
-                                    .cursor(t.interactive_cursor())
-                                    .on_press(move |s: &mut DesktopState| {
-                                        s.workbench.browser_pane.navigate(&launch_url);
-                                        s.probe_local_preview_url();
+        col().w_full().grow(1.0).center().px(20.0).py(24.0).child(
+            col()
+                .key("wb-browser-status-card")
+                .w_full()
+                .max_w(440.0)
+                .padding(16.0)
+                .gap(10.0)
+                .radius(10.0)
+                .border(0.5, t.hairline)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(icon(&icons::GLOBE, 15.0).color(t.text_primary))
+                        .child(
+                            text("Pigcode 内置浏览器（Chromium CEF 156）")
+                                .font(t.ty_ui_medium)
+                                .color(t.text_primary),
+                        ),
+                )
+                .child(text(subtitle).font(t.ty_caption).color(t.text_muted).wrap())
+                .child(
+                    row()
+                        .gap(8.0)
+                        .pt(4.0)
+                        .child(
+                            row()
+                                .key("wb-browser-launch-osr")
+                                .role("button")
+                                .h(28.0)
+                                .px(12.0)
+                                .gap(6.0)
+                                .center_y()
+                                .radius(6.0)
+                                .fill(t.text_primary)
+                                .cursor(t.interactive_cursor())
+                                .on_press(move |s: &mut DesktopState| {
+                                    s.workbench.browser_url_edit.replace_text(&launch_url);
+                                    s.workbench.browser_pane.navigate(&launch_url);
+                                    s.probe_local_preview_url();
+                                })
+                                .child(icon(&icons::GLOBE, 12.5).color(t.content_bg))
+                                .child(
+                                    text(if bp.is_loading {
+                                        "加载中…"
+                                    } else {
+                                        "打开当前网址"
                                     })
-                                    .child(icon(&icons::GLOBE, 12.5).color(t.content_bg))
-                                    .child(
-                                        text("启动内置浏览器视口")
-                                            .font(t.ty_caption)
-                                            .color(t.content_bg),
-                                    ),
-                            )
-                            .child(
-                                row()
-                                    .key("wb-browser-start-terminal")
-                                    .role("button")
-                                    .h(28.0)
-                                    .px(11.0)
-                                    .gap(6.0)
-                                    .center_y()
-                                    .radius(6.0)
-                                    .border(0.5, t.control_border)
-                                    .cursor(t.interactive_cursor())
-                                    .hover(t.hover)
-                                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                                    .on_press(|s: &mut DesktopState| {
-                                        let _ = s.open_new_workbench_terminal();
-                                    })
-                                    .child(icon(&icons::TERMINAL, 12.5).color(t.text_secondary))
-                                    .child(
-                                        text("在终端启动开发服务")
-                                            .font(t.ty_caption)
-                                            .color(t.text_primary),
-                                    ),
-                            ),
-                    ),
-            )
+                                    .font(t.ty_caption)
+                                    .color(t.content_bg),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key("wb-browser-start-terminal")
+                                .role("button")
+                                .h(28.0)
+                                .px(11.0)
+                                .gap(6.0)
+                                .center_y()
+                                .radius(6.0)
+                                .border(0.5, t.control_border)
+                                .cursor(t.interactive_cursor())
+                                .hover(t.hover)
+                                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                                .on_press(|s: &mut DesktopState| {
+                                    let _ = s.open_new_workbench_terminal();
+                                })
+                                .child(icon(&icons::TERMINAL, 12.5).color(t.text_secondary))
+                                .child(
+                                    text("在终端启动开发服务")
+                                        .font(t.ty_caption)
+                                        .color(t.text_primary),
+                                ),
+                        ),
+                ),
+        )
     };
+
+    let viewport = col()
+        .key("wb-browser-viewport-box")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .on_layout(|s: &mut DesktopState, rect| {
+            s.workbench.browser_pane.handle_layout(rect);
+        })
+        .child(viewport_body);
 
     let mut root = col()
         .key("wb-browser-pane")
@@ -2103,10 +2194,14 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 t.danger
             }))
             .child(
-                text(if tripped { "已急停 · 复位" } else { "紧急停止" })
-                    .font(t.ty_small)
-                    .color(if tripped { t.content_bg } else { t.danger })
-                    .single_line(),
+                text(if tripped {
+                    "已急停 · 复位"
+                } else {
+                    "紧急停止"
+                })
+                .font(t.ty_small)
+                .color(if tripped { t.content_bg } else { t.danger })
+                .single_line(),
             ),
     );
 
@@ -2599,4 +2694,34 @@ fn checkpoint_card(cp: &CheckpointItem, confirming: bool, t: &PigcodeTheme) -> E
         .border(0.5, t.hairline)
         .child(meta)
         .child(actions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{looks_like_url, normalize_browser_url};
+
+    #[test]
+    fn bare_domains_normalize_to_https_while_code_paths_stay_file_queries() {
+        assert!(looks_like_url("baidu.com"));
+        assert!(looks_like_url("www.baidu.com/s?wd=rust"));
+        assert!(looks_like_url("localhost:5173"));
+        assert!(looks_like_url("https://github.com/pigcode"));
+        assert!(!looks_like_url("src/main.rs"));
+        assert!(!looks_like_url("Cargo.toml"));
+        assert!(!looks_like_url("README.md"));
+
+        assert_eq!(normalize_browser_url("baidu.com"), "https://baidu.com");
+        assert_eq!(
+            normalize_browser_url("localhost:3000"),
+            "http://localhost:3000"
+        );
+        assert_eq!(
+            normalize_browser_url("127.0.0.1:8080/api"),
+            "http://127.0.0.1:8080/api"
+        );
+        assert_eq!(
+            normalize_browser_url("https://www.baidu.com/"),
+            "https://www.baidu.com/"
+        );
+    }
 }

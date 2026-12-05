@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "pigcode-cef-engine"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Real Chromium Embedded Framework (CEF 156, proprietary_codecs=false) OSR Sidecar binary for Pigcode."
+
+[[bin]]
+name = "pigcode-cef-engine"
+path = "src/main.rs"
+
+[[bin]]
+name = "pigcode-cef-engine-helper"
+path = "src/bin/pigcode_cef_engine_helper.rs"
+
+[dependencies]
+cef = { version = "=156.4.0", default-features = false, features = ["sandbox"] }
+cef-dll-sys = "=156.4.0"
+clap = { version = "4", features = ["derive"] }
+pigcode-browser-engine = { path = "../browser-engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSEvent", "NSResponder"] }
+objc2-foundation = "0.3"

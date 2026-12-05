@@ -247,9 +247,11 @@ impl BrowserRunner {
                     .await
                     .map_err(|e| e.to_string())?;
                 *self.current_url.lock().await = url.clone();
+                self.wait_for_navigation_settled(url).await;
                 format!("navigated to {url}")
             }
             BrowserAction::Snapshot { max_bytes } => {
+                drop(self.cdp.call("Accessibility.enable", json!({})).await);
                 let raw = self
                     .cdp
                     .call("Accessibility.getFullAXTree", json!({}))
@@ -419,6 +421,50 @@ impl BrowserRunner {
             diagnostics_delta: self.cdp.drain_diagnostics_delta(),
             awaiting_human,
         })
+    }
+
+    async fn wait_for_navigation_settled(&self, target_url: &str) {
+        let want_non_blank = !target_url.eq_ignore_ascii_case("about:blank");
+        for _ in 0..60 {
+            let Ok(eval) = self
+                .cdp
+                .call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "JSON.stringify({ready: document.readyState, href: location.href, title: document.title})",
+                        "returnByValue": true
+                    }),
+                )
+                .await
+            else {
+                break;
+            };
+            let Some(raw_str) = eval
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(Value::as_str)
+            else {
+                // Mock/synthetic transport without JS evaluation: no wait needed.
+                break;
+            };
+            if let Ok(state) = serde_json::from_str::<Value>(raw_str) {
+                let ready = state.get("ready").and_then(Value::as_str).unwrap_or("");
+                let href = state.get("href").and_then(Value::as_str).unwrap_or("");
+                if let Some(title) = state.get("title").and_then(Value::as_str) {
+                    *self.current_title.lock().await = title.to_owned();
+                }
+                if !href.is_empty() && href != "about:blank" {
+                    *self.current_url.lock().await = href.to_owned();
+                }
+                let non_blank_ok = !want_non_blank || (!href.is_empty() && href != "about:blank");
+                if non_blank_ok && matches!(ready, "complete" | "interactive") {
+                    break;
+                }
+            } else {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     async fn resolve_ref(&self, ref_id: &str) -> Result<i64, String> {

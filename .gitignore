@@ -2,6 +2,7 @@
 *.swp
 *.swo
 /target/
+/apps/cef-sidecar/target/
 **/*.rs.bk
 *.profraw
 *.profdata

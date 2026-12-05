@@ -28,7 +28,8 @@ pub use cdp::{
 };
 pub use cef_runtime::{
     CefOsrConfig, CefRuntimeProbe, TARGET_CEF_MAJOR_VERSION, default_lazy_cef_dir,
-    discover_cef_runtime_dir, has_cef_dynamic_library, probe_cef_runtime, verify_bundle_sha256,
+    discover_cef_runtime_dir, discover_cef_sidecar_executable, has_cef_dynamic_library,
+    probe_cef_runtime, spawn_cef_sidecar, verify_bundle_sha256,
 };
 pub use ipc::{
     BrowserCommand, BrowserEvent, ColorGamut, FrameDelivery, ImeCursorRect, InputForwardEvent,

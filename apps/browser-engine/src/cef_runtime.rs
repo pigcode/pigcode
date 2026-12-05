@@ -105,31 +105,132 @@ pub struct CefRuntimeProbe {
 /// per-user runtime directory).
 #[must_use]
 pub fn probe_cef_runtime() -> CefRuntimeProbe {
+    let sidecar_exe = discover_cef_sidecar_executable();
     let runtime_dir = discover_cef_runtime_dir();
-    let dynamic_library_present = runtime_dir.as_deref().is_some_and(has_cef_dynamic_library);
-    let install_guidance = if dynamic_library_present && cfg!(feature = "cef-runtime") {
+    let dynamic_library_present =
+        sidecar_exe.is_some() || runtime_dir.as_deref().is_some_and(has_cef_dynamic_library);
+    let cef_feature_compiled = sidecar_exe.is_some() || cfg!(feature = "cef-runtime");
+    let install_guidance = if dynamic_library_present && cef_feature_compiled {
         None
-    } else if !dynamic_library_present {
-        Some(
-            "未检测到动态 CEF 运行时；当前使用内置软件渲染预览引擎运行完整 IPC/CDP 流程。可设置 `CEF_PATH` 或安装 Pigcode 预签名 CEF 运行时包以启用完整 Chromium 渲染。"
-                .to_owned(),
-        )
     } else {
         Some(
-            "已检测到本地 CEF 目录，当前二进制未启用 `--features cef-runtime`；使用 `cargo build -p pigcode-browser-engine --features cef-runtime` 可启用 CEF 158 OSR 渲染。"
+            "尚未安装本地 CEF 浏览器引擎包；请运行 `./apps/cef-sidecar/scripts/install-local.sh` 安装 `Pigcode Browser Engine.app` 以启用真实 Chromium 网页渲染。"
                 .to_owned(),
         )
     };
 
     CefRuntimeProbe {
-        cef_feature_compiled: cfg!(feature = "cef-runtime"),
+        cef_feature_compiled,
         target_cef_major: TARGET_CEF_MAJOR_VERSION,
-        runtime_dir,
+        runtime_dir: sidecar_exe.or(runtime_dir),
         dynamic_library_present,
         proprietary_codecs: false,
         zero_port_cdp: true,
         install_guidance,
     }
+}
+
+/// Discovers the installed real CEF OSR Sidecar executable (`Pigcode Browser Engine.app` on macOS,
+/// `pigcode-cef-engine` on Linux/Windows).
+#[must_use]
+pub fn discover_cef_sidecar_executable() -> Option<PathBuf> {
+    if let Some(env_bin) = std::env::var_os("PIGCODE_CEF_ENGINE_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            candidates.push(
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Pigcode")
+                    .join("browser-engine")
+                    .join("current")
+                    .join("Pigcode Browser Engine.app")
+                    .join("Contents")
+                    .join("MacOS")
+                    .join("pigcode-cef-engine"),
+            );
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(
+                dir.join("Pigcode Browser Engine.app")
+                    .join("Contents")
+                    .join("MacOS")
+                    .join("pigcode-cef-engine"),
+            );
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            candidates.push(
+                PathBuf::from(local)
+                    .join("Pigcode")
+                    .join("browser-engine")
+                    .join("current")
+                    .join("pigcode-cef-engine.exe"),
+            );
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("pigcode-cef-engine.exe"));
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(base) = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
+        {
+            candidates.push(
+                base.join("pigcode")
+                    .join("browser-engine")
+                    .join("current")
+                    .join("pigcode-cef-engine"),
+            );
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("pigcode-cef-engine"));
+        }
+    }
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Spawns the real CEF OSR Sidecar executable bound to `socket_path` and `root_cache_path`.
+pub fn spawn_cef_sidecar(
+    exe: &Path,
+    socket_path: &Path,
+    root_cache_path: &Path,
+    headless: bool,
+) -> std::io::Result<std::process::Child> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--socket")
+        .arg(socket_path)
+        .arg("--root-cache-path")
+        .arg(root_cache_path);
+    if headless {
+        cmd.arg("--headless");
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+    cmd.spawn()
 }
 
 /// Searches standard locations (`CEF_PATH`, `PIGCODE_CEF_DIR`, and OS-specific lazy-download

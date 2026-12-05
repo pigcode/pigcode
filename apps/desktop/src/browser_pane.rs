@@ -17,10 +17,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use pigcode_browser_engine::{
-    BrowserCommand, BrowserEvent, BrowserProfileKind, CefOsrConfig, ConsoleDiagnostic,
-    FrameDelivery, ImeCursorRect, InputForwardEvent, NetworkFailureDiagnostic, SidecarClient,
-    TabControlState, default_sidecar_socket_path, probe_cef_runtime, read_shm_frame,
-    start_browser_engine_server,
+    BrowserCommand, BrowserEvent, BrowserProfileKind, ConsoleDiagnostic, FrameDelivery,
+    ImeCursorRect, InputForwardEvent, NetworkFailureDiagnostic, SidecarClient, TabControlState,
+    default_sidecar_socket_path, discover_cef_sidecar_executable, probe_cef_runtime,
+    read_shm_frame, spawn_cef_sidecar,
 };
 use rune::{
     Cursor, Drag, Ime, Key, KeyEvent, NativeSurface, Phase, Pixels, PointerEvent, Tx, WheelEvent,
@@ -51,11 +51,14 @@ pub struct BrowserPaneState {
     pub cursor_name: String,
     pub viewport_w: u32,
     pub viewport_h: u32,
+    pub last_mouse_x: f32,
+    pub last_mouse_y: f32,
     pub frame_count: u64,
     pub connected: bool,
     pub cef_runtime_linked: bool,
     pub cef_dynamic_lib_present: bool,
     pub status_message: String,
+    pub url_sync_pending: Option<String>,
     pub diagnostics_open: bool,
     pub console_errors: VecDeque<ConsoleDiagnostic>,
     pub network_failures: VecDeque<NetworkFailureDiagnostic>,
@@ -96,15 +99,19 @@ impl Default for BrowserPaneState {
             cursor_name: "default".to_owned(),
             viewport_w: 800,
             viewport_h: 520,
+            last_mouse_x: 100.0,
+            last_mouse_y: 100.0,
             frame_count: 0,
             connected: false,
             cef_runtime_linked: probe.cef_feature_compiled,
             cef_dynamic_lib_present: probe.dynamic_library_present,
             status_message: if probe.dynamic_library_present && probe.cef_feature_compiled {
-                "CEF OSR 运行时就绪".to_owned()
+                "Chromium (CEF 156 OSR) 已就绪".to_owned()
             } else {
-                "内置软件 OSR 引擎就绪（零端口 CDP）".to_owned()
+                "未安装 CEF 运行时（运行 ./apps/cef-sidecar/scripts/install-local.sh 安装）"
+                    .to_owned()
             },
+            url_sync_pending: None,
             diagnostics_open: false,
             console_errors: VecDeque::new(),
             network_failures: VecDeque::new(),
@@ -166,35 +173,61 @@ impl BrowserPaneState {
                         return;
                     };
                     rt.block_on(async move {
-                        let mut _owned_server = None;
+                        let mut owned_child: Option<std::process::Child> = None;
                         let client = match SidecarClient::connect(socket_path.clone()).await {
                             Ok(c) => c,
                             Err(_) => {
-                                let cfg = CefOsrConfig::compliant(root_cache_path, false);
-                                match start_browser_engine_server(socket_path.clone(), cfg).await {
-                                    Ok(srv) => {
-                                        _owned_server = Some(srv);
-                                        match SidecarClient::connect(socket_path.clone()).await {
-                                            Ok(c) => c,
-                                            Err(err) => {
-                                                push_event(
-                                                    &pending,
-                                                    BrowserEvent::Error {
-                                                        tab_id: Some(tab_id),
-                                                        message: format!("连接 Sidecar 失败: {err}"),
-                                                    },
-                                                    wake.as_ref(),
-                                                );
-                                                return;
-                                            }
-                                        }
+                                let Some(cef_exe) = discover_cef_sidecar_executable() else {
+                                    push_event(
+                                        &pending,
+                                        BrowserEvent::Error {
+                                            tab_id: Some(tab_id),
+                                            message: "未找到已安装的 Pigcode Browser Engine.app；请运行 `./apps/cef-sidecar/scripts/install-local.sh` 安装 CEF 156 渲染引擎"
+                                                .to_owned(),
+                                        },
+                                        wake.as_ref(),
+                                    );
+                                    return;
+                                };
+                                match spawn_cef_sidecar(&cef_exe, &socket_path, &root_cache_path, false) {
+                                    Ok(child) => {
+                                        owned_child = Some(child);
                                     }
                                     Err(err) => {
                                         push_event(
                                             &pending,
                                             BrowserEvent::Error {
                                                 tab_id: Some(tab_id),
-                                                message: format!("启动 Sidecar 失败: {err}"),
+                                                message: format!("启动 CEF 浏览器进程失败: {err}"),
+                                            },
+                                            wake.as_ref(),
+                                        );
+                                        return;
+                                    }
+                                }
+
+                                // Wait up to 8s for Chromium Embedded Framework to initialize and bind IPC socket.
+                                let mut connected = None;
+                                for _ in 0..160 {
+                                    if let Ok(c) = SidecarClient::connect(socket_path.clone()).await {
+                                        connected = Some(c);
+                                        break;
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                }
+                                match connected {
+                                    Some(c) => c,
+                                    None => {
+                                        if let Some(mut ch) = owned_child.take() {
+                                            drop(ch.kill());
+                                            drop(ch.wait());
+                                        }
+                                        push_event(
+                                            &pending,
+                                            BrowserEvent::Error {
+                                                tab_id: Some(tab_id),
+                                                message: "CEF 浏览器进程启动超时，请检查 browser-cache/cef-debug.log"
+                                                    .to_owned(),
                                             },
                                             wake.as_ref(),
                                         );
@@ -274,8 +307,9 @@ impl BrowserPaneState {
                             }
                         }
 
-                        if let Some(srv) = _owned_server {
-                            srv.shutdown().await;
+                        if let Some(mut ch) = owned_child.take() {
+                            drop(ch.kill());
+                            drop(ch.wait());
                         }
                     });
                 }),
@@ -300,11 +334,14 @@ impl BrowserPaneState {
     pub fn navigate(&mut self, url: &str) {
         self.url = url.to_owned();
         self.is_loading = true;
-        self.ensure_connected(url);
-        self.send(BrowserCommand::Navigate {
-            tab_id: self.tab_id.clone(),
-            url: url.to_owned(),
-        });
+        if self.cmd_tx.is_none() {
+            self.ensure_connected(url);
+        } else {
+            self.send(BrowserCommand::Navigate {
+                tab_id: self.tab_id.clone(),
+                url: url.to_owned(),
+            });
+        }
     }
 
     pub fn go_back(&self) {
@@ -390,7 +427,9 @@ impl BrowserPaneState {
         });
     }
 
-    pub fn handle_pointer_move(&self, ev: PointerEvent) {
+    pub fn handle_pointer_move(&mut self, ev: PointerEvent) {
+        self.last_mouse_x = ev.x;
+        self.last_mouse_y = ev.y;
         self.send(BrowserCommand::ForwardInput {
             tab_id: self.tab_id.clone(),
             event: InputForwardEvent::MouseMove {
@@ -406,6 +445,8 @@ impl BrowserPaneState {
         match drag.phase {
             Phase::Down => {
                 self.focused = true;
+                self.last_mouse_x = drag.start_x;
+                self.last_mouse_y = drag.start_y;
                 self.send(BrowserCommand::ForwardInput {
                     tab_id: self.tab_id.clone(),
                     event: InputForwardEvent::MouseClick {
@@ -419,6 +460,8 @@ impl BrowserPaneState {
                 });
             }
             Phase::Move => {
+                self.last_mouse_x = drag.x;
+                self.last_mouse_y = drag.y;
                 self.send(BrowserCommand::ForwardInput {
                     tab_id: self.tab_id.clone(),
                     event: InputForwardEvent::MouseMove {
@@ -430,6 +473,8 @@ impl BrowserPaneState {
                 });
             }
             Phase::Up => {
+                self.last_mouse_x = drag.x;
+                self.last_mouse_y = drag.y;
                 self.send(BrowserCommand::ForwardInput {
                     tab_id: self.tab_id.clone(),
                     event: InputForwardEvent::MouseClick {
@@ -449,10 +494,10 @@ impl BrowserPaneState {
         self.send(BrowserCommand::ForwardInput {
             tab_id: self.tab_id.clone(),
             event: InputForwardEvent::MouseWheel {
-                x: 100.0,
-                y: 100.0,
-                delta_x: wheel.dx,
-                delta_y: wheel.dy,
+                x: self.last_mouse_x,
+                y: self.last_mouse_y,
+                delta_x: wheel.dx * 2.0,
+                delta_y: wheel.dy * 2.0,
                 modifiers: 0,
             },
         });
@@ -467,6 +512,45 @@ impl BrowserPaneState {
         if self.ime_preedit.is_some() && matches!(ev.key, Key::Text(_)) {
             return true;
         }
+        let mut cef_mods: u32 = 0;
+        if ev.mods.shift {
+            cef_mods |= 1 << 1; // EVENTFLAG_SHIFT_DOWN
+        }
+        if ev.mods.ctrl {
+            cef_mods |= 1 << 2; // EVENTFLAG_CONTROL_DOWN
+        }
+        if ev.mods.alt {
+            cef_mods |= 1 << 3; // EVENTFLAG_ALT_DOWN
+        }
+        if ev.mods.cmd {
+            cef_mods |= 1 << 7; // EVENTFLAG_COMMAND_DOWN
+        }
+
+        if let Key::Text(s) = &ev.key
+            && ev.mods.cmd
+        {
+            match s.to_ascii_lowercase().as_str() {
+                "r" => {
+                    self.reload();
+                    return true;
+                }
+                "a" | "c" | "v" | "x" | "z" => {
+                    self.send(BrowserCommand::ForwardInput {
+                        tab_id: self.tab_id.clone(),
+                        event: InputForwardEvent::PhysicalKey {
+                            dom_code: s.to_ascii_lowercase(),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: cef_mods,
+                            text: None,
+                        },
+                    });
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
         let (dom_code, text) = match &ev.key {
             Key::Enter => ("Enter".to_owned(), None),
             Key::Backspace => ("Backspace".to_owned(), None),
@@ -486,7 +570,7 @@ impl BrowserPaneState {
                 dom_code,
                 pressed: true,
                 repeat: false,
-                modifiers: 0,
+                modifiers: cef_mods,
                 text,
             },
         });
@@ -557,7 +641,7 @@ impl BrowserPaneState {
                     self.connected = true;
                     self.cef_runtime_linked = cef_runtime_linked;
                     self.status_message = if cef_runtime_linked {
-                        "CEF 158 OSR 已连接（零端口 CDP）".to_owned()
+                        "Chromium (CEF 156 OSR) 已连接（零端口 CDP）".to_owned()
                     } else {
                         "内置 OSR 浏览器已连接（零端口 CDP）".to_owned()
                     };
@@ -586,6 +670,9 @@ impl BrowserPaneState {
                     is_loading,
                     ..
                 } => {
+                    if !url.is_empty() && url != self.url {
+                        self.url_sync_pending = Some(url.clone());
+                    }
                     self.url = url;
                     self.title = title;
                     self.can_go_back = can_go_back;
@@ -613,6 +700,9 @@ impl BrowserPaneState {
                     self.target_highlight = rect.map(|r| (r, label));
                 }
                 BrowserEvent::Error { message, .. } => {
+                    self.is_loading = false;
+                    self.connected = false;
+                    self.cmd_tx = None;
                     self.status_message = message;
                 }
                 BrowserEvent::TabList { .. }
@@ -637,6 +727,14 @@ impl BrowserPaneState {
     #[must_use]
     pub fn diagnostic_error_count(&self) -> usize {
         self.console_errors.len() + self.network_failures.len()
+    }
+}
+
+impl Drop for BrowserPaneState {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cmd_tx.take() {
+            drop(tx.send(BrowserCommand::Shutdown));
+        }
     }
 }
 

@@ -160,6 +160,11 @@ impl DesktopState {
             changed = true;
         }
         if self.workbench.browser_pane.poll_updates() {
+            if let Some(synced_url) = self.workbench.browser_pane.url_sync_pending.take()
+                && !self.workbench.browser_url_edit.focused
+            {
+                self.workbench.browser_url_edit.replace_text(&synced_url);
+            }
             changed = true;
         }
         if self.workbench.computer_use_pane.poll_updates() {
