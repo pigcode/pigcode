@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use crate::app_update::{AppUpdateDownload, AppUpdateRelease};
 use crate::browser_pane::BrowserPaneState;
 use crate::composer::{ComposerImageDraft, ComposerState};
+use crate::computer_use_pane::ComputerUsePaneState;
 use crate::host_bridge::{BridgeCommand, HostBridge, HostM3Status};
 use crate::terminal_view::TerminalViewState;
 use crate::ui::theme::{AccentPreset, AppearanceConfig, HostDotColor, MotionPref, ThemeMode};
@@ -442,6 +443,7 @@ pub enum WorkbenchTabKind {
     FilePreview(String),
     Terminal(usize),
     Browser,
+    ComputerUse,
     Checkpoints,
 }
 
@@ -647,6 +649,7 @@ pub struct WorkbenchState {
     pub browser_probe: Arc<Mutex<LocalPreviewProbeStatus>>,
     pub browser_probe_snapshot: LocalPreviewProbeStatus,
     pub browser_pane: BrowserPaneState,
+    pub computer_use_pane: ComputerUsePaneState,
     pub files: WorkspaceFilesState,
     pub terminals: HashMap<usize, TerminalViewState>,
     pub diff_state: DiffState,
@@ -733,6 +736,7 @@ impl WorkbenchState {
             browser_probe: Arc::new(Mutex::new(LocalPreviewProbeStatus::Idle)),
             browser_probe_snapshot: LocalPreviewProbeStatus::Idle,
             browser_pane: BrowserPaneState::default(),
+            computer_use_pane: ComputerUsePaneState::default(),
             files,
             terminals: HashMap::new(),
             diff_state,
@@ -793,6 +797,7 @@ impl WorkbenchState {
             browser_probe: Arc::new(Mutex::new(LocalPreviewProbeStatus::Idle)),
             browser_probe_snapshot: LocalPreviewProbeStatus::Idle,
             browser_pane: BrowserPaneState::default(),
+            computer_use_pane: ComputerUsePaneState::default(),
             files: WorkspaceFilesState::empty(),
             terminals: HashMap::new(),
             diff_state,

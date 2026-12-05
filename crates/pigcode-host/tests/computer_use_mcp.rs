@@ -315,6 +315,33 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
     assert_eq!(blocks[1]["mimeType"], "image/png");
     assert!(!blocks[1]["data"].as_str().unwrap_or("").is_empty());
 
+    // 4b. Call `computer_appshot` over HTTP -> returns screenshot ImageContent + AX snapshot in one batch!
+    let appshot_resp = post_mcp_jsonrpc(
+        &cu_sub.computer_use_endpoint().url,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "computer_appshot",
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(appshot_resp["result"]["isError"], false);
+    let app_blocks = appshot_resp["result"]["content"]
+        .as_array()
+        .expect("appshot content blocks");
+    assert_eq!(app_blocks.len(), 2);
+    assert_eq!(app_blocks[1]["type"], "image");
+    assert!(
+        app_blocks[0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("\"title\": \"Appshot\"")
+    );
+
     // 5. Call `browser_compile_skill` over HTTP -> compiles SKILL.md with secret redacted!
     let skill_resp = post_mcp_jsonrpc(
         &cu_sub.browser_use_endpoint().url,

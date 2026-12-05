@@ -1,0 +1,47 @@
+[package]
+name = "pigcode-computer-use-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Isolated tri-OS native FFI drivers (macOS CoreGraphics/AXUIElement/CGEvent, Windows Win32/PrintWindow/SendInput/Authenticode, Linux Headless Compositor/X11/Wayland Portal) for Pigcode Computer Use."
+
+[dependencies]
+pigcode-computer-use = { workspace = true }
+png = "0.18"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSRunningApplication", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", features = ["NSString"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["xtest"] }
+
+# Isolated FFI boundary: keeps all other workspace crates (`pigcode-host`, `pigcode-desktop`,
+# `pigcode-computer-use`, `pigcode-browser-engine`, etc.) at `unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "allow"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+let_underscore_must_use = "deny"

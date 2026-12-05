@@ -15,6 +15,7 @@
 mod app_update;
 mod browser_pane;
 mod composer;
+mod computer_use_pane;
 mod host_bridge;
 mod state;
 mod state_sync;
@@ -3499,17 +3500,26 @@ fn main() {
     let wake_handle = handle.clone();
     let focus_handle = handle.clone();
 
-    app.on_ready(move |_| {
+    app.on_ready(move |win| {
         let wh = wake_handle.clone();
         let fh = focus_handle.clone();
+        let eh = win.clone();
+        let own_win_num = win.window_number();
         handle.update(move |s, _tx| {
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wh.wake());
+            let set_exclude_cb: Arc<dyn Fn(bool) + Send + Sync> =
+                Arc::new(move |exclude| eh.set_exclude_from_capture(exclude));
             s.wake_cb = Some(Arc::clone(&wake_cb));
             s.focus_window_cb = Some(Arc::new(move || fh.focus()));
             s.workbench.files.attach_wake_cb(Arc::clone(&wake_cb));
             s.workbench.browser_pane.attach_runtime_context(
                 pigcode_host::HostConfig::local_default().profile_dir,
                 Arc::clone(&wake_cb),
+            );
+            s.workbench.computer_use_pane.attach_window_context(
+                Arc::clone(&wake_cb),
+                set_exclude_cb,
+                own_win_num,
             );
             s.attach_attachment_wake_cb(Arc::clone(&wake_cb));
             if !is_snap_mode {

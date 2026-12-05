@@ -17,6 +17,7 @@ hyper-util = { workspace = true }
 pigcode-browser-engine = { workspace = true }
 pigcode-client = { workspace = true }
 pigcode-computer-use = { workspace = true }
+pigcode-computer-use-native = { workspace = true }
 pigcode-host = { workspace = true }
 pigcode-protocol = { workspace = true }
 pigcode-terminal = { workspace = true }

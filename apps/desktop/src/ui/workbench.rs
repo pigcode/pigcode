@@ -18,10 +18,13 @@
 use std::process::Command;
 
 use pigcode_browser_engine::TabControlState;
+use pigcode_computer_use::PermissionState;
 use rune::{
     Align, Anim, Color, El, Icon, ScrollSpec, SurfaceFit, Transition, Tx, col, el, hairline, icon,
     row, text,
 };
+
+use crate::computer_use_pane::permission_state_label;
 use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::{Placement, TextInput, popover, scrim};
 
@@ -362,6 +365,7 @@ fn tab_icon(kind: &WorkbenchTabKind) -> &'static Icon {
         WorkbenchTabKind::FilePreview(_) => &icons::FILE,
         WorkbenchTabKind::Terminal(_) => &icons::TERMINAL,
         WorkbenchTabKind::Browser => &icons::GLOBE,
+        WorkbenchTabKind::ComputerUse => &icons::LAPTOP,
         WorkbenchTabKind::Checkpoints => &icons::CLOCK,
     }
 }
@@ -380,6 +384,7 @@ fn build_active_tab_content(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         }
         WorkbenchTabKind::Terminal(seq) => build_terminal_tab_body(*seq, state, t),
         WorkbenchTabKind::Browser => build_browser_tab_body(state, t),
+        WorkbenchTabKind::ComputerUse => build_computer_use_tab_body(state, t),
         WorkbenchTabKind::Checkpoints => build_checkpoints_tab_body(state, t),
     }
 }
@@ -672,7 +677,7 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
             "wb-launch-browser",
             &icons::GLOBE,
             "浏览器",
-            "预览本地开发页面",
+            "内置 CEF OSR 与零端口 CDP",
             None,
             t,
             |s| {
@@ -685,6 +690,25 @@ fn build_new_tab_home(state: &DesktopState, t: &PigcodeTheme) -> El {
                     preview: false,
                 });
                 s.probe_local_preview_url();
+            },
+        ),
+        new_tab_surface_card(
+            "wb-launch-computer-use",
+            &icons::LAPTOP,
+            "桌面接管",
+            "实时预览、Appshots 与急停保护",
+            None,
+            t,
+            |s| {
+                s.workbench.open_or_replace_new_tab(WorkbenchTab {
+                    id: "tab:computer-use".into(),
+                    kind: WorkbenchTabKind::ComputerUse,
+                    title: "桌面接管".into(),
+                    badge: None,
+                    closable: true,
+                    preview: false,
+                });
+                s.workbench.computer_use_pane.refresh_environment();
             },
         ),
     ];
@@ -1968,6 +1992,408 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
     }
 
     root
+}
+
+fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let cu = &state.workbench.computer_use_pane;
+    let tripped = cu.kill_switch.is_tripped();
+
+    let mut top_bar = row()
+        .key("wb-cu-toolbar")
+        .w_full()
+        .h(38.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .child(icon(&icons::LAPTOP, 13.5).color(t.text_primary))
+        .child(
+            text(cu.tier_label())
+                .font(t.ty_caption)
+                .color(t.text_primary)
+                .single_line(),
+        )
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .key("wb-cu-exclude-self")
+                .role("button")
+                .label("防自拍隐藏 Pigcode 窗口")
+                .help("调用系统窗口采集排除 API，避免截到 Pigcode 自身画面")
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .border(0.5, t.control_border)
+                .fill(if cu.exclude_self_from_capture {
+                    t.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(|s: &mut DesktopState| {
+                    s.workbench
+                        .computer_use_pane
+                        .toggle_exclude_self_from_capture();
+                })
+                .child(icon(&icons::SHIELD_CHECK, 11.5).color(t.text_secondary))
+                .child(
+                    text(if cu.exclude_self_from_capture {
+                        "防自拍: 开"
+                    } else {
+                        "防自拍: 关"
+                    })
+                    .font(t.ty_small)
+                    .color(t.text_secondary)
+                    .single_line(),
+                ),
+        )
+        .child(
+            row()
+                .key("wb-cu-takeover-toggle")
+                .role("button")
+                .label("人工接管或交还桌面控制权")
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .border(0.5, t.control_border)
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(|s: &mut DesktopState| {
+                    s.workbench.computer_use_pane.toggle_human_takeover();
+                })
+                .child(icon(&icons::HAND, 11.5).color(t.text_primary))
+                .child(
+                    text(if cu.human_taken_over {
+                        "恢复自动"
+                    } else {
+                        "人工接管"
+                    })
+                    .font(t.ty_small)
+                    .color(t.text_primary)
+                    .single_line(),
+                ),
+        );
+
+    top_bar = top_bar.child(
+        row()
+            .key("wb-cu-kill-switch")
+            .role("button")
+            .label("Computer Use 紧急停止开关")
+            .help("立即中断所有正在运行的桌面动作")
+            .h(24.0)
+            .px(9.0)
+            .gap(4.0)
+            .center_y()
+            .radius(5.0)
+            .fill(if tripped { t.danger } else { t.field_bg })
+            .border(0.5, if tripped { t.danger } else { t.control_border })
+            .cursor(t.interactive_cursor())
+            .on_press(|s: &mut DesktopState| {
+                s.workbench.computer_use_pane.trip_or_reset_kill_switch();
+            })
+            .child(icon(&icons::STOP_CIRCLE, 11.5).color(if tripped {
+                t.content_bg
+            } else {
+                t.danger
+            }))
+            .child(
+                text(if tripped { "已急停 · 复位" } else { "紧急停止" })
+                    .font(t.ty_small)
+                    .color(if tripped { t.content_bg } else { t.danger })
+                    .single_line(),
+            ),
+    );
+
+    // Permissions + capture controls row
+    let (scr_st, ax_st, inp_st) = match &cu.permissions {
+        Some(p) => (p.screen_capture, p.accessibility, p.input_injection),
+        None => (
+            PermissionState::NotDetermined,
+            PermissionState::NotDetermined,
+            PermissionState::NotDetermined,
+        ),
+    };
+    let perm_badge = |label: &'static str, st: PermissionState| {
+        let dot_color = match st {
+            PermissionState::Granted | PermissionState::NotApplicable => t.success,
+            PermissionState::Denied => t.danger,
+            PermissionState::NotDetermined => t.text_muted,
+        };
+        row()
+            .h(22.0)
+            .px(7.0)
+            .gap(5.0)
+            .center_y()
+            .radius(5.0)
+            .border(0.5, t.hairline)
+            .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+            .child(
+                text(format!("{label}: {}", permission_state_label(st)))
+                    .font(t.ty_small)
+                    .color(t.text_secondary)
+                    .single_line(),
+            )
+    };
+
+    let controls_bar = row()
+        .key("wb-cu-controls")
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .center_y()
+        .scroll_x()
+        .child(perm_badge("录屏", scr_st))
+        .child(perm_badge("辅助功能", ax_st))
+        .child(perm_badge("输入", inp_st))
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .key("wb-cu-refresh-env")
+                .role("button")
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .border(0.5, t.control_border)
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| {
+                    s.workbench.computer_use_pane.refresh_environment();
+                })
+                .child(icon(&icons::REFRESH, 11.5).color(t.text_secondary))
+                .child(text("检测环境").font(t.ty_small).color(t.text_secondary)),
+        )
+        .child(
+            row()
+                .key("wb-cu-capture-once")
+                .role("button")
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .border(0.5, t.control_border)
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| {
+                    s.workbench.computer_use_pane.capture_preview(false);
+                })
+                .child(icon(&icons::EYE, 11.5).color(t.text_primary))
+                .child(text("抓取预览").font(t.ty_small).color(t.text_primary)),
+        )
+        .child(
+            row()
+                .key("wb-cu-appshot-btn")
+                .role("button")
+                .h(24.0)
+                .px(9.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .fill(t.text_primary)
+                .cursor(t.interactive_cursor())
+                .on_press(|s: &mut DesktopState| {
+                    s.workbench.computer_use_pane.capture_preview(true);
+                })
+                .child(icon(&icons::SPARK, 11.5).color(t.content_bg))
+                .child(text("Appshot").font(t.ty_small).color(t.content_bg)),
+        );
+
+    // Selectable target windows strip (filtered to non-sensitive windows + "整个主屏")
+    let mut win_strip = row()
+        .key("wb-cu-window-strip")
+        .w_full()
+        .px(10.0)
+        .py(5.0)
+        .gap(5.0)
+        .center_y()
+        .scroll_x();
+
+    let whole_active = cu.selected_window_id.is_none();
+    win_strip = win_strip.child(
+        el().key("wb-cu-win-all")
+            .role("button")
+            .h(22.0)
+            .px(8.0)
+            .radius(5.0)
+            .center()
+            .border(0.5, t.hairline)
+            .fill(if whole_active {
+                t.surface_active
+            } else {
+                Color::TRANSPARENT
+            })
+            .cursor(t.interactive_cursor())
+            .on_press(|s: &mut DesktopState| {
+                s.workbench.computer_use_pane.selected_window_id = None;
+            })
+            .child(
+                text("主显示器")
+                    .font(t.ty_small)
+                    .color(if whole_active {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .single_line(),
+            ),
+    );
+    for win in cu
+        .windows
+        .iter()
+        .filter(|w| !w.is_sensitive_excluded)
+        .take(12)
+    {
+        let wid = win.window_id.clone();
+        let active = cu.selected_window_id.as_deref() == Some(wid.as_str());
+        let label = if win.app_name.is_empty() {
+            win.title.clone()
+        } else {
+            win.app_name.clone()
+        };
+        win_strip = win_strip.child(
+            el().key(format!("wb-cu-win-{wid}"))
+                .role("button")
+                .h(22.0)
+                .px(8.0)
+                .max_w(140.0)
+                .radius(5.0)
+                .center()
+                .border(0.5, t.hairline)
+                .fill(if active {
+                    t.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .cursor(t.interactive_cursor())
+                .on_press(move |s: &mut DesktopState| {
+                    s.workbench.computer_use_pane.selected_window_id = Some(wid.clone());
+                })
+                .child(
+                    text(label)
+                        .font(t.ty_small)
+                        .color(if active {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        })
+                        .truncate(),
+                ),
+        );
+    }
+
+    // Preview canvas or onboarding / guidance card
+    let body = if cu.frame_count > 0 {
+        let meta = format!(
+            "{} · {} · 已脱敏 {} 处敏感窗口{}",
+            cu.last_capture_label,
+            cu.last_frame_size
+                .map_or_else(|| "-".into(), |(w, h)| format!("{w}×{h}")),
+            cu.last_redacted_regions,
+            cu.last_appshot_ax_nodes
+                .map(|n| format!(" · AX 节点 {n}"))
+                .unwrap_or_default()
+        );
+        col()
+            .key("wb-cu-preview-wrap")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .min_h(0.0)
+            .child(
+                el().key("wb-cu-preview-pixels")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .fill(t.field_bg)
+                    .pixels_fit(&cu.pixels, SurfaceFit::Fit),
+            )
+            .child(hairline(t.hairline).w_full())
+            .child(
+                row()
+                    .w_full()
+                    .h(28.0)
+                    .px(10.0)
+                    .center_y()
+                    .child(text(meta).font(t.ty_small).color(t.text_muted).truncate()),
+            )
+    } else {
+        let mut card = col()
+            .key("wb-cu-empty-card")
+            .w_full()
+            .max_w(440.0)
+            .padding(16.0)
+            .gap(8.0)
+            .radius(10.0)
+            .border(0.5, t.hairline)
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(&icons::LAPTOP, 15.0).color(t.text_primary))
+                    .child(
+                        text("原生桌面接管与 Appshots 预览")
+                            .font(t.ty_ui_medium)
+                            .color(t.text_primary),
+                    ),
+            )
+            .child(
+                text(format!(
+                    "已识别 {} 块显示器、{} 个可见窗口；默认自动屏蔽密码管理器/终端/安全弹窗并启用防自拍排除。",
+                    cu.displays.len(),
+                    cu.windows.len()
+                ))
+                .font(t.ty_caption)
+                .color(t.text_muted)
+                .wrap(),
+            );
+        if let Some(err) = &cu.last_error {
+            card = card.child(text(err.clone()).font(t.ty_caption).color(t.danger).wrap());
+        }
+        if let Some(perms) = &cu.permissions {
+            for tip in &perms.guidance {
+                card = card.child(
+                    text(format!("• {tip}"))
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .wrap(),
+                );
+            }
+        }
+        col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .px(20.0)
+            .py(24.0)
+            .child(card)
+    };
+
+    col()
+        .key("wb-cu-pane")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(top_bar)
+        .child(hairline(t.hairline).w_full())
+        .child(controls_bar)
+        .child(hairline(t.hairline).w_full())
+        .child(win_strip)
+        .child(hairline(t.hairline).w_full())
+        .child(body)
 }
 
 fn build_checkpoints_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {

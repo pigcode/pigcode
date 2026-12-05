@@ -162,6 +162,9 @@ impl DesktopState {
         if self.workbench.browser_pane.poll_updates() {
             changed = true;
         }
+        if self.workbench.computer_use_pane.poll_updates() {
+            changed = true;
+        }
         if self.poll_usage_dashboard() {
             changed = true;
         }

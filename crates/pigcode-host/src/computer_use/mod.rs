@@ -29,8 +29,9 @@ use pigcode_computer_use::{
     ApprovalGate, ApprovalOutcome, ApprovalPrompt, AuditLogger, BatchRequest, BatchRuntime,
     ComputerAction, ComputerUseConfig, ComputerUseRequirements, DEFAULT_MAX_IMAGE_BYTES,
     DEFAULT_MAX_LONG_EDGE, DEFAULT_MAX_TOOL_RESPONSE_BYTES, DesktopLeaseManager, KillSwitch,
-    PlatformBackend, PolicyEngine, RiskLevel, StubPlatformBackend,
+    PlatformBackend, PolicyEngine, RiskLevel,
 };
+use pigcode_computer_use_native::{ExcludedWindowRegistry, default_native_backend};
 use pigcode_protocol::{
     ApprovalDecision, ApprovalPayload, McpToolSummary, QuestionItem, QuestionOption, RunId,
     ThreadId,
@@ -325,6 +326,7 @@ pub struct ComputerUseSubsystem {
     browser_use_endpoint: McpBridgeEndpoint,
     kill_switch: KillSwitch,
     leases: DesktopLeaseManager,
+    excluded_windows: ExcludedWindowRegistry,
     backend: Arc<dyn PlatformBackend>,
     browser_sidecar: Arc<BrowserSidecarManager>,
     _cancel_controller: Arc<CancelController>,
@@ -354,11 +356,12 @@ impl ComputerUseSubsystem {
     ) -> Result<Self, McpBridgeError> {
         let kill_switch = KillSwitch::new("Ctrl+Shift+Esc");
         let leases = DesktopLeaseManager::new();
+        let excluded_windows = ExcludedWindowRegistry::new();
         let audit_path: PathBuf = profile_dir.join("logs").join("computer-use-audit.jsonl");
         let audit_logger = AuditLogger::new(audit_path);
 
         let backend: Arc<dyn PlatformBackend> =
-            backend_override.unwrap_or_else(|| Arc::new(StubPlatformBackend));
+            backend_override.unwrap_or_else(|| default_native_backend(excluded_windows.clone()));
         let (cancel_controller, cancel_signal) = CancelSignal::channel();
         let approval_gate = Arc::new(HostApprovalGate::new(approvals, cancel_signal));
         let site_policy = Arc::new(Mutex::new(SitePolicy::default()));
@@ -428,10 +431,16 @@ impl ComputerUseSubsystem {
             browser_use_endpoint: bu_endpoint,
             kill_switch,
             leases,
+            excluded_windows,
             backend,
             browser_sidecar,
             _cancel_controller: Arc::new(cancel_controller),
         })
+    }
+
+    #[must_use]
+    pub fn excluded_windows(&self) -> &ExcludedWindowRegistry {
+        &self.excluded_windows
     }
 
     #[must_use]
@@ -544,6 +553,64 @@ impl ComputerUseMcpSubroute {
                         run_id,
                         desktop_target: "direct-host".to_owned(),
                         actions: vec![ComputerAction::Screenshot { window_id }],
+                        max_long_edge: DEFAULT_MAX_LONG_EDGE,
+                        max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                    })
+                    .await;
+                self.format_batch_output(report, args.get("threadId").and_then(Value::as_str))
+                    .await
+            }
+            "computer_ax_snapshot" => {
+                let window_id = args.get("windowId").and_then(Value::as_str);
+                let max_depth = args
+                    .get("maxDepth")
+                    .and_then(Value::as_u64)
+                    .map_or(10u8, |d| d.clamp(1, 16) as u8);
+                let nodes = self
+                    .backend
+                    .ax_snapshot(window_id, max_depth)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let json_str = serde_json::to_string_pretty(&json!({
+                    "windowId": window_id,
+                    "nodeCount": nodes.len(),
+                    "nodes": nodes,
+                }))
+                .map_err(|e| e.to_string())?;
+                Ok(McpToolOutput::ok(json_str))
+            }
+            "computer_appshot" => {
+                // Codex Appshots parity: capture active window screenshot + offscreen semantic AX tree together.
+                let window_id = args
+                    .get("windowId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let thread_id = args
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "th_cu_appshot".to_owned());
+                let run_id = args
+                    .get("runId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "run_cu_appshot".to_owned());
+                let report = self
+                    .runtime
+                    .execute_batch(BatchRequest {
+                        title: "Appshot".to_owned(),
+                        thread_id,
+                        run_id,
+                        desktop_target: "direct-host".to_owned(),
+                        actions: vec![
+                            ComputerAction::Screenshot {
+                                window_id: window_id.clone(),
+                            },
+                            ComputerAction::AxSnapshot {
+                                window_id,
+                                max_depth: 8,
+                            },
+                        ],
                         max_long_edge: DEFAULT_MAX_LONG_EDGE,
                         max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
                     })
@@ -1008,6 +1075,29 @@ fn computer_use_tool_descriptors() -> Vec<McpToolDescriptor> {
         McpToolDescriptor {
             name: "computer_screenshot".to_owned(),
             description: "Capture a privacy-redacted, resolution-guarded screenshot (returns ImageContent).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "windowId": { "type": "string" },
+                    "threadId": { "type": "string" },
+                    "runId": { "type": "string" }
+                }
+            }),
+        },
+        McpToolDescriptor {
+            name: "computer_ax_snapshot".to_owned(),
+            description: "Inspect the semantic OS accessibility tree (`AXUIElement` / `IUIAutomation` / `AT-SPI2`) for cursor-free `ax_press` and `ax_set_value`.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "windowId": { "type": "string" },
+                    "maxDepth": { "type": "integer" }
+                }
+            }),
+        },
+        McpToolDescriptor {
+            name: "computer_appshot".to_owned(),
+            description: "Capture an Appshot combining a privacy-redacted screenshot (`ImageContent`) and offscreen accessibility text snapshot in one call.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
