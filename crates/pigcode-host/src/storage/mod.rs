@@ -36,8 +36,10 @@ pub use attachments::{
 };
 pub use checkpoints::NewCheckpoint;
 pub use db::{
-    BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION, DEFAULT_ACTOR_CHANNEL_CAPACITY, DbPragmaInfo,
-    SCHEMA_V1_SQL, StorageHandle, open_connection, open_read_only,
+    AdditiveSchemaHook, AdditiveSchemaMigrationFn, BUILTIN_ADDITIVE_SCHEMA_HOOKS, BUSY_TIMEOUT_MS,
+    CURRENT_SCHEMA_VERSION, DEFAULT_ACTOR_CHANNEL_CAPACITY, DbPragmaInfo, SCHEMA_V1_SQL,
+    StorageHandle, apply_additive_schema_hooks, ensure_columns_exist, ensure_table_ddl,
+    open_connection, open_connection_with_hooks, open_read_only,
 };
 pub use events::{
     AppendedEvent, DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, NewThreadEvent, ThreadEventsPage,

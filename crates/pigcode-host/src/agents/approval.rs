@@ -7,8 +7,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use pigcode_protocol::{
-    ApprovalDecision, ErrorCode, HostEvent, PendingRequestKind, PendingRequestView, QuestionAnswer,
-    RequestActionState, RequestId, RunId, RunStatus, ThreadEventPayload, ThreadId,
+    ApprovalDecision, ApprovalPayload, ErrorCode, HostEvent, PendingRequestKind,
+    PendingRequestView, QuestionAnswer, QuestionItem, RequestActionState, RequestId, RunId,
+    RunStatus, ThreadEventPayload, ThreadId,
 };
 use serde_json::json;
 use thiserror::Error;
@@ -102,6 +103,10 @@ struct PendingWaiter {
 struct BridgeState {
     shutting_down: bool,
     waiters: HashMap<RequestId, PendingWaiter>,
+    /// Active per-run stall-pause hooks registered via [`ApprovalBridge::for_run`] so Host-side
+    /// tool approvals (`request_host_tool_approval` / `request_host_question`) pause the run's
+    /// 120s stall detector automatically while awaiting user confirmation.
+    run_hooks: HashMap<RunId, InteractionStateHook>,
 }
 
 /// Central bridge mapping persisted `pending_requests.id` (`req_<uuid>`) rows to in-flight
@@ -184,6 +189,13 @@ impl ApprovalBridge {
         cancel: CancelSignal,
         state_hook: Option<InteractionStateHook>,
     ) -> Arc<dyn AgentInteractionHandler> {
+        if let Some(ref hook) = state_hook {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.run_hooks.insert(run_id.clone(), Arc::clone(hook));
+        }
         Arc::new(RunInteractionHandle {
             bridge: self.clone(),
             thread_id,
@@ -192,6 +204,73 @@ impl ApprovalBridge {
             cancel,
             state_hook,
         })
+    }
+
+    /// Raises a Host-side interactive tool approval card on Desktop + Mobile (and offline APNs
+    /// push) directly from built-in Host tools (e.g. `builtin:browser-use`, `builtin:computer-use`,
+    /// or Bot external high-risk actions), even when the underlying CLI runs in `FullAccess` mode.
+    ///
+    /// Automatically pauses the active run's stall timer when a hook is registered for `run_id`.
+    pub async fn request_host_tool_approval(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        payload: ApprovalPayload,
+        attribution: Option<ItemAttribution>,
+        cancel: &CancelSignal,
+    ) -> Result<ApprovalResolution, ApprovalError> {
+        let hook = self.lookup_run_hook(run_id);
+        let attr = attribution.unwrap_or_default();
+        self.request_approval(
+            thread_id,
+            run_id,
+            &attr,
+            ApprovalRequest {
+                agent_request_id: None,
+                payload,
+                permission_suggestions: None,
+                is_mode_switch: false,
+            },
+            cancel,
+            hook.as_ref(),
+        )
+        .await
+    }
+
+    /// Raises a Host-side interactive user question card on Desktop + Mobile directly from
+    /// built-in Host tools or Bots, suspending until answered, cancelled, or host shutdown.
+    ///
+    /// Automatically pauses the active run's stall timer when a hook is registered for `run_id`.
+    pub async fn request_host_question(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        questions: Vec<QuestionItem>,
+        attribution: Option<ItemAttribution>,
+        cancel: &CancelSignal,
+    ) -> Result<QuestionResolution, ApprovalError> {
+        let hook = self.lookup_run_hook(run_id);
+        let attr = attribution.unwrap_or_default();
+        self.request_question(
+            thread_id,
+            run_id,
+            &attr,
+            QuestionRequest {
+                agent_request_id: None,
+                questions,
+            },
+            cancel,
+            hook.as_ref(),
+        )
+        .await
+    }
+
+    fn lookup_run_hook(&self, run_id: &RunId) -> Option<InteractionStateHook> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.run_hooks.get(run_id).cloned()
     }
 
     /// Suspends an adapter turn until the user approves/denies the tool call, the tool is
@@ -771,6 +850,19 @@ struct RunInteractionHandle {
     state_hook: Option<InteractionStateHook>,
 }
 
+impl Drop for RunInteractionHandle {
+    fn drop(&mut self) {
+        if self.state_hook.is_some() {
+            let mut guard = self
+                .bridge
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.run_hooks.remove(&self.run_id);
+        }
+    }
+}
+
 impl AgentInteractionHandler for RunInteractionHandle {
     fn request_approval<'a>(
         &'a self,
@@ -827,5 +919,171 @@ mod tests {
         assert!(!is_auto_approved_tool("bash"));
         assert!(!is_auto_approved_tool("thread_read_write"));
         assert!(!is_auto_approved_tool("read_file"));
+        assert!(!is_auto_approved_tool("builtin:computer-use"));
+        assert!(!is_auto_approved_tool("builtin:browser-use"));
+    }
+
+    #[tokio::test]
+    async fn host_tool_approval_and_question_bridge_end_to_end_and_pause_run_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::storage::{NewAgentSession, NewProject, NewRun, NewThread};
+
+        let storage = StorageHandle::open(":memory:").expect("open in-memory db");
+        let project = storage
+            .create_project(NewProject {
+                id: None,
+                name: "p0".to_owned(),
+                root_path: "/tmp".to_owned(),
+                created_at: None,
+            })
+            .await
+            .expect("create project");
+        let thread = storage
+            .create_thread(NewThread {
+                id: None,
+                project_id: project.id,
+                parent_thread_id: None,
+                worktree_id: None,
+                title: "host-approval".to_owned(),
+                default_agent_id: "claude".to_owned(),
+                default_instance_id: None,
+                permission_mode: pigcode_protocol::PermissionMode::FullAccess,
+                plan_mode: false,
+                pinned: false,
+                created_at: None,
+            })
+            .await
+            .expect("create thread");
+        let sess = storage
+            .create_agent_session(NewAgentSession {
+                id: None,
+                thread_id: thread.id.clone(),
+                agent_id: "claude".to_owned(),
+                instance_id: None,
+                native_session_id: None,
+                cwd: "/tmp".to_owned(),
+                status: crate::storage::AgentSessionStatus::Active,
+                created_at: None,
+            })
+            .await
+            .expect("create session");
+        let run = storage
+            .create_run(NewRun {
+                id: None,
+                thread_id: thread.id.clone(),
+                agent_session_id: sess.id,
+                status: RunStatus::Running,
+                started_at: None,
+            })
+            .await
+            .expect("create run");
+
+        let (events_tx, mut events_rx) = broadcast::channel(32);
+        let bridge = ApprovalBridge::new(storage.clone(), events_tx);
+        let (_ctrl, cancel) = CancelSignal::channel();
+        let pause_count = Arc::new(AtomicUsize::new(0));
+        let resume_count = Arc::new(AtomicUsize::new(0));
+        let hook_p = Arc::clone(&pause_count);
+        let hook_r = Arc::clone(&resume_count);
+        let _run_handle = bridge.for_run(
+            thread.id.clone(),
+            run.id.clone(),
+            ItemAttribution::default(),
+            cancel.clone(),
+            Some(Arc::new(move |state| match state {
+                InteractionWaitState::WaitingApproval | InteractionWaitState::WaitingInput => {
+                    hook_p.fetch_add(1, Ordering::AcqRel);
+                }
+                InteractionWaitState::Resumed => {
+                    hook_r.fetch_add(1, Ordering::AcqRel);
+                }
+            })),
+        );
+
+        // 1. Host tool approval card works even when thread is in `FullAccess`.
+        let bridge_a = bridge.clone();
+        let tid_a = thread.id.clone();
+        let rid_a = run.id.clone();
+        let cancel_a = cancel.clone();
+        let waiter = tokio::spawn(async move {
+            bridge_a
+                .request_host_tool_approval(
+                    &tid_a,
+                    &rid_a,
+                    ApprovalPayload {
+                        tool_name: "builtin:computer-use".to_owned(),
+                        summary: Some("点击系统弹窗按钮".to_owned()),
+                        command: None,
+                        input: Some(json!({ "action": "click", "x": 120, "y": 240 })),
+                        risk_level: Some("high".to_owned()),
+                        allows_session_grant: false,
+                    },
+                    None,
+                    &cancel_a,
+                )
+                .await
+        });
+
+        let req_id = loop {
+            match events_rx.recv().await.expect("recv event") {
+                HostEvent::RequestPending { request } => break request.id,
+                _ => continue,
+            }
+        };
+        let state = bridge
+            .respond_approval(&req_id, ApprovalDecision::AllowOnce, None)
+            .await
+            .expect("respond approval");
+        assert_eq!(state, RequestActionState::Applied);
+        let res = waiter.await.expect("join").expect("approval ok");
+        assert_eq!(res.decision, ApprovalDecision::AllowOnce);
+        assert!(!res.auto_approved);
+
+        // 2. Host question card works through the exact same bridge & pauses stall hook.
+        let bridge_q = bridge.clone();
+        let tid_q = thread.id.clone();
+        let rid_q = run.id.clone();
+        let cancel_q = cancel.clone();
+        let q_waiter = tokio::spawn(async move {
+            bridge_q
+                .request_host_question(
+                    &tid_q,
+                    &rid_q,
+                    vec![QuestionItem {
+                        id: "q1".to_owned(),
+                        question: "确认继续提交表单吗？".to_owned(),
+                        header: Some("确认".to_owned()),
+                        multi_select: false,
+                        options: Vec::new(),
+                    }],
+                    None,
+                    &cancel_q,
+                )
+                .await
+        });
+        let q_req_id = loop {
+            match events_rx.recv().await.expect("recv event") {
+                HostEvent::RequestPending { request } => break request.id,
+                _ => continue,
+            }
+        };
+        let q_state = bridge
+            .answer_question(
+                &q_req_id,
+                vec![QuestionAnswer {
+                    question_id: "q1".to_owned(),
+                    selected: vec!["确认".to_owned()],
+                    custom_text: None,
+                }],
+            )
+            .await
+            .expect("answer question");
+        assert_eq!(q_state, RequestActionState::Applied);
+        let q_res = q_waiter.await.expect("join").expect("question ok");
+        assert_eq!(q_res.answers.len(), 1);
+        assert_eq!(pause_count.load(Ordering::Acquire), 2);
+        assert_eq!(resume_count.load(Ordering::Acquire), 2);
+
+        storage.shutdown().await.expect("shutdown storage");
     }
 }

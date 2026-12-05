@@ -141,6 +141,9 @@ abstract final class RpcMethods {
     'mcp',
     'skills',
     'acp.registry',
+    'browser',
+    'computer-use',
+    'bots',
   ];
 }
 

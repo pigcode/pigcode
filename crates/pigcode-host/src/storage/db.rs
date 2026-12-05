@@ -26,6 +26,110 @@ pub const BUSY_TIMEOUT_MS: u32 = 5_000;
 /// Canonical v1 DDL executed atomically on fresh database initialization.
 pub const SCHEMA_V1_SQL: &str = include_str!("schema.sql");
 
+/// Function signature for an additive, idempotent SQLite v1 schema extension hook.
+///
+/// Hooks MUST be strictly additive (`CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`,
+/// or idempotent `PRAGMA table_info` + `ALTER TABLE ... ADD COLUMN`) and MUST NOT change
+/// [`CURRENT_SCHEMA_VERSION`].
+pub type AdditiveSchemaMigrationFn = fn(&mut Connection) -> Result<(), StorageError>;
+
+/// Named modular additive v1 schema hook executed idempotently on database open without touching
+/// `schema.sql` or bumping [`CURRENT_SCHEMA_VERSION`].
+#[derive(Clone, Copy)]
+pub struct AdditiveSchemaHook {
+    pub name: &'static str,
+    pub apply: AdditiveSchemaMigrationFn,
+}
+
+impl fmt::Debug for AdditiveSchemaHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdditiveSchemaHook")
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+/// Built-in additive v1 schema hooks registered on every [`open_connection`] call.
+/// Feature modules (e.g. Computer Use, Bots) may append independent hooks via
+/// [`open_connection_with_hooks`], [`StorageHandle::open_with_hooks`], or
+/// [`StorageHandle::apply_additive_hook`] without editing `schema.sql`.
+pub const BUILTIN_ADDITIVE_SCHEMA_HOOKS: &[AdditiveSchemaHook] = &[
+    AdditiveSchemaHook {
+        name: "attachments",
+        apply: ensure_attachments_table,
+    },
+    AdditiveSchemaHook {
+        name: "run_usage",
+        apply: ensure_run_usage_table,
+    },
+    AdditiveSchemaHook {
+        name: "external_usage",
+        apply: ensure_external_usage_tables,
+    },
+];
+
+/// Idempotently executes `ddl_sql` inside an `IMMEDIATE` transaction whenever `table_name` does
+/// not yet exist in `sqlite_master`.
+pub fn ensure_table_ddl(
+    conn: &mut Connection,
+    table_name: &str,
+    ddl_sql: &str,
+) -> Result<bool, StorageError> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table_name],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(ddl_sql)?;
+        tx.commit()?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Idempotently appends any missing `(column_name, sql_definition)` columns to `table_name`
+/// inside an `IMMEDIATE` transaction, returning the number of columns added.
+pub fn ensure_columns_exist(
+    conn: &mut Connection,
+    table_name: &str,
+    columns: &[(&str, &str)],
+) -> Result<usize, StorageError> {
+    let existing_cols: std::collections::HashSet<String> = {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table_name})"))?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.flatten().collect()
+    };
+    let missing: Vec<(&str, &str)> = columns
+        .iter()
+        .copied()
+        .filter(|(name, _)| !existing_cols.contains(*name))
+        .collect();
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let added = missing.len();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (name, def) in missing {
+        tx.execute(&format!("ALTER TABLE {table_name} ADD COLUMN {name} {def}"), [])?;
+    }
+    tx.commit()?;
+    Ok(added)
+}
+
+/// Applies all [`BUILTIN_ADDITIVE_SCHEMA_HOOKS`] followed by any caller-supplied `extra_hooks`.
+pub fn apply_additive_schema_hooks(
+    conn: &mut Connection,
+    extra_hooks: &[AdditiveSchemaHook],
+) -> Result<(), StorageError> {
+    for hook in BUILTIN_ADDITIVE_SCHEMA_HOOKS.iter().chain(extra_hooks.iter()) {
+        debug!(hook = hook.name, "applying additive v1 SQLite schema hook");
+        (hook.apply)(conn)?;
+    }
+    Ok(())
+}
+
 /// Additive idempotent DDL ensuring existing v1 databases automatically gain the `attachments`
 /// table and indexes without changing `CURRENT_SCHEMA_VERSION`.
 pub const ATTACHMENTS_TABLE_SQL: &str = r#"
@@ -399,6 +503,16 @@ fn enforce_sidecar_permissions(_db_path: &Path) {}
 ///    `IMMEDIATE` transaction when `user_version == 0`.
 /// 4. Sets `0o600` permissions on `db_path` (and best-effort on `-wal`/`-shm`) on Unix.
 pub fn open_connection(db_path: &Path) -> Result<Connection, StorageError> {
+    open_connection_with_hooks(db_path, &[])
+}
+
+/// Opens and initializes a SQLite WAL v1 connection at `db_path`, applying both
+/// [`BUILTIN_ADDITIVE_SCHEMA_HOOKS`] and any modular `extra_hooks` without bumping
+/// [`CURRENT_SCHEMA_VERSION`].
+pub fn open_connection_with_hooks(
+    db_path: &Path,
+    extra_hooks: &[AdditiveSchemaHook],
+) -> Result<Connection, StorageError> {
     let in_memory = is_in_memory_db_path(db_path);
     if !in_memory
         && let Some(parent) = db_path.parent()
@@ -446,12 +560,11 @@ pub fn open_connection(db_path: &Path) -> Result<Connection, StorageError> {
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         }
         tx.commit()?;
-    } else {
-        // Additive table bootstrap for pre-existing v1 databases without bumping user_version.
-        ensure_attachments_table(&mut conn)?;
-        ensure_run_usage_table(&mut conn)?;
-        ensure_external_usage_tables(&mut conn)?;
     }
+
+    // Apply all additive v1 hooks idempotently for both fresh and upgraded databases without
+    // bumping `CURRENT_SCHEMA_VERSION`.
+    apply_additive_schema_hooks(&mut conn, extra_hooks)?;
 
     if !in_memory {
         enforce_file_mode_0600(db_path)?;
@@ -612,6 +725,23 @@ impl StorageHandle {
         db_path: impl AsRef<Path>,
         channel_capacity: usize,
     ) -> Result<Self, StorageError> {
+        Self::open_with_capacity_and_hooks(db_path, channel_capacity, &[])
+    }
+
+    /// Opens the database with modular additive v1 schema hooks executed idempotently on open.
+    pub fn open_with_hooks(
+        db_path: impl AsRef<Path>,
+        extra_hooks: &[AdditiveSchemaHook],
+    ) -> Result<Self, StorageError> {
+        Self::open_with_capacity_and_hooks(db_path, DEFAULT_ACTOR_CHANNEL_CAPACITY, extra_hooks)
+    }
+
+    /// Opens the database with explicit actor queue capacity and modular additive v1 schema hooks.
+    pub fn open_with_capacity_and_hooks(
+        db_path: impl AsRef<Path>,
+        channel_capacity: usize,
+        extra_hooks: &[AdditiveSchemaHook],
+    ) -> Result<Self, StorageError> {
         if channel_capacity == 0 {
             return Err(StorageError::InvalidInput(
                 "actor channel capacity must be >= 1".to_owned(),
@@ -629,7 +759,7 @@ impl StorageHandle {
                 .unwrap_or_else(|| Path::new("."));
             (base.join("attachments"), None)
         };
-        let conn = open_connection(&path_buf)?;
+        let conn = open_connection_with_hooks(&path_buf, extra_hooks)?;
         let (tx, rx) = mpsc::channel(channel_capacity);
         let thread_path = path_buf.clone();
         let join_handle = thread::Builder::new()
@@ -646,6 +776,15 @@ impl StorageHandle {
                 shutdown_started: AtomicBool::new(false),
             }),
         })
+    }
+
+    /// Applies a modular additive v1 schema hook idempotently on the running DB actor thread.
+    pub async fn apply_additive_hook(&self, hook: AdditiveSchemaHook) -> Result<(), StorageError> {
+        self.run(move |conn| {
+            debug!(hook = hook.name, "applying runtime additive v1 SQLite schema hook");
+            (hook.apply)(conn)
+        })
+        .await
     }
 
     /// Returns the filesystem path of the backing SQLite database file.
@@ -862,4 +1001,62 @@ pub struct DbPragmaInfo {
     pub foreign_keys: bool,
     pub busy_timeout: i64,
     pub user_version: i32,
+}
+
+#[cfg(test)]
+mod additive_hook_tests {
+    use super::*;
+
+    fn test_feature_hook(conn: &mut Connection) -> Result<(), StorageError> {
+        let _ = ensure_table_ddl(
+            conn,
+            "phase0_ext_items",
+            "CREATE TABLE IF NOT EXISTS phase0_ext_items (id TEXT PRIMARY KEY, name TEXT NOT NULL);",
+        )?;
+        let _ = ensure_columns_exist(
+            conn,
+            "phase0_ext_items",
+            &[("extra_tag", "TEXT"), ("priority", "INTEGER NOT NULL DEFAULT 0")],
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn additive_schema_hooks_are_idempotent_and_keep_user_version_v1() {
+        const HOOK: AdditiveSchemaHook = AdditiveSchemaHook {
+            name: "phase0_test_feature",
+            apply: test_feature_hook,
+        };
+
+        let storage = StorageHandle::open_with_hooks(":memory:", &[HOOK]).expect("open with hook");
+        let pragma = storage.inspect_pragmas().await.expect("inspect pragmas");
+        assert_eq!(pragma.user_version as u32, CURRENT_SCHEMA_VERSION);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 1);
+
+        // Re-applying the same hook at runtime is a clean no-op.
+        storage
+            .apply_additive_hook(HOOK)
+            .await
+            .expect("idempotent re-apply");
+
+        let added = storage
+            .run(|conn| {
+                let added_again = ensure_columns_exist(
+                    conn,
+                    "phase0_ext_items",
+                    &[("extra_tag", "TEXT"), ("priority", "INTEGER NOT NULL DEFAULT 0")],
+                )?;
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('phase0_ext_items')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((added_again, count))
+            })
+            .await
+            .expect("verify columns");
+        assert_eq!(added, (0, 4));
+
+        storage.shutdown().await.expect("shutdown storage");
+    }
 }

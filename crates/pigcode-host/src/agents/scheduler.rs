@@ -2366,7 +2366,16 @@ impl RunScheduler {
             });
         }
 
-        let base_prompt = format_turn_prompt_with_skills(&job.prompt, &job.resolved_skills);
+        let prompt_with_fallback = if !is_compact_run
+            && !job.adapter.handles_images()
+            && !job.attachments.is_empty()
+        {
+            format_prompt_with_attachment_fallback(&job.prompt, &job.attachments)
+        } else {
+            job.prompt.clone()
+        };
+        let base_prompt =
+            format_turn_prompt_with_skills(&prompt_with_fallback, &job.resolved_skills);
         let mut effective_prompt = base_prompt.clone();
 
         // When starting a brand-new native session (`native_session_id == None`) on a thread that
@@ -2644,17 +2653,6 @@ impl RunScheduler {
                             }
                         }
                         PreparedRunMode::Prompt => {
-                            let send_prompt = if !job.adapter.handles_images()
-                                && !job.attachments.is_empty()
-                            {
-                                format_prompt_with_attachment_fallback(
-                                    &effective_prompt,
-                                    &job.attachments,
-                                )
-                            } else {
-                                effective_prompt.clone()
-                            };
-
                             let send_req = SendTurnRequest {
                                 session_id: handle.session_id.clone(),
                                 host_session_id: current_session.id.clone(),
@@ -2662,7 +2660,7 @@ impl RunScheduler {
                                 thread_id: job.thread_id.clone(),
                                 run_id: job.run_id.clone(),
                                 cwd: job.workspace_path.clone(),
-                                prompt: send_prompt,
+                                prompt: effective_prompt.clone(),
                                 attachments: job.attachments.clone(),
                                 skill_refs: job.skill_refs.clone(),
                                 policy: job.policy.clone(),

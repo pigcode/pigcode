@@ -40,8 +40,8 @@ use crate::agents::claude::ClaudeAdapter;
 use crate::agents::codex::CodexAdapter;
 use crate::agents::{
     AgentAdapter, AgentRegistry, DEFAULT_TERMINATE_GRACE, McpBridge, McpBridgeEndpoint,
-    McpBridgeError, ProcessTreeError, ProcessTreeRegistry, RunScheduler, SchedulerConfig,
-    SweepReport, sweep_orphaned_processes_with_grace,
+    McpBridgeError, McpBridgeHandle, ProcessTreeError, ProcessTreeRegistry, RunScheduler,
+    SchedulerConfig, SweepReport, sweep_orphaned_processes_with_grace,
 };
 use crate::capabilities::{
     AcpRegistryManager, AgentUsageConfig, AgentUsageManager, AgentVersionEndpoints,
@@ -286,6 +286,7 @@ struct RunningHost {
     admin_server: AdminSocketServer,
     push_shutdown_tx: tokio::sync::watch::Sender<bool>,
     push_task: tokio::task::JoinHandle<()>,
+    desktop_activity: push::DesktopActivityTracker,
     role_dispatcher: Arc<RoleRpcDispatcher>,
     transport: Arc<TransportService>,
     scheduler: RunScheduler,
@@ -674,12 +675,17 @@ impl HostRuntime {
             return Err(HostRuntimeError::RoleRpc(err));
         }
 
+        let desktop_activity = push::DesktopActivityTracker::new();
         let (push_shutdown_tx, push_shutdown_rx) = tokio::sync::watch::channel(false);
-        let push_task = push::spawn_offline_apns_dispatcher(
+        let push_task = push::spawn_offline_apns_dispatcher_with_options(
             Arc::clone(&transport),
             storage.clone(),
             scheduler.subscribe_events(),
             push_shutdown_rx,
+            push::OfflinePushOptions {
+                desktop_activity: Some(desktop_activity.clone()),
+                ..push::OfflinePushOptions::default()
+            },
         );
 
         // Step 11: Bind local `AdminSocketServer` (`host.sock` / Named Pipe).
@@ -730,6 +736,7 @@ impl HostRuntime {
                 admin_server,
                 push_shutdown_tx,
                 push_task,
+                desktop_activity,
                 role_dispatcher,
                 transport,
                 scheduler,
@@ -876,6 +883,20 @@ impl HostRuntime {
     #[must_use]
     pub fn mcp_endpoint(&self) -> Option<McpBridgeEndpoint> {
         self.running.as_ref().map(|r| r.mcp_bridge.endpoint())
+    }
+
+    /// Returns a cloneable [`McpBridgeHandle`] for registering tools, issuing per-run session
+    /// tokens, or mounting pluggable sub-routes when running.
+    #[must_use]
+    pub fn mcp_bridge_handle(&self) -> Option<McpBridgeHandle> {
+        self.running.as_ref().map(|r| r.mcp_bridge.handle())
+    }
+
+    /// Returns the live [`push::DesktopActivityTracker`] controlling 30s Mobile APNs suppression
+    /// and approval/question timeout cascade when running.
+    #[must_use]
+    pub fn desktop_activity(&self) -> Option<&push::DesktopActivityTracker> {
+        self.running.as_ref().map(|r| &r.desktop_activity)
     }
 
     /// Returns the live Host [`McpManager`] when running.

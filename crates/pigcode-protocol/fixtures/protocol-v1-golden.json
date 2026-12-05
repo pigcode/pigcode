@@ -157,7 +157,10 @@
       "queue",
       "mcp",
       "skills",
-      "acp.registry"
+      "acp.registry",
+      "browser",
+      "computer-use",
+      "bots"
     ]
   },
   "rpcMessages": [

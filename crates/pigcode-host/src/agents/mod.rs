@@ -32,9 +32,10 @@ pub use handoff::{
     estimate_tokens, prepare_fresh_session_handoff, truncate_to_token_budget,
 };
 pub use mcp_bridge::{
-    BUILTIN_TOOL_THREAD_READ, MAX_MCP_REQUEST_BODY_BYTES, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
-    McpBridge, McpBridgeEndpoint, McpBridgeError, McpToolDescriptor, McpToolHandler, McpToolOutput,
-    ThreadReadTool, validate_dns_rebinding_headers,
+    BUILTIN_TOOL_THREAD_READ, MAX_MCP_REQUEST_BODY_BYTES, MAX_MCP_RESPONSE_BODY_BYTES,
+    MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpBridge, McpBridgeEndpoint, McpBridgeError,
+    McpBridgeHandle, McpContentBlock, McpSessionLease, McpSubrouteHandler, McpToolDescriptor,
+    McpToolHandler, McpToolOutput, ThreadReadTool, ToolCallContext, validate_dns_rebinding_headers,
 };
 pub use process_tree::{
     AGENT_PROCESSES_SNAPSHOT_VERSION, AgentProcessesSnapshot, DEFAULT_TERMINATE_GRACE,

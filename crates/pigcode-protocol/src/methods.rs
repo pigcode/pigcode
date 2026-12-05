@@ -217,6 +217,9 @@ pub const RESERVED_EXTENSION_NAMESPACES: &[&str] = &[
     "mcp",
     "skills",
     "acp.registry",
+    "browser",
+    "computer-use",
+    "bots",
 ];
 
 /// Checks whether a given [`DeviceRole`] is authorized to invoke `method`.

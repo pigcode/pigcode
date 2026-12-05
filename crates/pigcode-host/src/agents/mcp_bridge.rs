@@ -14,7 +14,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, header};
 use hyper_util::rt::TokioIo;
-use pigcode_protocol::{HostId, ThreadId};
+use pigcode_protocol::{HostId, RunId, ThreadId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::agents::adapter::BoxFuture;
+use crate::agents::adapter::{BoxFuture, CancelSignal};
 use crate::storage::{StorageHandle, ThreadEventsQuery};
 
 /// Canonical MCP protocol version advertised by the local Streamable HTTP bridge.
@@ -38,6 +38,12 @@ pub const BUILTIN_TOOL_THREAD_READ: &str = "thread_read";
 
 /// Maximum accepted HTTP request body size (`4 MiB`) on the local MCP bridge.
 pub const MAX_MCP_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum serialized outbound HTTP response size (`4 MiB`) returned by MCP `tools/call`.
+pub const MAX_MCP_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reserved URL sub-route prefix used for per-run session tokens (`/mcp/<uuid>/s/<session_token>`).
+const SESSION_SUBROUTE_SEGMENT: &str = "s";
 
 /// Default maximum event count returned by [`ThreadReadTool`] when omitted.
 const DEFAULT_THREAD_READ_LIMIT: u32 = 50;
@@ -94,6 +100,28 @@ impl McpBridgeEndpoint {
             "headers": [],
         })
     }
+
+    /// Derives a run-scoped session endpoint (`/mcp/<uuid>/s/<session_token>`).
+    #[must_use]
+    pub fn for_session_token(&self, session_token: &str) -> Self {
+        let suffix = format!("/{SESSION_SUBROUTE_SEGMENT}/{session_token}");
+        Self {
+            addr: self.addr,
+            path: format!("{}{suffix}", self.path),
+            url: format!("{}{suffix}", self.url),
+        }
+    }
+
+    /// Derives a pluggable sub-route endpoint (`/mcp/<uuid>/<prefix>`).
+    #[must_use]
+    pub fn for_subroute(&self, prefix: &str) -> Self {
+        let suffix = format!("/{prefix}");
+        Self {
+            addr: self.addr,
+            path: format!("{}{suffix}", self.path),
+            url: format!("{}{suffix}", self.url),
+        }
+    }
 }
 
 /// MCP tool schema advertised in `tools/list`.
@@ -105,33 +133,94 @@ pub struct McpToolDescriptor {
     pub input_schema: Value,
 }
 
+/// Multimodal content block returned inside an MCP `tools/call` result (`2025-03-26`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum McpContentBlock {
+    Text {
+        text: String,
+    },
+    Image {
+        #[serde(rename = "data")]
+        data_base64: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+}
+
 /// Result returned by an [`McpToolHandler`] invocation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpToolOutput {
-    pub text: String,
+    pub content: Vec<McpContentBlock>,
     #[serde(default)]
     pub is_error: bool,
 }
 
 impl McpToolOutput {
-    /// Constructs a successful text tool output.
+    /// Constructs a successful single-text tool output (backward-compatible constructor).
     #[must_use]
     pub fn ok(text: impl Into<String>) -> Self {
         Self {
-            text: text.into(),
+            content: vec![McpContentBlock::Text { text: text.into() }],
             is_error: false,
         }
     }
 
-    /// Constructs an error tool output reported to the calling Agent.
+    /// Constructs an error single-text tool output reported to the calling Agent.
     #[must_use]
     pub fn error(text: impl Into<String>) -> Self {
         Self {
-            text: text.into(),
+            content: vec![McpContentBlock::Text { text: text.into() }],
             is_error: true,
         }
     }
+
+    /// Constructs a successful multimodal tool output (e.g. text + base64 screenshot image).
+    #[must_use]
+    pub fn ok_blocks(content: Vec<McpContentBlock>) -> Self {
+        Self {
+            content,
+            is_error: false,
+        }
+    }
+
+    /// Constructs an error multimodal tool output.
+    #[must_use]
+    pub fn error_blocks(content: Vec<McpContentBlock>) -> Self {
+        Self {
+            content,
+            is_error: true,
+        }
+    }
+
+    /// Joins all text blocks into a concise string (useful for diagnostics and tests).
+    #[must_use]
+    pub fn text_summary(&self) -> String {
+        let mut out = String::new();
+        for block in &self.content {
+            if let McpContentBlock::Text { text } = block {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(text);
+            }
+        }
+        out
+    }
+}
+
+/// Per-run execution context bound to a session-scoped MCP endpoint (`/mcp/<uuid>/s/<session_token>`).
+#[derive(Debug, Clone)]
+pub struct ToolCallContext {
+    pub host_id: HostId,
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    pub bot_id: Option<String>,
+    pub initiator_kind: String,
+    pub root_run_id: Option<RunId>,
+    pub handoff_depth: u8,
+    pub cancel: CancelSignal,
 }
 
 /// Extensible async tool handler registered on [`McpBridge`].
@@ -142,6 +231,32 @@ pub trait McpToolHandler: Send + Sync {
     /// Executes the tool call with the JSON `arguments` object from `tools/call`.
     fn call<'a>(&'a self, arguments: Value)
     -> BoxFuture<'a, Result<McpToolOutput, McpBridgeError>>;
+
+    /// Executes the tool call with per-run [`ToolCallContext`] when invoked via a run-scoped
+    /// session route (`/mcp/<uuid>/s/<session_token>`). Defaults to [`Self::call`] so existing
+    /// handlers remain 100% compatible without changes.
+    fn call_with_context<'a>(
+        &'a self,
+        _ctx: &'a ToolCallContext,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<McpToolOutput, McpBridgeError>> {
+        self.call(arguments)
+    }
+}
+
+/// Pluggable HTTP sub-route handler mounted beneath `/mcp/<uuid>/<prefix>` on [`McpBridge`].
+///
+/// Requests routed here have already passed strict loopback `Host`/`Origin` DNS-rebinding checks
+/// and the `4 MiB` inbound body cap. `subpath` is the remaining path segment after
+/// `/mcp/<uuid>/<prefix>` (for example `""` or `"/relay-token"`).
+pub trait McpSubrouteHandler: Send + Sync {
+    fn handle<'a>(
+        &'a self,
+        method: Method,
+        subpath: &'a str,
+        headers: &'a HeaderMap,
+        body: Bytes,
+    ) -> BoxFuture<'a, Response<Full<Bytes>>>;
 }
 
 /// Built-in read-only `thread_read` MCP tool backed by [`StorageHandle`].
@@ -266,6 +381,187 @@ struct BridgeSharedState {
     expected_origin: String,
     expected_path: String,
     tools: RwLock<HashMap<String, Arc<dyn McpToolHandler>>>,
+    sessions: RwLock<HashMap<String, ToolCallContext>>,
+    subroutes: RwLock<HashMap<String, Arc<dyn McpSubrouteHandler>>>,
+}
+
+/// Cloneable registration handle for a running [`McpBridge`], enabling independent subsystems
+/// (`RunScheduler`, Computer Use, Bots) to register tools, issue per-run session tokens, and
+/// mount pluggable sub-routes without owning the HTTP server lifecycle.
+#[derive(Clone)]
+pub struct McpBridgeHandle {
+    endpoint: McpBridgeEndpoint,
+    shared: Arc<BridgeSharedState>,
+}
+
+impl fmt::Debug for McpBridgeHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpBridgeHandle")
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
+}
+
+/// RAII lease for a per-run session token route (`/mcp/<uuid>/s/<session_token>`).
+/// Automatically revokes the token when dropped (or explicitly via [`Self::revoke`]).
+pub struct McpSessionLease {
+    token: String,
+    endpoint: McpBridgeEndpoint,
+    shared: Arc<BridgeSharedState>,
+    revoked: bool,
+}
+
+impl fmt::Debug for McpSessionLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpSessionLease")
+            .field("endpoint", &self.endpoint)
+            .field("revoked", &self.revoked)
+            .finish()
+    }
+}
+
+impl McpSessionLease {
+    /// Returns the opaque per-run session token string.
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Returns the derived session-scoped [`McpBridgeEndpoint`] (`/mcp/<uuid>/s/<session_token>`).
+    #[must_use]
+    pub fn endpoint(&self) -> &McpBridgeEndpoint {
+        &self.endpoint
+    }
+
+    /// Immediately revokes this session token from the bridge.
+    pub fn revoke(mut self) {
+        self.revoke_inner();
+    }
+
+    fn revoke_inner(&mut self) {
+        if !self.revoked {
+            self.revoked = true;
+            let mut guard = self
+                .shared
+                .sessions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&self.token);
+        }
+    }
+}
+
+impl Drop for McpSessionLease {
+    fn drop(&mut self) {
+        self.revoke_inner();
+    }
+}
+
+impl McpBridgeHandle {
+    /// Returns the base bound endpoint (`/mcp/<uuid>`).
+    #[must_use]
+    pub fn endpoint(&self) -> McpBridgeEndpoint {
+        self.endpoint.clone()
+    }
+
+    /// Registers an MCP tool handler exposed via `tools/list` and `tools/call`.
+    pub fn register_tool(&self, handler: Arc<dyn McpToolHandler>) {
+        let name = handler.descriptor().name;
+        let mut guard = self
+            .shared
+            .tools
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(name, handler);
+    }
+
+    /// Unregisters a previously registered MCP tool handler by name.
+    pub fn unregister_tool(&self, name: &str) -> bool {
+        let mut guard = self
+            .shared
+            .tools
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(name).is_some()
+    }
+
+    /// Issues an opaque per-run session token route (`/mcp/<uuid>/s/<session_token>`) bound to
+    /// `ctx`, returning an RAII [`McpSessionLease`] that revokes automatically on drop.
+    #[must_use]
+    pub fn issue_session_token(&self, ctx: ToolCallContext) -> McpSessionLease {
+        let token = Uuid::new_v4().simple().to_string();
+        let endpoint = self.endpoint.for_session_token(&token);
+        {
+            let mut guard = self
+                .shared
+                .sessions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(token.clone(), ctx);
+        }
+        McpSessionLease {
+            token,
+            endpoint,
+            shared: Arc::clone(&self.shared),
+            revoked: false,
+        }
+    }
+
+    /// Explicitly revokes a session token by value.
+    pub fn revoke_session_token(&self, token: &str) -> bool {
+        let mut guard = self
+            .shared
+            .sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(token).is_some()
+    }
+
+    /// Mounts a pluggable HTTP sub-route handler beneath `/mcp/<uuid>/<prefix>` (for example
+    /// `BotToolRelay` or subsystem-scoped MCP endpoints). Rejects empty, malformed, or reserved
+    /// (`"s"`) prefixes.
+    pub fn mount_subroute(
+        &self,
+        prefix: impl Into<String>,
+        handler: Arc<dyn McpSubrouteHandler>,
+    ) -> Result<McpBridgeEndpoint, McpBridgeError> {
+        let prefix = prefix.into();
+        validate_subroute_prefix(&prefix)?;
+        let derived = self.endpoint.for_subroute(&prefix);
+        let mut guard = self
+            .shared
+            .subroutes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(prefix, handler);
+        Ok(derived)
+    }
+
+    /// Unmounts a previously mounted pluggable sub-route prefix.
+    pub fn unmount_subroute(&self, prefix: &str) -> bool {
+        let mut guard = self
+            .shared
+            .subroutes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(prefix).is_some()
+    }
+}
+
+fn validate_subroute_prefix(prefix: &str) -> Result<(), McpBridgeError> {
+    if prefix.is_empty()
+        || prefix == SESSION_SUBROUTE_SEGMENT
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(McpBridgeError::InvalidParams {
+            message: format!(
+                "invalid MCP subroute prefix `{prefix}`: must be non-empty ASCII [a-zA-Z0-9_-] and not reserved `s`"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Running local Streamable HTTP MCP bridge bound exclusively to `127.0.0.1:0`.
@@ -308,6 +604,8 @@ impl McpBridge {
             expected_origin,
             expected_path: path,
             tools: RwLock::new(HashMap::new()),
+            sessions: RwLock::new(HashMap::new()),
+            subroutes: RwLock::new(HashMap::new()),
         });
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -383,15 +681,49 @@ impl McpBridge {
         Ok(bridge)
     }
 
+    /// Returns a cloneable [`McpBridgeHandle`] for registering tools, issuing per-run session
+    /// tokens, and mounting pluggable sub-routes without transferring server ownership.
+    #[must_use]
+    pub fn handle(&self) -> McpBridgeHandle {
+        McpBridgeHandle {
+            endpoint: self.endpoint.clone(),
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// Registers an MCP tool handler exposed via `tools/list` and `tools/call`.
     pub fn register_tool(&self, handler: Arc<dyn McpToolHandler>) {
-        let name = handler.descriptor().name;
-        let mut guard = self
-            .shared
-            .tools
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(name, handler);
+        self.handle().register_tool(handler);
+    }
+
+    /// Unregisters a previously registered MCP tool handler by name.
+    pub fn unregister_tool(&self, name: &str) -> bool {
+        self.handle().unregister_tool(name)
+    }
+
+    /// Issues a per-run session token sub-route (`/mcp/<uuid>/s/<session_token>`) bound to `ctx`.
+    #[must_use]
+    pub fn issue_session_token(&self, ctx: ToolCallContext) -> McpSessionLease {
+        self.handle().issue_session_token(ctx)
+    }
+
+    /// Revokes a previously issued session token by value.
+    pub fn revoke_session_token(&self, token: &str) -> bool {
+        self.handle().revoke_session_token(token)
+    }
+
+    /// Mounts a pluggable HTTP sub-route handler beneath `/mcp/<uuid>/<prefix>`.
+    pub fn mount_subroute(
+        &self,
+        prefix: impl Into<String>,
+        handler: Arc<dyn McpSubrouteHandler>,
+    ) -> Result<McpBridgeEndpoint, McpBridgeError> {
+        self.handle().mount_subroute(prefix, handler)
+    }
+
+    /// Unmounts a previously mounted pluggable sub-route prefix.
+    pub fn unmount_subroute(&self, prefix: &str) -> bool {
+        self.handle().unmount_subroute(prefix)
     }
 
     /// Returns the bound endpoint metadata (`addr`, random `/mcp/<uuid>` path, and full URL).
@@ -463,6 +795,61 @@ pub fn validate_dns_rebinding_headers(
     Ok(())
 }
 
+enum ResolvedBridgeRoute {
+    BaseMcp,
+    SessionMcp(ToolCallContext),
+    Pluggable {
+        handler: Arc<dyn McpSubrouteHandler>,
+        subpath: String,
+    },
+}
+
+fn resolve_bridge_route(
+    path: &str,
+    shared: &BridgeSharedState,
+) -> Option<ResolvedBridgeRoute> {
+    let suffix = path.strip_prefix(&shared.expected_path)?;
+    if suffix.is_empty() {
+        return Some(ResolvedBridgeRoute::BaseMcp);
+    }
+    let after_slash = suffix.strip_prefix('/')?;
+    if after_slash.is_empty() {
+        return None;
+    }
+
+    let (first_seg, rest) = match after_slash.find('/') {
+        Some(idx) => (&after_slash[..idx], &after_slash[idx..]),
+        None => (after_slash, ""),
+    };
+
+    if first_seg == SESSION_SUBROUTE_SEGMENT {
+        let token = rest.strip_prefix('/')?;
+        if token.is_empty() || token.contains('/') {
+            return None;
+        }
+        let ctx = {
+            let guard = shared
+                .sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(token).cloned()
+        }?;
+        return Some(ResolvedBridgeRoute::SessionMcp(ctx));
+    }
+
+    let handler = {
+        let guard = shared
+            .subroutes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(first_seg).cloned()
+    }?;
+    Some(ResolvedBridgeRoute::Pluggable {
+        handler,
+        subpath: rest.to_owned(),
+    })
+}
+
 async fn handle_http_request(
     req: Request<Incoming>,
     shared: Arc<BridgeSharedState>,
@@ -476,24 +863,61 @@ async fn handle_http_request(
         return json_error_response(StatusCode::FORBIDDEN, reason);
     }
 
-    // 2. Exact random UUID path match (reject any query string or alternate path).
-    if req.uri().path() != shared.expected_path || req.uri().query().is_some() {
+    // 2. Reject any query string and match exact base path, session token route, or pluggable sub-route.
+    if req.uri().query().is_some() {
         return json_error_response(StatusCode::NOT_FOUND, "unknown MCP bridge endpoint path");
     }
+    let Some(route) = resolve_bridge_route(req.uri().path(), &shared) else {
+        return json_error_response(StatusCode::NOT_FOUND, "unknown MCP bridge endpoint path");
+    };
 
-    match *req.method() {
-        Method::DELETE => empty_response(StatusCode::NO_CONTENT),
-        Method::POST => handle_jsonrpc_post(req, shared).await,
-        _ => json_error_response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "MCP bridge only accepts POST and DELETE requests",
-        ),
+    match route {
+        ResolvedBridgeRoute::BaseMcp => match *req.method() {
+            Method::DELETE => empty_response(StatusCode::NO_CONTENT),
+            Method::POST => handle_jsonrpc_post(req, shared, None).await,
+            _ => json_error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "MCP bridge only accepts POST and DELETE requests",
+            ),
+        },
+        ResolvedBridgeRoute::SessionMcp(ctx) => match *req.method() {
+            Method::DELETE => empty_response(StatusCode::NO_CONTENT),
+            Method::POST => handle_jsonrpc_post(req, shared, Some(ctx)).await,
+            _ => json_error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "MCP bridge only accepts POST and DELETE requests",
+            ),
+        },
+        ResolvedBridgeRoute::Pluggable { handler, subpath } => {
+            let method = req.method().clone();
+            let headers = req.headers().clone();
+            let limited = Limited::new(req.into_body(), MAX_MCP_REQUEST_BODY_BYTES);
+            let collected = match limited.collect().await {
+                Ok(c) => c,
+                Err(err) => {
+                    if err.is::<http_body_util::LengthLimitError>() {
+                        return json_error_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "MCP request body exceeds 4 MiB limit",
+                        );
+                    }
+                    return json_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "failed to read request body",
+                    );
+                }
+            };
+            handler
+                .handle(method, &subpath, &headers, collected.to_bytes())
+                .await
+        }
     }
 }
 
 async fn handle_jsonrpc_post(
     req: Request<Incoming>,
     shared: Arc<BridgeSharedState>,
+    session_ctx: Option<ToolCallContext>,
 ) -> Response<Full<Bytes>> {
     let limited = Limited::new(req.into_body(), MAX_MCP_REQUEST_BODY_BYTES);
     let collected = match limited.collect().await {
@@ -551,6 +975,7 @@ async fn handle_jsonrpc_post(
         &message.method,
         message.params.unwrap_or(Value::Null),
         &shared,
+        session_ctx.as_ref(),
     )
     .await;
     jsonrpc_response(StatusCode::OK, &response_value)
@@ -571,6 +996,7 @@ async fn dispatch_mcp_method(
     method: &str,
     params: Value,
     shared: &Arc<BridgeSharedState>,
+    session_ctx: Option<&ToolCallContext>,
 ) -> Value {
     match method {
         "initialize" => json!({
@@ -630,18 +1056,13 @@ async fn dispatch_mcp_method(
                 return jsonrpc_error_value(id, -32602, &format!("unknown MCP tool: {tool_name}"));
             };
 
-            match handler.call(arguments).await {
-                Ok(output) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{
-                            "type": "text",
-                            "text": output.text,
-                        }],
-                        "isError": output.is_error,
-                    }
-                }),
+            let call_res = match session_ctx {
+                Some(ctx) => handler.call_with_context(ctx, arguments).await,
+                None => handler.call(arguments).await,
+            };
+
+            match call_res {
+                Ok(output) => encode_tool_call_response(id, output),
                 Err(McpBridgeError::InvalidParams { message }) => {
                     jsonrpc_error_value(id, -32602, &message)
                 }
@@ -650,6 +1071,34 @@ async fn dispatch_mcp_method(
         }
         _ => jsonrpc_error_value(id, -32601, &format!("Method not found: {method}")),
     }
+}
+
+/// Encodes a `tools/call` [`McpToolOutput`] into a JSON-RPC 2.0 response envelope while enforcing
+/// the outbound `<= 4 MiB` ([`MAX_MCP_RESPONSE_BODY_BYTES`]) guardrail.
+fn encode_tool_call_response(id: Value, output: McpToolOutput) -> Value {
+    let envelope = json!({
+        "jsonrpc": "2.0",
+        "id": id.clone(),
+        "result": {
+            "content": output.content,
+            "isError": output.is_error,
+        }
+    });
+    let encoded_len = serde_json::to_vec(&envelope).map_or(usize::MAX, |v| v.len());
+    if encoded_len > MAX_MCP_RESPONSE_BODY_BYTES {
+        let message = format!(
+            "MCP tool output exceeds 4 MiB outbound limit ({encoded_len} bytes > {MAX_MCP_RESPONSE_BODY_BYTES} bytes)"
+        );
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [McpContentBlock::Text { text: message }],
+                "isError": true,
+            }
+        });
+    }
+    envelope
 }
 
 fn jsonrpc_error_value(id: Value, code: i64, message: &str) -> Value {
@@ -735,5 +1184,204 @@ mod tests {
         let mut null_origin = ok_cli;
         null_origin.insert(header::ORIGIN, HeaderValue::from_static("null"));
         assert!(validate_dns_rebinding_headers(&null_origin, host, origin).is_err());
+    }
+
+    struct ContextEchoTool;
+
+    impl McpToolHandler for ContextEchoTool {
+        fn descriptor(&self) -> McpToolDescriptor {
+            McpToolDescriptor {
+                name: "ctx_echo".to_owned(),
+                description: "Echoes multimodal content and ToolCallContext metadata".to_owned(),
+                input_schema: json!({ "type": "object" }),
+            }
+        }
+
+        fn call<'a>(
+            &'a self,
+            arguments: Value,
+        ) -> BoxFuture<'a, Result<McpToolOutput, McpBridgeError>> {
+            Box::pin(async move {
+                if arguments
+                    .get("oversized")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    return Ok(McpToolOutput::ok("x".repeat(MAX_MCP_RESPONSE_BODY_BYTES + 64)));
+                }
+                Ok(McpToolOutput::ok("no-context"))
+            })
+        }
+
+        fn call_with_context<'a>(
+            &'a self,
+            ctx: &'a ToolCallContext,
+            _arguments: Value,
+        ) -> BoxFuture<'a, Result<McpToolOutput, McpBridgeError>> {
+            Box::pin(async move {
+                Ok(McpToolOutput::ok_blocks(vec![
+                    McpContentBlock::Text {
+                        text: format!(
+                            "host={} thread={} run={} bot={:?} init={} depth={}",
+                            ctx.host_id.0,
+                            ctx.thread_id.0,
+                            ctx.run_id.0,
+                            ctx.bot_id,
+                            ctx.initiator_kind,
+                            ctx.handoff_depth
+                        ),
+                    },
+                    McpContentBlock::Image {
+                        data_base64: "iVBORw0KGgo=".to_owned(),
+                        mime_type: "image/png".to_owned(),
+                    },
+                ]))
+            })
+        }
+    }
+
+    struct EchoSubroute;
+
+    impl McpSubrouteHandler for EchoSubroute {
+        fn handle<'a>(
+            &'a self,
+            method: Method,
+            subpath: &'a str,
+            _headers: &'a HeaderMap,
+            body: Bytes,
+        ) -> BoxFuture<'a, Response<Full<Bytes>>> {
+            let method_str = method.to_string();
+            let subpath_owned = subpath.to_owned();
+            let body_str = String::from_utf8_lossy(&body).into_owned();
+            Box::pin(async move {
+                jsonrpc_response(
+                    StatusCode::OK,
+                    &json!({
+                        "method": method_str,
+                        "subpath": subpath_owned,
+                        "body": body_str,
+                    }),
+                )
+            })
+        }
+    }
+
+    async fn send_raw_http_post(
+        addr: SocketAddr,
+        path: &str,
+        body: &str,
+    ) -> (u16, Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect bridge");
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            addr.port(),
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.expect("write req");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.expect("read resp");
+        let text = String::from_utf8_lossy(&raw);
+        let (head, payload) = text.split_once("\r\n\r\n").expect("http split");
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .expect("http status");
+        let parsed: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn mcp_bridge_supports_multimodal_output_session_tokens_subroutes_and_4mib_guardrail() {
+        let bridge = McpBridge::start().await.expect("start bridge");
+        bridge.register_tool(Arc::new(ContextEchoTool));
+
+        let ep = bridge.endpoint();
+
+        // 1. Base route falls back to `call` (no session context).
+        let call_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "ctx_echo", "arguments": {} }
+        })
+        .to_string();
+        let (status, resp) = send_raw_http_post(ep.addr, &ep.path, &call_body).await;
+        assert_eq!(status, 200);
+        assert_eq!(resp["result"]["content"][0]["type"], "text");
+        assert_eq!(resp["result"]["content"][0]["text"], "no-context");
+        assert_eq!(resp["result"]["isError"], false);
+
+        // 2. Outbound > 4 MiB payload is capped cleanly as an error result.
+        let big_body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "ctx_echo", "arguments": { "oversized": true } }
+        })
+        .to_string();
+        let (status, resp) = send_raw_http_post(ep.addr, &ep.path, &big_body).await;
+        assert_eq!(status, 200);
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("4 MiB")
+        );
+
+        // 3. Per-run session token sub-route passes full `ToolCallContext` & returns multimodal blocks.
+        let (_ctrl, cancel) = crate::agents::adapter::CancelSignal::channel();
+        let lease = bridge.issue_session_token(ToolCallContext {
+            host_id: HostId("host-1".to_owned()),
+            thread_id: ThreadId("th-1".to_owned()),
+            run_id: RunId("run-1".to_owned()),
+            bot_id: Some("bot-alpha".to_owned()),
+            initiator_kind: "bot".to_owned(),
+            root_run_id: Some(RunId("run-root".to_owned())),
+            handoff_depth: 2,
+            cancel,
+        });
+        let session_path = lease.endpoint().path.clone();
+        let (status, resp) = send_raw_http_post(ep.addr, &session_path, &call_body).await;
+        assert_eq!(status, 200);
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(resp["result"]["content"][0]["type"], "text");
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("bot=Some(\"bot-alpha\")")
+        );
+        assert_eq!(resp["result"]["content"][1]["type"], "image");
+        assert_eq!(resp["result"]["content"][1]["data"], "iVBORw0KGgo=");
+        assert_eq!(resp["result"]["content"][1]["mimeType"], "image/png");
+
+        // Dropping the lease revokes the session token immediately -> 404.
+        drop(lease);
+        let (status, _) = send_raw_http_post(ep.addr, &session_path, &call_body).await;
+        assert_eq!(status, 404);
+
+        // 4. Pluggable sub-route rejects reserved `s` and dispatches mounted prefixes.
+        assert!(bridge.mount_subroute("s", Arc::new(EchoSubroute)).is_err());
+        let sub_ep = bridge
+            .mount_subroute("bots", Arc::new(EchoSubroute))
+            .expect("mount bots subroute");
+        let (status, resp) =
+            send_raw_http_post(ep.addr, &format!("{}/relay/tok1", sub_ep.path), "ping").await;
+        assert_eq!(status, 200);
+        assert_eq!(resp["subpath"], "/relay/tok1");
+        assert_eq!(resp["body"], "ping");
+
+        assert!(bridge.unmount_subroute("bots"));
+        let (status, _) =
+            send_raw_http_post(ep.addr, &format!("{}/relay/tok1", sub_ep.path), "ping").await;
+        assert_eq!(status, 404);
+
+        bridge.shutdown().await;
     }
 }
