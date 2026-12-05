@@ -22,7 +22,7 @@ use crate::app_update::{CURRENT_APP_VERSION, current_arch_badge, format_download
 use crate::host_bridge::format_relative_timestamp;
 use crate::state::{
     AppUpdatePhase, AppearanceFontSizeField, AppearanceHexField, AppearanceMenuKind, DesktopState,
-    GeneralDefaultsMenu, RemoteHostDialog, RemotePairingBanner, SettingsSection,
+    GeneralDefaultsMenu, RemoteHostDialog, RemotePairingBanner, RunningSendMode, SettingsSection,
 };
 use crate::state_sync::parse_pair_link_preview;
 use crate::ui::icons;
@@ -3523,6 +3523,19 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         },
     );
 
+    let running_send_pill = build_inline_choice_pill(
+        "general-running-send-mode",
+        &[
+            ("默认排队", RunningSendMode::Queue),
+            ("立即插话", RunningSendMode::Steer),
+        ],
+        state.settings.running_send_mode,
+        t,
+        |s, mode| {
+            s.set_running_send_mode(mode);
+        },
+    );
+
     let behavior_group = col()
         .w_full()
         .child(settings_group_header("会话与工作台", None, t))
@@ -3545,6 +3558,13 @@ fn build_general_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
             "默认权限策略",
             "新建会话时默认采用的 Agent 工具执行权限级别",
             perm_pill,
+            t,
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(settings_flat_row(
+            "运行中发送方式",
+            "Agent 执行时按 Enter 的默认行为，另一方式可随时用 ⌘↩ 触发",
+            running_send_pill,
             t,
         ))
         .child(hairline(t.hairline).w_full())

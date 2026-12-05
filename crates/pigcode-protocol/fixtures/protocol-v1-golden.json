@@ -54,6 +54,7 @@
       "thread.events",
       "run.start",
       "run.interrupt",
+      "run.steer",
       "command.receipt",
       "request.details",
       "run.respondApproval",
@@ -1194,6 +1195,21 @@
       "type": "RunInterruptResult",
       "value": {
         "interrupted": true,
+        "runId": "run_002"
+      }
+    },
+    {
+      "type": "RunSteerParams",
+      "value": {
+        "threadId": "th_001",
+        "runId": "run_002",
+        "text": "focus on unit tests first"
+      }
+    },
+    {
+      "type": "RunSteerResult",
+      "value": {
+        "steered": true,
         "runId": "run_002"
       }
     },

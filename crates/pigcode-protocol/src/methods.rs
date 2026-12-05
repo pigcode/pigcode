@@ -36,6 +36,7 @@ pub mod shared {
     pub const THREAD_EVENTS: &str = "thread.events";
     pub const RUN_START: &str = "run.start";
     pub const RUN_INTERRUPT: &str = "run.interrupt";
+    pub const RUN_STEER: &str = "run.steer";
     pub const COMMAND_RECEIPT: &str = "command.receipt";
     pub const REQUEST_DETAILS: &str = "request.details";
     pub const RUN_RESPOND_APPROVAL: &str = "run.respondApproval";
@@ -131,6 +132,7 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::THREAD_EVENTS,
     shared::RUN_START,
     shared::RUN_INTERRUPT,
+    shared::RUN_STEER,
     shared::COMMAND_RECEIPT,
     shared::REQUEST_DETAILS,
     shared::RUN_RESPOND_APPROVAL,
@@ -467,6 +469,27 @@ pub struct RunInterruptParams {
 #[serde(rename_all = "camelCase")]
 pub struct RunInterruptResult {
     pub interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSteerParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<AttachmentId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_refs: Vec<SkillRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSteerResult {
+    pub steered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
 }

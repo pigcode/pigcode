@@ -3818,6 +3818,100 @@ final class RunStartResult {
   String toString() => 'RunStartResult(receipt: $receipt, runId: $runId, status: $status)';
 }
 
+final class RunSteerParams {
+  const RunSteerParams({
+    this.attachmentIds = const <AttachmentId>[],
+    this.runId,
+    this.skillRefs = const <SkillRef>[],
+    required this.text,
+    required this.threadId,
+  });
+
+  factory RunSteerParams.fromJson(Map<String, Object?> json) {
+    return RunSteerParams(
+      attachmentIds: readOptionalJsonList<AttachmentId>(json, 'attachmentIds', (item) => coerceJsonString(item, 'attachmentIds')) ?? const <AttachmentId>[],
+      runId: readOptionalJsonString(json, 'runId'),
+      skillRefs: readOptionalJsonList<SkillRef>(json, 'skillRefs', (item) => SkillRef.fromJson(coerceJsonObject(item, 'skillRefs'))) ?? const <SkillRef>[],
+      text: readJsonString(json, 'text'),
+      threadId: readJsonString(json, 'threadId'),
+    );
+  }
+
+  final List<AttachmentId> attachmentIds;
+  final RunId? runId;
+  final List<SkillRef> skillRefs;
+  final String text;
+  final ThreadId threadId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (attachmentIds.isNotEmpty) 'attachmentIds': attachmentIds,
+        if (runId != null) 'runId': runId,
+        if (skillRefs.isNotEmpty) 'skillRefs': skillRefs.map((item) => item.toJson()).toList(),
+        'text': text,
+        'threadId': threadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is RunSteerParams &&
+          jsonDeepEquals(attachmentIds, other.attachmentIds) &&
+          runId == other.runId &&
+          jsonDeepEquals(skillRefs, other.skillRefs) &&
+          text == other.text &&
+          threadId == other.threadId);
+
+  @override
+  int get hashCode => Object.hash(
+        jsonDeepHash(attachmentIds),
+        runId.hashCode,
+        jsonDeepHash(skillRefs),
+        text.hashCode,
+        threadId.hashCode,
+      );
+
+  @override
+  String toString() => 'RunSteerParams(attachmentIds: $attachmentIds, runId: $runId, skillRefs: $skillRefs, text: $text, threadId: $threadId)';
+}
+
+final class RunSteerResult {
+  const RunSteerResult({
+    this.runId,
+    required this.steered,
+  });
+
+  factory RunSteerResult.fromJson(Map<String, Object?> json) {
+    return RunSteerResult(
+      runId: readOptionalJsonString(json, 'runId'),
+      steered: readJsonBool(json, 'steered'),
+    );
+  }
+
+  final RunId? runId;
+  final bool steered;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (runId != null) 'runId': runId,
+        'steered': steered,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is RunSteerResult &&
+          runId == other.runId &&
+          steered == other.steered);
+
+  @override
+  int get hashCode => Object.hash(
+        runId.hashCode,
+        steered.hashCode,
+      );
+
+  @override
+  String toString() => 'RunSteerResult(runId: $runId, steered: $steered)';
+}
+
 final class SkillDeleteParams {
   const SkillDeleteParams({
     required this.id,

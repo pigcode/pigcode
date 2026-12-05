@@ -477,6 +477,7 @@ impl DesktopRpcDispatcher {
             shared::THREAD_EVENTS => threads::thread_events(&self.inner, params).await,
             shared::RUN_START => runs::run_start(&self.inner, params).await,
             shared::RUN_INTERRUPT => runs::run_interrupt(&self.inner, params).await,
+            shared::RUN_STEER => runs::run_steer(&self.inner, params).await,
             shared::COMMAND_RECEIPT => runs::command_receipt(&self.inner, params).await,
             shared::REQUEST_DETAILS => runs::request_details(&self.inner, params).await,
             shared::RUN_RESPOND_APPROVAL => runs::run_respond_approval(&self.inner, params).await,

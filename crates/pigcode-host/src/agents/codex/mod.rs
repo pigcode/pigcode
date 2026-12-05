@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::agents::adapter::{
     ALL_PERMISSION_MODES, AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError,
     AgentFeatures, AgentLaunchConfig, AgentSlashCommand, BoxFuture, CreateSessionRequest,
-    RunEventSink, SendTurnRequest, TurnOutcome,
+    RunEventSink, SendTurnRequest, SteerTurnRequest, TurnOutcome,
 };
 use crate::agents::process_tree::{DEFAULT_TERMINATE_GRACE, ProcessTreeRegistry};
 
@@ -257,6 +257,24 @@ impl AgentAdapter for CodexAdapter {
                 s.request_interrupt().await;
             }
             Ok(())
+        })
+    }
+
+    fn steer_turn<'a>(
+        &'a self,
+        request: SteerTurnRequest,
+    ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        Box::pin(async move {
+            let session = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&request.session_id)
+                .cloned();
+            let Some(session) = session else {
+                return Ok(false);
+            };
+            session.steer_turn(request).await
         })
     }
 
@@ -547,5 +565,146 @@ for line in sys.stdin:
 
         adapter.dispose(&handle.session_id).await.expect("dispose");
         assert_eq!(adapter.active_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn codex_adapter_native_steer_turn_delivers_live_turn_steer_rpc() {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_path = dir.path().join("codex-steer-mock");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+active_turn = None
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"id": req_id, "result": {"userAgent": "codex-steer/0.173.0"}})
+    elif method == "initialized":
+        pass
+    elif method == "thread/start":
+        send({"id": req_id, "result": {"thread": {"id": "th_steer"}, "model": "gpt-5.4"}})
+    elif method == "turn/start":
+        active_turn = "turn_live_1"
+        send({"id": req_id, "result": {"turn": {"id": active_turn, "status": "inProgress"}}})
+        send({"method": "turn/started", "params": {"threadId": "th_steer", "turn": {"id": active_turn}}})
+    elif method == "turn/steer":
+        assert params.get("threadId") == "th_steer"
+        assert params.get("expectedTurnId") == active_turn
+        steered_text = params["input"][0]["text"]
+        send({"id": req_id, "result": {"turnId": active_turn}})
+        send({"method": "item/completed", "params": {
+            "threadId": "th_steer",
+            "item": {"id": "msg_steer", "type": "agentMessage", "text": f"Steered: {steered_text}"}
+        }})
+        send({"method": "turn/completed", "params": {
+            "threadId": "th_steer",
+            "turn": {"id": active_turn, "status": "completed"}
+        }})
+"#;
+        fs::write(&mock_path, script).expect("write steer mock");
+        let mut perms = fs::metadata(&mock_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_path, perms).unwrap();
+
+        let adapter = Arc::new(CodexAdapter::new());
+        let cfg = AgentLaunchConfig {
+            binary_path: Some(mock_path),
+            ..AgentLaunchConfig::default()
+        };
+        let handle = adapter
+            .create_session(CreateSessionRequest {
+                host_session_id: "hs_steer".into(),
+                thread_id: ThreadId("th_steer_1".into()),
+                cwd: dir.path().to_path_buf(),
+                resume_native_session_id: None,
+                fork_session: false,
+                policy: ExecutionPolicySnapshot::new(PermissionMode::FullAccess, false),
+                launch_config: cfg,
+                mcp_endpoint: None,
+                compiled_mcp: Vec::new(),
+                claude_settings_json: None,
+                capabilities_fingerprint: "fp_steer".into(),
+            })
+            .await
+            .expect("create_session");
+
+        let sink = Arc::new(CollectSink::new());
+        let interactions = Arc::new(AutoApproveInteractions::new());
+        let (_ctrl, cancel) = CancelSignal::channel();
+
+        let adapter_turn = Arc::clone(&adapter);
+        let sid_turn = handle.session_id.clone();
+        let cwd_turn = dir.path().to_path_buf();
+        let sink_turn = Arc::clone(&sink);
+        let turn_handle = tokio::spawn(async move {
+            adapter_turn
+                .send(
+                    SendTurnRequest {
+                        session_id: sid_turn,
+                        host_session_id: "hs_steer".into(),
+                        native_session_id: Some("th_steer".into()),
+                        thread_id: ThreadId("th_steer_1".into()),
+                        run_id: RunId("run_steer_1".into()),
+                        cwd: cwd_turn,
+                        prompt: "Start long task".into(),
+                        attachments: Vec::new(),
+                        skill_refs: Vec::new(),
+                        policy: ExecutionPolicySnapshot::new(PermissionMode::FullAccess, false),
+                        mcp_endpoint: None,
+                        compiled_mcp: Vec::new(),
+                        claude_settings_json: None,
+                        capabilities_fingerprint: "fp_steer".into(),
+                        cancel,
+                        interactions,
+                    },
+                    sink_turn,
+                )
+                .await
+        });
+
+        // Poll briefly until `active_turn` is registered and `steer_turn` returns `Ok(true)`.
+        let mut steered = false;
+        for _ in 0..40 {
+            if adapter
+                .steer_turn(SteerTurnRequest {
+                    session_id: handle.session_id.clone(),
+                    run_id: RunId("run_steer_1".into()),
+                    cwd: dir.path().to_path_buf(),
+                    prompt: "Focus on unit tests".into(),
+                    attachments: Vec::new(),
+                    skill_refs: Vec::new(),
+                })
+                .await
+                .expect("steer_turn")
+            {
+                steered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(steered, "expected live Codex turn/steer to succeed");
+
+        let outcome = turn_handle
+            .await
+            .expect("turn join")
+            .expect("turn outcome");
+        assert_eq!(outcome.stop_reason.as_deref(), Some("completed"));
+        let events = sink.snapshot();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::MessageAssistant { text, .. } if text == "Steered: Focus on unit tests"
+        )));
+
+        adapter.dispose(&handle.session_id).await.expect("dispose");
     }
 }

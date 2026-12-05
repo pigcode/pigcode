@@ -343,18 +343,9 @@ pub fn build_thread_open_params(
     Value::Object(obj)
 }
 
-/// Builds `turn/start` params including text, `localImage` attachments, `$skill` references,
-/// per-turn permission/sandbox overrides, effort, and optional `collaborationMode` for `plan_mode`.
+/// Builds Codex v2 `UserInput[]` items from prompt text and staged local image attachments.
 #[must_use]
-pub fn build_turn_start_params(
-    thread_id: &str,
-    cwd: &Path,
-    prompt: &str,
-    attachments: &[TurnImageAttachment],
-    _skill_refs: &[SkillRef],
-    policy: &ExecutionPolicySnapshot,
-    effective_model: Option<&str>,
-) -> Value {
+pub fn build_turn_input_items(prompt: &str, attachments: &[TurnImageAttachment]) -> Vec<Value> {
     let mut inputs: Vec<Value> = Vec::new();
     let trimmed = prompt.trim();
     if !trimmed.is_empty() {
@@ -382,6 +373,37 @@ pub fn build_turn_start_params(
             "text": "",
         }));
     }
+    inputs
+}
+
+/// Builds `turn/steer` JSON-RPC params injecting a mid-turn follow-up message into an active turn.
+#[must_use]
+pub fn build_turn_steer_params(
+    thread_id: &str,
+    expected_turn_id: &str,
+    prompt: &str,
+    attachments: &[TurnImageAttachment],
+) -> Value {
+    json!({
+        "threadId": thread_id,
+        "expectedTurnId": expected_turn_id,
+        "input": build_turn_input_items(prompt, attachments),
+    })
+}
+
+/// Builds `turn/start` params including text, `localImage` attachments, `$skill` references,
+/// per-turn permission/sandbox overrides, effort, and optional `collaborationMode` for `plan_mode`.
+#[must_use]
+pub fn build_turn_start_params(
+    thread_id: &str,
+    cwd: &Path,
+    prompt: &str,
+    attachments: &[TurnImageAttachment],
+    _skill_refs: &[SkillRef],
+    policy: &ExecutionPolicySnapshot,
+    effective_model: Option<&str>,
+) -> Value {
+    let inputs = build_turn_input_items(prompt, attachments);
 
     let mapped = map_permission_policy(policy.permission_mode);
     let mut obj = Map::new();

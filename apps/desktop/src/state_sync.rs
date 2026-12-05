@@ -22,10 +22,10 @@ use pigcode_protocol::{
     AgentUsageLimits, AgentVersionStatus, ApprovalDecision as ProtoApprovalDecision,
     CapabilityChangeKind, CheckpointId, CheckpointPhase as ProtoCheckpointPhase,
     DESKTOP_MAX_IMAGE_BYTES, DeviceRole, HostEvent, HostId, McpProbeSummary, McpServerEntry,
-    McpServerScope, McpServerSource, McpToolSummary, McpTransport, PermissionMode, ProjectId,
-    QuestionAnswer, RunId, SkillDetail, SkillRef, SkillScope, SkillSource, SkillSummary,
-    ThreadEventPayload, ThreadId, ThreadStatus, UsageLogSortBy, UsageRange, WorktreeId,
-    WorktreeStatus,
+    McpServerScope, McpServerSource, McpToolSummary, McpTransport, PendingRequestKind,
+    PermissionMode, ProjectId, QuestionAnswer, RunId, SkillDetail, SkillRef, SkillScope,
+    SkillSource, SkillSummary, ThreadEventPayload, ThreadId, ThreadStatus, UsageLogSortBy,
+    UsageRange, WorktreeId, WorktreeStatus,
 };
 use rune::{ClipboardContent, FileHandle, Image, ImageCache, Key, KeyEvent, Tx};
 
@@ -45,8 +45,9 @@ use crate::state::{
     CodexCreateAuthMode, CustomAcpDraft, DesktopState, HomeView, HostUiMeta, ImageLightboxState,
     LocalPreviewProbeStatus, McpEditorDraft, McpImportDraft, McpModal, McpTransportChoice,
     MultiInstanceProvider, NewInstanceDraft, OnboardingStep, OptimisticUserMessage, PrimaryNav,
-    ProjectUiItem, RemoteHostDialog, RemotePairingBanner, SAMPLE_DIFF_PATCH, ScheduledTask,
-    SecretKvRow, SettingsSection, SkillEditorDraft, SkillImportDraft, ThreadDisplay,
+    ProjectUiItem, QueuedFollowUp, RemoteHostDialog, RemotePairingBanner, RunningSendMode,
+    SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow, SettingsSection, SkillEditorDraft,
+    SkillImportDraft, ThreadDisplay,
     TurnCheckpointDiff, UsageAggSortBy, UsageDateField, UsageDropdownKind, UsageRingDisplay,
     UsageTopTab, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind,
     detect_claude_gateway_preset, sample_usage_summary, schedule_label_for_mins,
@@ -342,6 +343,7 @@ impl DesktopState {
                 let mut should_fetch_attachments = None;
                 let mut newly_added_project = None;
                 let mut cap_changed = None;
+                let mut terminal_run_thread: Option<(String, bool)> = None;
                 match &event {
                     HostEvent::ProjectChanged { project, removed } if !removed => {
                         self.expanded_projects.insert(project.id.0.clone());
@@ -351,6 +353,16 @@ impl DesktopState {
                         cap_changed = Some(*kind);
                     }
                     HostEvent::ThreadEvent { event: tev } => {
+                        match &tev.payload {
+                            ThreadEventPayload::RunCompleted { .. } => {
+                                terminal_run_thread = Some((tev.thread_id.0.clone(), true));
+                            }
+                            ThreadEventPayload::RunInterrupted { .. }
+                            | ThreadEventPayload::RunFailed { .. } => {
+                                terminal_run_thread = Some((tev.thread_id.0.clone(), false));
+                            }
+                            _ => {}
+                        }
                         let is_active_thread = matches!(
                             &self.home_view,
                             HomeView::Thread(tid) if tid == &tev.thread_id.0
@@ -450,6 +462,10 @@ impl DesktopState {
                     self.refresh_active_diff();
                     self.fetch_missing_turn_checkpoint_diffs(&tid);
                     self.workbench.files.refresh();
+                }
+
+                if let Some((tid, completed_cleanly)) = terminal_run_thread {
+                    self.handle_thread_run_terminal(&tid, completed_cleanly);
                 }
             }
             BridgeEvent::ProjectAdded { host_id, project } => {
@@ -1714,6 +1730,14 @@ impl DesktopState {
                 }
                 self.show_toast(error);
             }
+            BridgeEvent::RunSteerOutcome {
+                local_steer_id,
+                thread_id,
+                steered,
+                error,
+            } => {
+                self.handle_run_steer_outcome(local_steer_id, thread_id, steered, error);
+            }
             BridgeEvent::HostStatusLoaded { host_id, status } => {
                 self.settings.host_m3_status.insert(host_id.0, status);
             }
@@ -1807,6 +1831,7 @@ impl DesktopState {
             return;
         }
         self.reconcile_live_sends();
+        self.sync_approval_deny_feedback_target();
 
         // 1. Hosts (local first, then remotes alphabetically).
         let mut slots: Vec<_> = self.store.host_slots().cloned().collect();
@@ -2481,16 +2506,14 @@ impl DesktopState {
         self.store.timeline(&ThreadId(tid.clone()))
     }
 
-    /// Returns whether the currently viewed thread has an active queued/running Agent turn.
+    /// Returns whether `thread_id` currently has an active queued/running Agent turn.
     #[must_use]
-    pub fn is_active_thread_running(&self) -> bool {
+    pub fn is_thread_running(&self, thread_id: &str) -> bool {
         if !self.live_mode {
             return false;
         }
-        let HomeView::Thread(tid) = &self.home_view else {
-            return false;
-        };
-        let th_running = self.store.thread(&ThreadId(tid.clone())).is_some_and(|t| {
+        let tid = ThreadId(thread_id.to_owned());
+        let th_running = self.store.thread(&tid).is_some_and(|t| {
             matches!(
                 t.status,
                 ThreadStatus::Queued | ThreadStatus::Running | ThreadStatus::WaitingApproval
@@ -2498,9 +2521,107 @@ impl DesktopState {
         });
         let tl_running = self
             .store
-            .timeline(&ThreadId(tid.clone()))
+            .timeline(&tid)
             .is_some_and(ThreadTimeline::is_active);
         th_running || tl_running
+    }
+
+    /// Returns whether `thread_id` currently has an unresolved approval or question request.
+    #[must_use]
+    pub fn thread_has_pending_request(&self, thread_id: &str) -> bool {
+        self.store
+            .timeline(&ThreadId(thread_id.to_owned()))
+            .and_then(ThreadTimeline::first_pending_request)
+            .is_some()
+    }
+
+    /// Returns whether the currently viewed thread has an active queued/running Agent turn.
+    #[must_use]
+    pub fn is_active_thread_running(&self) -> bool {
+        let HomeView::Thread(tid) = &self.home_view else {
+            return false;
+        };
+        self.is_thread_running(tid)
+    }
+
+    /// Returns the locally queued follow-up messages for `thread_id`.
+    #[must_use]
+    pub fn queued_follow_ups(&self, thread_id: &str) -> &[QueuedFollowUp] {
+        self.thread_follow_up_queues
+            .get(thread_id)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns the locally queued follow-up messages for the currently viewed thread.
+    #[must_use]
+    pub fn active_thread_queued_follow_ups(&self) -> &[QueuedFollowUp] {
+        let HomeView::Thread(tid) = &self.home_view else {
+            return &[];
+        };
+        self.queued_follow_ups(tid)
+    }
+
+    /// Returns the effective running send behavior (`Queue` vs `Steer`), optionally inverted
+    /// when the user invokes the opposite shortcut (`⌘↩` / `Ctrl+↩`).
+    #[must_use]
+    pub fn effective_running_send_mode(&self, invert: bool) -> RunningSendMode {
+        match (self.settings.running_send_mode, invert) {
+            (RunningSendMode::Queue, false) | (RunningSendMode::Steer, true) => {
+                RunningSendMode::Queue
+            }
+            (RunningSendMode::Steer, false) | (RunningSendMode::Queue, true) => {
+                RunningSendMode::Steer
+            }
+        }
+    }
+
+    /// Updates the global `运行中发送方式` preference (`默认排队` / `立即插话`) and persists it.
+    pub fn set_running_send_mode(&mut self, mode: RunningSendMode) {
+        if self.settings.running_send_mode == mode {
+            return;
+        }
+        self.settings.running_send_mode = mode;
+        self.persist_ui_prefs();
+    }
+
+    /// Returns whether the idle Codex/ACP "按此计划执行" convenience action bar should appear.
+    #[must_use]
+    pub fn should_show_plan_execute_bar(&self) -> bool {
+        if !self.selected_plan_mode || self.is_active_thread_running() {
+            return false;
+        }
+        let Some(tl) = self.active_timeline() else {
+            return false;
+        };
+        if tl.first_pending_request().is_some() {
+            return false;
+        }
+        !tl.plan_steps.is_empty()
+            || tl.events.iter().any(|ev| {
+                matches!(
+                    ev.payload,
+                    ThreadEventPayload::MessageAssistant { .. }
+                        | ThreadEventPayload::PlanUpdated { .. }
+                )
+            })
+    }
+
+    fn allocate_follow_up_id(&mut self) -> u64 {
+        let id = self.next_follow_up_id;
+        self.next_follow_up_id = self.next_follow_up_id.saturating_add(1);
+        id
+    }
+
+    fn sync_approval_deny_feedback_target(&mut self) {
+        let current_id = self
+            .active_timeline()
+            .and_then(ThreadTimeline::first_pending_request)
+            .map(|r| r.id.0.clone());
+        if current_id != self.approval_deny_feedback_req_id {
+            self.approval_deny_feedback_req_id = current_id;
+            self.approval_deny_feedback_open = false;
+            self.approval_deny_feedback_edit.replace_text("");
+        }
     }
 
     /// Returns available Agent instances for the currently selected Host in the Composer.
@@ -2980,10 +3101,21 @@ impl DesktopState {
     }
 
     /// Handles a key event inside the Composer `TextArea`, automatically routing Enter submission
-    /// to real slash commands or `thread.create` / `run.start` RPCs in live mode and triggering
-    /// Rune `Tx::launch` composer-to-transcript bubble flights while preserving M0 Gate 1 behavior.
+    /// to real slash commands or `thread.create` / `run.start` / queue-or-steer RPCs in live mode
+    /// and triggering Rune `Tx::launch` composer-to-transcript bubble flights while preserving M0 Gate 1 behavior.
     pub fn handle_composer_key_tx(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if self.active_thread_offline_host().is_some() {
+            return true;
+        }
+        let is_mod_enter = !self.composer.is_composing()
+            && ev.key == Key::Enter
+            && !ev.mods.shift
+            && (ev.mods.cmd || ev.mods.ctrl);
+        if is_mod_enter
+            && !self.composer.has_content()
+            && !self.approval_deny_feedback_open
+            && self.try_quick_confirm_pending_request()
+        {
             return true;
         }
         let is_plain_or_mod_enter = !self.composer.is_composing()
@@ -3027,8 +3159,15 @@ impl DesktopState {
         }
         if self.composer.submit_count > before {
             if self.live_mode {
+                let running_mode = self.effective_running_send_mode(is_mod_enter);
                 if let Some(msg) = self.composer.messages.last().cloned() {
-                    self.dispatch_submitted_message(msg.text, msg.attachments, msg.skill_refs, tx);
+                    self.dispatch_submitted_message_with_mode(
+                        msg.text,
+                        msg.attachments,
+                        msg.skill_refs,
+                        Some(running_mode),
+                        tx,
+                    );
                 }
             } else {
                 if was_new_thread {
@@ -3065,6 +3204,20 @@ impl DesktopState {
     }
 
     pub(crate) fn submit_composer_live_tx(&mut self, tx: &mut Tx) {
+        self.submit_composer_with_running_mode_tx(None, tx);
+    }
+
+    /// Submits the composer in live mode, optionally overriding the running send mode
+    /// (`Queue` vs `Steer`) when the active thread is already running.
+    pub fn submit_composer_with_running_mode_tx(
+        &mut self,
+        override_mode: Option<RunningSendMode>,
+        tx: &mut Tx,
+    ) {
+        if !self.live_mode {
+            self.submit_composer_tx(tx);
+            return;
+        }
         if let Some(host) = self.active_thread_offline_host() {
             self.show_toast(format!("主机「{}」当前离线，重连后可继续发送", host.name));
             return;
@@ -3090,7 +3243,13 @@ impl DesktopState {
         if self.composer.submit()
             && let Some(msg) = self.composer.messages.last().cloned()
         {
-            self.dispatch_submitted_message(msg.text, msg.attachments, msg.skill_refs, tx);
+            self.dispatch_submitted_message_with_mode(
+                msg.text,
+                msg.attachments,
+                msg.skill_refs,
+                override_mode,
+                tx,
+            );
         }
     }
 
@@ -3152,8 +3311,40 @@ impl DesktopState {
         skill_refs: Vec<SkillRef>,
         tx: &mut Tx,
     ) {
+        self.dispatch_submitted_message_with_mode(text, attachments, skill_refs, None, tx);
+    }
+
+    fn dispatch_submitted_message_with_mode(
+        &mut self,
+        text: String,
+        attachments: Vec<ComposerImageDraft>,
+        skill_refs: Vec<SkillRef>,
+        override_running_mode: Option<RunningSendMode>,
+        tx: &mut Tx,
+    ) {
         self.user_message_menu = None;
         let created_at_ms = chrono::Utc::now().timestamp_millis();
+        if let HomeView::Thread(tid) = self.home_view.clone()
+            && self.is_thread_running(&tid)
+        {
+            let mode = override_running_mode.unwrap_or(self.settings.running_send_mode);
+            let item = QueuedFollowUp {
+                id: self.allocate_follow_up_id(),
+                text,
+                attachments,
+                skill_refs,
+                instance_id: self.selected_instance_id.clone(),
+                model_id: self.selected_model_id.clone(),
+                effort: self.effective_selected_effort(),
+                permission_mode: self.selected_permission_mode,
+                plan_mode: self.selected_plan_mode,
+            };
+            match mode {
+                RunningSendMode::Queue => self.enqueue_follow_up(&tid, item),
+                RunningSendMode::Steer => self.start_steer_follow_up(&tid, item),
+            }
+            return;
+        }
         let upload_images: Vec<UploadImagePayload> = attachments
             .iter()
             .map(|img| UploadImagePayload {
@@ -3235,6 +3426,7 @@ impl DesktopState {
                     self.show_toast(format!("主机「{}」当前离线，重连后可继续发送", host.name));
                     return;
                 }
+                self.user_interrupted_threads.remove(&tid);
                 let baseline_seq = self
                     .store
                     .timeline(&th.id)
@@ -3271,14 +3463,305 @@ impl DesktopState {
         }
     }
 
-    /// Sends `run.interrupt` for the currently active thread.
+    pub fn enqueue_follow_up(&mut self, tid: &str, item: QueuedFollowUp) {
+        self.thread_follow_up_queues
+            .entry(tid.to_owned())
+            .or_default()
+            .push(item);
+        self.show_toast("已加入待发队列（本轮结束后自动发送）");
+    }
+
+    pub fn start_steer_follow_up(&mut self, tid: &str, item: QueuedFollowUp) {
+        let Some(th) = self.store.thread(&ThreadId(tid.to_owned())).cloned() else {
+            self.enqueue_follow_up(tid, item);
+            return;
+        };
+        if let Some(host_name) = self
+            .host_meta(&th.host_id.0)
+            .filter(|h| !h.online)
+            .map(|h| h.name.clone())
+        {
+            self.thread_follow_up_queues
+                .entry(tid.to_owned())
+                .or_default()
+                .insert(0, item);
+            self.show_toast(format!("主机「{host_name}」当前离线，已暂存至待发队列"));
+            return;
+        }
+        if !self.is_thread_running(tid) {
+            self.dispatch_queued_follow_up_now(tid, item);
+            return;
+        }
+        self.user_interrupted_threads.remove(tid);
+        let local_steer_id = self.allocate_follow_up_id();
+        let upload_images: Vec<UploadImagePayload> = item
+            .attachments
+            .iter()
+            .map(|img| UploadImagePayload {
+                local_id: img.local_id,
+                file_name: img.file_name.clone(),
+                mime_type: img.mime_type.clone(),
+                bytes: Arc::clone(&img.bytes),
+            })
+            .collect();
+        let run_id = self
+            .store
+            .timeline(&th.id)
+            .and_then(|tl| tl.active_run.as_ref().map(|r| r.id.clone()))
+            .or(th.last_run_id);
+        let text = item.text.clone();
+        let skill_refs = item.skill_refs.clone();
+        self.pending_steer_inflight
+            .insert(local_steer_id, (tid.to_owned(), item));
+        self.send_bridge(BridgeCommand::RunSteer {
+            local_steer_id,
+            host_id: th.host_id,
+            thread_id: th.id,
+            run_id,
+            text,
+            images: upload_images,
+            skill_refs,
+        });
+    }
+
+    /// Removes `item_id` from the active thread's follow-up queue and either steers the live run
+    /// (if running) or immediately dispatches it (if idle).
+    pub fn steer_queued_follow_up(&mut self, item_id: u64) {
+        let HomeView::Thread(tid) = self.home_view.clone() else {
+            return;
+        };
+        let Some(item) = self.take_queued_follow_up(&tid, item_id) else {
+            return;
+        };
+        if self.is_thread_running(&tid) {
+            self.start_steer_follow_up(&tid, item);
+        } else {
+            self.dispatch_queued_follow_up_now(&tid, item);
+        }
+    }
+
+    /// Pops `item_id` from the active thread's queue into the composer for editing (preserving any
+    /// non-empty composer draft by pushing it to the queue first so nothing is lost).
+    pub fn edit_queued_follow_up(&mut self, item_id: u64) {
+        let HomeView::Thread(tid) = self.home_view.clone() else {
+            return;
+        };
+        let Some(item) = self.take_queued_follow_up(&tid, item_id) else {
+            return;
+        };
+        if self.composer.has_content() {
+            let current_text = self.composer.edit.text.trim().to_owned();
+            let current_attachments = std::mem::take(&mut self.composer.pending_images);
+            let current_skills = std::mem::take(&mut self.composer.pending_skills);
+            let saved = QueuedFollowUp {
+                id: self.allocate_follow_up_id(),
+                text: current_text,
+                attachments: current_attachments,
+                skill_refs: current_skills,
+                instance_id: self.selected_instance_id.clone(),
+                model_id: self.selected_model_id.clone(),
+                effort: self.effective_selected_effort(),
+                permission_mode: self.selected_permission_mode,
+                plan_mode: self.selected_plan_mode,
+            };
+            self.thread_follow_up_queues
+                .entry(tid)
+                .or_default()
+                .push(saved);
+        }
+        self.composer.edit.replace_text(&item.text);
+        self.composer.edit.set_caret(self.composer.edit.text.len());
+        self.composer.pending_images.clear();
+        for draft in item.attachments {
+            let _ = self.cache_composer_image_handle(&draft);
+            self.composer.pending_images.push(draft);
+        }
+        self.composer.pending_skills = item.skill_refs;
+        self.composer.sync_after_change();
+    }
+
+    /// Removes `item_id` from the active thread's follow-up queue.
+    pub fn remove_queued_follow_up(&mut self, item_id: u64) {
+        let HomeView::Thread(tid) = self.home_view.clone() else {
+            return;
+        };
+        let _ = self.take_queued_follow_up(&tid, item_id);
+    }
+
+    fn take_queued_follow_up(&mut self, tid: &str, item_id: u64) -> Option<QueuedFollowUp> {
+        let queue = self.thread_follow_up_queues.get_mut(tid)?;
+        let pos = queue.iter().position(|q| q.id == item_id)?;
+        let item = queue.remove(pos);
+        if queue.is_empty() {
+            self.thread_follow_up_queues.remove(tid);
+            self.follow_up_queue_expanded = false;
+        }
+        Some(item)
+    }
+
+    fn pop_front_queued_follow_up(&mut self, tid: &str) -> Option<QueuedFollowUp> {
+        let queue = self.thread_follow_up_queues.get_mut(tid)?;
+        if queue.is_empty() {
+            return None;
+        }
+        let item = queue.remove(0);
+        if queue.is_empty() {
+            self.thread_follow_up_queues.remove(tid);
+            self.follow_up_queue_expanded = false;
+        }
+        Some(item)
+    }
+
+    pub fn dispatch_queued_follow_up_now(&mut self, tid: &str, item: QueuedFollowUp) {
+        let Some(th) = self.store.thread(&ThreadId(tid.to_owned())).cloned() else {
+            return;
+        };
+        if let Some(host_name) = self
+            .host_meta(&th.host_id.0)
+            .filter(|h| !h.online)
+            .map(|h| h.name.clone())
+        {
+            self.thread_follow_up_queues
+                .entry(tid.to_owned())
+                .or_default()
+                .insert(0, item);
+            self.show_toast(format!("主机「{host_name}」当前离线，已保留待发消息"));
+            return;
+        }
+        self.user_interrupted_threads.remove(tid);
+        let upload_images: Vec<UploadImagePayload> = item
+            .attachments
+            .iter()
+            .map(|img| UploadImagePayload {
+                local_id: img.local_id,
+                file_name: img.file_name.clone(),
+                mime_type: img.mime_type.clone(),
+                bytes: Arc::clone(&img.bytes),
+            })
+            .collect();
+        let baseline_seq = self
+            .store
+            .timeline(&th.id)
+            .and_then(|tl| tl.events.last().map(|e| e.seq))
+            .unwrap_or(0);
+        let local_id = self.allocate_local_send_id();
+        self.pending_live_sends.push(OptimisticUserMessage {
+            id: local_id,
+            thread_id: Some(tid.to_owned()),
+            text: item.text.clone(),
+            attachments: item.attachments,
+            skill_refs: item.skill_refs.clone(),
+            baseline_seq,
+            matched_seq: None,
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+        });
+        if matches!(&self.home_view, HomeView::Thread(active_tid) if active_tid == tid) {
+            self.pending_scroll_transcript_bottom = true;
+        }
+        self.send_bridge(BridgeCommand::RunStart {
+            local_send_id: local_id,
+            host_id: th.host_id,
+            thread_id: th.id,
+            text: item.text,
+            instance_id: item.instance_id,
+            model_id: item.model_id,
+            effort: item.effort,
+            permission_mode: Some(item.permission_mode),
+            plan_mode: Some(item.plan_mode),
+            images: upload_images,
+            skill_refs: item.skill_refs,
+        });
+    }
+
+    pub fn handle_run_steer_outcome(
+        &mut self,
+        local_steer_id: u64,
+        _thread_id: ThreadId,
+        steered: bool,
+        error: Option<String>,
+    ) {
+        let Some((tid, item)) = self.pending_steer_inflight.remove(&local_steer_id) else {
+            return;
+        };
+        if let Some(err) = error {
+            self.thread_follow_up_queues
+                .entry(tid)
+                .or_default()
+                .insert(0, item);
+            self.show_toast(err);
+            return;
+        }
+        if steered {
+            self.show_toast("已实时插话到当前回合");
+            return;
+        }
+        // Native mid-turn steering not supported or no active turn: gracefully interrupt then send
+        // (or send immediately if the turn already finished in the meantime).
+        if !self.is_thread_running(&tid) {
+            self.dispatch_queued_follow_up_now(&tid, item);
+            return;
+        }
+        if let Some(previous) = self.pending_steer_after_interrupt.insert(tid.clone(), item) {
+            self.thread_follow_up_queues
+                .entry(tid.clone())
+                .or_default()
+                .insert(0, previous);
+        }
+        if let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned() {
+            let run_id = self
+                .store
+                .timeline(&th.id)
+                .and_then(|tl| tl.active_run.as_ref().map(|r| r.id.clone()))
+                .or(th.last_run_id);
+            self.send_bridge(BridgeCommand::RunInterrupt {
+                host_id: th.host_id,
+                thread_id: th.id,
+                run_id,
+            });
+            self.show_toast("正在中断当前回合以发送插话…");
+        }
+    }
+
+    fn handle_thread_run_terminal(&mut self, tid: &str, completed_cleanly: bool) {
+        // 1. A steer fallback waiting for `run.interrupt` always dispatches immediately.
+        if let Some(steer_item) = self.pending_steer_after_interrupt.remove(tid) {
+            self.user_interrupted_threads.remove(tid);
+            self.dispatch_queued_follow_up_now(tid, steer_item);
+            return;
+        }
+        let user_stopped = self.user_interrupted_threads.remove(tid);
+        if !completed_cleanly || user_stopped {
+            if !self.queued_follow_ups(tid).is_empty()
+                && matches!(&self.home_view, HomeView::Thread(active_tid) if active_tid == tid)
+            {
+                self.show_toast("已保留待发队列中的消息，可编辑或点击发送");
+            }
+            return;
+        }
+        // 2. Normal completion: auto-drain the front queued follow-up when idle with no pending prompt.
+        if self.is_thread_running(tid) || self.thread_has_pending_request(tid) {
+            return;
+        }
+        if let Some(next_item) = self.pop_front_queued_follow_up(tid) {
+            self.dispatch_queued_follow_up_now(tid, next_item);
+        }
+    }
+
+    /// Sends `run.interrupt` for the currently active thread (preserving any queued follow-ups).
     pub fn interrupt_active_run(&mut self) {
-        let HomeView::Thread(tid) = &self.home_view else {
+        let HomeView::Thread(tid) = self.home_view.clone() else {
             return;
         };
         let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned() else {
             return;
         };
+        self.user_interrupted_threads.insert(tid.clone());
+        if let Some(pending_steer) = self.pending_steer_after_interrupt.remove(&tid) {
+            self.thread_follow_up_queues
+                .entry(tid)
+                .or_default()
+                .insert(0, pending_steer);
+        }
         let run_id: Option<RunId> = self
             .store
             .timeline(&th.id)
@@ -3294,6 +3777,15 @@ impl DesktopState {
 
     /// Responds to the first pending approval request on the active thread.
     pub fn respond_pending_approval(&mut self, decision: ProtoApprovalDecision) {
+        self.respond_pending_approval_with_reason(decision, None);
+    }
+
+    /// Responds to the first pending approval request on the active thread with optional feedback.
+    pub fn respond_pending_approval_with_reason(
+        &mut self,
+        decision: ProtoApprovalDecision,
+        reason: Option<String>,
+    ) {
         let HomeView::Thread(tid) = &self.home_view else {
             return;
         };
@@ -3308,12 +3800,53 @@ impl DesktopState {
         else {
             return;
         };
+        let cleaned_reason = reason
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty());
+        self.approval_deny_feedback_open = false;
+        self.approval_deny_feedback_edit.replace_text("");
         self.send_bridge(BridgeCommand::RespondApproval {
             host_id: th.host_id,
             request_id: req.id,
             decision,
-            reason: None,
+            reason: cleaned_reason,
         });
+    }
+
+    /// Submits a `Deny` response using the current inline feedback text input.
+    pub fn submit_pending_approval_deny_feedback(&mut self) {
+        let reason = self.approval_deny_feedback_edit.text.trim().to_owned();
+        self.respond_pending_approval_with_reason(
+            ProtoApprovalDecision::Deny,
+            (!reason.is_empty()).then_some(reason),
+        );
+    }
+
+    /// Quick-confirms the active thread's pending Approval (`AllowOnce`) or Question card on `⌘↩`.
+    pub fn try_quick_confirm_pending_request(&mut self) -> bool {
+        let Some(req) = self
+            .active_timeline()
+            .and_then(ThreadTimeline::first_pending_request)
+            .cloned()
+        else {
+            return false;
+        };
+        match req.kind {
+            PendingRequestKind::Approval => {
+                self.respond_pending_approval(ProtoApprovalDecision::AllowOnce);
+                true
+            }
+            PendingRequestKind::Question => {
+                self.submit_pending_question();
+                true
+            }
+        }
+    }
+
+    /// Exits Plan Mode on the active thread and dispatches an execution prompt for the produced plan.
+    pub fn execute_current_plan_tx(&mut self, tx: &mut Tx) {
+        self.selected_plan_mode = false;
+        self.submit_plain_prompt_tx("请按照上述计划开始实施。".to_owned(), tx);
     }
 
     /// Toggles an option for a pending `AskUserQuestion` prompt.
@@ -4679,6 +5212,7 @@ impl DesktopState {
             restore_last_thread: Some(self.settings.restore_last_thread),
             last_thread_id,
             default_permission_mode: Some(self.settings.default_permission_mode),
+            running_send_mode: Some(self.settings.running_send_mode),
             host_colors,
             appearance: Some(self.appearance.clone()),
             thread_details_open: Some(self.thread_details_open),
@@ -4746,6 +5280,9 @@ impl DesktopState {
         if let Some(perm) = prefs.default_permission_mode {
             self.settings.default_permission_mode = perm;
             self.selected_permission_mode = perm;
+        }
+        if let Some(mode) = prefs.running_send_mode {
+            self.settings.running_send_mode = mode;
         }
         if let Some(completed) = prefs.onboarding_completed {
             self.settings.onboarding_completed = completed;

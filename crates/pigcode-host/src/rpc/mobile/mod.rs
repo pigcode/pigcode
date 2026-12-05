@@ -728,6 +728,7 @@ impl MobileRpcDispatcher {
             shared::THREAD_EVENTS => thread::handle_thread_events(self, id, params).await,
             shared::RUN_START => runs::handle_run_start(self, peer, id, params).await,
             shared::RUN_INTERRUPT => runs::handle_run_interrupt(self, id, params).await,
+            shared::RUN_STEER => runs::handle_run_steer(self, peer, id, params).await,
             shared::COMMAND_RECEIPT => runs::handle_command_receipt(self, id, params).await,
             shared::REQUEST_DETAILS => requests::handle_request_details(self, id, params).await,
             shared::RUN_RESPOND_APPROVAL => {

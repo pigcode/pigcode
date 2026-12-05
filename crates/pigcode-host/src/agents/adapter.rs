@@ -497,6 +497,18 @@ pub fn format_prompt_with_attachment_fallback(
     }
 }
 
+/// Parameters passed to [`AgentAdapter::steer_turn`] to inject a mid-turn follow-up message
+/// into an actively running Agent turn without interrupting it.
+#[derive(Debug, Clone)]
+pub struct SteerTurnRequest {
+    pub session_id: String,
+    pub run_id: RunId,
+    pub cwd: PathBuf,
+    pub prompt: String,
+    pub attachments: Vec<TurnImageAttachment>,
+    pub skill_refs: Vec<SkillRef>,
+}
+
 /// Parameters passed to [`AgentAdapter::send`] to execute one turn on a session.
 pub struct SendTurnRequest {
     /// Adapter session handle ID returned by [`AgentAdapter::create_session`].
@@ -848,6 +860,17 @@ pub trait AgentAdapter: Send + Sync {
         session_id: &'a str,
         run_id: &'a RunId,
     ) -> BoxFuture<'a, Result<(), AgentError>>;
+
+    /// Attempts to inject a live mid-turn steering message into an active turn without
+    /// interrupting it (for adapters that support native steering such as `codex app-server`'s
+    /// `turn/steer`). Returns `Ok(true)` when accepted natively, or `Ok(false)` when unsupported
+    /// so the caller can fall back to interrupt-and-resume.
+    fn steer_turn<'a>(
+        &'a self,
+        _request: SteerTurnRequest,
+    ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        Box::pin(async { Ok(false) })
+    }
 
     /// Releases live resources associated with an adapter session.
     fn dispose<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), AgentError>>;

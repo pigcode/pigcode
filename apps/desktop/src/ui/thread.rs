@@ -18,8 +18,8 @@ use rune::{
 use rune_kit::{Placement, Switch, TextArea, TextInput, popover, scrim};
 
 use crate::state::{
-    ApprovalDecision, DesktopState, HomeView, SCHEDULE_PRESETS, ScheduledTask, SplitterId,
-    TERMINAL_DRAWER_DEFAULT_FRAC,
+    ApprovalDecision, DesktopState, HomeView, RunningSendMode, SCHEDULE_PRESETS, ScheduledTask,
+    SplitterId, TERMINAL_DRAWER_DEFAULT_FRAC,
 };
 use crate::terminal_view::{TerminalSurfaceKeys, build_terminal_surface_with_keys};
 use crate::ui::icons;
@@ -27,7 +27,8 @@ use crate::ui::model_picker::build_composer_agent_selector;
 use crate::ui::settings::{instant_interactive, status_dot_label};
 use crate::ui::settings_agents::{format_remaining_percent, format_reset_countdown};
 use crate::ui::theme::{HostDotColor, PigcodeTheme};
-use crate::ui::transcript::{TRANSCRIPT_DOCK_W, build_transcript_stage};
+use crate::ui::transcript::{TRANSCRIPT_DOCK_W, build_transcript_stage, render_styled_markdown};
+use serde_json::Value;
 
 /// Critically damped panel motion shared by the center column, composer dock, and terminal drawer
 /// so collapse/expand frames remain strictly 1:1 synchronized.
@@ -1343,10 +1344,18 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
         mount_composer_popup(state, t, "composer_box", layer);
         let drop_hover = state.composer.image_drop_hover;
         let expanded = state.composer.is_expanded(false) || drop_hover;
+        let composer_placeholder = if state.is_active_thread_running() {
+            match state.settings.running_send_mode {
+                RunningSendMode::Queue => "接着说…（Enter 排队，⌘↩ 立即插话）",
+                RunningSendMode::Steer => "接着说…（Enter 立即插话，⌘↩ 排队）",
+            }
+        } else {
+            "接着说…"
+        };
         let editor = TextArea::new(&state.composer.edit)
             .plain()
             .label("会话输入框")
-            .placeholder("接着说…")
+            .placeholder(composer_placeholder)
             .auto_grow(1, 6)
             .width(None)
             .on_edit(|s: &mut DesktopState| &mut s.composer.edit)
@@ -1464,12 +1473,18 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .child(right_cluster)
         };
 
+        let sticky_plan_bar = build_sticky_plan_progress_bar(state, t);
+        let plan_execute_bar = build_plan_execute_bar(state, t);
+        let follow_up_queue = build_composer_follow_up_queue_strip(state, t);
         let quota_banner = build_composer_quota_banner(state, t);
         let mut inner = col()
             .w_full()
             .min_w(0.0)
             .gap(8.0)
-            .children(pending_card.map(|card| el().w_full().px(12.0).child(card)))
+            .children(pending_card)
+            .children(sticky_plan_bar)
+            .children(plan_execute_bar)
+            .children(follow_up_queue)
             .children(quota_banner)
             .child(composer_card);
         if !state.appearance.full_width_page {
@@ -1960,6 +1975,9 @@ fn build_live_pending_request_card(
         PendingRequestKind::Approval => {
             let approval = req.approval.as_ref();
             let tool_name = approval.map_or("工具调用", |a| a.tool_name.as_str());
+            if tool_name == "ExitPlanMode" {
+                return build_live_plan_approval_card(req, state, t);
+            }
             let title = approval
                 .and_then(|a| a.summary.as_deref())
                 .filter(|s| !s.trim().is_empty())
@@ -1977,10 +1995,52 @@ fn build_live_pending_request_card(
             let copy_key = format!("approval-copy:{}", req.id.0);
             let copied = state.is_copied_feedback_active(&copy_key);
             let allows_session = approval.is_some_and(|a| a.allows_session_grant);
+            let diff_preview =
+                extract_approval_diff_preview(tool_name, approval.and_then(|a| a.input.as_ref()));
 
-            // Exact `pigcode-electron` `approval-card.tsx` & `approvals.css` button order:
-            // Primary `允许一次`, Secondary `这个会话都允许`, Ghost `拒绝`, `gap: 6px`.
-            let mut actions = row().w_full().justify_end().gap(6.0).center_y().child(
+            let preview_block = if let Some(diff) = diff_preview {
+                build_approval_diff_preview_box(diff, copy_cmd, copy_key, copied, t)
+            } else {
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(8.0)
+                    .fill(t.field_bg)
+                    .border(1.0, t.hairline)
+                    .child(
+                        text(command_text)
+                            .font(t.ty_cv_mono)
+                            .color(t.text_primary)
+                            .wrap()
+                            .selectable(true)
+                            .selection_color(t.selection_bg)
+                            .grow(1.0),
+                    )
+                    .child(
+                        el().key("approval-copy-btn")
+                            .role("button")
+                            .label("复制命令")
+                            .size(22.0, 22.0)
+                            .radius(5.0)
+                            .center()
+                            .cursor(t.interactive_cursor())
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                                tx.copy(&copy_cmd);
+                                s.mark_copied(copy_key.clone(), "已复制命令");
+                            })
+                            .child(
+                                icon(if copied { &icons::CHECK } else { &icons::COPY }, 12.5)
+                                    .color(if copied { t.cv_added } else { t.cv_subtle }),
+                            ),
+                    )
+            };
+
+            let mut buttons = row().gap(6.0).center_y().child(
                 el().key("approval-once-btn")
                     .role("button")
                     .h(24.0)
@@ -1996,7 +2056,7 @@ fn build_live_pending_request_card(
             );
 
             if allows_session {
-                actions = actions.child(
+                buttons = buttons.child(
                     el().key("approval-session-btn")
                         .role("button")
                         .h(24.0)
@@ -2019,23 +2079,70 @@ fn build_live_pending_request_card(
                 );
             }
 
-            actions = actions.child(
-                el().key("approval-deny-btn")
+            let mut deny_feedback_btn = instant_interactive(
+                el().key("approval-deny-feedback-toggle-btn")
                     .role("button")
                     .h(24.0)
                     .px(10.0)
                     .radius(12.0)
                     .center()
                     .cursor(t.interactive_cursor())
-                    .hover(t.hover)
-                    .press(t.selected)
-                    .on_press(|s: &mut DesktopState| {
-                        s.respond_pending_approval(ProtoApprovalDecision::Deny);
+                    .fill(if state.approval_deny_feedback_open {
+                        t.selected
+                    } else {
+                        Color::TRANSPARENT
                     })
-                    .child(text("拒绝").font(t.ty_caption).color(t.text_secondary)),
+                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.approval_deny_feedback_open = !s.approval_deny_feedback_open;
+                        if s.approval_deny_feedback_open {
+                            tx.focus_when_shown("approval-deny-feedback-input", false);
+                        }
+                    })
+                    .child(text("拒绝并说明").font(t.ty_caption).color(
+                        if state.approval_deny_feedback_open {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        },
+                    )),
             );
+            if !state.approval_deny_feedback_open {
+                deny_feedback_btn = deny_feedback_btn.hover(t.hover).press(t.selected);
+            }
 
-            col()
+            buttons = buttons
+                .child(deny_feedback_btn)
+                .child(
+                    instant_interactive(
+                        el().key("approval-deny-btn")
+                            .role("button")
+                            .h(24.0)
+                            .px(10.0)
+                            .radius(12.0)
+                            .center()
+                            .cursor(t.interactive_cursor())
+                            .hover(t.hover)
+                            .press(t.selected)
+                            .on_press(|s: &mut DesktopState| {
+                                s.respond_pending_approval(ProtoApprovalDecision::Deny);
+                            })
+                            .child(text("拒绝").font(t.ty_caption).color(t.text_secondary)),
+                    ),
+                );
+
+            let actions = row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("⌘↩ 允许一次")
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .grow(1.0),
+                )
+                .child(buttons);
+
+            let mut card = col()
                 .key("thread-approval-card")
                 .w_full()
                 .padding(16.0)
@@ -2057,46 +2164,58 @@ fn build_live_pending_request_card(
                                 .grow(1.0),
                         ),
                 )
-                .child(
-                    row()
-                        .w_full()
-                        .px(12.0)
-                        .py(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(8.0)
-                        .fill(t.field_bg)
-                        .border(1.0, t.hairline)
-                        .child(
-                            text(command_text)
-                                .font(t.ty_cv_mono)
-                                .color(t.text_primary)
-                                .wrap()
-                                .selectable(true)
-                                .selection_color(t.selection_bg)
-                                .grow(1.0),
-                        )
-                        .child(
-                            el().key("approval-copy-btn")
+                .child(preview_block)
+                .child(actions);
+
+            if state.approval_deny_feedback_open {
+                let feedback_row = row()
+                    .key("approval-deny-feedback-row")
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        el().grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .radius(8.0)
+                            .fill(t.content_bg)
+                            .border(0.5, t.control_border)
+                            .child(
+                                TextInput::new(&state.approval_deny_feedback_edit)
+                                    .plain()
+                                    .label("拒绝原因")
+                                    .placeholder("说明拒绝原因或修改建议，按 Enter 提交…")
+                                    .width(None)
+                                    .on_edit(|s: &mut DesktopState| {
+                                        &mut s.approval_deny_feedback_edit
+                                    })
+                                    .on_submit(|s: &mut DesktopState, _tx| {
+                                        s.submit_pending_approval_deny_feedback();
+                                    })
+                                    .build(&t.kit)
+                                    .key("approval-deny-feedback-input"),
+                            ),
+                    )
+                    .child(
+                        instant_interactive(
+                            el().key("approval-deny-feedback-submit-btn")
                                 .role("button")
-                                .label("复制命令")
-                                .size(22.0, 22.0)
-                                .radius(5.0)
+                                .h(28.0)
+                                .px(12.0)
+                                .radius(14.0)
                                 .center()
                                 .cursor(t.interactive_cursor())
-                                .hover(t.hover)
-                                .press(t.selected)
-                                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
-                                    tx.copy(&copy_cmd);
-                                    s.mark_copied(copy_key.clone(), "已复制命令");
+                                .fill(t.primary_bg)
+                                .on_press(|s: &mut DesktopState| {
+                                    s.submit_pending_approval_deny_feedback();
                                 })
-                                .child(
-                                    icon(if copied { &icons::CHECK } else { &icons::COPY }, 12.5)
-                                        .color(if copied { t.cv_added } else { t.cv_subtle }),
-                                ),
+                                .child(text("发送并拒绝").font(t.ty_caption).color(t.primary_fg)),
                         ),
-                )
-                .child(actions)
+                    );
+                card = card.child(feedback_row);
+            }
+
+            card
         }
         PendingRequestKind::Question => {
             let questions = req.questions.as_deref().unwrap_or(&[]);
@@ -2105,11 +2224,855 @@ fn build_live_pending_request_card(
     }
 }
 
+#[derive(Debug, Clone)]
+enum ApprovalDiffLineKind {
+    Added,
+    Removed,
+    Header,
+    Context,
+}
+
+#[derive(Debug, Clone)]
+struct ApprovalDiffPreview {
+    file_path: Option<String>,
+    lines: Vec<(ApprovalDiffLineKind, String)>,
+    truncated_lines: usize,
+}
+
+fn push_diff_lines_capped(
+    out: &mut Vec<(ApprovalDiffLineKind, String)>,
+    truncated: &mut usize,
+    kind: ApprovalDiffLineKind,
+    prefix: &str,
+    content: &str,
+    max_lines: usize,
+) {
+    for line in content.lines() {
+        if out.len() < max_lines {
+            out.push((kind.clone(), format!("{prefix}{line}")));
+        } else {
+            *truncated += 1;
+        }
+    }
+}
+
+fn extract_approval_diff_preview(tool_name: &str, input: Option<&Value>) -> Option<ApprovalDiffPreview> {
+    const MAX_PREVIEW_LINES: usize = 40;
+    let obj = input?.as_object()?;
+    let file_path = obj
+        .get("file_path")
+        .or_else(|| obj.get("path"))
+        .or_else(|| obj.get("file"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let mut lines: Vec<(ApprovalDiffLineKind, String)> = Vec::new();
+    let mut truncated = 0usize;
+
+    // 1. Single `old_string` + `new_string` edit (Claude `Edit` / ACP edit)
+    if let (Some(old_s), Some(new_s)) = (
+        obj.get("old_string").and_then(Value::as_str),
+        obj.get("new_string").and_then(Value::as_str),
+    ) {
+        push_diff_lines_capped(
+            &mut lines,
+            &mut truncated,
+            ApprovalDiffLineKind::Removed,
+            "- ",
+            old_s,
+            MAX_PREVIEW_LINES,
+        );
+        push_diff_lines_capped(
+            &mut lines,
+            &mut truncated,
+            ApprovalDiffLineKind::Added,
+            "+ ",
+            new_s,
+            MAX_PREVIEW_LINES,
+        );
+        return Some(ApprovalDiffPreview {
+            file_path,
+            lines,
+            truncated_lines: truncated,
+        });
+    }
+
+    // 2. MultiEdit `edits: [{ old_string, new_string }]`
+    if let Some(edits) = obj.get("edits").and_then(Value::as_array) {
+        let mut matched_any = false;
+        for (idx, edit) in edits.iter().enumerate() {
+            let Some(eobj) = edit.as_object() else {
+                continue;
+            };
+            let old_s = eobj.get("old_string").and_then(Value::as_str).unwrap_or("");
+            let new_s = eobj.get("new_string").and_then(Value::as_str).unwrap_or("");
+            if old_s.is_empty() && new_s.is_empty() {
+                continue;
+            }
+            matched_any = true;
+            if idx > 0 && lines.len() < MAX_PREVIEW_LINES {
+                lines.push((ApprovalDiffLineKind::Header, format!("@@ 修改 #{} @@", idx + 1)));
+            }
+            push_diff_lines_capped(
+                &mut lines,
+                &mut truncated,
+                ApprovalDiffLineKind::Removed,
+                "- ",
+                old_s,
+                MAX_PREVIEW_LINES,
+            );
+            push_diff_lines_capped(
+                &mut lines,
+                &mut truncated,
+                ApprovalDiffLineKind::Added,
+                "+ ",
+                new_s,
+                MAX_PREVIEW_LINES,
+            );
+        }
+        if matched_any {
+            return Some(ApprovalDiffPreview {
+                file_path,
+                lines,
+                truncated_lines: truncated,
+            });
+        }
+    }
+
+    // 3. Unified diff text in `patch` / `diff` (Codex `fileChange` or ACP patch)
+    if let Some(patch) = obj
+        .get("patch")
+        .or_else(|| obj.get("diff"))
+        .and_then(Value::as_str)
+        && !patch.trim().is_empty()
+    {
+        for raw in patch.lines() {
+            if lines.len() >= MAX_PREVIEW_LINES {
+                truncated += 1;
+                continue;
+            }
+            let kind = if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("@@") {
+                ApprovalDiffLineKind::Header
+            } else if raw.starts_with('+') {
+                ApprovalDiffLineKind::Added
+            } else if raw.starts_with('-') {
+                ApprovalDiffLineKind::Removed
+            } else {
+                ApprovalDiffLineKind::Context
+            };
+            lines.push((kind, raw.to_owned()));
+        }
+        return Some(ApprovalDiffPreview {
+            file_path,
+            lines,
+            truncated_lines: truncated,
+        });
+    }
+
+    // 4. Codex `changes` map or array carrying per-file `diff` / `unified_diff`
+    if let Some(changes) = obj.get("changes") {
+        let mut matched_any = false;
+        let collect_change = |path: Option<&str>,
+                              val: &Value,
+                              lines: &mut Vec<(ApprovalDiffLineKind, String)>,
+                              truncated: &mut usize|
+         -> bool {
+            let diff_str = val
+                .as_str()
+                .or_else(|| {
+                    val.get("diff")
+                        .or_else(|| val.get("unified_diff"))
+                        .or_else(|| val.get("patch"))
+                        .and_then(Value::as_str)
+                });
+            let Some(diff_text) = diff_str else {
+                return false;
+            };
+            if let Some(p) = path
+                && lines.len() < MAX_PREVIEW_LINES
+            {
+                lines.push((ApprovalDiffLineKind::Header, p.to_owned()));
+            }
+            for raw in diff_text.lines() {
+                if lines.len() >= MAX_PREVIEW_LINES {
+                    *truncated += 1;
+                    continue;
+                }
+                let kind =
+                    if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("@@") {
+                        ApprovalDiffLineKind::Header
+                    } else if raw.starts_with('+') {
+                        ApprovalDiffLineKind::Added
+                    } else if raw.starts_with('-') {
+                        ApprovalDiffLineKind::Removed
+                    } else {
+                        ApprovalDiffLineKind::Context
+                    };
+                lines.push((kind, raw.to_owned()));
+            }
+            true
+        };
+        if let Some(map) = changes.as_object() {
+            for (p, v) in map {
+                if collect_change(Some(p.as_str()), v, &mut lines, &mut truncated) {
+                    matched_any = true;
+                }
+            }
+        } else if let Some(arr) = changes.as_array() {
+            for item in arr {
+                let p = item.get("path").and_then(Value::as_str);
+                if collect_change(p, item, &mut lines, &mut truncated) {
+                    matched_any = true;
+                }
+            }
+        }
+        if matched_any {
+            return Some(ApprovalDiffPreview {
+                file_path,
+                lines,
+                truncated_lines: truncated,
+            });
+        }
+    }
+
+    // 5. File write (`Write` / `create_file`) with `content`
+    let lower_tool = tool_name.to_ascii_lowercase();
+    if (lower_tool.contains("write") || lower_tool.contains("file"))
+        && let Some(content) = obj.get("content").and_then(Value::as_str)
+        && file_path.is_some()
+    {
+        push_diff_lines_capped(
+            &mut lines,
+            &mut truncated,
+            ApprovalDiffLineKind::Added,
+            "+ ",
+            content,
+            30,
+        );
+        return Some(ApprovalDiffPreview {
+            file_path,
+            lines,
+            truncated_lines: truncated,
+        });
+    }
+
+    None
+}
+
+fn build_approval_diff_preview_box(
+    diff: ApprovalDiffPreview,
+    copy_cmd: String,
+    copy_key: String,
+    copied: bool,
+    t: &PigcodeTheme,
+) -> El {
+    let header = row()
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .center_y()
+        .child(icon(&icons::FILE_CODE, 12.5).color(t.cv_subtle))
+        .child(
+            text(diff.file_path.unwrap_or_else(|| "文件改动预览".to_owned()))
+                .font(t.ty_small)
+                .color(t.text_secondary)
+                .truncate()
+                .grow(1.0),
+        )
+        .child(
+            el().key("approval-copy-btn")
+                .role("button")
+                .label("复制参数")
+                .size(20.0, 20.0)
+                .radius(5.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .press(t.selected)
+                .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                    tx.copy(&copy_cmd);
+                    s.mark_copied(copy_key.clone(), "已复制审批内容");
+                })
+                .child(
+                    icon(if copied { &icons::CHECK } else { &icons::COPY }, 11.5)
+                        .color(if copied { t.cv_added } else { t.cv_subtle }),
+                ),
+        );
+
+    let mut diff_lines = col().w_full().py(4.0).gap(1.0);
+    for (kind, line) in diff.lines {
+        let (bg, fg) = match kind {
+            ApprovalDiffLineKind::Added => (t.diff_add_bg, t.cv_added),
+            ApprovalDiffLineKind::Removed => (t.diff_del_bg, t.cv_removed),
+            ApprovalDiffLineKind::Header => (Color::TRANSPARENT, t.cv_subtle),
+            ApprovalDiffLineKind::Context => (Color::TRANSPARENT, t.text_primary),
+        };
+        diff_lines = diff_lines.child(
+            el().w_full()
+                .px(10.0)
+                .py(1.5)
+                .fill(bg)
+                .child(
+                    text(line)
+                        .font(t.ty_cv_mono)
+                        .color(fg)
+                        .wrap()
+                        .selectable(true)
+                        .selection_color(t.selection_bg),
+                ),
+        );
+    }
+    if diff.truncated_lines > 0 {
+        diff_lines = diff_lines.child(
+            el().w_full().px(10.0).py(3.0).child(
+                text(format!("… 其余 {} 行已省略", diff.truncated_lines))
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            ),
+        );
+    }
+
+    col()
+        .key("approval-diff-preview")
+        .w_full()
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .fill(t.field_bg)
+        .border(1.0, t.hairline)
+        .child(header)
+        .child(hairline(t.hairline).w_full())
+        .child(
+            el().w_full()
+                .max_h(220.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(diff_lines),
+        )
+}
+
+fn build_live_plan_approval_card(
+    req: &PendingRequestView,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+) -> El {
+    let approval = req.approval.as_ref();
+    let plan_md = approval
+        .and_then(|a| a.input.as_ref())
+        .and_then(|v| v.get("plan"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            approval
+                .and_then(|a| a.summary.clone())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "Agent 已拟定实施计划，请审阅并决定是否开始执行。".to_owned());
+    let text_w = (state.transcript_stage_width.max(520.0) - 96.0).clamp(260.0, 680.0);
+    let plan_body = render_styled_markdown(
+        format!("plan-approval-md-{}", req.id.0),
+        &plan_md,
+        text_w,
+        false,
+        state,
+        t,
+    );
+
+    let feedback_row = el()
+        .key("plan-approval-feedback-row")
+        .w_full()
+        .radius(8.0)
+        .fill(t.content_bg)
+        .border(0.5, t.control_border)
+        .child(
+            TextInput::new(&state.approval_deny_feedback_edit)
+                .plain()
+                .label("计划修改意见")
+                .placeholder("如需调整计划，输入修改意见后点击「打回修改」…")
+                .width(None)
+                .on_edit(|s: &mut DesktopState| &mut s.approval_deny_feedback_edit)
+                .on_submit(|s: &mut DesktopState, _tx| {
+                    s.submit_pending_approval_deny_feedback();
+                })
+                .build(&t.kit)
+                .key("approval-deny-feedback-input"),
+        );
+
+    let actions = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text("⌘↩ 批准执行")
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .grow(1.0),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    el().key("approval-once-btn")
+                        .role("button")
+                        .h(26.0)
+                        .px(12.0)
+                        .radius(13.0)
+                        .center()
+                        .cursor(t.interactive_cursor())
+                        .fill(t.primary_bg)
+                        .on_press(|s: &mut DesktopState| {
+                            s.selected_plan_mode = false;
+                            s.respond_pending_approval(ProtoApprovalDecision::AllowOnce);
+                        })
+                        .child(text("批准并开始执行").font(t.ty_caption).color(t.primary_fg)),
+                )
+                .child(
+                    el().key("approval-session-btn")
+                        .role("button")
+                        .h(26.0)
+                        .px(12.0)
+                        .radius(13.0)
+                        .center()
+                        .cursor(t.interactive_cursor())
+                        .fill(t.content_bg)
+                        .border(0.5, t.control_border)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .on_press(|s: &mut DesktopState| {
+                            s.selected_plan_mode = false;
+                            s.respond_pending_approval(ProtoApprovalDecision::AllowForSession);
+                        })
+                        .child(
+                            text("批准并自动接受编辑")
+                                .font(t.ty_caption)
+                                .color(t.text_primary),
+                        ),
+                )
+                .child(
+                    el().key("approval-deny-btn")
+                        .role("button")
+                        .h(26.0)
+                        .px(10.0)
+                        .radius(13.0)
+                        .center()
+                        .cursor(t.interactive_cursor())
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .on_press(|s: &mut DesktopState| {
+                            s.submit_pending_approval_deny_feedback();
+                        })
+                        .child(text("打回修改").font(t.ty_caption).color(t.text_secondary)),
+                ),
+        );
+
+    col()
+        .key("thread-plan-approval-card")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(t.elevated_bg)
+        .border(1.0, t.hairline)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::DETAILS_CARD, 15.0).color(t.text_primary))
+                .child(
+                    text("计划已就绪，请审阅")
+                        .font(t.ty_cv_ui_medium)
+                        .color(t.text_primary)
+                        .grow(1.0),
+                ),
+        )
+        .child(
+            el().w_full()
+                .max_h(320.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .px(12.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(t.field_bg)
+                .border(0.5, t.hairline)
+                .selection_group(true)
+                .child(plan_body),
+        )
+        .child(feedback_row)
+        .child(actions)
+}
+
+fn build_sticky_plan_progress_bar(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
+    let tl = state.active_timeline()?;
+    if tl.plan_steps.is_empty() {
+        return None;
+    }
+    let steps = &tl.plan_steps;
+    let total = steps.len();
+    let done = steps
+        .iter()
+        .filter(|s| s.status == PlanStepStatus::Completed)
+        .count();
+    let active_step = steps
+        .iter()
+        .find(|s| s.status == PlanStepStatus::InProgress);
+    let summary = if let Some(cur) = active_step {
+        format!("计划进度 {done}/{total} · {}", cur.title)
+    } else if done == total {
+        format!("计划已完成 {done}/{total}")
+    } else {
+        format!("计划进度 {done}/{total}")
+    };
+    let status_dot = if done == total {
+        icon(&icons::CHECK, 12.0).color(t.success)
+    } else if active_step.is_some() {
+        el().size(6.0, 6.0).radius(3.0).fill(t.warning)
+    } else {
+        el().size(6.0, 6.0)
+            .radius(3.0)
+            .border(1.0, t.control_border)
+    };
+    let expanded = state.plan_bar_expanded;
+
+    let header = instant_interactive(
+        row()
+            .key("sticky-plan-toggle-btn")
+            .role("button")
+            .label("展开或收起计划进度")
+            .w_full()
+            .px(12.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .cursor(t.interactive_cursor())
+            .hover(t.hover)
+            .on_press(|s: &mut DesktopState| {
+                s.plan_bar_expanded = !s.plan_bar_expanded;
+            })
+            .child(status_dot)
+            .child(
+                text(summary)
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .truncate()
+                    .grow(1.0),
+            )
+            .child(
+                icon(
+                    if expanded {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    12.0,
+                )
+                .color(t.text_muted),
+            ),
+    );
+
+    let mut bar = col()
+        .key("sticky-plan-progress-bar")
+        .w_full()
+        .radius(10.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.hairline)
+        .child(header);
+
+    if expanded {
+        let mut list = col().w_full().px(12.0).py(8.0).gap(5.0);
+        for step in steps {
+            let dot = match step.status {
+                PlanStepStatus::Completed => icon(&icons::CHECK, 11.5).color(t.success),
+                PlanStepStatus::InProgress => el().size(6.0, 6.0).radius(3.0).fill(t.warning),
+                PlanStepStatus::Pending | PlanStepStatus::Skipped => {
+                    el().size(6.0, 6.0).radius(3.0).border(1.0, t.control_border)
+                }
+            };
+            list = list.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(el().size(12.0, 12.0).center().child(dot))
+                    .child(
+                        text(step.title.clone())
+                            .font(t.ty_caption)
+                            .color(if step.status == PlanStepStatus::InProgress {
+                                t.text_primary
+                            } else if step.status == PlanStepStatus::Completed {
+                                t.text_muted
+                            } else {
+                                t.text_secondary
+                            })
+                            .wrap()
+                            .grow(1.0),
+                    ),
+            );
+        }
+        bar = bar.child(hairline(t.hairline).w_full()).child(
+            el().w_full()
+                .max_h(160.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        );
+    }
+
+    Some(bar)
+}
+
+fn build_plan_execute_bar(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
+    if !state.should_show_plan_execute_bar() {
+        return None;
+    }
+    let bar = row()
+        .key("plan-execute-bar")
+        .w_full()
+        .px(12.0)
+        .py(7.0)
+        .gap(8.0)
+        .center_y()
+        .radius(10.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.hairline)
+        .child(icon(&icons::DETAILS_CARD, 13.0).color(t.text_secondary))
+        .child(
+            text("当前处于计划模式，审阅方案无误后可直接开始实施")
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .truncate()
+                .grow(1.0),
+        )
+        .child(
+            instant_interactive(
+                el().key("plan-execute-now-btn")
+                    .role("button")
+                    .h(24.0)
+                    .px(12.0)
+                    .radius(12.0)
+                    .center()
+                    .cursor(t.interactive_cursor())
+                    .fill(t.primary_bg)
+                    .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.execute_current_plan_tx(tx);
+                    })
+                    .child(text("按此计划执行").font(t.ty_caption).color(t.primary_fg)),
+            ),
+        );
+    Some(bar)
+}
+
+fn build_composer_follow_up_queue_strip(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
+    let items = state.active_thread_queued_follow_ups();
+    if items.is_empty() {
+        return None;
+    }
+    let is_running = state.is_active_thread_running();
+    let total = items.len();
+    let expanded = state.follow_up_queue_expanded || total <= 3;
+    let visible_len = if expanded { total } else { 3 };
+    let status_hint = if is_running {
+        "本轮结束后自动发送"
+    } else {
+        "已暂停自动发送"
+    };
+    let cursor = t.interactive_cursor();
+
+    let mut header = row()
+        .w_full()
+        .px(10.0)
+        .pt(6.0)
+        .pb(4.0)
+        .gap(6.0)
+        .center_y()
+        .child(icon(&icons::CLOCK, 12.0).color(t.cv_subtle))
+        .child(
+            text(format!("待发队列 · {total}"))
+                .font(t.ty_small)
+                .color(t.text_secondary),
+        )
+        .child(
+            text(status_hint)
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .grow(1.0),
+        );
+
+    if total > 3 {
+        header = header.child(
+            instant_interactive(
+                el().key("follow-up-queue-toggle-btn")
+                    .role("button")
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(5.0)
+                    .cursor(cursor)
+                    .hover(t.hover)
+                    .on_press(|s: &mut DesktopState| {
+                        s.follow_up_queue_expanded = !s.follow_up_queue_expanded;
+                    })
+                    .child(
+                        text(if state.follow_up_queue_expanded {
+                            "收起"
+                        } else {
+                            "展开全部"
+                        })
+                        .font(t.ty_small)
+                        .color(t.text_secondary),
+                    ),
+            ),
+        );
+    }
+
+    let mut rows_col = col().w_full().pb(4.0);
+    for (idx, item) in items.iter().take(visible_len).enumerate() {
+        let item_id = item.id;
+        let preview = {
+            let collapsed: String = item
+                .text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !collapsed.is_empty() {
+                collapsed
+            } else if !item.attachments.is_empty() {
+                format!("[{} 张图片]", item.attachments.len())
+            } else if !item.skill_refs.is_empty() {
+                format!("[{} 个技能]", item.skill_refs.len())
+            } else {
+                "空消息".to_owned()
+            }
+        };
+        let mut meta_parts: Vec<String> = Vec::new();
+        if !item.attachments.is_empty() && !item.text.trim().is_empty() {
+            meta_parts.push(format!("{}图", item.attachments.len()));
+        }
+        if !item.skill_refs.is_empty() && !item.text.trim().is_empty() {
+            meta_parts.push(format!("{}技能", item.skill_refs.len()));
+        }
+        let meta_badge = (!meta_parts.is_empty()).then(|| meta_parts.join("·"));
+
+        let steer_label = if is_running { "插话" } else { "发送" };
+        let steer_help = if is_running {
+            "立即插话发送此条"
+        } else {
+            "立即发送此条"
+        };
+
+        let mut item_row = row()
+            .key(format!("follow-up-item-{item_id}"))
+            .w_full()
+            .h(26.0)
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(format!("{}.", idx + 1))
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            )
+            .child(
+                text(preview)
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            );
+        if let Some(meta) = meta_badge {
+            item_row = item_row.child(text(meta).font(t.ty_small).color(t.text_muted));
+        }
+        item_row = item_row
+            .child(
+                instant_interactive(
+                    el().key(format!("follow-up-steer-{item_id}"))
+                        .role("button")
+                        .label(steer_help)
+                        .help(steer_help)
+                        .help_above()
+                        .h(20.0)
+                        .px(7.0)
+                        .radius(10.0)
+                        .center()
+                        .cursor(cursor)
+                        .fill(t.content_bg)
+                        .border(0.5, t.control_border)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .on_press(move |s: &mut DesktopState| {
+                            s.steer_queued_follow_up(item_id);
+                        })
+                        .child(text(steer_label).font(t.ty_small).color(t.text_primary)),
+                ),
+            )
+            .child(
+                instant_interactive(
+                    el().key(format!("follow-up-edit-{item_id}"))
+                        .role("button")
+                        .label("编辑待发消息")
+                        .help("移回输入框编辑")
+                        .help_above()
+                        .size(20.0, 20.0)
+                        .radius(5.0)
+                        .center()
+                        .cursor(cursor)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                            s.edit_queued_follow_up(item_id);
+                            tx.focus_when_shown("composer_input", false);
+                        })
+                        .child(icon(&icons::PENCIL, 11.5).color(t.text_secondary)),
+                ),
+            )
+            .child(
+                instant_interactive(
+                    el().key(format!("follow-up-remove-{item_id}"))
+                        .role("button")
+                        .label("移除待发消息")
+                        .help("从队列移除")
+                        .help_above()
+                        .size(20.0, 20.0)
+                        .radius(5.0)
+                        .center()
+                        .cursor(cursor)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .on_press(move |s: &mut DesktopState| {
+                            s.remove_queued_follow_up(item_id);
+                        })
+                        .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
+                ),
+            );
+
+        rows_col = rows_col.child(item_row);
+    }
+
+    let strip = col()
+        .key("composer-follow-up-queue")
+        .w_full()
+        .radius(12.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.hairline)
+        .child(header)
+        .child(hairline(t.hairline).w_full())
+        .child(rows_col);
+
+    Some(strip)
+}
+
 fn build_live_question_card(
     questions: &[QuestionItem],
     state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
+    let cursor = t.interactive_cursor();
     let mut card = col()
         .key("thread-question-card")
         .w_full()
@@ -2127,8 +3090,10 @@ fn build_live_question_card(
                 .child(
                     text("Agent 需要你确认")
                         .font(t.ty_ui_medium)
-                        .color(t.text_primary),
-                ),
+                        .color(t.text_primary)
+                        .grow(1.0),
+                )
+                .child(text("⌘↩ 提交").font(t.ty_small).color(t.text_muted)),
         );
 
     for q in questions {
@@ -2144,41 +3109,133 @@ fn build_live_question_card(
                 .wrap(),
         );
         if !q.options.is_empty() {
-            let mut opts_row = row().w_full().gap(6.0).flex_wrap();
-            for opt in &q.options {
-                let is_sel = selected_list.iter().any(|x| x == &opt.label);
-                let qid = q.id.clone();
-                let lbl = opt.label.clone();
-                let multi = q.multi_select;
-                let mut pill = el()
-                    .key(format!("q-opt-{}-{}", q.id, opt.label))
-                    .role("button")
-                    .px(10.0)
-                    .py(5.0)
-                    .radius(8.0)
-                    .fill(if is_sel { t.primary_bg } else { t.content_bg })
-                    .border(
-                        0.5,
-                        if is_sel {
-                            t.primary_bg
-                        } else {
-                            t.control_border
-                        },
-                    )
-                    .on_press(move |s: &mut DesktopState| {
-                        s.toggle_question_option(&qid, &lbl, multi);
-                    })
-                    .child(text(opt.label.clone()).font(t.ty_caption).color(if is_sel {
-                        t.primary_fg
-                    } else {
-                        t.text_primary
-                    }));
-                if !is_sel {
-                    pill = pill.hover(t.hover);
+            let has_descriptions = q.options.iter().any(|o| {
+                o.description
+                    .as_deref()
+                    .is_some_and(|d| !d.trim().is_empty())
+            });
+            if has_descriptions {
+                let mut opts_col = col().w_full().gap(6.0);
+                for (opt_idx, opt) in q.options.iter().enumerate() {
+                    let is_sel = selected_list.iter().any(|x| x == &opt.label);
+                    let qid = q.id.clone();
+                    let lbl = opt.label.clone();
+                    let multi = q.multi_select;
+                    let mut body = col().grow(1.0).min_w(0.0).gap(2.0).child(
+                        text(opt.label.clone())
+                            .font(t.ty_caption)
+                            .color(if is_sel { t.primary_fg } else { t.text_primary })
+                            .wrap(),
+                    );
+                    if let Some(desc) = opt.description.as_deref().filter(|d| !d.trim().is_empty())
+                    {
+                        body = body.child(
+                            text(desc.to_owned())
+                                .font(t.ty_small)
+                                .color(if is_sel {
+                                    t.primary_fg.alpha(0.82)
+                                } else {
+                                    t.text_secondary
+                                })
+                                .wrap(),
+                        );
+                    }
+                    let mut opt_card = row()
+                        .key(format!("q-opt-{}-{}", q.id, opt.label))
+                        .role("button")
+                        .w_full()
+                        .px(10.0)
+                        .py(7.0)
+                        .gap(8.0)
+                        .radius(8.0)
+                        .cursor(cursor)
+                        .fill(if is_sel { t.primary_bg } else { t.content_bg })
+                        .border(
+                            0.5,
+                            if is_sel {
+                                t.primary_bg
+                            } else {
+                                t.control_border
+                            },
+                        )
+                        .on_press(move |s: &mut DesktopState| {
+                            s.toggle_question_option(&qid, &lbl, multi);
+                        })
+                        .child(
+                            el().size(18.0, 18.0)
+                                .radius(9.0)
+                                .center()
+                                .fill(if is_sel {
+                                    t.primary_fg.alpha(0.18)
+                                } else {
+                                    t.field_bg
+                                })
+                                .child(
+                                    text(format!("{}", opt_idx + 1))
+                                        .font(t.ty_small)
+                                        .color(if is_sel {
+                                            t.primary_fg
+                                        } else {
+                                            t.text_secondary
+                                        }),
+                                ),
+                        )
+                        .child(body);
+                    if !is_sel {
+                        opt_card = opt_card.hover(t.hover);
+                    }
+                    opts_col = opts_col.child(opt_card);
                 }
-                opts_row = opts_row.child(pill);
+                q_col = q_col.child(opts_col);
+            } else {
+                let mut opts_row = row().w_full().gap(6.0).flex_wrap();
+                for (opt_idx, opt) in q.options.iter().enumerate() {
+                    let is_sel = selected_list.iter().any(|x| x == &opt.label);
+                    let qid = q.id.clone();
+                    let lbl = opt.label.clone();
+                    let multi = q.multi_select;
+                    let mut pill = row()
+                        .key(format!("q-opt-{}-{}", q.id, opt.label))
+                        .role("button")
+                        .px(10.0)
+                        .py(5.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(8.0)
+                        .cursor(cursor)
+                        .fill(if is_sel { t.primary_bg } else { t.content_bg })
+                        .border(
+                            0.5,
+                            if is_sel {
+                                t.primary_bg
+                            } else {
+                                t.control_border
+                            },
+                        )
+                        .on_press(move |s: &mut DesktopState| {
+                            s.toggle_question_option(&qid, &lbl, multi);
+                        })
+                        .child(
+                            text(format!("{}.", opt_idx + 1))
+                                .font(t.ty_small)
+                                .color(if is_sel {
+                                    t.primary_fg.alpha(0.78)
+                                } else {
+                                    t.text_muted
+                                }),
+                        )
+                        .child(text(opt.label.clone()).font(t.ty_caption).color(if is_sel {
+                            t.primary_fg
+                        } else {
+                            t.text_primary
+                        }));
+                    if !is_sel {
+                        pill = pill.hover(t.hover);
+                    }
+                    opts_row = opts_row.child(pill);
+                }
+                q_col = q_col.child(opts_row);
             }
-            q_col = q_col.child(opts_row);
         }
         let qid_edit = q.id.clone();
         let fallback_edit = rune::TextEdit::new("");
@@ -2216,6 +3273,7 @@ fn build_live_question_card(
                 .px(14.0)
                 .radius(13.0)
                 .center()
+                .cursor(cursor)
                 .fill(t.primary_bg)
                 .on_press(|s: &mut DesktopState| s.submit_pending_question())
                 .child(text("提交回答").font(t.ty_caption).color(t.primary_fg)),
@@ -3264,7 +4322,8 @@ fn build_agent_and_send_cluster(state: &DesktopState, t: &PigcodeTheme, layer: &
     let can_send = state.composer.has_content();
 
     let action_btn = if state.is_active_thread_running() {
-        el().key("composer-stop-btn")
+        let stop_btn = el()
+            .key("composer-stop-btn")
             .role("button")
             .label("停止运行")
             .help("停止运行")
@@ -3275,7 +4334,37 @@ fn build_agent_and_send_cluster(state: &DesktopState, t: &PigcodeTheme, layer: &
             .cursor(t.interactive_cursor())
             .fill(t.primary_bg)
             .on_press(|s: &mut DesktopState| s.interrupt_active_run())
-            .child(el().size(8.0, 8.0).radius(2.0).fill(t.primary_fg))
+            .child(el().size(8.0, 8.0).radius(2.0).fill(t.primary_fg));
+        if can_send {
+            let (pill_label, pill_help) = match state.settings.running_send_mode {
+                RunningSendMode::Queue => ("排队", "加入待发队列（Enter）· ⌘↩ 立即插话"),
+                RunningSendMode::Steer => ("插话", "立即插话纠偏（Enter）· ⌘↩ 加入排队"),
+            };
+            let running_send_btn = instant_interactive(
+                row()
+                    .key("composer-running-send-btn")
+                    .role("button")
+                    .label(pill_help)
+                    .help(pill_help)
+                    .help_above()
+                    .h(24.0)
+                    .px(9.0)
+                    .gap(4.0)
+                    .radius(12.0)
+                    .center()
+                    .cursor(t.interactive_cursor())
+                    .fill(t.content_bg)
+                    .border(0.5, t.control_border)
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .on_press_tx(|s: &mut DesktopState, tx| s.submit_composer_live_tx(tx))
+                    .child(icon(&icons::ARROW_UP, 11.0).color(t.text_primary))
+                    .child(text(pill_label).font(t.ty_caption).color(t.text_primary)),
+            );
+            row().gap(5.0).center_y().child(running_send_btn).child(stop_btn)
+        } else {
+            stop_btn
+        }
     } else if can_send {
         el().key("composer-send-btn")
             .role("button")

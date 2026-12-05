@@ -13,7 +13,8 @@ use pigcode_protocol::methods::{
     PushUnregisterParams, PushUnregisterResult, RESERVED_EXTENSION_NAMESPACES,
     RelayAcknowledgeParams, RelayAcknowledgeResult, RequestResolvedParams, RunAnswerQuestionParams,
     RunAnswerQuestionResult, RunInterruptParams, RunInterruptResult, RunRespondApprovalParams,
-    RunRespondApprovalResult, RunStartParams, RunStartResult, SkillListResult,
+    RunRespondApprovalResult, RunStartParams, RunStartResult, RunSteerParams, RunSteerResult,
+    SkillListResult,
     TerminalExitNotification, TerminalOpenParams, TerminalOpenResult, TerminalOutputNotification,
     ThreadCreateParams, ThreadDeltaParams, ThreadDraftOptionsResult, ThreadEventsParams,
     ThreadListParams, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams,
@@ -508,6 +509,12 @@ fn protocol_v1_golden_fixture_roundtrips_and_validates_forward_compatibility() {
             }
             "RunInterruptResult" => {
                 let _: RunInterruptResult = assert_roundtrip(ty, val);
+            }
+            "RunSteerParams" => {
+                let _: RunSteerParams = assert_roundtrip(ty, val);
+            }
+            "RunSteerResult" => {
+                let _: RunSteerResult = assert_roundtrip(ty, val);
             }
             "RunRespondApprovalParams" => {
                 let _: RunRespondApprovalParams = assert_roundtrip(ty, val);

@@ -699,6 +699,10 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
             state.usage.selected_log_id = None;
             return true;
         }
+        if state.approval_deny_feedback_open {
+            state.approval_deny_feedback_open = false;
+            return true;
+        }
         if let Some(trig) = state.composer.active_trigger() {
             state.composer.popup_dismissed_at = Some(trig.range.start);
             return true;
@@ -719,6 +723,19 @@ pub(crate) fn handle_global_shortcut(state: &mut DesktopState, ev: &KeyEvent, tx
     {
         let delta = if ev.key == Key::Up { -1 } else { 1 };
         let _ = state.select_adjacent_usage_log(delta);
+        return true;
+    }
+
+    if primary
+        && ev.key == Key::Enter
+        && !ev.mods.shift
+        && !ev.mods.alt
+        && state.nav == PrimaryNav::Home
+        && !state.palette.open
+        && !state.approval_deny_feedback_open
+        && !state.composer.has_content()
+        && state.try_quick_confirm_pending_request()
+    {
         return true;
     }
 

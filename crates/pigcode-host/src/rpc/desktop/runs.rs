@@ -7,12 +7,12 @@ use pigcode_protocol::domain::{CommandReceipt, MAX_MESSAGE_ATTACHMENTS, RunId, R
 use pigcode_protocol::methods::{
     self, CommandReceiptParams, CommandReceiptResult, RequestDetailsParams, RequestDetailsResult,
     RunAnswerQuestionParams, RunAnswerQuestionResult, RunInterruptParams, RunRespondApprovalParams,
-    RunRespondApprovalResult, RunStartParams, RunStartResult,
+    RunRespondApprovalResult, RunStartParams, RunStartResult, RunSteerParams,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde_json::{Value, json};
 
-use crate::agents::{StartRunRequest, TurnImageAttachment};
+use crate::agents::{StartRunRequest, SteerRunRequest, TurnImageAttachment};
 use crate::rpc::desktop::management::resolve_agent_instance;
 use crate::rpc::desktop::{
     DesktopRpcInner, RpcResult, decode_required_params, encode_result, map_approval_error,
@@ -198,6 +198,78 @@ pub(crate) async fn run_interrupt(inner: &DesktopRpcInner, params: Option<Value>
         .deps
         .scheduler
         .interrupt_run(&parsed.thread_id, parsed.run_id.as_ref())
+        .await
+        .map_err(map_scheduler_error)?;
+
+    encode_result(&result)
+}
+
+/// `run.steer` — attempts to inject a live mid-turn follow-up message into an active run.
+pub(crate) async fn run_steer(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: RunSteerParams = decode_required_params(params)?;
+    if parsed.thread_id.0.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "threadId must not be empty",
+        ));
+    }
+    if parsed.text.trim().is_empty()
+        && parsed.attachment_ids.is_empty()
+        && parsed.skill_refs.is_empty()
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "text, attachmentIds, or skillRefs must not be empty",
+        ));
+    }
+    if parsed.attachment_ids.len() > MAX_MESSAGE_ATTACHMENTS {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("too many attachmentIds (max {MAX_MESSAGE_ATTACHMENTS})"),
+        ));
+    }
+
+    let thread = inner
+        .deps
+        .storage
+        .get_thread(parsed.thread_id.clone())
+        .await
+        .map_err(map_storage_error)?
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("thread not found: {}", parsed.thread_id.0),
+            )
+        })?;
+
+    let committed_attachments = if parsed.attachment_ids.is_empty() {
+        Vec::new()
+    } else {
+        inner
+            .deps
+            .storage
+            .commit_for_thread(parsed.attachment_ids.clone(), thread.id.clone())
+            .await
+            .map_err(map_storage_error)?
+    };
+    let turn_attachments: Vec<TurnImageAttachment> = committed_attachments
+        .into_iter()
+        .map(|att| TurnImageAttachment {
+            meta: att.meta,
+            path: att.path,
+        })
+        .collect();
+
+    let result = inner
+        .deps
+        .scheduler
+        .steer_run(SteerRunRequest {
+            thread_id: thread.id,
+            run_id: parsed.run_id,
+            prompt: parsed.text,
+            attachments: turn_attachments,
+            skill_refs: parsed.skill_refs,
+        })
         .await
         .map_err(map_scheduler_error)?;
 

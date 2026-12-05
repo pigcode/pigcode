@@ -5120,6 +5120,64 @@
       ],
       "type": "string"
     },
+    "RunSteerParams": {
+      "properties": {
+        "attachmentIds": {
+          "items": {
+            "$ref": "#/$defs/AttachmentId"
+          },
+          "type": "array"
+        },
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "skillRefs": {
+          "items": {
+            "$ref": "#/$defs/SkillRef"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": "string"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "text",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "RunSteerResult": {
+      "properties": {
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "steered": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "steered"
+      ],
+      "type": "object"
+    },
     "RunSummary": {
       "description": "Active or completed agent run metadata.",
       "properties": {
@@ -8566,6 +8624,12 @@
     "runStatus": {
       "$ref": "#/$defs/RunStatus"
     },
+    "runSteerParams": {
+      "$ref": "#/$defs/RunSteerParams"
+    },
+    "runSteerResult": {
+      "$ref": "#/$defs/RunSteerResult"
+    },
     "runSummary": {
       "$ref": "#/$defs/RunSummary"
     },
@@ -8981,6 +9045,8 @@
     "runStartParams",
     "runStartResult",
     "runStatus",
+    "runSteerParams",
+    "runSteerResult",
     "runSummary",
     "skillDeleteParams",
     "skillDeleteResult",

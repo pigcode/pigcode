@@ -2822,6 +2822,240 @@ fn scene_settings_mobile_apns_dark(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Dark;
 }
 
+fn seed_p0_1_live_thread(
+    s: &mut DesktopState,
+    thread_id: &str,
+    status: pigcode_protocol::ThreadStatus,
+    plan_mode: bool,
+    events: Vec<pigcode_protocol::ThreadEventPayload>,
+) {
+    use pigcode_protocol::{
+        HostEvent, HostId, PermissionMode, ProjectId, RunId, ThreadEvent, ThreadId, ThreadSummary,
+    };
+
+    s.live_mode = true;
+    s.workbench.open = false;
+    s.terminal_drawer_open = false;
+    s.nav = crate::state::PrimaryNav::Home;
+    s.theme_mode = ThemeMode::Light;
+    let host_id = HostId(s.selected_host_id.clone());
+    let tid = ThreadId(thread_id.to_owned());
+    let pid = ProjectId(
+        s.selected_project_id
+            .clone()
+            .unwrap_or_else(|| "proj_pigcode".into()),
+    );
+    let run_id = RunId("run_p0_1".to_owned());
+    let latest_seq = events.len() as u64;
+    s.store.apply_event_for_host(
+        &host_id,
+        HostEvent::ThreadChanged {
+            thread: ThreadSummary {
+                id: tid.clone(),
+                host_id: host_id.clone(),
+                project_id: pid,
+                title: "重构运行时交互内循环".into(),
+                status,
+                pinned: false,
+                archived: false,
+                unread: false,
+                read_seq: latest_seq,
+                latest_seq,
+                default_agent_id: "claude".into(),
+                default_instance_id: Some("claude".into()),
+                last_agent_id: Some("claude".into()),
+                last_model_id: Some("claude-sonnet-4-5".into()),
+                permission_mode: PermissionMode::ApprovalRequired,
+                plan_mode,
+                last_run_id: Some(run_id.clone()),
+                worktree_id: None,
+                pending_kind: None,
+                updated_at: "2026-12-05T06:00:00Z".into(),
+            },
+        },
+    );
+    for (idx, payload) in events.into_iter().enumerate() {
+        s.store.apply_event_for_host(
+            &host_id,
+            HostEvent::ThreadEvent {
+                event: ThreadEvent {
+                    seq: (idx + 1) as u64,
+                    thread_id: tid.clone(),
+                    run_id: Some(run_id.clone()),
+                    created_at: "2026-12-05T06:00:01Z".into(),
+                    payload,
+                },
+            },
+        );
+    }
+    s.home_view = crate::state::HomeView::Thread(thread_id.to_owned());
+    s.selected_plan_mode = plan_mode;
+    s.sync_from_store();
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_p0_1_queue_plan_running_light(s: &mut DesktopState) {
+    use pigcode_protocol::{PlanStep, PlanStepStatus, ThreadEventPayload, ThreadStatus};
+
+    seed_p0_1_live_thread(
+        s,
+        "th_p0_1_queue",
+        ThreadStatus::Running,
+        false,
+        vec![
+            ThreadEventPayload::MessageUser {
+                text: "帮我重构 run.steer 协议和桌面端运行中排队体验".into(),
+                attachments: Vec::new(),
+                skill_refs: Vec::new(),
+            },
+            ThreadEventPayload::RunStarted {
+                agent_id: Some("codex".into()),
+                instance_id: Some("codex".into()),
+                model_id: Some("gpt-5.3-codex".into()),
+            },
+            ThreadEventPayload::PlanUpdated {
+                steps: vec![
+                    PlanStep {
+                        id: Some("1".into()),
+                        title: "扩展 pigcode-protocol 新增 run.steer RPC".into(),
+                        status: PlanStepStatus::Completed,
+                    },
+                    PlanStep {
+                        id: Some("2".into()),
+                        title: "接入 Codex 原生 turn/steer 与桌面端队列条".into(),
+                        status: PlanStepStatus::InProgress,
+                    },
+                    PlanStep {
+                        id: Some("3".into()),
+                        title: "补充无头单测并实机截图验证".into(),
+                        status: PlanStepStatus::Pending,
+                    },
+                ],
+            },
+            ThreadEventPayload::MessageAssistant {
+                text: "已完成协议层 `run.steer` 扩展，正在为桌面端补齐运行中队列条与实时插话回退逻辑。".into(),
+                parent_tool_use_id: None,
+            },
+        ],
+    );
+    s.plan_bar_expanded = true;
+    s.enqueue_follow_up(
+        "th_p0_1_queue",
+        crate::state::QueuedFollowUp {
+            id: 1,
+            text: "顺便给设置 → 通用加上默认排队 / 立即插话选项".into(),
+            attachments: Vec::new(),
+            skill_refs: Vec::new(),
+            instance_id: Some("codex".into()),
+            model_id: Some("gpt-5.3-codex".into()),
+            effort: None,
+            permission_mode: pigcode_protocol::PermissionMode::FullAccess,
+            plan_mode: false,
+        },
+    );
+    s.enqueue_follow_up(
+        "th_p0_1_queue",
+        crate::state::QueuedFollowUp {
+            id: 2,
+            text: "改完后顺便跑一下 clippy 和全量单测".into(),
+            attachments: Vec::new(),
+            skill_refs: Vec::new(),
+            instance_id: Some("codex".into()),
+            model_id: Some("gpt-5.3-codex".into()),
+            effort: None,
+            permission_mode: pigcode_protocol::PermissionMode::FullAccess,
+            plan_mode: false,
+        },
+    );
+    s.next_follow_up_id = 3;
+    s.composer.edit.replace_text("第三条待补充的跟进要求");
+    s.composer.sync_after_change();
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_p0_1_plan_approval_light(s: &mut DesktopState) {
+    use pigcode_protocol::{ApprovalPayload, RequestId, ThreadEventPayload, ThreadStatus};
+
+    seed_p0_1_live_thread(
+        s,
+        "th_p0_1_plan",
+        ThreadStatus::WaitingApproval,
+        true,
+        vec![
+            ThreadEventPayload::MessageUser {
+                text: "先制定一套运行中排队与实时插话的改造计划".into(),
+                attachments: Vec::new(),
+                skill_refs: Vec::new(),
+            },
+            ThreadEventPayload::RunStarted {
+                agent_id: Some("claude".into()),
+                instance_id: Some("claude".into()),
+                model_id: Some("claude-sonnet-4-5".into()),
+            },
+            ThreadEventPayload::ApprovalRequested {
+                request_id: RequestId("req_exit_plan_1".into()),
+                approval: ApprovalPayload {
+                    tool_name: "ExitPlanMode".into(),
+                    summary: Some("退出计划模式并开始实施".into()),
+                    command: None,
+                    input: Some(serde_json::json!({
+                        "plan": "## 实施计划\n\n1. **协议与 Host 层**：新增 `run.steer` 共享 RPC，Codex 走原生 `turn/steer`。\n2. **桌面端设置与队列**：在 `设置 → 通用` 增加「默认排队 / 立即插话」，支持 `⌘↩` 切换。\n3. **审批与计划闭环**：升级 Diff 预览、拒绝附带反馈、以及 `ExitPlanMode` 专属审阅卡。"
+                    })),
+                    risk_level: Some("low".into()),
+                    allows_session_grant: true,
+                },
+            },
+        ],
+    );
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
+fn scene_p0_1_diff_approval_light(s: &mut DesktopState) {
+    use pigcode_protocol::{ApprovalPayload, RequestId, ThreadEventPayload, ThreadStatus};
+
+    seed_p0_1_live_thread(
+        s,
+        "th_p0_1_diff",
+        ThreadStatus::WaitingApproval,
+        false,
+        vec![
+            ThreadEventPayload::MessageUser {
+                text: "把默认运行中发送模式改为 Queue 并透传拒绝原因".into(),
+                attachments: Vec::new(),
+                skill_refs: Vec::new(),
+            },
+            ThreadEventPayload::RunStarted {
+                agent_id: Some("claude".into()),
+                instance_id: Some("claude".into()),
+                model_id: Some("claude-sonnet-4-5".into()),
+            },
+            ThreadEventPayload::ApprovalRequested {
+                request_id: RequestId("req_edit_diff_1".into()),
+                approval: ApprovalPayload {
+                    tool_name: "Edit".into(),
+                    summary: Some("apps/desktop/src/state.rs".into()),
+                    command: None,
+                    input: Some(serde_json::json!({
+                        "file_path": "apps/desktop/src/state.rs",
+                        "old_string": "pub default_permission_mode: PermissionMode,",
+                        "new_string": "pub default_permission_mode: PermissionMode,\npub running_send_mode: RunningSendMode,"
+                    })),
+                    risk_level: Some("medium".into()),
+                    allows_session_grant: true,
+                },
+            },
+        ],
+    );
+    s.approval_deny_feedback_open = true;
+    s.approval_deny_feedback_edit
+        .replace_text("请同时把默认序列化值设为 kebab-case");
+    s.toast_message = None;
+    s.toast_expires_at = None;
+}
+
 const BASE_SINGLE_INSTANCE_ID: &str = "dev.pigcode.desktop";
 
 fn desktop_single_instance_id_for_paths(
@@ -3218,6 +3452,12 @@ fn main() {
             scene_settings_mobile_apns_light,
         ),
         ("settings-mobile-apns-dark", scene_settings_mobile_apns_dark),
+        (
+            "p0-1-queue-plan-running-light",
+            scene_p0_1_queue_plan_running_light,
+        ),
+        ("p0-1-plan-approval-light", scene_p0_1_plan_approval_light),
+        ("p0-1-diff-approval-light", scene_p0_1_diff_approval_light),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
         let mut changed = s.poll_runtime();
@@ -15376,5 +15616,276 @@ new file mode 100644
             rt.find("composer-context-chip").is_none(),
             "new empty thread must not show stale context chip"
         );
+    }
+
+    #[test]
+    fn p0_1_queue_steer_settings_diff_approval_plan_and_question_headless() {
+        use pigcode_protocol::{
+            HostEvent, HostId, QuestionItem, QuestionOption, RequestId, RunId, ThreadEvent,
+            ThreadEventPayload, ThreadId, ThreadStatus,
+        };
+
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+
+        // 1. Settings -> General renders "运行中发送方式" inline choice pill (`默认排队` / `立即插话`)
+        //    and persists / hydrates through `DesktopUiPrefs`.
+        rt.update(|s, _| s.open_settings(SettingsSection::General));
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.settings.running_send_mode,
+            crate::state::RunningSendMode::Queue
+        );
+        assert!(rt.find("general-running-send-mode").is_some());
+        let (sx, sy) = rt
+            .find("general-running-send-mode-1")
+            .expect("立即插话 choice pill");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.15);
+        assert_eq!(
+            rt.state.settings.running_send_mode,
+            crate::state::RunningSendMode::Steer
+        );
+        rt.update(|s, _| {
+            s.apply_ui_prefs(crate::host_bridge::DesktopUiPrefs {
+                running_send_mode: Some(crate::state::RunningSendMode::Queue),
+                ..Default::default()
+            });
+        });
+        assert_eq!(
+            rt.state.settings.running_send_mode,
+            crate::state::RunningSendMode::Queue
+        );
+
+        // 2. Running thread: Queue mode queues follow-ups, renders sticky plan bar + queue strip +
+        //    both `composer-running-send-btn` and `composer-stop-btn`.
+        rt.update(|s, _| scene_p0_1_queue_plan_running_light(s));
+        rt.frame(0.2);
+        assert!(rt.find("sticky-plan-progress-bar").is_some());
+        assert!(rt.find("composer-follow-up-queue").is_some());
+        assert!(rt.find("composer-running-send-btn").is_some());
+        assert!(rt.find("composer-stop-btn").is_some());
+        assert_eq!(rt.state.queued_follow_ups("th_p0_1_queue").len(), 2);
+
+        // Clicking `composer-running-send-btn` in Queue mode enqueues the 3rd item instead of sending!
+        let (rx, ry) = rt.find("composer-running-send-btn").unwrap();
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.25);
+        assert_eq!(rt.state.queued_follow_ups("th_p0_1_queue").len(), 3);
+        assert!(rt.state.composer.edit.text.is_empty());
+
+        // Edit 2nd queued item -> loads back into composer; remove 1st item -> 1 item left.
+        let second_id = rt.state.queued_follow_ups("th_p0_1_queue")[1].id;
+        rt.update(|s, _| s.edit_queued_follow_up(second_id));
+        assert!(rt.state.composer.edit.text.contains("clippy"));
+        assert_eq!(rt.state.queued_follow_ups("th_p0_1_queue").len(), 2);
+        let first_id = rt.state.queued_follow_ups("th_p0_1_queue")[0].id;
+        rt.update(|s, _| s.remove_queued_follow_up(first_id));
+        assert_eq!(rt.state.queued_follow_ups("th_p0_1_queue").len(), 1);
+
+        // Toggle sticky plan bar collapsed/expanded via click.
+        let (px, py) = rt.find("sticky-plan-toggle-btn").unwrap();
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.3);
+        assert!(!rt.state.plan_bar_expanded);
+
+        // 3. Pressing `⌘↩` while running in Queue mode inverts to Steer -> registers inflight steer!
+        let cmd_enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        };
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("立即转向方案 B");
+            s.composer.sync_after_change();
+            assert!(s.handle_composer_key_tx(&cmd_enter, tx));
+        });
+        assert_eq!(rt.state.pending_steer_inflight.len(), 1);
+        let steer_id = *rt.state.pending_steer_inflight.keys().next().unwrap();
+
+        // Simulate fallback (`steered: false` while still running) -> parks into
+        // `pending_steer_after_interrupt`, and dispatches as optimistic live send upon `RunInterrupted`!
+        let host_id = HostId(rt.state.selected_host_id.clone());
+        rt.update(|s, _| {
+            s.apply_bridge_event(crate::host_bridge::BridgeEvent::RunSteerOutcome {
+                local_steer_id: steer_id,
+                thread_id: ThreadId("th_p0_1_queue".into()),
+                steered: false,
+                error: None,
+            });
+        });
+        assert!(rt.state.pending_steer_inflight.is_empty());
+        assert!(
+            rt.state
+                .pending_steer_after_interrupt
+                .contains_key("th_p0_1_queue")
+        );
+
+        let before_sends = rt.state.pending_live_sends.len();
+        rt.update(|s, _| {
+            s.apply_bridge_event(crate::host_bridge::BridgeEvent::HostEvent {
+                host_id: host_id.clone(),
+                event: HostEvent::ThreadEvent {
+                    event: ThreadEvent {
+                        seq: 20,
+                        thread_id: ThreadId("th_p0_1_queue".into()),
+                        run_id: Some(RunId("run_p0_1".into())),
+                        created_at: "2026-12-05T06:01:00Z".into(),
+                        payload: ThreadEventPayload::RunInterrupted { reason: None },
+                    },
+                },
+            });
+        });
+        assert!(
+            !rt.state
+                .pending_steer_after_interrupt
+                .contains_key("th_p0_1_queue")
+        );
+        assert_eq!(
+            rt.state.pending_live_sends.len(),
+            before_sends + 1,
+            "steer fallback must dispatch immediately after RunInterrupted"
+        );
+        assert_eq!(
+            rt.state.pending_live_sends.last().unwrap().text,
+            "立即转向方案 B"
+        );
+
+        // 4. Manual Stop protects queued items from auto-draining; normal `RunCompleted` auto-drains!
+        rt.update(|s, _| {
+            s.interrupt_active_run();
+            assert!(s.user_interrupted_threads.contains("th_p0_1_queue"));
+            s.apply_bridge_event(crate::host_bridge::BridgeEvent::HostEvent {
+                host_id: host_id.clone(),
+                event: HostEvent::ThreadEvent {
+                    event: ThreadEvent {
+                        seq: 21,
+                        thread_id: ThreadId("th_p0_1_queue".into()),
+                        run_id: Some(RunId("run_p0_1".into())),
+                        created_at: "2026-12-05T06:01:05Z".into(),
+                        payload: ThreadEventPayload::RunInterrupted {
+                            reason: Some("user".into()),
+                        },
+                    },
+                },
+            });
+        });
+        assert_eq!(
+            rt.state.queued_follow_ups("th_p0_1_queue").len(),
+            1,
+            "manual stop must preserve queued follow-up items"
+        );
+
+        let sends_before_complete = rt.state.pending_live_sends.len();
+        rt.update(|s, _| {
+            s.apply_bridge_event(crate::host_bridge::BridgeEvent::HostEvent {
+                host_id: host_id.clone(),
+                event: HostEvent::ThreadEvent {
+                    event: ThreadEvent {
+                        seq: 22,
+                        thread_id: ThreadId("th_p0_1_queue".into()),
+                        run_id: Some(RunId("run_p0_1".into())),
+                        created_at: "2026-12-05T06:01:10Z".into(),
+                        payload: ThreadEventPayload::RunCompleted {
+                            checkpoint_id: None,
+                        },
+                    },
+                },
+            });
+        });
+        assert!(
+            rt.state.queued_follow_ups("th_p0_1_queue").is_empty(),
+            "clean RunCompleted must auto-drain front queued follow-up"
+        );
+        assert_eq!(rt.state.pending_live_sends.len(), sends_before_complete + 1);
+
+        // 5. `ExitPlanMode` mounts dedicated Plan Approval Card with Markdown preview & feedback.
+        rt.update(|s, _| scene_p0_1_plan_approval_light(s));
+        rt.frame(0.35);
+        assert!(rt.find("thread-plan-approval-card").is_some());
+        assert!(rt.find("plan-approval-feedback-row").is_some());
+        assert!(rt.find("approval-once-btn").is_some());
+        assert!(rt.find("approval-session-btn").is_some());
+        assert!(rt.find("approval-deny-btn").is_some());
+
+        // 6. Standard `Edit` approval mounts colored Diff Preview and Deny-with-Feedback input.
+        rt.update(|s, _| scene_p0_1_diff_approval_light(s));
+        rt.frame(0.4);
+        assert!(rt.find("thread-approval-card").is_some());
+        assert!(rt.find("approval-diff-preview").is_some());
+        assert!(rt.find("approval-deny-feedback-row").is_some());
+
+        // 7. Idle Codex/ACP Plan Mode mounts `plan-execute-bar`, clicking turns off `selected_plan_mode`.
+        rt.update(|s, _| {
+            seed_p0_1_live_thread(
+                s,
+                "th_p0_1_idle_plan",
+                ThreadStatus::Completed,
+                true,
+                vec![
+                    ThreadEventPayload::MessageUser {
+                        text: "给出重构计划".into(),
+                        attachments: Vec::new(),
+                        skill_refs: Vec::new(),
+                    },
+                    ThreadEventPayload::MessageAssistant {
+                        text: "1. 抽离接口\n2. 补齐测试".into(),
+                        parent_tool_use_id: None,
+                    },
+                ],
+            );
+        });
+        rt.frame(0.45);
+        assert!(rt.find("plan-execute-bar").is_some());
+        let (ex, ey) = rt.find("plan-execute-now-btn").unwrap();
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(0.5);
+        assert!(
+            !rt.state.selected_plan_mode,
+            "clicking 按此计划执行 must exit plan mode"
+        );
+
+        // 8. Question card renders option descriptions cleanly and accepts selection.
+        rt.update(|s, _| {
+            seed_p0_1_live_thread(
+                s,
+                "th_p0_1_question",
+                ThreadStatus::WaitingApproval,
+                false,
+                vec![ThreadEventPayload::QuestionRequested {
+                    request_id: RequestId("req_q_1".into()),
+                    questions: vec![QuestionItem {
+                        id: "q1".into(),
+                        question: "默认运行中发送策略？".into(),
+                        header: Some("交互".into()),
+                        multi_select: false,
+                        options: vec![
+                            QuestionOption {
+                                label: "默认排队".into(),
+                                description: Some("本轮完成后自动续发".into()),
+                            },
+                            QuestionOption {
+                                label: "立即插话".into(),
+                                description: Some("实时纠偏或中断重发".into()),
+                            },
+                        ],
+                    }],
+                }],
+            );
+        });
+        rt.frame(0.55);
+        assert!(rt.find("thread-question-card").is_some());
+        assert!(rt.find("q-opt-q1-默认排队").is_some());
+        assert!(rt.find("question-submit-btn").is_some());
     }
 }

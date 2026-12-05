@@ -20,7 +20,8 @@ use tracing::{debug, warn};
 
 use crate::agents::adapter::{
     AgentError, AgentEvent, AgentLaunchConfig, ApprovalResolution, CreateSessionRequest,
-    ExecutionPolicySnapshot, QuestionResolution, RunEventSink, SendTurnRequest, TurnOutcome,
+    ExecutionPolicySnapshot, QuestionResolution, RunEventSink, SendTurnRequest, SteerTurnRequest,
+    TurnOutcome,
 };
 use crate::agents::codex::detect::{build_codex_command, resolve_codex_binary};
 use crate::agents::codex::normalize::{CodexTurnNormalizer, CodexTurnStatus};
@@ -30,8 +31,8 @@ use crate::agents::codex::protocol::{
     build_initialized_notification, build_permissions_approval_result_payload,
     build_rpc_error_response, build_rpc_request, build_rpc_response, build_thread_mcp_config,
     build_thread_open_params, build_turn_interrupt_params, build_turn_start_params,
-    build_user_input_result_payload, is_codex_session_not_found_error, parse_server_request,
-    parse_wire_message, rpc_id_key,
+    build_turn_steer_params, build_user_input_result_payload, is_codex_session_not_found_error,
+    parse_server_request, parse_wire_message, rpc_id_key,
 };
 use crate::agents::process_tree::{
     ProcessTreeRegistry, TrackedProcessRecord, capture_process_record, terminate_process_tree,
@@ -442,6 +443,13 @@ impl CodexProcess {
     }
 }
 
+#[derive(Clone)]
+struct ActiveCodexTurn {
+    process: Arc<CodexProcess>,
+    thread_id: String,
+    turn_id: String,
+}
+
 /// Active state for one Pigcode session bound to a `codex app-server` thread.
 pub struct CodexSession {
     pub session_id: String,
@@ -450,7 +458,7 @@ pub struct CodexSession {
     pub launch_config: AgentLaunchConfig,
     pub binary_path: PathBuf,
     state: AsyncMutex<CodexSessionInner>,
-    interrupt_target: Mutex<Option<(String, String)>>,
+    active_turn: Arc<Mutex<Option<ActiveCodexTurn>>>,
     process_tree: Option<ProcessTreeRegistry>,
     interrupt_grace: Duration,
     terminate_grace: Duration,
@@ -516,7 +524,7 @@ impl CodexSession {
                 effective_model,
                 capabilities_fingerprint: request.capabilities_fingerprint,
             }),
-            interrupt_target: Mutex::new(None),
+            active_turn: Arc::new(Mutex::new(None)),
             process_tree,
             interrupt_grace,
             terminate_grace,
@@ -631,9 +639,13 @@ impl CodexSession {
         {
             normalizer.set_active_turn_id(turn_id.to_owned());
             *self
-                .interrupt_target
+                .active_turn
                 .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some((thread_id.clone(), turn_id.to_owned()));
+                .unwrap_or_else(|p| p.into_inner()) = Some(ActiveCodexTurn {
+                process: Arc::clone(&process),
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.to_owned(),
+            });
         }
 
         let mut pending_requests: JoinSet<()> = JoinSet::new();
@@ -699,8 +711,12 @@ impl CodexSession {
                         Some(InboundCodexEvent::Notification { method, params }) => {
                             let events = normalizer.handle_notification(&method, &params);
                             if let Some(tid) = normalizer.active_turn_id() {
-                                *self.interrupt_target.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some((thread_id.clone(), tid.to_owned()));
+                                *self.active_turn.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(ActiveCodexTurn {
+                                        process: Arc::clone(&process),
+                                        thread_id: thread_id.clone(),
+                                        turn_id: tid.to_owned(),
+                                    });
                             }
                             for ev in events {
                                 if sink.emit(ev).await.is_err() {
@@ -710,11 +726,13 @@ impl CodexSession {
                         }
                         Some(InboundCodexEvent::ServerRequest { id, method, params }) => {
                             let proc_ref = Arc::clone(&process);
+                            let active_turn_ref = Arc::clone(&self.active_turn);
                             let interactions = Arc::clone(&request.interactions);
                             let cancel = request.cancel.clone();
                             pending_requests.spawn(async move {
                                 handle_codex_server_request(
                                     &proc_ref,
+                                    &active_turn_ref,
                                     &id,
                                     &method,
                                     &params,
@@ -742,7 +760,7 @@ impl CodexSession {
         pending_requests.abort_all();
         process.clear_turn_channel();
         *self
-            .interrupt_target
+            .active_turn
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
 
@@ -760,27 +778,60 @@ impl CodexSession {
         turn_result
     }
 
-    /// Best-effort graceful `turn/interrupt` triggered via [`AgentAdapter::interrupt`].
-    pub async fn request_interrupt(&self) {
+    /// Attempts to inject a live mid-turn steering message into the active Codex turn via
+    /// `turn/steer` without holding `self.state` (avoiding contention with `send_turn`).
+    pub async fn steer_turn(&self, request: SteerTurnRequest) -> Result<bool, AgentError> {
         let target = self
-            .interrupt_target
+            .active_turn
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let Some((thread_id, turn_id)) = target else {
+        let Some(target) = target else {
+            return Ok(false);
+        };
+        let params = build_turn_steer_params(
+            &target.thread_id,
+            &target.turn_id,
+            &request.prompt,
+            &request.attachments,
+        );
+        match target
+            .process
+            .call_rpc("turn/steer", params, HANDSHAKE_TIMEOUT)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(err) => {
+                debug!(
+                    thread_id = %target.thread_id,
+                    turn_id = %target.turn_id,
+                    error = %err,
+                    "codex turn/steer failed; caller may fall back to interrupt-and-resume"
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    /// Best-effort graceful `turn/interrupt` triggered via [`AgentAdapter::interrupt`].
+    pub async fn request_interrupt(&self) {
+        let target = self
+            .active_turn
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(target) = target else {
             return;
         };
-        if let Ok(guard) = self.state.try_lock()
-            && let Some(ref proc) = guard.process
-        {
-            proc.call_rpc(
+        target
+            .process
+            .call_rpc(
                 "turn/interrupt",
-                build_turn_interrupt_params(&thread_id, &turn_id),
+                build_turn_interrupt_params(&target.thread_id, &target.turn_id),
                 Duration::from_secs(2),
             )
             .await
             .ok();
-        }
     }
 
     /// Disposes the underlying `codex app-server` child process and clears tracking.
@@ -856,6 +907,7 @@ async fn open_codex_thread(
 
 async fn handle_codex_server_request(
     process: &CodexProcess,
+    active_turn: &Arc<Mutex<Option<ActiveCodexTurn>>>,
     id: &Value,
     method: &str,
     params: &Value,
@@ -863,6 +915,7 @@ async fn handle_codex_server_request(
     cancel: crate::agents::adapter::CancelSignal,
 ) {
     let parsed = parse_server_request(id, method, params);
+    let mut deny_feedback: Option<String> = None;
     let reply = match parsed {
         InboundCodexServerRequest::CommandApproval { legacy_v1, request }
         | InboundCodexServerRequest::FileChangeApproval { legacy_v1, request } => {
@@ -872,6 +925,7 @@ async fn handle_codex_server_request(
                     res.unwrap_or_else(|e| ApprovalResolution::denied(e.to_string()))
                 }
             };
+            deny_feedback = extract_user_deny_feedback(&resolution);
             build_rpc_response(id, build_approval_result_payload(legacy_v1, &resolution))
         }
         InboundCodexServerRequest::FileReadApproval { request } => {
@@ -881,6 +935,7 @@ async fn handle_codex_server_request(
                     res.unwrap_or_else(|e| ApprovalResolution::denied(e.to_string()))
                 }
             };
+            deny_feedback = extract_user_deny_feedback(&resolution);
             build_rpc_response(id, build_approval_result_payload(false, &resolution))
         }
         InboundCodexServerRequest::PermissionsApproval {
@@ -893,6 +948,7 @@ async fn handle_codex_server_request(
                     res.unwrap_or_else(|e| ApprovalResolution::denied(e.to_string()))
                 }
             };
+            deny_feedback = extract_user_deny_feedback(&resolution);
             build_rpc_response(
                 id,
                 build_permissions_approval_result_payload(&requested_permissions, &resolution),
@@ -914,5 +970,41 @@ async fn handle_codex_server_request(
 
     if let Err(err) = process.write_json(&reply).await {
         debug!(error = %err, method, "failed to write codex server-request response");
+        return;
     }
+
+    // Codex v2 approval responses accept `"decline"` without a reason field; forward explicit
+    // user denial feedback directly into the active turn via best-effort `turn/steer`.
+    if let Some(feedback) = deny_feedback {
+        let target = active_turn
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(target) = target {
+            let steer_text = format!("用户拒绝了上述操作并给出反馈：{feedback}");
+            let steer_params =
+                build_turn_steer_params(&target.thread_id, &target.turn_id, &steer_text, &[]);
+            target
+                .process
+                .call_rpc("turn/steer", steer_params, Duration::from_secs(3))
+                .await
+                .ok();
+        }
+    }
+}
+
+fn extract_user_deny_feedback(resolution: &ApprovalResolution) -> Option<String> {
+    if resolution.is_allowed() {
+        return None;
+    }
+    let trimmed = resolution.reason.as_deref()?.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed,
+            "run interrupted" | "run-interrupted" | "host shutting down"
+        )
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }

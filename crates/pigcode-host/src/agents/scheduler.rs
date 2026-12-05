@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
-use pigcode_protocol::methods::RunInterruptResult;
+use pigcode_protocol::methods::{RunInterruptResult, RunSteerResult};
 use pigcode_protocol::{
     CheckpointId, CheckpointPhase, ErrorCode, HostEvent, HostId, ImageAttachmentRef,
     MAX_MESSAGE_ATTACHMENTS, NoticeLevel, PermissionMode, ProjectId, RunId, RunStatus, SkillRef,
@@ -26,7 +26,8 @@ use uuid::Uuid;
 use crate::agents::adapter::{
     AgentAdapter, AgentError, AgentEvent, AgentLaunchConfig, AgentRegistry, BoxFuture,
     CancelController, CancelSignal, CreateSessionRequest, ExecutionPolicySnapshot, RunEventSink,
-    SendTurnRequest, TurnImageAttachment, TurnOutcome, format_prompt_with_attachment_fallback,
+    SendTurnRequest, SteerTurnRequest, TurnImageAttachment, TurnOutcome,
+    format_prompt_with_attachment_fallback,
 };
 use crate::agents::approval::{ApprovalBridge, InteractionStateHook, InteractionWaitState};
 use crate::agents::handoff::{
@@ -209,6 +210,29 @@ impl StartRunRequest {
     }
 }
 
+/// Input request to steer an actively running Agent turn on an existing thread.
+#[derive(Debug, Clone)]
+pub struct SteerRunRequest {
+    pub thread_id: ThreadId,
+    pub run_id: Option<RunId>,
+    pub prompt: String,
+    pub attachments: Vec<TurnImageAttachment>,
+    pub skill_refs: Vec<SkillRef>,
+}
+
+impl SteerRunRequest {
+    #[must_use]
+    pub fn new(thread_id: ThreadId, prompt: impl Into<String>) -> Self {
+        Self {
+            thread_id,
+            run_id: None,
+            prompt: prompt.into(),
+            attachments: Vec::new(),
+            skill_refs: Vec::new(),
+        }
+    }
+}
+
 /// Immediate admission result returned by [`RunScheduler::start_run`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartedRun {
@@ -269,7 +293,9 @@ struct PreparedRunJob {
 
 struct ActiveRunEntry {
     thread_id: ThreadId,
+    agent_id: String,
     instance_id: Option<String>,
+    workspace_path: PathBuf,
     adapter: Arc<dyn AgentAdapter>,
     cancel: CancelController,
     adapter_session_id: Option<String>,
@@ -894,6 +920,144 @@ impl RunScheduler {
         })
     }
 
+    /// Attempts to inject a live mid-turn steering message into an actively running turn on
+    /// `request.thread_id` (e.g. Codex `turn/steer`). Returns `steered: true` when accepted
+    /// natively (also persisting & broadcasting `MessageUser` on the thread timeline), or
+    /// `steered: false` when no live-steerable turn is active so callers can gracefully fall back
+    /// to interrupt-and-resume.
+    pub async fn steer_run(
+        &self,
+        request: SteerRunRequest,
+    ) -> Result<RunSteerResult, SchedulerError> {
+        if request.prompt.trim().is_empty()
+            && request.attachments.is_empty()
+            && request.skill_refs.is_empty()
+        {
+            return Err(SchedulerError::InvalidRequest(
+                "steer prompt or attachments must not be empty".to_owned(),
+            ));
+        }
+
+        let active_target = {
+            let guard = self
+                .inner
+                .pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let candidate_id = match request.run_id.as_ref() {
+                Some(rid) => Some(rid.clone()),
+                None => guard.busy_threads.get(&request.thread_id).cloned(),
+            };
+            candidate_id.and_then(|rid| {
+                guard
+                    .running_runs
+                    .get(&rid)
+                    .filter(|entry| entry.thread_id == request.thread_id)
+                    .map(|entry| {
+                        (
+                            rid,
+                            entry.agent_id.clone(),
+                            entry.instance_id.clone(),
+                            entry.workspace_path.clone(),
+                            Arc::clone(&entry.adapter),
+                            entry.adapter_session_id.clone(),
+                        )
+                    })
+            })
+        };
+
+        let Some((run_id, agent_id, instance_id, workspace_path, adapter, Some(session_id))) =
+            active_target
+        else {
+            return Ok(RunSteerResult {
+                steered: false,
+                run_id: None,
+            });
+        };
+
+        let effective_prompt = if request.skill_refs.is_empty() {
+            request.prompt.clone()
+        } else if let Some(skills_mgr) = self.skills_manager() {
+            let thread = self
+                .inner
+                .storage
+                .get_thread(request.thread_id.clone())
+                .await?;
+            let project_root = if let Some(ref th) = thread {
+                self.inner
+                    .storage
+                    .get_project(th.project_id.clone())
+                    .await?
+                    .and_then(|p| p.root_path)
+                    .map(PathBuf::from)
+            } else {
+                None
+            };
+            let resolved = skills_mgr
+                .resolve_for_turn(
+                    &request.skill_refs,
+                    thread.as_ref().map(|t| &t.project_id),
+                    project_root.as_deref(),
+                )
+                .map_err(|err| SchedulerError::InvalidRequest(err.to_string()))?;
+            format_turn_prompt_with_skills(&request.prompt, &resolved)
+        } else {
+            request.prompt.clone()
+        };
+
+        let steered = adapter
+            .steer_turn(SteerTurnRequest {
+                session_id,
+                run_id: run_id.clone(),
+                cwd: workspace_path,
+                prompt: effective_prompt,
+                attachments: request.attachments.clone(),
+                skill_refs: request.skill_refs.clone(),
+            })
+            .await
+            .unwrap_or(false);
+
+        if !steered {
+            return Ok(RunSteerResult {
+                steered: false,
+                run_id: Some(run_id),
+            });
+        }
+
+        let attachment_refs: Vec<ImageAttachmentRef> = request
+            .attachments
+            .iter()
+            .map(|att| att.meta.clone())
+            .collect();
+        let attribution = ItemAttribution {
+            agent_id: Some(agent_id),
+            instance_id,
+            agent_session_id: None,
+        };
+        let user_event = self
+            .inner
+            .storage
+            .append_event(
+                NewThreadEvent::new(
+                    request.thread_id,
+                    Some(run_id.clone()),
+                    ThreadEventPayload::MessageUser {
+                        text: request.prompt,
+                        attachments: attachment_refs,
+                        skill_refs: request.skill_refs,
+                    },
+                )
+                .with_attribution(attribution),
+            )
+            .await?;
+        self.broadcast_event(HostEvent::ThreadEvent { event: user_event });
+
+        Ok(RunSteerResult {
+            steered: true,
+            run_id: Some(run_id),
+        })
+    }
+
     /// Gracefully shuts down the scheduler (RFC 02 §6):
     /// 1. Rejects new submissions and cancels all queued runs.
     /// 2. Immediately rejects all pending `ApprovalBridge` requests so no turn hangs.
@@ -1147,7 +1311,9 @@ impl RunScheduler {
                     job.run_id.clone(),
                     ActiveRunEntry {
                         thread_id: job.thread_id.clone(),
+                        agent_id: job.agent_id.clone(),
                         instance_id: job.instance_id.clone(),
+                        workspace_path: job.workspace_path.clone(),
                         adapter: Arc::clone(&job.adapter),
                         cancel: job.cancel_controller.clone(),
                         adapter_session_id: None,
@@ -1213,7 +1379,9 @@ impl RunScheduler {
                         entry.job.run_id.clone(),
                         ActiveRunEntry {
                             thread_id: entry.job.thread_id.clone(),
+                            agent_id: entry.job.agent_id.clone(),
                             instance_id: entry.job.instance_id.clone(),
+                            workspace_path: entry.job.workspace_path.clone(),
                             adapter: Arc::clone(&entry.job.adapter),
                             cancel: entry.job.cancel_controller.clone(),
                             adapter_session_id: None,

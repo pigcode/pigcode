@@ -37,6 +37,7 @@ use pigcode_protocol::{
 use rune::{Anim, Curve, Easing, Image, ImageCache, Ime, Live, PointerPress, Spring, TextEdit, Tx};
 use rune_kit::ImageZoom;
 use rune_kit::diff::{DiffMode, DiffState, parse as parse_diff};
+use serde::{Deserialize, Serialize};
 
 use crate::app_update::{AppUpdateDownload, AppUpdateRelease};
 use crate::composer::{ComposerImageDraft, ComposerState};
@@ -2086,6 +2087,32 @@ impl AppUpdateState {
     }
 }
 
+/// Default behavior when pressing `Enter` while the current thread's Agent turn is running.
+/// Pressing `⌘↩` / `Ctrl+↩` always triggers the opposite mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunningSendMode {
+    /// Add the message to the per-thread follow-up queue (auto-dispatched when the turn finishes).
+    #[default]
+    Queue,
+    /// Immediately steer the active turn (native `turn/steer` where supported, else interrupt & send).
+    Steer,
+}
+
+/// A follow-up message queued locally for a specific thread while an Agent turn is running.
+#[derive(Debug, Clone)]
+pub struct QueuedFollowUp {
+    pub id: u64,
+    pub text: String,
+    pub attachments: Vec<ComposerImageDraft>,
+    pub skill_refs: Vec<SkillRef>,
+    pub instance_id: Option<String>,
+    pub model_id: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: PermissionMode,
+    pub plan_mode: bool,
+}
+
 pub struct SettingsState {
     pub section: SettingsSection,
     pub search_edit: TextEdit,
@@ -2175,6 +2202,7 @@ pub struct SettingsState {
     pub host_m3_status: HashMap<String, HostM3Status>,
     pub restore_last_thread: bool,
     pub default_permission_mode: PermissionMode,
+    pub running_send_mode: RunningSendMode,
     pub onboarding_completed: bool,
     pub auto_check_app_updates: bool,
     pub app_update: AppUpdateState,
@@ -3323,6 +3351,7 @@ impl SettingsState {
             host_m3_status: HashMap::new(),
             restore_last_thread: true,
             default_permission_mode: PermissionMode::FullAccess,
+            running_send_mode: RunningSendMode::Queue,
             onboarding_completed: true,
             auto_check_app_updates: true,
             app_update: AppUpdateState::default(),
@@ -3879,6 +3908,21 @@ pub struct DesktopState {
     pub turn_nav_scroll_metrics: Arc<Mutex<TurnNavScrollMetrics>>,
     pub bookmarked_turns: HashSet<(String, String)>,
     pub approval_decision: ApprovalDecision,
+    pub approval_deny_feedback_open: bool,
+    pub approval_deny_feedback_edit: TextEdit,
+    pub approval_deny_feedback_req_id: Option<String>,
+    pub plan_bar_expanded: bool,
+    /// Per-thread queued follow-up messages submitted while an Agent run is in progress.
+    pub thread_follow_up_queues: HashMap<String, Vec<QueuedFollowUp>>,
+    pub next_follow_up_id: u64,
+    pub follow_up_queue_expanded: bool,
+    /// In-flight `run.steer` attempts keyed by `local_steer_id`, storing `(thread_id, item)`.
+    pub pending_steer_inflight: HashMap<u64, (String, QueuedFollowUp)>,
+    /// Steer item waiting for `run.interrupt` to settle before immediately starting the next run.
+    pub pending_steer_after_interrupt: HashMap<String, QueuedFollowUp>,
+    /// Threads explicitly stopped by the user via the Stop button (protects queued follow-ups
+    /// from auto-draining until the user chooses to resume or send).
+    pub user_interrupted_threads: HashSet<String>,
     pub question_draft_selected: HashMap<String, Vec<String>>,
     pub question_draft_custom: HashMap<String, TextEdit>,
     pub active_thread_tab: String,
@@ -4360,6 +4404,16 @@ impl Default for DesktopState {
             turn_nav_scroll_metrics: Arc::new(Mutex::new(TurnNavScrollMetrics::default())),
             bookmarked_turns: HashSet::new(),
             approval_decision: ApprovalDecision::Pending,
+            approval_deny_feedback_open: false,
+            approval_deny_feedback_edit: TextEdit::new(""),
+            approval_deny_feedback_req_id: None,
+            plan_bar_expanded: false,
+            thread_follow_up_queues: HashMap::new(),
+            next_follow_up_id: 1,
+            follow_up_queue_expanded: false,
+            pending_steer_inflight: HashMap::new(),
+            pending_steer_after_interrupt: HashMap::new(),
+            user_interrupted_threads: HashSet::new(),
             question_draft_selected: HashMap::new(),
             question_draft_custom: HashMap::new(),
             active_thread_tab: "main".into(),
@@ -4598,6 +4652,16 @@ impl DesktopState {
             turn_nav_scroll_metrics: Arc::new(Mutex::new(TurnNavScrollMetrics::default())),
             bookmarked_turns: HashSet::new(),
             approval_decision: ApprovalDecision::Pending,
+            approval_deny_feedback_open: false,
+            approval_deny_feedback_edit: TextEdit::new(""),
+            approval_deny_feedback_req_id: None,
+            plan_bar_expanded: false,
+            thread_follow_up_queues: HashMap::new(),
+            next_follow_up_id: 1,
+            follow_up_queue_expanded: false,
+            pending_steer_inflight: HashMap::new(),
+            pending_steer_after_interrupt: HashMap::new(),
+            user_interrupted_threads: HashSet::new(),
             question_draft_selected: HashMap::new(),
             question_draft_custom: HashMap::new(),
             active_thread_tab: "main".into(),

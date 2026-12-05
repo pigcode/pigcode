@@ -37,7 +37,7 @@ use pigcode_protocol::methods::{
     PairingViewResult, ProjectAddParams, ProjectAddResult, ProjectListResult, ProjectRemoveParams,
     RelayClearResult, RelayTestAndSaveParams, RelayTestAndSaveResult, RelayViewResult,
     RunAnswerQuestionParams, RunInterruptParams, RunRespondApprovalParams, RunStartParams,
-    RunStartResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams, SkillImportResult,
+    RunStartResult, RunSteerParams, RunSteerResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams, SkillImportResult,
     SkillListParams, SkillListResult, SkillReadParams, SkillReadResult, SkillToggleParams,
     SkillToggleResult, SkillUpsertParams, SkillUpsertResult, ThreadCreateParams,
     ThreadCreateResult, ThreadDraftOptionsParams, ThreadDraftOptionsResult, ThreadEventsParams,
@@ -90,6 +90,8 @@ pub struct DesktopUiPrefs {
     pub last_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_send_mode: Option<crate::state::RunningSendMode>,
     #[serde(default)]
     pub host_colors: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -242,6 +244,15 @@ pub enum BridgeCommand {
         host_id: HostId,
         thread_id: ThreadId,
         run_id: Option<RunId>,
+    },
+    RunSteer {
+        local_steer_id: u64,
+        host_id: HostId,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        text: String,
+        images: Vec<UploadImagePayload>,
+        skill_refs: Vec<SkillRef>,
     },
     RespondApproval {
         host_id: HostId,
@@ -724,6 +735,12 @@ pub enum BridgeEvent {
     SendFailed {
         local_id: u64,
         error: String,
+    },
+    RunSteerOutcome {
+        local_steer_id: u64,
+        thread_id: ThreadId,
+        steered: bool,
+        error: Option<String>,
     },
     HostStatusLoaded {
         host_id: HostId,
@@ -1623,6 +1640,71 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
             {
                 ctx.emitter
                     .send(BridgeEvent::Error(format!("中断运行失败: {err}")));
+            }
+        }
+        BridgeCommand::RunSteer {
+            local_steer_id,
+            host_id,
+            thread_id,
+            run_id,
+            text,
+            images,
+            skill_refs,
+        } => {
+            let attachment_ids = match upload_images_to_host(
+                ctx,
+                &host_id,
+                Some(thread_id.clone()),
+                images,
+            )
+            .await
+            {
+                Ok(ids) => ids,
+                Err(err) => {
+                    ctx.emitter.send(BridgeEvent::RunSteerOutcome {
+                        local_steer_id,
+                        thread_id,
+                        steered: false,
+                        error: Some(format!("上传插话图片失败: {err}")),
+                    });
+                    return;
+                }
+            };
+            let res: Result<RunSteerResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                shared::RUN_STEER,
+                Some(&RunSteerParams {
+                    thread_id: thread_id.clone(),
+                    run_id,
+                    text,
+                    attachment_ids,
+                    skill_refs,
+                }),
+            )
+            .await;
+            match res {
+                Ok(outcome) => {
+                    ctx.emitter.send(BridgeEvent::RunSteerOutcome {
+                        local_steer_id,
+                        thread_id,
+                        steered: outcome.steered,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    debug!(
+                        ?thread_id,
+                        error = %err,
+                        "run.steer RPC unavailable or rejected; falling back to interrupt + send"
+                    );
+                    ctx.emitter.send(BridgeEvent::RunSteerOutcome {
+                        local_steer_id,
+                        thread_id,
+                        steered: false,
+                        error: None,
+                    });
+                }
             }
         }
         BridgeCommand::RespondApproval {

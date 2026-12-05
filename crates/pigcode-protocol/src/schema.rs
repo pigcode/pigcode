@@ -65,7 +65,7 @@ use crate::methods::{
     RelayTestAndSaveResult, RelayViewResult, RequestDetailsParams, RequestDetailsResult,
     RequestPendingParams, RequestResolvedParams, RunAnswerQuestionParams, RunAnswerQuestionResult,
     RunInterruptParams, RunInterruptResult, RunRespondApprovalParams, RunRespondApprovalResult,
-    RunStartParams, RunStartResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams,
+    RunStartParams, RunStartResult, RunSteerParams, RunSteerResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams,
     SkillImportResult, SkillListParams, SkillListResult, SkillReadParams, SkillReadResult,
     SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
     TerminalCloseParams, TerminalCloseResult, TerminalExitNotification, TerminalOpenParams,
@@ -310,6 +310,8 @@ struct ProtocolV1Schema {
     run_start_result: RunStartResult,
     run_interrupt_params: RunInterruptParams,
     run_interrupt_result: RunInterruptResult,
+    run_steer_params: RunSteerParams,
+    run_steer_result: RunSteerResult,
     command_receipt_params: CommandReceiptParams,
     command_receipt_result: CommandReceiptResult,
     request_details_params: RequestDetailsParams,
@@ -863,6 +865,8 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "RunStartResult"
         | "RunInterruptParams"
         | "RunInterruptResult"
+        | "RunSteerParams"
+        | "RunSteerResult"
         | "CommandReceiptParams"
         | "CommandReceiptResult"
         | "RequestDetailsParams"
@@ -2316,6 +2320,7 @@ fn render_dart_constants() -> String {
         ("threadEvents", shared::THREAD_EVENTS),
         ("runStart", shared::RUN_START),
         ("runInterrupt", shared::RUN_INTERRUPT),
+        ("runSteer", shared::RUN_STEER),
         ("commandReceipt", shared::COMMAND_RECEIPT),
         ("requestDetails", shared::REQUEST_DETAILS),
         ("runRespondApproval", shared::RUN_RESPOND_APPROVAL),

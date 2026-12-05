@@ -18,8 +18,9 @@ pub use adapter::{
     AgentInteractionHandler, AgentLaunchConfig, AgentRegistry, AgentSlashCommand, ApprovalRequest,
     ApprovalResolution, BoxFuture, CancelController, CancelSignal, CreateSessionRequest,
     DEFAULT_IMAGE_ONLY_PROMPT, ExecutionPolicySnapshot, QuestionRequest, QuestionResolution,
-    RunEventSink, SendTurnRequest, TurnImageAttachment, TurnOutcome, TurnUsageStats,
-    build_instance_option, format_prompt_with_attachment_fallback, normalize_cli_version,
+    RunEventSink, SendTurnRequest, SteerTurnRequest, TurnImageAttachment, TurnOutcome,
+    TurnUsageStats, build_instance_option, format_prompt_with_attachment_fallback,
+    normalize_cli_version,
 };
 pub use approval::{
     ApprovalBridge, ApprovalError, BUILTIN_AUTO_APPROVE_TOOLS, InteractionStateHook,
@@ -47,5 +48,5 @@ pub use scheduler::{
     DEFAULT_EVENT_BUS_CAPACITY, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_QUEUED_RUNS,
     DEFAULT_STALL_TIMEOUT, RUN_STALLED_NOTICE_KEY, RunCompletionReport, RunScheduler,
     SESSION_HANDOFF_NOTICE_KEY, SameThreadPolicy, SchedulerConfig, SchedulerError,
-    SchedulerMetrics, StartRunRequest, StartedRun,
+    SchedulerMetrics, StartRunRequest, StartedRun, SteerRunRequest,
 };

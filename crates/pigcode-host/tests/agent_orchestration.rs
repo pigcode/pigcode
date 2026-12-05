@@ -28,7 +28,8 @@ use pigcode_host::agents::{
     ApprovalRequest, BUILTIN_TOOL_THREAD_READ, BoxFuture, CreateSessionRequest,
     ExecutionPolicySnapshot, McpBridge, QuestionRequest, RUN_STALLED_NOTICE_KEY, RunEventSink,
     RunScheduler, SESSION_HANDOFF_NOTICE_KEY, SameThreadPolicy, SchedulerConfig, SchedulerError,
-    SendTurnRequest, StartRunRequest, build_instance_option, estimate_tokens,
+    SendTurnRequest, StartRunRequest, SteerRunRequest, SteerTurnRequest, build_instance_option,
+    estimate_tokens,
 };
 #[cfg(unix)]
 use pigcode_host::agents::{
@@ -72,12 +73,17 @@ type CreateSessionBehaviorFn = Arc<
         + Sync,
 >;
 
+type SteerBehaviorFn = Arc<
+    dyn Fn(SteerTurnRequest) -> BoxFuture<'static, Result<bool, AgentError>> + Send + Sync,
+>;
+
 struct MockAdapter {
     id: String,
     display_name: String,
     features: AgentFeatures,
     create_fn: Option<CreateSessionBehaviorFn>,
     send_fn: TurnBehaviorFn,
+    steer_fn: Option<SteerBehaviorFn>,
     interrupted_runs: Arc<Mutex<Vec<(String, RunId)>>>,
     disposed_sessions: Arc<Mutex<Vec<String>>>,
     custom_not_found_code: Option<i64>,
@@ -107,6 +113,7 @@ impl MockAdapter {
             },
             create_fn: None,
             send_fn,
+            steer_fn: None,
             interrupted_runs: Arc::new(Mutex::new(Vec::new())),
             disposed_sessions: Arc::new(Mutex::new(Vec::new())),
             custom_not_found_code: None,
@@ -115,6 +122,11 @@ impl MockAdapter {
 
     fn with_create_session(mut self, f: CreateSessionBehaviorFn) -> Self {
         self.create_fn = Some(f);
+        self
+    }
+
+    fn with_steer_turn(mut self, f: SteerBehaviorFn) -> Self {
+        self.steer_fn = Some(f);
         self
     }
 
@@ -204,6 +216,16 @@ impl AgentAdapter for MockAdapter {
         sink: Arc<dyn RunEventSink>,
     ) -> BoxFuture<'a, Result<pigcode_host::agents::TurnOutcome, AgentError>> {
         (self.send_fn)(request, sink)
+    }
+
+    fn steer_turn<'a>(
+        &'a self,
+        request: SteerTurnRequest,
+    ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        if let Some(ref steer_fn) = self.steer_fn {
+            return steer_fn(request);
+        }
+        Box::pin(async { Ok(false) })
     }
 
     fn interrupt<'a>(
@@ -2370,5 +2392,193 @@ async fn queued_run_interrupt_mode_switch_guard_mcp_wiring_and_16k_budget_trimmi
     assert!(!prepared.bundle.text.contains("Big turn 0:"));
 
     bridge.shutdown().await;
+    harness.storage.shutdown().await.expect("shutdown db");
+}
+
+#[tokio::test]
+async fn run_scheduler_steer_run_supports_native_steer_and_non_steerable_fallback() {
+    let harness = TestHarness::new(false).await;
+
+    let started_native = Arc::new(Notify::new());
+    let gate_native = Arc::new(Notify::new());
+    let steered_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let started_native_clone = Arc::clone(&started_native);
+    let gate_native_clone = Arc::clone(&gate_native);
+    let steered_prompts_clone = Arc::clone(&steered_prompts);
+
+    let native_adapter = Arc::new(
+        MockAdapter::new(
+            "mock-steerable",
+            Arc::new(move |_req, sink| {
+                let started = Arc::clone(&started_native_clone);
+                let gate = Arc::clone(&gate_native_clone);
+                Box::pin(async move {
+                    started.notify_one();
+                    gate.notified().await;
+                    sink.emit(AgentEvent::MessageAssistant {
+                        text: "steered reply".to_owned(),
+                        parent_tool_use_id: None,
+                    })
+                    .await?;
+                    Ok(pigcode_host::agents::TurnOutcome::default())
+                })
+            }),
+        )
+        .with_steer_turn(Arc::new(move |req| {
+            let prompts = Arc::clone(&steered_prompts_clone);
+            Box::pin(async move {
+                prompts.lock().expect("lock").push(req.prompt);
+                Ok(true)
+            })
+        })),
+    );
+
+    let started_plain = Arc::new(Notify::new());
+    let gate_plain = Arc::new(Notify::new());
+    let started_plain_clone = Arc::clone(&started_plain);
+    let gate_plain_clone = Arc::clone(&gate_plain);
+
+    let plain_adapter = Arc::new(MockAdapter::new(
+        "mock-plain",
+        Arc::new(move |_req, sink| {
+            let started = Arc::clone(&started_plain_clone);
+            let gate = Arc::clone(&gate_plain_clone);
+            Box::pin(async move {
+                started.notify_one();
+                gate.notified().await;
+                sink.emit(AgentEvent::MessageAssistant {
+                    text: "plain reply".to_owned(),
+                    parent_tool_use_id: None,
+                })
+                .await?;
+                Ok(pigcode_host::agents::TurnOutcome::default())
+            })
+        }),
+    ));
+
+    let registry = AgentRegistry::new();
+    registry.register(native_adapter);
+    registry.register(plain_adapter);
+
+    let scheduler = RunScheduler::new(
+        harness.storage.clone(),
+        harness.checkpoints.clone(),
+        registry,
+        SchedulerConfig::default(),
+    );
+    let mut events_rx = scheduler.subscribe_events();
+
+    let native_tid = harness
+        .create_thread(
+            "steer-native",
+            "mock-steerable",
+            PermissionMode::FullAccess,
+            false,
+        )
+        .await;
+    let plain_tid = harness
+        .create_thread("steer-plain", "mock-plain", PermissionMode::FullAccess, false)
+        .await;
+
+    // 1. Steering an idle thread returns `steered: false, run_id: None`.
+    let idle_res = scheduler
+        .steer_run(SteerRunRequest::new(native_tid.clone(), "too early"))
+        .await
+        .expect("idle steer");
+    assert!(!idle_res.steered);
+    assert!(idle_res.run_id.is_none());
+
+    // 2. Native steerable adapter delivers mid-turn prompt and broadcasts `MessageUser`.
+    let r_native = scheduler
+        .start_run(StartRunRequest::new(native_tid.clone(), "initial task"))
+        .await
+        .expect("start native run");
+    started_native.notified().await;
+
+    let steer_ok = scheduler
+        .steer_run(SteerRunRequest::new(
+            native_tid.clone(),
+            "switch to plan B now",
+        ))
+        .await
+        .expect("native steer");
+    assert!(steer_ok.steered);
+    assert_eq!(steer_ok.run_id.as_ref(), Some(&r_native.run_id));
+    assert_eq!(
+        steered_prompts.lock().expect("lock").as_slice(),
+        &["switch to plan B now".to_owned()]
+    );
+
+    // Wait for broadcasted `MessageUser` event for the steered message.
+    let mut saw_steered_user_event = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(HostEvent::ThreadEvent { event })) =
+            tokio::time::timeout(Duration::from_millis(200), events_rx.recv()).await
+            && event.thread_id == native_tid
+            && matches!(
+                event.payload,
+                ThreadEventPayload::MessageUser { ref text, .. }
+                    if text == "switch to plan B now"
+            )
+        {
+            saw_steered_user_event = true;
+            break;
+        }
+    }
+    assert!(
+        saw_steered_user_event,
+        "native steer must persist & broadcast MessageUser"
+    );
+
+    gate_native.notify_one();
+    let rep_native = scheduler
+        .wait_for_run(&r_native.run_id)
+        .await
+        .expect("native completion");
+    assert_eq!(rep_native.status, RunStatus::Completed);
+
+    // 3. Non-steerable adapter returns `steered: false` with active `run_id` and no extra user event.
+    let r_plain = scheduler
+        .start_run(StartRunRequest::new(plain_tid.clone(), "plain initial"))
+        .await
+        .expect("start plain run");
+    started_plain.notified().await;
+
+    let steer_fallback = scheduler
+        .steer_run(SteerRunRequest::new(plain_tid.clone(), "fallback steer"))
+        .await
+        .expect("plain steer");
+    assert!(!steer_fallback.steered);
+    assert_eq!(steer_fallback.run_id.as_ref(), Some(&r_plain.run_id));
+
+    gate_plain.notify_one();
+    let rep_plain = scheduler
+        .wait_for_run(&r_plain.run_id)
+        .await
+        .expect("plain completion");
+    assert_eq!(rep_plain.status, RunStatus::Completed);
+
+    let plain_events = harness
+        .storage
+        .query_events(ThreadEventsQuery {
+            thread_id: plain_tid,
+            after_seq: None,
+            before_seq: None,
+            limit: Some(50),
+        })
+        .await
+        .expect("list plain events");
+    let plain_user_texts: Vec<&str> = plain_events
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            ThreadEventPayload::MessageUser { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(plain_user_texts, vec!["plain initial"]);
+
     harness.storage.shutdown().await.expect("shutdown db");
 }

@@ -6,12 +6,12 @@ use std::collections::HashSet;
 use pigcode_protocol::domain::{AttachmentId, MAX_MESSAGE_ATTACHMENTS, RunId, RunStatus};
 use pigcode_protocol::methods::{
     CommandReceiptParams, CommandReceiptResult, RunInterruptParams, RunStartParams, RunStartResult,
-    shared,
+    RunSteerParams, shared,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcFailure, RpcMessage};
 use serde_json::{Value, json};
 
-use crate::agents::{StartRunRequest, TurnImageAttachment};
+use crate::agents::{StartRunRequest, SteerRunRequest, TurnImageAttachment};
 use crate::storage::{ReceiptLookup, compute_request_fingerprint};
 use crate::transport::AuthenticatedPeer;
 
@@ -303,6 +303,96 @@ pub(crate) async fn handle_run_interrupt(
     match inner
         .scheduler
         .interrupt_run(&parsed.thread_id, parsed.run_id.as_ref())
+        .await
+    {
+        Ok(result) => rpc_ok(id, &result),
+        Err(err) => map_scheduler_error(id, err),
+    }
+}
+
+/// Handles `run.steer`.
+pub(crate) async fn handle_run_steer(
+    dispatcher: &MobileRpcDispatcher,
+    peer: &AuthenticatedPeer,
+    id: String,
+    params: Option<Value>,
+) -> RpcMessage {
+    let parsed: RunSteerParams = match parse_required_params(&id, params) {
+        Ok(p) => p,
+        Err(err_msg) => return err_msg,
+    };
+    if parsed.thread_id.0.trim().is_empty() {
+        return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
+    }
+    if parsed.text.trim().is_empty()
+        && parsed.attachment_ids.is_empty()
+        && parsed.skill_refs.is_empty()
+    {
+        return rpc_err(
+            id,
+            ErrorCode::InvalidParams,
+            "text, attachmentIds, or skillRefs must not be empty",
+        );
+    }
+    if let Err(msg) = validate_attachment_ids(&parsed.attachment_ids) {
+        return rpc_err(id, ErrorCode::InvalidParams, msg);
+    }
+
+    let inner = dispatcher.inner();
+    let thread = match inner.storage.get_thread(parsed.thread_id.clone()).await {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return rpc_err(
+                id,
+                ErrorCode::NotFound,
+                format!("thread not found: {}", parsed.thread_id.0),
+            );
+        }
+        Err(err) => return map_storage_error(id, err),
+    };
+
+    let committed = if parsed.attachment_ids.is_empty() {
+        Vec::new()
+    } else {
+        for att_id in &parsed.attachment_ids {
+            if !dispatcher.owns_staged_attachment(peer.connection_id, att_id)
+                && let Err(err) = inner
+                    .storage
+                    .get_attachment(att_id.clone(), Some(thread.id.clone()))
+                    .await
+            {
+                return map_storage_error(id, err);
+            }
+        }
+        match inner
+            .storage
+            .commit_for_thread(parsed.attachment_ids.clone(), thread.id.clone())
+            .await
+        {
+            Ok(atts) => {
+                dispatcher.consume_staged_attachments(peer.connection_id, &parsed.attachment_ids);
+                atts
+            }
+            Err(err) => return map_storage_error(id, err),
+        }
+    };
+    let turn_attachments: Vec<TurnImageAttachment> = committed
+        .into_iter()
+        .map(|att| TurnImageAttachment {
+            meta: att.meta,
+            path: att.path,
+        })
+        .collect();
+
+    match inner
+        .scheduler
+        .steer_run(SteerRunRequest {
+            thread_id: thread.id,
+            run_id: parsed.run_id,
+            prompt: parsed.text,
+            attachments: turn_attachments,
+            skill_refs: parsed.skill_refs,
+        })
         .await
     {
         Ok(result) => rpc_ok(id, &result),

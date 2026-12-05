@@ -78,6 +78,7 @@ abstract final class RpcMethods {
   static const String threadEvents = 'thread.events';
   static const String runStart = 'run.start';
   static const String runInterrupt = 'run.interrupt';
+  static const String runSteer = 'run.steer';
   static const String commandReceipt = 'command.receipt';
   static const String requestDetails = 'request.details';
   static const String runRespondApproval = 'run.respondApproval';
@@ -107,6 +108,7 @@ abstract final class RpcMethods {
     'thread.events',
     'run.start',
     'run.interrupt',
+    'run.steer',
     'command.receipt',
     'request.details',
     'run.respondApproval',
