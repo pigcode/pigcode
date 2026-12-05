@@ -1808,6 +1808,11 @@ pub enum HostEvent {
         thread_id: ThreadId,
         usage: ThreadContextUsage,
     },
+    ThreadRewound {
+        thread_id: ThreadId,
+        before_seq: u64,
+        latest_seq: u64,
+    },
     RequestPending {
         request: PendingRequestView,
     },

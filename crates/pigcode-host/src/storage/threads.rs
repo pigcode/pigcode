@@ -1,13 +1,19 @@
 //! Persistence operations for the `threads` table, `read_seq` unread tracking, and summary hydration.
 
+use std::collections::{HashMap, HashSet};
+
 use pigcode_protocol::{
-    HostId, PendingRequestKind, PermissionMode, ProjectId, RunId, ThreadId, ThreadStatus,
-    ThreadSummary, WorktreeId,
+    AttachmentId, CheckpointId, CheckpointPhase, HostId, PendingRequestKind, PermissionMode,
+    ProjectId, RequestId, RunId, ThreadEventPayload, ThreadId, ThreadStatus, ThreadSummary,
+    WorktreeId,
 };
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::events::{NewThreadEvent, append_event_in_tx};
+use super::items::ItemAttribution;
+use super::sessions::supersede_pending_handoffs_conn;
 use super::{
     StorageError, StorageHandle, bool_to_i64, decode_cursor, encode_cursor, i64_to_bool,
     i64_to_u64, map_sqlite_err, now_utc_iso8601, pending_request_kind_from_str,
@@ -565,11 +571,379 @@ pub(crate) fn list_child_threads_conn(
     Ok(out)
 }
 
+/// Summary of an atomic `thread.rewind` database truncation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindThreadOutcome {
+    pub removed_events: u64,
+    pub latest_seq: u64,
+    /// `(agent_id, host_session_id)` pairs that were transitioned to `stopped` and should be
+    /// best-effort disposed on live adapters.
+    pub stopped_sessions: Vec<(String, String)>,
+    pub remaining_event_count: u64,
+}
+
 pub(crate) fn delete_thread_conn(conn: &Connection, id: &ThreadId) -> Result<bool, StorageError> {
     let affected = conn
         .execute("DELETE FROM threads WHERE id = ?1", params![id.0])
         .map_err(|err| map_sqlite_err(err, "thread"))?;
     Ok(affected > 0)
+}
+
+pub(crate) fn find_first_baseline_checkpoint_from_seq_conn(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    before_seq: u64,
+) -> Result<Option<CheckpointId>, StorageError> {
+    ensure_thread_exists_conn(conn, thread_id)?;
+    let before_i64 = u64_to_i64(before_seq, "before_seq")?;
+    let mut stmt = conn.prepare(
+        "SELECT payload_json
+         FROM thread_events
+         WHERE thread_id = ?1 AND seq >= ?2 AND kind = 'checkpoint-created'
+         ORDER BY seq ASC",
+    )?;
+    let mut rows = stmt.query(params![thread_id.0, before_i64])?;
+    while let Some(row) = rows.next()? {
+        let payload_json: String = row.get(0)?;
+        if let Ok(ThreadEventPayload::CheckpointCreated {
+            checkpoint_id,
+            phase: CheckpointPhase::Baseline,
+            ..
+        }) = serde_json::from_str::<ThreadEventPayload>(&payload_json)
+        {
+            return Ok(Some(checkpoint_id));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn stop_all_agent_sessions_in_tx(
+    tx: &Transaction<'_>,
+    thread_id: &ThreadId,
+) -> Result<Vec<(String, String)>, StorageError> {
+    let mut stopped = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT agent_id, id
+             FROM agent_sessions
+             WHERE thread_id = ?1 AND status <> 'stopped'",
+        )?;
+        let mut rows = stmt.query(params![thread_id.0])?;
+        while let Some(row) = rows.next()? {
+            stopped.push((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+        }
+    }
+    if !stopped.is_empty() {
+        let now = now_utc_iso8601();
+        tx.execute(
+            "UPDATE agent_sessions
+             SET status = 'stopped', stopped_at = ?1
+             WHERE thread_id = ?2 AND status <> 'stopped'",
+            params![now, thread_id.0],
+        )
+        .map_err(|err| map_sqlite_err(err, "agent_session"))?;
+    }
+    Ok(stopped)
+}
+
+pub(crate) fn rewind_thread_before_seq_in_tx(
+    tx: &Transaction<'_>,
+    thread_id: &ThreadId,
+    before_seq: u64,
+) -> Result<RewindThreadOutcome, StorageError> {
+    ensure_thread_exists_conn(tx, thread_id)?;
+    let before_i64 = u64_to_i64(before_seq, "before_seq")?;
+
+    let mut affected_run_ids: Vec<String> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT run_id
+             FROM thread_events
+             WHERE thread_id = ?1 AND seq >= ?2 AND run_id IS NOT NULL",
+        )?;
+        let mut rows = stmt.query(params![thread_id.0, before_i64])?;
+        while let Some(row) = rows.next()? {
+            affected_run_ids.push(row.get(0)?);
+        }
+    }
+
+    let removed_events = tx
+        .execute(
+            "DELETE FROM thread_events WHERE thread_id = ?1 AND seq >= ?2",
+            params![thread_id.0, before_i64],
+        )
+        .map_err(|err| map_sqlite_err(err, "thread_event"))? as u64;
+
+    tx.execute(
+        "DELETE FROM thread_items WHERE thread_id = ?1 AND updated_seq >= ?2",
+        params![thread_id.0, before_i64],
+    )
+    .map_err(|err| map_sqlite_err(err, "thread_item"))?;
+
+    // Only delete a run row if it has zero remaining earlier events on this thread.
+    for run_id in &affected_run_ids {
+        let remaining_for_run: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM thread_events WHERE thread_id = ?1 AND run_id = ?2",
+            params![thread_id.0, run_id],
+            |row| row.get(0),
+        )?;
+        if remaining_for_run == 0 {
+            tx.execute(
+                "DELETE FROM pending_requests WHERE thread_id = ?1 AND run_id = ?2",
+                params![thread_id.0, run_id],
+            )
+            .map_err(|err| map_sqlite_err(err, "pending_request"))?;
+            tx.execute(
+                "DELETE FROM checkpoints WHERE thread_id = ?1 AND run_id = ?2",
+                params![thread_id.0, run_id],
+            )
+            .map_err(|err| map_sqlite_err(err, "checkpoint"))?;
+            tx.execute(
+                "DELETE FROM run_usage WHERE thread_id = ?1 AND run_id = ?2",
+                params![thread_id.0, run_id],
+            )
+            .map_err(|err| map_sqlite_err(err, "run_usage"))?;
+            tx.execute(
+                "DELETE FROM runs WHERE thread_id = ?1 AND id = ?2",
+                params![thread_id.0, run_id],
+            )
+            .map_err(|err| map_sqlite_err(err, "run"))?;
+        }
+    }
+
+    let _ = supersede_pending_handoffs_conn(tx, thread_id)?;
+    let stopped_sessions = stop_all_agent_sessions_in_tx(tx, thread_id)?;
+
+    let (latest_seq_i64, remaining_count_i64): (i64, i64) = tx.query_row(
+        "SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM thread_events WHERE thread_id = ?1",
+        params![thread_id.0],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let latest_seq = i64_to_u64(latest_seq_i64, "thread_events.latest_seq")?;
+    let remaining_event_count = i64_to_u64(remaining_count_i64, "thread_events.count")?;
+
+    let remaining_last_run_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM runs WHERE thread_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            params![thread_id.0],
+            |row| row.get(0),
+        )
+        .ok();
+
+    let now = now_utc_iso8601();
+    tx.execute(
+        "UPDATE threads
+         SET read_seq = MIN(read_seq, ?1),
+             last_run_id = ?2,
+             updated_at = ?3
+         WHERE id = ?4",
+        params![latest_seq_i64, remaining_last_run_id, now, thread_id.0],
+    )
+    .map_err(|err| map_sqlite_err(err, "thread"))?;
+
+    Ok(RewindThreadOutcome {
+        removed_events,
+        latest_seq,
+        stopped_sessions,
+        remaining_event_count,
+    })
+}
+
+pub(crate) fn fork_thread_in_tx(
+    tx: &Transaction<'_>,
+    source_thread_id: &ThreadId,
+    through_seq: Option<u64>,
+    title_override: Option<String>,
+    host_id: HostId,
+) -> Result<(ThreadSummary, u64), StorageError> {
+    let source = get_thread_conn(tx, source_thread_id)?.ok_or_else(|| StorageError::NotFound {
+        entity: "thread",
+        id: source_thread_id.0.clone(),
+    })?;
+
+    let title = title_override
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if source.title.ends_with(" (分支)") {
+                source.title.clone()
+            } else {
+                format!("{} (分支)", source.title)
+            }
+        });
+
+    let new_id = ThreadId(format!("th_{}", Uuid::new_v4()));
+    let short_fork = new_id
+        .0
+        .strip_prefix("th_")
+        .unwrap_or(&new_id.0)
+        .chars()
+        .take(8)
+        .collect::<String>();
+    let now = now_utc_iso8601();
+
+    tx.execute(
+        "INSERT INTO threads (
+            id, project_id, parent_thread_id, worktree_id, title,
+            default_agent_id, default_instance_id, last_agent_id, last_instance_id, last_model_id,
+            permission_mode, plan_mode, pinned, last_run_id, read_seq, read_at,
+            created_at, updated_at, archived_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            ?6, ?7, ?8, ?9, ?10,
+            ?11, ?12, 0, NULL, 0, NULL,
+            ?13, ?13, NULL
+         )",
+        params![
+            new_id.0,
+            source.project_id.0,
+            source.id.0,
+            source.worktree_id.as_ref().map(|w| w.0.as_str()),
+            title,
+            source.default_agent_id,
+            source.default_instance_id,
+            source.last_agent_id,
+            source.last_instance_id,
+            source.last_model_id,
+            permission_mode_to_str(source.permission_mode),
+            bool_to_i64(source.plan_mode),
+            now,
+        ],
+    )
+    .map_err(|err| map_sqlite_err(err, "thread"))?;
+
+    let mut raw_events: Vec<(Option<String>, ThreadEventPayload, String)> = Vec::new();
+    {
+        if let Some(max_seq) = through_seq {
+            let max_i64 = u64_to_i64(max_seq, "through_seq")?;
+            let mut stmt = tx.prepare(
+                "SELECT run_id, payload_json, created_at
+                 FROM thread_events
+                 WHERE thread_id = ?1 AND seq <= ?2
+                 ORDER BY seq ASC",
+            )?;
+            let mut rows = stmt.query(params![source.id.0, max_i64])?;
+            while let Some(row) = rows.next()? {
+                let run_id: Option<String> = row.get(0)?;
+                let payload_json: String = row.get(1)?;
+                let created_at: String = row.get(2)?;
+                let payload: ThreadEventPayload = serde_json::from_str(&payload_json)?;
+                raw_events.push((run_id, payload, created_at));
+            }
+        } else {
+            let mut stmt = tx.prepare(
+                "SELECT run_id, payload_json, created_at
+                 FROM thread_events
+                 WHERE thread_id = ?1
+                 ORDER BY seq ASC",
+            )?;
+            let mut rows = stmt.query(params![source.id.0])?;
+            while let Some(row) = rows.next()? {
+                let run_id: Option<String> = row.get(0)?;
+                let payload_json: String = row.get(1)?;
+                let created_at: String = row.get(2)?;
+                let payload: ThreadEventPayload = serde_json::from_str(&payload_json)?;
+                raw_events.push((run_id, payload, created_at));
+            }
+        }
+    }
+
+    let mut resolved_requests: HashSet<RequestId> = HashSet::new();
+    for (_, payload, _) in &raw_events {
+        match payload {
+            ThreadEventPayload::ApprovalResolved { request_id, .. }
+            | ThreadEventPayload::QuestionAnswered { request_id, .. } => {
+                resolved_requests.insert(request_id.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let attribution = ItemAttribution {
+        agent_id: source
+            .last_agent_id
+            .clone()
+            .or_else(|| Some(source.default_agent_id.clone())),
+        instance_id: source
+            .last_instance_id
+            .clone()
+            .or_else(|| source.default_instance_id.clone()),
+        agent_session_id: None,
+    };
+
+    let mut copied_events = 0u64;
+    let mut latest_copied_seq = 0u64;
+    let mut cloned_attachments: HashMap<String, AttachmentId> = HashMap::new();
+    for (orig_run_id, mut payload, created_at) in raw_events {
+        match &payload {
+            // Avoid copying parent-owned checkpoints or unresolved approval/question prompts.
+            ThreadEventPayload::CheckpointCreated { .. } | ThreadEventPayload::Unknown => continue,
+            ThreadEventPayload::ApprovalRequested { request_id, .. }
+            | ThreadEventPayload::QuestionRequested { request_id, .. }
+                if !resolved_requests.contains(request_id) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+        if let ThreadEventPayload::MessageUser { attachments, .. } = &mut payload {
+            for att in attachments.iter_mut() {
+                if let Some(existing) = cloned_attachments.get(&att.id.0) {
+                    att.id = existing.clone();
+                    continue;
+                }
+                let new_att_id = AttachmentId(format!("att_{}", Uuid::new_v4()));
+                let inserted = tx
+                    .execute(
+                        "INSERT INTO attachments (
+                            id, thread_id, storage_name, mime_type, file_name,
+                            size_bytes, width, height, sha256, created_at
+                         )
+                         SELECT ?1, ?2, storage_name, mime_type, file_name,
+                                size_bytes, width, height, sha256, created_at
+                         FROM attachments
+                         WHERE id = ?3 AND thread_id = ?4",
+                        params![new_att_id.0, new_id.0, att.id.0, source.id.0],
+                    )
+                    .map_err(|err| map_sqlite_err(err, "attachment"))?;
+                if inserted > 0 {
+                    cloned_attachments.insert(att.id.0.clone(), new_att_id.clone());
+                    att.id = new_att_id;
+                }
+            }
+        }
+        let remapped_run_id = orig_run_id.map(|r| RunId(format!("fork_{short_fork}_{r}")));
+        let appended = append_event_in_tx(
+            tx,
+            &NewThreadEvent::new(new_id.clone(), remapped_run_id, payload)
+                .with_created_at(created_at)
+                .with_attribution(attribution.clone()),
+        )?;
+        copied_events = copied_events.saturating_add(1);
+        latest_copied_seq = appended.event.seq;
+    }
+
+    // Keep forked thread clean and immediately ready (read_seq = latest, last_run_id = NULL so
+    // `status` hydrates cleanly as `Idle` rather than pointing at a parent run).
+    let latest_i64 = u64_to_i64(latest_copied_seq, "latest_copied_seq")?;
+    tx.execute(
+        "UPDATE threads
+         SET read_seq = ?1,
+             read_at = ?2,
+             last_run_id = NULL,
+             updated_at = ?2
+         WHERE id = ?3",
+        params![latest_i64, now, new_id.0],
+    )
+    .map_err(|err| map_sqlite_err(err, "thread"))?;
+
+    let summary = get_thread_conn(tx, &new_id)?
+        .ok_or_else(|| StorageError::NotFound {
+            entity: "thread",
+            id: new_id.0.clone(),
+        })?
+        .into_summary(host_id);
+    Ok((summary, copied_events))
 }
 
 impl StorageHandle {
@@ -665,5 +1039,64 @@ impl StorageHandle {
     /// Deletes a thread by ID (subject to foreign key constraints; sets `worktrees.thread_id = NULL`).
     pub async fn delete_thread(&self, id: ThreadId) -> Result<bool, StorageError> {
         self.run(move |conn| delete_thread_conn(conn, &id)).await
+    }
+
+    /// Finds the first `baseline` checkpoint recorded at or after `before_seq` on `thread_id`.
+    pub async fn find_first_baseline_checkpoint_from_seq(
+        &self,
+        thread_id: ThreadId,
+        before_seq: u64,
+    ) -> Result<Option<CheckpointId>, StorageError> {
+        self.run(move |conn| {
+            find_first_baseline_checkpoint_from_seq_conn(conn, &thread_id, before_seq)
+        })
+        .await
+    }
+
+    /// Atomically truncates `thread_events`, `thread_items`, affected runs/checkpoints/usage at
+    /// `seq >= before_seq` and stops all active agent sessions on `thread_id`.
+    pub async fn rewind_thread_before_seq(
+        &self,
+        thread_id: ThreadId,
+        before_seq: u64,
+    ) -> Result<RewindThreadOutcome, StorageError> {
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let outcome = rewind_thread_before_seq_in_tx(&tx, &thread_id, before_seq)?;
+            tx.commit()?;
+            Ok(outcome)
+        })
+        .await
+    }
+
+    /// Atomically stops all non-stopped `agent_sessions` on `thread_id` (used by `thread.compact`).
+    pub async fn stop_all_agent_sessions(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<(String, String)>, StorageError> {
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let stopped = stop_all_agent_sessions_in_tx(&tx, &thread_id)?;
+            tx.commit()?;
+            Ok(stopped)
+        })
+        .await
+    }
+
+    /// Atomically clones `source_thread_id` up through `through_seq` into a brand-new child thread.
+    pub async fn fork_thread(
+        &self,
+        source_thread_id: ThreadId,
+        through_seq: Option<u64>,
+        title_override: Option<String>,
+        host_id: HostId,
+    ) -> Result<(ThreadSummary, u64), StorageError> {
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let res = fork_thread_in_tx(&tx, &source_thread_id, through_seq, title_override, host_id)?;
+            tx.commit()?;
+            Ok(res)
+        })
+        .await
     }
 }

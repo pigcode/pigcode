@@ -52,6 +52,9 @@
       "thread.subscribe",
       "thread.unsubscribe",
       "thread.events",
+      "thread.rewind",
+      "thread.fork",
+      "thread.compact",
       "run.start",
       "run.interrupt",
       "run.steer",
@@ -76,6 +79,7 @@
       "thread.event",
       "thread.delta",
       "thread.contextUsage",
+      "thread.rewound",
       "request.pending",
       "request.resolved",
       "capabilities.changed",
@@ -1211,6 +1215,57 @@
       "value": {
         "steered": true,
         "runId": "run_002"
+      }
+    },
+    {
+      "type": "ThreadRewindParams",
+      "value": {
+        "threadId": "th_001",
+        "beforeSeq": 12,
+        "restoreCode": true,
+        "checkpointId": "cp_001"
+      }
+    },
+    {
+      "type": "ThreadRewindResult",
+      "value": {
+        "rewound": true,
+        "removedEvents": 5,
+        "codeRestored": true,
+        "restoredCheckpointId": "cp_001",
+        "latestSeq": 11
+      }
+    },
+    {
+      "type": "ThreadForkParams",
+      "value": {
+        "threadId": "th_001",
+        "throughSeq": 15,
+        "title": "Forked branch"
+      }
+    },
+    {
+      "type": "ThreadCompactParams",
+      "value": {
+        "threadId": "th_001",
+        "instructions": "Keep auth refactor decisions"
+      }
+    },
+    {
+      "type": "ThreadCompactResult",
+      "value": {
+        "compacted": true,
+        "mode": "handoff",
+        "summaryTokens": 3200,
+        "message": "Compacted context to 3.2K tokens"
+      }
+    },
+    {
+      "type": "ThreadRewoundParams",
+      "value": {
+        "threadId": "th_001",
+        "beforeSeq": 12,
+        "latestSeq": 11
       }
     },
     {

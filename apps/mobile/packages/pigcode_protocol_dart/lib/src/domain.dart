@@ -4264,6 +4264,7 @@ sealed class HostEvent {
       'thread-event' => HostEventThreadEvent.fromJson(json),
       'thread-delta' => HostEventThreadDelta.fromJson(json),
       'thread-context-usage-updated' => HostEventThreadContextUsageUpdated.fromJson(json),
+      'thread-rewound' => HostEventThreadRewound.fromJson(json),
       'request-pending' => HostEventRequestPending.fromJson(json),
       'request-resolved' => HostEventRequestResolved.fromJson(json),
       'capabilities-changed' => HostEventCapabilitiesChanged.fromJson(json),
@@ -4493,6 +4494,54 @@ final class HostEventThreadContextUsageUpdated extends HostEvent {
 
   @override
   String toString() => 'HostEventThreadContextUsageUpdated(threadId: $threadId, usage: $usage)';
+}
+
+final class HostEventThreadRewound extends HostEvent {
+  const HostEventThreadRewound({
+    required this.beforeSeq,
+    required this.latestSeq,
+    required this.threadId,
+  });
+
+  factory HostEventThreadRewound.fromJson(Map<String, Object?> json) {
+    return HostEventThreadRewound(
+      beforeSeq: readJsonInt(json, 'beforeSeq'),
+      latestSeq: readJsonInt(json, 'latestSeq'),
+      threadId: readJsonString(json, 'threadId'),
+    );
+  }
+
+  @override
+  String get type => 'thread-rewound';
+  final int beforeSeq;
+  final int latestSeq;
+  final ThreadId threadId;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': 'thread-rewound',
+        'beforeSeq': beforeSeq,
+        'latestSeq': latestSeq,
+        'threadId': threadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is HostEventThreadRewound &&
+          beforeSeq == other.beforeSeq &&
+          latestSeq == other.latestSeq &&
+          threadId == other.threadId);
+
+  @override
+  int get hashCode => Object.hash(
+        beforeSeq.hashCode,
+        latestSeq.hashCode,
+        threadId.hashCode,
+      );
+
+  @override
+  String toString() => 'HostEventThreadRewound(beforeSeq: $beforeSeq, latestSeq: $latestSeq, threadId: $threadId)';
 }
 
 final class HostEventRequestPending extends HostEvent {

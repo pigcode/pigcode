@@ -4574,7 +4574,13 @@ fn build_composer_context_indicator(
     }
 
     if open {
-        mount_composer_context_popover(&usage, used_pct, t, layer);
+        mount_composer_context_popover(
+            &usage,
+            used_pct,
+            state.is_active_thread_running(),
+            t,
+            layer,
+        );
     }
 
     Some(chip)
@@ -4583,6 +4589,7 @@ fn build_composer_context_indicator(
 fn mount_composer_context_popover(
     usage: &ThreadContextUsage,
     used_pct: Option<f64>,
+    is_running: bool,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
 ) {
@@ -4834,11 +4841,70 @@ fn mount_composer_context_popover(
     {
         let hint_color = if p >= 85.0 { t.danger } else { t.warning };
         body = body.child(hairline(t.hairline).w_full()).child(
-            text("上下文接近上限，可输入 /compact 压缩或开启新会话")
+            text("上下文接近上限，可压缩上下文或开启新会话")
                 .font(t.ty_small)
                 .color(hint_color),
         );
     }
+
+    let compact_btn = if is_running {
+        row()
+            .key("composer-context-compact-btn")
+            .role("button")
+            .label("压缩上下文")
+            .help("等待当前回合完成后可压缩上下文")
+            .h(26.0)
+            .px(10.0)
+            .gap(5.0)
+            .center_y()
+            .radius(13.0)
+            .border(0.5, t.hairline)
+            .opacity(0.5)
+            .child(icon(&icons::MINIMIZE_2, 11.5).color(t.text_muted))
+            .child(text("压缩上下文").font(t.ty_small).color(t.text_muted))
+    } else {
+        instant_interactive(
+            row()
+                .key("composer-context-compact-btn")
+                .role("button")
+                .label("压缩上下文")
+                .help("压缩当前会话历史以释放上下文窗口（也可输入 /compact 附带保留重点）")
+                .h(26.0)
+                .px(10.0)
+                .gap(5.0)
+                .center_y()
+                .radius(13.0)
+                .border(0.5, t.control_border)
+                .hover(t.hover)
+                .press(t.selected)
+                .cursor(t.interactive_cursor())
+                .on_press(|s: &mut DesktopState| s.compact_active_thread(None))
+                .child(icon(&icons::MINIMIZE_2, 11.5).color(t.text_secondary))
+                .child(text("压缩上下文").font(t.ty_small).color(t.text_primary)),
+        )
+    };
+    body = body.child(hairline(t.hairline).w_full()).child(
+        row()
+            .key("composer-context-actions")
+            .w_full()
+            .min_w(0.0)
+            .center_y()
+            .gap(8.0)
+            .child(
+                text(if is_running {
+                    "运行中暂不可压缩"
+                } else {
+                    "命令 /compact"
+                })
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+            )
+            .child(compact_btn),
+    );
 
     layer.push(
         scrim::<DesktopState>("composer-context-scrim", |s| {

@@ -26,7 +26,8 @@ use pigcode_protocol::{
     AgentDefaultsConfig, AgentFallbackNotice, AgentInstallMethod, AgentInstanceOption,
     AgentInstanceOrigin, AgentLocalUsageSummary, AgentModelOption, AgentModelUsageSummary,
     AgentUsageLimits, AgentUsageUnavailableReason, AgentUsageWindow, AgentUsageWindowKind,
-    AgentVersionInfo, AgentVersionStatus, DeviceSummary, HostEvent, HostId, HostSummary,
+    AgentVersionInfo, AgentVersionStatus, CheckpointId, DeviceSummary, HostEvent, HostId,
+    HostSummary,
     McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
     McpToolSummary, McpTransport, ModelEffortOption, PROTOCOL_VERSION, PermissionMode, ProjectId,
     ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadId, ThreadStatus,
@@ -41,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_update::{AppUpdateDownload, AppUpdateRelease};
 use crate::composer::{ComposerImageDraft, ComposerState};
-use crate::host_bridge::{HostBridge, HostM3Status};
+use crate::host_bridge::{BridgeCommand, HostBridge, HostM3Status};
 use crate::terminal_view::TerminalViewState;
 use crate::ui::theme::{AccentPreset, AppearanceConfig, HostDotColor, MotionPref, ThemeMode};
 use crate::workspace_fs::{WorkspaceFilesState, diff_stats, load_workspace_git_diff};
@@ -3752,6 +3753,9 @@ pub struct UserMessageMenuState {
     pub body: String,
     pub timestamp_label: String,
     pub checkpoint_id: Option<String>,
+    pub user_seq: Option<u64>,
+    pub fork_through_seq: Option<u64>,
+    pub skill_refs: Vec<SkillRef>,
 }
 
 /// Complete desktop application state.
@@ -4851,10 +4855,28 @@ impl DesktopState {
         tx.focus_when_shown("composer_input", false);
     }
 
-    /// Opens a New Thread pre-filled with `body` in the active project/host/worktree context
-    /// ("从此消息创建新会话" from the user bubble chevron menu).
-    pub fn fork_new_thread_from_message(&mut self, body: &str, tx: &mut Tx) {
+    /// Forks a real branch thread through `through_seq` via `thread.fork` in live mode (falling
+    /// back to opening a pre-filled New Thread in showcase / unattached-store mode).
+    pub fn fork_new_thread_from_message(
+        &mut self,
+        body: &str,
+        through_seq: Option<u64>,
+        tx: &mut Tx,
+    ) {
         self.user_message_menu = None;
+        if self.live_mode
+            && let HomeView::Thread(tid) = &self.home_view
+            && let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned()
+        {
+            self.send_bridge(BridgeCommand::ThreadFork {
+                host_id: th.host_id,
+                thread_id: th.id,
+                through_seq,
+                title: None,
+            });
+            self.show_toast("正在创建分支会话…");
+            return;
+        }
         self.open_new_thread(tx);
         self.composer.edit.replace_text(body);
         self.composer.edit.set_caret(self.composer.edit.text.len());
@@ -4862,17 +4884,60 @@ impl DesktopState {
         self.show_toast("已载入该消息，发送即可创建新会话");
     }
 
-    /// Rewinds / undoes from a user bubble ("撤销"): restores the prompt back into the composer
-    /// and restores the turn's baseline checkpoint when available in live mode.
-    pub fn undo_user_message(&mut self, body: &str, checkpoint_id: Option<&str>, tx: &mut Tx) {
+    /// Rewinds / undoes from a user bubble ("撤销对话和代码" / "仅撤销对话" / "撤销"):
+    /// truncates timeline & database strictly before `user_seq`, optionally restores workspace
+    /// files from the baseline checkpoint, stops stale native agent sessions, and restores the
+    /// prompt + skill chips back into the composer for immediate editing & resending.
+    pub fn undo_user_message(
+        &mut self,
+        body: &str,
+        user_seq: Option<u64>,
+        checkpoint_id: Option<&str>,
+        skill_refs: &[SkillRef],
+        restore_code: bool,
+        tx: &mut Tx,
+    ) {
         self.user_message_menu = None;
+        if self.live_mode {
+            if self.is_active_thread_running() {
+                self.show_toast("请先停止当前运行后再撤销消息");
+                return;
+            }
+            if let HomeView::Thread(tid) = &self.home_view
+                && let Some(seq) = user_seq
+                && let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned()
+            {
+                self.composer.edit.replace_text(body);
+                self.composer.edit.set_caret(self.composer.edit.text.len());
+                self.composer.pending_skills = skill_refs.to_vec();
+                self.composer.edit.focused = true;
+                self.composer.sync_after_change();
+                tx.focus_when_shown("composer_input", false);
+                self.send_bridge(BridgeCommand::ThreadRewind {
+                    host_id: th.host_id,
+                    thread_id: th.id,
+                    before_seq: seq,
+                    restore_code,
+                    checkpoint_id: checkpoint_id.map(|id| CheckpointId(id.to_owned())),
+                });
+                self.show_toast(if restore_code {
+                    "正在撤销消息并还原代码…"
+                } else {
+                    "正在撤销消息…"
+                });
+                return;
+            }
+        }
         self.composer.edit.replace_text(body);
         self.composer.edit.set_caret(self.composer.edit.text.len());
+        self.composer.pending_skills = skill_refs.to_vec();
         self.composer.edit.focused = true;
         self.composer.sync_after_change();
         tx.focus_when_shown("composer_input", false);
-        if let Some(cp_id) = checkpoint_id {
-            if self.live_mode {
+        if restore_code && checkpoint_id.is_some() {
+            if self.live_mode
+                && let Some(cp_id) = checkpoint_id
+            {
                 self.restore_checkpoint(cp_id, "撤销消息前");
                 return;
             }

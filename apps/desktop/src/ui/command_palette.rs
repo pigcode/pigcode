@@ -21,6 +21,7 @@ pub enum PaletteAction {
     ToggleTheme,
     OpenDiff,
     ToggleTerminal,
+    CompactThread,
     OpenUsage,
     OpenSettings,
     OpenMcp,
@@ -150,6 +151,13 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
                 PaletteAction::ToggleTerminal,
             ),
             (
+                "压缩当前会话上下文",
+                "总结当前对话历史并重置底层 Agent 上下文窗口（/compact）",
+                "",
+                &icons::MINIMIZE_2,
+                PaletteAction::CompactThread,
+            ),
+            (
                 "打开用量与剩余额度",
                 "查看所有 Agent 账号剩余额度、Token 趋势、估算费用与调用明细",
                 "",
@@ -229,6 +237,9 @@ pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut 
         }
         PaletteAction::ToggleTerminal => {
             state.toggle_terminal_drawer();
+        }
+        PaletteAction::CompactThread => {
+            state.compact_active_thread(None);
         }
         PaletteAction::OpenUsage => state.open_usage_page(),
         PaletteAction::OpenSettings => state.open_settings(SettingsSection::Agents),

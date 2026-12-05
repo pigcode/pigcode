@@ -9,10 +9,11 @@ use pigcode_protocol::domain::{
     ThreadId, ThreadSummary, WorktreeId, WorktreeStatus,
 };
 use pigcode_protocol::methods::{
-    self, ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsParams,
-    ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult, ThreadListParams,
-    ThreadListResult, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams,
-    ThreadUnsubscribeResult, ThreadUpdateParams, ThreadUpdateResult,
+    self, ThreadCompactParams, ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsParams,
+    ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult, ThreadForkParams,
+    ThreadListParams, ThreadListResult, ThreadRewindParams, ThreadSubscribeParams,
+    ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateParams,
+    ThreadUpdateResult,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde_json::{Value, json};
@@ -789,4 +790,65 @@ async fn resolve_thread_create_worktree(
         ErrorCode::NotFound,
         format!("worktree not found: {}", worktree_id.0),
     ))
+}
+
+/// `thread.rewind` — atomically truncates a thread strictly before `beforeSeq`, optionally
+/// restoring workspace files from the turn's baseline Git checkpoint, and stops stale agent sessions.
+pub(crate) async fn thread_rewind(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: ThreadRewindParams = decode_required_params(params)?;
+    if parsed.thread_id.0.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "threadId must not be empty",
+        ));
+    }
+    let result = inner
+        .deps
+        .scheduler
+        .rewind_thread(
+            &parsed.thread_id,
+            parsed.before_seq,
+            parsed.restore_code,
+            parsed.checkpoint_id,
+        )
+        .await
+        .map_err(map_scheduler_error)?;
+    encode_result(&result)
+}
+
+/// `thread.fork` — clones a thread's conversation history up through `throughSeq` into a new child thread.
+pub(crate) async fn thread_fork(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: ThreadForkParams = decode_required_params(params)?;
+    if parsed.thread_id.0.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "threadId must not be empty",
+        ));
+    }
+    let result = inner
+        .deps
+        .scheduler
+        .fork_thread(&parsed.thread_id, parsed.through_seq, parsed.title)
+        .await
+        .map_err(map_scheduler_error)?;
+    encode_result(&result)
+}
+
+/// `thread.compact` — compacts conversation context (native Codex `thread/compact/start` or
+/// universal deterministic 6k-token handoff compaction with immediate context usage refresh).
+pub(crate) async fn thread_compact(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
+    let parsed: ThreadCompactParams = decode_required_params(params)?;
+    if parsed.thread_id.0.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "threadId must not be empty",
+        ));
+    }
+    let result = inner
+        .deps
+        .scheduler
+        .compact_thread(&parsed.thread_id, parsed.instructions)
+        .await
+        .map_err(map_scheduler_error)?;
+    encode_result(&result)
 }

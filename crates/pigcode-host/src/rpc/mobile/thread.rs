@@ -7,9 +7,10 @@ use pigcode_protocol::domain::{
     AttachmentId, HostEvent, MAX_MESSAGE_ATTACHMENTS, RunId, ThreadId, WorktreeStatus,
 };
 use pigcode_protocol::methods::{
-    ThreadCreateParams, ThreadCreateResult, ThreadEventsParams, ThreadEventsResult,
-    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
-    ThreadUpdateParams, ThreadUpdateResult, shared,
+    ThreadCompactParams, ThreadCreateParams, ThreadCreateResult, ThreadEventsParams,
+    ThreadEventsResult, ThreadForkParams, ThreadRewindParams, ThreadSubscribeParams,
+    ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateParams,
+    ThreadUpdateResult, shared,
 };
 use pigcode_protocol::rpc::{ErrorCode, RpcFailure, RpcMessage};
 use serde_json::{Value, json};
@@ -596,6 +597,83 @@ pub(crate) async fn handle_thread_events(
         has_more: page.has_more,
     };
     rpc_ok(id, &result)
+}
+
+/// Handles `thread.rewind` from Mobile clients.
+pub(crate) async fn handle_thread_rewind(
+    dispatcher: &MobileRpcDispatcher,
+    id: String,
+    params: Option<Value>,
+) -> RpcMessage {
+    let parsed: ThreadRewindParams = match parse_required_params(&id, params) {
+        Ok(p) => p,
+        Err(err_msg) => return err_msg,
+    };
+    if parsed.thread_id.0.trim().is_empty() {
+        return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
+    }
+    match dispatcher
+        .inner
+        .scheduler
+        .rewind_thread(
+            &parsed.thread_id,
+            parsed.before_seq,
+            parsed.restore_code,
+            parsed.checkpoint_id,
+        )
+        .await
+    {
+        Ok(res) => rpc_ok(id, &res),
+        Err(err) => map_scheduler_error(id, err),
+    }
+}
+
+/// Handles `thread.fork` from Mobile clients.
+pub(crate) async fn handle_thread_fork(
+    dispatcher: &MobileRpcDispatcher,
+    id: String,
+    params: Option<Value>,
+) -> RpcMessage {
+    let parsed: ThreadForkParams = match parse_required_params(&id, params) {
+        Ok(p) => p,
+        Err(err_msg) => return err_msg,
+    };
+    if parsed.thread_id.0.trim().is_empty() {
+        return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
+    }
+    match dispatcher
+        .inner
+        .scheduler
+        .fork_thread(&parsed.thread_id, parsed.through_seq, parsed.title)
+        .await
+    {
+        Ok(res) => rpc_ok(id, &res),
+        Err(err) => map_scheduler_error(id, err),
+    }
+}
+
+/// Handles `thread.compact` from Mobile clients.
+pub(crate) async fn handle_thread_compact(
+    dispatcher: &MobileRpcDispatcher,
+    id: String,
+    params: Option<Value>,
+) -> RpcMessage {
+    let parsed: ThreadCompactParams = match parse_required_params(&id, params) {
+        Ok(p) => p,
+        Err(err_msg) => return err_msg,
+    };
+    if parsed.thread_id.0.trim().is_empty() {
+        return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
+    }
+    match dispatcher
+        .inner
+        .scheduler
+        .compact_thread(&parsed.thread_id, parsed.instructions)
+        .await
+    {
+        Ok(res) => rpc_ok(id, &res),
+        Err(err) => map_scheduler_error(id, err),
+    }
 }
 
 fn normalize_effort_param(raw: Option<String>) -> Option<String> {

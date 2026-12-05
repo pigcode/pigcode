@@ -20,6 +20,7 @@ use pigcode_protocol::methods::{
     SkillImportResult, SkillListParams, SkillListResult, SkillReadParams, SkillReadResult,
     SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
     ThreadChangedParams, ThreadContextUsageParams, ThreadDeltaParams, ThreadEventParams,
+    ThreadRewoundParams,
     desktop_only, notifications, shared,
 };
 use pigcode_protocol::noise::{
@@ -628,6 +629,14 @@ pub fn notification_to_host_event(notification: &RpcNotification) -> Option<Host
             Some(HostEvent::ThreadContextUsageUpdated {
                 thread_id: p.thread_id,
                 usage: p.usage,
+            })
+        }
+        notifications::THREAD_REWOUND => {
+            let p: ThreadRewoundParams = serde_json::from_value(params).ok()?;
+            Some(HostEvent::ThreadRewound {
+                thread_id: p.thread_id,
+                before_seq: p.before_seq,
+                latest_seq: p.latest_seq,
             })
         }
         notifications::REQUEST_PENDING => {

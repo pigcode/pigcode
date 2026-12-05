@@ -2582,3 +2582,234 @@ async fn run_scheduler_steer_run_supports_native_steer_and_non_steerable_fallbac
 
     harness.storage.shutdown().await.expect("shutdown db");
 }
+
+#[tokio::test]
+async fn run_scheduler_rewind_fork_and_compact_sync_workspace_timeline_and_agent_context() {
+    let harness = TestHarness::new(true).await;
+    let seen_prompts = Arc::new(Mutex::new(Vec::<(Option<String>, String)>::new()));
+    let seen_prompts_clone = Arc::clone(&seen_prompts);
+
+    let adapter = Arc::new(MockAdapter::new(
+        "mock-p02",
+        Arc::new(move |req, sink| {
+            let seen = Arc::clone(&seen_prompts_clone);
+            Box::pin(async move {
+                seen.lock()
+                    .expect("lock")
+                    .push((req.native_session_id.clone(), req.prompt.clone()));
+                if req.prompt.contains("WRITE_V1") {
+                    fs::write(req.cwd.join("demo.txt"), "version-1\n").expect("write v1");
+                    sink.emit(AgentEvent::MessageAssistant {
+                        text: "Done writing version-1".to_owned(),
+                        parent_tool_use_id: None,
+                    })
+                    .await?;
+                } else if req.prompt.contains("WRITE_V2_BAD") {
+                    fs::write(req.cwd.join("demo.txt"), "version-2-bad\n").expect("write v2");
+                    sink.emit(AgentEvent::MessageAssistant {
+                        text: "Done writing version-2-bad".to_owned(),
+                        parent_tool_use_id: None,
+                    })
+                    .await?;
+                } else {
+                    sink.emit(AgentEvent::MessageAssistant {
+                        text: format!("Handled: {}", req.prompt.chars().take(40).collect::<String>()),
+                        parent_tool_use_id: None,
+                    })
+                    .await?;
+                }
+                Ok(pigcode_host::agents::TurnOutcome::default())
+            })
+        }),
+    ));
+
+    let registry = AgentRegistry::new();
+    registry.register(adapter);
+
+    let scheduler = RunScheduler::new(
+        harness.storage.clone(),
+        harness.checkpoints.clone(),
+        registry,
+        SchedulerConfig::default(),
+    );
+    let mut events_rx = scheduler.subscribe_events();
+
+    let tid = harness
+        .create_thread("p02-thread", "mock-p02", PermissionMode::FullAccess, false)
+        .await;
+
+    // 1. Turn 1 writes `version-1`; Turn 2 writes `version-2-bad`.
+    let r1 = scheduler
+        .start_run(StartRunRequest::new(tid.clone(), "Step 1: WRITE_V1"))
+        .await
+        .expect("start r1");
+    assert_eq!(
+        scheduler.wait_for_run(&r1.run_id).await.unwrap().status,
+        RunStatus::Completed
+    );
+    assert_eq!(
+        fs::read_to_string(harness.workspace_dir.join("demo.txt")).unwrap(),
+        "version-1\n"
+    );
+
+    let r2 = scheduler
+        .start_run(StartRunRequest::new(tid.clone(), "Step 2: WRITE_V2_BAD"))
+        .await
+        .expect("start r2");
+    assert_eq!(
+        scheduler.wait_for_run(&r2.run_id).await.unwrap().status,
+        RunStatus::Completed
+    );
+    assert_eq!(
+        fs::read_to_string(harness.workspace_dir.join("demo.txt")).unwrap(),
+        "version-2-bad\n"
+    );
+
+    let events_before = harness
+        .storage
+        .query_events(ThreadEventsQuery {
+            thread_id: tid.clone(),
+            after_seq: None,
+            before_seq: None,
+            limit: Some(100),
+        })
+        .await
+        .expect("query events");
+    let turn2_user_seq = events_before
+        .events
+        .iter()
+        .find_map(|ev| match &ev.payload {
+            ThreadEventPayload::MessageUser { text, .. } if text.contains("WRITE_V2_BAD") => {
+                Some(ev.seq)
+            }
+            _ => None,
+        })
+        .expect("turn 2 user seq");
+
+    // 2. Rewind before Turn 2 with `restore_code = true` -> restores disk to `version-1`,
+    //    truncates events/items, stops stale session, and broadcasts `HostEvent::ThreadRewound`.
+    let rewind_res = scheduler
+        .rewind_thread(&tid, turn2_user_seq, true, None)
+        .await
+        .expect("rewind thread");
+    assert!(rewind_res.rewound);
+    assert!(rewind_res.code_restored);
+    assert!(rewind_res.removed_events > 0);
+    assert!(rewind_res.latest_seq < turn2_user_seq);
+    assert_eq!(
+        fs::read_to_string(harness.workspace_dir.join("demo.txt")).unwrap(),
+        "version-1\n",
+        "workspace file must roll back to pre-Turn-2 baseline checkpoint"
+    );
+
+    let mut saw_rewound_event = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        if matches!(
+            ev,
+            HostEvent::ThreadRewound { ref thread_id, before_seq, .. }
+                if thread_id == &tid && before_seq == turn2_user_seq
+        ) {
+            saw_rewound_event = true;
+        }
+    }
+    assert!(saw_rewound_event, "must broadcast HostEvent::ThreadRewound");
+
+    let sessions_after_rewind = harness
+        .storage
+        .list_agent_sessions(tid.clone())
+        .await
+        .expect("list sessions");
+    assert!(
+        sessions_after_rewind
+            .iter()
+            .all(|s| s.status == AgentSessionStatus::Stopped),
+        "all stale native sessions must be stopped after rewind"
+    );
+
+    // 3. Sending a revised Turn 2 starts a brand-new native session with clean Turn 1 handoff
+    //    and ZERO mention of the rewound `WRITE_V2_BAD` turn!
+    let r2_revised = scheduler
+        .start_run(StartRunRequest::new(tid.clone(), "Step 2 revised clean"))
+        .await
+        .expect("start r2 revised");
+    assert_eq!(
+        scheduler
+            .wait_for_run(&r2_revised.run_id)
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+    {
+        let prompts = seen_prompts.lock().expect("lock");
+        let (_, revised_prompt) = prompts.last().expect("revised prompt recorded");
+        assert!(
+            revised_prompt.contains("Done writing version-1"),
+            "fresh post-rewind session must automatically inherit Turn 1 context"
+        );
+        assert!(
+            !revised_prompt.contains("WRITE_V2_BAD"),
+            "fresh post-rewind session must NOT see rewound Turn 2"
+        );
+    }
+
+    // 4. Fork thread through Turn 1 only -> child thread inherits Turn 1 and omits Turn 2 revised.
+    let fork_res = scheduler
+        .fork_thread(&tid, Some(turn2_user_seq - 1), Some("实验分支".into()))
+        .await
+        .expect("fork thread");
+    assert_eq!(fork_res.thread.title, "实验分支");
+    assert!(fork_res.copied_events > 0);
+    let forked_tid = fork_res.thread.id.clone();
+    let r_fork = scheduler
+        .start_run(StartRunRequest::new(forked_tid.clone(), "Try alternative B"))
+        .await
+        .expect("start forked run");
+    assert_eq!(
+        scheduler
+            .wait_for_run(&r_fork.run_id)
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+    {
+        let prompts = seen_prompts.lock().expect("lock");
+        let (_, fork_prompt) = prompts.last().expect("fork prompt recorded");
+        assert!(fork_prompt.contains("Done writing version-1"));
+        assert!(!fork_prompt.contains("Step 2 revised clean"));
+    }
+
+    // 5. Compact thread with focus instructions -> creates Pending handoff, stops old session,
+    //    broadcasts notice + reduced context usage, and next turn consumes it!
+    let compact_res = scheduler
+        .compact_thread(&tid, Some("只保留 demo.txt 的变更结论".into()))
+        .await
+        .expect("compact thread");
+    assert!(compact_res.compacted);
+    assert_eq!(compact_res.mode, "handoff");
+    assert!(compact_res.summary_tokens.unwrap_or(0) > 0);
+
+    let r_after_compact = scheduler
+        .start_run(StartRunRequest::new(tid.clone(), "Continue after compact"))
+        .await
+        .expect("start after compact");
+    assert_eq!(
+        scheduler
+            .wait_for_run(&r_after_compact.run_id)
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+    {
+        let prompts = seen_prompts.lock().expect("lock");
+        let (_, post_compact_prompt) = prompts.last().expect("post-compact prompt");
+        assert!(
+            post_compact_prompt.contains("只保留 demo.txt 的变更结论"),
+            "next turn after compact must inject the focused compacted handoff"
+        );
+    }
+
+    harness.storage.shutdown().await.expect("shutdown db");
+}

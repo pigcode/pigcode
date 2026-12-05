@@ -16,8 +16,8 @@ use uuid::Uuid;
 
 use crate::agents::adapter::{
     ALL_PERMISSION_MODES, AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError,
-    AgentFeatures, AgentLaunchConfig, AgentSlashCommand, BoxFuture, CreateSessionRequest,
-    RunEventSink, SendTurnRequest, SteerTurnRequest, TurnOutcome,
+    AgentFeatures, AgentLaunchConfig, AgentSlashCommand, BoxFuture, CompactSessionRequest,
+    CreateSessionRequest, RunEventSink, SendTurnRequest, SteerTurnRequest, TurnOutcome,
 };
 use crate::agents::process_tree::{DEFAULT_TERMINATE_GRACE, ProcessTreeRegistry};
 
@@ -278,13 +278,48 @@ impl AgentAdapter for CodexAdapter {
         })
     }
 
+    fn compact_session<'a>(
+        &'a self,
+        request: CompactSessionRequest,
+    ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        Box::pin(async move {
+            let session = {
+                let guard = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard
+                    .get(&request.host_session_id)
+                    .cloned()
+                    .or_else(|| {
+                        guard
+                            .values()
+                            .find(|s| s.host_session_id == request.host_session_id)
+                            .cloned()
+                    })
+            };
+            let Some(session) = session else {
+                return Ok(false);
+            };
+            session.compact_thread().await
+        })
+    }
+
     fn dispose<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), AgentError>> {
         Box::pin(async move {
-            let session = self
-                .sessions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(session_id);
+            let session = {
+                let mut guard = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(session_id).or_else(|| {
+                    let key = guard
+                        .iter()
+                        .find(|(_, s)| s.host_session_id == session_id)
+                        .map(|(k, _)| k.clone());
+                    key.and_then(|k| guard.remove(&k))
+                })
+            };
             if let Some(s) = session {
                 s.dispose().await;
             }

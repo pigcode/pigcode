@@ -735,6 +735,24 @@ impl ClientStore {
             HostEvent::ThreadContextUsageUpdated { thread_id, usage } => {
                 self.timeline_mut(&thread_id).apply_context_usage(usage);
             }
+            HostEvent::ThreadRewound {
+                thread_id,
+                before_seq,
+                latest_seq,
+            } => {
+                if let Some(thread) = self.threads.get_mut(&thread_id.0) {
+                    thread.latest_seq = latest_seq;
+                    thread.read_seq = thread.read_seq.min(latest_seq);
+                    thread.pending_kind = None;
+                    thread.status = if latest_seq == 0 {
+                        ThreadStatus::Idle
+                    } else {
+                        ThreadStatus::Completed
+                    };
+                }
+                self.timeline_mut(&thread_id)
+                    .apply_rewound(before_seq, latest_seq);
+            }
             HostEvent::RequestPending { request } => {
                 if let Some(thread) = self.threads.get_mut(&request.thread_id.0) {
                     thread.status = ThreadStatus::WaitingApproval;

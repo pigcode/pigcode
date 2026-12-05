@@ -34,6 +34,9 @@ pub mod shared {
     pub const THREAD_SUBSCRIBE: &str = "thread.subscribe";
     pub const THREAD_UNSUBSCRIBE: &str = "thread.unsubscribe";
     pub const THREAD_EVENTS: &str = "thread.events";
+    pub const THREAD_REWIND: &str = "thread.rewind";
+    pub const THREAD_FORK: &str = "thread.fork";
+    pub const THREAD_COMPACT: &str = "thread.compact";
     pub const RUN_START: &str = "run.start";
     pub const RUN_INTERRUPT: &str = "run.interrupt";
     pub const RUN_STEER: &str = "run.steer";
@@ -60,6 +63,7 @@ pub mod notifications {
     pub const THREAD_EVENT: &str = "thread.event";
     pub const THREAD_DELTA: &str = "thread.delta";
     pub const THREAD_CONTEXT_USAGE: &str = "thread.contextUsage";
+    pub const THREAD_REWOUND: &str = "thread.rewound";
     pub const REQUEST_PENDING: &str = "request.pending";
     pub const REQUEST_RESOLVED: &str = "request.resolved";
     pub const CAPABILITIES_CHANGED: &str = "capabilities.changed";
@@ -130,6 +134,9 @@ pub const MOBILE_ALLOWED_METHODS: &[&str] = &[
     shared::THREAD_SUBSCRIBE,
     shared::THREAD_UNSUBSCRIBE,
     shared::THREAD_EVENTS,
+    shared::THREAD_REWIND,
+    shared::THREAD_FORK,
+    shared::THREAD_COMPACT,
     shared::RUN_START,
     shared::RUN_INTERRUPT,
     shared::RUN_STEER,
@@ -475,6 +482,63 @@ pub struct RunInterruptResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct ThreadRewindParams {
+    pub thread_id: ThreadId,
+    pub before_seq: u64,
+    #[serde(default)]
+    pub restore_code: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<CheckpointId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRewindResult {
+    pub rewound: bool,
+    pub removed_events: u64,
+    pub code_restored: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_checkpoint_id: Option<CheckpointId>,
+    pub latest_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadForkParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadForkResult {
+    pub thread: ThreadSummary,
+    pub copied_events: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadCompactParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadCompactResult {
+    pub compacted: bool,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_tokens: Option<u64>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct RunSteerParams {
     pub thread_id: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -589,6 +653,14 @@ pub struct ThreadDeltaParams {
 pub struct ThreadContextUsageParams {
     pub thread_id: ThreadId,
     pub usage: ThreadContextUsage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRewoundParams {
+    pub thread_id: ThreadId,
+    pub before_seq: u64,
+    pub latest_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

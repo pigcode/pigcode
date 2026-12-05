@@ -863,6 +863,7 @@ async fn run_desktop_to_mobile_event_bridge(
                 HostEvent::ThreadEvent { .. }
                 | HostEvent::ThreadDelta { .. }
                 | HostEvent::ThreadContextUsageUpdated { .. }
+                | HostEvent::ThreadRewound { .. }
                 | HostEvent::RequestPending { .. }
                 | HostEvent::RequestResolved { .. } => {}
             },

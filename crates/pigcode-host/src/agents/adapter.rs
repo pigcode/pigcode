@@ -497,6 +497,15 @@ pub fn format_prompt_with_attachment_fallback(
     }
 }
 
+/// Parameters passed to [`AgentAdapter::compact_session`] to trigger a native context compaction
+/// on an already-open Agent session (e.g. `codex app-server`'s `thread/compact/start`).
+#[derive(Debug, Clone)]
+pub struct CompactSessionRequest {
+    pub host_session_id: String,
+    pub thread_id: ThreadId,
+    pub native_session_id: String,
+}
+
 /// Parameters passed to [`AgentAdapter::steer_turn`] to inject a mid-turn follow-up message
 /// into an actively running Agent turn without interrupting it.
 #[derive(Debug, Clone)]
@@ -868,6 +877,16 @@ pub trait AgentAdapter: Send + Sync {
     fn steer_turn<'a>(
         &'a self,
         _request: SteerTurnRequest,
+    ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Attempts to trigger native context compaction on an existing adapter session (such as
+    /// `codex app-server`'s `thread/compact/start`). Returns `Ok(true)` when native compaction
+    /// succeeded, or `Ok(false)` to fall back to Host-managed deterministic handoff compaction.
+    fn compact_session<'a>(
+        &'a self,
+        _request: CompactSessionRequest,
     ) -> BoxFuture<'a, Result<bool, AgentError>> {
         Box::pin(async { Ok(false) })
     }

@@ -834,6 +834,38 @@ impl CodexSession {
             .ok();
     }
 
+    /// Best-effort native context compaction via `thread/compact/start`.
+    pub async fn compact_thread(&self) -> Result<bool, AgentError> {
+        let (proc, tid) = {
+            let inner = self.state.lock().await;
+            let Some(proc) = inner.process.clone() else {
+                return Ok(false);
+            };
+            let Some(tid) = inner.native_thread_id.clone() else {
+                return Ok(false);
+            };
+            (proc, tid)
+        };
+        match proc
+            .call_rpc(
+                "thread/compact/start",
+                serde_json::json!({ "threadId": tid }),
+                Duration::from_secs(30),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(err) => {
+                debug!(
+                    thread_id = %tid,
+                    error = %err,
+                    "codex thread/compact/start failed; falling back to handoff compaction"
+                );
+                Ok(false)
+            }
+        }
+    }
+
     /// Disposes the underlying `codex app-server` child process and clears tracking.
     pub async fn dispose(&self) {
         let mut inner = self.state.lock().await;

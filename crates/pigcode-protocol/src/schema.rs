@@ -70,10 +70,11 @@ use crate::methods::{
     SkillToggleParams, SkillToggleResult, SkillUpsertParams, SkillUpsertResult,
     TerminalCloseParams, TerminalCloseResult, TerminalExitNotification, TerminalOpenParams,
     TerminalOpenResult, TerminalOutputNotification, TerminalResizeParams, TerminalResizeResult,
-    TerminalWriteParams, TerminalWriteResult, ThreadChangedParams, ThreadContextUsageParams,
-    ThreadCreateParams,
-    ThreadCreateResult, ThreadDeltaParams, ThreadDraftOptionsParams, ThreadDraftOptionsResult,
-    ThreadEventParams, ThreadEventsParams, ThreadEventsResult, ThreadListParams, ThreadListResult,
+    TerminalWriteParams, TerminalWriteResult, ThreadChangedParams, ThreadCompactParams,
+    ThreadCompactResult, ThreadContextUsageParams, ThreadCreateParams, ThreadCreateResult,
+    ThreadDeltaParams, ThreadDraftOptionsParams, ThreadDraftOptionsResult, ThreadEventParams,
+    ThreadEventsParams, ThreadEventsResult, ThreadForkParams, ThreadForkResult, ThreadListParams,
+    ThreadListResult, ThreadRewindParams, ThreadRewindResult, ThreadRewoundParams,
     ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
     ThreadUpdateParams, ThreadUpdateResult, UsageSummaryParams, UsageSummaryResult,
     WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
@@ -306,6 +307,12 @@ struct ProtocolV1Schema {
     thread_unsubscribe_result: ThreadUnsubscribeResult,
     thread_events_params: ThreadEventsParams,
     thread_events_result: ThreadEventsResult,
+    thread_rewind_params: ThreadRewindParams,
+    thread_rewind_result: ThreadRewindResult,
+    thread_fork_params: ThreadForkParams,
+    thread_fork_result: ThreadForkResult,
+    thread_compact_params: ThreadCompactParams,
+    thread_compact_result: ThreadCompactResult,
     run_start_params: RunStartParams,
     run_start_result: RunStartResult,
     run_interrupt_params: RunInterruptParams,
@@ -343,6 +350,7 @@ struct ProtocolV1Schema {
     thread_event_params: ThreadEventParams,
     thread_delta_params: ThreadDeltaParams,
     thread_context_usage_params: ThreadContextUsageParams,
+    thread_rewound_params: ThreadRewoundParams,
     request_pending_params: RequestPendingParams,
     request_resolved_params: RequestResolvedParams,
     capabilities_changed_params: CapabilitiesChangedParams,
@@ -861,6 +869,12 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "ThreadUnsubscribeResult"
         | "ThreadEventsParams"
         | "ThreadEventsResult"
+        | "ThreadRewindParams"
+        | "ThreadRewindResult"
+        | "ThreadForkParams"
+        | "ThreadForkResult"
+        | "ThreadCompactParams"
+        | "ThreadCompactResult"
         | "RunStartParams"
         | "RunStartResult"
         | "RunInterruptParams"
@@ -880,6 +894,7 @@ fn module_for_def(name: &str) -> Result<DartModule, SchemaExportError> {
         | "ThreadEventParams"
         | "ThreadDeltaParams"
         | "ThreadContextUsageParams"
+        | "ThreadRewoundParams"
         | "RequestPendingParams"
         | "RequestResolvedParams"
         | "ProjectAddParams"
@@ -2318,6 +2333,9 @@ fn render_dart_constants() -> String {
         ("threadSubscribe", shared::THREAD_SUBSCRIBE),
         ("threadUnsubscribe", shared::THREAD_UNSUBSCRIBE),
         ("threadEvents", shared::THREAD_EVENTS),
+        ("threadRewind", shared::THREAD_REWIND),
+        ("threadFork", shared::THREAD_FORK),
+        ("threadCompact", shared::THREAD_COMPACT),
         ("runStart", shared::RUN_START),
         ("runInterrupt", shared::RUN_INTERRUPT),
         ("runSteer", shared::RUN_STEER),
@@ -2371,6 +2389,7 @@ fn render_dart_constants() -> String {
         ("threadEvent", notifications::THREAD_EVENT),
         ("threadDelta", notifications::THREAD_DELTA),
         ("threadContextUsage", notifications::THREAD_CONTEXT_USAGE),
+        ("threadRewound", notifications::THREAD_REWOUND),
         ("requestPending", notifications::REQUEST_PENDING),
         ("requestResolved", notifications::REQUEST_RESOLVED),
         ("capabilitiesChanged", notifications::CAPABILITIES_CHANGED),

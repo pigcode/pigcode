@@ -143,6 +143,14 @@ const COMMAND_CANDIDATES: &[StaticCandidate] = &[
         kind: TriggerKind::Command,
     },
     StaticCandidate {
+        id: "cmd:compact",
+        label: "/compact",
+        insert_text: "/compact ",
+        description: "压缩当前会话上下文（可附带保留重点）",
+        badge: Some("命令"),
+        kind: TriggerKind::Command,
+    },
+    StaticCandidate {
         id: "cmd:diff",
         label: "/diff",
         insert_text: "/diff",

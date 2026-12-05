@@ -4812,6 +4812,94 @@ final class ThreadChangedParams {
   String toString() => 'ThreadChangedParams(thread: $thread)';
 }
 
+final class ThreadCompactParams {
+  const ThreadCompactParams({
+    this.instructions,
+    required this.threadId,
+  });
+
+  factory ThreadCompactParams.fromJson(Map<String, Object?> json) {
+    return ThreadCompactParams(
+      instructions: readOptionalJsonString(json, 'instructions'),
+      threadId: readJsonString(json, 'threadId'),
+    );
+  }
+
+  final String? instructions;
+  final ThreadId threadId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (instructions != null) 'instructions': instructions,
+        'threadId': threadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ThreadCompactParams &&
+          instructions == other.instructions &&
+          threadId == other.threadId);
+
+  @override
+  int get hashCode => Object.hash(
+        instructions.hashCode,
+        threadId.hashCode,
+      );
+
+  @override
+  String toString() => 'ThreadCompactParams(instructions: $instructions, threadId: $threadId)';
+}
+
+final class ThreadCompactResult {
+  const ThreadCompactResult({
+    required this.compacted,
+    required this.message,
+    required this.mode,
+    this.summaryTokens,
+  });
+
+  factory ThreadCompactResult.fromJson(Map<String, Object?> json) {
+    return ThreadCompactResult(
+      compacted: readJsonBool(json, 'compacted'),
+      message: readJsonString(json, 'message'),
+      mode: readJsonString(json, 'mode'),
+      summaryTokens: readOptionalJsonInt(json, 'summaryTokens'),
+    );
+  }
+
+  final bool compacted;
+  final String message;
+  final String mode;
+  final int? summaryTokens;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'compacted': compacted,
+        'message': message,
+        'mode': mode,
+        if (summaryTokens != null) 'summaryTokens': summaryTokens,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ThreadCompactResult &&
+          compacted == other.compacted &&
+          message == other.message &&
+          mode == other.mode &&
+          summaryTokens == other.summaryTokens);
+
+  @override
+  int get hashCode => Object.hash(
+        compacted.hashCode,
+        message.hashCode,
+        mode.hashCode,
+        summaryTokens.hashCode,
+      );
+
+  @override
+  String toString() => 'ThreadCompactResult(compacted: $compacted, message: $message, mode: $mode, summaryTokens: $summaryTokens)';
+}
+
 final class ThreadContextUsageParams {
   const ThreadContextUsageParams({
     required this.threadId,
@@ -5252,6 +5340,88 @@ final class ThreadEventsResult {
   String toString() => 'ThreadEventsResult(events: $events, hasMore: $hasMore, latestSeq: $latestSeq)';
 }
 
+final class ThreadForkParams {
+  const ThreadForkParams({
+    required this.threadId,
+    this.throughSeq,
+    this.title,
+  });
+
+  factory ThreadForkParams.fromJson(Map<String, Object?> json) {
+    return ThreadForkParams(
+      threadId: readJsonString(json, 'threadId'),
+      throughSeq: readOptionalJsonInt(json, 'throughSeq'),
+      title: readOptionalJsonString(json, 'title'),
+    );
+  }
+
+  final ThreadId threadId;
+  final int? throughSeq;
+  final String? title;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'threadId': threadId,
+        if (throughSeq != null) 'throughSeq': throughSeq,
+        if (title != null) 'title': title,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ThreadForkParams &&
+          threadId == other.threadId &&
+          throughSeq == other.throughSeq &&
+          title == other.title);
+
+  @override
+  int get hashCode => Object.hash(
+        threadId.hashCode,
+        throughSeq.hashCode,
+        title.hashCode,
+      );
+
+  @override
+  String toString() => 'ThreadForkParams(threadId: $threadId, throughSeq: $throughSeq, title: $title)';
+}
+
+final class ThreadForkResult {
+  const ThreadForkResult({
+    required this.copiedEvents,
+    required this.thread,
+  });
+
+  factory ThreadForkResult.fromJson(Map<String, Object?> json) {
+    return ThreadForkResult(
+      copiedEvents: readJsonInt(json, 'copiedEvents'),
+      thread: ThreadSummary.fromJson(readJsonObject(json, 'thread')),
+    );
+  }
+
+  final int copiedEvents;
+  final ThreadSummary thread;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'copiedEvents': copiedEvents,
+        'thread': thread.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ThreadForkResult &&
+          copiedEvents == other.copiedEvents &&
+          thread == other.thread);
+
+  @override
+  int get hashCode => Object.hash(
+        copiedEvents.hashCode,
+        thread.hashCode,
+      );
+
+  @override
+  String toString() => 'ThreadForkResult(copiedEvents: $copiedEvents, thread: $thread)';
+}
+
 final class ThreadListParams {
   const ThreadListParams({
     this.cursor,
@@ -5338,6 +5508,156 @@ final class ThreadListResult {
 
   @override
   String toString() => 'ThreadListResult(nextCursor: $nextCursor, threads: $threads)';
+}
+
+final class ThreadRewindParams {
+  const ThreadRewindParams({
+    required this.beforeSeq,
+    this.checkpointId,
+    this.restoreCode = false,
+    required this.threadId,
+  });
+
+  factory ThreadRewindParams.fromJson(Map<String, Object?> json) {
+    return ThreadRewindParams(
+      beforeSeq: readJsonInt(json, 'beforeSeq'),
+      checkpointId: readOptionalJsonString(json, 'checkpointId'),
+      restoreCode: readOptionalJsonBool(json, 'restoreCode') ?? false,
+      threadId: readJsonString(json, 'threadId'),
+    );
+  }
+
+  final int beforeSeq;
+  final CheckpointId? checkpointId;
+  final bool restoreCode;
+  final ThreadId threadId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'beforeSeq': beforeSeq,
+        if (checkpointId != null) 'checkpointId': checkpointId,
+        'restoreCode': restoreCode,
+        'threadId': threadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ThreadRewindParams &&
+          beforeSeq == other.beforeSeq &&
+          checkpointId == other.checkpointId &&
+          restoreCode == other.restoreCode &&
+          threadId == other.threadId);
+
+  @override
+  int get hashCode => Object.hash(
+        beforeSeq.hashCode,
+        checkpointId.hashCode,
+        restoreCode.hashCode,
+        threadId.hashCode,
+      );
+
+  @override
+  String toString() => 'ThreadRewindParams(beforeSeq: $beforeSeq, checkpointId: $checkpointId, restoreCode: $restoreCode, threadId: $threadId)';
+}
+
+final class ThreadRewindResult {
+  const ThreadRewindResult({
+    required this.codeRestored,
+    required this.latestSeq,
+    required this.removedEvents,
+    this.restoredCheckpointId,
+    required this.rewound,
+  });
+
+  factory ThreadRewindResult.fromJson(Map<String, Object?> json) {
+    return ThreadRewindResult(
+      codeRestored: readJsonBool(json, 'codeRestored'),
+      latestSeq: readJsonInt(json, 'latestSeq'),
+      removedEvents: readJsonInt(json, 'removedEvents'),
+      restoredCheckpointId: readOptionalJsonString(json, 'restoredCheckpointId'),
+      rewound: readJsonBool(json, 'rewound'),
+    );
+  }
+
+  final bool codeRestored;
+  final int latestSeq;
+  final int removedEvents;
+  final CheckpointId? restoredCheckpointId;
+  final bool rewound;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'codeRestored': codeRestored,
+        'latestSeq': latestSeq,
+        'removedEvents': removedEvents,
+        if (restoredCheckpointId != null) 'restoredCheckpointId': restoredCheckpointId,
+        'rewound': rewound,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ThreadRewindResult &&
+          codeRestored == other.codeRestored &&
+          latestSeq == other.latestSeq &&
+          removedEvents == other.removedEvents &&
+          restoredCheckpointId == other.restoredCheckpointId &&
+          rewound == other.rewound);
+
+  @override
+  int get hashCode => Object.hash(
+        codeRestored.hashCode,
+        latestSeq.hashCode,
+        removedEvents.hashCode,
+        restoredCheckpointId.hashCode,
+        rewound.hashCode,
+      );
+
+  @override
+  String toString() => 'ThreadRewindResult(codeRestored: $codeRestored, latestSeq: $latestSeq, removedEvents: $removedEvents, restoredCheckpointId: $restoredCheckpointId, rewound: $rewound)';
+}
+
+final class ThreadRewoundParams {
+  const ThreadRewoundParams({
+    required this.beforeSeq,
+    required this.latestSeq,
+    required this.threadId,
+  });
+
+  factory ThreadRewoundParams.fromJson(Map<String, Object?> json) {
+    return ThreadRewoundParams(
+      beforeSeq: readJsonInt(json, 'beforeSeq'),
+      latestSeq: readJsonInt(json, 'latestSeq'),
+      threadId: readJsonString(json, 'threadId'),
+    );
+  }
+
+  final int beforeSeq;
+  final int latestSeq;
+  final ThreadId threadId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'beforeSeq': beforeSeq,
+        'latestSeq': latestSeq,
+        'threadId': threadId,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ThreadRewoundParams &&
+          beforeSeq == other.beforeSeq &&
+          latestSeq == other.latestSeq &&
+          threadId == other.threadId);
+
+  @override
+  int get hashCode => Object.hash(
+        beforeSeq.hashCode,
+        latestSeq.hashCode,
+        threadId.hashCode,
+      );
+
+  @override
+  String toString() => 'ThreadRewoundParams(beforeSeq: $beforeSeq, latestSeq: $latestSeq, threadId: $threadId)';
 }
 
 final class ThreadSubscribeParams {

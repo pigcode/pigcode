@@ -398,6 +398,31 @@ impl DesktopState {
                             }
                         }
                     }
+                    HostEvent::ThreadRewound {
+                        thread_id,
+                        before_seq,
+                        ..
+                    } => {
+                        self.pending_live_sends.retain(|opt| {
+                            if opt.thread_id.as_deref() != Some(thread_id.0.as_str()) {
+                                return true;
+                            }
+                            opt.matched_seq.is_some_and(|seq| seq < *before_seq)
+                        });
+                        self.user_message_menu = None;
+                        let is_active_thread = matches!(
+                            &self.home_view,
+                            HomeView::Thread(tid) if tid == &thread_id.0
+                        );
+                        if is_active_thread {
+                            self.question_draft_selected.clear();
+                            self.question_draft_custom.clear();
+                            self.approval_deny_feedback_open = false;
+                            self.approval_deny_feedback_req_id = None;
+                            should_refresh_thread_artifacts =
+                                Some((host_id.clone(), thread_id.clone()));
+                        }
+                    }
                     _ => {}
                 }
 
@@ -573,6 +598,42 @@ impl DesktopState {
                 self.sync_workspace_for_thread(&tid);
                 self.ensure_thread_attachments_loaded(&tid_typed);
                 self.persist_ui_prefs();
+            }
+            BridgeEvent::ThreadRewoundResult { thread_id, result } => {
+                if result.code_restored
+                    && matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0)
+                {
+                    self.workbench.files.refresh();
+                    self.refresh_active_diff();
+                    if let Some(th) = self.store.thread(&thread_id).cloned() {
+                        self.send_bridge(BridgeCommand::CheckpointList {
+                            host_id: th.host_id,
+                            thread_id: th.id,
+                        });
+                    }
+                }
+                if result.code_restored {
+                    self.show_toast("已撤销到该消息并还原代码，可直接修改重发");
+                } else if result.rewound {
+                    self.show_toast("已撤销到该消息，可直接修改重发");
+                } else {
+                    self.show_toast("已将消息恢复至输入框");
+                }
+            }
+            BridgeEvent::ThreadForked { host_id, thread } => {
+                let forked_id = thread.id.0.clone();
+                self.store
+                    .apply_event_for_host(&host_id, HostEvent::ThreadChanged { thread });
+                self.sync_from_store();
+                self.open_thread(&forked_id);
+                self.persist_ui_prefs();
+                self.show_toast("已从此消息创建分支会话");
+            }
+            BridgeEvent::ThreadCompacted { thread_id, result } => {
+                if matches!(&self.home_view, HomeView::Thread(tid) if tid == &thread_id.0) {
+                    self.composer_context_popover_open = false;
+                }
+                self.show_toast(result.message);
             }
             BridgeEvent::AttachmentsUploaded { uploaded } => {
                 for (att_id, payload) in uploaded {
@@ -3030,6 +3091,12 @@ impl DesktopState {
                 self.create_manual_checkpoint_with_label(label);
                 Some(None)
             }
+            "/compact" => {
+                clear_composer(self);
+                let instructions = (!args.is_empty()).then_some(args);
+                self.compact_active_thread(instructions);
+                Some(None)
+            }
             "/diff" => {
                 clear_composer(self);
                 self.open_diff_for_turn_or_session(None);
@@ -4032,6 +4099,33 @@ impl DesktopState {
             thread_id: th.id,
             label: Some(label),
         });
+    }
+
+    /// Compacts the active thread's conversation context (`/compact [instructions]` or the
+    /// one-click button inside the context-usage ring popover).
+    pub fn compact_active_thread(&mut self, instructions: Option<String>) {
+        self.composer_context_popover_open = false;
+        if !self.live_mode {
+            self.show_toast("已压缩当前演示上下文");
+            return;
+        }
+        let HomeView::Thread(tid) = &self.home_view else {
+            self.show_toast("请先打开一个会话再压缩上下文");
+            return;
+        };
+        if self.is_active_thread_running() {
+            self.show_toast("请等待当前回合完成后再压缩上下文");
+            return;
+        }
+        let Some(th) = self.store.thread(&ThreadId(tid.clone())).cloned() else {
+            return;
+        };
+        self.send_bridge(BridgeCommand::ThreadCompact {
+            host_id: th.host_id,
+            thread_id: th.id,
+            instructions,
+        });
+        self.show_toast("正在压缩上下文…");
     }
 
     /// Restores the workspace to `checkpoint_id` via `checkpoint.restore`.

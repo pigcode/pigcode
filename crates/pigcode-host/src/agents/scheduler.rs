@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
-use pigcode_protocol::methods::{RunInterruptResult, RunSteerResult};
+use pigcode_protocol::methods::{
+    RunInterruptResult, RunSteerResult, ThreadCompactResult, ThreadForkResult, ThreadRewindResult,
+};
 use pigcode_protocol::{
     CheckpointId, CheckpointPhase, ErrorCode, HostEvent, HostId, ImageAttachmentRef,
     MAX_MESSAGE_ATTACHMENTS, NoticeLevel, PermissionMode, ProjectId, RunId, RunStatus, SkillRef,
@@ -25,14 +27,15 @@ use uuid::Uuid;
 
 use crate::agents::adapter::{
     AgentAdapter, AgentError, AgentEvent, AgentLaunchConfig, AgentRegistry, BoxFuture,
-    CancelController, CancelSignal, CreateSessionRequest, ExecutionPolicySnapshot, RunEventSink,
-    SendTurnRequest, SteerTurnRequest, TurnImageAttachment, TurnOutcome,
-    format_prompt_with_attachment_fallback,
+    CancelController, CancelSignal, CompactSessionRequest, CreateSessionRequest,
+    ExecutionPolicySnapshot, RunEventSink, SendTurnRequest, SteerTurnRequest, TurnImageAttachment,
+    TurnOutcome, format_prompt_with_attachment_fallback,
 };
 use crate::agents::approval::{ApprovalBridge, InteractionStateHook, InteractionWaitState};
 use crate::agents::handoff::{
     DEFAULT_HANDOFF_TOKEN_BUDGET, FreshSessionHandoffRequest, HandoffConfig,
-    MAX_SESSION_NOT_FOUND_RETRIES, prepare_fresh_session_handoff,
+    MAX_SESSION_NOT_FOUND_RETRIES, build_verbatim_handoff, compose_handoff_prompt,
+    estimate_tokens, prepare_fresh_session_handoff, truncate_to_token_budget,
 };
 use crate::agents::mcp_bridge::McpBridgeEndpoint;
 use crate::agents::process_tree::{DEFAULT_TERMINATE_GRACE, ProcessTreeRegistry};
@@ -42,12 +45,13 @@ use crate::capabilities::skills::{
 use crate::capabilities::{AgentUsageManager, McpManager};
 use crate::git::{
     CaptureCheckpointRequest, CheckpointEngine, FinalizeRunCheckpointRequest, GitError,
-    resolve_repo_layout,
+    RestoreCheckpointRequest, resolve_repo_layout,
 };
 use crate::storage::{
-    AgentSessionRecord, AgentSessionStatus, HandoffStrategy, ItemAttribution, NewAgentSession,
-    NewCheckpoint, NewRun, NewRunUsage, NewThreadEvent, RunStatusUpdate, StorageError,
-    StorageHandle, ThreadPatch, resolve_thread_model_context_window,
+    AgentSessionRecord, AgentSessionStatus, HandoffDelivery, HandoffStrategy, ItemAttribution,
+    NewAgentSession, NewCheckpoint, NewRun, NewRunUsage, NewThreadEvent, NewThreadHandoff,
+    RunStatusUpdate, StorageError, StorageHandle, ThreadPatch,
+    resolve_thread_model_context_window,
 };
 
 /// Default maximum number of concurrently executing runs across distinct threads (RFC 02 §5.1).
@@ -1058,6 +1062,367 @@ impl RunScheduler {
         })
     }
 
+    /// Rewinds `thread_id` strictly before `before_seq`: optionally restores the workspace from
+    /// the turn's `baseline` Git checkpoint, atomically truncates `thread_events` / `thread_items`
+    /// / affected runs, stops & disposes stale native agent sessions, and broadcasts
+    /// [`HostEvent::ThreadRewound`] + [`HostEvent::ThreadChanged`].
+    pub async fn rewind_thread(
+        &self,
+        thread_id: &ThreadId,
+        before_seq: u64,
+        restore_code: bool,
+        explicit_checkpoint_id: Option<CheckpointId>,
+    ) -> Result<ThreadRewindResult, SchedulerError> {
+        if before_seq == 0 {
+            return Err(SchedulerError::InvalidRequest(
+                "beforeSeq must be >= 1".to_owned(),
+            ));
+        }
+        let thread = self
+            .inner
+            .storage
+            .get_thread(thread_id.clone())
+            .await?
+            .ok_or_else(|| SchedulerError::ThreadNotFound(thread_id.clone()))?;
+
+        if self.is_thread_busy(thread_id) {
+            return Err(SchedulerError::ThreadBusy {
+                thread_id: thread_id.clone(),
+                active_run_id: RunId(String::new()),
+            });
+        }
+
+        let mut code_restored = false;
+        let mut restored_checkpoint_id = None;
+        if restore_code {
+            let workspace_path = self.resolve_workspace_path(&thread, None).await?;
+            if self.inner.checkpoints.active_run_count(&workspace_path) > 0 {
+                return Err(SchedulerError::ThreadBusy {
+                    thread_id: thread_id.clone(),
+                    active_run_id: RunId(String::new()),
+                });
+            }
+            let target_cp_id = match explicit_checkpoint_id {
+                Some(id) => Some(id),
+                None => {
+                    self.inner
+                        .storage
+                        .find_first_baseline_checkpoint_from_seq(thread_id.clone(), before_seq)
+                        .await?
+                }
+            };
+            if let Some(cp_id) = target_cp_id
+                && let Some(cp) = self.inner.storage.get_checkpoint(cp_id.clone()).await?
+                && cp.thread_id == *thread_id
+            {
+                let source_rev = cp
+                    .commit_sha
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&cp.git_ref)
+                    .to_owned();
+                self.inner
+                    .checkpoints
+                    .restore_checkpoint(&RestoreCheckpointRequest {
+                        workspace_path,
+                        source_rev,
+                        timeout: None,
+                    })
+                    .await
+                    .map_err(|err| SchedulerError::InvalidRequest(err.to_string()))?;
+                code_restored = true;
+                restored_checkpoint_id = Some(cp.id);
+            }
+        }
+
+        let outcome = self
+            .inner
+            .storage
+            .rewind_thread_before_seq(thread_id.clone(), before_seq)
+            .await?;
+
+        self.dispose_stopped_sessions(&outcome.stopped_sessions)
+            .await;
+
+        self.broadcast_event(HostEvent::ThreadRewound {
+            thread_id: thread_id.clone(),
+            before_seq,
+            latest_seq: outcome.latest_seq,
+        });
+        self.emit_thread_changed(thread_id).await;
+
+        Ok(ThreadRewindResult {
+            rewound: outcome.removed_events > 0 || code_restored,
+            removed_events: outcome.removed_events,
+            code_restored,
+            restored_checkpoint_id,
+            latest_seq: outcome.latest_seq,
+        })
+    }
+
+    /// Forks `source_thread_id` up through `through_seq` (or the entire thread when `None`) into a
+    /// brand-new child thread and broadcasts [`HostEvent::ThreadChanged`].
+    pub async fn fork_thread(
+        &self,
+        source_thread_id: &ThreadId,
+        through_seq: Option<u64>,
+        title: Option<String>,
+    ) -> Result<ThreadForkResult, SchedulerError> {
+        let (thread, copied_events) = self
+            .inner
+            .storage
+            .fork_thread(
+                source_thread_id.clone(),
+                through_seq,
+                title,
+                self.inner.config.host_id.clone(),
+            )
+            .await?;
+
+        self.broadcast_event(HostEvent::ThreadChanged {
+            thread: thread.clone(),
+        });
+
+        Ok(ThreadForkResult {
+            thread,
+            copied_events,
+        })
+    }
+
+    /// Compacts the active conversation context for `thread_id`. Attempts native compaction (e.g.
+    /// Codex `thread/compact/start`) when available and no custom focus instructions were given;
+    /// otherwise builds a tight 6k-token verbatim handoff summary, stops stale native sessions,
+    /// appends an informational `context-compacted` notice, and updates live context usage.
+    pub async fn compact_thread(
+        &self,
+        thread_id: &ThreadId,
+        instructions: Option<String>,
+    ) -> Result<ThreadCompactResult, SchedulerError> {
+        let thread = self
+            .inner
+            .storage
+            .get_thread(thread_id.clone())
+            .await?
+            .ok_or_else(|| SchedulerError::ThreadNotFound(thread_id.clone()))?;
+
+        if self.is_thread_busy(thread_id) {
+            return Err(SchedulerError::ThreadBusy {
+                thread_id: thread_id.clone(),
+                active_run_id: RunId(String::new()),
+            });
+        }
+
+        let focus = instructions
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        // 1. Try native adapter compaction when no custom focus instructions override it.
+        if focus.is_none() {
+            let sessions = self
+                .inner
+                .storage
+                .list_agent_sessions(thread_id.clone())
+                .await?;
+            if let Some(active_sess) = sessions
+                .iter()
+                .rev()
+                .find(|s| s.status != AgentSessionStatus::Stopped && s.native_session_id.is_some())
+                && let Some(adapter) = self.inner.registry.get(&active_sess.agent_id)
+                && let Some(ref native_id) = active_sess.native_session_id
+                && adapter
+                    .compact_session(CompactSessionRequest {
+                        host_session_id: active_sess.id.clone(),
+                        thread_id: thread_id.clone(),
+                        native_session_id: native_id.clone(),
+                    })
+                    .await
+                    .unwrap_or(false)
+            {
+                let msg = "已通过原生上下文压缩整理当前会话。".to_owned();
+                let notice = self
+                    .inner
+                    .storage
+                    .append_event(NewThreadEvent::new(
+                        thread_id.clone(),
+                        None,
+                        ThreadEventPayload::Notice {
+                            key: Some("context-compacted".to_owned()),
+                            message: msg.clone(),
+                            level: Some(NoticeLevel::Info),
+                        },
+                    ))
+                    .await?;
+                self.broadcast_event(HostEvent::ThreadEvent { event: notice });
+                self.emit_thread_changed(thread_id).await;
+                return Ok(ThreadCompactResult {
+                    compacted: true,
+                    mode: "native".to_owned(),
+                    summary_tokens: None,
+                    message: msg,
+                });
+            }
+        }
+
+        // 2. Deterministic universal handoff compaction (works across Claude, Codex, OpenCode, Antigravity).
+        let items = self
+            .inner
+            .storage
+            .list_thread_items(thread_id.clone())
+            .await?;
+        if items.is_empty() {
+            return Ok(ThreadCompactResult {
+                compacted: false,
+                mode: "noop".to_owned(),
+                summary_tokens: Some(0),
+                message: "当前会话暂无可压缩的历史上下文".to_owned(),
+            });
+        }
+
+        const COMPACT_TOKEN_BUDGET: usize = 6_000;
+        let bundle = build_verbatim_handoff(&items, &HandoffConfig::with_token_budget(COMPACT_TOKEN_BUDGET));
+        let final_text = if let Some(ref focus_text) = focus {
+            let combined = format!(
+                "[用户指定的压缩保留重点]\n{focus_text}\n\n{}",
+                bundle.text
+            );
+            truncate_to_token_budget(&combined, COMPACT_TOKEN_BUDGET)
+        } else {
+            bundle.text.clone()
+        };
+        let summary_tokens = estimate_tokens(&final_text) as u64;
+
+        let _ = self
+            .inner
+            .storage
+            .supersede_pending_handoffs(thread_id.clone())
+            .await?;
+        let _ = self
+            .inner
+            .storage
+            .create_thread_handoff(NewThreadHandoff {
+                id: None,
+                thread_id: thread_id.clone(),
+                strategy: HandoffStrategy::FreshSession,
+                from_instance_ids: bundle.from_instance_ids.clone(),
+                to_instance_id: thread
+                    .last_instance_id
+                    .clone()
+                    .or(thread.default_instance_id.clone()),
+                covered_from: bundle.covered_from,
+                covered_to: bundle.covered_to,
+                selected_item_ids: bundle.selected_item_ids.clone(),
+                omitted_count: bundle.omitted_count,
+                text: final_text,
+                delivery: HandoffDelivery::Pending,
+                target_run_id: None,
+                created_at: None,
+            })
+            .await?;
+
+        let stopped = self
+            .inner
+            .storage
+            .stop_all_agent_sessions(thread_id.clone())
+            .await?;
+        self.dispose_stopped_sessions(&stopped).await;
+
+        let token_label = if summary_tokens >= 1_000 {
+            format!("{:.1}K", summary_tokens as f64 / 1_000.0)
+        } else {
+            summary_tokens.to_string()
+        };
+        let msg = if let Some(focus_text) = focus {
+            format!(
+                "已按「{focus_text}」压缩上下文（保留约 {token_label} tokens 核心摘要），下一轮将自动在全新轻量会话中无缝衔接。"
+            )
+        } else {
+            format!(
+                "已压缩上下文（保留约 {token_label} tokens 核心摘要），下一轮将自动在全新轻量会话中无缝衔接。"
+            )
+        };
+        let notice = self
+            .inner
+            .storage
+            .append_event(NewThreadEvent::new(
+                thread_id.clone(),
+                None,
+                ThreadEventPayload::Notice {
+                    key: Some("context-compacted".to_owned()),
+                    message: msg.clone(),
+                    level: Some(NoticeLevel::Info),
+                },
+            ))
+            .await?;
+        self.broadcast_event(HostEvent::ThreadEvent { event: notice });
+
+        // Immediately reflect the compacted token budget in live context usage ring.
+        let prior = self
+            .inner
+            .storage
+            .get_thread_context_usage(thread_id.clone())
+            .await
+            .ok()
+            .flatten();
+        let model_id = prior
+            .as_ref()
+            .and_then(|p| p.model_id.clone())
+            .or_else(|| thread.last_model_id.clone());
+        let context_window = prior.as_ref().and_then(|p| p.context_window).or_else(|| {
+            let cands: Vec<&str> = model_id.as_deref().into_iter().collect();
+            resolve_thread_model_context_window(
+                &cands,
+                thread
+                    .last_agent_id
+                    .as_deref()
+                    .or(Some(thread.default_agent_id.as_str())),
+                None,
+            )
+        });
+        let updated_usage = ThreadContextUsage {
+            context_used_tokens: summary_tokens,
+            context_window,
+            last_input_tokens: summary_tokens,
+            last_cache_read_tokens: 0,
+            last_cache_creation_tokens: 0,
+            last_output_tokens: 0,
+            last_reasoning_tokens: 0,
+            turn_count: prior.as_ref().map_or(1, |p| p.turn_count),
+            total_input_tokens: prior.as_ref().map_or(0, |p| p.total_input_tokens),
+            total_output_tokens: prior.as_ref().map_or(0, |p| p.total_output_tokens),
+            total_cost_usd: prior.as_ref().and_then(|p| p.total_cost_usd),
+            model_id,
+            source: ThreadContextUsageSource::Live,
+            updated_at_ms: Some(Utc::now().timestamp_millis()),
+        };
+        self.broadcast_event(HostEvent::ThreadContextUsageUpdated {
+            thread_id: thread_id.clone(),
+            usage: updated_usage,
+        });
+        self.emit_thread_changed(thread_id).await;
+
+        Ok(ThreadCompactResult {
+            compacted: true,
+            mode: "handoff".to_owned(),
+            summary_tokens: Some(summary_tokens),
+            message: msg,
+        })
+    }
+
+    async fn dispose_stopped_sessions(&self, stopped: &[(String, String)]) {
+        for (agent_id, host_session_id) in stopped {
+            if let Some(adapter) = self.inner.registry.get(agent_id)
+                && let Err(err) = adapter.dispose(host_session_id).await
+            {
+                debug!(
+                    agent_id = %agent_id,
+                    host_session_id = %host_session_id,
+                    error = %err,
+                    "best-effort adapter.dispose after rewind/compact returned error"
+                );
+            }
+        }
+    }
+
     /// Gracefully shuts down the scheduler (RFC 02 §6):
     /// 1. Rejects new submissions and cancels all queued runs.
     /// 2. Immediately rejects all pending `ApprovalBridge` requests so no turn hangs.
@@ -1884,6 +2249,86 @@ impl RunScheduler {
 
         let base_prompt = format_turn_prompt_with_skills(&job.prompt, &job.resolved_skills);
         let mut effective_prompt = base_prompt.clone();
+
+        // When starting a brand-new native session (`native_session_id == None`) on a thread that
+        // already has a pending compacted handoff or prior timeline items (e.g. after Rewind,
+        // Fork, Compact, or mid-thread Agent switch), inject the clean context automatically so
+        // every Agent adapter seamlessly inherits the exact truncated conversation state.
+        if current_session.native_session_id.is_none() {
+            let pending_handoffs = self
+                .inner
+                .storage
+                .list_thread_handoffs(job.thread_id.clone(), Some(HandoffDelivery::Pending))
+                .await
+                .unwrap_or_default();
+            if let Some(latest_pending) = pending_handoffs.last() {
+                effective_prompt = compose_handoff_prompt(&latest_pending.text, &base_prompt);
+                if let Err(err) = self
+                    .inner
+                    .storage
+                    .update_thread_handoff_delivery(
+                        latest_pending.id.clone(),
+                        HandoffDelivery::Injected,
+                        Some(job.run_id.clone()),
+                    )
+                    .await
+                {
+                    warn!(
+                        handoff_id = %latest_pending.id,
+                        error = %err,
+                        "failed to mark pending handoff as injected"
+                    );
+                }
+                for older in &pending_handoffs[..pending_handoffs.len().saturating_sub(1)] {
+                    if let Err(err) = self
+                        .inner
+                        .storage
+                        .update_thread_handoff_delivery(
+                            older.id.clone(),
+                            HandoffDelivery::Superseded,
+                            None,
+                        )
+                        .await
+                    {
+                        debug!(
+                            handoff_id = %older.id,
+                            error = %err,
+                            "failed to mark older pending handoff as superseded"
+                        );
+                    }
+                }
+            } else {
+                let prior_items = self
+                    .inner
+                    .storage
+                    .list_thread_items(job.thread_id.clone())
+                    .await
+                    .unwrap_or_default();
+                let has_prior_turn_items = prior_items
+                    .iter()
+                    .any(|item| item.run_id.as_ref() != Some(&job.run_id));
+                if has_prior_turn_items {
+                    let mut handoff_cfg =
+                        HandoffConfig::with_token_budget(self.inner.config.handoff_token_budget);
+                    handoff_cfg.exclude_run_id = Some(job.run_id.clone());
+                    if let Ok(prepared) = prepare_fresh_session_handoff(
+                        &self.inner.storage,
+                        &FreshSessionHandoffRequest {
+                            thread_id: job.thread_id.clone(),
+                            run_id: job.run_id.clone(),
+                            to_instance_id: job.instance_id.clone(),
+                            user_prompt: base_prompt.clone(),
+                            strategy: HandoffStrategy::FreshSession,
+                            config: handoff_cfg,
+                        },
+                    )
+                    .await
+                    {
+                        effective_prompt = prepared.effective_prompt;
+                    }
+                }
+            }
+        }
         let mcp_endpoint = {
             let guard = self
                 .inner

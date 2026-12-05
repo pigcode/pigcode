@@ -751,6 +751,9 @@ fn configure_wave7_user_menu_tooltip_scene(s: &mut DesktopState) {
         body: prompt.into(),
         timestamp_label: "今天, 10:02".into(),
         checkpoint_id: Some("cp_w7_base".into()),
+        user_seq: Some(1),
+        fork_through_seq: None,
+        skill_refs: Vec::new(),
     });
     s.force_tooltip_key = Some("turn-answer-run:run_w7_menu-copy-btn".into());
 }
@@ -15887,5 +15890,296 @@ new file mode 100644
         assert!(rt.find("thread-question-card").is_some());
         assert!(rt.find("q-opt-q1-默认排队").is_some());
         assert!(rt.find("question-submit-btn").is_some());
+    }
+
+    #[test]
+    fn p0_2_rewind_fork_and_compact_ui_and_live_host_roundtrip() {
+        use std::sync::Arc;
+
+        use pigcode_host::{HostConfig, HostStartOptions};
+        use tempfile::TempDir;
+
+        // 1. UI menu splits into `撤销对话和代码` + `仅撤销对话` when checkpoint exists,
+        //    and collapses to single `撤销` when no checkpoint exists.
+        let mut ui_rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+        ui_rt.update(|s, _| configure_wave7_user_menu_tooltip_scene(s));
+        ui_rt.frame(0.1);
+        assert!(ui_rt.find("user-menu-undo").is_some());
+        assert!(
+            ui_rt.find("user-menu-undo-chat-only").is_some(),
+            "menu must offer 仅撤销对话 alongside 撤销对话和代码 when a baseline checkpoint exists"
+        );
+
+        ui_rt.update(|s, _| {
+            if let Some(m) = s.user_message_menu.as_mut() {
+                m.checkpoint_id = None;
+            }
+        });
+        ui_rt.frame(0.15);
+        assert!(ui_rt.find("user-menu-undo").is_some());
+        assert!(
+            ui_rt.find("user-menu-undo-chat-only").is_none(),
+            "menu must show single 撤销 when no code checkpoint exists"
+        );
+
+        // 2. `/` autocomplete includes `/compact`, and context popover mounts `压缩上下文` button.
+        ui_rt.update(|s, _| {
+            s.user_message_menu = None;
+            s.composer.edit.replace_text("/com");
+            s.composer.edit.set_caret(s.composer.edit.text.len());
+            s.composer.sync_after_change();
+        });
+        assert!(
+            ui_rt
+                .state
+                .composer
+                .filtered_candidates()
+                .iter()
+                .any(|c| c.id == "cmd:compact"),
+            "/ slash popup must list /compact"
+        );
+        ui_rt.update(|s, _| scene_composer_context_popover_light(s));
+        ui_rt.frame(0.2);
+        assert!(
+            ui_rt.find("composer-context-compact-btn").is_some(),
+            "context popover must mount one-click 压缩上下文 button"
+        );
+
+        // 3. Full live HostBridge roundtrip: 2 turns -> rewind Turn 2 -> fork Turn 1 -> /compact.
+        let profile = TempDir::new().expect("profile tempdir");
+        let project_dir = init_temp_git_repo();
+        let mut cfg = HostConfig::local_default();
+        cfg.profile_dir = profile.path().to_path_buf();
+        cfg.runtime = "desktop-p0-2-test".into();
+        cfg.display_name = "P0-2 Test Host".into();
+        cfg.lan_port = None;
+        let mut opts = HostStartOptions::new(cfg);
+        opts.lan_config_override = Some(None);
+        opts.extra_adapters = vec![Arc::new(MockDesktopAgent)];
+
+        let mut rt = Runtime::new(
+            DesktopState::new_live(),
+            view,
+            (1360.0, 860.0),
+            Env::new(false, 2.0),
+        );
+        let bridge = crate::host_bridge::HostBridge::start_with_options(opts, Arc::new(|| {}));
+        rt.update(|s, _| s.attach_host_bridge(bridge));
+
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.local_host_id.is_some()
+                    && !s.hosts.is_empty()
+                    && s.composer_agent_options()
+                        .iter()
+                        .any(|a| a.id == "mock-e2e" && a.available)
+            }),
+            "local host must hydrate with mock-e2e agent"
+        );
+        let local_hid = rt.state.local_host_id.clone().unwrap();
+        rt.update(|s, _| {
+            s.send_bridge(crate::host_bridge::BridgeCommand::ProjectAdd {
+                host_id: local_hid.clone(),
+                root_path: project_dir.path().to_string_lossy().into_owned(),
+                name: Some("p0-2-proj".into()),
+            });
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.projects.iter().any(|p| p.name == "p0-2-proj")
+            }),
+            "project must be added"
+        );
+        let proj_id = rt.state.projects[0].id.clone();
+
+        // Turn 1
+        rt.update(|s, tx| {
+            s.open_new_thread(tx);
+            s.select_project(&proj_id);
+            s.select_composer_agent("mock-e2e", Some("mock-v1".into()));
+            s.selected_permission_mode = pigcode_protocol::PermissionMode::FullAccess;
+            s.composer.edit.replace_text("第一轮：分析核心架构");
+            s.composer.edit.set_caret(s.composer.edit.text.len());
+            s.submit_composer_tx(tx);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.active_timeline()
+                    .and_then(|tl| tl.first_pending_request())
+                    .is_some()
+                    || (!s.is_active_thread_running()
+                        && s.active_timeline().is_some_and(|tl| {
+                            let turns = tl.projected_turns();
+                            turns.len() == 1 && turns[0].status.is_ended()
+                        }))
+            }),
+            "Turn 1 must reach approval or complete"
+        );
+        if rt
+            .state
+            .active_timeline()
+            .and_then(|tl| tl.first_pending_request())
+            .is_some()
+        {
+            rt.update(|s, _| {
+                s.respond_pending_approval(pigcode_protocol::ApprovalDecision::AllowForSession)
+            });
+        }
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                !s.is_active_thread_running()
+                    && s.active_timeline().is_some_and(|tl| {
+                        let turns = tl.projected_turns();
+                        turns.len() == 1 && turns[0].status.is_ended()
+                    })
+            }),
+            "Turn 1 must complete"
+        );
+        let orig_thread_id = match &rt.state.home_view {
+            HomeView::Thread(id) => id.clone(),
+            other => panic!("expected active thread after Turn 1, got {other:?}"),
+        };
+
+        // Turn 2
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("第二轮：待撤销的试探改动");
+            s.composer.edit.set_caret(s.composer.edit.text.len());
+            s.submit_composer_tx(tx);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.active_timeline()
+                    .and_then(|tl| tl.first_pending_request())
+                    .is_some()
+                    || (!s.is_active_thread_running()
+                        && s.active_timeline().is_some_and(|tl| {
+                            let turns = tl.projected_turns();
+                            turns.len() == 2 && turns[1].status.is_ended()
+                        }))
+            }),
+            "Turn 2 must reach approval or complete"
+        );
+        if rt
+            .state
+            .active_timeline()
+            .and_then(|tl| tl.first_pending_request())
+            .is_some()
+        {
+            rt.update(|s, _| {
+                s.respond_pending_approval(pigcode_protocol::ApprovalDecision::AllowOnce)
+            });
+        }
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                !s.is_active_thread_running()
+                    && s.active_timeline().is_some_and(|tl| {
+                        let turns = tl.projected_turns();
+                        turns.len() == 2 && turns[1].status.is_ended()
+                    })
+            }),
+            "Turn 2 must complete"
+        );
+
+        let turn2_seq = rt
+            .state
+            .active_timeline()
+            .unwrap()
+            .projected_turns()[1]
+            .user_seq
+            .expect("turn 2 user_seq");
+
+        // Rewind Turn 2 -> UI timeline immediately drops Turn 2 & restores prompt into composer!
+        rt.update(|s, tx| {
+            s.undo_user_message(
+                "第二轮：待撤销的试探改动",
+                Some(turn2_seq),
+                None,
+                &[],
+                false,
+                tx,
+            );
+        });
+        assert_eq!(rt.state.composer.edit.text, "第二轮：待撤销的试探改动");
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.active_timeline()
+                    .is_some_and(|tl| tl.projected_turns().len() == 1)
+            }),
+            "thread.rewind must immediately truncate Turn 2 from live timeline"
+        );
+        assert!(
+            rt.state
+                .active_timeline()
+                .unwrap()
+                .projected_turns()[0]
+                .user_text
+                .as_deref()
+                == Some("第一轮：分析核心架构"),
+            "Turn 1 must remain intact after rewinding Turn 2"
+        );
+
+        // Fork from Turn 1 -> switches into new child thread with Turn 1 preserved!
+        rt.update(|s, tx| {
+            s.fork_new_thread_from_message("第一轮：分析核心架构", None, tx);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                matches!(&s.home_view, HomeView::Thread(id) if id != &orig_thread_id)
+                    && s.active_timeline().is_some_and(|tl| {
+                        tl.projected_turns()
+                            .first()
+                            .and_then(|t| t.user_text.as_deref())
+                            == Some("第一轮：分析核心架构")
+                    })
+            }),
+            "thread.fork must create and open child thread with Turn 1 history"
+        );
+        let forked_id = match &rt.state.home_view {
+            HomeView::Thread(id) => id.clone(),
+            other => panic!("expected forked thread, got {other:?}"),
+        };
+        let forked_summary = rt
+            .state
+            .store
+            .thread(&pigcode_protocol::ThreadId(forked_id))
+            .expect("forked thread in store");
+        assert!(
+            forked_summary.title.contains("(分支)"),
+            "forked thread title must include (分支) suffix, got {:?}",
+            forked_summary.title
+        );
+
+        // Execute `/compact 仅保留架构结论` -> appends `context-compacted` notice to live timeline!
+        rt.update(|s, tx| {
+            let res = s.try_execute_slash_command("/compact 仅保留架构结论", tx);
+            assert_eq!(res, Some(None));
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.active_timeline().is_some_and(|tl| {
+                    tl.projected_turns().iter().any(|t| {
+                        t.notices.iter().any(|n| {
+                            n.message.contains("压缩上下文") && n.message.contains("仅保留架构结论")
+                        })
+                    })
+                })
+            }),
+            "/compact must append context-compacted notice with focus text to active timeline"
+        );
+        assert!(
+            rt.state
+                .active_thread_context_usage()
+                .is_some_and(|u| u.context_used_tokens > 0),
+            "/compact must publish updated live context usage to composer ring"
+        );
+
+        if let Some(mut b) = rt.state.host_bridge.take() {
+            b.shutdown();
+        }
     }
 }

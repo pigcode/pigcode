@@ -2528,6 +2528,34 @@
         },
         {
           "properties": {
+            "beforeSeq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "latestSeq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "threadId": {
+              "$ref": "#/$defs/ThreadId"
+            },
+            "type": {
+              "const": "thread-rewound",
+              "type": "string"
+            }
+          },
+          "required": [
+            "beforeSeq",
+            "latestSeq",
+            "threadId",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "request": {
               "$ref": "#/$defs/PendingRequestView"
             },
@@ -5954,6 +5982,50 @@
       ],
       "type": "object"
     },
+    "ThreadCompactParams": {
+      "properties": {
+        "instructions": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadCompactResult": {
+      "properties": {
+        "compacted": {
+          "type": "boolean"
+        },
+        "message": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "summaryTokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "compacted",
+        "message",
+        "mode"
+      ],
+      "type": "object"
+    },
     "ThreadContextUsage": {
       "description": "Real-time and cumulative context window telemetry for a conversation thread.",
       "properties": {
@@ -6875,6 +6947,48 @@
       ],
       "type": "object"
     },
+    "ThreadForkParams": {
+      "properties": {
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "throughSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadForkResult": {
+      "properties": {
+        "copiedEvents": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "thread": {
+          "$ref": "#/$defs/ThreadSummary"
+        }
+      },
+      "required": [
+        "copiedEvents",
+        "thread"
+      ],
+      "type": "object"
+    },
     "ThreadId": {
       "description": "Strongly-typed Thread identifier.",
       "type": "string"
@@ -6931,6 +7045,97 @@
       },
       "required": [
         "threads"
+      ],
+      "type": "object"
+    },
+    "ThreadRewindParams": {
+      "properties": {
+        "beforeSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "checkpointId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckpointId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "restoreCode": {
+          "default": false,
+          "type": "boolean"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "beforeSeq",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadRewindResult": {
+      "properties": {
+        "codeRestored": {
+          "type": "boolean"
+        },
+        "latestSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "removedEvents": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "restoredCheckpointId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckpointId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rewound": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "codeRestored",
+        "latestSeq",
+        "removedEvents",
+        "rewound"
+      ],
+      "type": "object"
+    },
+    "ThreadRewoundParams": {
+      "properties": {
+        "beforeSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "latestSeq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "beforeSeq",
+        "latestSeq",
+        "threadId"
       ],
       "type": "object"
     },
@@ -8717,6 +8922,12 @@
     "threadChangedParams": {
       "$ref": "#/$defs/ThreadChangedParams"
     },
+    "threadCompactParams": {
+      "$ref": "#/$defs/ThreadCompactParams"
+    },
+    "threadCompactResult": {
+      "$ref": "#/$defs/ThreadCompactResult"
+    },
     "threadContextUsage": {
       "$ref": "#/$defs/ThreadContextUsage"
     },
@@ -8756,6 +8967,12 @@
     "threadEventsResult": {
       "$ref": "#/$defs/ThreadEventsResult"
     },
+    "threadForkParams": {
+      "$ref": "#/$defs/ThreadForkParams"
+    },
+    "threadForkResult": {
+      "$ref": "#/$defs/ThreadForkResult"
+    },
     "threadId": {
       "$ref": "#/$defs/ThreadId"
     },
@@ -8764,6 +8981,15 @@
     },
     "threadListResult": {
       "$ref": "#/$defs/ThreadListResult"
+    },
+    "threadRewindParams": {
+      "$ref": "#/$defs/ThreadRewindParams"
+    },
+    "threadRewindResult": {
+      "$ref": "#/$defs/ThreadRewindResult"
+    },
+    "threadRewoundParams": {
+      "$ref": "#/$defs/ThreadRewoundParams"
     },
     "threadStatus": {
       "$ref": "#/$defs/ThreadStatus"
@@ -9076,6 +9302,8 @@
     "terminalWriteParams",
     "terminalWriteResult",
     "threadChangedParams",
+    "threadCompactParams",
+    "threadCompactResult",
     "threadContextUsage",
     "threadContextUsageParams",
     "threadContextUsageSource",
@@ -9089,9 +9317,14 @@
     "threadEventPayload",
     "threadEventsParams",
     "threadEventsResult",
+    "threadForkParams",
+    "threadForkResult",
     "threadId",
     "threadListParams",
     "threadListResult",
+    "threadRewindParams",
+    "threadRewindResult",
+    "threadRewoundParams",
     "threadStatus",
     "threadSubscribeParams",
     "threadSubscribeResult",

@@ -14,6 +14,8 @@ use pigcode_protocol::methods::{
     RelayAcknowledgeParams, RelayAcknowledgeResult, RequestResolvedParams, RunAnswerQuestionParams,
     RunAnswerQuestionResult, RunInterruptParams, RunInterruptResult, RunRespondApprovalParams,
     RunRespondApprovalResult, RunStartParams, RunStartResult, RunSteerParams, RunSteerResult,
+    ThreadCompactParams, ThreadCompactResult, ThreadForkParams, ThreadRewindParams,
+    ThreadRewindResult, ThreadRewoundParams,
     SkillListResult,
     TerminalExitNotification, TerminalOpenParams, TerminalOpenResult, TerminalOutputNotification,
     ThreadCreateParams, ThreadDeltaParams, ThreadDraftOptionsResult, ThreadEventsParams,
@@ -205,6 +207,7 @@ fn generated_dart_files_are_deterministic_zero_dep_and_cover_all_constants() {
         notifications::THREAD_EVENT,
         notifications::THREAD_DELTA,
         notifications::THREAD_CONTEXT_USAGE,
+        notifications::THREAD_REWOUND,
         notifications::REQUEST_PENDING,
         notifications::REQUEST_RESOLVED,
     ] {
@@ -515,6 +518,24 @@ fn protocol_v1_golden_fixture_roundtrips_and_validates_forward_compatibility() {
             }
             "RunSteerResult" => {
                 let _: RunSteerResult = assert_roundtrip(ty, val);
+            }
+            "ThreadRewindParams" => {
+                let _: ThreadRewindParams = assert_roundtrip(ty, val);
+            }
+            "ThreadRewindResult" => {
+                let _: ThreadRewindResult = assert_roundtrip(ty, val);
+            }
+            "ThreadForkParams" => {
+                let _: ThreadForkParams = assert_roundtrip(ty, val);
+            }
+            "ThreadCompactParams" => {
+                let _: ThreadCompactParams = assert_roundtrip(ty, val);
+            }
+            "ThreadCompactResult" => {
+                let _: ThreadCompactResult = assert_roundtrip(ty, val);
+            }
+            "ThreadRewoundParams" => {
+                let _: ThreadRewoundParams = assert_roundtrip(ty, val);
             }
             "RunRespondApprovalParams" => {
                 let _: RunRespondApprovalParams = assert_roundtrip(ty, val);

@@ -67,8 +67,8 @@ pub use sessions::{
     NewThreadHandoff, ThreadHandoffRecord,
 };
 pub use threads::{
-    DEFAULT_THREAD_LIST_LIMIT, MAX_THREAD_LIST_LIMIT, NewThread, ThreadListQuery, ThreadPage,
-    ThreadPatch, ThreadRecord,
+    DEFAULT_THREAD_LIST_LIMIT, MAX_THREAD_LIST_LIMIT, NewThread, RewindThreadOutcome,
+    ThreadListQuery, ThreadPage, ThreadPatch, ThreadRecord,
 };
 pub use usage::{
     DEFAULT_USAGE_PAGE_SIZE, ExternalUsageRecord, MAX_BY_MODEL_SUMMARY, MAX_USAGE_PAGE_SIZE,

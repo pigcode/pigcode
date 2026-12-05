@@ -25,7 +25,7 @@ use pigcode_protocol::domain::{CommandId, DeviceId, DeviceRole, HostEvent, HostI
 use pigcode_protocol::methods::{
     self, CapabilitiesChangedParams, ProjectChangedParams, RequestPendingParams,
     RequestResolvedParams, ThreadChangedParams, ThreadContextUsageParams, ThreadDeltaParams,
-    ThreadEventParams, desktop_only, notifications, shared,
+    ThreadEventParams, ThreadRewoundParams, desktop_only, notifications, shared,
 };
 use pigcode_protocol::rpc::{
     ErrorCode, RpcError, RpcFailure, RpcMessage, RpcNotification, RpcRequest, RpcSuccess,
@@ -213,7 +213,8 @@ impl DesktopRpcInner {
         let target_thread = match event {
             HostEvent::ThreadEvent { event } => Some(&event.thread_id),
             HostEvent::ThreadDelta { thread_id, .. }
-            | HostEvent::ThreadContextUsageUpdated { thread_id, .. } => Some(thread_id),
+            | HostEvent::ThreadContextUsageUpdated { thread_id, .. }
+            | HostEvent::ThreadRewound { thread_id, .. } => Some(thread_id),
             HostEvent::ProjectChanged { .. }
             | HostEvent::ThreadChanged { .. }
             | HostEvent::RequestPending { .. }
@@ -475,6 +476,9 @@ impl DesktopRpcDispatcher {
                 threads::thread_unsubscribe(&self.inner, &ctx, params).await
             }
             shared::THREAD_EVENTS => threads::thread_events(&self.inner, params).await,
+            shared::THREAD_REWIND => threads::thread_rewind(&self.inner, params).await,
+            shared::THREAD_FORK => threads::thread_fork(&self.inner, params).await,
+            shared::THREAD_COMPACT => threads::thread_compact(&self.inner, params).await,
             shared::RUN_START => runs::run_start(&self.inner, params).await,
             shared::RUN_INTERRUPT => runs::run_interrupt(&self.inner, params).await,
             shared::RUN_STEER => runs::run_steer(&self.inner, params).await,
@@ -660,6 +664,18 @@ pub fn host_event_to_notification(event: &HostEvent) -> Result<RpcNotification, 
             &ThreadContextUsageParams {
                 thread_id: thread_id.clone(),
                 usage: usage.clone(),
+            },
+        ),
+        HostEvent::ThreadRewound {
+            thread_id,
+            before_seq,
+            latest_seq,
+        } => RpcNotification::from_typed(
+            notifications::THREAD_REWOUND,
+            &ThreadRewoundParams {
+                thread_id: thread_id.clone(),
+                before_seq: *before_seq,
+                latest_seq: *latest_seq,
             },
         ),
         HostEvent::RequestPending { request } => RpcNotification::from_typed(

@@ -76,6 +76,9 @@ abstract final class RpcMethods {
   static const String threadSubscribe = 'thread.subscribe';
   static const String threadUnsubscribe = 'thread.unsubscribe';
   static const String threadEvents = 'thread.events';
+  static const String threadRewind = 'thread.rewind';
+  static const String threadFork = 'thread.fork';
+  static const String threadCompact = 'thread.compact';
   static const String runStart = 'run.start';
   static const String runInterrupt = 'run.interrupt';
   static const String runSteer = 'run.steer';
@@ -106,6 +109,9 @@ abstract final class RpcMethods {
     'thread.subscribe',
     'thread.unsubscribe',
     'thread.events',
+    'thread.rewind',
+    'thread.fork',
+    'thread.compact',
     'run.start',
     'run.interrupt',
     'run.steer',
@@ -145,6 +151,7 @@ abstract final class RpcNotifications {
   static const String threadEvent = 'thread.event';
   static const String threadDelta = 'thread.delta';
   static const String threadContextUsage = 'thread.contextUsage';
+  static const String threadRewound = 'thread.rewound';
   static const String requestPending = 'request.pending';
   static const String requestResolved = 'request.resolved';
   static const String capabilitiesChanged = 'capabilities.changed';

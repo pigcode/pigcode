@@ -27,7 +27,7 @@ use pigcode_protocol::methods::{
     CapabilitiesChangedParams, HostStatusResult, McpListParams, McpListResult,
     ProjectChangedParams, RequestPendingParams, RequestResolvedParams, SkillListParams,
     SkillListResult, ThreadChangedParams, ThreadContextUsageParams, ThreadDeltaParams,
-    ThreadEventParams, authorize_method, notifications, shared,
+    ThreadEventParams, ThreadRewoundParams, authorize_method, notifications, shared,
 };
 use pigcode_protocol::relay::RelayApnsEnvironment;
 use pigcode_protocol::rpc::{
@@ -726,6 +726,9 @@ impl MobileRpcDispatcher {
                 thread::handle_thread_unsubscribe(self, peer, id, params).await
             }
             shared::THREAD_EVENTS => thread::handle_thread_events(self, id, params).await,
+            shared::THREAD_REWIND => thread::handle_thread_rewind(self, id, params).await,
+            shared::THREAD_FORK => thread::handle_thread_fork(self, id, params).await,
+            shared::THREAD_COMPACT => thread::handle_thread_compact(self, id, params).await,
             shared::RUN_START => runs::handle_run_start(self, peer, id, params).await,
             shared::RUN_INTERRUPT => runs::handle_run_interrupt(self, id, params).await,
             shared::RUN_STEER => runs::handle_run_steer(self, peer, id, params).await,
@@ -1156,6 +1159,20 @@ impl SubscriptionHubState {
                 if let Some(notif) =
                     encode_notification(notifications::THREAD_CONTEXT_USAGE, &payload)
                 {
+                    self.send_to_thread_subscribers(&thread_id, &notif);
+                }
+            }
+            HostEvent::ThreadRewound {
+                thread_id,
+                before_seq,
+                latest_seq,
+            } => {
+                let payload = ThreadRewoundParams {
+                    thread_id: thread_id.clone(),
+                    before_seq,
+                    latest_seq,
+                };
+                if let Some(notif) = encode_notification(notifications::THREAD_REWOUND, &payload) {
                     self.send_to_thread_subscribers(&thread_id, &notif);
                 }
             }

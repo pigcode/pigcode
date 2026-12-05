@@ -44,6 +44,7 @@ use crate::state::{
     WorkbenchTab, WorkbenchTabKind,
 };
 use crate::ui::icons;
+use crate::ui::settings::instant_interactive;
 use crate::ui::theme::PigcodeTheme;
 
 /// Comfortable editorial reading width for the centered transcript column, ported directly
@@ -821,6 +822,8 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
                 if idx == 0 { 12.0 } else { 32.0 },
                 format_menu_timestamp_ms(opt.created_at_ms),
                 None,
+                None,
+                None,
                 state,
                 t,
             ));
@@ -883,6 +886,8 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
                     &bubble_imgs,
                     if idx == 0 { 12.0 } else { 32.0 },
                     format_menu_timestamp_ms(opt.created_at_ms),
+                    None,
+                    None,
                     None,
                     state,
                     t,
@@ -957,12 +962,25 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
 
     for (idx, turn) in turns.iter().enumerate() {
         let timestamp_label = resolve_turn_user_timestamp(tl, turn);
+        let fork_through_seq = turns[idx + 1..]
+            .iter()
+            .find_map(|next| next.user_seq)
+            .map(|seq| seq.saturating_sub(1));
+        let rewind_baseline_cp = turns[idx..].iter().find_map(|later| {
+            later
+                .checkpoints
+                .iter()
+                .find(|cp| cp.phase == CheckpointPhase::Baseline)
+                .map(|cp| cp.checkpoint_id.0.clone())
+        });
         column = append_projected_turn(
             column,
             thread_scope,
             idx == 0,
             turn,
             timestamp_label,
+            fork_through_seq,
+            rewind_baseline_cp,
             &mut nav_items,
             state,
             t,
@@ -1002,6 +1020,8 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
             &bubble_imgs,
             pt,
             format_menu_timestamp_ms(opt.created_at_ms),
+            None,
+            None,
             None,
             state,
             t,
@@ -1045,12 +1065,25 @@ fn build_sample_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnN
         } else {
             "今天, 10:02".into()
         };
+        let fork_through_seq = turns[idx + 1..]
+            .iter()
+            .find_map(|next| next.user_seq)
+            .map(|seq| seq.saturating_sub(1));
+        let rewind_baseline_cp = turns[idx..].iter().find_map(|later| {
+            later
+                .checkpoints
+                .iter()
+                .find(|cp| cp.phase == CheckpointPhase::Baseline)
+                .map(|cp| cp.checkpoint_id.0.clone())
+        });
         column = append_projected_turn(
             column,
             scope,
             idx == 0,
             turn,
             timestamp_label,
+            fork_through_seq,
+            rewind_baseline_cp,
             &mut nav_items,
             state,
             t,
@@ -1080,6 +1113,8 @@ fn build_sample_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnN
             &bubble_imgs,
             32.0,
             "今天, 10:05".into(),
+            None,
+            None,
             None,
             state,
             t,
@@ -1679,6 +1714,8 @@ fn append_projected_turn(
     is_first_turn: bool,
     turn: &ProjectedTurn,
     timestamp_label: String,
+    fork_through_seq: Option<u64>,
+    rewind_baseline_cp: Option<String>,
     nav_items: &mut Vec<TurnNavItem>,
     state: &DesktopState,
     t: &PigcodeTheme,
@@ -1750,12 +1787,12 @@ fn append_projected_turn(
             assistant_preview,
         });
         let pt = if is_first_turn { 12.0 } else { 32.0 };
-        let baseline_cp = turn
-            .checkpoints
-            .iter()
-            .find(|cp| cp.phase == CheckpointPhase::Baseline)
-            .or_else(|| turn.checkpoints.first())
-            .map(|cp| cp.checkpoint_id.0.clone());
+        let baseline_cp = rewind_baseline_cp.or_else(|| {
+            turn.checkpoints
+                .iter()
+                .find(|cp| cp.phase == CheckpointPhase::Baseline)
+                .map(|cp| cp.checkpoint_id.0.clone())
+        });
         column = column.child(render_user_turn(
             user_key,
             Some(nav_idx),
@@ -1766,6 +1803,8 @@ fn append_projected_turn(
             pt,
             timestamp_label,
             baseline_cp,
+            turn.user_seq,
+            fork_through_seq,
             state,
             t,
         ));
@@ -1813,8 +1852,19 @@ fn append_projected_turn(
         turn_col = turn_col.child(work_section);
     }
 
-    // 3. Notices (always outside `work` so they stay visible when work is collapsed)
-    for notice in &turn.notices {
+    // 3. Pre-answer notices (always outside `work` so they stay visible when work is collapsed).
+    //    Post-answer notices (e.g. `/compact` after the turn ended) render at Step 9 below the answer.
+    let answer_seq = turn.answer.as_ref().and_then(|a| a.seq);
+    let is_post_answer_notice = |n: &pigcode_client::TurnNotice| -> bool {
+        let Some(ans_seq) = answer_seq else {
+            return false;
+        };
+        n.key
+            .strip_prefix("notice-")
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some_and(|n_seq| n_seq > ans_seq)
+    };
+    for notice in turn.notices.iter().filter(|n| !is_post_answer_notice(n)) {
         has_body = true;
         turn_col = turn_col.child(render_notice_banner(
             format!("turn-notice-{}-{}", turn.key, notice.key),
@@ -1889,6 +1939,17 @@ fn append_projected_turn(
             &answer.text,
             !turn.checkpoints.is_empty(),
             state,
+            t,
+        ));
+    }
+
+    // 9. Post-answer notices (e.g. `/compact` triggered after the reply finished)
+    for notice in turn.notices.iter().filter(|n| is_post_answer_notice(n)) {
+        has_body = true;
+        turn_col = turn_col.child(render_notice_banner(
+            format!("turn-notice-{}-{}", turn.key, notice.key),
+            notice.level,
+            &notice.message,
             t,
         ));
     }
@@ -3327,6 +3388,8 @@ fn render_user_turn(
     pt: f32,
     timestamp_label: String,
     checkpoint_id: Option<String>,
+    user_seq: Option<u64>,
+    fork_through_seq: Option<u64>,
     state: &DesktopState,
     t: &PigcodeTheme,
 ) -> El {
@@ -3341,12 +3404,14 @@ fn render_user_turn(
     let body_for_btn = body.to_owned();
     let ts_for_btn = timestamp_label.clone();
     let cp_for_btn = checkpoint_id.clone();
+    let skills_for_btn = skill_refs.to_vec();
     let anchor_for_btn = anchor_key.clone();
 
     let msg_key_for_rclick = key.clone();
     let body_for_rclick = body.to_owned();
     let ts_for_rclick = timestamp_label;
     let cp_for_rclick = checkpoint_id;
+    let skills_for_rclick = skill_refs.to_vec();
     let anchor_for_rclick = anchor_key.clone();
 
     let mut chevron_btn = el()
@@ -3373,6 +3438,9 @@ fn render_user_turn(
                     body: body_for_btn.clone(),
                     timestamp_label: ts_for_btn.clone(),
                     checkpoint_id: cp_for_btn.clone(),
+                    user_seq,
+                    fork_through_seq,
+                    skill_refs: skills_for_btn.clone(),
                 });
             }
         })
@@ -3433,6 +3501,9 @@ fn render_user_turn(
                 body: body_for_rclick.clone(),
                 timestamp_label: ts_for_rclick.clone(),
                 checkpoint_id: cp_for_rclick.clone(),
+                user_seq,
+                fork_through_seq,
+                skill_refs: skills_for_rclick.clone(),
             });
         });
 
@@ -3581,8 +3652,8 @@ fn render_user_turn(
 }
 
 /// Mounts the floating user-message action menu (timestamp header + `复制消息` / `从此消息创建新会话`
-/// / `撤销`) into the app's top overlay `layer` when opened from a user bubble's `v` chevron or
-/// right-click context menu.
+/// / `撤销对话和代码` & `仅撤销对话` or `撤销`) into the app's top overlay `layer` when opened from
+/// a user bubble's `v` chevron or right-click context menu.
 fn mount_user_message_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
     let Some(menu) = state.user_message_menu.as_ref() else {
         return;
@@ -3591,33 +3662,41 @@ fn mount_user_message_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
     let body_copy = menu.body.clone();
     let body_fork = menu.body.clone();
     let body_undo = menu.body.clone();
+    let body_undo_chat = menu.body.clone();
     let cp_undo = menu.checkpoint_id.clone();
+    let has_checkpoint = cp_undo.is_some();
+    let user_seq = menu.user_seq;
+    let fork_through_seq = menu.fork_through_seq;
+    let skills_undo = menu.skill_refs.clone();
+    let skills_undo_chat = menu.skill_refs.clone();
     let copy_feedback_key = format!("copy-{}", menu.anchor_key);
 
     let menu_item =
         |item_key: &'static str, glyph: &'static Icon, label: &'static str, danger: bool| {
             let fg = if danger { t.danger } else { t.text_primary };
             let icon_fg = if danger { t.danger } else { t.cv_subtle };
-            row()
-                .key(item_key)
-                .role("menuitem")
-                .label(label)
-                .w_full()
-                .h(30.0)
-                .px(10.0)
-                .gap(8.0)
-                .center_y()
-                .radius(6.0)
-                .cursor(t.interactive_cursor())
-                .hover(t.hover)
-                .press(t.selected)
-                .child(icon(glyph, 13.5).color(icon_fg))
-                .child(text(label).font(t.ty_cv_sm).color(fg))
+            instant_interactive(
+                row()
+                    .key(item_key)
+                    .role("menuitem")
+                    .label(label)
+                    .w_full()
+                    .h(30.0)
+                    .px(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .cursor(t.interactive_cursor())
+                    .hover(t.hover)
+                    .press(t.selected)
+                    .child(icon(glyph, 13.5).color(icon_fg))
+                    .child(text(label).font(t.ty_cv_sm).color(fg)),
+            )
         };
 
-    let card = col()
+    let mut card = col()
         .key("user-message-menu-popover")
-        .w(196.0)
+        .w(200.0)
         .px(4.0)
         .py(4.0)
         .gap(2.0)
@@ -3647,18 +3726,50 @@ fn mount_user_message_menu(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         .child(
             menu_item("user-menu-fork", &icons::FORK, "从此消息创建新会话", false).on_press_tx(
                 move |s: &mut DesktopState, tx: &mut Tx| {
-                    s.fork_new_thread_from_message(&body_fork, tx);
+                    s.fork_new_thread_from_message(&body_fork, fork_through_seq, tx);
                 },
             ),
         )
-        .child(hairline(t.hairline).w_full().my(2.0))
-        .child(
+        .child(hairline(t.hairline).w_full().my(2.0));
+
+    if has_checkpoint {
+        card = card
+            .child(
+                menu_item("user-menu-undo", &icons::UNDO, "撤销对话和代码", false).on_press_tx(
+                    move |s: &mut DesktopState, tx: &mut Tx| {
+                        s.undo_user_message(
+                            &body_undo,
+                            user_seq,
+                            cp_undo.as_deref(),
+                            &skills_undo,
+                            true,
+                            tx,
+                        );
+                    },
+                ),
+            )
+            .child(
+                menu_item("user-menu-undo-chat-only", &icons::UNDO, "仅撤销对话", false)
+                    .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                        s.undo_user_message(
+                            &body_undo_chat,
+                            user_seq,
+                            None,
+                            &skills_undo_chat,
+                            false,
+                            tx,
+                        );
+                    }),
+            );
+    } else {
+        card = card.child(
             menu_item("user-menu-undo", &icons::UNDO, "撤销", false).on_press_tx(
                 move |s: &mut DesktopState, tx: &mut Tx| {
-                    s.undo_user_message(&body_undo, cp_undo.as_deref(), tx);
+                    s.undo_user_message(&body_undo, user_seq, None, &skills_undo, false, tx);
                 },
             ),
         );
+    }
 
     layer.push(
         scrim::<DesktopState>("user-message-menu-scrim", |s| {

@@ -392,6 +392,21 @@ impl ThreadTimeline {
         }
     }
 
+    /// Truncates the timeline strictly before `before_seq` after a `thread.rewind` event,
+    /// immediately removing rewound user messages, assistant replies, tool traces, and stale plans.
+    pub fn apply_rewound(&mut self, before_seq: u64, latest_seq: u64) {
+        self.events.retain(|ev| ev.seq < before_seq);
+        self.latest_seq = latest_seq;
+        self.active_run = None;
+        self.clear_streaming();
+        self.pending_requests.clear();
+        if self.events.is_empty() {
+            self.context_usage = None;
+            self.has_more = false;
+        }
+        self.rebuild_derived_state();
+    }
+
     /// Updates the live or post-run context window telemetry for this thread.
     pub fn apply_context_usage(&mut self, usage: ThreadContextUsage) {
         self.context_usage = Some(usage);

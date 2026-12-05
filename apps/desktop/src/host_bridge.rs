@@ -39,10 +39,12 @@ use pigcode_protocol::methods::{
     RunAnswerQuestionParams, RunInterruptParams, RunRespondApprovalParams, RunStartParams,
     RunStartResult, RunSteerParams, RunSteerResult, SkillDeleteParams, SkillDeleteResult, SkillImportParams, SkillImportResult,
     SkillListParams, SkillListResult, SkillReadParams, SkillReadResult, SkillToggleParams,
-    SkillToggleResult, SkillUpsertParams, SkillUpsertResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadDraftOptionsParams, ThreadDraftOptionsResult, ThreadEventsParams,
-    ThreadEventsResult, ThreadListParams, ThreadListResult, ThreadSubscribeParams,
-    ThreadSubscribeResult, ThreadUpdateParams, UsageSummaryParams, UsageSummaryResult,
+    SkillToggleResult, SkillUpsertParams, SkillUpsertResult, ThreadCompactParams,
+    ThreadCompactResult, ThreadCreateParams, ThreadCreateResult, ThreadDraftOptionsParams,
+    ThreadDraftOptionsResult, ThreadEventsParams, ThreadEventsResult, ThreadForkParams,
+    ThreadForkResult, ThreadListParams, ThreadListResult, ThreadRewindParams, ThreadRewindResult,
+    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUpdateParams, UsageSummaryParams,
+    UsageSummaryResult,
     WorktreeCreateParams, WorktreeCreateResult, WorktreeListParams, WorktreeListResult,
     desktop_only, shared,
 };
@@ -221,6 +223,24 @@ pub enum BridgeCommand {
         pinned: Option<bool>,
         archived: Option<bool>,
         read_seq: Option<u64>,
+    },
+    ThreadRewind {
+        host_id: HostId,
+        thread_id: ThreadId,
+        before_seq: u64,
+        restore_code: bool,
+        checkpoint_id: Option<CheckpointId>,
+    },
+    ThreadFork {
+        host_id: HostId,
+        thread_id: ThreadId,
+        through_seq: Option<u64>,
+        title: Option<String>,
+    },
+    ThreadCompact {
+        host_id: HostId,
+        thread_id: ThreadId,
+        instructions: Option<String>,
     },
     RunStart {
         local_send_id: u64,
@@ -549,6 +569,18 @@ pub enum BridgeEvent {
     ThreadCreated {
         host_id: HostId,
         result: ThreadCreateResult,
+    },
+    ThreadRewoundResult {
+        thread_id: ThreadId,
+        result: ThreadRewindResult,
+    },
+    ThreadForked {
+        host_id: HostId,
+        thread: ThreadSummary,
+    },
+    ThreadCompacted {
+        thread_id: ThreadId,
+        result: ThreadCompactResult,
     },
     AttachmentsUploaded {
         uploaded: Vec<(AttachmentId, UploadImagePayload)>,
@@ -1880,6 +1912,87 @@ async fn handle_command(ctx: &mut BridgeContext, cmd: BridgeCommand) {
                 Err(err) => ctx
                     .emitter
                     .send(BridgeEvent::Error(format!("恢复检查点失败: {err}"))),
+            }
+        }
+        BridgeCommand::ThreadRewind {
+            host_id,
+            thread_id,
+            before_seq,
+            restore_code,
+            checkpoint_id,
+        } => {
+            let res: Result<ThreadRewindResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                shared::THREAD_REWIND,
+                Some(&ThreadRewindParams {
+                    thread_id: thread_id.clone(),
+                    before_seq,
+                    restore_code,
+                    checkpoint_id,
+                }),
+            )
+            .await;
+            match res {
+                Ok(result) => {
+                    ctx.emitter.send(BridgeEvent::ThreadRewoundResult { thread_id, result });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("撤销消息失败: {err}"))),
+            }
+        }
+        BridgeCommand::ThreadFork {
+            host_id,
+            thread_id,
+            through_seq,
+            title,
+        } => {
+            let res: Result<ThreadForkResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                shared::THREAD_FORK,
+                Some(&ThreadForkParams {
+                    thread_id,
+                    through_seq,
+                    title,
+                }),
+            )
+            .await;
+            match res {
+                Ok(forked) => {
+                    ctx.emitter.send(BridgeEvent::ThreadForked {
+                        host_id,
+                        thread: forked.thread,
+                    });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("创建分支会话失败: {err}"))),
+            }
+        }
+        BridgeCommand::ThreadCompact {
+            host_id,
+            thread_id,
+            instructions,
+        } => {
+            let res: Result<ThreadCompactResult, String> = dispatch_typed(
+                ctx,
+                &host_id,
+                shared::THREAD_COMPACT,
+                Some(&ThreadCompactParams {
+                    thread_id: thread_id.clone(),
+                    instructions,
+                }),
+            )
+            .await;
+            match res {
+                Ok(result) => {
+                    ctx.emitter.send(BridgeEvent::ThreadCompacted { thread_id, result });
+                }
+                Err(err) => ctx
+                    .emitter
+                    .send(BridgeEvent::Error(format!("压缩上下文失败: {err}"))),
             }
         }
         BridgeCommand::AgentRefresh { host_id } => {

@@ -130,6 +130,7 @@ void main() {
           RpcNotifications.threadEvent,
           RpcNotifications.threadDelta,
           RpcNotifications.threadContextUsage,
+          RpcNotifications.threadRewound,
           RpcNotifications.requestPending,
           RpcNotifications.requestResolved,
           RpcNotifications.capabilitiesChanged,
@@ -569,6 +570,69 @@ void main() {
               name: type,
               expected: value,
               fromJson: TerminalExitNotification.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'RunSteerParams':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: RunSteerParams.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'RunSteerResult':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: RunSteerResult.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'ThreadRewindParams':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: ThreadRewindParams.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'ThreadRewindResult':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: ThreadRewindResult.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'ThreadForkParams':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: ThreadForkParams.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'ThreadForkResult':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: ThreadForkResult.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'ThreadCompactParams':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: ThreadCompactParams.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'ThreadCompactResult':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: ThreadCompactResult.fromJson,
+              toJson: (v) => v.toJson(),
+            );
+          case 'ThreadRewoundParams':
+            _expectRoundtrip(
+              name: type,
+              expected: value,
+              fromJson: ThreadRewoundParams.fromJson,
               toJson: (v) => v.toJson(),
             );
           default:
