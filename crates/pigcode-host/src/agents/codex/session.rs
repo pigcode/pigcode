@@ -19,9 +19,9 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use crate::agents::adapter::{
-    AgentError, AgentEvent, AgentLaunchConfig, ApprovalResolution, CreateSessionRequest,
-    ExecutionPolicySnapshot, QuestionResolution, RunEventSink, SendTurnRequest, SteerTurnRequest,
-    TurnOutcome,
+    AgentError, AgentEvent, AgentLaunchConfig, ApprovalResolution, CompactTurnRequest,
+    CreateSessionRequest, ExecutionPolicySnapshot, QuestionResolution, RunEventSink,
+    SendTurnRequest, SteerTurnRequest, TurnOutcome,
 };
 use crate::agents::codex::detect::{build_codex_command, resolve_codex_binary};
 use crate::agents::codex::normalize::{CodexTurnNormalizer, CodexTurnStatus};
@@ -834,36 +834,269 @@ impl CodexSession {
             .ok();
     }
 
-    /// Best-effort native context compaction via `thread/compact/start`.
-    pub async fn compact_thread(&self) -> Result<bool, AgentError> {
-        let (proc, tid) = {
-            let inner = self.state.lock().await;
-            let Some(proc) = inner.process.clone() else {
-                return Ok(false);
-            };
-            let Some(tid) = inner.native_thread_id.clone() else {
-                return Ok(false);
-            };
-            (proc, tid)
-        };
-        match proc
+    /// Executes a real asynchronous Codex native context compaction turn via `thread/compact/start`,
+    /// waking/resuming the `codex app-server` thread if needed, and waiting until `turn/completed`
+    /// settles (exact parity with Orca `compactCodexStructuredSession` + `CodexJournalCompactions`).
+    pub async fn compact_turn(
+        &self,
+        request: CompactTurnRequest,
+        sink: Arc<dyn RunEventSink>,
+    ) -> Result<TurnOutcome, AgentError> {
+        let mut inner = self.state.lock().await;
+
+        let needs_restart = inner.process.is_none()
+            || inner.capabilities_fingerprint != request.capabilities_fingerprint;
+        if needs_restart {
+            if let Some(old) = inner.process.take() {
+                old.terminate(self.terminate_grace).await;
+            }
+            let mcp_config =
+                build_thread_mcp_config(request.mcp_endpoint.as_ref(), &request.compiled_mcp);
+            let proc = CodexProcess::spawn(
+                &self.binary_path,
+                &request.cwd,
+                &self.launch_config,
+                &self.host_session_id,
+                self.process_tree.clone(),
+            )
+            .await?;
+            let resume_id = inner
+                .native_thread_id
+                .clone()
+                .or_else(|| request.native_session_id.clone());
+            match open_codex_thread(
+                &proc,
+                &request.cwd,
+                &request.policy,
+                resume_id.as_deref(),
+                false,
+                mcp_config,
+            )
+            .await
+            {
+                Ok((tid, model)) => {
+                    inner.native_thread_id = Some(tid);
+                    if model.is_some() {
+                        inner.effective_model = model;
+                    }
+                    inner.capabilities_fingerprint = request.capabilities_fingerprint.clone();
+                    inner.process = Some(proc);
+                }
+                Err(err) => {
+                    proc.terminate(self.terminate_grace).await;
+                    return Err(err);
+                }
+            }
+        }
+
+        let process = Arc::clone(inner.process.as_ref().expect("process initialized"));
+        let thread_id = inner
+            .native_thread_id
+            .clone()
+            .or_else(|| request.native_session_id.clone())
+            .ok_or_else(|| AgentError::Internal {
+                message: "Codex 会话缺少 native threadId".to_owned(),
+            })?;
+        let effective_model = request
+            .policy
+            .model_id
+            .clone()
+            .or_else(|| inner.effective_model.clone());
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        process.attach_turn_channel(tx);
+
+        sink.emit(AgentEvent::SessionStarted {
+            native_session_id: thread_id.clone(),
+            model_id: effective_model.clone(),
+        })
+        .await?;
+
+        let start_res = match process
             .call_rpc(
                 "thread/compact/start",
-                serde_json::json!({ "threadId": tid }),
-                Duration::from_secs(30),
+                serde_json::json!({ "threadId": thread_id }),
+                HANDSHAKE_TIMEOUT,
             )
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(v) => v,
             Err(err) => {
-                debug!(
-                    thread_id = %tid,
-                    error = %err,
-                    "codex thread/compact/start failed; falling back to handoff compaction"
-                );
-                Ok(false)
+                process.clear_turn_channel();
+                return Err(err);
             }
+        };
+
+        let mut normalizer = CodexTurnNormalizer::new_compact(
+            thread_id.clone(),
+            effective_model.clone(),
+            request.prior_context_tokens,
+        );
+        if let Some(turn_id) = start_res
+            .get("turn")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+            .or_else(|| start_res.get("turnId").and_then(Value::as_str))
+        {
+            normalizer.set_active_turn_id(turn_id.to_owned());
+            *self
+                .active_turn
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(ActiveCodexTurn {
+                process: Arc::clone(&process),
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.to_owned(),
+            });
         }
+
+        let mut pending_requests: JoinSet<()> = JoinSet::new();
+        let mut interrupt_sent = false;
+        let mut interrupt_deadline: Option<tokio::time::Instant> = None;
+
+        let turn_result: Result<TurnOutcome, AgentError> = loop {
+            if let Some(status) = normalizer.terminal_status() {
+                break match status {
+                    CodexTurnStatus::Completed => {
+                        if !normalizer.saw_compaction()
+                            && let Err(err) = sink
+                                .emit(AgentEvent::Notice {
+                                    key: Some("context-compact-skipped".to_owned()),
+                                    message: "Codex 未产生压缩边界（可能当前上下文较少，无需压缩）"
+                                        .to_owned(),
+                                    level: Some(pigcode_protocol::NoticeLevel::Warning),
+                                })
+                                .await
+                        {
+                            debug!(error = %err, "failed to emit Codex compact skipped notice");
+                        }
+                        Ok(TurnOutcome {
+                            native_session_id: Some(thread_id.clone()),
+                            final_text: None,
+                            stop_reason: Some(if normalizer.saw_compaction() {
+                                "compacted".to_owned()
+                            } else {
+                                "compact_skipped".to_owned()
+                            }),
+                            dispose_after_turn: false,
+                            // Never let the summarization call's raw spend overwrite post-compaction usage.
+                            usage: None,
+                        })
+                    }
+                    CodexTurnStatus::Interrupted => Err(AgentError::Interrupted {
+                        reason: "Codex 上下文压缩已中断".to_owned(),
+                    }),
+                    CodexTurnStatus::Failed(msg) => Err(AgentError::Process {
+                        message: msg.clone(),
+                    }),
+                };
+            }
+
+            let deadline_fut = async {
+                if let Some(dl) = interrupt_deadline {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            tokio::select! {
+                _ = request.cancel.cancelled(), if !interrupt_sent => {
+                    interrupt_sent = true;
+                    interrupt_deadline = Some(tokio::time::Instant::now() + self.interrupt_grace);
+                    if let Some(turn_id) = normalizer.active_turn_id() {
+                        let proc_ref = Arc::clone(&process);
+                        let tid = thread_id.clone();
+                        let turn_owned = turn_id.to_owned();
+                        tokio::spawn(async move {
+                            proc_ref
+                                .call_rpc(
+                                    "turn/interrupt",
+                                    build_turn_interrupt_params(&tid, &turn_owned),
+                                    Duration::from_secs(2),
+                                )
+                                .await
+                                .ok();
+                        });
+                    }
+                }
+                _ = deadline_fut => {
+                    break Err(AgentError::Interrupted {
+                        reason: "Codex 压缩中断超时，已强制终止子进程".to_owned(),
+                    });
+                }
+                Some(_) = pending_requests.join_next(), if !pending_requests.is_empty() => {}
+                maybe_msg = rx.recv() => {
+                    match maybe_msg {
+                        Some(InboundCodexEvent::Notification { method, params }) => {
+                            let events = normalizer.handle_notification(&method, &params);
+                            if let Some(tid) = normalizer.active_turn_id() {
+                                *self.active_turn.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(ActiveCodexTurn {
+                                        process: Arc::clone(&process),
+                                        thread_id: thread_id.clone(),
+                                        turn_id: tid.to_owned(),
+                                    });
+                            }
+                            for ev in events {
+                                if sink.emit(ev).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Some(InboundCodexEvent::ServerRequest { id, method, params }) => {
+                            let proc_ref = Arc::clone(&process);
+                            let active_turn_ref = Arc::clone(&self.active_turn);
+                            let interactions = Arc::clone(&request.interactions);
+                            let cancel = request.cancel.clone();
+                            pending_requests.spawn(async move {
+                                handle_codex_server_request(
+                                    &proc_ref,
+                                    &active_turn_ref,
+                                    &id,
+                                    &method,
+                                    &params,
+                                    interactions,
+                                    cancel,
+                                )
+                                .await;
+                            });
+                        }
+                        Some(InboundCodexEvent::StdoutClosed) | None => {
+                            if request.cancel.is_cancelled() || interrupt_sent {
+                                break Err(AgentError::Interrupted {
+                                    reason: "Codex 上下文压缩已中断".to_owned(),
+                                });
+                            }
+                            break Err(AgentError::Process {
+                                message: process.format_exit_error("codex app-server 在压缩完成前退出"),
+                            });
+                        }
+                    }
+                }
+            }
+        };
+
+        pending_requests.abort_all();
+        process.clear_turn_channel();
+        *self
+            .active_turn
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+
+        let should_drop_process = match &turn_result {
+            Err(AgentError::Interrupted { .. })
+                if interrupt_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) =>
+            {
+                true
+            }
+            Err(AgentError::Process { .. }) => true,
+            _ => false,
+        };
+        if should_drop_process && let Some(dead) = inner.process.take() {
+            dead.terminate(self.terminate_grace).await;
+        }
+
+        turn_result
     }
 
     /// Disposes the underlying `codex app-server` child process and clears tracking.

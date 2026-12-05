@@ -4574,10 +4574,18 @@ fn build_composer_context_indicator(
     }
 
     if open {
+        let active_agent_id = state
+            .active_thread_agent_option()
+            .map(|opt| opt.agent_id)
+            .or_else(|| state.active_thread().map(|th| th.agent_id.clone()));
+        let supports_compact_instructions = active_agent_id
+            .as_deref()
+            .is_some_and(|aid| aid.eq_ignore_ascii_case("claude"));
         mount_composer_context_popover(
             &usage,
             used_pct,
             state.is_active_thread_running(),
+            supports_compact_instructions,
             t,
             layer,
         );
@@ -4590,6 +4598,7 @@ fn mount_composer_context_popover(
     usage: &ThreadContextUsage,
     used_pct: Option<f64>,
     is_running: bool,
+    supports_compact_instructions: bool,
     t: &PigcodeTheme,
     layer: &mut Vec<El>,
 ) {
@@ -4847,6 +4856,19 @@ fn mount_composer_context_popover(
         );
     }
 
+    let compact_help = if supports_compact_instructions {
+        "调用原生 /compact 压缩上下文（也可输入 /compact 附带保留重点）"
+    } else {
+        "调用 Agent 原生上下文压缩以释放窗口空间（不支持附带保留重点）"
+    };
+    let compact_hint = if is_running {
+        "运行中暂不可压缩"
+    } else if supports_compact_instructions {
+        "命令 /compact [重点]"
+    } else {
+        "命令 /compact"
+    };
+
     let compact_btn = if is_running {
         row()
             .key("composer-context-compact-btn")
@@ -4868,7 +4890,7 @@ fn mount_composer_context_popover(
                 .key("composer-context-compact-btn")
                 .role("button")
                 .label("压缩上下文")
-                .help("压缩当前会话历史以释放上下文窗口（也可输入 /compact 附带保留重点）")
+                .help(compact_help)
                 .h(26.0)
                 .px(10.0)
                 .gap(5.0)
@@ -4891,17 +4913,13 @@ fn mount_composer_context_popover(
             .center_y()
             .gap(8.0)
             .child(
-                text(if is_running {
-                    "运行中暂不可压缩"
-                } else {
-                    "命令 /compact"
-                })
-                .font(t.ty_small)
-                .color(t.text_muted)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
+                text(compact_hint)
+                    .font(t.ty_small)
+                    .color(t.text_muted)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
             )
             .child(compact_btn),
     );

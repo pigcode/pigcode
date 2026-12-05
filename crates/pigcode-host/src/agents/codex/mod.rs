@@ -15,9 +15,10 @@ use pigcode_protocol::{AgentModelOption, PermissionMode, RunId};
 use uuid::Uuid;
 
 use crate::agents::adapter::{
-    ALL_PERMISSION_MODES, AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError,
-    AgentFeatures, AgentLaunchConfig, AgentSlashCommand, BoxFuture, CompactSessionRequest,
-    CreateSessionRequest, RunEventSink, SendTurnRequest, SteerTurnRequest, TurnOutcome,
+    ALL_PERMISSION_MODES, AdapterSessionHandle, AgentAdapter, AgentCompactionSupport,
+    AgentDetection, AgentError, AgentFeatures, AgentLaunchConfig, AgentSlashCommand, BoxFuture,
+    CompactTurnRequest, CreateSessionRequest, RunEventSink, SendTurnRequest, SteerTurnRequest,
+    TurnOutcome,
 };
 use crate::agents::process_tree::{DEFAULT_TERMINATE_GRACE, ProcessTreeRegistry};
 
@@ -278,10 +279,18 @@ impl AgentAdapter for CodexAdapter {
         })
     }
 
-    fn compact_session<'a>(
+    fn compaction_support(&self, _config: &AgentLaunchConfig) -> AgentCompactionSupport {
+        AgentCompactionSupport {
+            supported: true,
+            supports_instructions: false,
+        }
+    }
+
+    fn compact_turn<'a>(
         &'a self,
-        request: CompactSessionRequest,
-    ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        request: CompactTurnRequest,
+        sink: Arc<dyn RunEventSink>,
+    ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
         Box::pin(async move {
             let session = {
                 let guard = self
@@ -289,7 +298,7 @@ impl AgentAdapter for CodexAdapter {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard
-                    .get(&request.host_session_id)
+                    .get(&request.session_id)
                     .cloned()
                     .or_else(|| {
                         guard
@@ -299,9 +308,12 @@ impl AgentAdapter for CodexAdapter {
                     })
             };
             let Some(session) = session else {
-                return Ok(false);
+                return Err(AgentError::SessionNotFound {
+                    native_session_id: request.native_session_id,
+                    message: format!("unknown codex session `{}`", request.session_id),
+                });
             };
-            session.compact_thread().await
+            session.compact_turn(request, sink).await
         })
     }
 

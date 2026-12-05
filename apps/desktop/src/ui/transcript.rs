@@ -832,7 +832,7 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
             el().key("pending-thread-status")
                 .w_full()
                 .pt(20.0)
-                .child(render_active_turn_status(TurnStatus::Running, None, t)),
+                .child(render_active_turn_status(TurnStatus::Running, None, false, t)),
         );
         return (
             column.child(
@@ -898,7 +898,7 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
                     el().key("pending-thread-status")
                         .w_full()
                         .pt(20.0)
-                        .child(render_active_turn_status(TurnStatus::Running, None, t)),
+                        .child(render_active_turn_status(TurnStatus::Running, None, false, t)),
                 );
             }
             return (
@@ -1031,9 +1031,14 @@ fn build_live_column(state: &DesktopState, t: &PigcodeTheme) -> (El, Vec<TurnNav
     // Fallback running line if the host reported an active run before any turn event arrived.
     let any_turn_active = turns.iter().any(|turn| !turn.status.is_ended());
     if state.is_active_thread_running() && !any_turn_active {
+        let active_is_compaction = tl
+            .active_run
+            .as_ref()
+            .is_some_and(|r| r.id.0.starts_with("run_compact_"));
         column = column.child(el().w_full().pt(20.0).child(render_active_turn_status(
             TurnStatus::Running,
             None,
+            active_is_compaction,
             t,
         )));
     }
@@ -1912,7 +1917,12 @@ fn append_projected_turn(
     if matches!(turn.status, TurnStatus::Queued | TurnStatus::Running) && !has_streaming_answer {
         has_body = true;
         let elapsed = active_turn_elapsed_secs(turn.started_at.as_deref());
-        turn_col = turn_col.child(render_active_turn_status(turn.status, elapsed, t));
+        turn_col = turn_col.child(render_active_turn_status(
+            turn.status,
+            elapsed,
+            turn.is_compaction(),
+            t,
+        ));
     }
 
     // 7. Accurate per-turn `FileSummary` card (`改了 N 个文件 +a -d`, matches `file-summary.tsx`):
@@ -2098,11 +2108,14 @@ fn render_dot_matrix(t: &PigcodeTheme) -> El {
 fn render_active_turn_status(
     status: TurnStatus,
     elapsed_secs: Option<u64>,
+    is_compaction: bool,
     t: &PigcodeTheme,
 ) -> El {
-    let label = match status {
-        TurnStatus::Queued => "排队中",
-        _ => "工作中",
+    let label = match (status, is_compaction) {
+        (TurnStatus::Queued, true) => "排队压缩上下文",
+        (_, true) => "正在压缩上下文",
+        (TurnStatus::Queued, false) => "排队中",
+        (_, false) => "工作中",
     };
     let mut line = row()
         .key("live-running-indicator")

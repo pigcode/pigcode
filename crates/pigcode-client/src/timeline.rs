@@ -215,6 +215,17 @@ impl ProjectedTurn {
             || !self.user_skill_refs.is_empty()
     }
 
+    /// Returns `true` when this turn represents a native asynchronous `/compact` run
+    /// (`run_compact_<uuid>`) rather than a regular user prompt turn.
+    #[must_use]
+    pub fn is_compaction(&self) -> bool {
+        !self.has_user_message()
+            && self
+                .run_id
+                .as_ref()
+                .is_some_and(|rid| rid.0.starts_with("run_compact_"))
+    }
+
     /// Returns `true` when Layer 1 (`work`) must stay expanded and non-toggleable.
     ///
     /// Matches `pigcode-electron`'s `turn-view.tsx`: active, failed, interrupted, or answerless

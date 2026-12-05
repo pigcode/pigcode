@@ -36,14 +36,16 @@ use crate::agents::acp::permissions::{
     handle_permission_request,
 };
 use crate::agents::acp::turn::{
-    AcpAvailableModel, AcpConfigOption, AcpModeDescriptor, TurnNormalizer, extract_metadata_update,
-    extract_models_from_config_options, extract_models_from_session_result,
-    find_model_config_option, find_thought_level_config_option, parse_antigravity_level_model_id,
-    parse_available_models, parse_available_modes, parse_config_options,
+    AcpAvailableModel, AcpCompactionOutcome, AcpConfigOption, AcpModeDescriptor, TurnNormalizer,
+    extract_metadata_update, extract_models_from_config_options,
+    extract_models_from_session_result, find_model_config_option, find_thought_level_config_option,
+    parse_antigravity_level_model_id, parse_available_models, parse_available_modes,
+    parse_config_options,
 };
 use crate::agents::adapter::{
-    AgentError, AgentEvent, AgentInteractionHandler, AgentSlashCommand, DEFAULT_IMAGE_ONLY_PROMPT,
-    ExecutionPolicySnapshot, RunEventSink, SendTurnRequest, TurnImageAttachment, TurnOutcome,
+    AgentError, AgentEvent, AgentInteractionHandler, AgentSlashCommand, CompactTurnRequest,
+    DEFAULT_IMAGE_ONLY_PROMPT, ExecutionPolicySnapshot, RunEventSink, SendTurnRequest,
+    TurnImageAttachment, TurnOutcome, format_compact_command_text,
     format_prompt_with_attachment_fallback,
 };
 use crate::agents::mcp_bridge::McpBridgeEndpoint;
@@ -626,6 +628,7 @@ pub struct AcpSession {
     pub continuation_key: String,
     pub cwd: PathBuf,
     pub live_only: bool,
+    pub compaction_usage_is_stale: bool,
     pub init_info: AcpInitializeInfo,
     pub mcp_endpoint: Option<McpBridgeEndpoint>,
     pub capabilities_fingerprint: String,
@@ -1005,12 +1008,24 @@ impl AcpSession {
             init_info.agent_version.clone(),
         );
 
+        let compaction_usage_is_stale = is_antigravity_acp_initialize(&init_raw)
+            || params
+                .launch
+                .preset_id
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().contains("antigravity"))
+            || std::path::Path::new(&params.launch.program)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "agy" | "antigravity"));
+
         let session = Self {
             session_id,
             native_session_id,
             continuation_key: params.continuation_key,
             cwd: params.cwd,
             live_only,
+            compaction_usage_is_stale,
             init_info,
             mcp_endpoint: params.mcp_endpoint,
             capabilities_fingerprint: params.capabilities_fingerprint,
@@ -1676,6 +1691,229 @@ impl AcpSession {
                         native_session_id = %self.native_session_id,
                         timeout_ms = self.timeouts.cancel.as_millis(),
                         "ACP session/cancel grace window elapsed; escalating to process-tree kill"
+                    );
+                    abort_tasks(&mut perm_tasks);
+                    self.connection.force_terminate().await;
+                    return Err(AgentError::Interrupted {
+                        reason: format!(
+                            "ACP session/cancel timed out after {}ms; terminated process tree",
+                            self.timeouts.cancel.as_millis()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Executes an asynchronous native `/compact` command turn over ACP `session/prompt`
+    /// (exact parity with Orca `runAcpCompactTurn` / `acpCompactionEnd` for OpenCode & Antigravity).
+    pub async fn compact_turn(
+        &self,
+        request: CompactTurnRequest,
+        supports_instructions: bool,
+        sink: Arc<dyn RunEventSink>,
+    ) -> Result<TurnOutcome, AgentError> {
+        let _turn_guard = self.turn_lock.lock().await;
+
+        if request.cancel.is_cancelled() {
+            return Err(AgentError::Interrupted {
+                reason: "run interrupted".to_owned(),
+            });
+        }
+        if !self.is_alive() {
+            return Err(AgentError::SessionNotFound {
+                native_session_id: Some(self.native_session_id.clone()),
+                message: "ACP session subprocess is no longer alive".to_owned(),
+            });
+        }
+
+        self.apply_policy(&request.policy, None).await?;
+
+        sink.emit(AgentEvent::SessionStarted {
+            native_session_id: self.native_session_id.clone(),
+            model_id: request.policy.model_id.clone(),
+        })
+        .await?;
+
+        let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<InboundEvent>();
+        let (ext_cancel_tx, mut ext_cancel_rx) = watch::channel(false);
+        let cancel_sent = Arc::new(AtomicBool::new(false));
+
+        let _route_guard = ActiveTurnGuard::attach(
+            Arc::clone(&self.router),
+            ActiveTurnRoute {
+                inbound_tx,
+                ext_cancel_tx: ext_cancel_tx.clone(),
+                cancel_sent: Arc::clone(&cancel_sent),
+            },
+        );
+
+        let mut turn_meta = self.router.snapshot_meta();
+        turn_meta.thread_id = Some(request.thread_id.clone());
+        turn_meta.run_id = Some(request.run_id.clone());
+        let turn_ext_ctx = AcpExtensionContext::new(turn_meta)
+            .with_event_sink(Arc::clone(&sink))
+            .with_interactions(Arc::clone(&request.interactions));
+
+        let mut normalizer = TurnNormalizer::new_compact(self.compaction_usage_is_stale);
+        let mut perm_tasks: Vec<JoinHandle<()>> = Vec::new();
+        let mut cancel_started = false;
+        let mut cancel_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
+
+        let compact_prompt = if supports_instructions {
+            format_compact_command_text(request.instructions.as_deref())
+        } else {
+            "/compact".to_owned()
+        };
+
+        let mut prompt_fut = Box::pin(self.call_prompt_with_auth_retry(&compact_prompt, &[]));
+
+        loop {
+            tokio::select! {
+                biased;
+
+                prompt_res = &mut prompt_fut => {
+                    while let Ok(evt) = inbound_rx.try_recv() {
+                        if let InboundEvent::Notification(notif) = evt {
+                            dispatch_turn_notification(
+                                &notif,
+                                &mut normalizer,
+                                &sink,
+                                &self.router,
+                                &self.extension_registry,
+                                &turn_ext_ctx,
+                            )
+                            .await;
+                        }
+                    }
+                    abort_tasks(&mut perm_tasks);
+
+                    match prompt_res {
+                        Ok(result_val) => {
+                            let stop_reason = result_val
+                                .get("stopReason")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                            if cancel_started
+                                || request.cancel.is_cancelled()
+                                || stop_reason.as_deref() == Some("cancelled")
+                            {
+                                return Err(AgentError::Interrupted {
+                                    reason: "上下文压缩已中断".to_owned(),
+                                });
+                            }
+                            match normalizer.finish_compaction(stop_reason.as_deref()) {
+                                AcpCompactionOutcome::Cancelled => {
+                                    return Err(AgentError::Interrupted {
+                                        reason: "上下文压缩已中断".to_owned(),
+                                    });
+                                }
+                                AcpCompactionOutcome::Failed(err) => {
+                                    return Err(AgentError::Process { message: err });
+                                }
+                                AcpCompactionOutcome::Skipped(detail) => {
+                                    sink.emit(AgentEvent::Notice {
+                                        key: Some("context-compact-skipped".to_owned()),
+                                        message: detail,
+                                        level: Some(NoticeLevel::Warning),
+                                    })
+                                    .await?;
+                                    return Ok(TurnOutcome {
+                                        native_session_id: Some(self.native_session_id.clone()),
+                                        final_text: None,
+                                        stop_reason: Some("compact_skipped".to_owned()),
+                                        dispose_after_turn: false,
+                                        usage: None,
+                                    });
+                                }
+                                AcpCompactionOutcome::Compacted {
+                                    pre_tokens,
+                                    post_tokens,
+                                    usage_fresh,
+                                } => {
+                                    sink.emit(AgentEvent::ContextCompacted {
+                                        pre_tokens,
+                                        post_tokens,
+                                        summary: None,
+                                        usage_fresh,
+                                    })
+                                    .await?;
+                                    return Ok(TurnOutcome {
+                                        native_session_id: Some(self.native_session_id.clone()),
+                                        final_text: None,
+                                        stop_reason: Some("compacted".to_owned()),
+                                        dispose_after_turn: false,
+                                        usage: None,
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if cancel_started || request.cancel.is_cancelled() {
+                                return Err(AgentError::Interrupted {
+                                    reason: "上下文压缩已中断".to_owned(),
+                                });
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+
+                maybe_evt = inbound_rx.recv() => {
+                    if let Some(evt) = maybe_evt {
+                        match evt {
+                            InboundEvent::Notification(notif) => {
+                                dispatch_turn_notification(
+                                    &notif,
+                                    &mut normalizer,
+                                    &sink,
+                                    &self.router,
+                                    &self.extension_registry,
+                                    &turn_ext_ctx,
+                                )
+                                .await;
+                            }
+                            InboundEvent::Request(req) => {
+                                perm_tasks.retain(|h| !h.is_finished());
+                                let task = spawn_turn_request_task(
+                                    self.connection.clone(),
+                                    req,
+                                    request.policy.clone(),
+                                    Arc::clone(&self.grants),
+                                    Arc::clone(&request.interactions),
+                                    Arc::clone(&self.extension_registry),
+                                    turn_ext_ctx.clone(),
+                                    ext_cancel_tx.subscribe(),
+                                );
+                                perm_tasks.push(task);
+                            }
+                        }
+                    }
+                }
+
+                () = request.cancel.cancelled(), if !cancel_started => {
+                    cancel_started = true;
+                    let _ = ext_cancel_tx.send_replace(true);
+                    self.send_cancel_once(&cancel_sent).await;
+                    cancel_deadline = Some(Box::pin(tokio::time::sleep(self.timeouts.cancel)));
+                }
+
+                () = wait_ext_cancel(&mut ext_cancel_rx), if !cancel_started => {
+                    cancel_started = true;
+                    self.send_cancel_once(&cancel_sent).await;
+                    cancel_deadline = Some(Box::pin(tokio::time::sleep(self.timeouts.cancel)));
+                }
+
+                () = async {
+                    if let Some(ref mut sleep) = cancel_deadline {
+                        sleep.as_mut().await;
+                    }
+                }, if cancel_deadline.is_some() => {
+                    warn!(
+                        session_id = %self.session_id,
+                        native_session_id = %self.native_session_id,
+                        timeout_ms = self.timeouts.cancel.as_millis(),
+                        "ACP compact session/cancel grace window elapsed; escalating to process-tree kill"
                     );
                     abort_tasks(&mut perm_tasks);
                     self.connection.force_terminate().await;

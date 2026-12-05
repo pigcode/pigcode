@@ -4570,6 +4570,43 @@ mod tests {
             })
         }
 
+        fn compaction_support(
+            &self,
+            _config: &pigcode_host::agents::AgentLaunchConfig,
+        ) -> pigcode_host::agents::AgentCompactionSupport {
+            pigcode_host::agents::AgentCompactionSupport {
+                supported: true,
+                supports_instructions: true,
+            }
+        }
+
+        fn compact_turn<'a>(
+            &'a self,
+            request: pigcode_host::agents::CompactTurnRequest,
+            sink: Arc<dyn pigcode_host::agents::RunEventSink>,
+        ) -> pigcode_host::agents::BoxFuture<
+            'a,
+            Result<pigcode_host::agents::TurnOutcome, pigcode_host::agents::AgentError>,
+        > {
+            Box::pin(async move {
+                use pigcode_host::agents::AgentEvent;
+                sink.emit(AgentEvent::ContextCompacted {
+                    pre_tokens: Some(36_000),
+                    post_tokens: Some(8_400),
+                    summary: request.instructions.map(|f| format!("已按「{f}」压缩上下文")),
+                    usage_fresh: true,
+                })
+                .await?;
+                Ok(pigcode_host::agents::TurnOutcome {
+                    native_session_id: request.native_session_id,
+                    final_text: None,
+                    stop_reason: Some("compacted".into()),
+                    dispose_after_turn: false,
+                    usage: None,
+                })
+            })
+        }
+
         fn interrupt<'a>(
             &'a self,
             _session_id: &'a str,
@@ -16154,28 +16191,72 @@ new file mode 100644
             forked_summary.title
         );
 
-        // Execute `/compact 仅保留架构结论` -> appends `context-compacted` notice to live timeline!
+        // Run one turn on the forked thread so it has an active native session, then execute
+        // `/compact 仅保留架构结论` -> runs native async compaction turn & updates context ring!
+        rt.update(|s, tx| {
+            s.composer.edit.replace_text("分支首轮：继续验证");
+            s.composer.edit.set_caret(s.composer.edit.text.len());
+            s.submit_composer_tx(tx);
+        });
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                s.active_timeline()
+                    .and_then(|tl| tl.first_pending_request())
+                    .is_some()
+                    || (!s.is_active_thread_running()
+                        && s.active_timeline().is_some_and(|tl| {
+                            let turns = tl.projected_turns();
+                            turns.len() == 2 && turns[1].status.is_ended()
+                        }))
+            }),
+            "forked thread turn must reach approval or complete"
+        );
+        if rt
+            .state
+            .active_timeline()
+            .and_then(|tl| tl.first_pending_request())
+            .is_some()
+        {
+            rt.update(|s, _| {
+                s.respond_pending_approval(pigcode_protocol::ApprovalDecision::AllowOnce)
+            });
+        }
+        assert!(
+            poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
+                !s.is_active_thread_running()
+                    && s.active_timeline().is_some_and(|tl| {
+                        let turns = tl.projected_turns();
+                        turns.len() == 2 && turns[1].status.is_ended()
+                    })
+            }),
+            "forked thread turn must complete"
+        );
+
         rt.update(|s, tx| {
             let res = s.try_execute_slash_command("/compact 仅保留架构结论", tx);
             assert_eq!(res, Some(None));
         });
         assert!(
             poll_until(&mut rt, std::time::Duration::from_secs(10), |s| {
-                s.active_timeline().is_some_and(|tl| {
-                    tl.projected_turns().iter().any(|t| {
-                        t.notices.iter().any(|n| {
-                            n.message.contains("压缩上下文") && n.message.contains("仅保留架构结论")
+                !s.is_active_thread_running()
+                    && s.active_timeline().is_some_and(|tl| {
+                        tl.projected_turns().iter().any(|t| {
+                            t.is_compaction()
+                                && t.notices.iter().any(|n| {
+                                    n.message.contains("已压缩上下文")
+                                        && n.message.contains("36.0K → 8.4K tokens")
+                                })
                         })
                     })
-                })
             }),
-            "/compact must append context-compacted notice with focus text to active timeline"
+            "/compact must run async native compaction and append context-compacted notice"
         );
-        assert!(
+        assert_eq!(
             rt.state
                 .active_thread_context_usage()
-                .is_some_and(|u| u.context_used_tokens > 0),
-            "/compact must publish updated live context usage to composer ring"
+                .map(|u| u.context_used_tokens),
+            Some(8_400),
+            "/compact must publish post-compaction token usage to composer ring"
         );
 
         if let Some(mut b) = rt.state.host_bridge.take() {

@@ -4125,7 +4125,6 @@ impl DesktopState {
             thread_id: th.id,
             instructions,
         });
-        self.show_toast("正在压缩上下文…");
     }
 
     /// Restores the workspace to `checkpoint_id` via `checkpoint.restore`.

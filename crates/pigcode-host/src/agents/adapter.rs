@@ -497,13 +497,75 @@ pub fn format_prompt_with_attachment_fallback(
     }
 }
 
-/// Parameters passed to [`AgentAdapter::compact_session`] to trigger a native context compaction
-/// on an already-open Agent session (e.g. `codex app-server`'s `thread/compact/start`).
-#[derive(Debug, Clone)]
-pub struct CompactSessionRequest {
+/// Native `/compact` capability declaration for an [`AgentAdapter`] (aligned with Orca's
+/// `AgentSessionCapabilities.compact` & `compactInstructions`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentCompactionSupport {
+    /// Whether the Agent supports invoking native context compaction (`compact_turn`).
+    pub supported: bool,
+    /// Whether `/compact <instructions>` passes custom focus text into the native compaction call.
+    /// Explicitly `false` for Codex (`thread/compact/start` takes no text), OpenCode, and
+    /// Antigravity (`agy` executes text after `/compact` as a separate turn).
+    pub supports_instructions: bool,
+}
+
+/// Formats a text-driven native `/compact` prompt (exact match to Orca `agentSessionCompactCommandText`).
+#[must_use]
+pub fn format_compact_command_text(instructions: Option<&str>) -> String {
+    match instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(focus) => format!("/compact {focus}"),
+        None => "/compact".to_owned(),
+    }
+}
+
+/// Parameters passed to [`AgentAdapter::compact_turn`] to execute an asynchronous native context
+/// compaction turn on an active (or resumed) Agent session.
+pub struct CompactTurnRequest {
+    /// Adapter session handle ID returned by [`AgentAdapter::create_session`].
+    pub session_id: String,
+    /// Host `agent_sessions.id` record identifier.
     pub host_session_id: String,
+    /// Native CLI/protocol session ID to compact.
+    pub native_session_id: Option<String>,
     pub thread_id: ThreadId,
-    pub native_session_id: String,
+    pub run_id: RunId,
+    pub cwd: PathBuf,
+    /// Optional user focus instructions (only populated when `compaction_support().supports_instructions`).
+    pub instructions: Option<String>,
+    /// Last known pre-compaction context occupancy (tokens) for providers such as Codex that
+    /// report post-compaction usage without repeating the pre-compaction baseline after resume.
+    pub prior_context_tokens: Option<u64>,
+    /// Locked execution policy snapshot for this run.
+    pub policy: ExecutionPolicySnapshot,
+    /// Optional local Streamable HTTP MCP bridge endpoint.
+    pub mcp_endpoint: Option<McpBridgeEndpoint>,
+    /// Compiled effective MCP servers.
+    pub compiled_mcp: Vec<CompiledMcpServer>,
+    /// Optional ephemeral Claude Code `--settings` JSON payload.
+    pub claude_settings_json: Option<Value>,
+    /// Deterministic SHA-256 fingerprint across compiled capabilities for live process hot-restart.
+    pub capabilities_fingerprint: String,
+    /// Cooperative cancellation token triggered on user interrupt or host shutdown.
+    pub cancel: CancelSignal,
+    /// Interactive approval and question callback bridge.
+    pub interactions: Arc<dyn AgentInteractionHandler>,
+}
+
+impl fmt::Debug for CompactTurnRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompactTurnRequest")
+            .field("session_id", &self.session_id)
+            .field("host_session_id", &self.host_session_id)
+            .field("native_session_id", &self.native_session_id)
+            .field("thread_id", &self.thread_id)
+            .field("run_id", &self.run_id)
+            .field("cwd", &self.cwd)
+            .field("has_instructions", &self.instructions.is_some())
+            .field("prior_context_tokens", &self.prior_context_tokens)
+            .field("policy", &self.policy)
+            .field("cancelled", &self.cancel.is_cancelled())
+            .finish()
+    }
 }
 
 /// Parameters passed to [`AgentAdapter::steer_turn`] to inject a mid-turn follow-up message
@@ -647,6 +709,17 @@ pub enum AgentEvent {
     /// (e.g. Claude `assistant.message.usage` or ACP `usage_update`), forwarded via
     /// `HostEvent::ThreadContextUsageUpdated`.
     ContextUsageUpdated(TurnUsageStats),
+    /// Native context compaction boundary observed (either manual `/compact` or passive
+    /// auto-compaction by the underlying Agent).
+    ContextCompacted {
+        pre_tokens: Option<u64>,
+        post_tokens: Option<u64>,
+        summary: Option<String>,
+        /// Whether the provider already emitted a fresh post-compaction `ContextUsageUpdated`
+        /// during this compaction; when `false` and `post_tokens` is `None`, the host clears stale
+        /// pre-compaction context occupancy so the ring does not stay stuck at a stale value.
+        usage_fresh: bool,
+    },
     /// Non-visible liveness pulse resetting the run stall timer.
     Activity,
 }
@@ -881,14 +954,23 @@ pub trait AgentAdapter: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
-    /// Attempts to trigger native context compaction on an existing adapter session (such as
-    /// `codex app-server`'s `thread/compact/start`). Returns `Ok(true)` when native compaction
-    /// succeeded, or `Ok(false)` to fall back to Host-managed deterministic handoff compaction.
-    fn compact_session<'a>(
+    /// Declares native `/compact` capability for this adapter and launch config.
+    fn compaction_support(&self, _config: &AgentLaunchConfig) -> AgentCompactionSupport {
+        AgentCompactionSupport::default()
+    }
+
+    /// Executes an asynchronous native context compaction turn on an active/resumed session
+    /// (e.g. Claude `/compact`, Codex `thread/compact/start`, OpenCode/Antigravity ACP `/compact`).
+    fn compact_turn<'a>(
         &'a self,
-        _request: CompactSessionRequest,
-    ) -> BoxFuture<'a, Result<bool, AgentError>> {
-        Box::pin(async { Ok(false) })
+        _request: CompactTurnRequest,
+        _sink: Arc<dyn RunEventSink>,
+    ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
+        Box::pin(async {
+            Err(AgentError::InvalidConfig {
+                message: "当前 Agent 暂不支持原生上下文压缩".to_owned(),
+            })
+        })
     }
 
     /// Releases live resources associated with an adapter session.

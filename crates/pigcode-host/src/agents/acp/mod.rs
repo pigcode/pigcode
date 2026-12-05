@@ -32,9 +32,9 @@ use pigcode_protocol::{AgentModelOption, RunId};
 use tokio::time::Instant;
 
 use crate::agents::adapter::{
-    AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError, AgentFeatures,
-    AgentLaunchConfig, AgentSlashCommand, BoxFuture, CreateSessionRequest, RunEventSink,
-    SendTurnRequest, TurnOutcome,
+    AdapterSessionHandle, AgentAdapter, AgentCompactionSupport, AgentDetection, AgentError,
+    AgentFeatures, AgentLaunchConfig, AgentSlashCommand, BoxFuture, CompactTurnRequest,
+    CreateSessionRequest, RunEventSink, SendTurnRequest, TurnOutcome,
 };
 
 pub use catalog::{
@@ -522,6 +522,50 @@ impl AgentAdapter for AcpAdapter {
         })
     }
 
+    fn compaction_support(&self, config: &AgentLaunchConfig) -> AgentCompactionSupport {
+        if let Ok(launch) = resolve_acp_launch(config) {
+            let support = resolve_acp_compaction_support(&launch);
+            if support.supported {
+                return support;
+            }
+        }
+        let key = self.continuation_key(config);
+        let advertised = self.metadata_cache.commands(&key).iter().any(|cmd| {
+            let name = cmd.name.trim().trim_start_matches('/');
+            name.eq_ignore_ascii_case("compact")
+        });
+        AgentCompactionSupport {
+            supported: advertised,
+            supports_instructions: false,
+        }
+    }
+
+    fn compact_turn<'a>(
+        &'a self,
+        request: CompactTurnRequest,
+        sink: Arc<dyn RunEventSink>,
+    ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
+        Box::pin(async move {
+            let session_id = request.session_id.clone();
+            let Some(session) = self.get_session(&session_id) else {
+                return Err(AgentError::SessionNotFound {
+                    native_session_id: request.native_session_id,
+                    message: format!("ACP session `{session_id}` not found in live session pool"),
+                });
+            };
+            let supports_instructions = !session.compaction_usage_is_stale
+                && request.instructions.is_some();
+            let outcome = session
+                .compact_turn(request, supports_instructions, sink)
+                .await;
+            if !session.is_alive() {
+                let _ = self.remove_session(&session_id);
+                session.force_terminate().await;
+            }
+            outcome
+        })
+    }
+
     fn interrupt<'a>(
         &'a self,
         session_id: &'a str,
@@ -553,5 +597,125 @@ impl AgentAdapter for AcpAdapter {
                     ..
                 }
         )
+    }
+}
+
+/// Resolves native `/compact` capability for a known ACP preset or binary stem, aligned with
+/// Orca's `ACP_LAUNCH_SPECS` (OpenCode & Antigravity support `/compact` without trailing
+/// instructions; `agy` executes text after `/compact` as another prompt turn).
+#[must_use]
+pub fn resolve_acp_compaction_support(launch: &ResolvedAcpLaunch) -> AgentCompactionSupport {
+    let preset = launch
+        .preset_id
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let stem = std::path::Path::new(&launch.program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    let matches_any = |names: &[&str]| {
+        names
+            .iter()
+            .any(|n| preset == *n || preset.starts_with(&format!("{n}-")) || stem == *n)
+    };
+
+    if matches_any(&[
+        "opencode",
+        "opencode2",
+        "antigravity",
+        "agy",
+        "grok",
+        "kilo",
+        "mimo",
+    ]) {
+        return AgentCompactionSupport {
+            supported: true,
+            supports_instructions: false,
+        };
+    }
+
+    if matches_any(&[
+        "kimi",
+        "copilot",
+        "qwen",
+        "qwen-code",
+        "omp",
+        "hermes",
+        "codebuddy",
+    ]) {
+        return AgentCompactionSupport {
+            supported: true,
+            supports_instructions: true,
+        };
+    }
+
+    AgentCompactionSupport::default()
+}
+
+#[cfg(test)]
+mod compaction_support_tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn make_launch(preset_id: Option<&str>, program: &str) -> ResolvedAcpLaunch {
+        ResolvedAcpLaunch {
+            preset_id: preset_id.map(ToOwned::to_owned),
+            display_name: "Test".to_owned(),
+            program: PathBuf::from(program),
+            args: vec!["acp".to_owned()],
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            effective_path: None,
+            auth_method_id: None,
+            live_only_override: None,
+            mcp_stdio_fallback: None,
+            extra_mcp_servers: Vec::new(),
+            static_models: Vec::new(),
+            static_commands: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_acp_compaction_support_aligns_with_orca_capability_matrix() {
+        assert_eq!(
+            resolve_acp_compaction_support(&make_launch(Some("opencode-acp"), "opencode")),
+            AgentCompactionSupport {
+                supported: true,
+                supports_instructions: false,
+            }
+        );
+        assert_eq!(
+            resolve_acp_compaction_support(&make_launch(Some("antigravity-acp"), "agy")),
+            AgentCompactionSupport {
+                supported: true,
+                supports_instructions: false,
+            }
+        );
+        assert_eq!(
+            resolve_acp_compaction_support(&make_launch(None, "/usr/local/bin/agy")),
+            AgentCompactionSupport {
+                supported: true,
+                supports_instructions: false,
+            }
+        );
+        assert_eq!(
+            resolve_acp_compaction_support(&make_launch(Some("kimi-acp"), "kimi")),
+            AgentCompactionSupport {
+                supported: true,
+                supports_instructions: true,
+            }
+        );
+        assert_eq!(
+            resolve_acp_compaction_support(&make_launch(Some("custom-agent"), "custom-acp")),
+            AgentCompactionSupport {
+                supported: false,
+                supports_instructions: false,
+            }
+        );
     }
 }

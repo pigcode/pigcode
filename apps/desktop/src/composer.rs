@@ -146,7 +146,7 @@ const COMMAND_CANDIDATES: &[StaticCandidate] = &[
         id: "cmd:compact",
         label: "/compact",
         insert_text: "/compact ",
-        description: "压缩当前会话上下文（可附带保留重点）",
+        description: "调用 Agent 原生压缩整理上下文（Claude 支持附带保留重点）",
         badge: Some("命令"),
         kind: TriggerKind::Command,
     },

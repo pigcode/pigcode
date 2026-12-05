@@ -14,14 +14,13 @@ pub mod scheduler;
 
 pub use adapter::{
     AGENT_FEATURE_FLAG_COUNT, ALL_PERMISSION_MODES, AdapterSessionHandle, AgentAdapter,
-    AgentAuthStatus, AgentDetection, AgentError, AgentEvent, AgentFeatures,
+    AgentAuthStatus, AgentCompactionSupport, AgentDetection, AgentError, AgentEvent, AgentFeatures,
     AgentInteractionHandler, AgentLaunchConfig, AgentRegistry, AgentSlashCommand, ApprovalRequest,
-    ApprovalResolution, BoxFuture, CancelController, CancelSignal, CompactSessionRequest,
-    CreateSessionRequest,
-    DEFAULT_IMAGE_ONLY_PROMPT, ExecutionPolicySnapshot, QuestionRequest, QuestionResolution,
-    RunEventSink, SendTurnRequest, SteerTurnRequest, TurnImageAttachment, TurnOutcome,
-    TurnUsageStats, build_instance_option, format_prompt_with_attachment_fallback,
-    normalize_cli_version,
+    ApprovalResolution, BoxFuture, CancelController, CancelSignal, CompactTurnRequest,
+    CreateSessionRequest, DEFAULT_IMAGE_ONLY_PROMPT, ExecutionPolicySnapshot, QuestionRequest,
+    QuestionResolution, RunEventSink, SendTurnRequest, SteerTurnRequest, TurnImageAttachment,
+    TurnOutcome, TurnUsageStats, build_instance_option, format_compact_command_text,
+    format_prompt_with_attachment_fallback, normalize_cli_version,
 };
 pub use approval::{
     ApprovalBridge, ApprovalError, BUILTIN_AUTO_APPROVE_TOOLS, InteractionStateHook,
@@ -46,8 +45,8 @@ pub use process_tree::{
     sweep_orphaned_processes_with_grace, terminate_process_tree,
 };
 pub use scheduler::{
-    DEFAULT_EVENT_BUS_CAPACITY, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_QUEUED_RUNS,
-    DEFAULT_STALL_TIMEOUT, RUN_STALLED_NOTICE_KEY, RunCompletionReport, RunScheduler,
-    SESSION_HANDOFF_NOTICE_KEY, SameThreadPolicy, SchedulerConfig, SchedulerError,
+    CompactThreadRequest, DEFAULT_EVENT_BUS_CAPACITY, DEFAULT_MAX_CONCURRENT_RUNS,
+    DEFAULT_MAX_QUEUED_RUNS, DEFAULT_STALL_TIMEOUT, RUN_STALLED_NOTICE_KEY, RunCompletionReport,
+    RunScheduler, SESSION_HANDOFF_NOTICE_KEY, SameThreadPolicy, SchedulerConfig, SchedulerError,
     SchedulerMetrics, StartRunRequest, StartedRun, SteerRunRequest,
 };

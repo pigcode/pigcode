@@ -171,7 +171,7 @@ pub enum ClaudeWireMessage {
     Unknown,
 }
 
-/// `type: "system"` frame (e.g. `subtype: "init"`, `status`, `task_progress`, etc.).
+/// `type: "system"` frame (e.g. `subtype: "init"`, `"compact_boundary"`, `"status"`, etc.).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SystemMessage {
     #[serde(default)]
@@ -179,11 +179,21 @@ pub struct SystemMessage {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
+    pub parent_tool_use_id: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub slash_commands: Vec<Value>,
     #[serde(default)]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, alias = "compactMetadata")]
+    pub compact_metadata: Option<Value>,
+    #[serde(default, alias = "compactResult")]
+    pub compact_result: Option<String>,
+    #[serde(default, alias = "compactError")]
+    pub compact_error: Option<String>,
 }
 
 /// `type: "stream_event"` wrapper carrying Anthropic Messages API streaming deltas.
@@ -465,6 +475,12 @@ pub struct StreamNormalizer {
     stream_tool_blocks: HashMap<(Option<String>, usize), String>,
     last_assistant_error: Option<String>,
     last_context_usage: Option<TurnUsageStats>,
+    /// True when executing a manual `/compact` command turn (absorbs hidden command output and
+    /// requires `compact_boundary` evidence, matching Orca `claude-command-turn.ts`).
+    compact_mode: bool,
+    saw_compact_boundary: bool,
+    held_compact_error: Option<String>,
+    hidden_compact_reply: String,
 }
 
 impl StreamNormalizer {
@@ -473,6 +489,16 @@ impl StreamNormalizer {
     pub fn new(initial_native_session_id: Option<String>) -> Self {
         Self {
             native_session_id: initial_native_session_id,
+            ..Self::default()
+        }
+    }
+
+    /// Creates a normalizer configured for a manual `/compact` command turn.
+    #[must_use]
+    pub fn new_compact(initial_native_session_id: Option<String>) -> Self {
+        Self {
+            native_session_id: initial_native_session_id,
+            compact_mode: true,
             ..Self::default()
         }
     }
@@ -513,6 +539,8 @@ impl StreamNormalizer {
             self.model_id = Some(model);
         }
 
+        let is_root = non_empty_trimmed(sys.parent_tool_use_id).is_none();
+
         if sys.subtype.as_deref() == Some("init")
             && let Some(native_session_id) = self.native_session_id.clone()
         {
@@ -520,6 +548,24 @@ impl StreamNormalizer {
                 native_session_id,
                 model_id: self.model_id.clone(),
             }]);
+        }
+
+        if is_root && sys.subtype.as_deref() == Some("compact_boundary") {
+            let (pre_tokens, post_tokens) =
+                extract_claude_compact_tokens(sys.compact_metadata.as_ref());
+            self.saw_compact_boundary = true;
+            return NormalizedAction::Events(vec![AgentEvent::ContextCompacted {
+                pre_tokens,
+                post_tokens,
+                summary: None,
+                usage_fresh: post_tokens.is_some(),
+            }]);
+        }
+
+        if is_root && sys.compact_result.as_deref() == Some("failed") {
+            let err = non_empty_trimmed(sys.compact_error)
+                .unwrap_or_else(|| "Claude 上下文压缩失败".to_owned());
+            self.held_compact_error = Some(err);
         }
 
         NormalizedAction::Events(vec![AgentEvent::Activity])
@@ -530,6 +576,9 @@ impl StreamNormalizer {
             self.native_session_id = Some(sid);
         }
         let parent_tool_use_id = non_empty_trimmed(msg.parent_tool_use_id);
+        if self.compact_mode && parent_tool_use_id.is_none() {
+            return NormalizedAction::Events(vec![AgentEvent::Activity]);
+        }
 
         let Ok(parsed) = serde_json::from_value::<AnthropicStreamEvent>(msg.event) else {
             return NormalizedAction::Events(vec![AgentEvent::Activity]);
@@ -604,6 +653,25 @@ impl StreamNormalizer {
             self.model_id = Some(model);
         }
         let parent_tool_use_id = non_empty_trimmed(env.parent_tool_use_id);
+        if self.compact_mode && parent_tool_use_id.is_none() {
+            for raw_block in env.message.content {
+                if let Ok(AssistantContentBlock::Text { text }) =
+                    serde_json::from_value::<AssistantContentBlock>(raw_block)
+                    && !text.trim().is_empty()
+                {
+                    if !self.hidden_compact_reply.is_empty() {
+                        self.hidden_compact_reply.push('\n');
+                    }
+                    self.hidden_compact_reply.push_str(text.trim());
+                }
+            }
+            if let Some(error_val) = env.error.filter(|v| !v.is_null())
+                && let Some(err_str) = extract_error_value_string(&error_val)
+            {
+                self.last_assistant_error = Some(err_str);
+            }
+            return NormalizedAction::Events(vec![AgentEvent::Activity]);
+        }
         let mut events = Vec::new();
         if parent_tool_use_id.is_none()
             && let Some(usage_val) = env.message.usage.as_ref()
@@ -733,6 +801,18 @@ impl StreamNormalizer {
             self.native_session_id = Some(sid);
         }
         let parent_tool_use_id = non_empty_trimmed(env.parent_tool_use_id);
+        if self.compact_mode && parent_tool_use_id.is_none() {
+            if let Some(raw_text) = env.message.content.as_str()
+                && let Some(stdout) = extract_local_command_stdout(raw_text)
+                && !stdout.is_empty()
+            {
+                if !self.hidden_compact_reply.is_empty() {
+                    self.hidden_compact_reply.push('\n');
+                }
+                self.hidden_compact_reply.push_str(&stdout);
+            }
+            return NormalizedAction::Events(vec![AgentEvent::Activity]);
+        }
         let mut events = Vec::new();
 
         if let Some(blocks) = env.message.content.as_array() {
@@ -791,17 +871,85 @@ impl StreamNormalizer {
         let subtype = res.subtype.as_deref().unwrap_or("success");
         let is_error_subtype = subtype.starts_with("error");
 
+        if self.compact_mode {
+            if self.saw_compact_boundary {
+                let outcome = TurnOutcome {
+                    native_session_id: self.native_session_id.clone(),
+                    final_text: None,
+                    stop_reason: non_empty_trimmed(res.stop_reason)
+                        .or_else(|| Some("compacted".to_owned())),
+                    dispose_after_turn: true,
+                    // Do not let the summarization call's raw usage overwrite the compacted token count.
+                    usage: None,
+                };
+                return NormalizedAction::Completed {
+                    events: Vec::new(),
+                    outcome,
+                };
+            }
+
+            if res.is_error || is_error_subtype || self.held_compact_error.is_some() {
+                let message = self.held_compact_error.take().unwrap_or_else(|| {
+                    collect_result_error_message(&res, self.last_assistant_error.as_deref())
+                });
+                let error = classify_claude_error(
+                    &message,
+                    self.native_session_id.clone(),
+                    self.last_assistant_error.as_deref(),
+                );
+                return NormalizedAction::Failed {
+                    events: Vec::new(),
+                    error,
+                };
+            }
+
+            // Claude ended `/compact` without emitting `compact_boundary` (e.g. conversation too
+            // small or already compact). Surface a clean warning instead of faking success.
+            let detail = res
+                .result
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    let s = self.hidden_compact_reply.trim();
+                    (!s.is_empty()).then(|| s.to_owned())
+                })
+                .unwrap_or_else(|| "当前会话内容较少，Claude 无需压缩上下文".to_owned());
+            let outcome = TurnOutcome {
+                native_session_id: self.native_session_id.clone(),
+                final_text: None,
+                stop_reason: non_empty_trimmed(res.stop_reason)
+                    .or_else(|| Some("compact_skipped".to_owned())),
+                dispose_after_turn: true,
+                usage: None,
+            };
+            return NormalizedAction::Completed {
+                events: vec![AgentEvent::Notice {
+                    key: Some("context-compact-skipped".to_owned()),
+                    message: detail,
+                    level: Some(NoticeLevel::Warning),
+                }],
+                outcome,
+            };
+        }
+
         if res.is_error || is_error_subtype {
+            let mut events = Vec::new();
+            if let Some(compact_err) = self.held_compact_error.take() {
+                events.push(AgentEvent::Notice {
+                    key: Some("context-compact-failed".to_owned()),
+                    message: format!("Claude 自动压缩失败：{compact_err}"),
+                    level: Some(NoticeLevel::Error),
+                });
+            }
             let message = collect_result_error_message(&res, self.last_assistant_error.as_deref());
             let error = classify_claude_error(
                 &message,
                 self.native_session_id.clone(),
                 self.last_assistant_error.as_deref(),
             );
-            return NormalizedAction::Failed {
-                events: Vec::new(),
-                error,
-            };
+            return NormalizedAction::Failed { events, error };
         }
 
         let mut events = Vec::new();
@@ -1061,6 +1209,30 @@ pub fn parse_claude_rate_limit_info(info: &Value) -> Option<(AgentUsageWindow, O
         },
         plan,
     ))
+}
+
+fn extract_claude_compact_tokens(metadata: Option<&Value>) -> (Option<u64>, Option<u64>) {
+    let Some(obj) = metadata.and_then(Value::as_object) else {
+        return (None, None);
+    };
+    let read_pos = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_u64))
+            .filter(|&v| v > 0)
+    };
+    (
+        read_pos(&["pre_tokens", "preTokens"]),
+        read_pos(&["post_tokens", "postTokens"]),
+    )
+}
+
+fn extract_local_command_stdout(raw: &str) -> Option<String> {
+    const OPEN: &str = "<local-command-stdout>";
+    const CLOSE: &str = "</local-command-stdout>";
+    let start = raw.find(OPEN)? + OPEN.len();
+    let end = raw[start..].find(CLOSE)? + start;
+    let body = raw[start..end].trim();
+    (!body.is_empty()).then(|| body.to_owned())
 }
 
 fn parse_flexible_timestamp_ms(val: Option<&Value>) -> Option<i64> {
@@ -1615,6 +1787,143 @@ mod tests {
                 assert_eq!(usage.last_output_tokens, Some(300));
             }
             other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compact_turn_absorbs_hidden_frames_and_emits_context_compacted_on_boundary() {
+        let mut norm = StreamNormalizer::new_compact(Some("sess-c1".into()));
+
+        // Streaming delta & hidden assistant/user frames must be absorbed (no MessageAssistant/Delta).
+        let stream_msg = parse_wire_message(
+            r#"{"type":"stream_event","session_id":"sess-c1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hidden summary"}}}"#,
+        )
+        .expect("parse stream_event");
+        match norm.normalize_message(stream_msg) {
+            NormalizedAction::Events(ev) => {
+                assert!(ev.iter().all(|e| matches!(e, AgentEvent::Activity)));
+            }
+            other => panic!("expected Activity, got {other:?}"),
+        }
+
+        let hidden_asst = parse_wire_message(
+            r#"{"type":"assistant","session_id":"sess-c1","message":{"id":"m1","model":"claude-sonnet-4-6","content":[{"type":"text","text":"Summary..."}],"usage":{"input_tokens":80000,"output_tokens":1200}}}"#,
+        )
+        .expect("parse hidden assistant");
+        match norm.normalize_message(hidden_asst) {
+            NormalizedAction::Events(ev) => {
+                assert!(ev.iter().all(|e| matches!(e, AgentEvent::Activity)));
+            }
+            other => panic!("expected Activity, got {other:?}"),
+        }
+
+        // Root `compact_boundary` emits `AgentEvent::ContextCompacted` with exact pre/post tokens.
+        let boundary = parse_wire_message(
+            r#"{"type":"system","subtype":"compact_boundary","session_id":"sess-c1","compact_metadata":{"trigger":"manual","pre_tokens":82400,"post_tokens":11800}}"#,
+        )
+        .expect("parse compact_boundary");
+        match norm.normalize_message(boundary) {
+            NormalizedAction::Events(ev) => {
+                assert!(ev.iter().any(|e| matches!(
+                    e,
+                    AgentEvent::ContextCompacted {
+                        pre_tokens: Some(82_400),
+                        post_tokens: Some(11_800),
+                        usage_fresh: true,
+                        ..
+                    }
+                )));
+            }
+            other => panic!("expected ContextCompacted, got {other:?}"),
+        }
+
+        // Terminal result succeeds with `usage: None` so summarization spend does not clobber context.
+        let res = parse_wire_message(
+            r#"{"type":"result","subtype":"success","session_id":"sess-c1","result":"","usage":{"input_tokens":82400,"output_tokens":1200}}"#,
+        )
+        .expect("parse result");
+        match norm.normalize_message(res) {
+            NormalizedAction::Completed { events, outcome } => {
+                assert!(events.is_empty());
+                assert!(outcome.usage.is_none());
+                assert_eq!(outcome.native_session_id.as_deref(), Some("sess-c1"));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compact_turn_without_boundary_warns_instead_of_faking_compaction() {
+        let mut norm = StreamNormalizer::new_compact(Some("sess-c2".into()));
+
+        let user_echo = parse_wire_message(
+            r#"{"type":"user","session_id":"sess-c2","message":{"role":"user","content":"<local-command-stdout>Nothing to compact yet</local-command-stdout>"}}"#,
+        )
+        .expect("parse user stdout");
+        let _ = norm.normalize_message(user_echo);
+
+        let res = parse_wire_message(
+            r#"{"type":"result","subtype":"success","session_id":"sess-c2","result":""}"#,
+        )
+        .expect("parse result");
+        match norm.normalize_message(res) {
+            NormalizedAction::Completed { events, outcome } => {
+                assert_eq!(outcome.stop_reason.as_deref(), Some("compact_skipped"));
+                assert!(outcome.usage.is_none());
+                assert!(events.iter().any(|e| matches!(
+                    e,
+                    AgentEvent::Notice {
+                        key: Some(k),
+                        message,
+                        level: Some(NoticeLevel::Warning),
+                    } if k == "context-compact-skipped" && message.contains("Nothing to compact yet")
+                )));
+            }
+            other => panic!("expected Completed with skip warning, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compact_turn_failed_result_returns_error() {
+        let mut norm = StreamNormalizer::new_compact(Some("sess-c3".into()));
+        let status_fail = parse_wire_message(
+            r#"{"type":"system","subtype":"status","session_id":"sess-c3","compact_result":"failed","compact_error":"prompt too short"}"#,
+        )
+        .expect("parse status fail");
+        let _ = norm.normalize_message(status_fail);
+
+        let res = parse_wire_message(
+            r#"{"type":"result","subtype":"success","session_id":"sess-c3","result":""}"#,
+        )
+        .expect("parse result");
+        match norm.normalize_message(res) {
+            NormalizedAction::Failed { error, .. } => {
+                assert!(error.to_string().contains("prompt too short"));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn normal_turn_observes_passive_auto_compaction_boundary() {
+        let mut norm = StreamNormalizer::new(Some("sess-auto".into()));
+        let boundary = parse_wire_message(
+            r#"{"type":"system","subtype":"compact_boundary","session_id":"sess-auto","compactMetadata":{"trigger":"auto","preTokens":160000,"postTokens":24000}}"#,
+        )
+        .expect("parse auto compact_boundary");
+        match norm.normalize_message(boundary) {
+            NormalizedAction::Events(ev) => {
+                assert!(ev.iter().any(|e| matches!(
+                    e,
+                    AgentEvent::ContextCompacted {
+                        pre_tokens: Some(160_000),
+                        post_tokens: Some(24_000),
+                        usage_fresh: true,
+                        ..
+                    }
+                )));
+            }
+            other => panic!("expected ContextCompacted, got {other:?}"),
         }
     }
 }

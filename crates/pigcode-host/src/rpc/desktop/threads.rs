@@ -19,7 +19,7 @@ use pigcode_protocol::rpc::{ErrorCode, RpcError};
 use serde_json::{Value, json};
 use tracing::debug;
 
-use crate::agents::{StartRunRequest, TurnImageAttachment};
+use crate::agents::{CompactThreadRequest, StartRunRequest, TurnImageAttachment};
 use crate::git::{GitError, discover_external_worktrees, normalize_git_path};
 use crate::rpc::desktop::management::{collect_agent_instances, resolve_agent_instance};
 use crate::rpc::desktop::{
@@ -834,8 +834,8 @@ pub(crate) async fn thread_fork(inner: &DesktopRpcInner, params: Option<Value>) 
     encode_result(&result)
 }
 
-/// `thread.compact` — compacts conversation context (native Codex `thread/compact/start` or
-/// universal deterministic 6k-token handoff compaction with immediate context usage refresh).
+/// `thread.compact` — schedules native asynchronous context compaction on the thread's active
+/// resumable Agent session (aligned with Orca across Claude, Codex, OpenCode ACP, Antigravity ACP).
 pub(crate) async fn thread_compact(inner: &DesktopRpcInner, params: Option<Value>) -> RpcResult {
     let parsed: ThreadCompactParams = decode_required_params(params)?;
     if parsed.thread_id.0.trim().is_empty() {
@@ -844,10 +844,64 @@ pub(crate) async fn thread_compact(inner: &DesktopRpcInner, params: Option<Value
             "threadId must not be empty",
         ));
     }
+
+    let thread = inner
+        .deps
+        .storage
+        .get_thread(parsed.thread_id.clone())
+        .await
+        .map_err(map_storage_error)?
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("thread not found: {}", parsed.thread_id.0),
+            )
+        })?;
+
+    let sessions = inner
+        .deps
+        .storage
+        .list_agent_sessions(thread.id.clone())
+        .await
+        .unwrap_or_default();
+    let active_session = sessions
+        .iter()
+        .rev()
+        .find(|s| {
+            s.status == crate::storage::AgentSessionStatus::Active
+                && s.native_session_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+        })
+        .or_else(|| {
+            sessions.iter().rev().find(|s| {
+                s.status != crate::storage::AgentSessionStatus::Stopped
+                    && s.native_session_id
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty())
+            })
+        });
+
+    let target_instance_key = active_session
+        .and_then(|s| s.instance_id.clone().or_else(|| Some(s.agent_id.clone())))
+        .or_else(|| thread.last_instance_id.clone())
+        .or_else(|| thread.default_instance_id.clone())
+        .or_else(|| thread.last_agent_id.clone())
+        .unwrap_or_else(|| thread.default_agent_id.clone());
+
+    let resolved_agent = resolve_agent_instance(inner, &target_instance_key)?;
+
+    let mut req = CompactThreadRequest::new(thread.id);
+    req.instructions = parsed.instructions;
+    req.agent_id = Some(resolved_agent.agent_id);
+    req.instance_id = Some(resolved_agent.instance_id);
+    req.model_id = thread.last_model_id.or(resolved_agent.default_model_id);
+    req.launch_config = Some(resolved_agent.launch_config);
+
     let result = inner
         .deps
         .scheduler
-        .compact_thread(&parsed.thread_id, parsed.instructions)
+        .compact_thread(req)
         .await
         .map_err(map_scheduler_error)?;
     encode_result(&result)

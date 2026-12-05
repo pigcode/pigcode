@@ -2129,10 +2129,7 @@ pub(crate) fn exhausted_usage_window<'a>(
         {
             return false;
         }
-        if is_opencode && w.id.starts_with("go_") && !is_opencode_go_model {
-            return false;
-        }
-        true
+        !(is_opencode && w.id.starts_with("go_") && !is_opencode_go_model)
     })
 }
 

@@ -44,6 +44,19 @@ pub struct CodexTurnNormalizer {
     usage: TurnUsageStats,
     /// Terminal turn status once `turn/completed` is observed for the active thread.
     terminal_status: Option<CodexTurnStatus>,
+    /// True when driving an explicit `thread/compact/start` command turn.
+    compact_mode: bool,
+    /// Most recently observed context occupancy (`last.totalTokens`) for compaction delta capture.
+    last_observed_context_tokens: Option<u64>,
+    /// Most recently observed cumulative spend (`total.totalTokens`) to separate Codex's
+    /// zero-spend post-compaction usage restatement from the summarization call's own usage
+    /// (exact port of Orca `codex-structured-journal-compactions.ts`).
+    last_total_spent_tokens: Option<u64>,
+    compacting_before_tokens: Option<u64>,
+    compacting_after_tokens: Option<u64>,
+    saw_compaction: bool,
+    compacted_emitted: bool,
+    emitted_post_compaction_usage: bool,
 }
 
 impl CodexTurnNormalizer {
@@ -60,6 +73,23 @@ impl CodexTurnNormalizer {
             usage,
             ..Self::default()
         }
+    }
+
+    #[must_use]
+    pub fn new_compact(
+        active_thread_id: String,
+        model_id: Option<String>,
+        prior_context_tokens: Option<u64>,
+    ) -> Self {
+        let mut norm = Self::new(active_thread_id, model_id);
+        norm.compact_mode = true;
+        norm.last_observed_context_tokens = prior_context_tokens.filter(|&v| v > 0);
+        norm
+    }
+
+    #[must_use]
+    pub fn saw_compaction(&self) -> bool {
+        self.saw_compaction
     }
 
     pub fn set_active_turn_id(&mut self, turn_id: String) {
@@ -118,6 +148,9 @@ impl CodexTurnNormalizer {
                 vec![AgentEvent::Activity]
             }
             "item/agentMessage/delta" => {
+                if self.compact_mode {
+                    return vec![AgentEvent::Activity];
+                }
                 let Some(delta) = params.get("delta").and_then(Value::as_str) else {
                     return Vec::new();
                 };
@@ -202,6 +235,7 @@ impl CodexTurnNormalizer {
                 }
             }
             "thread/tokenUsage/updated" => self.handle_token_usage(params),
+            "thread/compacted" => self.complete_compaction(),
             "turn/completed" => {
                 let turn = params.get("turn").unwrap_or(&Value::Null);
                 let status = turn
@@ -416,6 +450,11 @@ impl CodexTurnNormalizer {
                     prompt,
                 }]
             }
+            "contextCompaction" => {
+                self.compacting_before_tokens = self.last_observed_context_tokens;
+                self.compacting_after_tokens = None;
+                vec![AgentEvent::Activity]
+            }
             _ => vec![AgentEvent::Activity],
         }
     }
@@ -430,6 +469,9 @@ impl CodexTurnNormalizer {
 
         match item_type {
             "agentMessage" => {
+                if self.compact_mode {
+                    return Vec::new();
+                }
                 let text = item
                     .get("text")
                     .and_then(Value::as_str)
@@ -597,8 +639,31 @@ impl CodexTurnNormalizer {
                         .map(str::to_owned),
                 }]
             }
+            "contextCompaction" => self.complete_compaction(),
             _ => Vec::new(),
         }
+    }
+
+    fn complete_compaction(&mut self) -> Vec<AgentEvent> {
+        self.saw_compaction = true;
+        if self.compacted_emitted {
+            return vec![AgentEvent::Activity];
+        }
+        self.compacted_emitted = true;
+        let pre_tokens = self
+            .compacting_before_tokens
+            .take()
+            .or(self.last_observed_context_tokens);
+        let post_tokens = self.compacting_after_tokens.take();
+        if let Some(post) = post_tokens {
+            self.last_observed_context_tokens = Some(post);
+        }
+        vec![AgentEvent::ContextCompacted {
+            pre_tokens,
+            post_tokens,
+            summary: None,
+            usage_fresh: self.emitted_post_compaction_usage,
+        }]
     }
 
     fn handle_token_usage(&mut self, params: &Value) -> Vec<AgentEvent> {
@@ -613,6 +678,7 @@ impl CodexTurnNormalizer {
             self.usage.context_window = Some(cw);
         }
 
+        let mut total_spent: Option<u64> = None;
         if let Some(total) = tu.get("total") {
             let raw_in = u64_field(total, "inputTokens");
             let cached = u64_field(total, "cachedInputTokens");
@@ -620,6 +686,15 @@ impl CodexTurnNormalizer {
             let fresh_in = raw_in.saturating_sub(cached).saturating_sub(cache_write);
             let output = u64_field(total, "outputTokens");
             let reasoning = u64_field(total, "reasoningOutputTokens");
+            let explicit_total = u64_field(total, "totalTokens");
+            let spent = if explicit_total > 0 {
+                explicit_total
+            } else {
+                raw_in.saturating_add(output)
+            };
+            if spent > 0 {
+                total_spent = Some(spent);
+            }
             self.usage.input_tokens = fresh_in;
             self.usage.cached_input_tokens = cached;
             self.usage.cache_creation_tokens = cache_write;
@@ -627,6 +702,7 @@ impl CodexTurnNormalizer {
             self.usage.reasoning_tokens = reasoning.min(output);
         }
 
+        let mut last_used: Option<u64> = None;
         if let Some(last) = tu.get("last") {
             let raw_in = u64_field(last, "inputTokens");
             let cached = u64_field(last, "cachedInputTokens");
@@ -637,14 +713,58 @@ impl CodexTurnNormalizer {
             let ctx_used = fresh_in
                 .saturating_add(cached)
                 .saturating_add(cache_write);
-            if ctx_used > 0 {
-                self.usage.context_used_tokens = Some(ctx_used);
+            let explicit_last_total = u64_field(last, "totalTokens");
+            let observed_used = if ctx_used > 0 {
+                Some(ctx_used)
+            } else if explicit_last_total > 0 {
+                Some(explicit_last_total)
+            } else {
+                None
+            };
+            last_used = observed_used;
+            if let Some(u) = observed_used {
+                self.usage.context_used_tokens = Some(u);
             }
             self.usage.last_input_tokens = Some(fresh_in);
             self.usage.last_cache_read_tokens = Some(cached);
             self.usage.last_cache_creation_tokens = Some(cache_write);
             self.usage.last_output_tokens = Some(output);
             self.usage.last_reasoning_tokens = Some(reasoning.min(output));
+        }
+
+        let spent_unchanged = match (self.last_total_spent_tokens, total_spent) {
+            (Some(prev), Some(curr)) => prev == curr,
+            (None, None) => true,
+            _ => false,
+        };
+        if self.compacting_before_tokens.is_some() || self.compact_mode {
+            if spent_unchanged {
+                self.compacting_after_tokens = last_used;
+                if last_used.is_some() {
+                    self.emitted_post_compaction_usage = true;
+                }
+            } else {
+                // Capture initial pre-compaction context from the first baseline frame when
+                // `prior_context_tokens` was not supplied by the caller.
+                if self.compacting_before_tokens.is_none()
+                    && self.last_total_spent_tokens.is_none()
+                    && last_used.is_some()
+                {
+                    self.compacting_before_tokens = last_used;
+                }
+                // Summarization call itself spent tokens — do not confuse with compacted size.
+                self.compacting_after_tokens = None;
+            }
+        }
+        if let Some(u) = last_used {
+            self.last_observed_context_tokens = Some(u);
+        }
+        if let Some(s) = total_spent {
+            self.last_total_spent_tokens = Some(s);
+        }
+
+        if self.compact_mode {
+            return vec![AgentEvent::Activity];
         }
 
         if self.usage.has_data() {
@@ -949,6 +1069,144 @@ mod tests {
                 message,
                 ..
             }] if message == "Workspace sandbox degraded to read-only"
+        ));
+    }
+
+    #[test]
+    fn codex_compact_turn_disambiguates_zero_spend_tokens_and_dedups_boundary() {
+        let mut norm = CodexTurnNormalizer::new_compact(
+            "th_codex_1".into(),
+            Some("gpt-5.4".into()),
+            Some(92_000),
+        );
+
+        // 1. `item/started` with `contextCompaction` starts compaction tracking.
+        let started = norm.handle_notification(
+            "item/started",
+            &json!({
+                "threadId": "th_codex_1",
+                "item": { "id": "cmp_1", "type": "contextCompaction" }
+            }),
+        );
+        assert!(started.iter().all(|e| matches!(e, AgentEvent::Activity)));
+
+        // 2. First `thread/tokenUsage/updated` increases cumulative total (summarization spend)
+        //    -> must NOT be treated as compacted post_tokens!
+        let spend_ev = norm.handle_notification(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "th_codex_1",
+                "tokenUsage": {
+                    "modelContextWindow": 258_400,
+                    "total": { "totalTokens": 100_000, "inputTokens": 95_000, "outputTokens": 5_000 },
+                    "last": { "totalTokens": 95_000, "inputTokens": 92_000, "outputTokens": 3_000 }
+                }
+            }),
+        );
+        assert!(spend_ev.iter().all(|e| matches!(e, AgentEvent::Activity)));
+
+        // 3. Second `thread/tokenUsage/updated` has unchanged `total.totalTokens` (100_000)
+        //    and lower `last.totalTokens` (14_500, with `inputTokens: 0` matching real codex 0.173)
+        //    -> exact Orca zero-spend post-compaction size!
+        let post_ev = norm.handle_notification(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "th_codex_1",
+                "tokenUsage": {
+                    "modelContextWindow": 258_400,
+                    "total": { "totalTokens": 100_000, "inputTokens": 95_000, "outputTokens": 5_000 },
+                    "last": { "totalTokens": 14_500, "inputTokens": 0, "cachedInputTokens": 0, "outputTokens": 0 }
+                }
+            }),
+        );
+        assert!(post_ev.iter().all(|e| matches!(e, AgentEvent::Activity)));
+
+        // 4. `item/completed` emits single `ContextCompacted` with `pre=92_000, post=14_500`.
+        let completed = norm.handle_notification(
+            "item/completed",
+            &json!({
+                "threadId": "th_codex_1",
+                "item": { "id": "cmp_1", "type": "contextCompaction" }
+            }),
+        );
+        assert!(matches!(
+            completed.as_slice(),
+            [AgentEvent::ContextCompacted {
+                pre_tokens: Some(92_000),
+                post_tokens: Some(14_500),
+                usage_fresh: true,
+                ..
+            }]
+        ));
+        assert!(norm.saw_compaction());
+
+        // 5. Subsequent `thread/compacted` notification for the same compaction is deduplicated.
+        let dup = norm.handle_notification("thread/compacted", &json!({ "threadId": "th_codex_1" }));
+        assert!(dup.iter().all(|e| matches!(e, AgentEvent::Activity)));
+    }
+
+    #[test]
+    fn codex_compact_turn_matches_empirical_codex_0173_three_frame_trace() {
+        let mut norm = CodexTurnNormalizer::new_compact(
+            "01a245b9-e8ec-72d2-b850-c817543b1ce4".into(),
+            None,
+            None,
+        );
+        let _ = norm.handle_notification(
+            "item/started",
+            &json!({
+                "threadId": "01a245b9-e8ec-72d2-b850-c817543b1ce4",
+                "item": { "type": "contextCompaction", "id": "cmp_real" }
+            }),
+        );
+        // Frame 1: pre-compaction baseline (102,154)
+        let _ = norm.handle_notification(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "01a245b9-e8ec-72d2-b850-c817543b1ce4",
+                "tokenUsage": {
+                    "total": { "totalTokens": 102154, "inputTokens": 102125, "cachedInputTokens": 64, "outputTokens": 29 },
+                    "last": { "totalTokens": 102154, "inputTokens": 102125, "cachedInputTokens": 64, "outputTokens": 29 }
+                }
+            }),
+        );
+        // Frame 2: summarization call spend (+3,386 -> total 105,540)
+        let _ = norm.handle_notification(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "01a245b9-e8ec-72d2-b850-c817543b1ce4",
+                "tokenUsage": {
+                    "total": { "totalTokens": 105540, "inputTokens": 105158, "cachedInputTokens": 64, "outputTokens": 382 },
+                    "last": { "totalTokens": 3386, "inputTokens": 3033, "cachedInputTokens": 0, "outputTokens": 353 }
+                }
+            }),
+        );
+        // Frame 3: zero-spend post-compaction estimate (total unchanged 105,540, last.totalTokens=6421, inputTokens=0)
+        let _ = norm.handle_notification(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "01a245b9-e8ec-72d2-b850-c817543b1ce4",
+                "tokenUsage": {
+                    "total": { "totalTokens": 105540, "inputTokens": 105158, "cachedInputTokens": 64, "outputTokens": 382 },
+                    "last": { "totalTokens": 6421, "inputTokens": 0, "cachedInputTokens": 0, "outputTokens": 0 }
+                }
+            }),
+        );
+        let done = norm.handle_notification(
+            "item/completed",
+            &json!({
+                "threadId": "01a245b9-e8ec-72d2-b850-c817543b1ce4",
+                "item": { "type": "contextCompaction", "id": "cmp_real" }
+            }),
+        );
+        assert!(matches!(
+            done.as_slice(),
+            [AgentEvent::ContextCompacted {
+                pre_tokens: Some(102_125),
+                post_tokens: Some(6_421),
+                usage_fresh: true,
+                ..
+            }]
         ));
     }
 }

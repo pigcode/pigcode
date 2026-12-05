@@ -24,9 +24,10 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::agents::adapter::{
-    ALL_PERMISSION_MODES, AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError,
-    AgentEvent, AgentFeatures, AgentLaunchConfig, AgentSlashCommand, BoxFuture,
-    CreateSessionRequest, ExecutionPolicySnapshot, RunEventSink, SendTurnRequest, TurnOutcome,
+    ALL_PERMISSION_MODES, AdapterSessionHandle, AgentAdapter, AgentCompactionSupport,
+    AgentDetection, AgentError, AgentEvent, AgentFeatures, AgentLaunchConfig, AgentSlashCommand,
+    BoxFuture, CompactTurnRequest, CreateSessionRequest, ExecutionPolicySnapshot, RunEventSink,
+    SendTurnRequest, TurnOutcome, format_compact_command_text,
 };
 use crate::agents::mcp_bridge::McpBridgeEndpoint;
 use crate::agents::process_tree::{
@@ -185,6 +186,523 @@ impl ClaudeAdapter {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(session_id)
             .cloned()
+    }
+
+    async fn run_turn_internal(
+        &self,
+        request: SendTurnRequest,
+        sink: Arc<dyn RunEventSink>,
+        compact_mode: bool,
+    ) -> Result<TurnOutcome, AgentError> {
+        if request.cancel.is_cancelled() {
+            return Err(AgentError::Interrupted {
+                reason: "run interrupted before turn started".to_owned(),
+            });
+        }
+
+        let session =
+            self.get_session(&request.session_id)
+                .ok_or_else(|| AgentError::Process {
+                    message: format!(
+                        "unknown Claude adapter session handle `{}`",
+                        request.session_id
+                    ),
+                })?;
+
+        let _ = session.interrupt_tx.send_replace(false);
+        let mut interrupt_rx = session.interrupt_tx.subscribe();
+
+        let mut live_guard = session.live.lock().await;
+        let mut retried_stale_reuse = false;
+
+        'turn_attempt: loop {
+            let effective_mcp = request
+                .mcp_endpoint
+                .clone()
+                .or_else(|| session.mcp_endpoint.clone());
+            let effective_compiled_mcp = if !request.compiled_mcp.is_empty()
+                || !request.capabilities_fingerprint.is_empty()
+            {
+                &request.compiled_mcp
+            } else {
+                &session.compiled_mcp
+            };
+            let effective_fingerprint = if !request.capabilities_fingerprint.is_empty() {
+                request.capabilities_fingerprint.as_str()
+            } else {
+                session.capabilities_fingerprint.as_str()
+            };
+            let effective_claude_settings = if request.claude_settings_json.is_some()
+                || !request.capabilities_fingerprint.is_empty()
+            {
+                request.claude_settings_json.as_ref()
+            } else {
+                session.claude_settings_json.as_ref()
+            };
+            let effective_cwd = if request.cwd.as_os_str().is_empty() {
+                session.cwd.clone()
+            } else {
+                request.cwd.clone()
+            };
+
+            let needs_spawn = match live_guard.as_mut() {
+                Some(existing) => {
+                    let policy_matches = existing
+                        .active_policy
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .eq(&request.policy);
+                    !existing.is_alive()
+                        || !policy_matches
+                        || existing.active_mcp_endpoint != effective_mcp
+                        || existing.active_claude_settings.as_ref() != effective_claude_settings
+                        || existing.active_capabilities_fingerprint != effective_fingerprint
+                        || existing.active_cwd != effective_cwd
+                }
+                None => true,
+            };
+            let reused_existing = !needs_spawn;
+
+            let stored_resume = session
+                .resume_native_session_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let effective_resume_id = stored_resume.or_else(|| request.native_session_id.clone());
+
+            let mut spawned_with_fork = false;
+            if needs_spawn {
+                if let Some(stale) = live_guard.take() {
+                    stale
+                        .terminate_and_cleanup(self.terminate_grace, true)
+                        .await;
+                }
+
+                let binary_path = match resolve_claude_binary(&session.launch_config) {
+                    BinaryResolution::Found(path) => path,
+                    BinaryResolution::NotFound { reason } => {
+                        return Err(AgentError::Unavailable { message: reason });
+                    }
+                };
+
+                let fork_already_consumed = *session
+                    .fork_consumed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let should_fork =
+                    session.fork_session && effective_resume_id.is_some() && !fork_already_consumed;
+                spawned_with_fork = should_fork;
+
+                let runtime_root = session
+                    .launch_config
+                    .profile_dir
+                    .clone()
+                    .unwrap_or_else(|| std::env::temp_dir().join("pigcode-claude-runtime"));
+
+                let mcp_config_file =
+                    if effective_mcp.is_some() || !effective_compiled_mcp.is_empty() {
+                        let payload = McpManager::build_claude_mcp_config_json(
+                            effective_mcp.as_ref(),
+                            effective_compiled_mcp,
+                        );
+                        let file = RuntimeTempFile::create_json(&runtime_root, "mcp", &payload)
+                            .map_err(|err| AgentError::Internal {
+                                message: format!(
+                                    "failed to create 0o600 Claude --mcp-config temp file: {err}"
+                                ),
+                            })?;
+                        Some(file)
+                    } else {
+                        None
+                    };
+
+                let claude_settings_file = if let Some(settings_json) = effective_claude_settings {
+                    let file = RuntimeTempFile::create_json(
+                        &runtime_root,
+                        "claude-settings",
+                        settings_json,
+                    )
+                    .map_err(|err| AgentError::Internal {
+                        message: format!(
+                            "failed to create 0o600 Claude --settings temp file: {err}"
+                        ),
+                    })?;
+                    Some(file)
+                } else {
+                    None
+                };
+
+                let args = build_launch_args(&ClaudeLaunchSpec {
+                    policy: &request.policy,
+                    resume_native_session_id: effective_resume_id.as_deref(),
+                    fork_session: should_fork,
+                    mcp_endpoint: if mcp_config_file.is_some() {
+                        None
+                    } else {
+                        effective_mcp.as_ref()
+                    },
+                    mcp_config_path: mcp_config_file.as_ref().map(RuntimeTempFile::path),
+                    strict_mcp_config: mcp_config_file.is_some(),
+                    settings_path: claude_settings_file.as_ref().map(RuntimeTempFile::path),
+                    user_launch_args: &session.launch_config.launch_args,
+                })?;
+
+                let mut spawned = spawn_claude_process(
+                    &binary_path,
+                    &args,
+                    Some(&effective_cwd),
+                    &session.launch_config,
+                    self.process_tree.as_ref(),
+                    Some(&session.session_id),
+                    Some(&request.run_id.0),
+                )?;
+
+                let Some(stdin_pipe) = spawned.child.stdin.take() else {
+                    return Err(AgentError::Process {
+                        message: "spawned Claude Code CLI missing piped stdin".to_owned(),
+                    });
+                };
+                let Some(stdout_pipe) = spawned.child.stdout.take() else {
+                    return Err(AgentError::Process {
+                        message: "spawned Claude Code CLI missing piped stdout".to_owned(),
+                    });
+                };
+                let stderr_pipe = spawned.child.stderr.take();
+                let stderr_tail =
+                    Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL_LINES)));
+                let stderr_task = spawn_stderr_collector(stderr_pipe, Arc::clone(&stderr_tail));
+
+                *live_guard = Some(LiveClaudeProcess {
+                    child: spawned.child,
+                    stdin: StdinWriter::new(stdin_pipe),
+                    stdout: BufReader::new(stdout_pipe),
+                    stderr_tail,
+                    stderr_task,
+                    tracked: spawned.tracked,
+                    registry: spawned.registry,
+                    active_policy: Arc::new(Mutex::new(request.policy.clone())),
+                    active_mcp_endpoint: effective_mcp,
+                    active_claude_settings: effective_claude_settings.cloned(),
+                    active_capabilities_fingerprint: effective_fingerprint.to_owned(),
+                    _mcp_config_file: mcp_config_file,
+                    _claude_settings_file: claude_settings_file,
+                    active_cwd: effective_cwd,
+                });
+            }
+
+            let Some(live) = live_guard.as_mut() else {
+                return Err(AgentError::Internal {
+                    message: "live Claude process unexpectedly absent after spawn".to_owned(),
+                });
+            };
+
+            let user_msg = if request.attachments.is_empty() {
+                build_user_message_json(&request.prompt, &[])?
+            } else {
+                let prompt_owned = request.prompt.clone();
+                let attachments_owned = request.attachments.clone();
+                tokio::task::spawn_blocking(move || {
+                    build_user_message_json(&prompt_owned, &attachments_owned)
+                })
+                .await
+                .map_err(|err| AgentError::Internal {
+                    message: format!("attachment encoding task failed: {err}"),
+                })??
+            };
+            if let Err(write_err) = live.stdin.write_json(&user_msg).await {
+                if let Some(dead) = live_guard.take() {
+                    let stderr_text = dead.collect_stderr_summary();
+                    dead.terminate_and_cleanup(self.terminate_grace, false)
+                        .await;
+                    if reused_existing && !retried_stale_reuse && !request.cancel.is_cancelled() {
+                        debug!(
+                            error = %write_err,
+                            "reused resident Claude process closed stdin; respawning once"
+                        );
+                        retried_stale_reuse = true;
+                        continue 'turn_attempt;
+                    }
+                    if matches_session_not_found_message(&stderr_text) {
+                        return Err(AgentError::SessionNotFound {
+                            native_session_id: effective_resume_id,
+                            message: stderr_text,
+                        });
+                    }
+                }
+                return Err(write_err);
+            }
+
+            let mut normalizer = if compact_mode {
+                StreamNormalizer::new_compact(effective_resume_id.clone())
+            } else {
+                StreamNormalizer::new(effective_resume_id.clone())
+            };
+            let mut control_tasks: JoinSet<()> = JoinSet::new();
+            let mut interrupt_requested = false;
+            let mut interrupt_deadline: Option<tokio::time::Instant> = None;
+            let mut received_any_frame = false;
+
+            enum TurnEvent {
+                StdoutLine(Result<Option<String>, LineReadError>),
+                TriggerInterrupt,
+                InterruptTimeout,
+            }
+
+            loop {
+                while control_tasks.try_join_next().is_some() {}
+
+                if !interrupt_requested && (request.cancel.is_cancelled() || *interrupt_rx.borrow())
+                {
+                    interrupt_requested = true;
+                    interrupt_deadline = Some(tokio::time::Instant::now() + self.interrupt_grace);
+                    send_graceful_interrupt(&live.stdin).await;
+                    continue;
+                }
+
+                let next_event = tokio::select! {
+                    biased;
+                    () = async {
+                        if let Some(deadline) = interrupt_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if interrupt_deadline.is_some() => TurnEvent::InterruptTimeout,
+                    () = request.cancel.cancelled(), if !interrupt_requested => TurnEvent::TriggerInterrupt,
+                    changed = interrupt_rx.changed(), if !interrupt_requested => {
+                        if changed.is_ok() && *interrupt_rx.borrow() {
+                            TurnEvent::TriggerInterrupt
+                        } else {
+                            continue;
+                        }
+                    }
+                    line_res = read_bounded_line(&mut live.stdout, MAX_NDJSON_LINE_BYTES) => {
+                        TurnEvent::StdoutLine(line_res)
+                    }
+                };
+
+                match next_event {
+                    TurnEvent::TriggerInterrupt => {
+                        interrupt_requested = true;
+                        interrupt_deadline =
+                            Some(tokio::time::Instant::now() + self.interrupt_grace);
+                        send_graceful_interrupt(&live.stdin).await;
+                    }
+                    TurnEvent::InterruptTimeout => {
+                        control_tasks.abort_all();
+                        if let Some(stuck) = live_guard.take() {
+                            stuck
+                                .terminate_and_cleanup(self.terminate_grace, false)
+                                .await;
+                        }
+                        return Err(AgentError::Interrupted {
+                            reason: "run interrupted (process tree force-terminated after graceful interrupt timeout)".to_owned(),
+                        });
+                    }
+                    TurnEvent::StdoutLine(Ok(Some(raw_line))) => {
+                        let trimmed = raw_line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+
+                        let wire_msg = match parse_wire_message(trimmed) {
+                            Ok(msg) => msg,
+                            Err(err) => {
+                                debug!(
+                                    error = %err,
+                                    "ignoring non-JSON diagnostic line on Claude CLI stdout"
+                                );
+                                continue;
+                            }
+                        };
+                        received_any_frame = true;
+
+                        match normalizer.normalize_message(wire_msg) {
+                            NormalizedAction::Events(events) => {
+                                for event in events {
+                                    if let AgentEvent::SessionStarted {
+                                        ref native_session_id,
+                                        ..
+                                    } = event
+                                    {
+                                        update_session_native_id(&session, native_session_id);
+                                        if spawned_with_fork {
+                                            mark_fork_consumed(&session);
+                                        }
+                                    }
+                                    sink.emit(event).await?;
+                                }
+                            }
+                            NormalizedAction::ControlRequest(ctrl_req) => {
+                                let stdin_clone = live.stdin.clone();
+                                let active_policy_handle = Arc::clone(&live.active_policy);
+                                let policy_snapshot = active_policy_handle
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .clone();
+                                let interactions_clone = Arc::clone(&request.interactions);
+                                let sink_clone = Arc::clone(&sink);
+
+                                control_tasks.spawn(async move {
+                                    let outcome = handle_inbound_control_request(
+                                        ctrl_req,
+                                        &policy_snapshot,
+                                        interactions_clone.as_ref(),
+                                    )
+                                    .await;
+
+                                    for post_event in outcome.post_events {
+                                        if let AgentEvent::PolicyModeChanged {
+                                            permission_mode,
+                                            plan_mode,
+                                        } = post_event
+                                        {
+                                            let mut policy_guard = active_policy_handle
+                                                .lock()
+                                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                            if let Some(pm) = permission_mode {
+                                                policy_guard.permission_mode = pm;
+                                            }
+                                            if let Some(plan) = plan_mode {
+                                                policy_guard.plan_mode = plan;
+                                            }
+                                        }
+                                        if let Err(err) = sink_clone.emit(post_event).await {
+                                            debug!(
+                                                error = %err,
+                                                "failed to emit post-control event to sink"
+                                            );
+                                        }
+                                    }
+
+                                    if let Err(err) =
+                                        stdin_clone.write_json(&outcome.response_json).await
+                                    {
+                                        debug!(
+                                            error = %err,
+                                            "failed writing control_response to Claude CLI stdin"
+                                        );
+                                    }
+                                });
+                            }
+                            NormalizedAction::ControlResponse(ctrl_resp) => {
+                                debug!(
+                                    response = ?ctrl_resp.response,
+                                    "received Claude CLI control_response"
+                                );
+                            }
+                            NormalizedAction::Completed { events, outcome } => {
+                                control_tasks.abort_all();
+                                if let Some(ref native_id) = outcome.native_session_id {
+                                    update_session_native_id(&session, native_id);
+                                    if spawned_with_fork {
+                                        mark_fork_consumed(&session);
+                                    }
+                                }
+                                if interrupt_requested {
+                                    return Err(AgentError::Interrupted {
+                                        reason: "run interrupted".to_owned(),
+                                    });
+                                }
+                                for event in events {
+                                    sink.emit(event).await?;
+                                }
+                                return Ok(outcome);
+                            }
+                            NormalizedAction::Failed { events, error } => {
+                                control_tasks.abort_all();
+                                for event in events {
+                                    sink.emit(event).await?;
+                                }
+                                if interrupt_requested {
+                                    return Err(AgentError::Interrupted {
+                                        reason: "run interrupted".to_owned(),
+                                    });
+                                }
+                                return Err(error);
+                            }
+                        }
+                    }
+                    TurnEvent::StdoutLine(Ok(None)) => {
+                        control_tasks.abort_all();
+                        let (exit_code, stderr_text) = if let Some(mut exited) = live_guard.take() {
+                            let status =
+                                tokio::time::timeout(Duration::from_secs(2), exited.child.wait())
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok);
+                            if tokio::time::timeout(
+                                Duration::from_millis(150),
+                                &mut exited.stderr_task,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                debug!("stderr collector did not drain within 150ms on EOF");
+                            }
+                            exited.stderr_task.abort();
+                            let stderr_summary = exited.collect_stderr_summary();
+                            if status.is_some() {
+                                exited.unregister_process_record();
+                            } else {
+                                exited
+                                    .terminate_and_cleanup(self.terminate_grace, false)
+                                    .await;
+                            }
+                            (status.and_then(|s| s.code()), stderr_summary)
+                        } else {
+                            (None, String::new())
+                        };
+
+                        if interrupt_requested {
+                            return Err(AgentError::Interrupted {
+                                reason: "run interrupted".to_owned(),
+                            });
+                        }
+
+                        if reused_existing
+                            && !retried_stale_reuse
+                            && !received_any_frame
+                            && !request.cancel.is_cancelled()
+                        {
+                            debug!(
+                                exit_code = ?exit_code,
+                                "reused resident Claude process exited before emitting turn frames; respawning once"
+                            );
+                            retried_stale_reuse = true;
+                            continue 'turn_attempt;
+                        }
+
+                        let detail = if !stderr_text.trim().is_empty() {
+                            stderr_text.trim().to_owned()
+                        } else if let Some(code) = exit_code {
+                            format!(
+                                "Claude Code CLI exited with status {code} before emitting terminal result"
+                            )
+                        } else {
+                            "Claude Code CLI closed stdout before emitting terminal result"
+                                .to_owned()
+                        };
+
+                        return Err(classify_claude_error(
+                            &detail,
+                            normalizer.native_session_id().map(ToOwned::to_owned),
+                            None,
+                        ));
+                    }
+                    TurnEvent::StdoutLine(Err(line_err)) => {
+                        control_tasks.abort_all();
+                        if let Some(bad) = live_guard.take() {
+                            bad.terminate_and_cleanup(self.terminate_grace, false).await;
+                        }
+                        return Err(AgentError::Protocol {
+                            code: None,
+                            message: line_err.to_string(),
+                        });
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -432,535 +950,42 @@ impl AgentAdapter for ClaudeAdapter {
         request: SendTurnRequest,
         sink: Arc<dyn RunEventSink>,
     ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
+        Box::pin(async move { self.run_turn_internal(request, sink, false).await })
+    }
+
+    fn compaction_support(&self, _config: &AgentLaunchConfig) -> AgentCompactionSupport {
+        AgentCompactionSupport {
+            supported: true,
+            supports_instructions: true,
+        }
+    }
+
+    fn compact_turn<'a>(
+        &'a self,
+        request: CompactTurnRequest,
+        sink: Arc<dyn RunEventSink>,
+    ) -> BoxFuture<'a, Result<TurnOutcome, AgentError>> {
         Box::pin(async move {
-            if request.cancel.is_cancelled() {
-                return Err(AgentError::Interrupted {
-                    reason: "run interrupted before turn started".to_owned(),
-                });
-            }
-
-            let session =
-                self.get_session(&request.session_id)
-                    .ok_or_else(|| AgentError::Process {
-                        message: format!(
-                            "unknown Claude adapter session handle `{}`",
-                            request.session_id
-                        ),
-                    })?;
-
-            // Reset session-level interrupt latch for this fresh turn.
-            let _ = session.interrupt_tx.send_replace(false);
-            let mut interrupt_rx = session.interrupt_tx.subscribe();
-
-            let mut live_guard = session.live.lock().await;
-            let mut retried_stale_reuse = false;
-
-            'turn_attempt: loop {
-                let effective_mcp = request
-                    .mcp_endpoint
-                    .clone()
-                    .or_else(|| session.mcp_endpoint.clone());
-                let effective_compiled_mcp = if !request.compiled_mcp.is_empty()
-                    || !request.capabilities_fingerprint.is_empty()
-                {
-                    &request.compiled_mcp
-                } else {
-                    &session.compiled_mcp
-                };
-                let effective_fingerprint = if !request.capabilities_fingerprint.is_empty() {
-                    request.capabilities_fingerprint.as_str()
-                } else {
-                    session.capabilities_fingerprint.as_str()
-                };
-                let effective_claude_settings = if request.claude_settings_json.is_some()
-                    || !request.capabilities_fingerprint.is_empty()
-                {
-                    request.claude_settings_json.as_ref()
-                } else {
-                    session.claude_settings_json.as_ref()
-                };
-                let effective_cwd = if request.cwd.as_os_str().is_empty() {
-                    session.cwd.clone()
-                } else {
-                    request.cwd.clone()
-                };
-
-                // Reuse live resident process ONLY if still alive AND its active policy, MCP
-                // endpoint, disabled-skill settings, capabilities fingerprint, and working
-                // directory all match the incoming turn.
-                let needs_spawn = match live_guard.as_mut() {
-                    Some(existing) => {
-                        let policy_matches = existing
-                            .active_policy
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .eq(&request.policy);
-                        !existing.is_alive()
-                            || !policy_matches
-                            || existing.active_mcp_endpoint != effective_mcp
-                            || existing.active_claude_settings.as_ref() != effective_claude_settings
-                            || existing.active_capabilities_fingerprint != effective_fingerprint
-                            || existing.active_cwd != effective_cwd
-                    }
-                    None => true,
-                };
-                let reused_existing = !needs_spawn;
-
-                let stored_resume = session
-                    .resume_native_session_id
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone();
-                let effective_resume_id =
-                    stored_resume.or_else(|| request.native_session_id.clone());
-
-                let mut spawned_with_fork = false;
-                if needs_spawn {
-                    if let Some(stale) = live_guard.take() {
-                        stale
-                            .terminate_and_cleanup(self.terminate_grace, true)
-                            .await;
-                    }
-
-                    let binary_path = match resolve_claude_binary(&session.launch_config) {
-                        BinaryResolution::Found(path) => path,
-                        BinaryResolution::NotFound { reason } => {
-                            return Err(AgentError::Unavailable { message: reason });
-                        }
-                    };
-
-                    let fork_already_consumed = *session
-                        .fork_consumed
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let should_fork = session.fork_session
-                        && effective_resume_id.is_some()
-                        && !fork_already_consumed;
-                    spawned_with_fork = should_fork;
-
-                    let runtime_root = session
-                        .launch_config
-                        .profile_dir
-                        .clone()
-                        .unwrap_or_else(|| std::env::temp_dir().join("pigcode-claude-runtime"));
-
-                    let mcp_config_file =
-                        if effective_mcp.is_some() || !effective_compiled_mcp.is_empty() {
-                            let payload = McpManager::build_claude_mcp_config_json(
-                                effective_mcp.as_ref(),
-                                effective_compiled_mcp,
-                            );
-                            let file = RuntimeTempFile::create_json(&runtime_root, "mcp", &payload)
-                            .map_err(|err| AgentError::Internal {
-                                message: format!(
-                                    "failed to create 0o600 Claude --mcp-config temp file: {err}"
-                                ),
-                            })?;
-                            Some(file)
-                        } else {
-                            None
-                        };
-
-                    let claude_settings_file =
-                        if let Some(settings_json) = effective_claude_settings {
-                            let file = RuntimeTempFile::create_json(
-                                &runtime_root,
-                                "claude-settings",
-                                settings_json,
-                            )
-                            .map_err(|err| AgentError::Internal {
-                                message: format!(
-                                    "failed to create 0o600 Claude --settings temp file: {err}"
-                                ),
-                            })?;
-                            Some(file)
-                        } else {
-                            None
-                        };
-
-                    let args = build_launch_args(&ClaudeLaunchSpec {
-                        policy: &request.policy,
-                        resume_native_session_id: effective_resume_id.as_deref(),
-                        fork_session: should_fork,
-                        mcp_endpoint: if mcp_config_file.is_some() {
-                            None
-                        } else {
-                            effective_mcp.as_ref()
-                        },
-                        mcp_config_path: mcp_config_file.as_ref().map(RuntimeTempFile::path),
-                        strict_mcp_config: mcp_config_file.is_some(),
-                        settings_path: claude_settings_file.as_ref().map(RuntimeTempFile::path),
-                        user_launch_args: &session.launch_config.launch_args,
-                    })?;
-
-                    let mut spawned = spawn_claude_process(
-                        &binary_path,
-                        &args,
-                        Some(&effective_cwd),
-                        &session.launch_config,
-                        self.process_tree.as_ref(),
-                        Some(&session.session_id),
-                        Some(&request.run_id.0),
-                    )?;
-
-                    let Some(stdin_pipe) = spawned.child.stdin.take() else {
-                        return Err(AgentError::Process {
-                            message: "spawned Claude Code CLI missing piped stdin".to_owned(),
-                        });
-                    };
-                    let Some(stdout_pipe) = spawned.child.stdout.take() else {
-                        return Err(AgentError::Process {
-                            message: "spawned Claude Code CLI missing piped stdout".to_owned(),
-                        });
-                    };
-                    let stderr_pipe = spawned.child.stderr.take();
-                    let stderr_tail =
-                        Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL_LINES)));
-                    let stderr_task = spawn_stderr_collector(stderr_pipe, Arc::clone(&stderr_tail));
-
-                    *live_guard = Some(LiveClaudeProcess {
-                        child: spawned.child,
-                        stdin: StdinWriter::new(stdin_pipe),
-                        stdout: BufReader::new(stdout_pipe),
-                        stderr_tail,
-                        stderr_task,
-                        tracked: spawned.tracked,
-                        registry: spawned.registry,
-                        active_policy: Arc::new(Mutex::new(request.policy.clone())),
-                        active_mcp_endpoint: effective_mcp,
-                        active_claude_settings: effective_claude_settings.cloned(),
-                        active_capabilities_fingerprint: effective_fingerprint.to_owned(),
-                        _mcp_config_file: mcp_config_file,
-                        _claude_settings_file: claude_settings_file,
-                        active_cwd: effective_cwd,
-                    });
-                }
-
-                let Some(live) = live_guard.as_mut() else {
-                    return Err(AgentError::Internal {
-                        message: "live Claude process unexpectedly absent after spawn".to_owned(),
-                    });
-                };
-
-                // Transmit the user turn payload over bidirectional `stream-json` stdin.
-                let user_msg = if request.attachments.is_empty() {
-                    build_user_message_json(&request.prompt, &[])?
-                } else {
-                    let prompt_owned = request.prompt.clone();
-                    let attachments_owned = request.attachments.clone();
-                    tokio::task::spawn_blocking(move || {
-                        build_user_message_json(&prompt_owned, &attachments_owned)
-                    })
-                    .await
-                    .map_err(|err| AgentError::Internal {
-                        message: format!("attachment encoding task failed: {err}"),
-                    })??
-                };
-                if let Err(write_err) = live.stdin.write_json(&user_msg).await {
-                    if let Some(dead) = live_guard.take() {
-                        let stderr_text = dead.collect_stderr_summary();
-                        dead.terminate_and_cleanup(self.terminate_grace, false)
-                            .await;
-                        if reused_existing && !retried_stale_reuse && !request.cancel.is_cancelled()
-                        {
-                            debug!(
-                                error = %write_err,
-                                "reused resident Claude process closed stdin; respawning once"
-                            );
-                            retried_stale_reuse = true;
-                            continue 'turn_attempt;
-                        }
-                        if matches_session_not_found_message(&stderr_text) {
-                            return Err(AgentError::SessionNotFound {
-                                native_session_id: effective_resume_id,
-                                message: stderr_text,
-                            });
-                        }
-                    }
-                    return Err(write_err);
-                }
-
-                let mut normalizer = StreamNormalizer::new(effective_resume_id.clone());
-                let mut control_tasks: JoinSet<()> = JoinSet::new();
-                let mut interrupt_requested = false;
-                let mut interrupt_deadline: Option<tokio::time::Instant> = None;
-                let mut received_any_frame = false;
-
-                enum TurnEvent {
-                    StdoutLine(Result<Option<String>, LineReadError>),
-                    TriggerInterrupt,
-                    InterruptTimeout,
-                }
-
-                loop {
-                    // Reap any completed background control-request tasks to prevent unbounded growth.
-                    while control_tasks.try_join_next().is_some() {}
-
-                    if !interrupt_requested
-                        && (request.cancel.is_cancelled() || *interrupt_rx.borrow())
-                    {
-                        interrupt_requested = true;
-                        interrupt_deadline =
-                            Some(tokio::time::Instant::now() + self.interrupt_grace);
-                        send_graceful_interrupt(&live.stdin).await;
-                        continue;
-                    }
-
-                    let next_event = tokio::select! {
-                        biased;
-                        () = async {
-                            if let Some(deadline) = interrupt_deadline {
-                                tokio::time::sleep_until(deadline).await;
-                            } else {
-                                std::future::pending::<()>().await;
-                            }
-                        }, if interrupt_deadline.is_some() => TurnEvent::InterruptTimeout,
-                        () = request.cancel.cancelled(), if !interrupt_requested => TurnEvent::TriggerInterrupt,
-                        changed = interrupt_rx.changed(), if !interrupt_requested => {
-                            if changed.is_ok() && *interrupt_rx.borrow() {
-                                TurnEvent::TriggerInterrupt
-                            } else {
-                                continue;
-                            }
-                        }
-                        line_res = read_bounded_line(&mut live.stdout, MAX_NDJSON_LINE_BYTES) => {
-                            TurnEvent::StdoutLine(line_res)
-                        }
-                    };
-
-                    match next_event {
-                        TurnEvent::TriggerInterrupt => {
-                            interrupt_requested = true;
-                            interrupt_deadline =
-                                Some(tokio::time::Instant::now() + self.interrupt_grace);
-                            send_graceful_interrupt(&live.stdin).await;
-                        }
-                        TurnEvent::InterruptTimeout => {
-                            control_tasks.abort_all();
-                            if let Some(stuck) = live_guard.take() {
-                                stuck
-                                    .terminate_and_cleanup(self.terminate_grace, false)
-                                    .await;
-                            }
-                            return Err(AgentError::Interrupted {
-                                reason: "run interrupted (process tree force-terminated after graceful interrupt timeout)".to_owned(),
-                            });
-                        }
-                        TurnEvent::StdoutLine(Ok(Some(raw_line))) => {
-                            let trimmed = raw_line.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-
-                            let wire_msg = match parse_wire_message(trimmed) {
-                                Ok(msg) => msg,
-                                Err(err) => {
-                                    debug!(
-                                        error = %err,
-                                        "ignoring non-JSON diagnostic line on Claude CLI stdout"
-                                    );
-                                    continue;
-                                }
-                            };
-                            received_any_frame = true;
-
-                            match normalizer.normalize_message(wire_msg) {
-                                NormalizedAction::Events(events) => {
-                                    for event in events {
-                                        if let AgentEvent::SessionStarted {
-                                            ref native_session_id,
-                                            ..
-                                        } = event
-                                        {
-                                            update_session_native_id(&session, native_session_id);
-                                            if spawned_with_fork {
-                                                mark_fork_consumed(&session);
-                                            }
-                                        }
-                                        sink.emit(event).await?;
-                                    }
-                                }
-                                NormalizedAction::ControlRequest(ctrl_req) => {
-                                    let stdin_clone = live.stdin.clone();
-                                    let active_policy_handle = Arc::clone(&live.active_policy);
-                                    let policy_snapshot = active_policy_handle
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                        .clone();
-                                    let interactions_clone = Arc::clone(&request.interactions);
-                                    let sink_clone = Arc::clone(&sink);
-
-                                    control_tasks.spawn(async move {
-                                        let outcome = handle_inbound_control_request(
-                                            ctrl_req,
-                                            &policy_snapshot,
-                                            interactions_clone.as_ref(),
-                                        )
-                                        .await;
-
-                                        for post_event in outcome.post_events {
-                                            if let AgentEvent::PolicyModeChanged {
-                                                permission_mode,
-                                                plan_mode,
-                                            } = post_event
-                                            {
-                                                let mut policy_guard = active_policy_handle
-                                                    .lock()
-                                                    .unwrap_or_else(|poisoned| {
-                                                        poisoned.into_inner()
-                                                    });
-                                                if let Some(pm) = permission_mode {
-                                                    policy_guard.permission_mode = pm;
-                                                }
-                                                if let Some(plan) = plan_mode {
-                                                    policy_guard.plan_mode = plan;
-                                                }
-                                            }
-                                            if let Err(err) = sink_clone.emit(post_event).await {
-                                                debug!(
-                                                    error = %err,
-                                                    "failed to emit post-control event to sink"
-                                                );
-                                            }
-                                        }
-
-                                        if let Err(err) =
-                                            stdin_clone.write_json(&outcome.response_json).await
-                                        {
-                                            debug!(
-                                                error = %err,
-                                                "failed writing control_response to Claude CLI stdin"
-                                            );
-                                        }
-                                    });
-                                }
-                                NormalizedAction::ControlResponse(ctrl_resp) => {
-                                    debug!(
-                                        response = ?ctrl_resp.response,
-                                        "received Claude CLI control_response"
-                                    );
-                                }
-                                NormalizedAction::Completed { events, outcome } => {
-                                    control_tasks.abort_all();
-                                    if let Some(ref native_id) = outcome.native_session_id {
-                                        update_session_native_id(&session, native_id);
-                                        if spawned_with_fork {
-                                            mark_fork_consumed(&session);
-                                        }
-                                    }
-                                    if interrupt_requested {
-                                        return Err(AgentError::Interrupted {
-                                            reason: "run interrupted".to_owned(),
-                                        });
-                                    }
-                                    for event in events {
-                                        sink.emit(event).await?;
-                                    }
-                                    return Ok(outcome);
-                                }
-                                NormalizedAction::Failed { events, error } => {
-                                    control_tasks.abort_all();
-                                    for event in events {
-                                        sink.emit(event).await?;
-                                    }
-                                    if interrupt_requested {
-                                        return Err(AgentError::Interrupted {
-                                            reason: "run interrupted".to_owned(),
-                                        });
-                                    }
-                                    return Err(error);
-                                }
-                            }
-                        }
-                        TurnEvent::StdoutLine(Ok(None)) => {
-                            control_tasks.abort_all();
-                            let (exit_code, stderr_text) = if let Some(mut exited) =
-                                live_guard.take()
-                            {
-                                let status = tokio::time::timeout(
-                                    Duration::from_secs(2),
-                                    exited.child.wait(),
-                                )
-                                .await
-                                .ok()
-                                .and_then(Result::ok);
-                                // Allow stderr collector a brief moment to flush remaining lines.
-                                if tokio::time::timeout(
-                                    Duration::from_millis(150),
-                                    &mut exited.stderr_task,
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    debug!("stderr collector did not drain within 150ms on EOF");
-                                }
-                                exited.stderr_task.abort();
-                                let stderr_summary = exited.collect_stderr_summary();
-                                if status.is_some() {
-                                    exited.unregister_process_record();
-                                } else {
-                                    // Child did not exit within 2s of stdout EOF: terminate its
-                                    // entire process tree so no lingering child/grandchild survives.
-                                    exited
-                                        .terminate_and_cleanup(self.terminate_grace, false)
-                                        .await;
-                                }
-                                (status.and_then(|s| s.code()), stderr_summary)
-                            } else {
-                                (None, String::new())
-                            };
-
-                            if interrupt_requested {
-                                return Err(AgentError::Interrupted {
-                                    reason: "run interrupted".to_owned(),
-                                });
-                            }
-
-                            // If a reused resident process exited between turns before emitting any
-                            // frame for this turn, respawn cleanly once (avoiding TOCTOU race).
-                            if reused_existing
-                                && !retried_stale_reuse
-                                && !received_any_frame
-                                && !request.cancel.is_cancelled()
-                            {
-                                debug!(
-                                    exit_code = ?exit_code,
-                                    "reused resident Claude process exited before emitting turn frames; respawning once"
-                                );
-                                retried_stale_reuse = true;
-                                continue 'turn_attempt;
-                            }
-
-                            let detail = if !stderr_text.trim().is_empty() {
-                                stderr_text.trim().to_owned()
-                            } else if let Some(code) = exit_code {
-                                format!(
-                                    "Claude Code CLI exited with status {code} before emitting terminal result"
-                                )
-                            } else {
-                                "Claude Code CLI closed stdout before emitting terminal result"
-                                    .to_owned()
-                            };
-
-                            return Err(classify_claude_error(
-                                &detail,
-                                normalizer.native_session_id().map(ToOwned::to_owned),
-                                None,
-                            ));
-                        }
-                        TurnEvent::StdoutLine(Err(line_err)) => {
-                            control_tasks.abort_all();
-                            if let Some(bad) = live_guard.take() {
-                                bad.terminate_and_cleanup(self.terminate_grace, false).await;
-                            }
-                            return Err(AgentError::Protocol {
-                                code: None,
-                                message: line_err.to_string(),
-                            });
-                        }
-                    }
-                }
-            }
+            let prompt = format_compact_command_text(request.instructions.as_deref());
+            let send_req = SendTurnRequest {
+                session_id: request.session_id,
+                host_session_id: request.host_session_id,
+                native_session_id: request.native_session_id,
+                thread_id: request.thread_id,
+                run_id: request.run_id,
+                cwd: request.cwd,
+                prompt,
+                attachments: Vec::new(),
+                skill_refs: Vec::new(),
+                policy: request.policy,
+                mcp_endpoint: request.mcp_endpoint,
+                compiled_mcp: request.compiled_mcp,
+                claude_settings_json: request.claude_settings_json,
+                capabilities_fingerprint: request.capabilities_fingerprint,
+                cancel: request.cancel,
+                interactions: request.interactions,
+            };
+            self.run_turn_internal(send_req, sink, true).await
         })
     }
 

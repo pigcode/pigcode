@@ -89,6 +89,27 @@ struct TrackedTool {
     output_buf: String,
 }
 
+/// Final classification of an ACP `/compact` command turn (aligned with Orca `acpCompactionEnd`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpCompactionOutcome {
+    Compacted {
+        pre_tokens: Option<u64>,
+        post_tokens: Option<u64>,
+        usage_fresh: bool,
+    },
+    Skipped(String),
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AcpCompactionStatus {
+    InProgress,
+    Completed,
+    Cancelled,
+    Failed(Option<String>),
+}
+
 /// Stateful per-turn normalizer that merges streaming text/reasoning chunks into persisted
 /// messages while emitting real-time [`AgentEvent::Delta`] increments and tracking tool state.
 #[derive(Debug, Default)]
@@ -101,6 +122,16 @@ pub struct TurnNormalizer {
     tools: HashMap<String, TrackedTool>,
     generated_tool_seq: u64,
     latest_usage: Option<TurnUsageStats>,
+    /// True during an explicit `/compact` command turn (absorbs internal text/thought output).
+    compact_mode: bool,
+    /// True for agents like Antigravity (`agy`) whose `usage_update` during compaction reports
+    /// the summarization call's pre-compaction total rather than compacted context (Orca parity).
+    compaction_usage_is_stale: bool,
+    compact_reply: String,
+    compact_failed: Option<String>,
+    compact_cancelled: bool,
+    compact_usage_reported: bool,
+    passive_compaction_emitted: bool,
 }
 
 impl TurnNormalizer {
@@ -108,6 +139,16 @@ impl TurnNormalizer {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a normalizer configured for an explicit `/compact` command turn.
+    #[must_use]
+    pub fn new_compact(compaction_usage_is_stale: bool) -> Self {
+        Self {
+            compact_mode: true,
+            compaction_usage_is_stale,
+            ..Self::default()
+        }
     }
 
     /// Processes a single ACP `session/update` notification `params` payload.
@@ -128,10 +169,21 @@ impl TurnNormalizer {
 
         match kind {
             "agent_message_chunk" => {
-                self.handle_agent_message_chunk(update, parent_tool_use_id, &mut out);
+                if self.compact_mode {
+                    if let Some(chunk) = extract_chunk_text(update) {
+                        self.compact_reply.push_str(&chunk);
+                    }
+                    out.events.push(AgentEvent::Activity);
+                } else {
+                    self.handle_agent_message_chunk(update, parent_tool_use_id, &mut out);
+                }
             }
             "agent_thought_chunk" => {
-                self.handle_agent_thought_chunk(update, parent_tool_use_id, &mut out);
+                if self.compact_mode {
+                    out.events.push(AgentEvent::Activity);
+                } else {
+                    self.handle_agent_thought_chunk(update, parent_tool_use_id, &mut out);
+                }
             }
             "tool_call" => {
                 self.handle_tool_call(update, parent_tool_use_id, &mut out);
@@ -182,15 +234,31 @@ impl TurnNormalizer {
                 out.events.push(AgentEvent::Activity);
             }
             "usage_update" => {
-                if let Some(stats) = extract_usage_from_acp_value(update) {
-                    let merged = merge_acp_usage(Some(stats), self.latest_usage.clone())
-                        .expect("non-empty usage");
-                    self.latest_usage = Some(merged.clone());
-                    out.events.push(AgentEvent::ContextUsageUpdated(merged));
+                if self.compact_mode && self.compaction_usage_is_stale {
+                    // Antigravity (`agy`) emits the summarization call's pre-compaction total here;
+                    // drop it to match Orca `ANTIGRAVITY_ACP_DIALECT.compactionUsageIsStale`.
+                    out.events.push(AgentEvent::Activity);
+                } else {
+                    if let Some(stats) = extract_usage_from_acp_value(update) {
+                        let merged = merge_acp_usage(Some(stats), self.latest_usage.clone())
+                            .expect("non-empty usage");
+                        self.latest_usage = Some(merged.clone());
+                        if self.compact_mode {
+                            self.compact_usage_reported = true;
+                        }
+                        out.events.push(AgentEvent::ContextUsageUpdated(merged));
+                    }
+                    out.events.push(AgentEvent::Activity);
                 }
-                out.events.push(AgentEvent::Activity);
             }
-            "user_message_chunk" | "session_info_update" => {
+            "compaction_update" | "session_info_update" => {
+                if let Some(status) = parse_acp_compaction_status(kind, update) {
+                    self.handle_compaction_status(status, &mut out);
+                } else {
+                    out.events.push(AgentEvent::Activity);
+                }
+            }
+            "user_message_chunk" => {
                 out.events.push(AgentEvent::Activity);
             }
             other => {
@@ -223,6 +291,159 @@ impl TurnNormalizer {
         };
         (events, final_text)
     }
+
+    fn handle_compaction_status(
+        &mut self,
+        status: AcpCompactionStatus,
+        out: &mut NormalizedUpdate,
+    ) {
+        if self.compact_mode {
+            match status {
+                AcpCompactionStatus::InProgress | AcpCompactionStatus::Completed => {
+                    out.events.push(AgentEvent::Activity);
+                }
+                AcpCompactionStatus::Cancelled => {
+                    self.compact_cancelled = true;
+                    out.events.push(AgentEvent::Activity);
+                }
+                AcpCompactionStatus::Failed(err) => {
+                    self.compact_failed =
+                        Some(err.unwrap_or_else(|| "Agent 原生上下文压缩失败".to_owned()));
+                    out.events.push(AgentEvent::Activity);
+                }
+            }
+            return;
+        }
+
+        // Passive auto-compaction during a normal turn.
+        if matches!(status, AcpCompactionStatus::Completed) && !self.passive_compaction_emitted {
+            self.passive_compaction_emitted = true;
+            out.events.push(AgentEvent::ContextCompacted {
+                pre_tokens: None,
+                post_tokens: None,
+                summary: None,
+                usage_fresh: false,
+            });
+        } else {
+            out.events.push(AgentEvent::Activity);
+        }
+    }
+
+    /// Evaluates the final outcome of an explicit `/compact` ACP command turn (exact parity with
+    /// Orca `acpCompactionEnd`).
+    pub fn finish_compaction(&mut self, stop_reason: Option<&str>) -> AcpCompactionOutcome {
+        if stop_reason == Some("cancelled") || self.compact_cancelled {
+            return AcpCompactionOutcome::Cancelled;
+        }
+        if let Some(err) = self.compact_failed.take() {
+            return AcpCompactionOutcome::Failed(err);
+        }
+        let reply_trimmed = self.compact_reply.trim();
+        if is_acp_compaction_skipped_reply(reply_trimmed) {
+            return AcpCompactionOutcome::Skipped(reply_trimmed.to_owned());
+        }
+        let (pre_tokens, post_tokens) = parse_compaction_reply_tokens(reply_trimmed);
+        AcpCompactionOutcome::Compacted {
+            pre_tokens,
+            post_tokens,
+            usage_fresh: self.compact_usage_reported,
+        }
+    }
+}
+
+/// Parses standard ACP `compaction_update` and OpenCode's `session_info_update._meta["opencode/compaction"]`
+/// marker (exact parity with Orca `opencode-dialect.ts`).
+fn parse_acp_compaction_status(kind: &str, update: &Value) -> Option<AcpCompactionStatus> {
+    if kind == "compaction_update" {
+        let status = update.get("status").and_then(Value::as_str)?;
+        return match status {
+            "in_progress" | "started" => Some(AcpCompactionStatus::InProgress),
+            "completed" => Some(AcpCompactionStatus::Completed),
+            "cancelled" => Some(AcpCompactionStatus::Cancelled),
+            "failed" => {
+                let err = update
+                    .get("error")
+                    .and_then(|e| {
+                        e.as_str()
+                            .or_else(|| e.get("message").and_then(Value::as_str))
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                Some(AcpCompactionStatus::Failed(err))
+            }
+            _ => None,
+        };
+    }
+
+    if kind == "session_info_update" {
+        let marker = update
+            .get("_meta")
+            .and_then(|m| m.get("opencode/compaction"))
+            .and_then(Value::as_object)?;
+        let status = marker.get("status").and_then(Value::as_str)?;
+        return match status {
+            "started" | "in_progress" => Some(AcpCompactionStatus::InProgress),
+            "completed" => Some(AcpCompactionStatus::Completed),
+            "failed" => {
+                let err_obj = marker.get("error").and_then(Value::as_object);
+                let err_type = err_obj
+                    .and_then(|e| e.get("type"))
+                    .and_then(Value::as_str)
+                    .or_else(|| marker.get("reason").and_then(Value::as_str))
+                    .unwrap_or("");
+                if matches!(err_type, "aborted" | "compaction.interrupted") {
+                    return Some(AcpCompactionStatus::Cancelled);
+                }
+                let err_msg = err_obj
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !(err_type == "compaction.failed" && s.contains('\n')))
+                    .map(ToOwned::to_owned);
+                Some(AcpCompactionStatus::Failed(err_msg))
+            }
+            _ => None,
+        };
+    }
+    None
+}
+
+fn is_acp_compaction_skipped_reply(reply: &str) -> bool {
+    if reply.is_empty() {
+        return false;
+    }
+    let lower = reply.to_ascii_lowercase();
+    lower.contains("nothing to compact")
+        || lower.contains("session too small")
+        || lower.contains("too few messages")
+        || lower.contains("already compact")
+        || reply.contains("无需压缩")
+}
+
+/// Parses optional `Tokens: 32639 -> 17109` or `64,000 -> 11,000` metrics reported in ACP replies.
+fn parse_compaction_reply_tokens(reply: &str) -> (Option<u64>, Option<u64>) {
+    let Some(arrow_pos) = reply.find("->").or_else(|| reply.find('→')) else {
+        return (None, None);
+    };
+    let arrow_len = if reply[arrow_pos..].starts_with("->") {
+        2
+    } else {
+        '→'.len_utf8()
+    };
+    let parse_num = |raw: &str| -> Option<u64> {
+        let cleaned: String = raw.chars().filter(char::is_ascii_digit).collect();
+        cleaned.parse::<u64>().ok().filter(|&v| v > 0)
+    };
+    let before = reply[..arrow_pos]
+        .split(|c: char| !c.is_ascii_digit() && c != ',')
+        .rfind(|s| s.chars().any(|c| c.is_ascii_digit()))
+        .and_then(parse_num);
+    let after = reply[arrow_pos + arrow_len..]
+        .split(|c: char| !c.is_ascii_digit() && c != ',')
+        .find(|s| s.chars().any(|c| c.is_ascii_digit()))
+        .and_then(parse_num);
+    (before, after)
 }
 
 /// Extracts token/cost telemetry from an ACP `session/prompt` result or `usage_update` payload.
@@ -1808,5 +2029,106 @@ mod context_usage_tests {
         assert_eq!(merged.last_output_tokens, Some(600));
         assert_eq!(merged.last_reasoning_tokens, Some(120));
         assert_eq!(merged.cost_usd, Some(0.015));
+    }
+
+    #[test]
+    fn acp_compact_turn_handles_opencode_meta_and_aborted_cancellation() {
+        let mut norm = TurnNormalizer::new_compact(false);
+        let started = norm.handle_session_update(&json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": {
+                "opencode/compaction": { "status": "started" }
+            }
+        }));
+        assert!(started.events.iter().all(|e| matches!(e, AgentEvent::Activity)));
+
+        // Assistant text chunks during compact mode must be absorbed (no visible bubble)
+        // while preserving any `Tokens: X -> Y` token telemetry in the hidden reply buffer.
+        let absorbed = norm.handle_session_update(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Compacted conversation. Tokens: 64,000 -> 11,000" }
+        }));
+        assert!(absorbed.events.iter().all(|e| matches!(e, AgentEvent::Activity)));
+
+        let done = norm.handle_session_update(&json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": {
+                "opencode/compaction": { "status": "completed" }
+            }
+        }));
+        assert!(done.events.iter().all(|e| matches!(e, AgentEvent::Activity)));
+        assert_eq!(
+            norm.finish_compaction(Some("end_turn")),
+            AcpCompactionOutcome::Compacted {
+                pre_tokens: Some(64_000),
+                post_tokens: Some(11_000),
+                usage_fresh: false,
+            }
+        );
+
+        // OpenCode `error.type == "compaction.interrupted"` / `"aborted"` maps to Cancelled.
+        let mut cancelled_norm = TurnNormalizer::new_compact(false);
+        let _ = cancelled_norm.handle_session_update(&json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": {
+                "opencode/compaction": {
+                    "status": "failed",
+                    "error": { "type": "compaction.interrupted" }
+                }
+            }
+        }));
+        assert_eq!(
+            cancelled_norm.finish_compaction(Some("end_turn")),
+            AcpCompactionOutcome::Cancelled
+        );
+
+        // Passive auto-compaction during a normal prompt turn emits `ContextCompacted` directly.
+        let mut normal_norm = TurnNormalizer::new();
+        let passive = normal_norm.handle_session_update(&json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": {
+                "opencode/compaction": { "status": "completed" }
+            }
+        }));
+        assert!(passive.events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ContextCompacted {
+                pre_tokens: None,
+                post_tokens: None,
+                usage_fresh: false,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn acp_compact_turn_suppresses_stale_antigravity_usage_update() {
+        let mut norm = TurnNormalizer::new_compact(true);
+        let stale_usage = norm.handle_session_update(&json!({
+            "sessionUpdate": "usage_update",
+            "used": 145_000,
+            "size": 200_000
+        }));
+        assert!(
+            !stale_usage
+                .events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ContextUsageUpdated(_))),
+            "Antigravity stale compaction usage_update must be suppressed"
+        );
+        assert!(norm.take_usage().is_none());
+
+        let _ = norm.handle_session_update(&json!({
+            "sessionUpdate": "compaction_update",
+            "status": "completed"
+        }));
+        assert_eq!(
+            norm.finish_compaction(Some("end_turn")),
+            AcpCompactionOutcome::Compacted {
+                pre_tokens: None,
+                post_tokens: None,
+                usage_fresh: false,
+            }
+        );
     }
 }

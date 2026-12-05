@@ -16,7 +16,7 @@ use pigcode_protocol::rpc::{ErrorCode, RpcFailure, RpcMessage};
 use serde_json::{Value, json};
 use tracing::debug;
 
-use crate::agents::{StartRunRequest, TurnImageAttachment};
+use crate::agents::{CompactThreadRequest, StartRunRequest, TurnImageAttachment};
 use crate::storage::{
     NewThread, ReceiptLookup, ThreadEventsQuery, ThreadPatch, compute_request_fingerprint,
 };
@@ -665,12 +665,63 @@ pub(crate) async fn handle_thread_compact(
     if parsed.thread_id.0.trim().is_empty() {
         return rpc_err(id, ErrorCode::InvalidParams, "threadId must not be empty");
     }
-    match dispatcher
-        .inner
-        .scheduler
-        .compact_thread(&parsed.thread_id, parsed.instructions)
+
+    let inner = dispatcher.inner();
+    let thread = match inner.storage.get_thread(parsed.thread_id.clone()).await {
+        Ok(Some(thread)) => thread,
+        Ok(None) => {
+            return rpc_err(
+                id,
+                ErrorCode::NotFound,
+                format!("thread not found: {}", parsed.thread_id.0),
+            );
+        }
+        Err(err) => return map_storage_error(id, err),
+    };
+
+    let sessions = inner
+        .storage
+        .list_agent_sessions(thread.id.clone())
         .await
-    {
+        .unwrap_or_default();
+    let active_session = sessions
+        .iter()
+        .rev()
+        .find(|s| {
+            s.status == crate::storage::AgentSessionStatus::Active
+                && s.native_session_id
+                    .as_deref()
+                    .is_some_and(|nid| !nid.trim().is_empty())
+        })
+        .or_else(|| {
+            sessions.iter().rev().find(|s| {
+                s.status != crate::storage::AgentSessionStatus::Stopped
+                    && s.native_session_id
+                        .as_deref()
+                        .is_some_and(|nid| !nid.trim().is_empty())
+            })
+        });
+
+    let target_instance_key = active_session
+        .and_then(|s| s.instance_id.clone().or_else(|| Some(s.agent_id.clone())))
+        .or_else(|| thread.last_instance_id.clone())
+        .or_else(|| thread.default_instance_id.clone())
+        .or_else(|| thread.last_agent_id.clone())
+        .unwrap_or_else(|| thread.default_agent_id.clone());
+
+    let resolved = match resolve_instance(dispatcher, &target_instance_key) {
+        Ok(inst) => inst,
+        Err(rpc_error) => return RpcMessage::Failure(RpcFailure::new(id, rpc_error)),
+    };
+
+    let mut req = CompactThreadRequest::new(thread.id);
+    req.instructions = parsed.instructions;
+    req.agent_id = Some(resolved.agent_id);
+    req.instance_id = Some(resolved.instance_id);
+    req.model_id = thread.last_model_id;
+    req.launch_config = Some(resolved.launch_config);
+
+    match inner.scheduler.compact_thread(req).await {
         Ok(res) => rpc_ok(id, &res),
         Err(err) => map_scheduler_error(id, err),
     }

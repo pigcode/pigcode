@@ -23,13 +23,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pigcode_host::agents::{
-    AGENT_FEATURE_FLAG_COUNT, AdapterSessionHandle, AgentAdapter, AgentDetection, AgentError,
-    AgentEvent, AgentFeatures, AgentLaunchConfig, AgentRegistry, AgentSlashCommand, ApprovalError,
-    ApprovalRequest, BUILTIN_TOOL_THREAD_READ, BoxFuture, CreateSessionRequest,
-    ExecutionPolicySnapshot, McpBridge, QuestionRequest, RUN_STALLED_NOTICE_KEY, RunEventSink,
-    RunScheduler, SESSION_HANDOFF_NOTICE_KEY, SameThreadPolicy, SchedulerConfig, SchedulerError,
-    SendTurnRequest, StartRunRequest, SteerRunRequest, SteerTurnRequest, build_instance_option,
-    estimate_tokens,
+    AGENT_FEATURE_FLAG_COUNT, AdapterSessionHandle, AgentAdapter, AgentCompactionSupport,
+    AgentDetection, AgentError, AgentEvent, AgentFeatures, AgentLaunchConfig, AgentRegistry,
+    AgentSlashCommand, ApprovalError, ApprovalRequest, BUILTIN_TOOL_THREAD_READ, BoxFuture,
+    CompactThreadRequest, CompactTurnRequest, CreateSessionRequest, ExecutionPolicySnapshot,
+    McpBridge, QuestionRequest, RUN_STALLED_NOTICE_KEY, RunEventSink, RunScheduler,
+    SESSION_HANDOFF_NOTICE_KEY, SameThreadPolicy, SchedulerConfig, SchedulerError, SendTurnRequest,
+    StartRunRequest, SteerRunRequest, SteerTurnRequest, build_instance_option, estimate_tokens,
 };
 #[cfg(unix)]
 use pigcode_host::agents::{
@@ -77,6 +77,15 @@ type SteerBehaviorFn = Arc<
     dyn Fn(SteerTurnRequest) -> BoxFuture<'static, Result<bool, AgentError>> + Send + Sync,
 >;
 
+type CompactBehaviorFn = Arc<
+    dyn Fn(
+            CompactTurnRequest,
+            Arc<dyn RunEventSink>,
+        ) -> BoxFuture<'static, Result<pigcode_host::agents::TurnOutcome, AgentError>>
+        + Send
+        + Sync,
+>;
+
 struct MockAdapter {
     id: String,
     display_name: String,
@@ -84,6 +93,8 @@ struct MockAdapter {
     create_fn: Option<CreateSessionBehaviorFn>,
     send_fn: TurnBehaviorFn,
     steer_fn: Option<SteerBehaviorFn>,
+    compaction_support: AgentCompactionSupport,
+    compact_fn: Option<CompactBehaviorFn>,
     interrupted_runs: Arc<Mutex<Vec<(String, RunId)>>>,
     disposed_sessions: Arc<Mutex<Vec<String>>>,
     custom_not_found_code: Option<i64>,
@@ -114,6 +125,8 @@ impl MockAdapter {
             create_fn: None,
             send_fn,
             steer_fn: None,
+            compaction_support: AgentCompactionSupport::default(),
+            compact_fn: None,
             interrupted_runs: Arc::new(Mutex::new(Vec::new())),
             disposed_sessions: Arc::new(Mutex::new(Vec::new())),
             custom_not_found_code: None,
@@ -127,6 +140,16 @@ impl MockAdapter {
 
     fn with_steer_turn(mut self, f: SteerBehaviorFn) -> Self {
         self.steer_fn = Some(f);
+        self
+    }
+
+    fn with_compaction(
+        mut self,
+        support: AgentCompactionSupport,
+        f: CompactBehaviorFn,
+    ) -> Self {
+        self.compaction_support = support;
+        self.compact_fn = Some(f);
         self
     }
 
@@ -226,6 +249,25 @@ impl AgentAdapter for MockAdapter {
             return steer_fn(request);
         }
         Box::pin(async { Ok(false) })
+    }
+
+    fn compaction_support(&self, _config: &AgentLaunchConfig) -> AgentCompactionSupport {
+        self.compaction_support
+    }
+
+    fn compact_turn<'a>(
+        &'a self,
+        request: CompactTurnRequest,
+        sink: Arc<dyn RunEventSink>,
+    ) -> BoxFuture<'a, Result<pigcode_host::agents::TurnOutcome, AgentError>> {
+        if let Some(ref compact_fn) = self.compact_fn {
+            return compact_fn(request, sink);
+        }
+        Box::pin(async {
+            Err(AgentError::Internal {
+                message: "mock adapter does not support compaction".to_owned(),
+            })
+        })
     }
 
     fn interrupt<'a>(
@@ -2589,42 +2631,116 @@ async fn run_scheduler_rewind_fork_and_compact_sync_workspace_timeline_and_agent
     let seen_prompts = Arc::new(Mutex::new(Vec::<(Option<String>, String)>::new()));
     let seen_prompts_clone = Arc::clone(&seen_prompts);
 
-    let adapter = Arc::new(MockAdapter::new(
-        "mock-p02",
-        Arc::new(move |req, sink| {
-            let seen = Arc::clone(&seen_prompts_clone);
-            Box::pin(async move {
-                seen.lock()
-                    .expect("lock")
-                    .push((req.native_session_id.clone(), req.prompt.clone()));
-                if req.prompt.contains("WRITE_V1") {
-                    fs::write(req.cwd.join("demo.txt"), "version-1\n").expect("write v1");
+    let seen_compactions = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+    let seen_compactions_clone = Arc::clone(&seen_compactions);
+
+    let adapter = Arc::new(
+        MockAdapter::new(
+            "mock-p02",
+            Arc::new(move |req, sink| {
+                let seen = Arc::clone(&seen_prompts_clone);
+                Box::pin(async move {
+                    seen.lock()
+                        .expect("lock")
+                        .push((req.native_session_id.clone(), req.prompt.clone()));
+                    if req.prompt.contains("WRITE_V1") {
+                        fs::write(req.cwd.join("demo.txt"), "version-1\n").expect("write v1");
+                        sink.emit(AgentEvent::MessageAssistant {
+                            text: "Done writing version-1".to_owned(),
+                            parent_tool_use_id: None,
+                        })
+                        .await?;
+                    } else if req.prompt.contains("WRITE_V2_BAD") {
+                        fs::write(req.cwd.join("demo.txt"), "version-2-bad\n").expect("write v2");
+                        sink.emit(AgentEvent::MessageAssistant {
+                            text: "Done writing version-2-bad".to_owned(),
+                            parent_tool_use_id: None,
+                        })
+                        .await?;
+                    } else {
+                        sink.emit(AgentEvent::MessageAssistant {
+                            text: format!(
+                                "Handled: {}",
+                                req.prompt.chars().take(40).collect::<String>()
+                            ),
+                            parent_tool_use_id: None,
+                        })
+                        .await?;
+                    }
+                    Ok(pigcode_host::agents::TurnOutcome::default())
+                })
+            }),
+        )
+        .with_compaction(
+            AgentCompactionSupport {
+                supported: true,
+                supports_instructions: true,
+            },
+            Arc::new(move |req, sink| {
+                let seen = Arc::clone(&seen_compactions_clone);
+                Box::pin(async move {
+                    seen.lock()
+                        .expect("lock")
+                        .push((req.native_session_id.clone(), req.instructions.clone()));
+                    sink.emit(AgentEvent::ContextCompacted {
+                        pre_tokens: Some(48_000),
+                        post_tokens: Some(9_200),
+                        summary: None,
+                        usage_fresh: true,
+                    })
+                    .await?;
+                    Ok(pigcode_host::agents::TurnOutcome {
+                        native_session_id: req.native_session_id,
+                        final_text: None,
+                        stop_reason: Some("compacted".to_owned()),
+                        dispose_after_turn: false,
+                        usage: None,
+                    })
+                })
+            }),
+        ),
+    );
+
+    let no_focus_adapter = Arc::new(
+        MockAdapter::new(
+            "mock-no-focus",
+            Arc::new(|_req, sink| {
+                Box::pin(async move {
                     sink.emit(AgentEvent::MessageAssistant {
-                        text: "Done writing version-1".to_owned(),
+                        text: "ready".to_owned(),
                         parent_tool_use_id: None,
                     })
                     .await?;
-                } else if req.prompt.contains("WRITE_V2_BAD") {
-                    fs::write(req.cwd.join("demo.txt"), "version-2-bad\n").expect("write v2");
-                    sink.emit(AgentEvent::MessageAssistant {
-                        text: "Done writing version-2-bad".to_owned(),
-                        parent_tool_use_id: None,
+                    Ok(pigcode_host::agents::TurnOutcome::default())
+                })
+            }),
+        )
+        .with_compaction(
+            AgentCompactionSupport {
+                supported: true,
+                supports_instructions: false,
+            },
+            Arc::new(|req, sink| {
+                Box::pin(async move {
+                    sink.emit(AgentEvent::ContextCompacted {
+                        pre_tokens: None,
+                        post_tokens: None,
+                        summary: None,
+                        usage_fresh: false,
                     })
                     .await?;
-                } else {
-                    sink.emit(AgentEvent::MessageAssistant {
-                        text: format!("Handled: {}", req.prompt.chars().take(40).collect::<String>()),
-                        parent_tool_use_id: None,
+                    Ok(pigcode_host::agents::TurnOutcome {
+                        native_session_id: req.native_session_id,
+                        ..Default::default()
                     })
-                    .await?;
-                }
-                Ok(pigcode_host::agents::TurnOutcome::default())
-            })
-        }),
-    ));
+                })
+            }),
+        ),
+    );
 
     let registry = AgentRegistry::new();
     registry.register(adapter);
+    registry.register(no_focus_adapter);
 
     let scheduler = RunScheduler::new(
         harness.storage.clone(),
@@ -2780,16 +2896,93 @@ async fn run_scheduler_rewind_fork_and_compact_sync_workspace_timeline_and_agent
         assert!(!fork_prompt.contains("Step 2 revised clean"));
     }
 
-    // 5. Compact thread with focus instructions -> creates Pending handoff, stops old session,
-    //    broadcasts notice + reduced context usage, and next turn consumes it!
-    let compact_res = scheduler
-        .compact_thread(&tid, Some("只保留 demo.txt 的变更结论".into()))
+    // 5. Native asynchronous compaction (`compact_thread_run`):
+    //    invokes `adapter.compact_turn` against the existing native session ID (never kills it),
+    //    emits `context-compacted` notice with pre -> post tokens, persists reduced context usage,
+    //    and creates ZERO fake user bubbles or Git checkpoints!
+    let native_id_before_compact = harness
+        .storage
+        .list_agent_sessions(tid.clone())
+        .await
+        .expect("list sessions")
+        .into_iter()
+        .rev()
+        .find(|s| s.status == AgentSessionStatus::Active)
+        .and_then(|s| s.native_session_id)
+        .expect("active native session before compact");
+
+    let mut compact_req = CompactThreadRequest::new(tid.clone());
+    compact_req.instructions = Some("只保留 demo.txt 的变更结论".into());
+    let (compact_res, compact_run_id) = scheduler
+        .compact_thread_run(compact_req)
         .await
         .expect("compact thread");
     assert!(compact_res.compacted);
-    assert_eq!(compact_res.mode, "handoff");
-    assert!(compact_res.summary_tokens.unwrap_or(0) > 0);
+    assert_eq!(compact_res.mode, "native");
+    let compact_run_id = compact_run_id.expect("native compaction must spawn an async run");
+    assert!(compact_run_id.0.starts_with("run_compact_"));
 
+    let compact_report = scheduler
+        .wait_for_run(&compact_run_id)
+        .await
+        .expect("compact run completion");
+    assert_eq!(compact_report.status, RunStatus::Completed);
+    assert!(
+        compact_report.baseline_checkpoint_id.is_none()
+            && compact_report.final_checkpoint_id.is_none(),
+        "compaction run must NOT capture Git checkpoints"
+    );
+    {
+        let calls = seen_compactions.lock().expect("lock");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].0.as_deref(),
+            Some(native_id_before_compact.as_str())
+        );
+        assert_eq!(calls[0].1.as_deref(), Some("只保留 demo.txt 的变更结论"));
+    }
+
+    let post_compact_events = harness
+        .storage
+        .query_events(ThreadEventsQuery {
+            thread_id: tid.clone(),
+            after_seq: None,
+            before_seq: None,
+            limit: Some(200),
+        })
+        .await
+        .expect("query events after compact");
+    assert!(
+        post_compact_events.events.iter().any(|ev| {
+            ev.run_id.as_ref() == Some(&compact_run_id)
+                && matches!(
+                    &ev.payload,
+                    ThreadEventPayload::Notice {
+                        key: Some(k),
+                        message,
+                        ..
+                    } if k == "context-compacted" && message.contains("48.0K → 9.2K tokens")
+                )
+        }),
+        "native compaction must persist context-compacted notice with real token delta"
+    );
+    assert!(
+        !post_compact_events.events.iter().any(|ev| {
+            ev.run_id.as_ref() == Some(&compact_run_id)
+                && matches!(ev.payload, ThreadEventPayload::MessageUser { .. })
+        }),
+        "compaction run must NOT insert a fake user message bubble"
+    );
+
+    let post_compact_usage = harness
+        .storage
+        .get_thread_context_usage(tid.clone())
+        .await
+        .expect("get context usage")
+        .expect("persisted post-compaction context usage");
+    assert_eq!(post_compact_usage.context_used_tokens, 9_200);
+
+    // Next normal prompt turn continues on the EXACT SAME native session ID!
     let r_after_compact = scheduler
         .start_run(StartRunRequest::new(tid.clone(), "Continue after compact"))
         .await
@@ -2804,12 +2997,59 @@ async fn run_scheduler_rewind_fork_and_compact_sync_workspace_timeline_and_agent
     );
     {
         let prompts = seen_prompts.lock().expect("lock");
-        let (_, post_compact_prompt) = prompts.last().expect("post-compact prompt");
-        assert!(
-            post_compact_prompt.contains("只保留 demo.txt 的变更结论"),
-            "next turn after compact must inject the focused compacted handoff"
+        let (resumed_native_id, _) = prompts.last().expect("post-compact prompt");
+        assert_eq!(
+            resumed_native_id.as_deref(),
+            Some(native_id_before_compact.as_str()),
+            "native compaction must preserve the native session instead of killing it"
         );
     }
+
+    // 6. Agents where `supports_instructions == false` (Codex / OpenCode / Antigravity) must
+    //    reject focus instructions cleanly while succeeding on bare `/compact` (and clearing stale usage).
+    let no_focus_tid = harness
+        .create_thread("no-focus-thread", "mock-no-focus", PermissionMode::FullAccess, false)
+        .await;
+    let noop_res = scheduler
+        .compact_thread(CompactThreadRequest::new(no_focus_tid.clone()))
+        .await
+        .expect("noop compact before session exists");
+    assert!(!noop_res.compacted);
+    assert_eq!(noop_res.mode, "noop");
+
+    let nf_turn = scheduler
+        .start_run(StartRunRequest::new(no_focus_tid.clone(), "hello"))
+        .await
+        .expect("start nf turn");
+    assert_eq!(
+        scheduler.wait_for_run(&nf_turn.run_id).await.unwrap().status,
+        RunStatus::Completed
+    );
+    let mut bad_focus_req = CompactThreadRequest::new(no_focus_tid.clone());
+    bad_focus_req.instructions = Some("should be rejected".into());
+    let focus_err = scheduler
+        .compact_thread(bad_focus_req)
+        .await
+        .expect_err("must reject focus instructions when supports_instructions == false");
+    assert!(matches!(focus_err, SchedulerError::InvalidRequest(_)));
+
+    let (ok_nf, ok_nf_run) = scheduler
+        .compact_thread_run(CompactThreadRequest::new(no_focus_tid.clone()))
+        .await
+        .expect("bare compact on no-focus adapter");
+    assert!(ok_nf.compacted);
+    let ok_nf_run = ok_nf_run.expect("run id");
+    assert_eq!(
+        scheduler.wait_for_run(&ok_nf_run).await.unwrap().status,
+        RunStatus::Completed
+    );
+    let cleared_usage = harness
+        .storage
+        .get_thread_context_usage(no_focus_tid)
+        .await
+        .expect("get cleared usage")
+        .expect("cleared usage row");
+    assert_eq!(cleared_usage.context_used_tokens, 0);
 
     harness.storage.shutdown().await.expect("shutdown db");
 }

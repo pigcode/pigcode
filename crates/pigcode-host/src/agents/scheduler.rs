@@ -27,15 +27,14 @@ use uuid::Uuid;
 
 use crate::agents::adapter::{
     AgentAdapter, AgentError, AgentEvent, AgentLaunchConfig, AgentRegistry, BoxFuture,
-    CancelController, CancelSignal, CompactSessionRequest, CreateSessionRequest,
+    CancelController, CancelSignal, CompactTurnRequest, CreateSessionRequest,
     ExecutionPolicySnapshot, RunEventSink, SendTurnRequest, SteerTurnRequest, TurnImageAttachment,
-    TurnOutcome, format_prompt_with_attachment_fallback,
+    TurnOutcome, format_compact_command_text, format_prompt_with_attachment_fallback,
 };
 use crate::agents::approval::{ApprovalBridge, InteractionStateHook, InteractionWaitState};
 use crate::agents::handoff::{
     DEFAULT_HANDOFF_TOKEN_BUDGET, FreshSessionHandoffRequest, HandoffConfig,
-    MAX_SESSION_NOT_FOUND_RETRIES, build_verbatim_handoff, compose_handoff_prompt,
-    estimate_tokens, prepare_fresh_session_handoff, truncate_to_token_budget,
+    MAX_SESSION_NOT_FOUND_RETRIES, compose_handoff_prompt, prepare_fresh_session_handoff,
 };
 use crate::agents::mcp_bridge::McpBridgeEndpoint;
 use crate::agents::process_tree::{DEFAULT_TERMINATE_GRACE, ProcessTreeRegistry};
@@ -49,9 +48,8 @@ use crate::git::{
 };
 use crate::storage::{
     AgentSessionRecord, AgentSessionStatus, HandoffDelivery, HandoffStrategy, ItemAttribution,
-    NewAgentSession, NewCheckpoint, NewRun, NewRunUsage, NewThreadEvent, NewThreadHandoff,
-    RunStatusUpdate, StorageError, StorageHandle, ThreadPatch,
-    resolve_thread_model_context_window,
+    NewAgentSession, NewCheckpoint, NewRun, NewRunUsage, NewThreadEvent, RunStatusUpdate,
+    StorageError, StorageHandle, ThreadPatch, resolve_thread_model_context_window,
 };
 
 /// Default maximum number of concurrently executing runs across distinct threads (RFC 02 §5.1).
@@ -237,6 +235,41 @@ impl SteerRunRequest {
     }
 }
 
+/// Input request for native asynchronous context compaction on an existing thread.
+#[derive(Debug, Clone)]
+pub struct CompactThreadRequest {
+    pub thread_id: ThreadId,
+    /// Optional focus instructions passed to `/compact <instructions>` on agents that support it
+    /// (e.g. Claude Code). Rejected cleanly when the target agent reports
+    /// `supports_instructions == false`.
+    pub instructions: Option<String>,
+    /// Optional adapter ID override (defaults to active resumable session or thread default).
+    pub agent_id: Option<String>,
+    /// Optional instance ID override.
+    pub instance_id: Option<String>,
+    /// Optional model override (defaults to `thread.last_model_id`).
+    pub model_id: Option<String>,
+    /// Optional adapter launch configuration (binary path, env, API key, profile dir).
+    pub launch_config: Option<AgentLaunchConfig>,
+    /// Optional explicit workspace path override.
+    pub workspace_path: Option<PathBuf>,
+}
+
+impl CompactThreadRequest {
+    #[must_use]
+    pub fn new(thread_id: ThreadId) -> Self {
+        Self {
+            thread_id,
+            instructions: None,
+            agent_id: None,
+            instance_id: None,
+            model_id: None,
+            launch_config: None,
+            workspace_path: None,
+        }
+    }
+}
+
 /// Immediate admission result returned by [`RunScheduler::start_run`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartedRun {
@@ -273,6 +306,14 @@ pub struct SchedulerMetrics {
     pub pending_requests: usize,
 }
 
+enum PreparedRunMode {
+    Prompt,
+    Compact {
+        instructions: Option<String>,
+        prior_context_tokens: Option<u64>,
+    },
+}
+
 struct PreparedRunJob {
     run_id: RunId,
     thread_id: ThreadId,
@@ -282,6 +323,7 @@ struct PreparedRunJob {
     instance_id: Option<String>,
     adapter: Arc<dyn AgentAdapter>,
     initial_agent_session_id: String,
+    mode: PreparedRunMode,
     prompt: String,
     attachments: Vec<TurnImageAttachment>,
     skill_refs: Vec<SkillRef>,
@@ -791,6 +833,7 @@ impl RunScheduler {
             instance_id,
             adapter,
             initial_agent_session_id: session_record.id,
+            mode: PreparedRunMode::Prompt,
             prompt: request.prompt,
             attachments: request.attachments,
             skill_refs: request.skill_refs,
@@ -1189,223 +1232,286 @@ impl RunScheduler {
         })
     }
 
-    /// Compacts the active conversation context for `thread_id`. Attempts native compaction (e.g.
-    /// Codex `thread/compact/start`) when available and no custom focus instructions were given;
-    /// otherwise builds a tight 6k-token verbatim handoff summary, stops stale native sessions,
-    /// appends an informational `context-compacted` notice, and updates live context usage.
+    /// Schedules a native asynchronous context compaction turn on `request.thread_id` (aligned with
+    /// Orca's native command-turn compaction architecture across Claude, Codex, OpenCode ACP, and
+    /// Antigravity ACP).
+    ///
+    /// Never synthesizes local truncated handoff summaries or kills the native session; wakes/resumes
+    /// the thread's real native session, validates `compaction_support` (including rejecting focus
+    /// instructions on agents where `supports_instructions == false`), and runs compaction as a
+    /// cancellable background [`RunId`] (`run_compact_<uuid>`) without creating a fake user message
+    /// bubble or Git checkpoints.
     pub async fn compact_thread(
         &self,
-        thread_id: &ThreadId,
-        instructions: Option<String>,
+        request: CompactThreadRequest,
     ) -> Result<ThreadCompactResult, SchedulerError> {
+        let (result, _run_id) = self.compact_thread_run(request).await?;
+        Ok(result)
+    }
+
+    /// Same as [`Self::compact_thread`], also returning the spawned compaction [`RunId`] (when one
+    /// was scheduled) so callers/tests can deterministically [`Self::wait_for_run`] on it.
+    pub async fn compact_thread_run(
+        &self,
+        request: CompactThreadRequest,
+    ) -> Result<(ThreadCompactResult, Option<RunId>), SchedulerError> {
         let thread = self
             .inner
             .storage
-            .get_thread(thread_id.clone())
+            .get_thread(request.thread_id.clone())
             .await?
-            .ok_or_else(|| SchedulerError::ThreadNotFound(thread_id.clone()))?;
+            .ok_or_else(|| SchedulerError::ThreadNotFound(request.thread_id.clone()))?;
 
-        if self.is_thread_busy(thread_id) {
+        if let Some(active_run_id) = self.busy_run_for_thread(&thread.id) {
             return Err(SchedulerError::ThreadBusy {
-                thread_id: thread_id.clone(),
-                active_run_id: RunId(String::new()),
+                thread_id: thread.id,
+                active_run_id,
             });
         }
 
-        let focus = instructions
+        let focus = request
+            .instructions
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
-        // 1. Try native adapter compaction when no custom focus instructions override it.
-        if focus.is_none() {
-            let sessions = self
-                .inner
-                .storage
-                .list_agent_sessions(thread_id.clone())
-                .await?;
-            if let Some(active_sess) = sessions
-                .iter()
-                .rev()
-                .find(|s| s.status != AgentSessionStatus::Stopped && s.native_session_id.is_some())
-                && let Some(adapter) = self.inner.registry.get(&active_sess.agent_id)
-                && let Some(ref native_id) = active_sess.native_session_id
-                && adapter
-                    .compact_session(CompactSessionRequest {
-                        host_session_id: active_sess.id.clone(),
-                        thread_id: thread_id.clone(),
-                        native_session_id: native_id.clone(),
-                    })
-                    .await
-                    .unwrap_or(false)
-            {
-                let msg = "已通过原生上下文压缩整理当前会话。".to_owned();
-                let notice = self
-                    .inner
-                    .storage
-                    .append_event(NewThreadEvent::new(
-                        thread_id.clone(),
-                        None,
-                        ThreadEventPayload::Notice {
-                            key: Some("context-compacted".to_owned()),
-                            message: msg.clone(),
-                            level: Some(NoticeLevel::Info),
-                        },
-                    ))
-                    .await?;
-                self.broadcast_event(HostEvent::ThreadEvent { event: notice });
-                self.emit_thread_changed(thread_id).await;
-                return Ok(ThreadCompactResult {
-                    compacted: true,
-                    mode: "native".to_owned(),
-                    summary_tokens: None,
-                    message: msg,
-                });
-            }
-        }
-
-        // 2. Deterministic universal handoff compaction (works across Claude, Codex, OpenCode, Antigravity).
-        let items = self
+        // Inspect existing non-stopped native sessions on this thread so we target the exact
+        // resumable session when the caller did not explicitly override `(agent_id, instance_id)`.
+        let all_sessions = self
             .inner
             .storage
-            .list_thread_items(thread_id.clone())
+            .list_agent_sessions(thread.id.clone())
             .await?;
-        if items.is_empty() {
-            return Ok(ThreadCompactResult {
-                compacted: false,
-                mode: "noop".to_owned(),
-                summary_tokens: Some(0),
-                message: "当前会话暂无可压缩的历史上下文".to_owned(),
+        let active_native_session = all_sessions
+            .iter()
+            .rev()
+            .find(|s| {
+                s.status == AgentSessionStatus::Active
+                    && s.native_session_id
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty())
+            })
+            .or_else(|| {
+                all_sessions.iter().rev().find(|s| {
+                    s.status != AgentSessionStatus::Stopped
+                        && s.native_session_id
+                            .as_deref()
+                            .is_some_and(|id| !id.trim().is_empty())
+                })
+            })
+            .cloned();
+
+        let agent_id = request
+            .agent_id
+            .or_else(|| active_native_session.as_ref().map(|s| s.agent_id.clone()))
+            .or_else(|| thread.last_agent_id.clone())
+            .unwrap_or_else(|| thread.default_agent_id.clone());
+        let instance_id = request.instance_id.or_else(|| {
+            active_native_session
+                .as_ref()
+                .filter(|s| s.agent_id == agent_id)
+                .and_then(|s| s.instance_id.clone())
+                .or_else(|| {
+                    if agent_id == thread.default_agent_id {
+                        thread.default_instance_id.clone()
+                    } else {
+                        thread.last_instance_id.clone()
+                    }
+                })
+        });
+
+        let adapter =
+            self.inner
+                .registry
+                .get(&agent_id)
+                .ok_or_else(|| SchedulerError::AdapterNotFound {
+                    agent_id: agent_id.clone(),
+                })?;
+
+        let mut launch_config = request.launch_config.unwrap_or_default();
+        if launch_config.instance_id.is_none() {
+            launch_config.instance_id = instance_id.clone();
+        }
+
+        // Validate adapter compaction capability & focus-instructions gate BEFORE scheduling.
+        let support = adapter.compaction_support(&launch_config);
+        if !support.supported {
+            return Err(SchedulerError::InvalidRequest(
+                "当前 Agent 暂不支持原生上下文压缩".to_owned(),
+            ));
+        }
+        if focus.is_some() && !support.supports_instructions {
+            return Err(SchedulerError::InvalidRequest(
+                "当前 Agent 的原生 /compact 不支持附带保留重点，请直接执行 /compact".to_owned(),
+            ));
+        }
+
+        // Require an existing resumable native session ID; never open a blank session just to compact.
+        let resumable_session = self
+            .inner
+            .storage
+            .find_resumable_agent_session(thread.id.clone(), agent_id.clone(), instance_id.clone())
+            .await?
+            .filter(|s| {
+                s.native_session_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+            })
+            .or_else(|| {
+                active_native_session.filter(|s| {
+                    s.agent_id == agent_id && s.instance_id == instance_id
+                })
             });
-        }
 
-        const COMPACT_TOKEN_BUDGET: usize = 6_000;
-        let bundle = build_verbatim_handoff(&items, &HandoffConfig::with_token_budget(COMPACT_TOKEN_BUDGET));
-        let final_text = if let Some(ref focus_text) = focus {
-            let combined = format!(
-                "[用户指定的压缩保留重点]\n{focus_text}\n\n{}",
-                bundle.text
-            );
-            truncate_to_token_budget(&combined, COMPACT_TOKEN_BUDGET)
-        } else {
-            bundle.text.clone()
+        let Some(session_record) = resumable_session else {
+            return Ok((
+                ThreadCompactResult {
+                    compacted: false,
+                    mode: "noop".to_owned(),
+                    summary_tokens: None,
+                    message: "当前会话尚未建立可压缩的原生上下文，请先发送至少一轮消息。".to_owned(),
+                },
+                None,
+            ));
         };
-        let summary_tokens = estimate_tokens(&final_text) as u64;
 
-        let _ = self
-            .inner
-            .storage
-            .supersede_pending_handoffs(thread_id.clone())
+        let policy = ExecutionPolicySnapshot {
+            permission_mode: thread.permission_mode,
+            plan_mode: thread.plan_mode,
+            model_id: request.model_id.or_else(|| thread.last_model_id.clone()),
+            effort: None,
+        };
+        let workspace_path = self
+            .resolve_workspace_path(&thread, request.workspace_path)
             .await?;
-        let _ = self
+        let project_root = self
             .inner
             .storage
-            .create_thread_handoff(NewThreadHandoff {
-                id: None,
-                thread_id: thread_id.clone(),
-                strategy: HandoffStrategy::FreshSession,
-                from_instance_ids: bundle.from_instance_ids.clone(),
-                to_instance_id: thread
-                    .last_instance_id
-                    .clone()
-                    .or(thread.default_instance_id.clone()),
-                covered_from: bundle.covered_from,
-                covered_to: bundle.covered_to,
-                selected_item_ids: bundle.selected_item_ids.clone(),
-                omitted_count: bundle.omitted_count,
-                text: final_text,
-                delivery: HandoffDelivery::Pending,
-                target_run_id: None,
-                created_at: None,
+            .get_project(thread.project_id.clone())
+            .await?
+            .and_then(|p| p.root_path)
+            .map(PathBuf::from);
+        let prior_context_tokens = self
+            .inner
+            .storage
+            .get_thread_context_usage(thread.id.clone())
+            .await
+            .ok()
+            .flatten()
+            .map(|u| u.context_used_tokens)
+            .filter(|&v| v > 0);
+
+        let run_id = RunId(format!("run_compact_{}", Uuid::new_v4()));
+        let reservation = self.reserve_admission(&thread.id, &run_id)?;
+        let initial_status = if reservation.reserved_as_running {
+            RunStatus::Running
+        } else {
+            RunStatus::Queued
+        };
+
+        let _run_record = self
+            .inner
+            .storage
+            .create_run(NewRun {
+                id: Some(run_id.clone()),
+                thread_id: thread.id.clone(),
+                agent_session_id: session_record.id.clone(),
+                status: initial_status,
+                started_at: None,
             })
             .await?;
 
-        let stopped = self
-            .inner
-            .storage
-            .stop_all_agent_sessions(thread_id.clone())
-            .await?;
-        self.dispose_stopped_sessions(&stopped).await;
+        let attribution = ItemAttribution {
+            agent_id: Some(agent_id.clone()),
+            instance_id: instance_id.clone(),
+            agent_session_id: Some(session_record.id.clone()),
+        };
+        if initial_status == RunStatus::Queued {
+            let queued_event = self
+                .inner
+                .storage
+                .append_event(
+                    NewThreadEvent::new(
+                        thread.id.clone(),
+                        Some(run_id.clone()),
+                        ThreadEventPayload::RunQueued {
+                            agent_id: Some(agent_id.clone()),
+                            instance_id: instance_id.clone(),
+                            model_id: policy.model_id.clone(),
+                        },
+                    )
+                    .with_attribution(attribution),
+                )
+                .await?;
+            self.broadcast_event(HostEvent::ThreadEvent {
+                event: queued_event,
+            });
+            self.emit_thread_changed(&thread.id).await;
+        }
 
-        let token_label = if summary_tokens >= 1_000 {
-            format!("{:.1}K", summary_tokens as f64 / 1_000.0)
+        let (cancel_controller, cancel) = CancelSignal::channel();
+        let command_text = format_compact_command_text(focus.as_deref());
+        let job = PreparedRunJob {
+            run_id: run_id.clone(),
+            thread_id: thread.id.clone(),
+            project_id: thread.project_id.clone(),
+            project_root,
+            agent_id,
+            instance_id,
+            adapter,
+            initial_agent_session_id: session_record.id,
+            mode: PreparedRunMode::Compact {
+                instructions: focus.clone(),
+                prior_context_tokens,
+            },
+            prompt: command_text,
+            attachments: Vec::new(),
+            skill_refs: Vec::new(),
+            resolved_skills: Vec::new(),
+            policy,
+            launch_config,
+            workspace_path,
+            enable_checkpoints: false,
+            cancel,
+            cancel_controller,
+            was_queued: initial_status == RunStatus::Queued,
+        };
+
+        let _actual_status = self.commit_admission(reservation, job).await?;
+
+        let message = if let Some(ref focus_text) = focus {
+            format!("正在按「{focus_text}」调用原生压缩整理上下文…")
         } else {
-            summary_tokens.to_string()
+            "正在调用原生压缩整理上下文…".to_owned()
         };
-        let msg = if let Some(focus_text) = focus {
-            format!(
-                "已按「{focus_text}」压缩上下文（保留约 {token_label} tokens 核心摘要），下一轮将自动在全新轻量会话中无缝衔接。"
-            )
-        } else {
-            format!(
-                "已压缩上下文（保留约 {token_label} tokens 核心摘要），下一轮将自动在全新轻量会话中无缝衔接。"
-            )
-        };
-        let notice = self
-            .inner
-            .storage
-            .append_event(NewThreadEvent::new(
-                thread_id.clone(),
-                None,
-                ThreadEventPayload::Notice {
-                    key: Some("context-compacted".to_owned()),
-                    message: msg.clone(),
-                    level: Some(NoticeLevel::Info),
-                },
-            ))
-            .await?;
-        self.broadcast_event(HostEvent::ThreadEvent { event: notice });
+        Ok((
+            ThreadCompactResult {
+                compacted: true,
+                mode: "native".to_owned(),
+                summary_tokens: None,
+                message,
+            },
+            Some(run_id),
+        ))
+    }
 
-        // Immediately reflect the compacted token budget in live context usage ring.
-        let prior = self
+    fn busy_run_for_thread(&self, thread_id: &ThreadId) -> Option<RunId> {
+        let guard = self
             .inner
-            .storage
-            .get_thread_context_usage(thread_id.clone())
-            .await
-            .ok()
-            .flatten();
-        let model_id = prior
-            .as_ref()
-            .and_then(|p| p.model_id.clone())
-            .or_else(|| thread.last_model_id.clone());
-        let context_window = prior.as_ref().and_then(|p| p.context_window).or_else(|| {
-            let cands: Vec<&str> = model_id.as_deref().into_iter().collect();
-            resolve_thread_model_context_window(
-                &cands,
-                thread
-                    .last_agent_id
-                    .as_deref()
-                    .or(Some(thread.default_agent_id.as_str())),
-                None,
-            )
-        });
-        let updated_usage = ThreadContextUsage {
-            context_used_tokens: summary_tokens,
-            context_window,
-            last_input_tokens: summary_tokens,
-            last_cache_read_tokens: 0,
-            last_cache_creation_tokens: 0,
-            last_output_tokens: 0,
-            last_reasoning_tokens: 0,
-            turn_count: prior.as_ref().map_or(1, |p| p.turn_count),
-            total_input_tokens: prior.as_ref().map_or(0, |p| p.total_input_tokens),
-            total_output_tokens: prior.as_ref().map_or(0, |p| p.total_output_tokens),
-            total_cost_usd: prior.as_ref().and_then(|p| p.total_cost_usd),
-            model_id,
-            source: ThreadContextUsageSource::Live,
-            updated_at_ms: Some(Utc::now().timestamp_millis()),
-        };
-        self.broadcast_event(HostEvent::ThreadContextUsageUpdated {
-            thread_id: thread_id.clone(),
-            usage: updated_usage,
-        });
-        self.emit_thread_changed(thread_id).await;
-
-        Ok(ThreadCompactResult {
-            compacted: true,
-            mode: "handoff".to_owned(),
-            summary_tokens: Some(summary_tokens),
-            message: msg,
-        })
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .busy_threads
+            .get(thread_id)
+            .cloned()
+            .or_else(|| guard.reserved_threads.get(thread_id).cloned())
+            .or_else(|| {
+                guard
+                    .queued
+                    .iter()
+                    .find(|q| q.job.thread_id == *thread_id)
+                    .map(|q| q.job.run_id.clone())
+            })
     }
 
     async fn dispose_stopped_sessions(&self, stopped: &[(String, String)]) {
@@ -2247,14 +2353,27 @@ impl RunScheduler {
                     message: err.to_string(),
                 })?;
 
+        let is_compact_run = matches!(job.mode, PreparedRunMode::Compact { .. });
+        if is_compact_run
+            && current_session
+                .native_session_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err(RunOutcomeError::Failed {
+                code: ErrorCode::Conflict,
+                message: "当前会话尚未建立可压缩的原生上下文，无法执行 /compact".to_owned(),
+            });
+        }
+
         let base_prompt = format_turn_prompt_with_skills(&job.prompt, &job.resolved_skills);
         let mut effective_prompt = base_prompt.clone();
 
         // When starting a brand-new native session (`native_session_id == None`) on a thread that
         // already has a pending compacted handoff or prior timeline items (e.g. after Rewind,
-        // Fork, Compact, or mid-thread Agent switch), inject the clean context automatically so
+        // Fork, or mid-thread Agent switch), inject the clean context automatically so
         // every Agent adapter seamlessly inherits the exact truncated conversation state.
-        if current_session.native_session_id.is_none() {
+        if !is_compact_run && current_session.native_session_id.is_none() {
             let pending_handoffs = self
                 .inner
                 .storage
@@ -2436,8 +2555,10 @@ impl RunScheduler {
                 capabilities_fingerprint: capabilities_fingerprint.clone(),
             };
 
-            type TurnAttemptResult =
-                Result<(String, TurnOutcome, Option<String>), (Option<String>, AgentError)>;
+            type TurnAttemptResult = Result<
+                (String, TurnOutcome, Option<String>, Option<u64>, Option<ThreadContextUsage>),
+                (Option<String>, AgentError),
+            >;
             let turn_result: TurnAttemptResult = match job.adapter.create_session(create_req).await
             {
                 Ok(handle) => {
@@ -2483,72 +2604,125 @@ impl RunScheduler {
                         delta_revision: AtomicU64::new(0),
                         emitted_assistant_message: Mutex::new(false),
                         observed_model_id: Mutex::new(None),
+                        compacted_context_used: Mutex::new(None),
                         policy_model_id: job.policy.model_id.clone(),
-                        prior_context_usage,
+                        prior_context_usage: prior_context_usage.clone(),
                     });
 
-                    let send_prompt = if !job.adapter.handles_images()
-                        && !job.attachments.is_empty()
-                    {
-                        format_prompt_with_attachment_fallback(&effective_prompt, &job.attachments)
-                    } else {
-                        effective_prompt.clone()
-                    };
+                    match &job.mode {
+                        PreparedRunMode::Compact {
+                            instructions,
+                            prior_context_tokens,
+                        } => {
+                            let compact_req = CompactTurnRequest {
+                                session_id: handle.session_id.clone(),
+                                host_session_id: current_session.id.clone(),
+                                native_session_id: current_session.native_session_id.clone(),
+                                thread_id: job.thread_id.clone(),
+                                run_id: job.run_id.clone(),
+                                cwd: job.workspace_path.clone(),
+                                instructions: instructions.clone(),
+                                prior_context_tokens: *prior_context_tokens,
+                                policy: job.policy.clone(),
+                                mcp_endpoint: mcp_endpoint.clone(),
+                                compiled_mcp: compiled_mcp.clone(),
+                                claude_settings_json: claude_settings_json.clone(),
+                                capabilities_fingerprint: capabilities_fingerprint.clone(),
+                                cancel: job.cancel.clone(),
+                                interactions,
+                            };
 
-                    let send_req = SendTurnRequest {
-                        session_id: handle.session_id.clone(),
-                        host_session_id: current_session.id.clone(),
-                        native_session_id: current_session.native_session_id.clone(),
-                        thread_id: job.thread_id.clone(),
-                        run_id: job.run_id.clone(),
-                        cwd: job.workspace_path.clone(),
-                        prompt: send_prompt,
-                        attachments: job.attachments.clone(),
-                        skill_refs: job.skill_refs.clone(),
-                        policy: job.policy.clone(),
-                        mcp_endpoint: mcp_endpoint.clone(),
-                        compiled_mcp: compiled_mcp.clone(),
-                        claude_settings_json: claude_settings_json.clone(),
-                        capabilities_fingerprint: capabilities_fingerprint.clone(),
-                        cancel: job.cancel.clone(),
-                        interactions,
-                    };
-
-                    match job.adapter.send(send_req, sink.clone()).await {
-                        Ok(outcome) => {
-                            // If the adapter returned a final text summary without emitting
-                            // an explicit `MessageAssistant` event, persist it now.
-                            if let Some(ref final_text) = outcome.final_text
-                                && !final_text.trim().is_empty()
-                                && !sink.has_emitted_assistant_message()
-                                && let Ok(event) = self
-                                    .inner
-                                    .storage
-                                    .append_event(
-                                        NewThreadEvent::new(
-                                            job.thread_id.clone(),
-                                            Some(job.run_id.clone()),
-                                            ThreadEventPayload::MessageAssistant {
-                                                text: final_text.clone(),
-                                                parent_tool_use_id: None,
-                                            },
-                                        )
-                                        .with_attribution(attribution.clone()),
-                                    )
-                                    .await
-                            {
-                                self.broadcast_event(HostEvent::ThreadEvent { event });
+                            match job.adapter.compact_turn(compact_req, sink.clone()).await {
+                                Ok(outcome) => Ok((
+                                    handle.session_id,
+                                    outcome,
+                                    sink.observed_model_id(),
+                                    sink.compacted_context_used(),
+                                    prior_context_usage,
+                                )),
+                                Err(err) => Err((Some(handle.session_id), err)),
                             }
-                            Ok((handle.session_id, outcome, sink.observed_model_id()))
                         }
-                        Err(err) => Err((Some(handle.session_id), err)),
+                        PreparedRunMode::Prompt => {
+                            let send_prompt = if !job.adapter.handles_images()
+                                && !job.attachments.is_empty()
+                            {
+                                format_prompt_with_attachment_fallback(
+                                    &effective_prompt,
+                                    &job.attachments,
+                                )
+                            } else {
+                                effective_prompt.clone()
+                            };
+
+                            let send_req = SendTurnRequest {
+                                session_id: handle.session_id.clone(),
+                                host_session_id: current_session.id.clone(),
+                                native_session_id: current_session.native_session_id.clone(),
+                                thread_id: job.thread_id.clone(),
+                                run_id: job.run_id.clone(),
+                                cwd: job.workspace_path.clone(),
+                                prompt: send_prompt,
+                                attachments: job.attachments.clone(),
+                                skill_refs: job.skill_refs.clone(),
+                                policy: job.policy.clone(),
+                                mcp_endpoint: mcp_endpoint.clone(),
+                                compiled_mcp: compiled_mcp.clone(),
+                                claude_settings_json: claude_settings_json.clone(),
+                                capabilities_fingerprint: capabilities_fingerprint.clone(),
+                                cancel: job.cancel.clone(),
+                                interactions,
+                            };
+
+                            match job.adapter.send(send_req, sink.clone()).await {
+                                Ok(outcome) => {
+                                    // If the adapter returned a final text summary without emitting
+                                    // an explicit `MessageAssistant` event, persist it now.
+                                    if let Some(ref final_text) = outcome.final_text
+                                        && !final_text.trim().is_empty()
+                                        && !sink.has_emitted_assistant_message()
+                                        && let Ok(event) = self
+                                            .inner
+                                            .storage
+                                            .append_event(
+                                                NewThreadEvent::new(
+                                                    job.thread_id.clone(),
+                                                    Some(job.run_id.clone()),
+                                                    ThreadEventPayload::MessageAssistant {
+                                                        text: final_text.clone(),
+                                                        parent_tool_use_id: None,
+                                                    },
+                                                )
+                                                .with_attribution(attribution.clone()),
+                                            )
+                                            .await
+                                    {
+                                        self.broadcast_event(HostEvent::ThreadEvent { event });
+                                    }
+                                    Ok((
+                                        handle.session_id,
+                                        outcome,
+                                        sink.observed_model_id(),
+                                        sink.compacted_context_used(),
+                                        prior_context_usage,
+                                    ))
+                                }
+                                Err(err) => Err((Some(handle.session_id), err)),
+                            }
+                        }
                     }
                 }
                 Err(err) => Err((None, err)),
             };
 
             match turn_result {
-                Ok((adapter_session_id, outcome, observed_model_id)) => {
+                Ok((
+                    adapter_session_id,
+                    outcome,
+                    observed_model_id,
+                    compacted_context_used,
+                    prior_context_usage,
+                )) => {
                     if let Some(native_id) = outcome.native_session_id
                         && let Err(err) = self
                             .inner
@@ -2562,7 +2736,72 @@ impl RunScheduler {
                             "failed to persist final native_session_id"
                         );
                     }
-                    if let Some(usage) = outcome.usage
+                    if is_compact_run {
+                        // Persist the post-compaction context size (real post_tokens or 0 when
+                        // stale usage was cleared) as a zero-spend `run_usage` row so thread
+                        // reloads/switches never revert to pre-compaction context occupancy.
+                        if let Some(new_ctx_used) = compacted_context_used {
+                            let effective_instance_id = job
+                                .instance_id
+                                .clone()
+                                .unwrap_or_else(|| job.agent_id.clone());
+                            let effective_model_id = observed_model_id
+                                .or_else(|| job.policy.model_id.clone())
+                                .or_else(|| {
+                                    prior_context_usage.as_ref().and_then(|p| p.model_id.clone())
+                                });
+                            let effective_context_window = prior_context_usage
+                                .as_ref()
+                                .and_then(|p| p.context_window)
+                                .or_else(|| {
+                                    let cands: Vec<&str> =
+                                        effective_model_id.as_deref().into_iter().collect();
+                                    let extra_dir = job
+                                        .launch_config
+                                        .env
+                                        .get("CODEX_HOME")
+                                        .or_else(|| job.launch_config.env.get("OPENCODE_CONFIG_DIR"))
+                                        .map(std::path::Path::new);
+                                    resolve_thread_model_context_window(
+                                        &cands,
+                                        Some(job.agent_id.as_str()),
+                                        extra_dir,
+                                    )
+                                });
+                            if let Err(err) = self
+                                .inner
+                                .storage
+                                .record_run_usage(NewRunUsage {
+                                    run_id: job.run_id.clone(),
+                                    thread_id: job.thread_id.clone(),
+                                    instance_id: effective_instance_id,
+                                    agent_id: job.agent_id.clone(),
+                                    model_id: effective_model_id,
+                                    input_tokens: 0,
+                                    output_tokens: 0,
+                                    cached_input_tokens: 0,
+                                    cache_creation_tokens: 0,
+                                    reasoning_tokens: 0,
+                                    context_used_tokens: Some(new_ctx_used),
+                                    context_window: effective_context_window,
+                                    last_input_tokens: Some(new_ctx_used),
+                                    last_cache_read_tokens: Some(0),
+                                    last_cache_creation_tokens: Some(0),
+                                    last_output_tokens: Some(0),
+                                    last_reasoning_tokens: Some(0),
+                                    cost_usd: None,
+                                    created_at_ms: Utc::now().timestamp_millis(),
+                                })
+                                .await
+                            {
+                                warn!(
+                                    run_id = %job.run_id.0,
+                                    error = %err,
+                                    "failed to persist post-compaction context usage row"
+                                );
+                            }
+                        }
+                    } else if let Some(usage) = outcome.usage
                         && usage.has_data()
                     {
                         let effective_instance_id = job
@@ -2682,7 +2921,9 @@ impl RunScheduler {
                     }
 
                     // Single-retry rule-based 16k-token handoff on `is_session_not_found`.
-                    if job.adapter.is_session_not_found(&err)
+                    // Never handoff-retry a compaction turn into an empty fresh session.
+                    if !is_compact_run
+                        && job.adapter.is_session_not_found(&err)
                         && *handoff_retries < MAX_SESSION_NOT_FOUND_RETRIES
                     {
                         *handoff_retries += 1;
@@ -3054,6 +3295,7 @@ struct SchedulerEventSink {
     delta_revision: AtomicU64,
     emitted_assistant_message: Mutex<bool>,
     observed_model_id: Mutex<Option<String>>,
+    compacted_context_used: Mutex<Option<u64>>,
     policy_model_id: Option<String>,
     prior_context_usage: Option<ThreadContextUsage>,
 }
@@ -3077,6 +3319,13 @@ impl SchedulerEventSink {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    fn compacted_context_used(&self) -> Option<u64> {
+        *self
+            .compacted_context_used
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -3291,6 +3540,81 @@ impl RunEventSink for SchedulerEventSink {
                     })
                     .await
                 }
+                AgentEvent::ContextCompacted {
+                    pre_tokens,
+                    post_tokens,
+                    summary,
+                    usage_fresh,
+                } => {
+                    let message = format_context_compacted_notice(
+                        pre_tokens,
+                        post_tokens,
+                        summary.as_deref(),
+                    );
+                    self.persist_payload(ThreadEventPayload::Notice {
+                        key: Some("context-compacted".to_owned()),
+                        message,
+                        level: Some(NoticeLevel::Info),
+                    })
+                    .await?;
+
+                    let updated_context_used = match (post_tokens, usage_fresh) {
+                        (Some(post), _) => Some(post),
+                        (None, false) => Some(0),
+                        (None, true) => None,
+                    };
+                    if let Some(new_ctx_used) = updated_context_used {
+                        {
+                            let mut slot = self
+                                .compacted_context_used
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            *slot = Some(new_ctx_used);
+                        }
+                        let prior = self.prior_context_usage.as_ref();
+                        let model_id = self
+                            .observed_model_id()
+                            .or_else(|| self.policy_model_id.clone())
+                            .or_else(|| prior.and_then(|p| p.model_id.clone()));
+                        let context_window =
+                            prior.and_then(|p| p.context_window).or_else(|| {
+                                let cands: Vec<&str> = model_id.as_deref().into_iter().collect();
+                                resolve_thread_model_context_window(
+                                    &cands,
+                                    self.attribution.agent_id.as_deref(),
+                                    None,
+                                )
+                            });
+                        let usage = ThreadContextUsage {
+                            context_used_tokens: new_ctx_used,
+                            context_window,
+                            last_input_tokens: new_ctx_used,
+                            last_cache_read_tokens: 0,
+                            last_cache_creation_tokens: 0,
+                            last_output_tokens: 0,
+                            last_reasoning_tokens: 0,
+                            turn_count: prior.map_or(0, |p| p.turn_count),
+                            total_input_tokens: prior.map_or(0, |p| p.total_input_tokens),
+                            total_output_tokens: prior.map_or(0, |p| p.total_output_tokens),
+                            total_cost_usd: prior.and_then(|p| p.total_cost_usd),
+                            model_id,
+                            source: ThreadContextUsageSource::Live,
+                            updated_at_ms: Some(Utc::now().timestamp_millis()),
+                        };
+                        if self
+                            .inner
+                            .events_tx
+                            .send(HostEvent::ThreadContextUsageUpdated {
+                                thread_id: self.thread_id.clone(),
+                                usage,
+                            })
+                            .is_err()
+                        {
+                            debug!("no subscribers for compacted thread context usage");
+                        }
+                    }
+                    Ok(())
+                }
                 AgentEvent::RateLimitObserved { window, plan } => {
                     let maybe_mgr = self
                         .inner
@@ -3420,5 +3744,42 @@ impl SchedulerEventSink {
             debug!("no subscribers for persisted thread event");
         }
         Ok(())
+    }
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.2}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}K", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_context_compacted_notice(
+    pre_tokens: Option<u64>,
+    post_tokens: Option<u64>,
+    summary: Option<&str>,
+) -> String {
+    match (pre_tokens, post_tokens) {
+        (Some(pre), Some(post)) => format!(
+            "已压缩上下文（{} → {} tokens）",
+            format_compact_tokens(pre),
+            format_compact_tokens(post),
+        ),
+        (None, Some(post)) => format!(
+            "已压缩上下文（当前约 {} tokens）",
+            format_compact_tokens(post),
+        ),
+        (Some(pre), None) => format!(
+            "已压缩上下文（压缩前 {} tokens）",
+            format_compact_tokens(pre),
+        ),
+        (None, None) => summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "已压缩上下文".to_owned()),
     }
 }
