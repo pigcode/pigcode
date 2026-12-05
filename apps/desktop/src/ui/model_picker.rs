@@ -6,7 +6,7 @@
 //! - Footer: compact reasoning effort selector, Plan mode toggle, and upward inline Permission
 //!   mode switcher (`PermissionSwitch`).
 
-use pigcode_protocol::{AgentAuthState, AgentInstanceOption, PermissionMode};
+use pigcode_protocol::{AgentInstanceOption, PermissionMode};
 use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Placement, TextInput, popover, scrim};
 
@@ -581,28 +581,7 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .as_deref()
                 .and_then(parse_hex_rgb)
                 .map(|(r, g, b)| hex_rgb(r, g, b));
-            let same_brand = icons::count_same_brand(
-                &inst.agent_id,
-                Some(&inst.id),
-                &inst.display_name,
-                options.iter().map(|a| {
-                    (
-                        a.agent_id.as_str(),
-                        Some(a.id.as_str()),
-                        a.display_name.as_str(),
-                    )
-                }),
-            );
-            let show_header_account_badge = same_brand > 1
-                || matches!(
-                    inst.auth_state,
-                    Some(AgentAuthState::Unauthenticated | AgentAuthState::NeedsReauth)
-                );
-            let acct_label = if show_header_account_badge {
-                state.resolve_effective_account_label(inst)
-            } else {
-                None
-            };
+            let acct_label = state.resolve_effective_account_label(inst);
             let mut hdr = row()
                 .key(format!("model-picker-agent-header-{}", inst.id))
                 .w_full()
@@ -1110,17 +1089,21 @@ fn collect_picker_rows(
     out
 }
 
-fn format_context_window(ctx: u32) -> String {
-    if ctx >= 1_000_000 {
-        if ctx.is_multiple_of(1_000_000) {
-            format!("{}M", ctx / 1_000_000)
-        } else {
-            format!("{:.1}M", f64::from(ctx) / 1_000_000.0)
+pub(crate) fn format_context_window(ctx: u32) -> String {
+    match ctx {
+        1_047_576 | 1_048_576 | 1_050_000 => "1M".to_owned(),
+        262_144 => "256K".to_owned(),
+        204_800 => "200K".to_owned(),
+        131_072 => "128K".to_owned(),
+        c if c >= 1_000_000 => {
+            if c.is_multiple_of(1_000_000) {
+                format!("{}M", c / 1_000_000)
+            } else {
+                format!("{:.1}M", f64::from(c) / 1_000_000.0)
+            }
         }
-    } else if ctx >= 1_000 {
-        format!("{}K", ctx / 1_000)
-    } else {
-        format!("{ctx}K")
+        c if c >= 1_000 => format!("{}K", c / 1_000),
+        c => format!("{c}K"),
     }
 }
 
@@ -1206,8 +1189,11 @@ mod tests {
     #[test]
     fn format_context_window_handles_tokens_and_legacy_k_values() {
         assert_eq!(format_context_window(200_000), "200K");
+        assert_eq!(format_context_window(204_800), "200K");
+        assert_eq!(format_context_window(262_144), "256K");
         assert_eq!(format_context_window(400_000), "400K");
         assert_eq!(format_context_window(1_000_000), "1M");
+        assert_eq!(format_context_window(1_048_576), "1M");
         assert_eq!(format_context_window(1_500_000), "1.5M");
         assert_eq!(format_context_window(200), "200K");
     }

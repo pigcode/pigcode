@@ -168,7 +168,12 @@ pub fn infer_model_context_window(model_id: &str) -> Option<u64> {
         return Some(1_000_000);
     }
     if m.contains("claude") {
-        if m.contains("1m") {
+        if m.contains("1m")
+            || m.contains("claude-opus-5")
+            || m.contains("claude-sonnet-5")
+            || m.contains("claude-haiku-5")
+            || m.contains("claude-fable-5")
+        {
             return Some(1_000_000);
         }
         return Some(200_000);
@@ -178,6 +183,9 @@ pub fn infer_model_context_window(model_id: &str) -> Option<u64> {
             return Some(2_000_000);
         }
         return Some(1_000_000);
+    }
+    if m.contains("gpt-6") || m.contains("gpt-5.5") || m.contains("gpt-5.6") {
+        return Some(1_050_000);
     }
     if m.contains("gpt-4.1") {
         return Some(1_047_576);
@@ -192,23 +200,39 @@ pub fn infer_model_context_window(model_id: &str) -> Option<u64> {
         return Some(128_000);
     }
     if m.contains("deepseek") {
+        if m.contains("deepseek-v4") || m.contains("deepseek-flash") {
+            return Some(1_048_576);
+        }
         return Some(128_000);
     }
     if m.contains("qwen") {
-        if m.contains("qwen3-coder") || m.contains("qwen3.5") || m.contains("256k") {
+        if m.contains("qwen3.7") || m.contains("qwen3.8") {
+            return Some(1_000_000);
+        }
+        if m.contains("qwen3-coder")
+            || m.contains("qwen3.5")
+            || m.contains("qwen3.6")
+            || m.contains("256k")
+        {
             return Some(262_144);
         }
         return Some(131_072);
     }
     if m.contains("glm") {
+        if m.contains("glm-5.2") || m.contains("glm-5.3") || m.contains("glm-5.4") {
+            return Some(1_000_000);
+        }
         if m.contains("glm-5") || m.contains("glm-4.5") || m.contains("glm-4.6") || m.contains("glm-4.7") {
             return Some(200_000);
         }
         return Some(128_000);
     }
     if m.contains("kimi") || m.contains("moonshot") {
+        if m.contains("k3") {
+            return Some(1_048_576);
+        }
         if m.contains("k2") {
-            return Some(256_000);
+            return Some(262_144);
         }
         return Some(128_000);
     }
@@ -217,6 +241,9 @@ pub fn infer_model_context_window(model_id: &str) -> Option<u64> {
             return Some(204_800);
         }
         return Some(1_000_000);
+    }
+    if m.contains("grok-4.6") || m.contains("grok-4.7") {
+        return Some(500_000);
     }
     if m.contains("grok-4") {
         return Some(256_000);
@@ -229,6 +256,26 @@ pub fn infer_model_context_window(model_id: &str) -> Option<u64> {
     }
     if m.contains("llama-3") || m.contains("llama3") {
         return Some(128_000);
+    }
+    if m.contains("step-5")
+        || m.contains("longcat-2")
+        || m.starts_with("beam-")
+        || m.starts_with("hy4")
+        || m.contains("mimo-v2-pro")
+        || m.contains("mimo-v2.5-pro")
+        || m.contains("mimo-v2.6")
+    {
+        return Some(1_048_576);
+    }
+    if m.contains("flint-40b")
+        || m.starts_with("iceman")
+        || m.starts_with("hy3")
+        || m.contains("mimo-v2")
+    {
+        return Some(262_144);
+    }
+    if m == "big-pickle" {
+        return Some(200_000);
     }
     None
 }
@@ -1741,6 +1788,14 @@ mod thread_context_usage_tests {
         );
         assert_eq!(
             infer_model_context_window("deepseek/deepseek-flash"),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            infer_model_context_window("opencode-go/deepseek-v4.1-flash"),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            infer_model_context_window("deepseek/deepseek-v3.2"),
             Some(128_000)
         );
         assert_eq!(
@@ -1793,7 +1848,7 @@ mod thread_context_usage_tests {
             .expect("backfilled context usage");
         assert_eq!(hist.source, ThreadContextUsageSource::SessionLog);
         assert_eq!(hist.context_used_tokens, 8146);
-        assert_eq!(hist.context_window, Some(128_000));
+        assert_eq!(hist.context_window, Some(1_048_576));
         assert_eq!(hist.last_input_tokens, 210);
         assert_eq!(hist.last_cache_read_tokens, 7936);
         assert_eq!(hist.last_output_tokens, 350);

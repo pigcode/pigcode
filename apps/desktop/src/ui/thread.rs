@@ -3332,7 +3332,7 @@ fn format_compact_tokens(tokens: u64) -> String {
 
 fn format_context_window_cap(window: u64) -> String {
     match window {
-        1_047_576 | 1_048_576 => "1M".to_owned(),
+        1_047_576 | 1_048_576 | 1_050_000 => "1M".to_owned(),
         262_144 => "256K".to_owned(),
         131_072 => "128K".to_owned(),
         204_800 => "200K".to_owned(),

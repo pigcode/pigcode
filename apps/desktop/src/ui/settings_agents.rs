@@ -2453,8 +2453,11 @@ fn build_agent_models_section(
             if m.id != m.display_name {
                 meta_parts.push(m.id.clone());
             }
-            if let Some(ctx_k) = m.context_window {
-                meta_parts.push(format!("{ctx_k}K 上下文"));
+            if let Some(ctx) = m.context_window {
+                meta_parts.push(format!(
+                    "{} 上下文",
+                    crate::ui::model_picker::format_context_window(ctx)
+                ));
             }
             if !m.efforts.is_empty() {
                 let levels: Vec<&str> = m

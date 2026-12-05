@@ -886,19 +886,36 @@ impl InstanceAuthManager {
                 }
                 if let Some(auth) = claude_auth {
                     if auth.logged_in {
-                        let plan = auth
-                            .subscription_type
-                            .as_deref()
-                            .or(auth.auth_method.as_deref());
-                        let summary = format_identity_summary(
-                            plan,
-                            auth.email.as_deref(),
-                            if is_isolated {
-                                "Claude 账号（独立目录）"
-                            } else {
-                                "已登录"
-                            },
-                        );
+                        let helper_gateway_host = if !is_isolated
+                            && auth.email.is_none()
+                            && auth.subscription_type.is_none()
+                            && auth.auth_method.as_deref() == Some("api_key_helper")
+                        {
+                            self.inner
+                                .scan_roots
+                                .claude_native_dir
+                                .as_deref()
+                                .and_then(read_claude_settings_base_url_host)
+                        } else {
+                            None
+                        };
+                        let summary = if let Some(host) = helper_gateway_host {
+                            format!("已登录 · API 中转 · {host}")
+                        } else {
+                            let plan = auth
+                                .subscription_type
+                                .as_deref()
+                                .or(auth.auth_method.as_deref());
+                            format_identity_summary(
+                                plan,
+                                auth.email.as_deref(),
+                                if is_isolated {
+                                    "Claude 账号（独立目录）"
+                                } else {
+                                    "已登录"
+                                },
+                            )
+                        };
                         return InstanceAuthInspection {
                             auth_state: AgentAuthState::Authenticated,
                             auth_summary: Some(summary),
@@ -3010,6 +3027,24 @@ pub fn extract_device_user_code(line: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Reads `env.ANTHROPIC_BASE_URL`'s hostname from a Claude `settings.json` directory if present.
+fn read_claude_settings_base_url_host(claude_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(claude_dir.join("settings.json")).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    let base_url = value
+        .get("env")
+        .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
+        .and_then(Value::as_str)?
+        .trim();
+    if base_url.is_empty() {
+        return None;
+    }
+    Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(ToOwned::to_owned))
+        .filter(|h| !h.is_empty())
 }
 
 /// Strips `apiKeyHelper` and any `ANTHROPIC_*` environment overrides from a Claude `settings.json`
