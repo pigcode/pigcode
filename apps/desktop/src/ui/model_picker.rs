@@ -6,7 +6,7 @@
 //! - Footer: compact reasoning effort selector, Plan mode toggle, and upward inline Permission
 //!   mode switcher (`PermissionSwitch`).
 
-use pigcode_protocol::{AgentInstanceOption, PermissionMode};
+use pigcode_protocol::{AgentAuthState, AgentInstanceOption, PermissionMode};
 use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Placement, TextInput, popover, scrim};
 
@@ -22,7 +22,6 @@ struct PickerRowItem {
     instance_id: String,
     agent_id: String,
     instance_name: String,
-    account_label: Option<String>,
     available: bool,
     model_id: Option<String>,
     model_label: String,
@@ -66,8 +65,6 @@ pub fn build_composer_agent_selector(
         }),
     );
     let chip_show_badge = icons::should_show_instance_badge(chip_same_brand, selected_accent_hex);
-    let selected_account_label =
-        selected_agent.and_then(|inst| state.resolve_effective_account_label(inst));
 
     let (perm_icon, perm_color) = permission_icon_and_color(state.selected_permission_mode, t);
     let open = state.agent_picker_open;
@@ -123,15 +120,6 @@ pub fn build_composer_agent_selector(
             .truncate()
             .max_w(164.0),
     );
-    if let Some(acct_lbl) = selected_account_label {
-        chip = chip.child(
-            text(format!("· {acct_lbl}"))
-                .font(t.ty_small)
-                .color(t.text_muted)
-                .truncate()
-                .max_w(96.0),
-        );
-    }
 
     if let Some(eff) = state.effective_selected_effort() {
         let fallback_label = state
@@ -456,11 +444,8 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
             }
 
             let mut sub_parts = vec![item.instance_name.clone()];
-            if let Some(acct_lbl) = &item.account_label {
-                sub_parts.push(acct_lbl.clone());
-            }
-            if let Some(ctx_k) = item.context_window {
-                sub_parts.push(format!("{ctx_k}K"));
+            if let Some(ctx) = item.context_window {
+                sub_parts.push(format_context_window(ctx));
             }
             if !item.available {
                 sub_parts.push("未安装".into());
@@ -596,7 +581,28 @@ fn mount_model_picker_popover(state: &DesktopState, t: &PigcodeTheme, layer: &mu
                 .as_deref()
                 .and_then(parse_hex_rgb)
                 .map(|(r, g, b)| hex_rgb(r, g, b));
-            let acct_label = state.resolve_effective_account_label(inst);
+            let same_brand = icons::count_same_brand(
+                &inst.agent_id,
+                Some(&inst.id),
+                &inst.display_name,
+                options.iter().map(|a| {
+                    (
+                        a.agent_id.as_str(),
+                        Some(a.id.as_str()),
+                        a.display_name.as_str(),
+                    )
+                }),
+            );
+            let show_header_account_badge = same_brand > 1
+                || matches!(
+                    inst.auth_state,
+                    Some(AgentAuthState::Unauthenticated | AgentAuthState::NeedsReauth)
+                );
+            let acct_label = if show_header_account_badge {
+                state.resolve_effective_account_label(inst)
+            } else {
+                None
+            };
             let mut hdr = row()
                 .key(format!("model-picker-agent-header-{}", inst.id))
                 .w_full()
@@ -1024,7 +1030,6 @@ fn collect_picker_rows(
                         instance_id: inst.id.clone(),
                         agent_id: inst.agent_id.clone(),
                         instance_name: inst.display_name.clone(),
-                        account_label: acct_label,
                         available: inst.available,
                         model_id: None,
                         model_label: "跟随 CLI 默认".into(),
@@ -1046,7 +1051,6 @@ fn collect_picker_rows(
                             instance_id: inst.id.clone(),
                             agent_id: inst.agent_id.clone(),
                             instance_name: inst.display_name.clone(),
-                            account_label: acct_label.clone(),
                             available: inst.available,
                             model_id: Some(model.id.clone()),
                             model_label: model.display_name.clone(),
@@ -1074,7 +1078,6 @@ fn collect_picker_rows(
                     instance_id: inst.id.clone(),
                     agent_id: inst.agent_id.clone(),
                     instance_name: inst.display_name.clone(),
-                    account_label: acct_label,
                     available: inst.available,
                     model_id: None,
                     model_label: "跟随 CLI 默认".into(),
@@ -1094,7 +1097,6 @@ fn collect_picker_rows(
                         instance_id: inst.id.clone(),
                         agent_id: inst.agent_id.clone(),
                         instance_name: inst.display_name.clone(),
-                        account_label: acct_label.clone(),
                         available: inst.available,
                         model_id: Some(model.id.clone()),
                         model_label: model.display_name.clone(),
@@ -1106,6 +1108,20 @@ fn collect_picker_rows(
         }
     }
     out
+}
+
+fn format_context_window(ctx: u32) -> String {
+    if ctx >= 1_000_000 {
+        if ctx.is_multiple_of(1_000_000) {
+            format!("{}M", ctx / 1_000_000)
+        } else {
+            format!("{:.1}M", f64::from(ctx) / 1_000_000.0)
+        }
+    } else if ctx >= 1_000 {
+        format!("{}K", ctx / 1_000)
+    } else {
+        format!("{ctx}K")
+    }
 }
 
 fn permission_icon_and_color(mode: PermissionMode, t: &PigcodeTheme) -> (&'static Icon, Color) {
@@ -1181,4 +1197,18 @@ fn select_picker_row_at(state: &mut DesktopState, idx: usize) -> bool {
     };
     state.select_composer_agent_keep_open(&chosen.instance_id, chosen.model_id.clone());
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_context_window;
+
+    #[test]
+    fn format_context_window_handles_tokens_and_legacy_k_values() {
+        assert_eq!(format_context_window(200_000), "200K");
+        assert_eq!(format_context_window(400_000), "400K");
+        assert_eq!(format_context_window(1_000_000), "1M");
+        assert_eq!(format_context_window(1_500_000), "1.5M");
+        assert_eq!(format_context_window(200), "200K");
+    }
 }

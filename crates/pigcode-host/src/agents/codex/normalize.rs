@@ -255,12 +255,23 @@ impl CodexTurnNormalizer {
                 }
             }
             "warning" | "configWarning" => {
-                if let Some(msg) = params.get("message").and_then(Value::as_str)
-                    && !msg.trim().is_empty()
-                {
+                let msg = params
+                    .get("message")
+                    .or_else(|| params.get("summary"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(msg) = msg {
+                    if is_benign_codex_advisory_warning(msg) {
+                        tracing::debug!(
+                            warning = %msg,
+                            "ignoring benign codex advisory warning"
+                        );
+                        return vec![AgentEvent::Activity];
+                    }
                     return vec![AgentEvent::Notice {
                         key: None,
-                        message: msg.trim().to_owned(),
+                        message: msg.to_owned(),
                         level: Some(NoticeLevel::Warning),
                     }];
                 }
@@ -816,6 +827,11 @@ fn parse_rate_limit_events(params: &Value) -> Vec<AgentEvent> {
     out
 }
 
+fn is_benign_codex_advisory_warning(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("configured service tier") && lower.contains("will be omitted from requests")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,5 +921,34 @@ mod tests {
         );
         assert!(evs.is_empty());
         assert_eq!(norm.terminal_status(), None);
+    }
+
+    #[test]
+    fn suppresses_benign_service_tier_advisory_warning_but_keeps_actionable_warnings() {
+        let mut norm = CodexTurnNormalizer::new("th_1".into(), None);
+        let benign = norm.handle_notification(
+            "warning",
+            &json!({
+                "threadId": "th_1",
+                "message": "Configured service tier `ultrafast` is not advertised as supported for model `opencode-go/deepseek-v4.1-flash` and will be omitted from requests."
+            }),
+        );
+        assert_eq!(benign, vec![AgentEvent::Activity]);
+
+        let actionable = norm.handle_notification(
+            "warning",
+            &json!({
+                "threadId": "th_1",
+                "message": "Workspace sandbox degraded to read-only"
+            }),
+        );
+        assert!(matches!(
+            actionable.as_slice(),
+            [AgentEvent::Notice {
+                level: Some(NoticeLevel::Warning),
+                message,
+                ..
+            }] if message == "Workspace sandbox degraded to read-only"
+        ));
     }
 }
