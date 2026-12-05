@@ -82,6 +82,12 @@ pub struct PopupOverlayFrame {
     pub visible: bool,
     /// Logical coordinates `[x, y, width, height]` relative to the main browser viewport.
     pub rect: [i32; 4],
+    /// Physical framebuffer width in pixels (defaults to `rect[2]` when `0`).
+    #[serde(default)]
+    pub pixel_width: u32,
+    /// Physical framebuffer height in pixels (defaults to `rect[3]` when `0`).
+    #[serde(default)]
+    pub pixel_height: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shm_key: Option<String>,
 }

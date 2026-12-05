@@ -8,18 +8,23 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use cef::rc::Rc as _;
 use cef::{
-    App, Browser, BrowserProcessHandler, CefString, Client, CommandLine, CursorInfo, CursorType,
-    DevToolsMessageObserver, DisplayHandler, Errorcode, Frame, ImplApp, ImplBrowserProcessHandler,
-    ImplClient, ImplCommandLine, ImplDevToolsMessageObserver, ImplDisplayHandler, ImplFrame,
-    ImplLoadHandler, ImplRenderHandler, LoadHandler, LogSeverity, PaintElementType, Range, Rect,
-    RenderHandler, ScreenInfo, WrapApp, WrapBrowserProcessHandler, WrapClient,
-    WrapDevToolsMessageObserver, WrapDisplayHandler, WrapLoadHandler, WrapRenderHandler, sys,
-    wrap_app, wrap_browser_process_handler, wrap_client, wrap_dev_tools_message_observer,
-    wrap_display_handler, wrap_load_handler, wrap_render_handler,
+    App, Browser, BrowserProcessHandler, BrowserSettings, CefString, Client, CommandLine,
+    ContextMenuHandler, ContextMenuParams, CursorInfo, CursorType, DevToolsMessageObserver,
+    DictionaryValue, DisplayHandler, Errorcode, Frame, ImplApp, ImplBrowser,
+    ImplBrowserProcessHandler, ImplClient, ImplCommandLine, ImplContextMenuHandler,
+    ImplDevToolsMessageObserver, ImplDisplayHandler, ImplFrame, ImplLifeSpanHandler,
+    ImplLoadHandler, ImplMenuModel, ImplRenderHandler, LifeSpanHandler, LoadHandler, LogSeverity,
+    MenuModel, PaintElementType, PopupFeatures, Range, Rect, RenderHandler, RunContextMenuCallback,
+    ScreenInfo, WindowInfo, WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler, WrapClient,
+    WrapContextMenuHandler, WrapDevToolsMessageObserver, WrapDisplayHandler, WrapLifeSpanHandler,
+    WrapLoadHandler, WrapRenderHandler, sys, wrap_app, wrap_browser_process_handler, wrap_client,
+    wrap_context_menu_handler, wrap_dev_tools_message_observer, wrap_display_handler,
+    wrap_life_span_handler, wrap_load_handler, wrap_render_handler,
 };
 use pigcode_browser_engine::{
-    BrowserEvent, ConsoleDiagnostic, DiagnosticsDelta, FrameDelivery, ImeCursorRect,
-    NetworkFailureDiagnostic, PopupOverlayFrame, bgra_to_rgba_in_place, write_shm_frame,
+    BrowserEvent, CdpEvent, ConsoleDiagnostic, DiagnosticsBuffer, DiagnosticsDelta, FrameDelivery,
+    ImeCursorRect, NetworkFailureDiagnostic, PopupOverlayFrame, bgra_to_rgba_in_place,
+    write_shm_frame,
 };
 
 #[cfg(target_os = "macos")]
@@ -113,6 +118,8 @@ wrap_render_handler! {
                     popup: PopupOverlayFrame {
                         visible: false,
                         rect,
+                        pixel_width: 0,
+                        pixel_height: 0,
                         shm_key: None,
                     },
                 });
@@ -217,7 +224,22 @@ wrap_render_handler! {
                     tab_id,
                     popup: PopupOverlayFrame {
                         visible: true,
-                        rect: [popup_rect[0], popup_rect[1], width, height],
+                        rect: [
+                            popup_rect[0],
+                            popup_rect[1],
+                            if popup_rect[2] > 0 {
+                                popup_rect[2]
+                            } else {
+                                width
+                            },
+                            if popup_rect[3] > 0 {
+                                popup_rect[3]
+                            } else {
+                                height
+                            },
+                        ],
+                        pixel_width: w,
+                        pixel_height: h,
                         shm_key: Some(popup_shm_key),
                     },
                 });
@@ -396,9 +418,79 @@ wrap_load_handler! {
     }
 }
 
+wrap_life_span_handler! {
+    pub struct PigcodeLifeSpanHandler {
+        shared: Arc<Mutex<TabShared>>,
+    }
+
+    impl LifeSpanHandler {
+        /// Intercepts `target="_blank"` and `window.open(...)` links (such as Baidu search results
+        /// or external doc links) so they load cleanly in the current Pigcode Browser tab instead
+        /// of spawning an unattached native Chromium popup window.
+        fn on_before_popup(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: ::std::os::raw::c_int,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            _user_gesture: ::std::os::raw::c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(url) = target_url.map(|u| u.to_string())
+                && (url.starts_with("http://") || url.starts_with("https://"))
+                && let Some(b) = browser
+                && let Some(main) = b.main_frame()
+            {
+                if let Ok(mut s) = self.shared.lock() {
+                    s.url = url.clone();
+                }
+                main.load_url(Some(&CefString::from(url.as_str())));
+            }
+            1
+        }
+    }
+}
+
+wrap_context_menu_handler! {
+    pub struct PigcodeContextMenuHandler;
+
+    impl ContextMenuHandler {
+        fn on_before_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _params: Option<&mut ContextMenuParams>,
+            model: Option<&mut MenuModel>,
+        ) {
+            if let Some(m) = model {
+                m.clear();
+            }
+        }
+
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            _callback: Option<&mut RunContextMenuCallback>,
+        ) -> ::std::os::raw::c_int {
+            1
+        }
+    }
+}
+
 wrap_dev_tools_message_observer! {
     pub struct PigcodeCdpObserver {
         tab_id: String,
+        diagnostics: Arc<Mutex<DiagnosticsBuffer>>,
         sink: EventSink,
     }
 
@@ -410,6 +502,10 @@ wrap_dev_tools_message_observer! {
             success: i32,
             result: Option<&[u8]>,
         ) {
+            // Suppress internal bootstrap CDP calls (`Runtime.enable` / `Network.enable`, id < 0).
+            if message_id < 0 {
+                return;
+            }
             let parsed = result
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
                 .unwrap_or_else(|| serde_json::json!({}));
@@ -428,12 +524,39 @@ wrap_dev_tools_message_observer! {
             params: Option<&[u8]>,
         ) {
             let Some(m) = method else { return };
+            let method_str = m.to_string();
             let parsed = params
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
                 .unwrap_or_else(|| serde_json::json!({}));
+
+            // Feed real-time JS exceptions and HTTP 4xx/5xx failures into the tab diagnostic ring.
+            if matches!(
+                method_str.as_str(),
+                "Runtime.exceptionThrown"
+                    | "Runtime.consoleAPICalled"
+                    | "Log.entryAdded"
+                    | "Network.responseReceived"
+                    | "Network.loadingFailed"
+            ) {
+                let delta = {
+                    let mut buf = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+                    buf.ingest_cdp_event(&CdpEvent {
+                        method: method_str.clone(),
+                        params: parsed.clone(),
+                    });
+                    buf.drain_delta()
+                };
+                if !delta.is_empty() {
+                    (self.sink)(BrowserEvent::DiagnosticsUpdated {
+                        tab_id: self.tab_id.clone(),
+                        delta,
+                    });
+                }
+            }
+
             (self.sink)(BrowserEvent::CdpEvent {
                 tab_id: self.tab_id.clone(),
-                method: m.to_string(),
+                method: method_str,
                 params: parsed,
             });
         }
@@ -445,6 +568,8 @@ wrap_client! {
         render: RenderHandler,
         display: DisplayHandler,
         load: LoadHandler,
+        life_span: LifeSpanHandler,
+        context_menu: ContextMenuHandler,
     }
 
     impl Client {
@@ -456,6 +581,12 @@ wrap_client! {
         }
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(self.load.clone())
+        }
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(self.life_span.clone())
+        }
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(self.context_menu.clone())
         }
     }
 }

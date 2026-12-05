@@ -818,6 +818,8 @@ async fn handle_input_event(state: &Arc<ServerState>, tab_id: &str, event: Input
                                 popup: PopupOverlayFrame {
                                     visible: tab.popup_visible,
                                     rect: tab.popup_rect,
+                                    pixel_width: tab.popup_rect[2].max(1) as u32,
+                                    pixel_height: tab.popup_rect[3].max(1) as u32,
                                     shm_key: popup_shm,
                                 },
                             });
@@ -831,6 +833,8 @@ async fn handle_input_event(state: &Arc<ServerState>, tab_id: &str, event: Input
                             popup: PopupOverlayFrame {
                                 visible: false,
                                 rect: tab.popup_rect,
+                                pixel_width: 0,
+                                pixel_height: 0,
                                 shm_key: None,
                             },
                         });

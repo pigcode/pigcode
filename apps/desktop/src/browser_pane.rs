@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 
 use pigcode_browser_engine::{
     BrowserCommand, BrowserEvent, BrowserProfileKind, ConsoleDiagnostic, FrameDelivery,
-    ImeCursorRect, InputForwardEvent, NetworkFailureDiagnostic, SidecarClient, TabControlState,
+    ImeCursorRect, InputForwardEvent, NetworkFailureDiagnostic, RecordedAction, RecordingSession,
+    SidecarClient, SkillDraft, TabControlState, compile_recording_to_skill_md,
     default_sidecar_socket_path, discover_cef_sidecar_executable, probe_cef_runtime,
     read_shm_frame, spawn_cef_sidecar,
 };
@@ -63,6 +64,13 @@ pub struct BrowserPaneState {
     pub console_errors: VecDeque<ConsoleDiagnostic>,
     pub network_failures: VecDeque<NetworkFailureDiagnostic>,
     pub target_highlight: Option<([f32; 4], Option<String>)>,
+    pub recording: bool,
+    pub recorded_start_url: Option<String>,
+    pub recorded_steps: Vec<RecordedAction>,
+    pending_typed_text: String,
+    pub compiled_skill: Option<SkillDraft>,
+    pub skill_drawer_open: bool,
+    pub last_saved_skill_path: Option<PathBuf>,
     cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<BrowserCommand>>,
     pending_events: Arc<Mutex<VecDeque<BrowserEvent>>>,
     frame_dir: Arc<Mutex<Option<PathBuf>>>,
@@ -116,6 +124,13 @@ impl Default for BrowserPaneState {
             console_errors: VecDeque::new(),
             network_failures: VecDeque::new(),
             target_highlight: None,
+            recording: false,
+            recorded_start_url: None,
+            recorded_steps: Vec::new(),
+            pending_typed_text: String::new(),
+            compiled_skill: None,
+            skill_drawer_open: false,
+            last_saved_skill_path: None,
             cmd_tx: None,
             pending_events: Arc::new(Mutex::new(VecDeque::new())),
             frame_dir: Arc::new(Mutex::new(None)),
@@ -289,8 +304,16 @@ impl BrowserPaneState {
                                                 && let Some(key) = popup.shm_key.as_deref()
                                                 && let Ok(rgba) = read_shm_frame(&fdir, key)
                                             {
-                                                let pw = popup.rect[2].max(1) as u32;
-                                                let ph = popup.rect[3].max(1) as u32;
+                                                let pw = if popup.pixel_width > 0 {
+                                                    popup.pixel_width
+                                                } else {
+                                                    popup.rect[2].max(1) as u32
+                                                };
+                                                let ph = if popup.pixel_height > 0 {
+                                                    popup.pixel_height
+                                                } else {
+                                                    popup.rect[3].max(1) as u32
+                                                };
                                                 popup_pixels.update_rects(
                                                     pw,
                                                     ph,
@@ -334,6 +357,12 @@ impl BrowserPaneState {
     pub fn navigate(&mut self, url: &str) {
         self.url = url.to_owned();
         self.is_loading = true;
+        if self.recording {
+            self.flush_recorded_typing();
+            self.recorded_steps.push(RecordedAction::Navigate {
+                url: url.to_owned(),
+            });
+        }
         if self.cmd_tx.is_none() {
             self.ensure_connected(url);
         } else {
@@ -342,6 +371,82 @@ impl BrowserPaneState {
                 url: url.to_owned(),
             });
         }
+    }
+
+    /// Toggles Record & Replay mode; stopping compiles captured actions into an RFC 05 `SKILL.md`.
+    pub fn toggle_recording(&mut self) -> Option<Result<String, String>> {
+        if !self.recording {
+            self.recording = true;
+            self.recorded_start_url = Some(self.url.clone());
+            self.recorded_steps.clear();
+            self.pending_typed_text.clear();
+            self.compiled_skill = None;
+            self.skill_drawer_open = false;
+            self.last_saved_skill_path = None;
+            return None;
+        }
+
+        self.flush_recorded_typing();
+        self.recording = false;
+        let host_slug = extract_host_slug(&self.url);
+        let title = if self.title.trim().is_empty() || self.title == "内置浏览器" {
+            format!("Browser Workflow ({host_slug})")
+        } else {
+            self.title.clone()
+        };
+        let session = RecordingSession {
+            slug: format!("browser-{host_slug}"),
+            display_name: title,
+            description: format!("在 Pigcode 内置浏览器中录制的自动化流程（{}）", self.url),
+            start_url: self.recorded_start_url.clone(),
+            steps: self.recorded_steps.clone(),
+        };
+        match compile_recording_to_skill_md(&session) {
+            Ok(draft) => {
+                let slug = draft.slug.clone();
+                self.compiled_skill = Some(draft);
+                self.skill_drawer_open = true;
+                Some(Ok(slug))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    /// Saves the compiled `SKILL.md` into `<profile_dir>/skills/<slug>/SKILL.md`.
+    pub fn save_compiled_skill_to_profile(&mut self) -> Result<PathBuf, String> {
+        let Some(draft) = self.compiled_skill.as_ref() else {
+            return Err("暂无可保存的录制 Skill".to_owned());
+        };
+        let profile_dir = self
+            .profile_dir
+            .clone()
+            .unwrap_or_else(resolve_active_profile_dir);
+        let dir = profile_dir.join("skills").join(&draft.slug);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建技能目录失败: {e}"))?;
+        let path = dir.join("SKILL.md");
+        std::fs::write(&path, &draft.markdown).map_err(|e| format!("写入 SKILL.md 失败: {e}"))?;
+        self.last_saved_skill_path = Some(path.clone());
+        Ok(path)
+    }
+
+    fn flush_recorded_typing(&mut self) {
+        if !self.recording || self.pending_typed_text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.pending_typed_text);
+        let lower_url = self.url.to_ascii_lowercase();
+        let lower_title = self.title.to_ascii_lowercase();
+        let is_sensitive = [
+            "login", "signin", "sign-in", "auth", "password", "oauth", "account", "登录", "密码",
+        ]
+        .iter()
+        .any(|kw| lower_url.contains(kw) || lower_title.contains(kw));
+        self.recorded_steps.push(RecordedAction::InputText {
+            field_name: "页面输入框".to_owned(),
+            value: text,
+            is_sensitive,
+            parameter_name: (!is_sensitive).then(|| "query".to_owned()),
+        });
     }
 
     pub fn go_back(&self) {
@@ -447,6 +552,22 @@ impl BrowserPaneState {
                 self.focused = true;
                 self.last_mouse_x = drag.start_x;
                 self.last_mouse_y = drag.start_y;
+                if self.recording {
+                    self.flush_recorded_typing();
+                    self.recorded_steps.push(RecordedAction::ClickElement {
+                        role: "interactive".to_owned(),
+                        name: format!(
+                            "元素({:.0},{:.0})",
+                            drag.start_x.round(),
+                            drag.start_y.round()
+                        ),
+                        selector_hint: Some(format!(
+                            "viewport_pt:{:.0},{:.0}",
+                            drag.start_x.round(),
+                            drag.start_y.round()
+                        )),
+                    });
+                }
                 self.send(BrowserCommand::ForwardInput {
                     tab_id: self.tab_id.clone(),
                     event: InputForwardEvent::MouseClick {
@@ -488,6 +609,34 @@ impl BrowserPaneState {
                 });
             }
         }
+    }
+
+    pub fn handle_secondary_click(&mut self) {
+        self.focused = true;
+        let x = self.last_mouse_x;
+        let y = self.last_mouse_y;
+        self.send(BrowserCommand::ForwardInput {
+            tab_id: self.tab_id.clone(),
+            event: InputForwardEvent::MouseClick {
+                x,
+                y,
+                button: "right".to_owned(),
+                pressed: true,
+                click_count: 1,
+                modifiers: 0,
+            },
+        });
+        self.send(BrowserCommand::ForwardInput {
+            tab_id: self.tab_id.clone(),
+            event: InputForwardEvent::MouseClick {
+                x,
+                y,
+                button: "right".to_owned(),
+                pressed: false,
+                click_count: 1,
+                modifiers: 0,
+            },
+        });
     }
 
     pub fn handle_wheel(&self, wheel: WheelEvent) -> bool {
@@ -564,6 +713,16 @@ impl BrowserPaneState {
             Key::Text(s) if !ev.mods.cmd => (s.clone(), Some(s.clone())),
             _ => return false,
         };
+        if self.recording {
+            if let Some(txt) = &text {
+                self.pending_typed_text.push_str(txt);
+            } else if matches!(dom_code.as_str(), "Enter" | "Tab" | "Escape") {
+                self.flush_recorded_typing();
+                self.recorded_steps.push(RecordedAction::PressKey {
+                    key: dom_code.clone(),
+                });
+            }
+        }
         self.send(BrowserCommand::ForwardInput {
             tab_id: self.tab_id.clone(),
             event: InputForwardEvent::PhysicalKey {
@@ -600,6 +759,9 @@ impl BrowserPaneState {
             }
             Ime::Commit(text) => {
                 self.ime_preedit = None;
+                if self.recording && !text.is_empty() {
+                    self.pending_typed_text.push_str(text);
+                }
                 self.send(BrowserCommand::ForwardInput {
                     tab_id: self.tab_id.clone(),
                     event: InputForwardEvent::ImeCommit { text: text.clone() },
@@ -757,4 +919,29 @@ fn resolve_active_profile_dir() -> PathBuf {
         return PathBuf::from(env_dir);
     }
     pigcode_host::HostConfig::local_default().profile_dir
+}
+
+fn extract_host_slug(url: &str) -> String {
+    let trimmed = url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let host = trimmed.split('/').next().unwrap_or("site");
+    let host = host.split(':').next().unwrap_or(host);
+    let slug: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed_slug = slug.trim_matches('-');
+    if trimmed_slug.is_empty() {
+        "workflow".to_owned()
+    } else {
+        trimmed_slug.chars().take(32).collect()
+    }
 }

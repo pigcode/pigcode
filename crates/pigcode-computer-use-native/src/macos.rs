@@ -17,18 +17,21 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_double, c_int, c_long, c_void};
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use pigcode_computer_use::backend::{BoxFuture, RawCaptureFrame};
 use pigcode_computer_use::{
-    AppIdentity, AxNode, BackendError, ComputerAction, DisplayInfo, ExecutionTier, MouseButton,
-    PermissionState, PermissionStatus, PlatformBackend, PolicyEngine, RectI32, ScrollDirection,
-    TargetContext, WindowInfo,
+    AppIdentity, AxNode, BackendError, ComputerAction, DesktopLeaseManager, DisplayInfo,
+    ExecutionTier, KillSwitch, KillSwitchReason, MouseButton, PermissionState, PermissionStatus,
+    PlatformBackend, PolicyEngine, RectI32, ScrollDirection, TargetContext, WindowInfo,
 };
 
-use crate::{ExcludedWindowRegistry, compute_sensitive_rects};
+use crate::{
+    ExcludedWindowRegistry, HardwareKillSwitchGuard, OsPermissionKind, compute_sensitive_rects,
+};
 
 // ---------------------------------------------------------------------------
 // Minimal audited Apple CoreFoundation / CoreGraphics / ApplicationServices FFI
@@ -49,8 +52,19 @@ type CGColorSpaceRef = *const c_void;
 type CGContextRef = *const c_void;
 type CGEventRef = *mut c_void;
 type CGEventSourceRef = *const c_void;
+type CGEventTapProxy = *mut c_void;
+type CFMachPortRef = *mut c_void;
+type CFRunLoopSourceRef = *mut c_void;
+type CFRunLoopRef = *mut c_void;
 type AXUIElementRef = *const c_void;
 type AXValueRef = *const c_void;
+
+type CGEventTapCallBack = unsafe extern "C" fn(
+    proxy: CGEventTapProxy,
+    event_type: u32,
+    event: CGEventRef,
+    user_info: *mut c_void,
+) -> CGEventRef;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -94,6 +108,14 @@ const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
 const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+const K_CG_EVENT_KEY_DOWN: u32 = 10;
+const K_CG_SESSION_EVENT_TAP: u32 = 1;
+const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
+const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+const MACOS_KEYCODE_ESCAPE: i64 = 53;
 
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
@@ -129,12 +151,28 @@ unsafe extern "C" {
     fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
     fn CFArrayGetTypeID() -> usize;
     fn CFDictionaryGetTypeID() -> usize;
+    fn CFMachPortCreateRunLoopSource(
+        allocator: CFAllocatorRef,
+        port: CFMachPortRef,
+        order: CFIndex,
+    ) -> CFRunLoopSourceRef;
+    fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    fn CFRunLoopRunInMode(
+        mode: CFStringRef,
+        seconds: c_double,
+        return_after_source_handled: u8,
+    ) -> i32;
+    static kCFRunLoopDefaultMode: CFStringRef;
+    static kCFRunLoopCommonModes: CFStringRef;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
     fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
     fn CGGetActiveDisplayList(
         max_displays: u32,
         active_displays: *mut CGDirectDisplayID,
@@ -194,8 +232,19 @@ unsafe extern "C" {
         unicode_string: *const u16,
     );
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    fn CGEventGetFlags(event: CGEventRef) -> u64;
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: CGEventTapCallBack,
+        user_info: *mut c_void,
+    ) -> CFMachPortRef;
+    fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -1435,6 +1484,205 @@ fn walk_ax_tree(
                     );
                 }
             }
+        }
+    }
+}
+
+/// Triggers macOS TCC prompt and opens the exact System Settings Privacy pane for `kind`.
+pub(crate) fn request_permission_macos(kind: OsPermissionKind) -> Result<String, String> {
+    let (pane_url, label) = match kind {
+        OsPermissionKind::ScreenCapture => {
+            // SAFETY: macOS CoreGraphics TCC request API (no pointers passed).
+            let granted = unsafe { CGRequestScreenCaptureAccess() };
+            if granted {
+                return Ok("「屏幕录制」权限已授予".to_owned());
+            }
+            (
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                "屏幕录制",
+            )
+        }
+        OsPermissionKind::Accessibility => {
+            // SAFETY: checks current process Accessibility trust status.
+            if unsafe { AXIsProcessTrusted() } {
+                return Ok("「辅助功能」权限已授予".to_owned());
+            }
+            (
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                "辅助功能",
+            )
+        }
+        OsPermissionKind::InputMonitoring => {
+            // SAFETY: macOS CoreGraphics listen-event TCC request API.
+            let granted = unsafe { CGRequestListenEventAccess() };
+            if granted {
+                return Ok("「输入监控」权限已授予".to_owned());
+            }
+            (
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+                "输入监控",
+            )
+        }
+    };
+
+    std::process::Command::new("/usr/bin/open")
+        .arg(pane_url)
+        .spawn()
+        .map_err(|e| format!("无法打开 macOS 系统设置（{label}）：{e}"))?;
+    Ok(format!(
+        "已打开系统设置「隐私与安全性 → {label}」，勾选 Pigcode 后点击「检测环境」刷新"
+    ))
+}
+
+struct TapContext {
+    kill_switch: KillSwitch,
+    leases: Option<DesktopLeaseManager>,
+}
+
+unsafe extern "C" fn hardware_kill_switch_tap_cb(
+    _proxy: CGEventTapProxy,
+    event_type: u32,
+    event: CGEventRef,
+    user_info: *mut c_void,
+) -> CGEventRef {
+    if event.is_null() || user_info.is_null() {
+        return event;
+    }
+    // SAFETY: `user_info` stays valid for the lifetime of the CFRunLoop in `start_hardware_kill_switch_macos`.
+    let ctx = unsafe { &*(user_info as *const TapContext) };
+    // SAFETY: CoreGraphics guarantees `event` is a valid `CGEventRef` during callback execution.
+    let user_data =
+        unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) } as u64;
+    if user_data == ctx.kill_switch.synthetic_event_magic() {
+        return event;
+    }
+
+    if event_type == K_CG_EVENT_KEY_DOWN {
+        // SAFETY: valid key-down CGEventRef.
+        let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+        let flags = unsafe { CGEventGetFlags(event) };
+        let ctrl_shift = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0
+            && (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0;
+        if keycode == MACOS_KEYCODE_ESCAPE && ctrl_shift {
+            ctx.kill_switch.trip(KillSwitchReason::UserHotkey);
+            return event;
+        }
+        if keycode == MACOS_KEYCODE_ESCAPE
+            && ctx
+                .leases
+                .as_ref()
+                .is_some_and(DesktopLeaseManager::has_any_active_lease)
+        {
+            ctx.kill_switch.observe_os_input(user_data, false);
+            return event;
+        }
+    } else if matches!(
+        event_type,
+        K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_RIGHT_MOUSE_DOWN | K_CG_EVENT_MOUSE_MOVED
+    ) && ctx
+        .leases
+        .as_ref()
+        .is_some_and(DesktopLeaseManager::has_any_active_lease)
+    {
+        ctx.kill_switch.observe_os_input(user_data, false);
+    }
+
+    event
+}
+
+/// Installs a listen-only macOS `CGEventTap` that trips `kill_switch` immediately on physical
+/// `Ctrl+Shift+Esc` (always) or physical Escape/mouse takeover during an active Agent desktop lease.
+pub(crate) fn start_hardware_kill_switch_macos(
+    kill_switch: KillSwitch,
+    leases: Option<DesktopLeaseManager>,
+) -> Option<HardwareKillSwitchGuard> {
+    // Avoid blocking or failing in environments without ListenEvent / Accessibility permissions.
+    // SAFETY: pure preflight boolean query.
+    let can_listen = unsafe { CGPreflightListenEventAccess() || AXIsProcessTrusted() };
+    if !can_listen {
+        return None;
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop_flag);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
+
+    let join_handle = std::thread::Builder::new()
+        .name("pigcode-cu-killswitch".to_owned())
+        .spawn(move || {
+            let ctx = Box::new(TapContext {
+                kill_switch,
+                leases,
+            });
+            let ctx_ptr = Box::into_raw(ctx);
+            let mask: u64 = (1u64 << K_CG_EVENT_KEY_DOWN)
+                | (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
+                | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
+                | (1u64 << K_CG_EVENT_MOUSE_MOVED);
+
+            // SAFETY: listen-only tap created on this thread's own CFRunLoop; `ctx_ptr` is freed
+            // strictly after the run loop exits and tap is disabled & released.
+            let tap = unsafe {
+                CGEventTapCreate(
+                    K_CG_SESSION_EVENT_TAP,
+                    K_CG_HEAD_INSERT_EVENT_TAP,
+                    K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                    mask,
+                    hardware_kill_switch_tap_cb,
+                    ctx_ptr.cast(),
+                )
+            };
+            if tap.is_null() {
+                ready_tx.send(false).ok();
+                // SAFETY: tap was never registered, safe to reclaim box immediately.
+                drop(unsafe { Box::from_raw(ctx_ptr) });
+                return;
+            }
+
+            // SAFETY: valid CFMachPortRef; attach to this thread's CFRunLoop.
+            let source = unsafe { CFMachPortCreateRunLoopSource(ptr::null(), tap, 0) };
+            if source.is_null() {
+                ready_tx.send(false).ok();
+                unsafe {
+                    CFRelease(tap.cast());
+                    drop(Box::from_raw(ctx_ptr));
+                }
+                return;
+            }
+
+            unsafe {
+                let rl = CFRunLoopGetCurrent();
+                CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+                CGEventTapEnable(tap, true);
+            }
+            ready_tx.send(true).ok();
+
+            while !stop_worker.load(Ordering::Acquire) {
+                // SAFETY: poll current thread's CFRunLoop in 100ms slices so Drop joins promptly.
+                unsafe {
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 0);
+                }
+            }
+
+            // SAFETY: disable tap before releasing run-loop source, mach port, and TapContext.
+            unsafe {
+                CGEventTapEnable(tap, false);
+                CFRelease(source.cast());
+                CFRelease(tap.cast());
+                drop(Box::from_raw(ctx_ptr));
+            }
+        })
+        .ok()?;
+
+    match ready_rx.recv_timeout(Duration::from_millis(500)) {
+        Ok(true) => Some(HardwareKillSwitchGuard {
+            stop_flag,
+            join_handle: Some(join_handle),
+        }),
+        _ => {
+            stop_flag.store(true, Ordering::SeqCst);
+            drop(join_handle.join());
+            None
         }
     }
 }

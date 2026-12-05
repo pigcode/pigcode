@@ -20,9 +20,9 @@ use http_body_util::Full;
 use hyper::{HeaderMap, Method, Response, StatusCode, header};
 use pigcode_browser_engine::{
     BrowserAction, BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt,
-    BrowserBatchRequest, BrowserCommand, BrowserEngineServerHandle, BrowserProfileKind,
-    BrowserRunner, CefOsrConfig, DEFAULT_MAX_AX_BYTES, RecordingSession, SidecarClient,
-    SiteAccessDecision, SitePolicy, TabControlState, compile_recording_to_skill_md,
+    BrowserBatchRequest, BrowserCommand, BrowserEngineServerHandle, BrowserEvent,
+    BrowserProfileKind, BrowserRunner, CefOsrConfig, DEFAULT_MAX_AX_BYTES, RecordingSession,
+    SidecarClient, SiteAccessDecision, SitePolicy, TabControlState, compile_recording_to_skill_md,
     default_sidecar_socket_path, discover_cef_sidecar_executable, probe_cef_runtime,
     spawn_cef_sidecar, start_browser_engine_server,
 };
@@ -32,7 +32,10 @@ use pigcode_computer_use::{
     DEFAULT_MAX_LONG_EDGE, DEFAULT_MAX_TOOL_RESPONSE_BYTES, DesktopLeaseManager, KillSwitch,
     PlatformBackend, PolicyEngine, RiskLevel,
 };
-use pigcode_computer_use_native::{ExcludedWindowRegistry, default_native_backend};
+use pigcode_computer_use_native::{
+    ExcludedWindowRegistry, HardwareKillSwitchGuard, default_native_backend,
+    start_hardware_kill_switch_monitor,
+};
 use pigcode_protocol::{
     ApprovalDecision, ApprovalPayload, McpToolSummary, QuestionItem, QuestionOption, RunId,
     ThreadId,
@@ -361,6 +364,7 @@ pub struct ComputerUseSubsystem {
     excluded_windows: ExcludedWindowRegistry,
     backend: Arc<dyn PlatformBackend>,
     browser_sidecar: Arc<BrowserSidecarManager>,
+    _kill_switch_guard: Option<Arc<HardwareKillSwitchGuard>>,
     _cancel_controller: Arc<CancelController>,
 }
 
@@ -392,8 +396,15 @@ impl ComputerUseSubsystem {
         let audit_path: PathBuf = profile_dir.join("logs").join("computer-use-audit.jsonl");
         let audit_logger = AuditLogger::new(audit_path);
 
+        let is_live_native = backend_override.is_none();
         let backend: Arc<dyn PlatformBackend> =
             backend_override.unwrap_or_else(|| default_native_backend(excluded_windows.clone()));
+        let kill_switch_guard = if is_live_native && !cfg!(test) {
+            start_hardware_kill_switch_monitor(kill_switch.clone(), Some(leases.clone()))
+                .map(Arc::new)
+        } else {
+            None
+        };
         let (cancel_controller, cancel_signal) = CancelSignal::channel();
         let approval_gate = Arc::new(HostApprovalGate::new(approvals, cancel_signal));
         let site_policy = Arc::new(Mutex::new(SitePolicy::default()));
@@ -466,6 +477,7 @@ impl ComputerUseSubsystem {
             excluded_windows,
             backend,
             browser_sidecar,
+            _kill_switch_guard: kill_switch_guard,
             _cancel_controller: Arc::new(cancel_controller),
         })
     }
@@ -643,6 +655,73 @@ impl ComputerUseMcpSubroute {
                                 max_depth: 8,
                             },
                         ],
+                        max_long_edge: DEFAULT_MAX_LONG_EDGE,
+                        max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                    })
+                    .await;
+                self.format_batch_output(report, args.get("threadId").and_then(Value::as_str))
+                    .await
+            }
+            "computer_ax_press" => {
+                let element_id = args
+                    .get("elementId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "missing required `elementId` from computer_ax_snapshot".to_owned()
+                    })?
+                    .to_owned();
+                let report = self
+                    .runtime
+                    .execute_batch(BatchRequest {
+                        title: format!("AXPress {element_id}"),
+                        thread_id: args
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("th_cu_direct")
+                            .to_owned(),
+                        run_id: args
+                            .get("runId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("run_cu_direct")
+                            .to_owned(),
+                        desktop_target: "direct-host".to_owned(),
+                        actions: vec![ComputerAction::AxPress { element_id }],
+                        max_long_edge: DEFAULT_MAX_LONG_EDGE,
+                        max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                    })
+                    .await;
+                self.format_batch_output(report, args.get("threadId").and_then(Value::as_str))
+                    .await
+            }
+            "computer_ax_set_value" => {
+                let element_id = args
+                    .get("elementId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "missing required `elementId` from computer_ax_snapshot".to_owned()
+                    })?
+                    .to_owned();
+                let value = args
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required `value` string".to_owned())?
+                    .to_owned();
+                let report = self
+                    .runtime
+                    .execute_batch(BatchRequest {
+                        title: format!("AXSetValue {element_id}"),
+                        thread_id: args
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("th_cu_direct")
+                            .to_owned(),
+                        run_id: args
+                            .get("runId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("run_cu_direct")
+                            .to_owned(),
+                        desktop_target: "direct-host".to_owned(),
+                        actions: vec![ComputerAction::AxSetValue { element_id, value }],
                         max_long_edge: DEFAULT_MAX_LONG_EDGE,
                         max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
                     })
@@ -972,6 +1051,80 @@ impl BrowserUseMcpSubroute {
                     .map_err(|e| e.to_string())?,
                 ))
             }
+            "browser_list_tabs" => {
+                let client = self.sidecar.ensure_client().await?;
+                let mut rx = client.subscribe_events();
+                client.send_command(BrowserCommand::ListTabs).await?;
+                let tabs = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while let Ok(evt) = rx.recv().await {
+                        if let BrowserEvent::TabList { tabs } = evt {
+                            return Some(tabs);
+                        }
+                    }
+                    None
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+                Ok(McpToolOutput::ok(
+                    serde_json::to_string_pretty(&json!({ "tabs": tabs }))
+                        .map_err(|e| e.to_string())?,
+                ))
+            }
+            "browser_close_tab" => {
+                let tab_id = args
+                    .get("tabId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required `tabId`".to_owned())?;
+                let client = self.sidecar.ensure_client().await?;
+                client
+                    .send_command(BrowserCommand::CloseTab {
+                        tab_id: tab_id.to_owned(),
+                    })
+                    .await?;
+                self.sidecar.known_tabs.lock().await.remove(tab_id);
+                self.sidecar.runners.lock().await.remove(tab_id);
+                Ok(McpToolOutput::ok(
+                    serde_json::to_string_pretty(&json!({ "closed": tab_id }))
+                        .map_err(|e| e.to_string())?,
+                ))
+            }
+            "browser_diagnostics" => {
+                let tab_id = args
+                    .get("tabId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("workbench-browser");
+                let client = self.sidecar.ensure_client().await?;
+                let mut rx = client.subscribe_events();
+                client
+                    .send_command(BrowserCommand::DrainDiagnostics {
+                        tab_id: tab_id.to_owned(),
+                    })
+                    .await?;
+                let delta = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while let Ok(evt) = rx.recv().await {
+                        if let BrowserEvent::DiagnosticsUpdated { tab_id: tid, delta } = evt
+                            && tid == tab_id
+                        {
+                            return Some(delta);
+                        }
+                    }
+                    None
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+                Ok(McpToolOutput::ok(
+                    serde_json::to_string_pretty(&json!({
+                        "tabId": tab_id,
+                        "consoleErrors": delta.console_errors,
+                        "networkFailures": delta.network_failures,
+                    }))
+                    .map_err(|e| e.to_string())?,
+                ))
+            }
             "browser_run" => {
                 let tab_id = args
                     .get("tabId")
@@ -1140,6 +1293,33 @@ fn computer_use_tool_descriptors() -> Vec<McpToolDescriptor> {
             }),
         },
         McpToolDescriptor {
+            name: "computer_ax_press".to_owned(),
+            description: "Invoke a cursor-free semantic OS Accessibility press (`AXPress`) on an `elementId` from `computer_ax_snapshot` (policy & approval gated).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "elementId": { "type": "string" },
+                    "threadId": { "type": "string" },
+                    "runId": { "type": "string" }
+                },
+                "required": ["elementId"]
+            }),
+        },
+        McpToolDescriptor {
+            name: "computer_ax_set_value".to_owned(),
+            description: "Set text directly on a non-password OS Accessibility field (`AXSetValue`) using an `elementId` from `computer_ax_snapshot` (policy & approval gated).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "elementId": { "type": "string" },
+                    "value": { "type": "string" },
+                    "threadId": { "type": "string" },
+                    "runId": { "type": "string" }
+                },
+                "required": ["elementId", "value"]
+            }),
+        },
+        McpToolDescriptor {
             name: "computer_run".to_owned(),
             description: "Execute an ordered batch of desktop GUI actions with Codex-parity policy, approval, kill-switch, and stop-on-first-failure semantics.".to_owned(),
             input_schema: json!({
@@ -1200,6 +1380,28 @@ fn browser_use_tool_descriptors() -> Vec<McpToolDescriptor> {
                     "tabId": { "type": "string" },
                     "fullPage": { "type": "boolean" }
                 }
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_list_tabs".to_owned(),
+            description: "List active tabs managed by Pigcode's built-in CEF OSR browser sidecar.".to_owned(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        },
+        McpToolDescriptor {
+            name: "browser_close_tab".to_owned(),
+            description: "Close a built-in CEF browser tab by `tabId`.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "tabId": { "type": "string" } },
+                "required": ["tabId"]
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_diagnostics".to_owned(),
+            description: "Drain newly captured JavaScript Console errors and HTTP 4xx/5xx network failures for a built-in CEF browser tab.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "tabId": { "type": "string" } }
             }),
         },
         McpToolDescriptor {

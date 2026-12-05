@@ -426,6 +426,43 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
     assert_eq!(br_blocks[1]["mimeType"], "image/png");
     assert!(!br_blocks[1]["data"].as_str().unwrap_or("").is_empty());
 
+    // 5c. Verify `browser_list_tabs` and `browser_diagnostics` work against the active sidecar tab.
+    let list_tabs_resp = post_mcp_jsonrpc(
+        &cu_sub.browser_use_endpoint().url,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": { "name": "browser_list_tabs", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(list_tabs_resp["result"]["isError"], false);
+    assert!(
+        list_tabs_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("tab_mcp_e2e")
+    );
+
+    let diag_resp = post_mcp_jsonrpc(
+        &cu_sub.browser_use_endpoint().url,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": { "name": "browser_diagnostics", "arguments": { "tabId": "tab_mcp_e2e" } }
+        }),
+    )
+    .await;
+    assert_eq!(diag_resp["result"]["isError"], false);
+    assert!(
+        diag_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("networkFailures")
+    );
+
     // 6. Verify HostApprovalGate suspends on ApprovalBridge::request_host_tool_approval and
     // request_host_question (human takeover) and resumes cleanly even in FullAccess mode!
     let storage = runtime.storage().expect("storage").clone();

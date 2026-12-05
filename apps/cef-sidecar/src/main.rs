@@ -26,13 +26,14 @@ use cef::{
 use clap::Parser;
 use pigcode_browser_engine::ipc::{decode_ipc_frame, encode_ipc_frame};
 use pigcode_browser_engine::{
-    BrowserCommand, BrowserEvent, BrowserProfileKind, InputForwardEvent, MAX_IPC_FRAME_BYTES,
-    TabControlState, TabState, frame_buffer_dir, resolve_profile_cache_dir,
+    BrowserCommand, BrowserEvent, BrowserProfileKind, DiagnosticsBuffer, InputForwardEvent,
+    MAX_IPC_FRAME_BYTES, TabControlState, TabState, frame_buffer_dir, resolve_profile_cache_dir,
 };
 
 use crate::handlers::{
     EventSink, PigcodeBrowserProcessHandler, PigcodeCdpObserver, PigcodeCefApp,
-    PigcodeDisplayHandler, PigcodeLoadHandler, PigcodeRenderHandler, PigcodeTabClient, TabShared,
+    PigcodeContextMenuHandler, PigcodeDisplayHandler, PigcodeLifeSpanHandler, PigcodeLoadHandler,
+    PigcodeRenderHandler, PigcodeTabClient, TabShared,
 };
 
 const INVALID_CEF_RANGE: Range = Range {
@@ -71,6 +72,7 @@ struct ManagedTab {
     browser: Browser,
     host: BrowserHost,
     shared: Arc<Mutex<TabShared>>,
+    diagnostics: Arc<Mutex<DiagnosticsBuffer>>,
     awake: Arc<AtomicBool>,
     profile: BrowserProfileKind,
     control_state: TabControlState,
@@ -339,7 +341,9 @@ fn handle_command(
                 Arc::clone(diag_seq),
                 Arc::clone(sink),
             );
-            let mut client = PigcodeTabClient::new(render, display, load);
+            let life_span = PigcodeLifeSpanHandler::new(Arc::clone(&shared));
+            let context_menu = PigcodeContextMenuHandler::new();
+            let mut client = PigcodeTabClient::new(render, display, load, life_span, context_menu);
 
             let mut win_info = WindowInfo::default().set_as_windowless(Default::default());
             win_info.shared_texture_enabled = 0; // Software OnPaint -> Pixels::update_rects (works on all GPUs)
@@ -398,8 +402,20 @@ fn handle_command(
 
             host.was_resized();
             host.was_hidden(i32::from(!visible));
-            let mut observer = PigcodeCdpObserver::new(tab_id.clone(), Arc::clone(sink));
+            let diagnostics = Arc::new(Mutex::new(DiagnosticsBuffer::new(128)));
+            let mut observer =
+                PigcodeCdpObserver::new(tab_id.clone(), Arc::clone(&diagnostics), Arc::clone(sink));
             let cdp_reg = host.add_dev_tools_message_observer(Some(&mut observer));
+            // Enable live JS exception & HTTP 4xx/5xx diagnostics via zero-port CDP.
+            for (cid, method) in [(-1001, "Runtime.enable"), (-1002, "Network.enable")] {
+                if let Ok(raw) = serde_json::to_vec(&serde_json::json!({
+                    "id": cid,
+                    "method": method,
+                    "params": {},
+                })) {
+                    host.send_dev_tools_message(Some(raw.as_slice()));
+                }
+            }
 
             tabs.insert(
                 tab_id,
@@ -407,6 +423,7 @@ fn handle_command(
                     browser,
                     host,
                     shared,
+                    diagnostics,
                     awake,
                     profile,
                     control_state: TabControlState::Idle,
@@ -521,10 +538,14 @@ fn handle_command(
             sink(BrowserEvent::TabList { tabs: list });
         }
         BrowserCommand::DrainDiagnostics { tab_id } => {
-            sink(BrowserEvent::DiagnosticsUpdated {
-                tab_id,
-                delta: Default::default(),
-            });
+            let delta = tabs
+                .get(&tab_id)
+                .map(|t| {
+                    let mut buf = t.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+                    buf.drain_delta()
+                })
+                .unwrap_or_default();
+            sink(BrowserEvent::DiagnosticsUpdated { tab_id, delta });
         }
         BrowserCommand::SetTargetHighlight {
             tab_id,
@@ -850,11 +871,96 @@ fn start_ipc_listener(
         .expect("spawn IPC accept thread");
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn start_ipc_listener(
-    _socket_path: &std::path::Path,
-    _cmd_tx: mpsc::Sender<BrowserCommand>,
-    _clients: Arc<Mutex<Vec<mpsc::Sender<Vec<u8>>>>>,
+    socket_path: &std::path::Path,
+    cmd_tx: mpsc::Sender<BrowserCommand>,
+    clients: Arc<Mutex<Vec<mpsc::Sender<Vec<u8>>>>>,
 ) {
-    // Windows Named Pipe transport wired via tokio/windows named pipe in follow-up package script.
+    use pigcode_browser_engine::windows_pipe_name;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let pipe_name = windows_pipe_name(socket_path);
+    std::thread::Builder::new()
+        .name("pigcode-cef-pipe-accept".to_owned())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                let mut first = true;
+                loop {
+                    let mut opts = ServerOptions::new();
+                    if first {
+                        opts.first_pipe_instance(true);
+                        first = false;
+                    }
+                    let Ok(server) = opts.create(&pipe_name) else {
+                        break;
+                    };
+                    if server.connect().await.is_err() {
+                        continue;
+                    }
+                    let (mut reader, mut writer) = tokio::io::split(server);
+                    let (ev_tx, ev_rx) = mpsc::channel::<Vec<u8>>();
+                    if let Ok(ready) = encode_ipc_frame(&BrowserEvent::EngineReady {
+                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                        cef_runtime_linked: true,
+                        zero_port_cdp: true,
+                    }) {
+                        let _ = ev_tx.send(ready);
+                    }
+                    clients
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(ev_tx);
+
+                    tokio::spawn(async move {
+                        while let Ok(bytes) = ev_rx.recv() {
+                            if writer.write_all(&bytes).await.is_err()
+                                || writer.flush().await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+
+                    let cmd_tx_c = cmd_tx.clone();
+                    tokio::spawn(async move {
+                        let mut header = [0u8; 4];
+                        loop {
+                            if reader.read_exact(&mut header).await.is_err() {
+                                break;
+                            }
+                            let len = u32::from_be_bytes(header) as usize;
+                            if len > MAX_IPC_FRAME_BYTES {
+                                break;
+                            }
+                            let mut frame = vec![0u8; 4 + len];
+                            frame[..4].copy_from_slice(&header);
+                            if reader.read_exact(&mut frame[4..]).await.is_err() {
+                                break;
+                            }
+                            match decode_ipc_frame::<BrowserCommand>(&frame, MAX_IPC_FRAME_BYTES) {
+                                Ok(Some((cmd, _))) => {
+                                    let is_shut = matches!(cmd, BrowserCommand::Shutdown);
+                                    if cmd_tx_c.send(cmd).is_err() || is_shut {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    eprintln!("[pigcode-cef-engine] IPC decode error: {err}");
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        })
+        .expect("spawn Windows Named Pipe accept thread");
 }

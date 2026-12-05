@@ -1555,6 +1555,68 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         )
         .child(
             row()
+                .key("wb-browser-record-btn")
+                .role("button")
+                .label(if bp.recording {
+                    "停止录制并编译为 SKILL.md"
+                } else {
+                    "录制操作并生成可复用 SKILL.md"
+                })
+                .help("录制人工在内置浏览器中的点击与输入（敏感密码自动脱敏），一键编译为 SKILL.md")
+                .h(24.0)
+                .px(7.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .border(
+                    0.5,
+                    if bp.recording {
+                        t.danger
+                    } else {
+                        t.control_border
+                    },
+                )
+                .fill(if bp.recording {
+                    t.danger
+                } else if bp.skill_drawer_open {
+                    t.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .cursor(t.interactive_cursor())
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(|s: &mut DesktopState| {
+                    if let Some(res) = s.workbench.browser_pane.toggle_recording() {
+                        match res {
+                            Ok(slug) => s.show_toast(format!("已编译录制流程为技能 `{slug}`")),
+                            Err(err) => s.show_toast(format!("编译录制技能失败：{err}")),
+                        }
+                    } else {
+                        s.show_toast("开始录制浏览器操作（登录/密码页自动脱敏）");
+                    }
+                })
+                .child(el().size(6.0, 6.0).radius(3.0).fill(if bp.recording {
+                    t.content_bg
+                } else {
+                    t.danger
+                }))
+                .child(
+                    text(if bp.recording {
+                        format!("停止 ({})", bp.recorded_steps.len())
+                    } else {
+                        "录制".to_owned()
+                    })
+                    .font(t.ty_small)
+                    .color(if bp.recording {
+                        t.content_bg
+                    } else {
+                        t.text_secondary
+                    })
+                    .single_line(),
+                ),
+        )
+        .child(
+            row()
                 .key("wb-browser-diag-btn")
                 .role("button")
                 .label("展开控制台与网络诊断")
@@ -1846,6 +1908,10 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 tx.focus("wb-browser-osr-canvas", false);
                 s.workbench.browser_pane.handle_drag(drag);
             })
+            .on_secondary_press(|s: &mut DesktopState, _point, tx| {
+                tx.focus("wb-browser-osr-canvas", false);
+                s.workbench.browser_pane.handle_secondary_click();
+            })
             .on_wheel(|s: &mut DesktopState, wheel, _tx| {
                 s.workbench.browser_pane.handle_wheel(wheel)
             })
@@ -2038,6 +2104,109 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
     }
     root = root.child(viewport);
 
+    if bp.skill_drawer_open
+        && let Some(draft) = &bp.compiled_skill
+    {
+        let copy_md = draft.markdown.clone();
+        let slug = draft.slug.clone();
+        let saved_hint = bp
+            .last_saved_skill_path
+            .as_ref()
+            .map(|p| format!("已保存：{}", p.display()));
+        let drawer = col()
+            .key("wb-browser-skill-drawer")
+            .w_full()
+            .h(168.0)
+            .px(10.0)
+            .py(8.0)
+            .gap(6.0)
+            .fill(t.field_bg)
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(&icons::SPARK, 12.5).color(t.text_primary))
+                    .child(
+                        text(format!("已编译录制技能：${slug}（SKILL.md）"))
+                            .font(t.ty_small)
+                            .color(t.text_primary)
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(
+                        el().key("wb-browser-skill-copy")
+                            .role("button")
+                            .h(22.0)
+                            .px(8.0)
+                            .radius(5.0)
+                            .center()
+                            .border(0.5, t.control_border)
+                            .cursor(t.interactive_cursor())
+                            .hover(t.hover)
+                            .on_press_tx(move |s: &mut DesktopState, tx: &mut Tx| {
+                                tx.copy(&copy_md);
+                                s.show_toast("已复制 SKILL.md 内容");
+                            })
+                            .child(text("复制").font(t.ty_small).color(t.text_secondary)),
+                    )
+                    .child(
+                        el().key("wb-browser-skill-save")
+                            .role("button")
+                            .h(22.0)
+                            .px(8.0)
+                            .radius(5.0)
+                            .center()
+                            .fill(t.text_primary)
+                            .cursor(t.interactive_cursor())
+                            .on_press(|s: &mut DesktopState| {
+                                match s.workbench.browser_pane.save_compiled_skill_to_profile() {
+                                    Ok(path) => {
+                                        s.show_toast(format!("已保存技能至 {}", path.display()))
+                                    }
+                                    Err(err) => s.show_toast(err),
+                                }
+                            })
+                            .child(text("保存到技能库").font(t.ty_small).color(t.content_bg)),
+                    )
+                    .child(
+                        el().key("wb-browser-skill-close")
+                            .role("button")
+                            .h(22.0)
+                            .px(6.0)
+                            .radius(5.0)
+                            .center()
+                            .cursor(t.interactive_cursor())
+                            .hover(t.hover)
+                            .on_press(|s: &mut DesktopState| {
+                                s.workbench.browser_pane.skill_drawer_open = false;
+                            })
+                            .child(icon(&icons::CLOSE, 11.0).color(t.text_muted)),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        text(
+                            saved_hint
+                                .map(|h| format!("{h}\n\n{}", draft.markdown))
+                                .unwrap_or_else(|| draft.markdown.clone()),
+                        )
+                        .font(t.ty_cv_mono)
+                        .color(t.text_secondary)
+                        .wrap(),
+                    ),
+            );
+        root = root.child(hairline(t.hairline).w_full()).child(drawer);
+    }
+
     if bp.diagnostics_open {
         let mut diag_list = col()
             .key("wb-browser-diagnostics")
@@ -2214,26 +2383,62 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
             PermissionState::NotDetermined,
         ),
     };
-    let perm_badge = |label: &'static str, st: PermissionState| {
+    let perm_badge = |key: &'static str,
+                      label: &'static str,
+                      st: PermissionState,
+                      kind: pigcode_computer_use_native::OsPermissionKind| {
         let dot_color = match st {
             PermissionState::Granted | PermissionState::NotApplicable => t.success,
             PermissionState::Denied => t.danger,
             PermissionState::NotDetermined => t.text_muted,
         };
-        row()
+        let needs_grant = !matches!(
+            st,
+            PermissionState::Granted | PermissionState::NotApplicable
+        );
+        let mut b = row()
+            .key(key)
+            .role("button")
+            .help(if needs_grant {
+                "点击申请系统权限或打开系统隐私设置"
+            } else {
+                "该权限已就绪"
+            })
             .h(22.0)
             .px(7.0)
             .gap(5.0)
             .center_y()
             .radius(5.0)
-            .border(0.5, t.hairline)
+            .border(
+                0.5,
+                if needs_grant {
+                    t.control_border
+                } else {
+                    t.hairline
+                },
+            )
+            .cursor(t.interactive_cursor())
+            .hover(t.hover)
+            .on_press(move |s: &mut DesktopState| {
+                let msg = s.workbench.computer_use_pane.request_permission(kind);
+                s.show_toast(msg);
+                s.workbench.computer_use_pane.refresh_environment();
+            })
             .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
             .child(
                 text(format!("{label}: {}", permission_state_label(st)))
                     .font(t.ty_small)
-                    .color(t.text_secondary)
+                    .color(if needs_grant {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
                     .single_line(),
-            )
+            );
+        if needs_grant {
+            b = b.child(icon(&icons::EXTERNAL_LINK, 10.0).color(t.text_muted));
+        }
+        b
     };
 
     let controls_bar = row()
@@ -2244,9 +2449,24 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .gap(6.0)
         .center_y()
         .scroll_x()
-        .child(perm_badge("录屏", scr_st))
-        .child(perm_badge("辅助功能", ax_st))
-        .child(perm_badge("输入", inp_st))
+        .child(perm_badge(
+            "wb-cu-perm-screen",
+            "录屏",
+            scr_st,
+            pigcode_computer_use_native::OsPermissionKind::ScreenCapture,
+        ))
+        .child(perm_badge(
+            "wb-cu-perm-ax",
+            "辅助功能",
+            ax_st,
+            pigcode_computer_use_native::OsPermissionKind::Accessibility,
+        ))
+        .child(perm_badge(
+            "wb-cu-perm-input",
+            "输入",
+            inp_st,
+            pigcode_computer_use_native::OsPermissionKind::InputMonitoring,
+        ))
         .child(el().grow(1.0))
         .child(
             row()
@@ -2265,6 +2485,46 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 })
                 .child(icon(&icons::REFRESH, 11.5).color(t.text_secondary))
                 .child(text("检测环境").font(t.ty_small).color(t.text_secondary)),
+        )
+        .child(
+            row()
+                .key("wb-cu-live-stream-btn")
+                .role("button")
+                .help("开启/关闭 2 fps 实时脱敏桌面画面流")
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .border(0.5, t.control_border)
+                .fill(if cu.live_stream_enabled {
+                    t.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| {
+                    s.workbench.computer_use_pane.toggle_live_stream();
+                })
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(if cu.live_stream_enabled {
+                            t.success
+                        } else {
+                            t.text_muted
+                        }),
+                )
+                .child(
+                    text(if cu.live_stream_enabled {
+                        "实时流: 开"
+                    } else {
+                        "实时流"
+                    })
+                    .font(t.ty_small)
+                    .color(t.text_primary),
+                ),
         )
         .child(
             row()
@@ -2300,6 +2560,34 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 })
                 .child(icon(&icons::SPARK, 11.5).color(t.content_bg))
                 .child(text("Appshot").font(t.ty_small).color(t.content_bg)),
+        )
+        .child(
+            row()
+                .key("wb-cu-inspector-btn")
+                .role("button")
+                .help("展开 Appshot AX 语义树与脱敏审计日志")
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .border(0.5, t.control_border)
+                .fill(if cu.inspector_drawer_open {
+                    t.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .on_press(|s: &mut DesktopState| {
+                    s.workbench.computer_use_pane.inspector_drawer_open =
+                        !s.workbench.computer_use_pane.inspector_drawer_open;
+                    if s.workbench.computer_use_pane.inspector_drawer_open {
+                        s.workbench.computer_use_pane.refresh_audit_tail();
+                    }
+                })
+                .child(icon(&icons::FILE, 11.5).color(t.text_secondary))
+                .child(text("AX / 审计").font(t.ty_small).color(t.text_secondary)),
         );
 
     // Selectable target windows strip (filtered to non-sensitive windows + "整个主屏")
@@ -2475,7 +2763,7 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
             .child(card)
     };
 
-    col()
+    let mut root = col()
         .key("wb-cu-pane")
         .w_full()
         .grow(1.0)
@@ -2488,7 +2776,64 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(hairline(t.hairline).w_full())
         .child(win_strip)
         .child(hairline(t.hairline).w_full())
-        .child(body)
+        .child(body);
+
+    if cu.inspector_drawer_open {
+        let mut drawer = col()
+            .key("wb-cu-inspector-drawer")
+            .w_full()
+            .h(160.0)
+            .px(10.0)
+            .py(6.0)
+            .gap(4.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .fill(t.field_bg)
+            .child(
+                text(format!(
+                    "Appshot AX 语义节点（{}）· 审计日志（{}）",
+                    cu.last_appshot_nodes.len(),
+                    cu.audit_lines.len()
+                ))
+                .font(t.ty_small)
+                .color(t.text_primary),
+            );
+        if cu.last_appshot_nodes.is_empty() && cu.audit_lines.is_empty() {
+            drawer = drawer.child(
+                text("点击上方「Appshot」即可抓取当前窗口的 AX 语义树，Agent 执行动作后会在此显示脱敏审计记录")
+                    .font(t.ty_small)
+                    .color(t.text_muted)
+                    .wrap(),
+            );
+        } else {
+            for node in cu.last_appshot_nodes.iter().take(20) {
+                let name = node.name.as_deref().unwrap_or("");
+                let val = node
+                    .value
+                    .as_deref()
+                    .map(|v| format!(" = {v}"))
+                    .unwrap_or_default();
+                drawer = drawer.child(
+                    text(format!("[{}] {} 「{name}」{val}", node.id, node.role))
+                        .font(t.ty_cv_mono)
+                        .color(t.text_secondary)
+                        .truncate(),
+                );
+            }
+            for line in cu.audit_lines.iter().take(10) {
+                drawer = drawer.child(
+                    text(line.clone())
+                        .font(t.ty_cv_mono)
+                        .color(t.text_muted)
+                        .truncate(),
+                );
+            }
+        }
+        root = root.child(hairline(t.hairline).w_full()).child(drawer);
+    }
+
+    root
 }
 
 fn build_checkpoints_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {

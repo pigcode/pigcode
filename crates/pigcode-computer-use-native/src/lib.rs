@@ -17,10 +17,13 @@
 //!   and drives X11/Xvfb natively via pure-Rust `x11rb` + `xtest`.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
 
 use pigcode_computer_use::{
-    DisplayInfo, PlatformBackend, PolicyEngine, RectI32, RectU32, WindowInfo,
+    DesktopLeaseManager, DisplayInfo, KillSwitch, PlatformBackend, PolicyEngine, RectI32, RectU32,
+    WindowInfo,
 };
 
 #[cfg(target_os = "macos")]
@@ -88,6 +91,87 @@ impl ExcludedWindowRegistry {
             .iter()
             .copied()
             .collect()
+    }
+}
+
+/// OS privacy/automation permission categories surfaced in Pigcode's Desktop Computer Use pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsPermissionKind {
+    ScreenCapture,
+    Accessibility,
+    InputMonitoring,
+}
+
+/// Triggers the native OS permission prompt and/or opens the matching System Settings privacy pane.
+pub fn request_os_permission(kind: OsPermissionKind) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_permission_macos(kind)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = kind;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "ms-settings:privacy"])
+            .spawn()
+            .map_err(|e| format!("无法打开 Windows 隐私设置: {e}"))?;
+        Ok("已打开 Windows 隐私设置，请确认应用具备桌面交互权限".to_owned())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = kind;
+        Ok("Linux 推荐使用无头合成器（Xvfb / cage）或通过 XDG Desktop Portal 授权共享".to_owned())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = kind;
+        Err("当前操作系统暂不支持自动化权限引导".to_owned())
+    }
+}
+
+/// RAII handle owning a background OS hardware kill-switch listener thread.
+/// Dropping stops the event listener cleanly without leaking threads or OS hooks.
+pub struct HardwareKillSwitchGuard {
+    stop_flag: Arc<AtomicBool>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for HardwareKillSwitchGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HardwareKillSwitchGuard")
+            .field("stopped", &self.stop_flag.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl Drop for HardwareKillSwitchGuard {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.join_handle.take() {
+            drop(handle.join());
+        }
+    }
+}
+
+/// Starts a real listen-only OS hardware event monitor that trips `kill_switch` immediately on
+/// physical `Ctrl+Shift+Esc` (always) or physical Escape/mouse takeover (while an Agent holds a
+/// desktop lease), ignoring Pigcode's own synthetic events stamped with `synthetic_event_magic`.
+///
+/// Returns `None` gracefully when the current OS or permissions do not permit installing a global
+/// listen-only event hook.
+#[must_use]
+pub fn start_hardware_kill_switch_monitor(
+    kill_switch: KillSwitch,
+    leases: Option<DesktopLeaseManager>,
+) -> Option<HardwareKillSwitchGuard> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::start_hardware_kill_switch_macos(kill_switch, leases)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (kill_switch, leases);
+        None
     }
 }
 

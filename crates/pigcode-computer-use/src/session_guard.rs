@@ -178,6 +178,15 @@ impl DesktopLeaseManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains(target)
     }
+
+    #[must_use]
+    pub fn has_any_active_lease(&self) -> bool {
+        !self
+            .active_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    }
 }
 
 /// RAII desktop lock token; dropping automatically releases the target lock.

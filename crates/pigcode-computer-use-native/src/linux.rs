@@ -19,6 +19,62 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 
 use crate::{ExcludedWindowRegistry, compute_sensitive_rects};
 
+/// RAII isolated headless display guard (`Xvfb :<n> -screen 0 WxHx24 -nolisten tcp`).
+/// Enables zero-focus-contention Computer Use on Linux (including pure Wayland hosts).
+pub struct HeadlessDisplayGuard {
+    pub display: String,
+    child: std::process::Child,
+}
+
+impl HeadlessDisplayGuard {
+    /// Spawns an isolated `Xvfb` instance on the first free display number in `:90..:120`.
+    pub fn spawn(width: u32, height: u32) -> Result<Self, BackendError> {
+        for num in 90..120u32 {
+            let lock_path = format!("/tmp/.X{num}-lock");
+            if std::path::Path::new(&lock_path).exists() {
+                continue;
+            }
+            let display = format!(":{num}");
+            let screen = format!("{width}x{height}x24");
+            let mut child = std::process::Command::new("Xvfb")
+                .args([&display, "-screen", "0", &screen, "-nolisten", "tcp"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| {
+                    BackendError::Execution(format!(
+                        "无法启动 Xvfb 无头合成器（请安装 xorg-server-xvfb / xvfb）：{e}"
+                    ))
+                })?;
+
+            // Wait up to 1.5s for the X11 Unix socket `/tmp/.X11-unix/X<num>` to become ready.
+            let sock = format!("/tmp/.X11-unix/X{num}");
+            for _ in 0..30 {
+                if std::path::Path::new(&sock).exists() {
+                    return Ok(Self { display, child });
+                }
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            drop(child.kill());
+            drop(child.wait());
+        }
+        Err(BackendError::Execution(
+            "未能在 :90..:120 范围内分配空闲 Xvfb 无头显示号".to_owned(),
+        ))
+    }
+}
+
+impl Drop for HeadlessDisplayGuard {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
 /// Concrete Linux [`PlatformBackend`].
 pub struct LinuxNativeBackend {
     excluded: ExcludedWindowRegistry,

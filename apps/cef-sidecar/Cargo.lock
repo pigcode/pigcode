@@ -1037,6 +1037,7 @@ dependencies = [
  "pigcode-browser-engine",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

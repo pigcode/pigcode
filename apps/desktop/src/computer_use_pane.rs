@@ -11,13 +11,19 @@
 //!   `ExcludedWindowRegistry` to guarantee Pigcode never screenshots itself.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use pigcode_computer_use::{
-    DisplayInfo, ExecutionTier, KillSwitch, KillSwitchReason, PermissionState, PermissionStatus,
-    PlatformBackend, WindowInfo, imaging::redact_rectangles_rgba,
+    AxNode, DisplayInfo, ExecutionTier, KillSwitch, KillSwitchReason, PermissionState,
+    PermissionStatus, PlatformBackend, WindowInfo, imaging::redact_rectangles_rgba,
 };
-use pigcode_computer_use_native::{ExcludedWindowRegistry, default_native_backend};
+use pigcode_computer_use_native::{
+    ExcludedWindowRegistry, HardwareKillSwitchGuard, OsPermissionKind, default_native_backend,
+    request_os_permission, start_hardware_kill_switch_monitor,
+};
 use rune::Pixels;
 
 enum CuWorkerUpdate {
@@ -31,7 +37,7 @@ enum CuWorkerUpdate {
         height: u32,
         target_label: String,
         redacted_count: usize,
-        ax_node_count: Option<usize>,
+        ax_nodes: Option<Vec<AxNode>>,
     },
     Error(String),
 }
@@ -54,12 +60,18 @@ pub struct ComputerUsePaneState {
     pub last_capture_label: String,
     pub last_redacted_regions: usize,
     pub last_appshot_ax_nodes: Option<usize>,
+    pub last_appshot_nodes: Vec<AxNode>,
+    pub inspector_drawer_open: bool,
+    pub audit_lines: Vec<String>,
+    pub live_stream_enabled: bool,
+    live_stream_stop: Arc<AtomicBool>,
     pub busy: bool,
     pub last_error: Option<String>,
     backend: Arc<dyn PlatformBackend>,
     updates: Arc<Mutex<VecDeque<CuWorkerUpdate>>>,
     wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     set_exclude_cb: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    _kill_switch_guard: Option<HardwareKillSwitchGuard>,
 }
 
 impl Default for ComputerUsePaneState {
@@ -84,13 +96,25 @@ impl Default for ComputerUsePaneState {
             last_capture_label: "尚未抓取桌面画面".to_owned(),
             last_redacted_regions: 0,
             last_appshot_ax_nodes: None,
+            last_appshot_nodes: Vec::new(),
+            inspector_drawer_open: false,
+            audit_lines: Vec::new(),
+            live_stream_enabled: false,
+            live_stream_stop: Arc::new(AtomicBool::new(true)),
             busy: false,
             last_error: None,
             backend,
             updates: Arc::new(Mutex::new(VecDeque::new())),
             wake_cb: None,
             set_exclude_cb: None,
+            _kill_switch_guard: None,
         }
+    }
+}
+
+impl Drop for ComputerUsePaneState {
+    fn drop(&mut self) {
+        self.live_stream_stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -109,6 +133,109 @@ impl ComputerUsePaneState {
         }
         set_exclude_cb(self.exclude_self_from_capture);
         self.set_exclude_cb = Some(set_exclude_cb);
+        if !cfg!(test) && self._kill_switch_guard.is_none() {
+            self._kill_switch_guard =
+                start_hardware_kill_switch_monitor(self.kill_switch.clone(), None);
+        }
+    }
+
+    /// Triggers native OS permission prompt / opens System Settings privacy pane for `kind`.
+    pub fn request_permission(&mut self, kind: OsPermissionKind) -> String {
+        match request_os_permission(kind) {
+            Ok(msg) => {
+                self.last_error = None;
+                msg
+            }
+            Err(err) => {
+                self.last_error = Some(err.clone());
+                err
+            }
+        }
+    }
+
+    /// Toggles low-overhead live redacted preview streaming (`~2 fps`) through `Pixels::update_rects`.
+    pub fn toggle_live_stream(&mut self) {
+        if self.live_stream_enabled {
+            self.live_stream_enabled = false;
+            self.live_stream_stop.store(true, Ordering::SeqCst);
+            return;
+        }
+        self.live_stream_enabled = true;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.live_stream_stop = Arc::clone(&stop);
+
+        let backend = Arc::clone(&self.backend);
+        let updates = Arc::clone(&self.updates);
+        let wake = self.wake_cb.clone();
+        let pixels = self.pixels.clone();
+        let window_id = self.selected_window_id.clone();
+
+        drop(
+            std::thread::Builder::new()
+                .name("pigcode-cu-stream".to_owned())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+                    rt.block_on(async move {
+                        while !stop.load(Ordering::Acquire) {
+                            match backend.capture_rgba(window_id.as_deref()).await {
+                                Ok(mut frame) => {
+                                    let redacted_count = frame.sensitive_rects.len();
+                                    if !frame.sensitive_rects.is_empty() {
+                                        drop(redact_rectangles_rgba(
+                                            &mut frame.rgba,
+                                            frame.width,
+                                            frame.height,
+                                            &frame.sensitive_rects,
+                                        ));
+                                    }
+                                    pixels.update_rects(
+                                        frame.width,
+                                        frame.height,
+                                        &frame.rgba,
+                                        &[[0, 0, frame.width, frame.height]],
+                                    );
+                                    push_update(
+                                        &updates,
+                                        CuWorkerUpdate::PreviewCaptured {
+                                            width: frame.width,
+                                            height: frame.height,
+                                            target_label: frame.display.name,
+                                            redacted_count,
+                                            ax_nodes: None,
+                                        },
+                                        wake.as_ref(),
+                                    );
+                                }
+                                Err(err) => {
+                                    push_update(
+                                        &updates,
+                                        CuWorkerUpdate::Error(err.to_string()),
+                                        wake.as_ref(),
+                                    );
+                                    break;
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    });
+                }),
+        );
+    }
+
+    /// Loads the latest redacted lines from `<profileDir>/logs/computer-use-audit.jsonl`.
+    pub fn refresh_audit_tail(&mut self) {
+        let path = resolve_audit_log_path();
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            self.audit_lines.clear();
+            return;
+        };
+        let lines: Vec<String> = raw.lines().rev().take(24).map(str::to_owned).collect();
+        self.audit_lines = lines;
     }
 
     pub fn toggle_exclude_self_from_capture(&mut self) {
@@ -238,12 +365,8 @@ impl ComputerUsePaneState {
                             &frame.rgba,
                             &[[0, 0, frame.width, frame.height]],
                         );
-                        let ax_node_count = if include_ax {
-                            backend
-                                .ax_snapshot(window_id.as_deref(), 8)
-                                .await
-                                .ok()
-                                .map(|nodes| nodes.len())
+                        let ax_nodes = if include_ax {
+                            backend.ax_snapshot(window_id.as_deref(), 8).await.ok()
                         } else {
                             None
                         };
@@ -254,7 +377,7 @@ impl ComputerUsePaneState {
                                 height: frame.height,
                                 target_label: frame.display.name,
                                 redacted_count,
-                                ax_node_count,
+                                ax_nodes,
                             },
                             wake.as_ref(),
                         );
@@ -293,18 +416,22 @@ impl ComputerUsePaneState {
                     height,
                     target_label,
                     redacted_count,
-                    ax_node_count,
+                    ax_nodes,
                 } => {
                     self.frame_count = self.frame_count.saturating_add(1);
                     self.last_frame_size = Some((width, height));
                     self.last_capture_label = target_label;
                     self.last_redacted_regions = redacted_count;
-                    if ax_node_count.is_some() {
-                        self.last_appshot_ax_nodes = ax_node_count;
+                    if let Some(nodes) = ax_nodes {
+                        self.last_appshot_ax_nodes = Some(nodes.len());
+                        self.last_appshot_nodes = nodes;
+                        self.inspector_drawer_open = true;
                     }
                     self.last_error = None;
                 }
                 CuWorkerUpdate::Error(msg) => {
+                    self.live_stream_enabled = false;
+                    self.live_stream_stop.store(true, Ordering::SeqCst);
                     self.last_error = Some(msg);
                 }
             }
@@ -344,4 +471,12 @@ fn push_update(
     if let Some(cb) = wake {
         cb();
     }
+}
+
+fn resolve_audit_log_path() -> PathBuf {
+    let profile_dir = std::env::var_os("PIGCODE_PROFILE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| pigcode_host::HostConfig::local_default().profile_dir);
+    profile_dir.join("logs").join("computer-use-audit.jsonl")
 }
