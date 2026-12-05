@@ -675,8 +675,7 @@ impl StreamNormalizer {
         let mut events = Vec::new();
         if parent_tool_use_id.is_none()
             && let Some(usage_val) = env.message.usage.as_ref()
-            && let Some(stats) =
-                extract_claude_assistant_usage(usage_val, self.model_id.as_deref())
+            && let Some(stats) = extract_claude_assistant_usage(usage_val, self.model_id.as_deref())
         {
             self.last_context_usage = Some(stats.clone());
             events.push(AgentEvent::ContextUsageUpdated(stats));
@@ -1091,7 +1090,8 @@ fn extract_claude_result_usage(
                 .and_then(Value::as_object)
                 .and_then(|m| m.keys().next().cloned())
         });
-    let context_window = extract_claude_context_window(res.model_usage.as_ref(), model_id.as_deref());
+    let context_window =
+        extract_claude_context_window(res.model_usage.as_ref(), model_id.as_deref());
 
     let context_used_tokens = last_context
         .and_then(|c| c.context_used_tokens)
@@ -1464,6 +1464,26 @@ fn flatten_tool_result_content(value: &Value) -> Option<String> {
             for item in items {
                 if let Some(s) = item.as_str() {
                     parts.push(s.to_owned());
+                } else if item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("image"))
+                {
+                    let mime = item
+                        .get("source")
+                        .and_then(|src| src.get("media_type"))
+                        .or_else(|| item.get("mimeType"))
+                        .or_else(|| item.get("mime_type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/png");
+                    let b64_len = item
+                        .get("source")
+                        .and_then(|src| src.get("data"))
+                        .or_else(|| item.get("data"))
+                        .and_then(Value::as_str)
+                        .map_or(0, str::len);
+                    let approx_kib = ((b64_len * 3) / 4).div_ceil(1024);
+                    parts.push(format!("[image: {mime}, ~{approx_kib} KiB]"));
                 } else if let Some(text) = item.get("text").and_then(Value::as_str) {
                     parts.push(text.to_owned());
                 }

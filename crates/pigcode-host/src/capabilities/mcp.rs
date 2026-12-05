@@ -175,6 +175,17 @@ struct StoredMcpState {
     overrides: BTreeMap<String, bool>,
 }
 
+/// Built-in toggleable MCP server registered by a Host subsystem (e.g. `builtin:browser-use`
+/// or `builtin:computer-use`) on an `McpBridge` sub-route.
+#[derive(Debug, Clone)]
+pub struct ToggleableBuiltinMcp {
+    pub id: String,
+    pub name: String,
+    pub endpoint: McpBridgeEndpoint,
+    pub default_enabled: bool,
+    pub tools: Vec<McpToolSummary>,
+}
+
 /// Internal unredacted discovered server read from an external or project config file.
 #[derive(Debug, Clone)]
 struct DiscoveredServerRecord {
@@ -199,6 +210,7 @@ struct McpManagerInner {
     effective_path: Option<OsString>,
     scan_roots: McpScanRoots,
     bridge_endpoint: Mutex<Option<McpBridgeEndpoint>>,
+    toggleable_builtins: Mutex<Vec<ToggleableBuiltinMcp>>,
     probe_cache: Mutex<HashMap<String, McpProbeSummary>>,
     write_lock: Mutex<()>,
 }
@@ -245,6 +257,7 @@ impl McpManager {
                 effective_path,
                 scan_roots,
                 bridge_endpoint: Mutex::new(None),
+                toggleable_builtins: Mutex::new(Vec::new()),
                 probe_cache: Mutex::new(HashMap::new()),
                 write_lock: Mutex::new(()),
             }),
@@ -259,6 +272,21 @@ impl McpManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         *guard = endpoint;
+    }
+
+    /// Registers a toggleable built-in MCP server (such as `builtin:browser-use` or
+    /// `builtin:computer-use`) mounted on an `McpBridge` sub-route.
+    pub fn register_toggleable_builtin(&self, builtin: ToggleableBuiltinMcp) {
+        let mut guard = self
+            .inner
+            .toggleable_builtins
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = guard.iter_mut().find(|b| b.id == builtin.id) {
+            *existing = builtin;
+        } else {
+            guard.push(builtin);
+        }
     }
 
     /// Lists all MCP servers visible for `project_id` / `project_root` (built-in bridge, managed
@@ -282,6 +310,18 @@ impl McpManager {
 
         let mut entries: Vec<McpServerEntry> = Vec::new();
         entries.push(self.builtin_entry());
+        for builtin in self.snapshot_toggleable_builtins() {
+            let enabled = state
+                .overrides
+                .get(&builtin.id)
+                .copied()
+                .unwrap_or(builtin.default_enabled);
+            entries.push(toggleable_builtin_to_entry(
+                &builtin,
+                enabled,
+                cache.get(&builtin.id).cloned(),
+            ));
+        }
 
         // Managed servers: always show Global, plus Project servers matching `project_id` (or all
         // project servers when `project_id` is None so the "All" view can inspect everything).
@@ -567,6 +607,28 @@ impl McpManager {
             return Ok(entry);
         }
 
+        // Toggleable built-in MCP servers (e.g. `builtin:browser-use`, `builtin:computer-use`).
+        if let Some(builtin) = self
+            .snapshot_toggleable_builtins()
+            .into_iter()
+            .find(|b| b.id == id)
+        {
+            state.overrides.insert(builtin.id.clone(), params.enabled);
+            self.save_state(&state)?;
+            let cached = self
+                .inner
+                .probe_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&builtin.id)
+                .cloned();
+            return Ok(toggleable_builtin_to_entry(
+                &builtin,
+                params.enabled,
+                cached,
+            ));
+        }
+
         // Otherwise check discovered external/project servers.
         let (discovered, _) = self.scan_external_configs(params.project_id.as_ref(), project_root);
         let Some(rec) = discovered.into_iter().find(|r| r.id == id) else {
@@ -599,9 +661,9 @@ impl McpManager {
     /// Deletes a Pigcode-managed MCP server and removes its sealed secret slot.
     pub fn delete(&self, id: &str) -> Result<bool, McpError> {
         let trimmed = id.trim();
-        if trimmed == BUILTIN_MCP_ID {
+        if trimmed == BUILTIN_MCP_ID || trimmed.starts_with("builtin:") {
             return Err(McpError::InvalidParams(
-                "built-in `pigcode` MCP bridge cannot be deleted".to_owned(),
+                "built-in MCP servers cannot be deleted; disable them instead".to_owned(),
             ));
         }
         if trimmed.starts_with("external:") || trimmed.starts_with("project-file:") {
@@ -808,8 +870,30 @@ impl McpManager {
         let (discovered, _) = self.scan_external_configs(project_id, project_root);
 
         // Collect candidates annotated with precedence rank (lower number = higher precedence).
-        // 1 = Project Managed, 2 = ProjectFile, 3 = Global Managed, 4 = ExternalCli.
+        // 0 = Enabled Toggleable Builtin, 1 = Project Managed, 2 = ProjectFile, 3 = Global Managed, 4 = ExternalCli.
         let mut ranked: Vec<(u8, CompiledMcpServer)> = Vec::new();
+
+        for builtin in self.snapshot_toggleable_builtins() {
+            let enabled = state
+                .overrides
+                .get(&builtin.id)
+                .copied()
+                .unwrap_or(builtin.default_enabled);
+            if !enabled {
+                continue;
+            }
+            ranked.push((
+                0,
+                CompiledMcpServer {
+                    id: builtin.id,
+                    name: builtin.name,
+                    transport: CompiledMcpTransport::Http {
+                        url: builtin.endpoint.url,
+                        headers: BTreeMap::new(),
+                    },
+                },
+            ));
+        }
 
         for stored in &state.servers {
             if !stored.enabled {
@@ -908,6 +992,20 @@ impl McpManager {
         project_id: Option<&ProjectId>,
         project_root: Option<&Path>,
     ) -> Result<CompiledMcpServer, McpError> {
+        if let Some(builtin) = self
+            .snapshot_toggleable_builtins()
+            .into_iter()
+            .find(|b| b.id == id)
+        {
+            return Ok(CompiledMcpServer {
+                id: builtin.id,
+                name: builtin.name,
+                transport: CompiledMcpTransport::Http {
+                    url: builtin.endpoint.url,
+                    headers: BTreeMap::new(),
+                },
+            });
+        }
         let state = self.load_state()?;
         if let Some(stored) = state.servers.iter().find(|s| s.id == id) {
             return self.unseal_managed(stored);
@@ -998,6 +1096,14 @@ impl McpManager {
         outcome.document.set_typed(KEY_CAPABILITIES_MCP, state)?;
         self.inner.settings_store.save(&outcome.document)?;
         Ok(())
+    }
+
+    fn snapshot_toggleable_builtins(&self) -> Vec<ToggleableBuiltinMcp> {
+        self.inner
+            .toggleable_builtins
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn builtin_entry(&self) -> McpServerEntry {
@@ -1439,6 +1545,41 @@ fn redact_source_paths(source: &mut McpServerSource) {
             *path = None;
         }
         McpServerSource::Builtin {} | McpServerSource::Managed {} => {}
+    }
+}
+
+fn toggleable_builtin_to_entry(
+    builtin: &ToggleableBuiltinMcp,
+    enabled: bool,
+    cached_probe: Option<McpProbeSummary>,
+) -> McpServerEntry {
+    let last_probe = cached_probe.or_else(|| {
+        Some(McpProbeSummary {
+            ok: true,
+            protocol_version: Some(PROBE_PROTOCOL_VERSION.to_owned()),
+            server_name: Some(builtin.name.clone()),
+            server_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            tools: builtin.tools.clone(),
+            latency_ms: 0,
+            error: None,
+            probed_at_ms: Utc::now().timestamp_millis(),
+        })
+    });
+    McpServerEntry {
+        id: builtin.id.clone(),
+        name: builtin.name.clone(),
+        scope: McpServerScope::Global {},
+        source: McpServerSource::Builtin {},
+        pack: None,
+        transport: McpTransport::Http {
+            url: builtin.endpoint.url.clone(),
+            headers: BTreeMap::new(),
+            secret_header_keys: Vec::new(),
+        },
+        enabled,
+        agent_allowlist: Vec::new(),
+        shadowed_by: None,
+        last_probe,
     }
 }
 

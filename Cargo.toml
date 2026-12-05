@@ -22,6 +22,8 @@ pigcode-protocol = { path = "crates/pigcode-protocol" }
 pigcode-host = { path = "crates/pigcode-host" }
 pigcode-client = { path = "crates/pigcode-client" }
 pigcode-terminal = { path = "crates/pigcode-terminal" }
+pigcode-computer-use = { path = "crates/pigcode-computer-use" }
+pigcode-browser-engine = { path = "apps/browser-engine" }
 
 # Rune UI (pre-release): keep URL and rev identical across all Rune deps and [patch.crates-io].
 # Run `python3 scripts/check-rune-pins.py` after bumping.

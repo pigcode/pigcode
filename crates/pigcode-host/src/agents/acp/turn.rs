@@ -399,7 +399,9 @@ fn parse_acp_compaction_status(kind: &str, update: &Value) -> Option<AcpCompacti
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && !(err_type == "compaction.failed" && s.contains('\n')))
+                    .filter(|s| {
+                        !s.is_empty() && !(err_type == "compaction.failed" && s.contains('\n'))
+                    })
                     .map(ToOwned::to_owned);
                 Some(AcpCompactionStatus::Failed(err_msg))
             }
@@ -1883,11 +1885,17 @@ fn extract_tool_content_item(item: &Value) -> Option<String> {
     }
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
     match item_type {
-        "content" => item
-            .get("content")
-            .and_then(|c| c.get("text"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+        "content" => item.get("content").and_then(|c| {
+            if c.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("image"))
+            {
+                Some(format_acp_image_placeholder(c))
+            } else {
+                c.get("text").and_then(Value::as_str).map(ToOwned::to_owned)
+            }
+        }),
+        "image" => Some(format_acp_image_placeholder(item)),
         "text" => item
             .get("text")
             .and_then(Value::as_str)
@@ -1911,6 +1919,17 @@ fn extract_tool_content_item(item: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
     }
+}
+
+fn format_acp_image_placeholder(item: &Value) -> String {
+    let mime = item
+        .get("mimeType")
+        .or_else(|| item.get("mime_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("image/png");
+    let b64_len = item.get("data").and_then(Value::as_str).map_or(0, str::len);
+    let approx_kib = ((b64_len * 3) / 4).div_ceil(1024);
+    format!("[image: {mime}, ~{approx_kib} KiB]")
 }
 
 fn append_tool_output(buf: &mut String, text: &str) {
@@ -2040,7 +2059,12 @@ mod context_usage_tests {
                 "opencode/compaction": { "status": "started" }
             }
         }));
-        assert!(started.events.iter().all(|e| matches!(e, AgentEvent::Activity)));
+        assert!(
+            started
+                .events
+                .iter()
+                .all(|e| matches!(e, AgentEvent::Activity))
+        );
 
         // Assistant text chunks during compact mode must be absorbed (no visible bubble)
         // while preserving any `Tokens: X -> Y` token telemetry in the hidden reply buffer.
@@ -2048,7 +2072,12 @@ mod context_usage_tests {
             "sessionUpdate": "agent_message_chunk",
             "content": { "type": "text", "text": "Compacted conversation. Tokens: 64,000 -> 11,000" }
         }));
-        assert!(absorbed.events.iter().all(|e| matches!(e, AgentEvent::Activity)));
+        assert!(
+            absorbed
+                .events
+                .iter()
+                .all(|e| matches!(e, AgentEvent::Activity))
+        );
 
         let done = norm.handle_session_update(&json!({
             "sessionUpdate": "session_info_update",
@@ -2056,7 +2085,11 @@ mod context_usage_tests {
                 "opencode/compaction": { "status": "completed" }
             }
         }));
-        assert!(done.events.iter().all(|e| matches!(e, AgentEvent::Activity)));
+        assert!(
+            done.events
+                .iter()
+                .all(|e| matches!(e, AgentEvent::Activity))
+        );
         assert_eq!(
             norm.finish_compaction(Some("end_turn")),
             AcpCompactionOutcome::Compacted {

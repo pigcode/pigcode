@@ -404,10 +404,7 @@ impl CodexTurnNormalizer {
                 }]
             }
             "webSearch" => {
-                let query = item
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                let query = item.get("query").and_then(Value::as_str).map(str::to_owned);
                 self.tool_names
                     .insert(item_id.clone(), "WebSearch".to_owned());
                 vec![AgentEvent::ToolStarted {
@@ -523,9 +520,8 @@ impl CodexTurnNormalizer {
                     .unwrap_or_else(|| "Bash".to_owned());
                 let status = item.get("status").and_then(Value::as_str).unwrap_or("");
                 let exit_code = item.get("exitCode").and_then(Value::as_i64);
-                let is_error = status == "failed"
-                    || status == "declined"
-                    || exit_code.is_some_and(|c| c != 0);
+                let is_error =
+                    status == "failed" || status == "declined" || exit_code.is_some_and(|c| c != 0);
                 let output = item
                     .get("aggregatedOutput")
                     .and_then(Value::as_str)
@@ -564,13 +560,17 @@ impl CodexTurnNormalizer {
                 let status = item.get("status").and_then(Value::as_str).unwrap_or("");
                 let err_msg = item
                     .get("error")
-                    .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                    .and_then(|e| {
+                        e.get("message")
+                            .and_then(Value::as_str)
+                            .or_else(|| e.as_str())
+                    })
                     .map(str::to_owned);
                 let is_error = status == "failed" || err_msg.is_some();
                 let output = err_msg.or_else(|| {
                     item.get("result")
                         .filter(|v| !v.is_null())
-                        .map(|v| serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()))
+                        .map(summarize_mcp_tool_result)
                 });
                 vec![AgentEvent::ToolCompleted {
                     tool_id: item_id,
@@ -710,9 +710,7 @@ impl CodexTurnNormalizer {
             let fresh_in = raw_in.saturating_sub(cached).saturating_sub(cache_write);
             let output = u64_field(last, "outputTokens");
             let reasoning = u64_field(last, "reasoningOutputTokens");
-            let ctx_used = fresh_in
-                .saturating_add(cached)
-                .saturating_add(cache_write);
+            let ctx_used = fresh_in.saturating_add(cached).saturating_add(cache_write);
             let explicit_last_total = u64_field(last, "totalTokens");
             let observed_used = if ctx_used > 0 {
                 Some(ctx_used)
@@ -907,8 +905,18 @@ fn parse_rate_limit_events(params: &Value) -> Vec<AgentEvent> {
 
     let mut out = Vec::new();
     for (field, id, default_kind, default_label) in [
-        ("primary", "five_hour", AgentUsageWindowKind::Session, "5 小时会话"),
-        ("secondary", "weekly", AgentUsageWindowKind::Weekly, "每周限额"),
+        (
+            "primary",
+            "five_hour",
+            AgentUsageWindowKind::Session,
+            "5 小时会话",
+        ),
+        (
+            "secondary",
+            "weekly",
+            AgentUsageWindowKind::Weekly,
+            "每周限额",
+        ),
     ] {
         let Some(win) = rl.get(field).filter(|v| v.is_object()) else {
             continue;
@@ -950,6 +958,68 @@ fn parse_rate_limit_events(params: &Value) -> Vec<AgentEvent> {
 fn is_benign_codex_advisory_warning(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("configured service tier") && lower.contains("will be omitted from requests")
+}
+
+/// Summarizes an MCP `mcpToolCall` result for timeline persistence without dumping raw Base64
+/// image blobs into SQLite `thread_events` or Mobile sync payloads.
+fn summarize_mcp_tool_result(value: &Value) -> String {
+    if let Some(content) = value.get("content").and_then(Value::as_array) {
+        let mut parts = Vec::new();
+        for block in content {
+            let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+            if block_type.eq_ignore_ascii_case("image") {
+                let mime = block
+                    .get("mimeType")
+                    .or_else(|| block.get("mime_type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png");
+                let approx_kib = block
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .map(|s| ((s.len() * 3) / 4).div_ceil(1024))
+                    .unwrap_or(0);
+                parts.push(format!("[image: {mime}, ~{approx_kib} KiB]"));
+            } else if let Some(text) = block.get("text").and_then(Value::as_str) {
+                parts.push(text.to_owned());
+            } else if let Some(s) = block.as_str() {
+                parts.push(s.to_owned());
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join("\n");
+        }
+    }
+
+    let sanitized = strip_large_base64_fields(value);
+    serde_json::to_string_pretty(&sanitized).unwrap_or_else(|_| sanitized.to_string())
+}
+
+fn strip_large_base64_fields(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if let Value::String(s) = v
+                    && s.len() > 2048
+                    && (k.eq_ignore_ascii_case("data")
+                        || k.eq_ignore_ascii_case("blob")
+                        || k.eq_ignore_ascii_case("image_url")
+                        || k.eq_ignore_ascii_case("imageUrl"))
+                {
+                    let approx_kib = ((s.len() * 3) / 4).div_ceil(1024);
+                    out.insert(
+                        k.clone(),
+                        Value::String(format!("[binary payload omitted, ~{approx_kib} KiB]")),
+                    );
+                } else {
+                    out.insert(k.clone(), strip_large_base64_fields(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(strip_large_base64_fields).collect()),
+        other => other.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -1004,7 +1074,10 @@ mod tests {
                 }
             }),
         );
-        assert!(matches!(evs.as_slice(), [AgentEvent::ContextUsageUpdated(_)]));
+        assert!(matches!(
+            evs.as_slice(),
+            [AgentEvent::ContextUsageUpdated(_)]
+        ));
         let usage = norm.final_usage().unwrap();
         assert_eq!(usage.input_tokens, 8000);
         assert_eq!(usage.cached_input_tokens, 40000);
@@ -1141,7 +1214,8 @@ mod tests {
         assert!(norm.saw_compaction());
 
         // 5. Subsequent `thread/compacted` notification for the same compaction is deduplicated.
-        let dup = norm.handle_notification("thread/compacted", &json!({ "threadId": "th_codex_1" }));
+        let dup =
+            norm.handle_notification("thread/compacted", &json!({ "threadId": "th_codex_1" }));
         assert!(dup.iter().all(|e| matches!(e, AgentEvent::Activity)));
     }
 

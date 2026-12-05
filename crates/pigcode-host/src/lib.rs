@@ -3,6 +3,7 @@
 pub mod admin_socket;
 pub mod agents;
 pub mod capabilities;
+pub mod computer_use;
 pub mod config;
 pub mod crypto;
 pub mod git;
@@ -48,6 +49,7 @@ use crate::capabilities::{
     AgentVersionManager, CapabilitySecretStore, InstanceAuthManager, InstanceScanRoots, McpManager,
     McpScanRoots, SkillScanRoots, SkillsManager, cleanup_stale_runtime_files,
 };
+use crate::computer_use::ComputerUseSubsystem;
 use crate::config::{AdminSocketEndpoint, ConfigError};
 use crate::crypto::{AgentSecretStore, CryptoError, MasterKey};
 use crate::git::{CheckpointEngine, GitCli};
@@ -160,6 +162,8 @@ pub struct HostStartOptions {
     pub agent_version_endpoints_override: Option<AgentVersionEndpoints>,
     /// Optional explicit configuration override for Agent usage & rate-limit probes (for tests).
     pub agent_usage_config_override: Option<AgentUsageConfig>,
+    /// Optional explicit Computer Use OS backend override (for deterministic integration tests).
+    pub computer_use_backend_override: Option<Arc<dyn pigcode_computer_use::PlatformBackend>>,
 }
 
 impl fmt::Debug for HostStartOptions {
@@ -198,6 +202,7 @@ impl HostStartOptions {
             instance_scan_roots_override: None,
             agent_version_endpoints_override: None,
             agent_usage_config_override: None,
+            computer_use_backend_override: None,
         }
     }
 }
@@ -294,6 +299,7 @@ struct RunningHost {
     mcp_manager: McpManager,
     skills_manager: SkillsManager,
     acp_registry: AcpRegistryManager,
+    computer_use: ComputerUseSubsystem,
     mcp_bridge: McpBridge,
     storage: StorageHandle,
     git_cli: GitCli,
@@ -570,6 +576,25 @@ impl HostRuntime {
         };
         scheduler.set_agent_usage(Some(agent_usage));
 
+        let computer_use = match ComputerUseSubsystem::mount(
+            &config.profile_dir,
+            &mcp_bridge.handle(),
+            &mcp_manager,
+            scheduler.approvals().clone(),
+            storage.clone(),
+            options.computer_use_backend_override,
+        ) {
+            Ok(cu) => cu,
+            Err(err) => {
+                scheduler.shutdown().await;
+                mcp_bridge.shutdown().await;
+                if let Err(shut_err) = storage.shutdown().await {
+                    debug!(error = %shut_err, "storage shutdown failed after ComputerUse mount error");
+                }
+                return Err(HostRuntimeError::McpBridge(err));
+            }
+        };
+
         // Step 10: Start TransportService (Relay v1 + LAN WS) and attach RoleRpcDispatcher.
         let role_dispatcher = Arc::new(RoleRpcDispatcher::new_deferred());
         let lan_cfg = match options.lan_config_override {
@@ -744,6 +769,7 @@ impl HostRuntime {
                 mcp_manager,
                 skills_manager,
                 acp_registry,
+                computer_use,
                 mcp_bridge,
                 storage,
                 git_cli,
@@ -897,6 +923,12 @@ impl HostRuntime {
     #[must_use]
     pub fn desktop_activity(&self) -> Option<&push::DesktopActivityTracker> {
         self.running.as_ref().map(|r| &r.desktop_activity)
+    }
+
+    /// Returns the live Host [`ComputerUseSubsystem`] (`builtin:computer-use` & `builtin:browser-use`).
+    #[must_use]
+    pub fn computer_use(&self) -> Option<&ComputerUseSubsystem> {
+        self.running.as_ref().map(|r| &r.computer_use)
     }
 
     /// Returns the live Host [`McpManager`] when running.
