@@ -30,9 +30,20 @@ use rune::{
 /// Maximum Console/Network diagnostic entries retained in the Workbench Browser drawer.
 const MAX_UI_DIAGNOSTICS: usize = 64;
 
+/// One webpage tab inside the Workbench built-in CEF Browser pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserTabEntry {
+    pub tab_id: String,
+    pub title: String,
+    pub url: String,
+}
+
 /// Live state for the Workbench `Browser` tab backed by `pigcode-browser-engine`.
 pub struct BrowserPaneState {
     pub tab_id: String,
+    pub open_tabs: Vec<BrowserTabEntry>,
+    next_tab_seq: u32,
+    active_tab_shared: Arc<Mutex<String>>,
     pub url: String,
     pub title: String,
     pub can_go_back: bool,
@@ -81,8 +92,16 @@ pub struct BrowserPaneState {
 impl Default for BrowserPaneState {
     fn default() -> Self {
         let probe = probe_cef_runtime();
+        let initial_tab_id = "workbench-browser".to_owned();
         Self {
-            tab_id: "workbench-browser".to_owned(),
+            tab_id: initial_tab_id.clone(),
+            open_tabs: vec![BrowserTabEntry {
+                tab_id: initial_tab_id.clone(),
+                title: "内置浏览器".to_owned(),
+                url: "http://localhost:3000".to_owned(),
+            }],
+            next_tab_seq: 2,
+            active_tab_shared: Arc::new(Mutex::new(initial_tab_id)),
             url: "http://localhost:3000".to_owned(),
             title: "内置浏览器".to_owned(),
             can_go_back: false,
@@ -167,6 +186,7 @@ impl BrowserPaneState {
 
         let pending = Arc::clone(&self.pending_events);
         let frame_dir_slot = Arc::clone(&self.frame_dir);
+        let active_tab_shared = Arc::clone(&self.active_tab_shared);
         let wake = self.wake_cb.clone();
         let pixels = self.pixels.clone();
         let popup_pixels = self.popup_pixels.clone();
@@ -268,6 +288,7 @@ impl BrowserPaneState {
                                     height,
                                     scale_factor: 2.0,
                                     visible: true,
+                                    preserve_if_exists: true,
                                     remote_proxy: None,
                                 })
                                 .await,
@@ -286,6 +307,7 @@ impl BrowserPaneState {
                                     // worker thread (zero UI rebuild needed for steady-state frames!).
                                     match &evt {
                                         BrowserEvent::FrameReady {
+                                            tab_id: evt_tab,
                                             frame: FrameDelivery::SoftwareDirtyRects {
                                                 width,
                                                 height,
@@ -293,14 +315,29 @@ impl BrowserPaneState {
                                                 shm_key,
                                                 ..
                                             },
-                                            ..
                                         } => {
-                                            if let Ok(rgba) = read_shm_frame(&fdir, shm_key) {
+                                            let is_active = active_tab_shared
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .as_str()
+                                                == evt_tab.as_str();
+                                            if is_active
+                                                && let Ok(rgba) = read_shm_frame(&fdir, shm_key)
+                                            {
                                                 pixels.update_rects(*width, *height, &rgba, dirty_rects);
                                             }
                                         }
-                                        BrowserEvent::PopupUpdated { popup, .. } => {
-                                            if popup.visible
+                                        BrowserEvent::PopupUpdated {
+                                            tab_id: evt_tab,
+                                            popup,
+                                        } => {
+                                            let is_active = active_tab_shared
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .as_str()
+                                                == evt_tab.as_str();
+                                            if is_active
+                                                && popup.visible
                                                 && let Some(key) = popup.shm_key.as_deref()
                                                 && let Ok(rgba) = read_shm_frame(&fdir, key)
                                             {
@@ -468,6 +505,108 @@ impl BrowserPaneState {
         });
     }
 
+    /// Opens a fresh webpage tab inside the built-in CEF browser and switches focus to it.
+    pub fn open_new_webpage_tab(&mut self, initial_url: &str) {
+        let prev = self.tab_id.clone();
+        let next_id = format!("workbench-browser-{}", self.next_tab_seq);
+        self.next_tab_seq = self.next_tab_seq.saturating_add(1);
+        self.open_tabs.push(BrowserTabEntry {
+            tab_id: next_id.clone(),
+            title: "新标签页".to_owned(),
+            url: initial_url.to_owned(),
+        });
+        self.send(BrowserCommand::SetVisibility {
+            tab_id: prev,
+            visible: false,
+        });
+        self.tab_id = next_id.clone();
+        *self
+            .active_tab_shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = next_id.clone();
+        self.url = initial_url.to_owned();
+        self.title = "新标签页".to_owned();
+        self.url_sync_pending = Some(initial_url.to_owned());
+        self.popup_visible = false;
+        self.target_highlight = None;
+        self.is_loading = true;
+
+        if self.cmd_tx.is_none() {
+            self.ensure_connected(initial_url);
+        } else {
+            self.send(BrowserCommand::CreateTab {
+                tab_id: next_id,
+                url: initial_url.to_owned(),
+                profile: self.profile_kind(),
+                width: self.viewport_w,
+                height: self.viewport_h,
+                scale_factor: 2.0,
+                visible: true,
+                preserve_if_exists: false,
+                remote_proxy: None,
+            });
+        }
+    }
+
+    /// Switches active view to another open webpage tab (`tab_id`) without reloading it.
+    pub fn switch_webpage_tab(&mut self, target_id: &str) {
+        if self.tab_id == target_id {
+            return;
+        }
+        let Some(entry) = self
+            .open_tabs
+            .iter()
+            .find(|t| t.tab_id == target_id)
+            .cloned()
+        else {
+            return;
+        };
+        let prev = self.tab_id.clone();
+        self.send(BrowserCommand::SetVisibility {
+            tab_id: prev,
+            visible: false,
+        });
+        self.tab_id = entry.tab_id.clone();
+        *self
+            .active_tab_shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = entry.tab_id.clone();
+        self.url = entry.url.clone();
+        self.title = entry.title;
+        self.url_sync_pending = Some(entry.url);
+        self.popup_visible = false;
+        self.target_highlight = None;
+        self.send(BrowserCommand::ResizeTab {
+            tab_id: entry.tab_id.clone(),
+            width: self.viewport_w,
+            height: self.viewport_h,
+            scale_factor: 2.0,
+        });
+        self.send(BrowserCommand::SetVisibility {
+            tab_id: entry.tab_id,
+            visible: true,
+        });
+    }
+
+    /// Closes an inner webpage tab and switches to a neighbor (always retaining at least one tab).
+    pub fn close_webpage_tab(&mut self, target_id: &str) {
+        if self.open_tabs.len() <= 1 {
+            return;
+        }
+        let Some(idx) = self.open_tabs.iter().position(|t| t.tab_id == target_id) else {
+            return;
+        };
+        self.send(BrowserCommand::CloseTab {
+            tab_id: target_id.to_owned(),
+        });
+        self.open_tabs.remove(idx);
+        if self.tab_id == target_id {
+            let next_idx = idx.min(self.open_tabs.len().saturating_sub(1));
+            let next_id = self.open_tabs[next_idx].tab_id.clone();
+            self.switch_webpage_tab(&next_id);
+        }
+    }
+
     pub fn toggle_profile(&mut self) {
         self.shared_profile = !self.shared_profile;
         let url = self.url.clone();
@@ -482,6 +621,7 @@ impl BrowserPaneState {
             height: self.viewport_h,
             scale_factor: 2.0,
             visible: true,
+            preserve_if_exists: false,
             remote_proxy: None,
         });
     }
@@ -683,6 +823,23 @@ impl BrowserPaneState {
                     self.reload();
                     return true;
                 }
+                "l" => {
+                    self.focused = false;
+                    _tx.focus("wb-browser-url-input", true);
+                    return true;
+                }
+                "[" => {
+                    self.go_back();
+                    return true;
+                }
+                "]" => {
+                    self.go_forward();
+                    return true;
+                }
+                "t" => {
+                    self.open_new_webpage_tab("https://www.baidu.com");
+                    return true;
+                }
                 "a" | "c" | "v" | "x" | "z" => {
                     self.send(BrowserCommand::ForwardInput {
                         tab_id: self.tab_id.clone(),
@@ -825,21 +982,31 @@ impl BrowserPaneState {
                     self.ime_cursor = rect;
                 }
                 BrowserEvent::NavigationStateChanged {
+                    tab_id,
                     url,
                     title,
                     can_go_back,
                     can_go_forward,
                     is_loading,
-                    ..
                 } => {
-                    if !url.is_empty() && url != self.url {
-                        self.url_sync_pending = Some(url.clone());
+                    if let Some(entry) = self.open_tabs.iter_mut().find(|t| t.tab_id == tab_id) {
+                        if !url.is_empty() {
+                            entry.url = url.clone();
+                        }
+                        if !title.is_empty() {
+                            entry.title = title.clone();
+                        }
                     }
-                    self.url = url;
-                    self.title = title;
-                    self.can_go_back = can_go_back;
-                    self.can_go_forward = can_go_forward;
-                    self.is_loading = is_loading;
+                    if tab_id == self.tab_id {
+                        if !url.is_empty() && url != self.url {
+                            self.url_sync_pending = Some(url.clone());
+                        }
+                        self.url = url;
+                        self.title = title;
+                        self.can_go_back = can_go_back;
+                        self.can_go_forward = can_go_forward;
+                        self.is_loading = is_loading;
+                    }
                 }
                 BrowserEvent::ControlStateChanged { state, .. } => {
                     self.control_state = state;

@@ -49,7 +49,7 @@ use crate::capabilities::{
     AgentVersionManager, CapabilitySecretStore, InstanceAuthManager, InstanceScanRoots, McpManager,
     McpScanRoots, SkillScanRoots, SkillsManager, cleanup_stale_runtime_files,
 };
-use crate::computer_use::ComputerUseSubsystem;
+use crate::computer_use::{ComputerUseMountOverrides, ComputerUseSubsystem};
 use crate::config::{AdminSocketEndpoint, ConfigError};
 use crate::crypto::{AgentSecretStore, CryptoError, MasterKey};
 use crate::git::{CheckpointEngine, GitCli};
@@ -164,6 +164,11 @@ pub struct HostStartOptions {
     pub agent_usage_config_override: Option<AgentUsageConfig>,
     /// Optional explicit Computer Use OS backend override (for deterministic integration tests).
     pub computer_use_backend_override: Option<Arc<dyn pigcode_computer_use::PlatformBackend>>,
+    /// Optional shared [`pigcode_computer_use::KillSwitch`] (lets embedded Desktop share live abort state).
+    pub computer_use_kill_switch_override: Option<pigcode_computer_use::KillSwitch>,
+    /// Optional shared [`pigcode_computer_use_native::ExcludedWindowRegistry`] (prevents self-capture).
+    pub computer_use_excluded_windows_override:
+        Option<pigcode_computer_use_native::ExcludedWindowRegistry>,
 }
 
 impl fmt::Debug for HostStartOptions {
@@ -203,6 +208,8 @@ impl HostStartOptions {
             agent_version_endpoints_override: None,
             agent_usage_config_override: None,
             computer_use_backend_override: None,
+            computer_use_kill_switch_override: None,
+            computer_use_excluded_windows_override: None,
         }
     }
 }
@@ -582,7 +589,11 @@ impl HostRuntime {
             &mcp_manager,
             scheduler.approvals().clone(),
             storage.clone(),
-            options.computer_use_backend_override,
+            ComputerUseMountOverrides {
+                backend: options.computer_use_backend_override,
+                kill_switch: options.computer_use_kill_switch_override,
+                excluded_windows: options.computer_use_excluded_windows_override,
+            },
         ) {
             Ok(cu) => cu,
             Err(err) => {

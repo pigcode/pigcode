@@ -28,7 +28,7 @@ pub enum AllowDeny {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MacOsPolicyConfig {
-    #[serde(default)]
+    #[serde(default, alias = "bundle_ids")]
     pub bundle_ids: BTreeMap<String, AllowDeny>,
 }
 
@@ -37,11 +37,13 @@ pub struct MacOsPolicyConfig {
 #[serde(rename_all = "camelCase")]
 pub struct WindowsExeIdentity {
     /// Exact X.500 Distinguished Name from the trusted Authenticode certificate.
+    #[serde(alias = "publisher_name")]
     pub publisher_name: String,
     /// Exact signed `ProductName` from version metadata.
+    #[serde(alias = "product_name")]
     pub product_name: String,
     /// Optional case-insensitive `OriginalFilename` from signed version metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "binary_name", skip_serializing_if = "Option::is_none")]
     pub binary_name: Option<String>,
     pub access: AllowDeny,
 }
@@ -60,9 +62,9 @@ pub struct WindowsPolicyConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LinuxPolicyConfig {
-    #[serde(default)]
+    #[serde(default, alias = "desktop_ids")]
     pub desktop_ids: BTreeMap<String, AllowDeny>,
-    #[serde(default)]
+    #[serde(default, alias = "flatpak_ids")]
     pub flatpak_ids: BTreeMap<String, AllowDeny>,
 }
 
@@ -70,7 +72,7 @@ pub struct LinuxPolicyConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerUseConfig {
-    #[serde(default = "default_allow")]
+    #[serde(default = "default_allow", alias = "default_app_access")]
     pub default_app_access: AllowDeny,
     #[serde(default)]
     pub macos: MacOsPolicyConfig,
@@ -79,7 +81,7 @@ pub struct ComputerUseConfig {
     #[serde(default)]
     pub linux: LinuxPolicyConfig,
     /// Configurable kill-switch shortcut (never forced to single-key `Esc`).
-    #[serde(default = "default_kill_switch_hotkey")]
+    #[serde(default = "default_kill_switch_hotkey", alias = "kill_switch_hotkey")]
     pub kill_switch_hotkey: String,
 }
 
@@ -99,13 +101,13 @@ impl Default for ComputerUseConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerUseRequirements {
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "allow_computer_use")]
     pub allow_computer_use: bool,
-    #[serde(default)]
+    #[serde(default, alias = "allow_locked_computer_use")]
     pub allow_locked_computer_use: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "allow_persistent_approval")]
     pub allow_persistent_approval: bool,
-    #[serde(default = "default_allow")]
+    #[serde(default = "default_allow", alias = "default_app_access")]
     pub default_app_access: AllowDeny,
     #[serde(default)]
     pub macos: MacOsPolicyConfig,
@@ -328,6 +330,79 @@ impl PolicyEngine {
         }
     }
 
+    /// Loads user config from `<profileDir>/computer-use.json` and enterprise requirements from
+    /// the OS-canonical `requirements.toml` path (missing or unreadable files fall back cleanly to
+    /// safe defaults).
+    #[must_use]
+    pub fn load_from_disk(profile_dir: &std::path::Path) -> Self {
+        let user_path = profile_dir.join("computer-use.json");
+        let enterprise_path = default_enterprise_requirements_path();
+        Self::load_from_paths(&user_path, enterprise_path.as_deref())
+    }
+
+    /// Deterministic policy loader reading user JSON config and optional enterprise TOML policy.
+    #[must_use]
+    pub fn load_from_paths(
+        user_json_path: &std::path::Path,
+        enterprise_toml_path: Option<&std::path::Path>,
+    ) -> Self {
+        let config = std::fs::read_to_string(user_json_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<ComputerUseConfig>(&raw).ok())
+            .unwrap_or_default();
+        let requirements = enterprise_toml_path
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|raw| toml::from_str::<ComputerUseRequirements>(&raw).ok())
+            .unwrap_or_default();
+        Self::new(requirements, config)
+    }
+
+    /// Checks whether a free-form `OpenApp` / `FocusApp` target matches a hard-blocked security
+    /// boundary (terminals, shells, password managers, OS security prompts, or Pigcode itself).
+    #[must_use]
+    pub fn hard_block_app_query(app_query: &str) -> Option<String> {
+        let lower = app_query.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return Some("应用标识不能为空".to_owned());
+        }
+        const FORBIDDEN_KEYWORDS: &[&str] = &[
+            "terminal",
+            "iterm",
+            "warp",
+            "alacritty",
+            "kitty",
+            "wezterm",
+            "ghostty",
+            "hyper",
+            "konsole",
+            "xterm",
+            "cmd.exe",
+            "powershell",
+            "pwsh",
+            "conhost",
+            "keychain",
+            "securityagent",
+            "1password",
+            "bitwarden",
+            "keepass",
+            "lastpass",
+            "dashlane",
+            "polkit",
+            "pigcode",
+            "dev.pigcode",
+        ];
+        if HARD_BLOCKED_MACOS_BUNDLES.contains(&lower.as_str())
+            || HARD_BLOCKED_WINDOWS_EXES.contains(&lower.as_str())
+            || HARD_BLOCKED_LINUX_NAMES.contains(&lower.as_str())
+            || FORBIDDEN_KEYWORDS.iter().any(|kw| lower.contains(kw))
+        {
+            return Some(format!(
+                "应用 `{app_query}` 属于硬阻断安全目标，禁止拉起或聚焦"
+            ));
+        }
+        None
+    }
+
     #[must_use]
     pub fn requirements(&self) -> &ComputerUseRequirements {
         &self.requirements
@@ -508,7 +583,9 @@ impl PolicyEngine {
             | ComputerAction::AxPress { .. }
             | ComputerAction::AxSetValue { .. }
             | ComputerAction::MouseDown { .. }
-            | ComputerAction::MouseUp { .. } => {
+            | ComputerAction::MouseUp { .. }
+            | ComputerAction::OpenApp { .. }
+            | ComputerAction::FocusApp { .. } => {
                 let _ = tier;
                 RiskLevel::L2MediumInteract
             }
@@ -519,6 +596,29 @@ impl PolicyEngine {
             | ComputerAction::CursorPosition
             | ComputerAction::Wait { .. } => RiskLevel::L0ReadOnly,
         }
+    }
+}
+
+fn default_enterprise_requirements_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(std::path::PathBuf::from(
+            "/Library/Application Support/Pigcode/requirements.toml",
+        ))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("ProgramData")
+            .filter(|v| !v.is_empty())
+            .map(|p| {
+                std::path::PathBuf::from(p)
+                    .join("Pigcode")
+                    .join("requirements.toml")
+            })
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        Some(std::path::PathBuf::from("/etc/pigcode/requirements.toml"))
     }
 }
 
@@ -813,5 +913,33 @@ mod tests {
             ),
             RiskLevel::L3HighRisk
         );
+    }
+
+    #[test]
+    fn hard_block_app_query_and_persistent_policy_precedence_work() {
+        assert!(PolicyEngine::hard_block_app_query("Terminal").is_some());
+        assert!(PolicyEngine::hard_block_app_query("com.1password.1password").is_some());
+        assert!(PolicyEngine::hard_block_app_query("Pigcode").is_some());
+        assert!(PolicyEngine::hard_block_app_query("Notes").is_none());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user_json = tmp.path().join("computer-use.json");
+        let ent_toml = tmp.path().join("requirements.toml");
+        std::fs::write(
+            &user_json,
+            r#"{"macos":{"bundleIds":{"com.apple.Notes":"allow"}}}"#,
+        )
+        .expect("write user json");
+        std::fs::write(&ent_toml, "allow_computer_use = false\n").expect("write enterprise toml");
+        let loaded = PolicyEngine::load_from_paths(&user_json, Some(&ent_toml));
+        assert!(!loaded.requirements().allow_computer_use);
+        assert!(matches!(
+            loaded.evaluate_app(&AppIdentity::MacOs {
+                bundle_id: "com.apple.Notes".into(),
+                team_id: None,
+                code_signed: true,
+            }),
+            PolicyDecision::Denied { .. }
+        ));
     }
 }

@@ -28,9 +28,9 @@ use pigcode_browser_engine::{
 };
 use pigcode_computer_use::{
     ApprovalGate, ApprovalOutcome, ApprovalPrompt, AuditLogger, BatchRequest, BatchRuntime,
-    ComputerAction, ComputerUseConfig, ComputerUseRequirements, DEFAULT_MAX_IMAGE_BYTES,
-    DEFAULT_MAX_LONG_EDGE, DEFAULT_MAX_TOOL_RESPONSE_BYTES, DesktopLeaseManager, KillSwitch,
-    PlatformBackend, PolicyEngine, RiskLevel,
+    ComputerAction, DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_LONG_EDGE,
+    DEFAULT_MAX_TOOL_RESPONSE_BYTES, DesktopLeaseManager, KillSwitch, PlatformBackend,
+    PolicyEngine, RiskLevel,
 };
 use pigcode_computer_use_native::{
     ExcludedWindowRegistry, HardwareKillSwitchGuard, default_native_backend,
@@ -315,6 +315,7 @@ impl BrowserSidecarManager {
                     height: 800,
                     scale_factor: 2.0,
                     visible: true,
+                    preserve_if_exists: true,
                     remote_proxy: None,
                 })
                 .await?;
@@ -328,11 +329,29 @@ impl BrowserSidecarManager {
         }
         let cdp = client.cdp_session(tab_id);
         let policy = self.site_policy.lock().await.clone();
-        let runner = Arc::new(BrowserRunner::new(
-            cdp,
-            policy,
-            Arc::clone(&self.approval_gate) as Arc<dyn BrowserApprovalGate>,
-        ));
+        let hl_client = client.clone();
+        let hl_tab = tab_id.to_owned();
+        let runner = Arc::new(
+            BrowserRunner::new(
+                cdp,
+                policy,
+                Arc::clone(&self.approval_gate) as Arc<dyn BrowserApprovalGate>,
+            )
+            .with_highlight_sink(Arc::new(move |rect, label| {
+                let c = hl_client.clone();
+                let tid = hl_tab.clone();
+                drop(tokio::spawn(async move {
+                    drop(
+                        c.send_command(BrowserCommand::SetTargetHighlight {
+                            tab_id: tid,
+                            rect,
+                            label,
+                        })
+                        .await,
+                    );
+                }));
+            })),
+        );
         runners.insert(tab_id.to_owned(), Arc::clone(&runner));
         Ok((client, runner))
     }
@@ -352,6 +371,15 @@ impl BrowserSidecarManager {
             handle.shutdown().await;
         }
     }
+}
+
+/// Optional runtime overrides when mounting [`ComputerUseSubsystem`] (for embedded Desktop sharing
+/// or deterministic integration tests).
+#[derive(Default)]
+pub struct ComputerUseMountOverrides {
+    pub backend: Option<Arc<dyn PlatformBackend>>,
+    pub kill_switch: Option<KillSwitch>,
+    pub excluded_windows: Option<ExcludedWindowRegistry>,
 }
 
 /// Live Host subsystem holding Computer Use & Browser Use runtimes, leases, kill-switch, and mounted endpoints.
@@ -388,17 +416,20 @@ impl ComputerUseSubsystem {
         mcp_manager: &McpManager,
         approvals: ApprovalBridge,
         storage: StorageHandle,
-        backend_override: Option<Arc<dyn PlatformBackend>>,
+        overrides: ComputerUseMountOverrides,
     ) -> Result<Self, McpBridgeError> {
-        let kill_switch = KillSwitch::new("Ctrl+Shift+Esc");
+        let kill_switch = overrides
+            .kill_switch
+            .unwrap_or_else(|| KillSwitch::new("Ctrl+Shift+Esc"));
         let leases = DesktopLeaseManager::new();
-        let excluded_windows = ExcludedWindowRegistry::new();
+        let excluded_windows = overrides.excluded_windows.unwrap_or_default();
         let audit_path: PathBuf = profile_dir.join("logs").join("computer-use-audit.jsonl");
         let audit_logger = AuditLogger::new(audit_path);
 
-        let is_live_native = backend_override.is_none();
-        let backend: Arc<dyn PlatformBackend> =
-            backend_override.unwrap_or_else(|| default_native_backend(excluded_windows.clone()));
+        let is_live_native = overrides.backend.is_none();
+        let backend: Arc<dyn PlatformBackend> = overrides
+            .backend
+            .unwrap_or_else(|| default_native_backend(excluded_windows.clone()));
         let kill_switch_guard = if is_live_native && !cfg!(test) {
             start_hardware_kill_switch_monitor(kill_switch.clone(), Some(leases.clone()))
                 .map(Arc::new)
@@ -416,10 +447,7 @@ impl ComputerUseSubsystem {
 
         let runtime = Arc::new(BatchRuntime::new(
             Arc::clone(&backend),
-            PolicyEngine::new(
-                ComputerUseRequirements::default(),
-                ComputerUseConfig::default(),
-            ),
+            PolicyEngine::load_from_disk(profile_dir),
             leases.clone(),
             kill_switch.clone(),
             Arc::clone(&approval_gate) as Arc<dyn ApprovalGate>,
@@ -655,6 +683,64 @@ impl ComputerUseMcpSubroute {
                                 max_depth: 8,
                             },
                         ],
+                        max_long_edge: DEFAULT_MAX_LONG_EDGE,
+                        max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                    })
+                    .await;
+                self.format_batch_output(report, args.get("threadId").and_then(Value::as_str))
+                    .await
+            }
+            "computer_open_app" => {
+                let app = args
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required `app` name or bundle/AUMID".to_owned())?
+                    .to_owned();
+                let report = self
+                    .runtime
+                    .execute_batch(BatchRequest {
+                        title: format!("Open {app}"),
+                        thread_id: args
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("th_cu_direct")
+                            .to_owned(),
+                        run_id: args
+                            .get("runId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("run_cu_direct")
+                            .to_owned(),
+                        desktop_target: "direct-host".to_owned(),
+                        actions: vec![ComputerAction::OpenApp { app }],
+                        max_long_edge: DEFAULT_MAX_LONG_EDGE,
+                        max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                    })
+                    .await;
+                self.format_batch_output(report, args.get("threadId").and_then(Value::as_str))
+                    .await
+            }
+            "computer_focus_app" => {
+                let app = args
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required `app` name or title".to_owned())?
+                    .to_owned();
+                let report = self
+                    .runtime
+                    .execute_batch(BatchRequest {
+                        title: format!("Focus {app}"),
+                        thread_id: args
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("th_cu_direct")
+                            .to_owned(),
+                        run_id: args
+                            .get("runId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("run_cu_direct")
+                            .to_owned(),
+                        desktop_target: "direct-host".to_owned(),
+                        actions: vec![ComputerAction::FocusApp { app }],
                         max_long_edge: DEFAULT_MAX_LONG_EDGE,
                         max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
                     })
@@ -1290,6 +1376,32 @@ fn computer_use_tool_descriptors() -> Vec<McpToolDescriptor> {
                     "threadId": { "type": "string" },
                     "runId": { "type": "string" }
                 }
+            }),
+        },
+        McpToolDescriptor {
+            name: "computer_open_app".to_owned(),
+            description: "Launch or activate a desktop application by name, macOS bundle ID, or Windows AUMID (hard-blocked security apps denied).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string" },
+                    "threadId": { "type": "string" },
+                    "runId": { "type": "string" }
+                },
+                "required": ["app"]
+            }),
+        },
+        McpToolDescriptor {
+            name: "computer_focus_app".to_owned(),
+            description: "Bring an existing non-blocked desktop application window to the foreground.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string" },
+                    "threadId": { "type": "string" },
+                    "runId": { "type": "string" }
+                },
+                "required": ["app"]
             }),
         },
         McpToolDescriptor {

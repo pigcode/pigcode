@@ -111,6 +111,14 @@ pub enum ComputerAction {
         combo: String,
         duration_ms: u64,
     },
+    /// Launches or activates a desktop application by name, macOS bundle ID, or Windows AUMID.
+    OpenApp {
+        app: String,
+    },
+    /// Focuses an existing desktop application window by name, title substring, or bundle/AUMID.
+    FocusApp {
+        app: String,
+    },
     Wait {
         duration_ms: u64,
     },
@@ -149,6 +157,8 @@ impl ComputerAction {
             Self::Type { .. } => "type",
             Self::Key { .. } => "key",
             Self::HoldKey { .. } => "hold_key",
+            Self::OpenApp { .. } => "open_app",
+            Self::FocusApp { .. } => "focus_app",
             Self::Wait { .. } => "wait",
         }
     }

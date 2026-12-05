@@ -162,6 +162,10 @@ pub enum BrowserCommand {
         height: u32,
         scale_factor: f32,
         visible: bool,
+        /// When `true` and `tab_id` already exists in the Sidecar, attach/resize/invalidate the
+        /// existing tab instead of closing and recreating it (preserves Agent-driven sessions).
+        #[serde(default)]
+        preserve_if_exists: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_proxy: Option<RemoteLoopbackProxyConfig>,
     },

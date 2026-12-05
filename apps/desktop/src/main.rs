@@ -3512,10 +3512,12 @@ fn main() {
             s.wake_cb = Some(Arc::clone(&wake_cb));
             s.focus_window_cb = Some(Arc::new(move || fh.focus()));
             s.workbench.files.attach_wake_cb(Arc::clone(&wake_cb));
-            s.workbench.browser_pane.attach_runtime_context(
-                pigcode_host::HostConfig::local_default().profile_dir,
-                Arc::clone(&wake_cb),
-            );
+            let resolved_profile_dir = pigcode_host::HostConfig::resolve(None)
+                .unwrap_or_else(|_| pigcode_host::HostConfig::local_default())
+                .profile_dir;
+            s.workbench
+                .browser_pane
+                .attach_runtime_context(resolved_profile_dir, Arc::clone(&wake_cb));
             s.workbench.computer_use_pane.attach_window_context(
                 Arc::clone(&wake_cb),
                 set_exclude_cb,
@@ -3524,7 +3526,11 @@ fn main() {
             s.attach_attachment_wake_cb(Arc::clone(&wake_cb));
             if !is_snap_mode {
                 s.allow_startup_update_check = true;
-                let bridge = HostBridge::start_default(Arc::clone(&wake_cb));
+                let bridge = HostBridge::start_default_with_computer_use(
+                    Arc::clone(&wake_cb),
+                    Some(s.workbench.computer_use_pane.kill_switch.clone()),
+                    Some(s.workbench.computer_use_pane.excluded_windows.clone()),
+                );
                 s.attach_host_bridge(bridge);
             }
             let cwd = s.workbench.files.root.clone();

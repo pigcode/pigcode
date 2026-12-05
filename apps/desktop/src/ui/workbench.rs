@@ -1513,6 +1513,24 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 ),
         )
         .child(
+            el().key("wb-browser-new-tab-btn")
+                .role("button")
+                .label("新建网页标签")
+                .help("在内置浏览器中打开新网页标签 (Cmd+T)")
+                .size(24.0, 24.0)
+                .radius(5.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(|s: &mut DesktopState| {
+                    s.workbench
+                        .browser_pane
+                        .open_new_webpage_tab("https://www.baidu.com");
+                })
+                .child(icon(&icons::PLUS, 12.5).color(t.text_secondary)),
+        )
+        .child(
             row()
                 .key("wb-browser-profile-btn")
                 .role("button")
@@ -2093,7 +2111,79 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .min_h(0.0)
+        .min_h(0.0);
+
+    if bp.open_tabs.len() > 1 {
+        let mut web_tab_strip = row()
+            .key("wb-browser-web-tabs")
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .gap(4.0)
+            .center_y()
+            .scroll_x();
+        for tab in &bp.open_tabs {
+            let tid = tab.tab_id.clone();
+            let close_tid = tab.tab_id.clone();
+            let active = bp.tab_id == tab.tab_id;
+            let label = if tab.title.trim().is_empty() {
+                tab.url.clone()
+            } else {
+                tab.title.clone()
+            };
+            web_tab_strip = web_tab_strip.child(
+                row()
+                    .key(format!("wb-browser-wtab-{}", tab.tab_id))
+                    .role("button")
+                    .h(22.0)
+                    .max_w(160.0)
+                    .px(7.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(5.0)
+                    .border(0.5, t.hairline)
+                    .fill(if active {
+                        t.surface_active
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .cursor(t.interactive_cursor())
+                    .hover(t.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.workbench.browser_pane.switch_webpage_tab(&tid);
+                    })
+                    .child(
+                        text(label)
+                            .font(t.ty_small)
+                            .color(if active {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            })
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(
+                        el().key(format!("wb-browser-wtab-close-{}", tab.tab_id))
+                            .role("button")
+                            .size(14.0, 14.0)
+                            .radius(3.0)
+                            .center()
+                            .hover(t.hover)
+                            .on_press(move |s: &mut DesktopState| {
+                                s.workbench.browser_pane.close_webpage_tab(&close_tid);
+                            })
+                            .child(icon(&icons::CLOSE, 9.0).color(t.text_muted)),
+                    ),
+            );
+        }
+        root = root
+            .child(web_tab_strip)
+            .child(hairline(t.hairline).w_full());
+    }
+
+    root = root
         .child(url_bar)
         .child(hairline(t.hairline).w_full())
         .child(port_chips)

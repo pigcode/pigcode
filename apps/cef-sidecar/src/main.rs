@@ -289,8 +289,30 @@ fn handle_command(
             height,
             scale_factor,
             visible,
+            preserve_if_exists,
             remote_proxy: _,
         } => {
+            if preserve_if_exists && let Some(existing) = tabs.get(&tab_id) {
+                {
+                    let mut s = existing.shared.lock().unwrap_or_else(|p| p.into_inner());
+                    s.width_pt = width.clamp(320, 1920) as f32;
+                    s.height_pt = height.clamp(200, 1280) as f32;
+                    s.scale = scale_factor.clamp(1.0, 3.0);
+                    s.emit_nav(sink);
+                }
+                existing.awake.store(visible, Ordering::Release);
+                existing.host.notify_screen_info_changed();
+                existing.host.was_resized();
+                existing.host.was_hidden(i32::from(!visible));
+                if visible {
+                    existing.host.invalidate(PaintElementType::default());
+                }
+                sink(BrowserEvent::ControlStateChanged {
+                    tab_id,
+                    state: existing.control_state.clone(),
+                });
+                return;
+            }
             if let Some(old) = tabs.remove(&tab_id) {
                 old.host.close_browser(1);
             }

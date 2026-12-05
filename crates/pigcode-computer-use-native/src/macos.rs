@@ -999,6 +999,34 @@ impl MacOsNativeBackend {
                 post_key_event(keycode, flags, false, magic)?;
                 Ok(format!("held `{combo}` for {duration_ms}ms"))
             }
+            ComputerAction::OpenApp { app } | ComputerAction::FocusApp { app } => {
+                let trimmed = app.trim();
+                if trimmed.is_empty()
+                    || trimmed
+                        .chars()
+                        .any(|c| matches!(c, '\0' | '\n' | '\r' | ';' | '`' | '$'))
+                {
+                    return Err(BackendError::Execution(format!(
+                        "invalid macOS app identifier `{app}`"
+                    )));
+                }
+                let is_bundle_id = trimmed.contains('.') && !trimmed.contains(' ');
+                let mut cmd = std::process::Command::new("/usr/bin/open");
+                if is_bundle_id {
+                    cmd.arg("-b").arg(trimmed);
+                } else {
+                    cmd.arg("-a").arg(trimmed);
+                }
+                let status = cmd
+                    .status()
+                    .map_err(|e| BackendError::Execution(format!("macOS open failed: {e}")))?;
+                if !status.success() {
+                    return Err(BackendError::NotFound(format!(
+                        "未找到或无法激活 macOS 应用 `{trimmed}`"
+                    )));
+                }
+                Ok(format!("activated `{trimmed}`"))
+            }
             ComputerAction::Wait { duration_ms } => {
                 std::thread::sleep(Duration::from_millis((*duration_ms).min(30_000)));
                 Ok(format!("waited {duration_ms}ms"))

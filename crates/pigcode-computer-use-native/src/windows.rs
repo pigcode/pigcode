@@ -56,6 +56,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     PrintWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
 
 use crate::{ExcludedWindowRegistry, compute_sensitive_rects};
@@ -460,6 +461,49 @@ impl WindowsNativeBackend {
                 send_vk_slice(&[vk], true, extra);
                 send_vk_slice(&mods, true, extra);
                 Ok(format!("held `{combo}` for {duration_ms}ms"))
+            }
+            ComputerAction::FocusApp { app } => {
+                let q = app.trim().to_ascii_lowercase();
+                let wins = self.list_windows_sync()?;
+                let Some(win) = wins.into_iter().find(|w| {
+                    !w.is_sensitive_excluded
+                        && (w.app_name.to_ascii_lowercase().contains(&q)
+                            || w.title.to_ascii_lowercase().contains(&q))
+                }) else {
+                    return Err(BackendError::NotFound(format!(
+                        "未找到匹配 `{app}` 的可见窗口"
+                    )));
+                };
+                let hwnd = win
+                    .window_id
+                    .parse::<usize>()
+                    .map_err(|_| BackendError::Execution("invalid HWND".to_owned()))?
+                    as HWND;
+                // SAFETY: HWND came directly from EnumWindows.
+                unsafe {
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    SetForegroundWindow(hwnd);
+                }
+                Ok(format!("focused `{}`", win.title))
+            }
+            ComputerAction::OpenApp { app } => {
+                let trimmed = app.trim();
+                if trimmed.is_empty()
+                    || trimmed
+                        .chars()
+                        .any(|c| matches!(c, '\0' | '\n' | '\r' | '&' | '|' | ';'))
+                {
+                    return Err(BackendError::Execution(format!(
+                        "invalid Windows app target `{app}`"
+                    )));
+                }
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", "", trimmed])
+                    .spawn()
+                    .map_err(|e| BackendError::Execution(format!("start app failed: {e}")))?;
+                Ok(format!("launched `{trimmed}`"))
             }
             ComputerAction::Wait { duration_ms } => {
                 std::thread::sleep(Duration::from_millis((*duration_ms).min(30_000)));

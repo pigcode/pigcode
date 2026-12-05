@@ -207,6 +207,22 @@ impl BatchRuntime {
         request: &BatchRequest,
         total_image_bytes: &mut usize,
     ) -> Result<BatchStepOutcome, String> {
+        // 0. Enforce hard-block rules on explicit OpenApp / FocusApp target names BEFORE dispatch.
+        if let ComputerAction::OpenApp { app } | ComputerAction::FocusApp { app } = action
+            && let Some(reason) = PolicyEngine::hard_block_app_query(app)
+        {
+            self.record_audit(
+                request,
+                action,
+                RiskLevel::L3HighRisk,
+                None,
+                "blocked",
+                None,
+                false,
+            );
+            return Err(reason);
+        }
+
         // 1. Live anti-race target inspection for mutating actions.
         let target_ctx = if action.is_read_only() {
             Default::default()

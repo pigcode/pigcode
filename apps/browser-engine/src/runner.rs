@@ -144,11 +144,16 @@ pub struct BrowserBatchReport {
     pub steps: Vec<BrowserStepResult>,
 }
 
+/// Optional callback emitted before Agent clicks/types so Desktop can render a zero-DOM-pollution
+/// Rune GPU highlight box around the active element.
+pub type TargetHighlightSink = Arc<dyn Fn(Option<[f32; 4]>, Option<String>) + Send + Sync>;
+
 /// Drives a single CEF tab via zero-port [`CdpSession`] with ref resolution and policy enforcement.
 pub struct BrowserRunner {
     cdp: Arc<CdpSession>,
     policy: SitePolicy,
     approval_gate: Arc<dyn BrowserApprovalGate>,
+    highlight_sink: Option<TargetHighlightSink>,
     last_snapshot: Arc<Mutex<Option<PrunedAxSnapshot>>>,
     current_url: Arc<Mutex<String>>,
     current_title: Arc<Mutex<String>>,
@@ -165,9 +170,22 @@ impl BrowserRunner {
             cdp,
             policy,
             approval_gate,
+            highlight_sink: None,
             last_snapshot: Arc::new(Mutex::new(None)),
             current_url: Arc::new(Mutex::new("about:blank".to_owned())),
             current_title: Arc::new(Mutex::new(String::new())),
+        }
+    }
+
+    #[must_use]
+    pub fn with_highlight_sink(mut self, sink: TargetHighlightSink) -> Self {
+        self.highlight_sink = Some(sink);
+        self
+    }
+
+    fn emit_highlight(&self, rect: Option<[f32; 4]>, label: Option<String>) {
+        if let Some(cb) = &self.highlight_sink {
+            cb(rect, label);
         }
     }
 
@@ -203,6 +221,7 @@ impl BrowserRunner {
             }
         }
 
+        self.emit_highlight(None, None);
         BrowserBatchReport {
             tab_id: req.tab_id,
             completed,
@@ -298,9 +317,21 @@ impl BrowserRunner {
                         .call("DOM.getBoxModel", json!({ "backendNodeId": dom_id }))
                         .await
                         .map_err(|e| e.to_string())?;
+                    if let Some(rect) = extract_quad_rect(&box_model) {
+                        self.emit_highlight(Some(rect), Some(format!("Click {r}")));
+                    }
                     extract_quad_center(&box_model)
                         .ok_or_else(|| format!("element `{r}` has no visible box model"))?
                 } else if let Some([cx, cy]) = coordinate {
+                    self.emit_highlight(
+                        Some([
+                            (*cx as f32 - 14.0).max(0.0),
+                            (*cy as f32 - 14.0).max(0.0),
+                            28.0,
+                            28.0,
+                        ]),
+                        Some("Click".to_owned()),
+                    );
                     (*cx, *cy)
                 } else {
                     return Err("browser_click requires either `ref_id` or `coordinate`".to_owned());
@@ -328,6 +359,14 @@ impl BrowserRunner {
                 press_enter,
             } => {
                 let dom_id = self.resolve_ref(ref_id).await?;
+                if let Ok(bm) = self
+                    .cdp
+                    .call("DOM.getBoxModel", json!({ "backendNodeId": dom_id }))
+                    .await
+                    && let Some(rect) = extract_quad_rect(&bm)
+                {
+                    self.emit_highlight(Some(rect), Some(format!("Type {ref_id}")));
+                }
                 self.cdp
                     .call("DOM.focus", json!({ "backendNodeId": dom_id }))
                     .await
@@ -477,6 +516,35 @@ impl BrowserRunner {
             .copied()
             .ok_or_else(|| format!("未在最新快照中找到元素引用 `{ref_id}`"))
     }
+}
+
+fn extract_quad_rect(box_model: &Value) -> Option<[f32; 4]> {
+    let quad = box_model.get("model")?.get("content")?.as_array()?;
+    if quad.len() < 8 {
+        return None;
+    }
+    let xs = [
+        quad[0].as_f64()?,
+        quad[2].as_f64()?,
+        quad[4].as_f64()?,
+        quad[6].as_f64()?,
+    ];
+    let ys = [
+        quad[1].as_f64()?,
+        quad[3].as_f64()?,
+        quad[5].as_f64()?,
+        quad[7].as_f64()?,
+    ];
+    let min_x = xs.into_iter().fold(f64::INFINITY, f64::min);
+    let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    let min_y = ys.into_iter().fold(f64::INFINITY, f64::min);
+    let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    Some([
+        min_x.max(0.0) as f32,
+        min_y.max(0.0) as f32,
+        (max_x - min_x).max(4.0) as f32,
+        (max_y - min_y).max(4.0) as f32,
+    ])
 }
 
 fn extract_quad_center(box_model: &Value) -> Option<(f64, f64)> {

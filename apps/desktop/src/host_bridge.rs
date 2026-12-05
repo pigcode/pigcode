@@ -818,10 +818,15 @@ impl HostBridge {
         )
     }
 
-    /// Boots the embedded production `HostRuntime` using resolved platform `profileDir` and
-    /// current machine hostname.
+    /// Boots the embedded production `HostRuntime` while sharing Desktop's live Computer Use
+    /// `KillSwitch` and `ExcludedWindowRegistry` so UI emergency-stop and self-capture exclusion
+    /// take effect immediately inside Host-driven MCP Agent runs.
     #[must_use]
-    pub fn start_default(wake_cb: Arc<dyn Fn() + Send + Sync>) -> Self {
+    pub fn start_default_with_computer_use(
+        wake_cb: Arc<dyn Fn() + Send + Sync>,
+        kill_switch: Option<pigcode_computer_use::KillSwitch>,
+        excluded_windows: Option<pigcode_computer_use_native::ExcludedWindowRegistry>,
+    ) -> Self {
         let mut cfg = HostConfig::resolve(None).unwrap_or_else(|_| HostConfig::local_default());
         cfg.runtime = "desktop".into();
         if let Ok(name) = sysinfo::System::host_name() {
@@ -830,7 +835,10 @@ impl HostBridge {
                 cfg.display_name = trimmed;
             }
         }
-        Self::start_with_options(HostStartOptions::new(cfg), wake_cb)
+        let mut options = HostStartOptions::new(cfg);
+        options.computer_use_kill_switch_override = kill_switch;
+        options.computer_use_excluded_windows_override = excluded_windows;
+        Self::start_with_options(options, wake_cb)
     }
 
     /// Boots the embedded `HostRuntime` with custom [`HostStartOptions`] (used for isolated

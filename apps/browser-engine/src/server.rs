@@ -492,8 +492,44 @@ async fn handle_command(state: &Arc<ServerState>, cmd: BrowserCommand) {
             height,
             scale_factor,
             visible,
+            preserve_if_exists,
             remote_proxy: _,
         } => {
+            if preserve_if_exists {
+                let attached = {
+                    let mut tabs = state.tabs.lock().await;
+                    if let Some(existing) = tabs.get_mut(&tab_id) {
+                        existing.width = width.clamp(320, 1920);
+                        existing.height = height.clamp(200, 1280);
+                        existing.scale_factor = scale_factor.clamp(1.0, 3.0);
+                        existing.state.visible = visible;
+                        let nav_evt = BrowserEvent::NavigationStateChanged {
+                            tab_id: tab_id.clone(),
+                            url: existing.state.url.clone(),
+                            title: existing.state.title.clone(),
+                            can_go_back: existing.history_index > 0,
+                            can_go_forward: existing.history_index + 1 < existing.history.len(),
+                            is_loading: false,
+                        };
+                        let ctrl_evt = BrowserEvent::ControlStateChanged {
+                            tab_id: tab_id.clone(),
+                            state: existing.state.control_state.clone(),
+                        };
+                        let frame_evt = render_and_publish_frame(existing, &state.frame_dir);
+                        Some((nav_evt, ctrl_evt, frame_evt))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((nav_evt, ctrl_evt, frame_evt)) = attached {
+                    drop(state.events_tx.send(nav_evt));
+                    drop(state.events_tx.send(ctrl_evt));
+                    if let Some(fe) = frame_evt {
+                        drop(state.events_tx.send(fe));
+                    }
+                    return;
+                }
+            }
             if let Err(err) = resolve_profile_cache_dir(&state.config.root_cache_path, &profile) {
                 drop(state.events_tx.send(BrowserEvent::Error {
                     tab_id: Some(tab_id),
@@ -1488,6 +1524,7 @@ mod tests {
                 height: 400,
                 scale_factor: 2.0,
                 visible: true,
+                preserve_if_exists: false,
                 remote_proxy: None,
             })
             .await

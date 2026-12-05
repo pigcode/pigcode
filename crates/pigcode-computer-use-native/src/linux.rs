@@ -416,6 +416,66 @@ impl LinuxNativeBackend {
                     .map_err(|e| BackendError::Execution(e.to_string()))?;
                 Ok(format!("scrolled {direction:?} {amount}"))
             }
+            ComputerAction::OpenApp { app } => {
+                let trimmed = app.trim();
+                if trimmed.is_empty()
+                    || trimmed
+                        .chars()
+                        .any(|c| matches!(c, '\0' | '\n' | '\r' | ';' | '&' | '|' | '`'))
+                {
+                    return Err(BackendError::Execution(format!(
+                        "invalid Linux app target `{app}`"
+                    )));
+                }
+                let mut cmd = if trimmed.ends_with(".desktop") {
+                    let mut c = std::process::Command::new("gtk-launch");
+                    c.arg(trimmed);
+                    c
+                } else {
+                    std::process::Command::new(trimmed)
+                };
+                if let Some(disp) = &self.display_name {
+                    cmd.env("DISPLAY", disp);
+                }
+                cmd.spawn()
+                    .map_err(|e| BackendError::Execution(format!("启动 Linux 应用失败: {e}")))?;
+                Ok(format!("launched `{trimmed}`"))
+            }
+            ComputerAction::FocusApp { app } => {
+                let q = app.trim().to_ascii_lowercase();
+                let wins = self.list_windows_sync()?;
+                let Some(win) = wins.into_iter().find(|w| {
+                    !w.is_sensitive_excluded
+                        && (w.app_name.to_ascii_lowercase().contains(&q)
+                            || w.title.to_ascii_lowercase().contains(&q))
+                }) else {
+                    return Err(BackendError::NotFound(format!(
+                        "未找到匹配 `{app}` 的 Linux 窗口"
+                    )));
+                };
+                let wid = win
+                    .window_id
+                    .parse::<u32>()
+                    .map_err(|_| BackendError::Execution("invalid X11 window id".to_owned()))?;
+                let atom_active = intern_atom(&conn, b"_NET_ACTIVE_WINDOW")?;
+                let ev = x11rb::protocol::xproto::ClientMessageEvent::new(
+                    32,
+                    wid,
+                    atom_active,
+                    [1u32, 0, 0, 0, 0],
+                );
+                conn.send_event(
+                    false,
+                    root,
+                    x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_REDIRECT
+                        | x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                    ev,
+                )
+                .map_err(|e| BackendError::Execution(e.to_string()))?;
+                conn.flush()
+                    .map_err(|e| BackendError::Execution(e.to_string()))?;
+                Ok(format!("focused `{}`", win.title))
+            }
             ComputerAction::Wait { duration_ms } => {
                 std::thread::sleep(Duration::from_millis((*duration_ms).min(30_000)));
                 Ok(format!("waited {duration_ms}ms"))
