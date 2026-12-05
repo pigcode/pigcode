@@ -216,6 +216,8 @@ pub enum BrowserCommand {
     /// Drains newly observed Console/Network diagnostics for `tab_id`.
     DrainDiagnostics {
         tab_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     /// Updates the zero-DOM-pollution Rune GPU target highlight overlay.
     SetTargetHighlight {
@@ -283,6 +285,9 @@ pub enum BrowserEvent {
     DiagnosticsUpdated {
         tab_id: String,
         delta: DiagnosticsDelta,
+        /// Present on an explicit drain response and absent on live updates.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     TargetHighlightChanged {
         tab_id: String,

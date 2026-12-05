@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2::rc::Retained;
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 use pigcode_computer_use::backend::{BoxFuture, RawCaptureFrame};
 use pigcode_computer_use::{
     AppIdentity, AxNode, BackendError, ComputerAction, DesktopLeaseManager, DisplayInfo,
@@ -124,6 +125,7 @@ const K_AX_ERROR_SUCCESS: i32 = 0;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
@@ -252,6 +254,7 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     fn AXUIElementCreateApplication(pid: c_int) -> AXUIElementRef;
+    fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut c_int) -> i32;
     fn AXUIElementCopyElementAtPosition(
         application: AXUIElementRef,
         x: f32,
@@ -448,8 +451,84 @@ fn bundle_id_for_pid(pid: i32) -> String {
 }
 
 fn frontmost_pid() -> Option<i32> {
+    // NSWorkspace's cached state can lag when queried by the headless Host.
+    // SAFETY: the returned AX elements are retained and released by CfOwned.
+    if unsafe { AXIsProcessTrusted() }
+        && let Some(system) = CfOwned::new(unsafe { AXUIElementCreateSystemWide() })
+        && let Some(app) = ax_copy_attr(system.as_ptr(), "AXFocusedApplication")
+    {
+        let mut pid = 0;
+        if unsafe { AXUIElementGetPid(app.as_ptr(), &mut pid) } == K_AX_ERROR_SUCCESS {
+            return Some(pid);
+        }
+    }
     let ws = NSWorkspace::sharedWorkspace();
     ws.frontmostApplication().map(|app| app.processIdentifier())
+}
+
+fn validate_app_query(app: &str) -> Result<&str, BackendError> {
+    let app = app.trim();
+    if let Some(reason) = PolicyEngine::hard_block_app_query(app) {
+        return Err(BackendError::PermissionDenied(reason));
+    }
+    if app
+        .chars()
+        .any(|c| matches!(c, '\0' | '\n' | '\r' | ';' | '`' | '$'))
+    {
+        return Err(BackendError::Execution(format!(
+            "invalid macOS app identifier `{app}`"
+        )));
+    }
+    Ok(app)
+}
+
+fn open_app(app: &str) -> Result<String, BackendError> {
+    let app = validate_app_query(app)?;
+    let is_bundle_id = app.contains('.') && !app.contains(' ');
+    let status = std::process::Command::new("/usr/bin/open")
+        .args([if is_bundle_id { "-b" } else { "-a" }, app])
+        .status()
+        .map_err(|e| BackendError::Execution(format!("macOS open failed: {e}")))?;
+    if !status.success() {
+        return Err(BackendError::NotFound(format!(
+            "未找到或无法打开 macOS 应用 `{app}`"
+        )));
+    }
+    Ok(format!("opened `{app}`"))
+}
+
+fn running_app(query: &str) -> Option<Retained<NSRunningApplication>> {
+    NSWorkspace::sharedWorkspace()
+        .runningApplications()
+        .iter()
+        .find(|app| {
+            app.bundleIdentifier()
+                .is_some_and(|id| id.to_string().eq_ignore_ascii_case(query))
+                || app
+                    .localizedName()
+                    .is_some_and(|name| name.to_string().eq_ignore_ascii_case(query))
+        })
+}
+
+fn raise_accessible_app(pid: i32) {
+    // AppKit activation may be deferred by macOS. AX can raise an existing window
+    // when the user has already granted Accessibility permission.
+    // SAFETY: all attributes and the AX application are retained for these calls.
+    if unsafe { AXIsProcessTrusted() }
+        && let Some(app) = CfOwned::new(unsafe { AXUIElementCreateApplication(pid) })
+    {
+        if let Some(frontmost) = cf_str("AXFrontmost") {
+            unsafe {
+                AXUIElementSetAttributeValue(app.as_ptr(), frontmost.as_ptr(), kCFBooleanTrue)
+            };
+        }
+        if let Some(window) = ax_copy_attr(app.as_ptr(), "AXFocusedWindow")
+            .or_else(|| ax_copy_attr(app.as_ptr(), "AXMainWindow"))
+            && let Some(raise) = cf_str("AXRaise")
+        {
+            unsafe { AXUIElementPerformAction(window.as_ptr(), raise.as_ptr()) };
+        }
+    }
 }
 
 /// Concrete macOS [`PlatformBackend`].
@@ -465,6 +544,37 @@ impl MacOsNativeBackend {
             excluded,
             ax_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn focus_app(query: &str) -> Result<String, BackendError> {
+        let query = validate_app_query(query)?;
+        let target = running_app(query)
+            .ok_or_else(|| BackendError::NotFound(format!("macOS 应用 `{query}` 尚未运行")))?;
+
+        let pid = target.processIdentifier();
+        let identity = AppIdentity::MacOs {
+            bundle_id: target
+                .bundleIdentifier()
+                .map_or_else(String::new, |id| id.to_string()),
+            team_id: None,
+            code_signed: false,
+        };
+        if let Some(reason) = PolicyEngine::hard_block_reason(&identity) {
+            return Err(BackendError::PermissionDenied(reason));
+        }
+
+        target.unhide();
+        target.activateWithOptions(NSApplicationActivationOptions::empty());
+        raise_accessible_app(pid);
+        for _ in 0..30 {
+            if frontmost_pid() == Some(pid) {
+                return Ok(format!("focused `{query}`"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(BackendError::Execution(format!(
+            "macOS 未将应用 `{query}` 切换到前台"
+        )))
     }
 
     fn list_displays_sync(&self) -> Result<Vec<DisplayInfo>, BackendError> {
@@ -999,34 +1109,8 @@ impl MacOsNativeBackend {
                 post_key_event(keycode, flags, false, magic)?;
                 Ok(format!("held `{combo}` for {duration_ms}ms"))
             }
-            ComputerAction::OpenApp { app } | ComputerAction::FocusApp { app } => {
-                let trimmed = app.trim();
-                if trimmed.is_empty()
-                    || trimmed
-                        .chars()
-                        .any(|c| matches!(c, '\0' | '\n' | '\r' | ';' | '`' | '$'))
-                {
-                    return Err(BackendError::Execution(format!(
-                        "invalid macOS app identifier `{app}`"
-                    )));
-                }
-                let is_bundle_id = trimmed.contains('.') && !trimmed.contains(' ');
-                let mut cmd = std::process::Command::new("/usr/bin/open");
-                if is_bundle_id {
-                    cmd.arg("-b").arg(trimmed);
-                } else {
-                    cmd.arg("-a").arg(trimmed);
-                }
-                let status = cmd
-                    .status()
-                    .map_err(|e| BackendError::Execution(format!("macOS open failed: {e}")))?;
-                if !status.success() {
-                    return Err(BackendError::NotFound(format!(
-                        "未找到或无法激活 macOS 应用 `{trimmed}`"
-                    )));
-                }
-                Ok(format!("activated `{trimmed}`"))
-            }
+            ComputerAction::OpenApp { app } => open_app(app),
+            ComputerAction::FocusApp { app } => Self::focus_app(app),
             ComputerAction::Wait { duration_ms } => {
                 std::thread::sleep(Duration::from_millis((*duration_ms).min(30_000)));
                 Ok(format!("waited {duration_ms}ms"))

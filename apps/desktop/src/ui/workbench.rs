@@ -1420,7 +1420,12 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .cursor(t.interactive_cursor())
         .hover(t.hover)
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
-        .on_press(|s: &mut DesktopState| s.workbench.browser_pane.go_back())
+        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            if s.workbench.browser_url_edit.focused {
+                tx.blur();
+            }
+            s.workbench.browser_pane.go_back();
+        })
         .child(icon(&icons::CHEVRON_LEFT, 12.5).color(if bp.can_go_back {
             t.text_primary
         } else {
@@ -1438,7 +1443,12 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .cursor(t.interactive_cursor())
         .hover(t.hover)
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
-        .on_press(|s: &mut DesktopState| s.workbench.browser_pane.go_forward())
+        .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+            if s.workbench.browser_url_edit.focused {
+                tx.blur();
+            }
+            s.workbench.browser_pane.go_forward();
+        })
         .child(
             icon(&icons::CHEVRON_RIGHT, 12.5).color(if bp.can_go_forward {
                 t.text_primary
@@ -1467,7 +1477,10 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .cursor(t.interactive_cursor())
                 .hover(t.hover)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                .on_press(|s: &mut DesktopState| {
+                .on_press_tx(|s: &mut DesktopState, tx: &mut Tx| {
+                    if s.workbench.browser_url_edit.focused {
+                        tx.blur();
+                    }
                     let target = normalize_browser_url(s.workbench.browser_url_edit.text.trim());
                     if s.workbench.browser_pane.connected && s.workbench.browser_pane.url == target
                     {
@@ -1500,10 +1513,11 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                             .placeholder("输入网址（如 baidu.com 或 localhost:3000）按回车打开")
                             .width(None)
                             .on_edit(|s: &mut DesktopState| &mut s.workbench.browser_url_edit)
-                            .on_submit(|s: &mut DesktopState, _tx: &mut Tx| {
+                            .on_submit(|s: &mut DesktopState, tx: &mut Tx| {
                                 let target =
                                     normalize_browser_url(s.workbench.browser_url_edit.text.trim());
                                 s.workbench.browser_url_edit.replace_text(&target);
+                                tx.blur();
                                 s.workbench.browser_pane.navigate(&target);
                                 s.probe_local_preview_url();
                             })

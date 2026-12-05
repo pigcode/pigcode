@@ -14,6 +14,7 @@ use pigcode_computer_use::{
     TargetContext, WindowInfo,
 };
 use x11rb::connection::Connection;
+use x11rb::errors::ReplyError;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, ImageFormat, Window};
 use x11rb::protocol::xtest::ConnectionExt as _;
 
@@ -158,7 +159,7 @@ impl LinuxNativeBackend {
 
         let mut out = Vec::new();
         for wid in client_wids {
-            let Ok(geom) = conn.get_geometry(wid).and_then(|c| c.reply()) else {
+            let Some(geom) = conn.get_geometry(wid).ok().and_then(|c| c.reply().ok()) else {
                 continue;
             };
             let coords = conn
@@ -251,6 +252,7 @@ impl LinuxNativeBackend {
 
         let geom = conn
             .get_geometry(target_win)
+            .map_err(ReplyError::from)
             .and_then(|c| c.reply())
             .map_err(|e| BackendError::Execution(format!("X11 GetGeometry failed: {e}")))?;
         let w = u32::from(geom.width);
@@ -265,6 +267,7 @@ impl LinuxNativeBackend {
                 geom.height,
                 u32::MAX,
             )
+            .map_err(ReplyError::from)
             .and_then(|c| c.reply())
             .map_err(|e| BackendError::Execution(format!("X11 GetImage failed: {e}")))?;
 
@@ -594,6 +597,7 @@ impl PlatformBackend for LinuxNativeBackend {
             let root = conn.setup().roots[screen_num].root;
             let ptr = conn
                 .query_pointer(root)
+                .map_err(ReplyError::from)
                 .and_then(|c| c.reply())
                 .map_err(|e| BackendError::Execution(e.to_string()))?;
             Ok([i32::from(ptr.root_x), i32::from(ptr.root_y)])
@@ -615,6 +619,7 @@ fn intern_atom(
     name: &[u8],
 ) -> Result<u32, BackendError> {
     conn.intern_atom(false, name)
+        .map_err(ReplyError::from)
         .and_then(|c| c.reply())
         .map(|r| r.atom)
         .map_err(|e| BackendError::Execution(format!("X11 InternAtom failed: {e}")))

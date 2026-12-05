@@ -1011,7 +1011,11 @@ impl BrowserPaneState {
                 BrowserEvent::ControlStateChanged { state, .. } => {
                     self.control_state = state;
                 }
-                BrowserEvent::DiagnosticsUpdated { delta, .. } => {
+                BrowserEvent::DiagnosticsUpdated {
+                    delta,
+                    request_id: None,
+                    ..
+                } => {
                     for e in delta.console_errors {
                         if self.console_errors.len() >= MAX_UI_DIAGNOSTICS {
                             self.console_errors.pop_front();
@@ -1035,6 +1039,7 @@ impl BrowserPaneState {
                     self.status_message = message;
                 }
                 BrowserEvent::TabList { .. }
+                | BrowserEvent::DiagnosticsUpdated { .. }
                 | BrowserEvent::CdpResult { .. }
                 | BrowserEvent::CdpEvent { .. } => {}
             }

@@ -18,12 +18,13 @@ use std::ptr;
 use std::time::Duration;
 
 use pigcode_computer_use::backend::{BoxFuture, RawCaptureFrame};
+use pigcode_computer_use::geometry::{VirtualDesktopBounds, global_to_windows_sendinput_abs};
 use pigcode_computer_use::{
     AppIdentity, AxNode, BackendError, ComputerAction, DisplayInfo, ExecutionTier, MouseButton,
     PermissionState, PermissionStatus, PlatformBackend, PolicyEngine, RectI32, ScrollDirection,
-    TargetContext, WindowInfo, normalize_win32_virtual_desktop,
+    TargetContext, WindowInfo,
 };
-use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -39,6 +40,7 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -55,9 +57,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    PrintWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_RESTORE, SetForegroundWindow, ShowWindow,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+    SetForegroundWindow, ShowWindow,
 };
+use windows_sys::core::BOOL;
 
 use crate::{ExcludedWindowRegistry, compute_sensitive_rects};
 
@@ -87,7 +90,8 @@ impl WindowsNativeBackend {
             let out = unsafe { &mut *(lparam as *mut Vec<DisplayInfo>) };
             let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
             info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-            if unsafe { GetMonitorInfoW(hmon, (&mut info.monitorInfo as *mut _).cast()) } == 0 {
+            // The API writes the full MONITORINFOEXW when cbSize requests it.
+            if unsafe { GetMonitorInfoW(hmon, (&raw mut info).cast()) } == 0 {
                 return 1;
             }
             let r = info.monitorInfo.rcMonitor;
@@ -96,7 +100,7 @@ impl WindowsNativeBackend {
             let mut dpi_x: u32 = 96;
             let mut dpi_y: u32 = 96;
             let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
-            let scale = (f64::from(dpi_x.max(96)) / 96.0).max(1.0);
+            let scale = f64::from(dpi_x.max(96)) / 96.0;
             let lw = (f64::from(pw) / scale).round().max(1.0) as u32;
             let lh = (f64::from(ph) / scale).round().max(1.0) as u32;
             let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
@@ -837,8 +841,16 @@ fn send_mouse_abs(
             GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
         )
     };
-    let [nx, ny] =
-        normalize_win32_virtual_desktop(x, y, RectI32::new(vx, vy, vw as u32, vh as u32));
+    let (nx, ny) = global_to_windows_sendinput_abs(
+        x,
+        y,
+        VirtualDesktopBounds {
+            x: vx,
+            y: vy,
+            width: vw as u32,
+            height: vh as u32,
+        },
+    );
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {

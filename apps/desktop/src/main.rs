@@ -16304,6 +16304,28 @@ new file mode 100644
     }
 
     #[test]
+    fn browser_address_applies_pending_navigation_when_edit_loses_focus() {
+        let mut state = DesktopState::default();
+        let address = &mut state.workbench.browser_url_edit;
+        address.replace_text("http://localhost:3000/second");
+        address.focused = true;
+        state.workbench.browser_pane.url_sync_pending = Some("http://localhost:3000/".into());
+
+        state.poll_runtime();
+        assert_eq!(
+            state.workbench.browser_url_edit.text,
+            "http://localhost:3000/second"
+        );
+        state.workbench.browser_url_edit.focused = false;
+        assert!(state.poll_runtime());
+        assert_eq!(
+            state.workbench.browser_url_edit.text,
+            "http://localhost:3000/"
+        );
+        assert!(state.workbench.browser_pane.url_sync_pending.is_none());
+    }
+
+    #[test]
     fn computer_use_and_browser_settings_slash_commands_mcp_toggles_and_palette() {
         let mut rt = Runtime::new(
             DesktopState::default(),

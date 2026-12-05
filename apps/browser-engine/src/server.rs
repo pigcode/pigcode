@@ -21,7 +21,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, broadcast};
 use tokio::time::timeout;
-use tracing::{debug, info, warn};
+#[cfg(unix)]
+use tracing::warn;
+use tracing::{debug, info};
 
 use crate::cdp::{CdpEvent, DiagnosticsBuffer};
 use crate::cef_runtime::CefOsrConfig;
@@ -660,18 +662,18 @@ async fn handle_command(state: &Arc<ServerState>, cmd: BrowserCommand) {
         BrowserCommand::ListTabs => {
             publish_tab_list(state).await;
         }
-        BrowserCommand::DrainDiagnostics { tab_id } => {
+        BrowserCommand::DrainDiagnostics { tab_id, request_id } => {
             let delta = {
                 let mut tabs = state.tabs.lock().await;
                 tabs.get_mut(&tab_id)
                     .map(|t| t.diagnostics.drain_delta())
                     .unwrap_or_default()
             };
-            drop(
-                state
-                    .events_tx
-                    .send(BrowserEvent::DiagnosticsUpdated { tab_id, delta }),
-            );
+            drop(state.events_tx.send(BrowserEvent::DiagnosticsUpdated {
+                tab_id,
+                delta,
+                request_id,
+            }));
         }
         BrowserCommand::SetTargetHighlight {
             tab_id,
@@ -731,6 +733,7 @@ async fn navigate_tab(state: &Arc<ServerState>, tab_id: &str, url: &str, push_hi
         tab.status_line = fetched.status_line;
         tab.controls = fetched.controls;
 
+        let previous_diagnostics = tab.diagnostics.sequence();
         if let Some(err_msg) = fetched.network_error {
             if let Some(code) = fetched.status_code {
                 tab.diagnostics.ingest_cdp_event(&CdpEvent {
@@ -775,10 +778,11 @@ async fn navigate_tab(state: &Arc<ServerState>, tab_id: &str, url: &str, push_hi
             is_loading: false,
         };
         let frame_evt = render_and_publish_frame(tab, &state.frame_dir);
-        let delta = tab.diagnostics.drain_delta();
+        let delta = tab.diagnostics.delta_since(previous_diagnostics);
         let diag_evt = (!delta.is_empty()).then(|| BrowserEvent::DiagnosticsUpdated {
             tab_id: tab_id.to_owned(),
             delta,
+            request_id: None,
         });
         (nav_evt, frame_evt, diag_evt)
     };
@@ -1492,10 +1496,15 @@ mod tests {
                     break;
                 };
                 let mut req_buf = [0u8; 512];
-                drop(s.read(&mut req_buf).await);
+                let len = s.read(&mut req_buf).await.unwrap_or_default();
+                let status = if req_buf[..len].starts_with(b"GET /missing ") {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
                 let body = "<html><head><title>Pigcode Demo</title></head><body><button>Deploy</button><input type=\"password\" /></body></html>";
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 drop(s.write_all(resp.as_bytes()).await);
@@ -1584,6 +1593,58 @@ mod tests {
             .expect("png base64");
         let decoded = BASE64_STANDARD.decode(png_b64).expect("decode png");
         assert_eq!(&decoded[..8], b"\x89PNG\r\n\x1a\n");
+
+        client
+            .send_command(BrowserCommand::Navigate {
+                tab_id: "tab_live".to_owned(),
+                url: format!("http://{http_addr}/missing"),
+            })
+            .await
+            .expect("navigate to fixture 404");
+        let live_failure = timeout(Duration::from_secs(3), async {
+            loop {
+                if let BrowserEvent::DiagnosticsUpdated {
+                    delta,
+                    request_id: None,
+                    ..
+                } = events.recv().await.expect("receive live diagnostics")
+                {
+                    break delta;
+                }
+            }
+        })
+        .await
+        .expect("live diagnostics event");
+        assert_eq!(live_failure.network_failures[0].status, Some(404));
+
+        for (id, empty) in [("first", false), ("second", true)] {
+            client
+                .send_command(BrowserCommand::DrainDiagnostics {
+                    tab_id: "tab_live".to_owned(),
+                    request_id: Some(id.to_owned()),
+                })
+                .await
+                .expect("request diagnostic drain");
+            let result = timeout(Duration::from_secs(3), async {
+                loop {
+                    if let BrowserEvent::DiagnosticsUpdated {
+                        delta,
+                        request_id: Some(reply),
+                        ..
+                    } = events.recv().await.expect("receive diagnostic drain")
+                        && reply == id
+                    {
+                        break delta;
+                    }
+                }
+            })
+            .await
+            .expect("matching diagnostic response");
+            assert_eq!(result.is_empty(), empty);
+            if !empty {
+                assert_eq!(result, live_failure);
+            }
+        }
 
         http_task.abort();
         server.shutdown().await;

@@ -210,7 +210,19 @@ impl DiagnosticsBuffer {
 
     /// Returns only diagnostics recorded since the last `drain_delta()` call.
     pub fn drain_delta(&mut self) -> DiagnosticsDelta {
-        let cutoff = self.last_drained_seq;
+        let delta = self.delta_since(self.last_drained_seq);
+        self.last_drained_seq = self.sequence();
+        delta
+    }
+
+    #[must_use]
+    pub fn sequence(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
+    /// Reads new entries for a live consumer without advancing the drain cursor.
+    #[must_use]
+    pub fn delta_since(&self, cutoff: u64) -> DiagnosticsDelta {
         let console_errors: Vec<_> = self
             .console
             .iter()
@@ -223,7 +235,6 @@ impl DiagnosticsBuffer {
             .filter(|e| e.seq > cutoff)
             .cloned()
             .collect();
-        self.last_drained_seq = self.next_seq.saturating_sub(1);
         DiagnosticsDelta {
             console_errors,
             network_failures,
@@ -240,39 +251,48 @@ impl DiagnosticsBuffer {
         self.network.iter().cloned().collect()
     }
 
-    fn push_console(
+    pub fn push_console(
         &mut self,
         level: &str,
         message: String,
         url: Option<String>,
         line: Option<u32>,
-    ) {
+    ) -> ConsoleDiagnostic {
         let seq = self.next_seq;
         self.next_seq += 1;
         if self.console.len() >= self.max_entries {
             self.console.pop_front();
         }
-        self.console.push_back(ConsoleDiagnostic {
+        let diagnostic = ConsoleDiagnostic {
             seq,
             level: level.to_owned(),
             message,
             url,
             line,
-        });
+        };
+        self.console.push_back(diagnostic.clone());
+        diagnostic
     }
 
-    fn push_network(&mut self, url: String, status: Option<u16>, reason: String) {
+    pub fn push_network(
+        &mut self,
+        url: String,
+        status: Option<u16>,
+        reason: String,
+    ) -> NetworkFailureDiagnostic {
         let seq = self.next_seq;
         self.next_seq += 1;
         if self.network.len() >= self.max_entries {
             self.network.pop_front();
         }
-        self.network.push_back(NetworkFailureDiagnostic {
+        let diagnostic = NetworkFailureDiagnostic {
             seq,
             url,
             status,
             reason,
-        });
+        };
+        self.network.push_back(diagnostic.clone());
+        diagnostic
     }
 }
 

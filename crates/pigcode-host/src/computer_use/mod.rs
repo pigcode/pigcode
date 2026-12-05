@@ -11,7 +11,7 @@
 //! - Outbound MCP responses enforce the `4 MiB` cap (`MAX_MCP_RESPONSE_BODY_BYTES`), and captured
 //!   screenshots can be persisted to thread-scoped `AttachmentId`s via `StorageHandle`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -212,7 +212,6 @@ struct BrowserSidecarManager {
     client: Mutex<Option<SidecarClient>>,
     embedded_server: Mutex<Option<BrowserEngineServerHandle>>,
     owned_cef_child: Mutex<Option<std::process::Child>>,
-    known_tabs: Mutex<HashSet<String>>,
     runners: Mutex<HashMap<String, Arc<BrowserRunner>>>,
     site_policy: Arc<Mutex<SitePolicy>>,
     approval_gate: Arc<HostApprovalGate>,
@@ -230,7 +229,6 @@ impl BrowserSidecarManager {
             client: Mutex::new(None),
             embedded_server: Mutex::new(None),
             owned_cef_child: Mutex::new(None),
-            known_tabs: Mutex::new(HashSet::new()),
             runners: Mutex::new(HashMap::new()),
             site_policy,
             approval_gate,
@@ -238,17 +236,14 @@ impl BrowserSidecarManager {
     }
 
     async fn ensure_client(&self) -> Result<SidecarClient, String> {
-        {
-            let guard = self.client.lock().await;
-            if let Some(c) = guard.as_ref() {
-                return Ok(c.clone());
-            }
+        let mut connected = self.client.lock().await;
+        if let Some(client) = connected.as_ref() {
+            return Ok(client.clone());
         }
 
         // 1. Prefer attaching to an already-running Desktop Sidecar on the profile socket.
         if let Ok(client) = SidecarClient::connect(self.socket_path.clone()).await {
-            let mut guard = self.client.lock().await;
-            *guard = Some(client.clone());
+            *connected = Some(client.clone());
             return Ok(client);
         }
 
@@ -267,8 +262,7 @@ impl BrowserSidecarManager {
 
             for _ in 0..160 {
                 if let Ok(client) = SidecarClient::connect(self.socket_path.clone()).await {
-                    let mut guard = self.client.lock().await;
-                    *guard = Some(client.clone());
+                    *connected = Some(client.clone());
                     return Ok(client);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -289,44 +283,59 @@ impl BrowserSidecarManager {
         let client = SidecarClient::connect(self.socket_path.clone())
             .await
             .map_err(|e| format!("failed to connect to browser sidecar: {e}"))?;
-        let mut guard = self.client.lock().await;
-        *guard = Some(client.clone());
+        *connected = Some(client.clone());
         Ok(client)
     }
 
     async fn ensure_tab(
         &self,
         tab_id: &str,
-        initial_url: &str,
         profile: BrowserProfileKind,
     ) -> Result<(SidecarClient, Arc<BrowserRunner>), String> {
         let client = self.ensure_client().await?;
-        let needs_create = {
-            let mut tabs = self.known_tabs.lock().await;
-            tabs.insert(tab_id.to_owned())
-        };
-        if needs_create {
-            client
-                .send_command(BrowserCommand::CreateTab {
-                    tab_id: tab_id.to_owned(),
-                    url: initial_url.to_owned(),
-                    profile,
-                    width: 1280,
-                    height: 800,
-                    scale_factor: 2.0,
-                    visible: true,
-                    preserve_if_exists: true,
-                    remote_proxy: None,
-                })
-                .await?;
-            // Yield briefly so the Sidecar completes initial tab insertion before first CDP call.
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-
         let mut runners = self.runners.lock().await;
         if let Some(existing) = runners.get(tab_id) {
             return Ok((client, Arc::clone(existing)));
         }
+        let mut events = client.subscribe_events();
+        client
+            .send_command(BrowserCommand::CreateTab {
+                tab_id: tab_id.to_owned(),
+                // BrowserRunner authorizes page navigation after the tab exists.
+                url: "about:blank".to_owned(),
+                profile,
+                width: 1280,
+                height: 800,
+                scale_factor: 2.0,
+                visible: true,
+                preserve_if_exists: true,
+                remote_proxy: None,
+            })
+            .await?;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(BrowserEvent::NavigationStateChanged { tab_id: ready, .. })
+                        if ready == tab_id =>
+                    {
+                        return Ok(());
+                    }
+                    Ok(BrowserEvent::Error {
+                        tab_id: Some(failed),
+                        message,
+                    }) if failed == tab_id => return Err(message),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(err) => {
+                        return Err(format!(
+                            "browser sidecar disconnected during tab creation: {err}"
+                        ));
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| format!("browser sidecar did not confirm creation of tab {tab_id}"))??;
+
         let cdp = client.cdp_session(tab_id);
         let policy = self.site_policy.lock().await.clone();
         let hl_client = client.clone();
@@ -358,13 +367,22 @@ impl BrowserSidecarManager {
 
     async fn shutdown(&self) {
         self.runners.lock().await.clear();
-        self.known_tabs.lock().await.clear();
-        if let Some(client) = self.client.lock().await.take() {
-            drop(client.send_command(BrowserCommand::Shutdown).await);
-        }
+        let client = self.client.lock().await.take();
         if let Some(mut child) = self.owned_cef_child.lock().await.take() {
-            drop(child.kill());
-            drop(child.wait());
+            if let Some(client) = client {
+                drop(client.send_command(BrowserCommand::Shutdown).await);
+            }
+            // Give CEF time to flush persistent request contexts before terminating it.
+            for _ in 0..80 {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            if matches!(child.try_wait(), Ok(None)) {
+                drop(child.kill());
+                drop(child.wait());
+            }
         }
         let srv = self.embedded_server.lock().await.take();
         if let Some(handle) = srv {
@@ -994,6 +1012,15 @@ impl BrowserUseMcpSubroute {
                     .and_then(Value::as_str)
                     .unwrap_or("about:blank")
                     .to_owned();
+                if let SiteAccessDecision::Deny { reason } = self
+                    .site_policy
+                    .lock()
+                    .await
+                    .evaluate_url(&url)
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err(reason);
+                }
                 let profile = match args.get("profile").and_then(Value::as_str) {
                     Some("shared") => BrowserProfileKind::UserShared,
                     Some("thread") => BrowserProfileKind::IsolatedThread {
@@ -1008,13 +1035,28 @@ impl BrowserUseMcpSubroute {
                     },
                     _ => BrowserProfileKind::IsolatedMemory,
                 };
-                let (client, _runner) = self.sidecar.ensure_tab(&tab_id, &url, profile).await?;
-                client
-                    .send_command(BrowserCommand::Navigate {
-                        tab_id: tab_id.clone(),
-                        url: url.clone(),
-                    })
-                    .await?;
+                let (_, runner) = self.sidecar.ensure_tab(&tab_id, profile).await?;
+                if args.get("url").and_then(Value::as_str).is_some() {
+                    let report = runner
+                        .run_batch(BrowserBatchRequest {
+                            thread_id: args
+                                .get("threadId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("th_browser")
+                                .to_owned(),
+                            run_id: args
+                                .get("runId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("run_browser")
+                                .to_owned(),
+                            tab_id: tab_id.clone(),
+                            actions: vec![BrowserAction::Navigate { url: url.clone() }],
+                        })
+                        .await;
+                    if let Some(failed) = report.steps.into_iter().find(|step| !step.ok) {
+                        return Err(failed.summary);
+                    }
+                }
                 Ok(McpToolOutput::ok(
                     serde_json::to_string_pretty(&json!({
                         "tabId": tab_id,
@@ -1170,13 +1212,14 @@ impl BrowserUseMcpSubroute {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "missing required `tabId`".to_owned())?;
                 let client = self.sidecar.ensure_client().await?;
+                let mut runners = self.sidecar.runners.lock().await;
                 client
                     .send_command(BrowserCommand::CloseTab {
                         tab_id: tab_id.to_owned(),
                     })
                     .await?;
-                self.sidecar.known_tabs.lock().await.remove(tab_id);
-                self.sidecar.runners.lock().await.remove(tab_id);
+                runners.remove(tab_id);
+                client.detach_cdp_session(tab_id);
                 Ok(McpToolOutput::ok(
                     serde_json::to_string_pretty(&json!({ "closed": tab_id }))
                         .map_err(|e| e.to_string())?,
@@ -1189,25 +1232,32 @@ impl BrowserUseMcpSubroute {
                     .unwrap_or("workbench-browser");
                 let client = self.sidecar.ensure_client().await?;
                 let mut rx = client.subscribe_events();
+                let request_id = uuid::Uuid::new_v4().to_string();
                 client
                     .send_command(BrowserCommand::DrainDiagnostics {
                         tab_id: tab_id.to_owned(),
+                        request_id: Some(request_id.clone()),
                     })
                     .await?;
                 let delta = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                    while let Ok(evt) = rx.recv().await {
-                        if let BrowserEvent::DiagnosticsUpdated { tab_id: tid, delta } = evt
-                            && tid == tab_id
-                        {
-                            return Some(delta);
+                    loop {
+                        match rx.recv().await {
+                            Ok(BrowserEvent::DiagnosticsUpdated {
+                                tab_id: tid,
+                                delta,
+                                request_id: Some(reply),
+                            }) if tid == tab_id && reply == request_id => return Ok(delta),
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(err) => {
+                                return Err(format!(
+                                    "browser sidecar disconnected while reading diagnostics: {err}"
+                                ));
+                            }
                         }
                     }
-                    None
                 })
                 .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+                .map_err(|_| "浏览器引擎未响应诊断请求".to_owned())??;
                 Ok(McpToolOutput::ok(
                     serde_json::to_string_pretty(&json!({
                         "tabId": tab_id,
@@ -1250,16 +1300,9 @@ impl BrowserUseMcpSubroute {
         run_id: &str,
         actions: Vec<BrowserAction>,
     ) -> Result<McpToolOutput, String> {
-        let initial_url = actions
-            .iter()
-            .find_map(|a| match a {
-                BrowserAction::Navigate { url } => Some(url.as_str()),
-                _ => None,
-            })
-            .unwrap_or("about:blank");
         let (client, runner) = self
             .sidecar
-            .ensure_tab(tab_id, initial_url, BrowserProfileKind::IsolatedMemory)
+            .ensure_tab(tab_id, BrowserProfileKind::IsolatedMemory)
             .await?;
 
         drop(
@@ -1474,6 +1517,8 @@ fn browser_use_tool_descriptors() -> Vec<McpToolDescriptor> {
                 "properties": {
                     "tabId": { "type": "string" },
                     "url": { "type": "string" },
+                    "threadId": { "type": "string" },
+                    "runId": { "type": "string" },
                     "profile": { "type": "string", "enum": ["isolated", "thread", "shared"] }
                 }
             }),

@@ -154,6 +154,9 @@ pub enum SiteAccessDecision {
 impl SitePolicy {
     /// Evaluates whether the Agent may navigate to `raw_url`.
     pub fn evaluate_url(&self, raw_url: &str) -> Result<SiteAccessDecision, ProfilePolicyError> {
+        if raw_url == "about:blank" {
+            return Ok(SiteAccessDecision::Allow);
+        }
         let parsed = Url::parse(raw_url)
             .map_err(|e| ProfilePolicyError::InvalidUrl(raw_url.to_owned(), e.to_string()))?;
 

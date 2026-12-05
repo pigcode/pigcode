@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use cef::{
     Browser, BrowserHost, BrowserSettings, CefString, ImplBrowser, ImplBrowserHost, ImplFrame,
     KeyEvent, KeyEventType, MouseButtonType, MouseEvent, PaintElementType, Range, Registration,
-    RequestContextSettings, Settings, WindowInfo, sys,
+    RequestContext, RequestContextSettings, Settings, WindowInfo, sys,
 };
 use clap::Parser;
 use pigcode_browser_engine::ipc::{decode_ipc_frame, encode_ipc_frame};
@@ -31,9 +31,9 @@ use pigcode_browser_engine::{
 };
 
 use crate::handlers::{
-    EventSink, PigcodeBrowserProcessHandler, PigcodeCdpObserver, PigcodeCefApp,
-    PigcodeContextMenuHandler, PigcodeDisplayHandler, PigcodeLifeSpanHandler, PigcodeLoadHandler,
-    PigcodeRenderHandler, PigcodeTabClient, TabShared,
+    EventSink, FIRST_DIAGNOSTIC_CDP_ID, PigcodeBrowserProcessHandler, PigcodeCdpObserver,
+    PigcodeCefApp, PigcodeContextMenuHandler, PigcodeDisplayHandler, PigcodeLifeSpanHandler,
+    PigcodeLoadHandler, PigcodeRenderHandler, PigcodeTabClient, RequestContextReady, TabShared,
 };
 
 const INVALID_CEF_RANGE: Range = Range {
@@ -78,6 +78,25 @@ struct ManagedTab {
     control_state: TabControlState,
     _cdp_registration: Option<Registration>,
 }
+
+struct TabRequest {
+    tab_id: String,
+    url: String,
+    profile: BrowserProfileKind,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    visible: bool,
+}
+
+struct PendingTab {
+    request: TabRequest,
+    context: RequestContext,
+    ready: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+const TAB_CONTEXT_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn main() {
     let cli = Cli::parse();
@@ -205,7 +224,7 @@ fn main() {
 
     // Main CEF OSR event & message pump loop.
     let mut tabs: HashMap<String, ManagedTab> = HashMap::new();
-    let diag_seq = Arc::new(AtomicU64::new(0));
+    let mut pending_tabs: HashMap<String, PendingTab> = HashMap::new();
     let mut last_pump = Instant::now();
     let mut pump_at: Option<Instant> = Some(Instant::now());
     let mut running = true;
@@ -229,18 +248,40 @@ fn main() {
                     handle_command(
                         other,
                         &mut tabs,
+                        &mut pending_tabs,
                         &root_cache_path,
                         &frame_dir,
-                        &diag_seq,
                         &sink,
                     );
                     pump_at = Some(Instant::now());
                 }
             }
         }
+        if !running {
+            break;
+        }
 
         let now = Instant::now();
-        let has_awake = tabs.values().any(|t| t.awake.load(Ordering::Acquire));
+        for (_, pending) in pending_tabs
+            .extract_if(|_, tab| tab.ready.load(Ordering::Acquire) || now >= tab.deadline)
+        {
+            if pending.ready.load(Ordering::Acquire) {
+                create_tab(
+                    pending.request,
+                    pending.context,
+                    &mut tabs,
+                    &frame_dir,
+                    &sink,
+                );
+            } else {
+                sink(BrowserEvent::Error {
+                    tab_id: Some(pending.request.tab_id),
+                    message: "CEF request context initialization timed out".to_owned(),
+                });
+            }
+        }
+        let has_awake =
+            !pending_tabs.is_empty() || tabs.values().any(|t| t.awake.load(Ordering::Acquire));
         let cadence = if has_awake {
             Duration::from_millis(4)
         } else {
@@ -257,6 +298,7 @@ fn main() {
         }
     }
 
+    pending_tabs.clear();
     for (_, tab) in tabs.drain() {
         tab.host.close_browser(1);
     }
@@ -272,12 +314,135 @@ fn main() {
     }
 }
 
+fn create_tab(
+    request: TabRequest,
+    mut context: RequestContext,
+    tabs: &mut HashMap<String, ManagedTab>,
+    frame_dir: &std::path::Path,
+    sink: &EventSink,
+) {
+    let TabRequest {
+        tab_id,
+        url,
+        profile,
+        width,
+        height,
+        scale_factor,
+        visible,
+    } = request;
+    let safe_id: String = tab_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let shared = Arc::new(Mutex::new(TabShared {
+        tab_id: tab_id.clone(),
+        width_pt: width.clamp(320, 1920) as f32,
+        height_pt: height.clamp(200, 1280) as f32,
+        scale: scale_factor.clamp(1.0, 3.0),
+        url: url.clone(),
+        title: url.clone(),
+        can_go_back: false,
+        can_go_forward: false,
+        is_loading: true,
+        popup_visible: false,
+        popup_rect: [0, 0, 0, 0],
+        shm_key: format!("cef_{safe_id}"),
+        popup_shm_key: format!("cef_{safe_id}_popup"),
+        frame_dir: frame_dir.to_path_buf(),
+    }));
+    let awake = Arc::new(AtomicBool::new(visible));
+    let render = PigcodeRenderHandler::new(
+        Arc::clone(&shared),
+        Arc::new(AtomicU64::new(0)),
+        Arc::clone(&awake),
+        Arc::clone(sink),
+    );
+    let diagnostics = Arc::new(Mutex::new(DiagnosticsBuffer::new(128)));
+    let display = PigcodeDisplayHandler::new(
+        Arc::clone(&shared),
+        Arc::clone(&diagnostics),
+        Arc::clone(sink),
+    );
+    let load = PigcodeLoadHandler::new(
+        Arc::clone(&shared),
+        Arc::clone(&diagnostics),
+        Arc::clone(sink),
+    );
+    let life_span = PigcodeLifeSpanHandler::new(Arc::clone(&shared));
+    let context_menu = PigcodeContextMenuHandler::new();
+    let mut client = PigcodeTabClient::new(render, display, load, life_span, context_menu);
+
+    let mut win_info = WindowInfo::default().set_as_windowless(Default::default());
+    win_info.shared_texture_enabled = 0; // Software OnPaint -> Pixels::update_rects (works on all GPUs)
+    win_info.external_begin_frame_enabled = 0;
+
+    let browser_settings = BrowserSettings {
+        windowless_frame_rate: 60,
+        background_color: 0xFFFF_FFFF,
+        ..Default::default()
+    };
+
+    let Some(browser) = cef::browser_host_create_browser_sync(
+        Some(&win_info),
+        Some(&mut client),
+        Some(&CefString::from(url.as_str())),
+        Some(&browser_settings),
+        None,
+        Some(&mut context),
+    ) else {
+        sink(BrowserEvent::Error {
+            tab_id: Some(tab_id),
+            message: "CEF browser_host_create_browser_sync failed".to_owned(),
+        });
+        return;
+    };
+
+    let Some(host) = browser.host() else {
+        sink(BrowserEvent::Error {
+            tab_id: Some(tab_id),
+            message: "CEF browser.host() returned None".to_owned(),
+        });
+        return;
+    };
+
+    host.was_resized();
+    host.was_hidden(i32::from(!visible));
+    let mut observer =
+        PigcodeCdpObserver::new(tab_id.clone(), Arc::clone(&diagnostics), Arc::clone(sink));
+    let cdp_reg = host.add_dev_tools_message_observer(Some(&mut observer));
+    // Enable live JS exception & HTTP 4xx/5xx diagnostics via zero-port CDP.
+    for (cid, method) in [
+        (FIRST_DIAGNOSTIC_CDP_ID, "Runtime.enable"),
+        (FIRST_DIAGNOSTIC_CDP_ID + 1, "Network.enable"),
+    ] {
+        host.execute_dev_tools_method(cid, Some(&CefString::from(method)), None);
+    }
+
+    tabs.insert(
+        tab_id,
+        ManagedTab {
+            browser,
+            host,
+            shared: Arc::clone(&shared),
+            diagnostics,
+            awake,
+            profile,
+            control_state: TabControlState::Idle,
+            _cdp_registration: cdp_reg,
+        },
+    );
+    shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .emit_nav(sink);
+}
+
 fn handle_command(
     cmd: BrowserCommand,
     tabs: &mut HashMap<String, ManagedTab>,
+    pending_tabs: &mut HashMap<String, PendingTab>,
     root_cache_path: &std::path::Path,
     frame_dir: &std::path::Path,
-    diag_seq: &Arc<AtomicU64>,
     sink: &EventSink,
 ) {
     match cmd {
@@ -292,6 +457,13 @@ fn handle_command(
             preserve_if_exists,
             remote_proxy: _,
         } => {
+            if preserve_if_exists && let Some(pending) = pending_tabs.get_mut(&tab_id) {
+                pending.request.width = width;
+                pending.request.height = height;
+                pending.request.scale_factor = scale_factor;
+                pending.request.visible = visible;
+                return;
+            }
             if preserve_if_exists && let Some(existing) = tabs.get(&tab_id) {
                 {
                     let mut s = existing.shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -313,6 +485,7 @@ fn handle_command(
                 });
                 return;
             }
+            pending_tabs.remove(&tab_id);
             if let Some(old) = tabs.remove(&tab_id) {
                 old.host.close_browser(1);
             }
@@ -326,134 +499,71 @@ fn handle_command(
                     return;
                 }
             };
-            let safe_id: String = tab_id
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect();
-            let shared = Arc::new(Mutex::new(TabShared {
+            let request = TabRequest {
                 tab_id: tab_id.clone(),
-                width_pt: width.clamp(320, 1920) as f32,
-                height_pt: height.clamp(200, 1280) as f32,
-                scale: scale_factor.clamp(1.0, 3.0),
-                url: url.clone(),
-                title: url.clone(),
-                can_go_back: false,
-                can_go_forward: false,
-                is_loading: true,
-                popup_visible: false,
-                popup_rect: [0, 0, 0, 0],
-                shm_key: format!("cef_{safe_id}"),
-                popup_shm_key: format!("cef_{safe_id}_popup"),
-                frame_dir: frame_dir.to_path_buf(),
-            }));
-            let awake = Arc::new(AtomicBool::new(visible));
-            let render = PigcodeRenderHandler::new(
-                Arc::clone(&shared),
-                Arc::new(AtomicU64::new(0)),
-                Arc::clone(&awake),
-                Arc::clone(sink),
-            );
-            let display = PigcodeDisplayHandler::new(
-                Arc::clone(&shared),
-                Arc::clone(diag_seq),
-                Arc::clone(sink),
-            );
-            let load = PigcodeLoadHandler::new(
-                Arc::clone(&shared),
-                Arc::clone(diag_seq),
-                Arc::clone(sink),
-            );
-            let life_span = PigcodeLifeSpanHandler::new(Arc::clone(&shared));
-            let context_menu = PigcodeContextMenuHandler::new();
-            let mut client = PigcodeTabClient::new(render, display, load, life_span, context_menu);
-
-            let mut win_info = WindowInfo::default().set_as_windowless(Default::default());
-            win_info.shared_texture_enabled = 0; // Software OnPaint -> Pixels::update_rects (works on all GPUs)
-            win_info.external_begin_frame_enabled = 0;
-
-            let browser_settings = BrowserSettings {
-                windowless_frame_rate: 60,
-                background_color: 0xFFFF_FFFF,
-                ..Default::default()
+                url,
+                profile,
+                width,
+                height,
+                scale_factor,
+                visible,
             };
-
-            // Dual CefRequestContext: Shared default vs isolated in-memory / per-thread child dir.
-            let mut req_ctx = match (&profile, cache_dir) {
+            let context = match (&request.profile, cache_dir) {
                 (BrowserProfileKind::UserShared, _) => cef::request_context_get_global_context(),
-                (_, None) => {
-                    let rc_settings = RequestContextSettings {
-                        cache_path: CefString::default(),
-                        persist_session_cookies: 0,
-                        ..Default::default()
-                    };
-                    cef::request_context_create_context(Some(&rc_settings), None)
-                }
+                (_, None) => cef::request_context_create_context(
+                    Some(&RequestContextSettings::default()),
+                    None,
+                ),
                 (_, Some(dir)) => {
-                    let _ = std::fs::create_dir_all(&dir);
-                    let rc_settings = RequestContextSettings {
+                    if let Err(err) = std::fs::create_dir_all(&dir) {
+                        sink(BrowserEvent::Error {
+                            tab_id: Some(tab_id),
+                            message: format!("CEF profile cache could not be created: {err}"),
+                        });
+                        return;
+                    }
+                    let settings = RequestContextSettings {
                         cache_path: CefString::from(dir.to_string_lossy().as_ref()),
                         persist_session_cookies: 1,
                         ..Default::default()
                     };
-                    cef::request_context_create_context(Some(&rc_settings), None)
+                    let ready = Arc::new(AtomicBool::new(false));
+                    let mut handler = RequestContextReady::new(Arc::clone(&ready));
+                    // Persistent contexts finish initialization on the CEF UI loop.
+                    // Keep the tab pending so other tabs can continue to run.
+                    if let Some(context) =
+                        cef::request_context_create_context(Some(&settings), Some(&mut handler))
+                    {
+                        pending_tabs.insert(
+                            tab_id,
+                            PendingTab {
+                                request,
+                                context,
+                                ready,
+                                deadline: Instant::now() + TAB_CONTEXT_TIMEOUT,
+                            },
+                        );
+                        return;
+                    }
+                    None
                 }
             };
-
-            let Some(browser) = cef::browser_host_create_browser_sync(
-                Some(&win_info),
-                Some(&mut client),
-                Some(&CefString::from(url.as_str())),
-                Some(&browser_settings),
-                None,
-                req_ctx.as_mut(),
-            ) else {
+            if let Some(context) = context {
+                create_tab(request, context, tabs, frame_dir, sink);
+            } else {
                 sink(BrowserEvent::Error {
                     tab_id: Some(tab_id),
-                    message: "CEF browser_host_create_browser_sync failed".to_owned(),
+                    message: "CEF request context could not be created".to_owned(),
                 });
-                return;
-            };
-
-            let Some(host) = browser.host() else {
-                sink(BrowserEvent::Error {
-                    tab_id: Some(tab_id),
-                    message: "CEF browser.host() returned None".to_owned(),
-                });
-                return;
-            };
-
-            host.was_resized();
-            host.was_hidden(i32::from(!visible));
-            let diagnostics = Arc::new(Mutex::new(DiagnosticsBuffer::new(128)));
-            let mut observer =
-                PigcodeCdpObserver::new(tab_id.clone(), Arc::clone(&diagnostics), Arc::clone(sink));
-            let cdp_reg = host.add_dev_tools_message_observer(Some(&mut observer));
-            // Enable live JS exception & HTTP 4xx/5xx diagnostics via zero-port CDP.
-            for (cid, method) in [(-1001, "Runtime.enable"), (-1002, "Network.enable")] {
-                if let Ok(raw) = serde_json::to_vec(&serde_json::json!({
-                    "id": cid,
-                    "method": method,
-                    "params": {},
-                })) {
-                    host.send_dev_tools_message(Some(raw.as_slice()));
-                }
             }
-
-            tabs.insert(
-                tab_id,
-                ManagedTab {
-                    browser,
-                    host,
-                    shared,
-                    diagnostics,
-                    awake,
-                    profile,
-                    control_state: TabControlState::Idle,
-                    _cdp_registration: cdp_reg,
-                },
-            );
         }
         BrowserCommand::CloseTab { tab_id } => {
+            if pending_tabs.remove(&tab_id).is_some() {
+                sink(BrowserEvent::Error {
+                    tab_id: Some(tab_id.clone()),
+                    message: "CEF tab creation cancelled".to_owned(),
+                });
+            }
             if let Some(tab) = tabs.remove(&tab_id) {
                 tab.host.close_browser(1);
             }
@@ -473,6 +583,10 @@ fn handle_command(
                 }
                 tab.host.notify_screen_info_changed();
                 tab.host.was_resized();
+            } else if let Some(pending) = pending_tabs.get_mut(&tab_id) {
+                pending.request.width = width;
+                pending.request.height = height;
+                pending.request.scale_factor = scale_factor;
             }
         }
         BrowserCommand::SetVisibility { tab_id, visible } => {
@@ -482,6 +596,8 @@ fn handle_command(
                 if visible {
                     tab.host.invalidate(PaintElementType::default());
                 }
+            } else if let Some(pending) = pending_tabs.get_mut(&tab_id) {
+                pending.request.visible = visible;
             }
         }
         BrowserCommand::Navigate { tab_id, url } => {
@@ -489,6 +605,8 @@ fn handle_command(
                 && let Some(frame) = tab.browser.main_frame()
             {
                 frame.load_url(Some(&CefString::from(url.as_str())));
+            } else if let Some(pending) = pending_tabs.get_mut(&tab_id) {
+                pending.request.url = url;
             }
         }
         BrowserCommand::GoBack { tab_id } => {
@@ -559,7 +677,7 @@ fn handle_command(
                 .collect();
             sink(BrowserEvent::TabList { tabs: list });
         }
-        BrowserCommand::DrainDiagnostics { tab_id } => {
+        BrowserCommand::DrainDiagnostics { tab_id, request_id } => {
             let delta = tabs
                 .get(&tab_id)
                 .map(|t| {
@@ -567,7 +685,11 @@ fn handle_command(
                     buf.drain_delta()
                 })
                 .unwrap_or_default();
-            sink(BrowserEvent::DiagnosticsUpdated { tab_id, delta });
+            sink(BrowserEvent::DiagnosticsUpdated {
+                tab_id,
+                delta,
+                request_id,
+            });
         }
         BrowserCommand::SetTargetHighlight {
             tab_id,

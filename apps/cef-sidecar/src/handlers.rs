@@ -21,10 +21,13 @@ use cef::{
     wrap_context_menu_handler, wrap_dev_tools_message_observer, wrap_display_handler,
     wrap_life_span_handler, wrap_load_handler, wrap_render_handler,
 };
+use cef::{
+    ImplRequestContextHandler, RequestContext, RequestContextHandler, WrapRequestContextHandler,
+    wrap_request_context_handler,
+};
 use pigcode_browser_engine::{
-    BrowserEvent, CdpEvent, ConsoleDiagnostic, DiagnosticsBuffer, DiagnosticsDelta, FrameDelivery,
-    ImeCursorRect, NetworkFailureDiagnostic, PopupOverlayFrame, bgra_to_rgba_in_place,
-    write_shm_frame,
+    BrowserEvent, CdpEvent, DiagnosticsBuffer, DiagnosticsDelta, FrameDelivery, ImeCursorRect,
+    PopupOverlayFrame, bgra_to_rgba_in_place, write_shm_frame,
 };
 
 #[cfg(target_os = "macos")]
@@ -36,6 +39,21 @@ type NativeCursor = sys::HCURSOR;
 
 /// Shared event emitter broadcasting to all connected IPC clients (`pigcode-desktop` & `pigcode-host`).
 pub type EventSink = Arc<dyn Fn(BrowserEvent) + Send + Sync>;
+
+// Keep internal CDP IDs outside the range used by ordinary client calls.
+pub const FIRST_DIAGNOSTIC_CDP_ID: i32 = 1 << 30;
+
+wrap_request_context_handler! {
+    pub struct RequestContextReady {
+        ready: Arc<AtomicBool>,
+    }
+
+    impl RequestContextHandler {
+        fn on_request_context_initialized(&self, _context: Option<&mut RequestContext>) {
+            self.ready.store(true, Ordering::Release);
+        }
+    }
+}
 
 /// Shared mutable state for one CEF OSR tab.
 #[derive(Debug)]
@@ -251,7 +269,7 @@ wrap_render_handler! {
 wrap_display_handler! {
     pub struct PigcodeDisplayHandler {
         shared: Arc<Mutex<TabShared>>,
-        diag_seq: Arc<AtomicU64>,
+        diagnostics: Arc<Mutex<DiagnosticsBuffer>>,
         sink: EventSink,
     }
 
@@ -327,24 +345,25 @@ wrap_display_handler! {
                     .unwrap_or_else(|p| p.into_inner())
                     .tab_id
                     .clone();
-                let seq = self.diag_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 let lvl = if sev == sys::cef_log_severity_t::LOGSEVERITY_WARNING {
                     "warning"
                 } else {
                     "error"
                 };
+                let diagnostic = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner())
+                    .push_console(
+                        lvl,
+                        message.map(|m| m.to_string()).unwrap_or_default(),
+                        source.map(|u| u.to_string()).filter(|s| !s.is_empty()),
+                        u32::try_from(line).ok(),
+                    );
                 (self.sink)(BrowserEvent::DiagnosticsUpdated {
                     tab_id,
                     delta: DiagnosticsDelta {
-                        console_errors: vec![ConsoleDiagnostic {
-                            seq,
-                            level: lvl.to_owned(),
-                            message: message.map(|m| m.to_string()).unwrap_or_default(),
-                            url: source.map(|u| u.to_string()).filter(|s| !s.is_empty()),
-                            line: u32::try_from(line).ok(),
-                        }],
+                        console_errors: vec![diagnostic],
                         network_failures: Vec::new(),
                     },
+                    request_id: None,
                 });
             }
             0
@@ -355,7 +374,7 @@ wrap_display_handler! {
 wrap_load_handler! {
     pub struct PigcodeLoadHandler {
         shared: Arc<Mutex<TabShared>>,
-        diag_seq: Arc<AtomicU64>,
+        diagnostics: Arc<Mutex<DiagnosticsBuffer>>,
         sink: EventSink,
     }
 
@@ -397,22 +416,19 @@ wrap_load_handler! {
                 .unwrap_or_else(|p| p.into_inner())
                 .tab_id
                 .clone();
-            let seq = self.diag_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let url = failed_url.map(|u| u.to_string()).unwrap_or_default();
             let reason = error_text
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "ERR_LOAD_FAILED".to_owned());
+            let diagnostic = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner())
+                .push_network(url, None, reason);
             (self.sink)(BrowserEvent::DiagnosticsUpdated {
                 tab_id,
                 delta: DiagnosticsDelta {
                     console_errors: Vec::new(),
-                    network_failures: vec![NetworkFailureDiagnostic {
-                        seq,
-                        url,
-                        status: None,
-                        reason,
-                    }],
+                    network_failures: vec![diagnostic],
                 },
+                request_id: None,
             });
         }
     }
@@ -502,8 +518,7 @@ wrap_dev_tools_message_observer! {
             success: i32,
             result: Option<&[u8]>,
         ) {
-            // Suppress internal bootstrap CDP calls (`Runtime.enable` / `Network.enable`, id < 0).
-            if message_id < 0 {
+            if (FIRST_DIAGNOSTIC_CDP_ID..=FIRST_DIAGNOSTIC_CDP_ID + 1).contains(&message_id) {
                 return;
             }
             let parsed = result
@@ -529,27 +544,26 @@ wrap_dev_tools_message_observer! {
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
                 .unwrap_or_else(|| serde_json::json!({}));
 
-            // Feed real-time JS exceptions and HTTP 4xx/5xx failures into the tab diagnostic ring.
+            // Console messages also arrive through the display handler with source and line
+            // information. Only ingest CDP's network events into the sidecar ring.
             if matches!(
                 method_str.as_str(),
-                "Runtime.exceptionThrown"
-                    | "Runtime.consoleAPICalled"
-                    | "Log.entryAdded"
-                    | "Network.responseReceived"
-                    | "Network.loadingFailed"
+                "Network.responseReceived" | "Network.loadingFailed"
             ) {
                 let delta = {
                     let mut buf = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+                    let previous = buf.sequence();
                     buf.ingest_cdp_event(&CdpEvent {
                         method: method_str.clone(),
                         params: parsed.clone(),
                     });
-                    buf.drain_delta()
+                    buf.delta_since(previous)
                 };
                 if !delta.is_empty() {
                     (self.sink)(BrowserEvent::DiagnosticsUpdated {
                         tab_id: self.tab_id.clone(),
                         delta,
+                        request_id: None,
                     });
                 }
             }

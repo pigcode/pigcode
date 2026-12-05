@@ -368,11 +368,53 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
     assert!(!skill_text.contains("TopSecret999"));
     assert!(skill_text.contains("browser_request_human"));
 
+    // Invalid input is rejected before the Sidecar receives a navigation. A failed tab
+    // creation must not report success or prevent a subsequent open with a valid profile.
+    let browser_url = &cu_sub.browser_use_endpoint().url;
+    let invalid = post_mcp_jsonrpc(
+        browser_url,
+        json!({
+            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+            "params": {
+                "name": "browser_open",
+                "arguments": { "tabId": "qa_invalid_url", "url": "invalid URL" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(invalid["result"]["isError"], true, "{invalid}");
+    let listing = post_mcp_jsonrpc(
+        browser_url,
+        json!({
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": { "name": "browser_list_tabs", "arguments": {} }
+        }),
+    )
+    .await;
+    assert!(!listing.to_string().contains("qa_invalid_url"));
+
+    for (profile, want_error) in [("thread", true), ("shared", false)] {
+        let opened = post_mcp_jsonrpc(
+            browser_url,
+            json!({
+                "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+                "params": {
+                    "name": "browser_open",
+                    "arguments": { "tabId": "qa_profile_retry", "threadId": "", "profile": profile }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(opened["result"]["isError"], want_error, "{opened}");
+    }
+
     // 5b. Call live `browser_run` (navigate -> snapshot -> screenshot) over HTTP MCP -> zero-port Sidecar IPC!
     let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind local test http");
     let http_addr = http_listener.local_addr().expect("local http addr");
+    let request_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let requests = Arc::clone(&request_count);
     let http_task = tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         loop {
@@ -380,7 +422,9 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
                 break;
             };
             let mut buf = [0u8; 512];
-            drop(s.read(&mut buf).await);
+            if s.read(&mut buf).await.is_ok_and(|len| len != 0) {
+                requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let body = "<html><head><title>Live Browser MCP</title></head><body><button>Ship It</button></body></html>";
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -389,6 +433,26 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
             drop(s.write_all(resp.as_bytes()).await);
         }
     });
+
+    let stopped = post_mcp_jsonrpc(
+        browser_url,
+        json!({
+            "jsonrpc": "2.0", "id": 24, "method": "tools/call",
+            "params": {
+                "name": "browser_run",
+                "arguments": {
+                    "tabId": "qa_stopped_before_navigation",
+                    "actions": [
+                        { "action": "click", "ref_id": "missing" },
+                        { "action": "navigate", "url": format!("http://{http_addr}/") }
+                    ]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(stopped["result"]["isError"], true);
+    assert_eq!(request_count.load(std::sync::atomic::Ordering::Relaxed), 0);
 
     let browser_run_resp = post_mcp_jsonrpc(
         &cu_sub.browser_use_endpoint().url,

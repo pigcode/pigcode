@@ -67,7 +67,7 @@ pub fn compile_recording_to_skill_md(session: &RecordingSession) -> Result<Skill
 
     if let Some(url) = session.start_url.as_deref().filter(|u| !u.is_empty()) {
         steps_md.push_str(&format!(
-            "0. 使用 `builtin:browser-use` 打开起始页面：`{url}`。\n"
+            "0. 调用 `browser_open` 打开 `{url}`，记录返回的 `tabId` 并用于后续步骤。\n"
         ));
     }
 
@@ -76,7 +76,7 @@ pub fn compile_recording_to_skill_md(session: &RecordingSession) -> Result<Skill
         match step {
             RecordedAction::Navigate { url } => {
                 steps_md.push_str(&format!(
-                    "{num}. 调用 `browser_navigate` 跳转到 `{url}`。\n"
+                    "{num}. 调用 `browser_run` 执行 `navigate` 动作，将 `url` 设置为 `{url}`。\n"
                 ));
             }
             RecordedAction::ClickElement {
@@ -89,7 +89,7 @@ pub fn compile_recording_to_skill_md(session: &RecordingSession) -> Result<Skill
                     .map(|h| format!("（备选定位：`{h}`）"))
                     .unwrap_or_default();
                 steps_md.push_str(&format!(
-                    "{num}. 先执行 `browser_snapshot` 定位角色为 `{role}`、名称包含「{name}」的元素并点击{hint}。\n"
+                    "{num}. 调用 `browser_snapshot` 定位角色为 `{role}`、名称包含「{name}」的元素{hint}，再用其 `refId` 作为 `ref_id` 调用 `browser_run` 执行 `click` 动作。\n"
                 ));
             }
             RecordedAction::InputText {
@@ -107,16 +107,18 @@ pub fn compile_recording_to_skill_md(session: &RecordingSession) -> Result<Skill
                         parameters.push(param.to_owned());
                     }
                     steps_md.push_str(&format!(
-                        "{num}. 在「{field_name}」输入框填入参数 `{{{{{param}}}}}`。\n"
+                        "{num}. 调用 `browser_snapshot` 获取「{field_name}」输入框的 `refId`，再调用 `browser_run` 执行 `type` 动作，将其作为 `ref_id`，将参数 `{{{{{param}}}}}` 作为 `text`。\n"
                     ));
                 } else {
                     steps_md.push_str(&format!(
-                        "{num}. 在「{field_name}」输入框填入 `{value}`。\n"
+                        "{num}. 调用 `browser_snapshot` 获取「{field_name}」输入框的 `refId`，再调用 `browser_run` 执行 `type` 动作，将其作为 `ref_id`，将 `{value}` 作为 `text`。\n"
                     ));
                 }
             }
             RecordedAction::PressKey { key } => {
-                steps_md.push_str(&format!("{num}. 调用 `browser_press_key` 按下 `{key}`。\n"));
+                steps_md.push_str(&format!(
+                    "{num}. 调用 `browser_run` 执行 `press_key` 动作，将 `key` 设置为 `{key}`。\n"
+                ));
             }
             RecordedAction::WaitForText { expected_text } => {
                 steps_md.push_str(&format!(
@@ -187,6 +189,12 @@ mod tests {
             description: "打开预览站点并检查发布结果".to_owned(),
             start_url: Some("http://localhost:5173".to_owned()),
             steps: vec![
+                RecordedAction::Navigate {
+                    url: "http://localhost:5173/results".to_owned(),
+                },
+                RecordedAction::PressKey {
+                    key: "Enter".to_owned(),
+                },
                 RecordedAction::InputText {
                     field_name: "搜索框".to_owned(),
                     value: "order-123".to_owned(),
@@ -221,5 +229,17 @@ mod tests {
         assert!(draft.markdown.contains("{{order_id}}"));
         assert!(!draft.markdown.contains("SuperSecretPass!"));
         assert!(draft.markdown.contains("browser_request_human"));
+        assert!(
+            draft
+                .markdown
+                .contains("调用 `browser_run` 执行 `navigate` 动作")
+        );
+        assert!(
+            draft
+                .markdown
+                .contains("调用 `browser_run` 执行 `press_key` 动作")
+        );
+        assert!(!draft.markdown.contains("`browser_navigate`"));
+        assert!(!draft.markdown.contains("`browser_press_key`"));
     }
 }
