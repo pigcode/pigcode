@@ -21,9 +21,12 @@ pub enum PaletteAction {
     ToggleTheme,
     OpenDiff,
     ToggleTerminal,
+    OpenBrowser,
+    OpenComputerUse,
     CompactThread,
     OpenUsage,
     OpenSettings,
+    OpenComputerUseSettings,
     OpenMcp,
     OpenSkills,
     OpenHosts,
@@ -151,6 +154,20 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
                 PaletteAction::ToggleTerminal,
             ),
             (
+                "打开内置浏览器（Browser Use）",
+                "在右侧工作台打开 Chromium (CEF 156) 浏览器与零端口 CDP 面板",
+                "",
+                &icons::GLOBE,
+                PaletteAction::OpenBrowser,
+            ),
+            (
+                "打开桌面接管（Computer Use）",
+                "在右侧工作台打开原生桌面预览、Appshots 与硬件急停面板",
+                "",
+                &icons::LAPTOP,
+                PaletteAction::OpenComputerUse,
+            ),
+            (
                 "压缩当前会话上下文",
                 "总结当前对话历史并重置底层 Agent 上下文窗口（/compact）",
                 "",
@@ -181,6 +198,13 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
                 "",
                 &icons::PLUG,
                 PaletteAction::OpenMcp,
+            ),
+            (
+                "管理桌面接管与浏览器设置（Computer Use & Browser）",
+                "配置 Computer Use 开关、系统权限、应用白名单、急停键与 CEF 浏览器隔离策略",
+                "",
+                &icons::LAPTOP,
+                PaletteAction::OpenComputerUseSettings,
             ),
             (
                 "管理 Skills 技能",
@@ -238,11 +262,20 @@ pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut 
         PaletteAction::ToggleTerminal => {
             state.toggle_terminal_drawer();
         }
+        PaletteAction::OpenBrowser => {
+            state.open_workbench_browser(None);
+        }
+        PaletteAction::OpenComputerUse => {
+            state.open_workbench_computer_use();
+        }
         PaletteAction::CompactThread => {
             state.compact_active_thread(None);
         }
         PaletteAction::OpenUsage => state.open_usage_page(),
         PaletteAction::OpenSettings => state.open_settings(SettingsSection::Agents),
+        PaletteAction::OpenComputerUseSettings => {
+            state.open_settings(SettingsSection::ComputerUse);
+        }
         PaletteAction::OpenMcp => state.open_settings(SettingsSection::Mcp),
         PaletteAction::OpenSkills => state.open_settings(SettingsSection::Skills),
         PaletteAction::OpenHosts => state.open_settings(SettingsSection::RemoteHosts),

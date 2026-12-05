@@ -455,6 +455,7 @@ impl ComputerUseSubsystem {
         ));
 
         let cu_handler = Arc::new(ComputerUseMcpSubroute {
+            profile_dir: profile_dir.to_path_buf(),
             backend: Arc::clone(&backend),
             runtime,
             storage: storage.clone(),
@@ -555,6 +556,7 @@ impl ComputerUseSubsystem {
 }
 
 struct ComputerUseMcpSubroute {
+    profile_dir: PathBuf,
     backend: Arc<dyn PlatformBackend>,
     runtime: Arc<BatchRuntime>,
     storage: StorageHandle,
@@ -583,6 +585,10 @@ impl McpSubrouteHandler for ComputerUseMcpSubroute {
 
 impl ComputerUseMcpSubroute {
     async fn dispatch_tool(&self, tool_name: &str, args: Value) -> Result<McpToolOutput, String> {
+        // Pick up any policy updates written by Desktop Settings -> 桌面与浏览器 immediately.
+        self.runtime
+            .reload_policy_from_disk(&self.profile_dir)
+            .await;
         match tool_name {
             "computer_permissions" => {
                 let status = self

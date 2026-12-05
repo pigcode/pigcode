@@ -175,6 +175,22 @@ const COMMAND_CANDIDATES: &[StaticCandidate] = &[
         kind: TriggerKind::Command,
     },
     StaticCandidate {
+        id: "cmd:computer",
+        label: "/computer",
+        insert_text: "/computer ",
+        description: "打开「桌面接管」页签，或在后方输入任务调用 Computer Use 控制桌面应用",
+        badge: Some("命令"),
+        kind: TriggerKind::Command,
+    },
+    StaticCandidate {
+        id: "cmd:browser",
+        label: "/browser",
+        insert_text: "/browser ",
+        description: "打开「内置浏览器」页签，或在后方输入网址/任务调用 CEF Browser Use",
+        badge: Some("命令"),
+        kind: TriggerKind::Command,
+    },
+    StaticCandidate {
         id: "cmd:review",
         label: "/review",
         insert_text: "/review ",
@@ -1515,9 +1531,7 @@ fn score_mcp_candidates(
 
     let active_mcps: Vec<&McpServerEntry> = mcps
         .iter()
-        .filter(|m| {
-            m.enabled && m.shadowed_by.is_none() && !matches!(m.source, McpServerSource::Builtin {})
-        })
+        .filter(|m| m.enabled && m.shadowed_by.is_none() && m.id != "builtin:pigcode")
         .collect();
     let deduped = deduplicate_mcp_entries(active_mcps);
 

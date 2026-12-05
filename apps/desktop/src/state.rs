@@ -27,13 +27,12 @@ use pigcode_protocol::{
     AgentInstanceOrigin, AgentLocalUsageSummary, AgentModelOption, AgentModelUsageSummary,
     AgentUsageLimits, AgentUsageUnavailableReason, AgentUsageWindow, AgentUsageWindowKind,
     AgentVersionInfo, AgentVersionStatus, CheckpointId, DeviceSummary, HostEvent, HostId,
-    HostSummary,
-    McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope, McpServerSource,
-    McpToolSummary, McpTransport, ModelEffortOption, PROTOCOL_VERSION, PermissionMode, ProjectId,
-    ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary, ThreadId, ThreadStatus,
-    ThreadSummary, UsageBucketSlice, UsageInstanceBreakdown, UsageKpiSummary, UsageLogEntry,
-    UsageLogSortBy, UsageModelBreakdown, UsageRange, UsageTimeBucket, WorktreeId, WorktreeStatus,
-    WorktreeSummary,
+    HostSummary, McpDiscoveredFile, McpProbeSummary, McpServerEntry, McpServerScope,
+    McpServerSource, McpToolSummary, McpTransport, ModelEffortOption, PROTOCOL_VERSION,
+    PermissionMode, ProjectId, ProjectSummary, SkillRef, SkillScope, SkillSource, SkillSummary,
+    ThreadId, ThreadStatus, ThreadSummary, UsageBucketSlice, UsageInstanceBreakdown,
+    UsageKpiSummary, UsageLogEntry, UsageLogSortBy, UsageModelBreakdown, UsageRange,
+    UsageTimeBucket, WorktreeId, WorktreeStatus, WorktreeSummary,
 };
 use rune::{Anim, Curve, Easing, Image, ImageCache, Ime, Live, PointerPress, Spring, TextEdit, Tx};
 use rune_kit::ImageZoom;
@@ -373,6 +372,7 @@ pub enum SettingsSection {
     Agents,
     Mcp,
     Skills,
+    ComputerUse,
     Daemon,
 }
 
@@ -387,6 +387,7 @@ impl SettingsSection {
             Self::Agents => "Agent",
             Self::Mcp => "MCP",
             Self::Skills => "Skills",
+            Self::ComputerUse => "桌面与浏览器",
             Self::Daemon => "守护进程与中继",
         }
     }
@@ -2228,6 +2229,12 @@ pub struct SettingsState {
     pub appearance_ui_size_edit: TextEdit,
     pub appearance_content_size_edit: TextEdit,
     pub appearance_code_size_edit: TextEdit,
+    // Computer Use & Built-in Browser policy settings (persisted to `<profileDir>/computer-use.json`)
+    pub cu_config: pigcode_computer_use::ComputerUseConfig,
+    pub cu_allow_app_edit: TextEdit,
+    pub cu_hotkey_edit: TextEdit,
+    pub browser_homepage_edit: TextEdit,
+    pub browser_route_agent_to_builtin: bool,
 }
 
 impl SettingsState {
@@ -2492,6 +2499,80 @@ impl SettingsState {
                         },
                     ],
                     latency_ms: 2,
+                    error: None,
+                    probed_at_ms: 1_764_750_000_000,
+                }),
+            },
+            McpServerEntry {
+                id: "builtin:browser-use".into(),
+                name: "pigcode-browser-use".into(),
+                scope: McpServerScope::Global {},
+                source: McpServerSource::Builtin {},
+                pack: None,
+                transport: McpTransport::Http {
+                    url: "http://127.0.0.1:0/mcp/browser-use".into(),
+                    headers: BTreeMap::new(),
+                    secret_header_keys: Vec::new(),
+                },
+                enabled: false,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: Some(McpProbeSummary {
+                    ok: true,
+                    protocol_version: Some("2025-03-26".into()),
+                    server_name: Some("pigcode-browser-use".into()),
+                    server_version: Some("0.1.0".into()),
+                    tools: vec![
+                        McpToolSummary {
+                            name: "browser_open".into(),
+                            description: Some("在内置 CEF 浏览器中打开网页标签".into()),
+                        },
+                        McpToolSummary {
+                            name: "browser_run".into(),
+                            description: Some("批量执行语义化网页点击、输入与截图".into()),
+                        },
+                        McpToolSummary {
+                            name: "browser_request_human".into(),
+                            description: Some(
+                                "暂停运行并交由用户在内置浏览器完成登录或验证".into(),
+                            ),
+                        },
+                    ],
+                    latency_ms: 1,
+                    error: None,
+                    probed_at_ms: 1_764_750_000_000,
+                }),
+            },
+            McpServerEntry {
+                id: "builtin:computer-use".into(),
+                name: "pigcode-computer-use".into(),
+                scope: McpServerScope::Global {},
+                source: McpServerSource::Builtin {},
+                pack: None,
+                transport: McpTransport::Http {
+                    url: "http://127.0.0.1:0/mcp/computer-use".into(),
+                    headers: BTreeMap::new(),
+                    secret_header_keys: Vec::new(),
+                },
+                enabled: false,
+                agent_allowlist: Vec::new(),
+                shadowed_by: None,
+                last_probe: Some(McpProbeSummary {
+                    ok: true,
+                    protocol_version: Some("2025-03-26".into()),
+                    server_name: Some("pigcode-computer-use".into()),
+                    server_version: Some("0.1.0".into()),
+                    tools: vec![
+                        McpToolSummary {
+                            name: "computer_appshot".into(),
+                            description: Some("抓取脱敏窗口截图与语义 AX 树（Appshots）".into()),
+                        },
+                        McpToolSummary {
+                            name: "computer_run".into(),
+                            description: Some("在安全策略与急停保护下批量执行原生桌面操作".into()),
+                        },
+                    ],
+                    latency_ms: 1,
                     error: None,
                     probed_at_ms: 1_764_750_000_000,
                 }),
@@ -3377,6 +3458,11 @@ impl SettingsState {
             appearance_ui_size_edit: TextEdit::new("13"),
             appearance_content_size_edit: TextEdit::new("14"),
             appearance_code_size_edit: TextEdit::new("13"),
+            cu_config: pigcode_computer_use::ComputerUseConfig::default(),
+            cu_allow_app_edit: TextEdit::new(""),
+            cu_hotkey_edit: TextEdit::new("Ctrl+Shift+Esc"),
+            browser_homepage_edit: TextEdit::new("https://www.baidu.com"),
+            browser_route_agent_to_builtin: true,
         }
     }
 }
@@ -6211,10 +6297,24 @@ pub(crate) fn sample_usage_summary(range: UsageRange) -> UsageSummaryResult {
     let now = now_unix_ms();
     let day_ms: i64 = 24 * 3_600_000;
     let labels = ["11-28", "11-29", "11-30", "12-01", "12-02", "12-03", "今日"];
-    let agy_toks = [1_620_000u64, 2_380_000, 1_940_000, 3_120_000, 2_760_000, 1_480_000, 2_890_000];
-    let claude_toks = [820_000u64, 1_140_000, 910_000, 1_490_000, 1_240_000, 690_000, 1_110_000];
-    let codex_toks = [410_000u64, 640_000, 490_000, 810_000, 660_000, 380_000, 620_000];
-    let opencode_toks = [380_000u64, 540_000, 730_000, 610_000, 820_000, 490_000, 780_000];
+    let agy_toks = [
+        1_620_000u64,
+        2_380_000,
+        1_940_000,
+        3_120_000,
+        2_760_000,
+        1_480_000,
+        2_890_000,
+    ];
+    let claude_toks = [
+        820_000u64, 1_140_000, 910_000, 1_490_000, 1_240_000, 690_000, 1_110_000,
+    ];
+    let codex_toks = [
+        410_000u64, 640_000, 490_000, 810_000, 660_000, 380_000, 620_000,
+    ];
+    let opencode_toks = [
+        380_000u64, 540_000, 730_000, 610_000, 820_000, 490_000, 780_000,
+    ];
     let buckets: Vec<UsageTimeBucket> = (0..7)
         .map(|i| {
             let start = now - (6 - i as i64) * day_ms;
@@ -6301,7 +6401,8 @@ pub(crate) fn sample_usage_summary(range: UsageRange) -> UsageSummaryResult {
             cache_creation_tokens: cache_create,
             reasoning_tokens: (output_toks * 38) / 100,
             total_tokens,
-            cache_hit_rate: cached_read as f64 / (fresh_in + cache_create + cached_read).max(1) as f64,
+            cache_hit_rate: cached_read as f64
+                / (fresh_in + cache_create + cached_read).max(1) as f64,
             estimated_cost_usd: Some(total_cost),
             total_turns,
             avg_latency_ms: Some(9_420.0),

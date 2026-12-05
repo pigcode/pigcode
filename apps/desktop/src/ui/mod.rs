@@ -11,6 +11,7 @@ pub mod model_picker;
 pub mod onboarding;
 pub mod settings;
 pub mod settings_agents;
+pub mod settings_computer_use;
 pub mod settings_mcp;
 pub mod settings_skills;
 pub mod shell;

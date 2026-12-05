@@ -261,14 +261,18 @@ pub fn build_mcp_section(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec
         }
     }
 
-    // Group 3: Built-in Bridge
+    // Group 3: Built-in Bridge & Toggleable Built-in Capabilities
     let mut builtin_group =
         col()
             .key("settings-mcp-builtin-group")
             .w_full()
             .child(settings_group_header(
-                "内置桥接",
-                Some(text("只读 · 始终开启").font(t.ty_small).color(t.text_muted)),
+                "内置能力与桥接",
+                Some(
+                    text("主机内置 · 支持按需启停")
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
                 t,
             ));
     if builtin.is_empty() {
@@ -355,6 +359,7 @@ fn build_mcp_server_row(
     let expanded = state.settings.mcp_expanded_ids.contains(&entry.id);
     let probing = state.settings.mcp_probing_ids.contains(&entry.id);
     let is_builtin = matches!(entry.source, McpServerSource::Builtin {});
+    let is_locked_builtin = entry.id == "builtin:pigcode";
     let is_managed = matches!(entry.source, McpServerSource::Managed {});
 
     let transport_label = match &entry.transport {
@@ -391,6 +396,12 @@ fn build_mcp_server_row(
 
     let (dot_color, probe_caption) = if probing {
         (t.warning, Some("正在探测连接…".to_owned()))
+    } else if !entry.enabled {
+        let cap = match &entry.last_probe {
+            Some(probe) if probe.ok => format!("{} 个工具 · 已停用", probe.tools.len()),
+            _ => "已停用".to_owned(),
+        };
+        (t.text_muted.alpha(0.35), Some(cap))
     } else if let Some(probe) = &entry.last_probe {
         if probe.ok {
             (
@@ -407,10 +418,8 @@ fn build_mcp_server_row(
                 Some(probe.error.as_deref().unwrap_or("探测失败").to_owned()),
             )
         }
-    } else if entry.enabled {
-        (t.text_muted.alpha(0.55), None)
     } else {
-        (t.text_muted.alpha(0.35), Some("已停用".to_owned()))
+        (t.text_muted.alpha(0.55), None)
     };
 
     let display_body = format_mcp_display_body(entry);
@@ -503,7 +512,7 @@ fn build_mcp_server_row(
     );
 
     let mut controls = row().gap(6.0).center_y();
-    if !is_builtin {
+    if !is_locked_builtin {
         let probe_id = id.clone();
         controls = controls.child(quiet_text_btn(
             format!("mcp-probe-{}", entry.id),
@@ -543,10 +552,10 @@ fn build_mcp_server_row(
         ));
     }
 
-    if is_builtin {
+    if is_locked_builtin {
         controls = controls.child(status_dot_label(
             Some(t.success),
-            "已启用",
+            "始终开启",
             t.text_secondary,
             t,
         ));

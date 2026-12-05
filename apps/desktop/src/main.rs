@@ -2064,6 +2064,16 @@ fn scene_m3_settings_mcp_dark(s: &mut DesktopState) {
     s.open_settings(SettingsSection::Mcp);
 }
 
+fn scene_settings_computer_use_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::ComputerUse);
+}
+
+fn scene_settings_computer_use_dark(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Dark;
+    s.open_settings(SettingsSection::ComputerUse);
+}
+
 fn scene_m3_settings_mcp_editor_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::Mcp);
@@ -3339,6 +3349,14 @@ fn main() {
         ("usage-detail-drawer-dark", scene_usage_detail_drawer_dark),
         ("usage-quotas-light", scene_usage_quotas_light),
         ("usage-quotas-dark", scene_usage_quotas_dark),
+        (
+            "settings-computer-use-light",
+            scene_settings_computer_use_light,
+        ),
+        (
+            "settings-computer-use-dark",
+            scene_settings_computer_use_dark,
+        ),
         (
             "usage-quotas-antigravity-light",
             scene_usage_quotas_antigravity_light,
@@ -16283,5 +16301,80 @@ new file mode 100644
         if let Some(mut b) = rt.state.host_bridge.take() {
             b.shutdown();
         }
+    }
+
+    #[test]
+    fn computer_use_and_browser_settings_slash_commands_mcp_toggles_and_palette() {
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1320.0, 860.0),
+            Env::new(true, 2.0),
+        );
+
+        // 1. Settings -> MCP renders real toggle switches for builtin:computer-use & builtin:browser-use.
+        rt.update(|s, _| s.open_settings(SettingsSection::Mcp));
+        rt.frame(0.0);
+        assert!(rt.find("settings-mcp-builtin-group").is_some());
+        assert!(rt.find("mcp-toggle-builtin:computer-use").is_some());
+        assert!(rt.find("mcp-toggle-builtin:browser-use").is_some());
+        assert!(rt.find("mcp-toggle-builtin:pigcode").is_none());
+
+        // 2. Dedicated Settings -> 桌面与浏览器 page renders master switches, permissions, allowlist, CEF status.
+        rt.update(|s, _| s.open_settings(SettingsSection::ComputerUse));
+        rt.frame(0.0);
+        assert!(rt.find("settings-computer-use-page").is_some());
+        assert!(rt.find("settings-cu-master-toggle").is_some());
+        assert!(rt.find("settings-bu-master-toggle").is_some());
+        assert!(rt.find("settings-cu-default-access").is_some());
+        assert!(rt.find("settings-bu-profile-mode").is_some());
+
+        // 3. Toggling builtin:computer-use ON exposes `$computer` in Composer capability candidates.
+        rt.update(|s, _| s.toggle_mcp_server("builtin:computer-use", true));
+        rt.update(|s, _| {
+            s.composer.edit.replace_text("$computer");
+            s.composer.sync_after_change();
+        });
+        let dollar_cands = rt.state.composer.filtered_candidates();
+        assert!(
+            dollar_cands
+                .iter()
+                .any(|c| c.id == "mcp:builtin:computer-use"),
+            "enabled builtin:computer-use must appear in `$` popup, got {dollar_cands:?}"
+        );
+
+        // 4. `/computer` and `/browser` slash commands appear in `/` popup and execute cleanly.
+        rt.update(|s, _| {
+            s.composer.edit.replace_text("/comp");
+            s.composer.sync_after_change();
+        });
+        assert!(
+            rt.state
+                .composer
+                .filtered_candidates()
+                .iter()
+                .any(|c| c.label == "/computer")
+        );
+        rt.update(|s, tx| {
+            let res = s.try_execute_slash_command("/computer 帮我打开计算器", tx);
+            assert!(
+                matches!(res, Some(Some(ref p)) if p.contains("pigcode-computer-use")),
+                "expected rewritten computer-use prompt, got {res:?}"
+            );
+        });
+        assert!(rt.state.workbench.open);
+        assert!(rt.state.workbench.tabs.iter().any(|t| matches!(
+            t.kind,
+            crate::state::WorkbenchTabKind::ComputerUse
+        )));
+
+        // 5. Command Palette (`⌘K`) exposes Computer Use, Browser, and Settings entries.
+        rt.update(|s, tx| {
+            s.open_command_palette(tx);
+            s.palette.query.replace_text("computer");
+        });
+        let pal = crate::ui::command_palette::filtered_entries(&rt.state);
+        assert!(pal.iter().any(|e| e.title.contains("桌面接管")));
+        assert!(pal.iter().any(|e| e.title.contains("桌面接管与浏览器设置")));
     }
 }

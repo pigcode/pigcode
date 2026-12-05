@@ -67,6 +67,9 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         SettingsSection::Agents => unreachable!(),
         SettingsSection::Mcp => super::settings_mcp::build_mcp_section(state, t, layer),
         SettingsSection::Skills => super::settings_skills::build_skills_section(state, t, layer),
+        SettingsSection::ComputerUse => {
+            super::settings_computer_use::build_computer_use_section(state, t)
+        }
         SettingsSection::Daemon => build_daemon_section(state, t),
     };
 
@@ -3632,45 +3635,43 @@ fn build_general_agent_defaults_group(
             .collect()
     };
 
-    let make_capsule = |key: &'static str,
-                        aria: &'static str,
-                        label: String,
-                        menu_kind: GeneralDefaultsMenu| {
-        let open = state.general_defaults_menu == Some(menu_kind);
-        let mut btn = instant_interactive(
-            row()
-                .key(key)
-                .role("button")
-                .label(aria)
-                .cursor(t.interactive_cursor())
-                .h(32.0)
-                .px(11.0)
-                .gap(6.0)
-                .center_y()
-                .radius(16.0)
-                .fill(if open { t.selected } else { t.content_bg })
-                .border(0.5, t.control_border)
-                .on_press(move |s: &mut DesktopState| {
-                    s.general_defaults_menu = if s.general_defaults_menu == Some(menu_kind) {
-                        None
-                    } else {
-                        Some(menu_kind)
-                    };
-                })
-                .child(
-                    text(label)
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .truncate()
-                        .max_w(160.0),
-                )
-                .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_muted)),
-        );
-        if !open {
-            btn = btn.hover(t.hover).press(t.selected);
-        }
-        btn
-    };
+    let make_capsule =
+        |key: &'static str, aria: &'static str, label: String, menu_kind: GeneralDefaultsMenu| {
+            let open = state.general_defaults_menu == Some(menu_kind);
+            let mut btn = instant_interactive(
+                row()
+                    .key(key)
+                    .role("button")
+                    .label(aria)
+                    .cursor(t.interactive_cursor())
+                    .h(32.0)
+                    .px(11.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(16.0)
+                    .fill(if open { t.selected } else { t.content_bg })
+                    .border(0.5, t.control_border)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.general_defaults_menu = if s.general_defaults_menu == Some(menu_kind) {
+                            None
+                        } else {
+                            Some(menu_kind)
+                        };
+                    })
+                    .child(
+                        text(label)
+                            .font(t.ty_caption)
+                            .color(t.text_primary)
+                            .truncate()
+                            .max_w(160.0),
+                    )
+                    .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_muted)),
+            );
+            if !open {
+                btn = btn.hover(t.hover).press(t.selected);
+            }
+            btn
+        };
 
     type DefaultsMenuOption = (String, bool, Box<dyn Fn(&mut DesktopState)>);
 

@@ -389,7 +389,7 @@ fn build_active_tab_content(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
     }
 }
 
-fn looks_like_url(raw: &str) -> bool {
+pub(crate) fn looks_like_url(raw: &str) -> bool {
     let s = raw.trim();
     if s.is_empty() || s.contains(char::is_whitespace) {
         return false;
@@ -447,7 +447,7 @@ fn looks_like_url(raw: &str) -> bool {
     false
 }
 
-fn normalize_browser_url(raw: &str) -> String {
+pub(crate) fn normalize_browser_url(raw: &str) -> String {
     let s = raw.trim();
     if s.is_empty() {
         return "https://www.baidu.com".to_owned();

@@ -134,6 +134,12 @@ impl BatchRuntime {
         }
     }
 
+    /// Hot-reloads `<profileDir>/computer-use.json` and enterprise `requirements.toml` while
+    /// keeping existing per-session app grants intact.
+    pub async fn reload_policy_from_disk(&self, profile_dir: &std::path::Path) {
+        self.policy.lock().await.reload_from_disk(profile_dir);
+    }
+
     /// Executes `request.actions` strictly sequentially, stopping on first failure/denial/kill-switch.
     pub async fn execute_batch(&self, request: BatchRequest) -> BatchExecutionReport {
         let total_actions = request.actions.len();

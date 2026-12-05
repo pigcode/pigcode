@@ -47,10 +47,9 @@ use crate::state::{
     MultiInstanceProvider, NewInstanceDraft, OnboardingStep, OptimisticUserMessage, PrimaryNav,
     ProjectUiItem, QueuedFollowUp, RemoteHostDialog, RemotePairingBanner, RunningSendMode,
     SAMPLE_DIFF_PATCH, ScheduledTask, SecretKvRow, SettingsSection, SkillEditorDraft,
-    SkillImportDraft, ThreadDisplay,
-    TurnCheckpointDiff, UsageAggSortBy, UsageDateField, UsageDropdownKind, UsageRingDisplay,
-    UsageTopTab, WorkbenchDiffScope, WorkbenchTab, WorkbenchTabKind,
-    detect_claude_gateway_preset, sample_usage_summary, schedule_label_for_mins,
+    SkillImportDraft, ThreadDisplay, TurnCheckpointDiff, UsageAggSortBy, UsageDateField,
+    UsageDropdownKind, UsageRingDisplay, UsageTopTab, WorkbenchDiffScope, WorkbenchTab,
+    WorkbenchTabKind, detect_claude_gateway_preset, sample_usage_summary, schedule_label_for_mins,
 };
 use crate::ui::theme::{
     AccentPreset, AppearanceConfig, CodeFontChoice, ContentFontChoice, DiffMarkerStyle,
@@ -238,6 +237,7 @@ impl DesktopState {
                 self.local_lan_addr = lan_addr;
                 self.local_profile_dir = Some(profile_dir);
                 self.load_scheduled_tasks_from_profile();
+                self.load_computer_use_settings_from_disk();
                 self.local_host_error = None;
                 self.selected_host_id = host_id.0.clone();
                 if self.settings.active_host_id.is_empty()
@@ -287,7 +287,8 @@ impl DesktopState {
                     .insert(host_id.0.clone(), payload.agent_defaults);
                 self.draft_default_model_by_host
                     .insert(host_id.0.clone(), payload.default_model_id);
-                if host_id.0 == self.selected_host_id && matches!(self.home_view, HomeView::NewThread)
+                if host_id.0 == self.selected_host_id
+                    && matches!(self.home_view, HomeView::NewThread)
                 {
                     self.draft_fallback_notice = payload.fallback_notice;
                 }
@@ -1396,9 +1397,7 @@ impl DesktopState {
                                 .agents
                                 .iter()
                                 .filter_map(|a| {
-                                    a.usage_limits
-                                        .as_ref()
-                                        .map(|l| (a.id.clone(), l.clone()))
+                                    a.usage_limits.as_ref().map(|l| (a.id.clone(), l.clone()))
                                 })
                                 .collect();
                             let mut merged = draft.instances;
@@ -1421,7 +1420,10 @@ impl DesktopState {
                     if matches_active {
                         self.draft_fallback_notice = draft.fallback_notice;
                         if let Some(default_iid) = draft.default_instance_id {
-                            self.apply_resolved_draft_selection(&default_iid, draft.default_model_id);
+                            self.apply_resolved_draft_selection(
+                                &default_iid,
+                                draft.default_model_id,
+                            );
                         }
                     }
                 }
@@ -2256,14 +2258,14 @@ impl DesktopState {
             let is_visible_model = |mid: &str| {
                 !mid.eq_ignore_ascii_case("default") && !inst.hidden_models.iter().any(|h| h == mid)
             };
-            let host_default_model = if slot.default_instance_id.as_deref() == Some(inst.id.as_str())
-            {
-                self.draft_default_model_by_host
-                    .get(&self.selected_host_id)
-                    .and_then(|m| m.as_deref())
-            } else {
-                None
-            };
+            let host_default_model =
+                if slot.default_instance_id.as_deref() == Some(inst.id.as_str()) {
+                    self.draft_default_model_by_host
+                        .get(&self.selected_host_id)
+                        .and_then(|m| m.as_deref())
+                } else {
+                    None
+                };
             let mut normalized_effort: Option<String> = None;
             let model_id = self
                 .selected_model_id
@@ -3129,6 +3131,42 @@ impl DesktopState {
                 clear_composer(self);
                 let _ = self.open_new_workbench_terminal();
                 Some(None)
+            }
+            "/computer" | "/computer-use" | "/cu" => {
+                clear_composer(self);
+                self.open_workbench_computer_use();
+                if args.is_empty() {
+                    return Some(None);
+                }
+                if !self.is_builtin_mcp_enabled("builtin:computer-use") {
+                    self.toggle_mcp_server("builtin:computer-use", true);
+                    self.show_toast("已自动启用内置 Computer Use 能力（桌面接管）");
+                }
+                let prompt = format!(
+                    "请使用内置 `pigcode-computer-use` MCP 工具（优先使用 `computer_appshot`、`computer_ax_snapshot`、`computer_ax_press`、`computer_open_app` 与 `computer_run`）完成以下桌面任务，并在关键步骤遵守安全策略与人工审批：{args}"
+                );
+                Some(Some(prompt))
+            }
+            "/browser" | "/browser-use" => {
+                clear_composer(self);
+                if args.is_empty() {
+                    self.open_workbench_browser(None);
+                    return Some(None);
+                }
+                if crate::ui::workbench::looks_like_url(&args) {
+                    let normalized = crate::ui::workbench::normalize_browser_url(&args);
+                    self.open_workbench_browser(Some(&normalized));
+                    return Some(None);
+                }
+                self.open_workbench_browser(None);
+                if !self.is_builtin_mcp_enabled("builtin:browser-use") {
+                    self.toggle_mcp_server("builtin:browser-use", true);
+                    self.show_toast("已自动启用内置 Browser Use 能力（CEF 浏览器控制）");
+                }
+                let prompt = format!(
+                    "请使用内置 `pigcode-browser-use` MCP 工具（`browser_open`、`browser_snapshot`、`browser_run`；遇到登录或验证码时调用 `browser_request_human` 交由用户接管）完成以下网页任务：{args}"
+                );
+                Some(Some(prompt))
             }
             "/review" => {
                 clear_composer(self);
@@ -5912,6 +5950,11 @@ impl DesktopState {
             }
             SettingsSection::Mcp => self.refresh_settings_mcp(),
             SettingsSection::Skills => self.refresh_settings_skills(),
+            SettingsSection::ComputerUse => {
+                self.load_computer_use_settings_from_disk();
+                self.refresh_settings_mcp();
+                self.workbench.computer_use_pane.refresh_environment();
+            }
             SettingsSection::Agents => {
                 if self.settings.acp_registry_entries.is_empty()
                     && !self.settings.acp_registry_loading
@@ -6472,6 +6515,171 @@ impl DesktopState {
             },
             list_project_id: project_id,
         });
+    }
+
+    #[must_use]
+    pub fn is_builtin_mcp_enabled(&self, id: &str) -> bool {
+        self.settings
+            .mcp_servers
+            .iter()
+            .find(|s| s.id == id)
+            .is_some_and(|s| s.enabled)
+    }
+
+    /// Opens the Workbench `ComputerUse` tab and refreshes native OS permissions & windows.
+    pub fn open_workbench_computer_use(&mut self) {
+        self.nav = PrimaryNav::Home;
+        self.workbench.open = true;
+        self.workbench.open_or_replace_new_tab(WorkbenchTab {
+            id: "tab:computer-use".into(),
+            kind: WorkbenchTabKind::ComputerUse,
+            title: "桌面接管".into(),
+            badge: None,
+            closable: true,
+            preview: false,
+        });
+        self.workbench.computer_use_pane.refresh_environment();
+    }
+
+    /// Opens the Workbench `Browser` tab and optionally navigates immediately to `url`.
+    pub fn open_workbench_browser(&mut self, url: Option<&str>) {
+        self.nav = PrimaryNav::Home;
+        self.workbench.open = true;
+        self.workbench.open_or_replace_new_tab(WorkbenchTab {
+            id: "tab:browser".into(),
+            kind: WorkbenchTabKind::Browser,
+            title: "浏览器".into(),
+            badge: None,
+            closable: true,
+            preview: false,
+        });
+        if let Some(target) = url {
+            self.workbench.browser_url_edit.replace_text(target);
+            self.workbench.browser_pane.navigate(target);
+        }
+        self.probe_local_preview_url();
+    }
+
+    /// Loads `<profileDir>/computer-use.json` and `<profileDir>/browser-settings.json` into Settings UI state.
+    pub fn load_computer_use_settings_from_disk(&mut self) {
+        let dir = self.resolve_cu_profile_dir();
+        let path = dir.join("computer-use.json");
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(cfg) = serde_json::from_str::<pigcode_computer_use::ComputerUseConfig>(&raw)
+        {
+            self.settings
+                .cu_hotkey_edit
+                .replace_text(&cfg.kill_switch_hotkey);
+            self.settings.cu_config = cfg;
+        }
+        let browser_path = dir.join("browser-settings.json");
+        if let Ok(raw) = std::fs::read_to_string(&browser_path)
+            && let Ok(prefs) = serde_json::from_str::<BrowserSettingsDisk>(&raw)
+        {
+            self.settings.browser_route_agent_to_builtin = prefs.route_agent_to_builtin;
+            if !prefs.default_homepage.trim().is_empty() {
+                self.settings
+                    .browser_homepage_edit
+                    .replace_text(prefs.default_homepage.trim());
+            }
+            if self.workbench.browser_pane.shared_profile != prefs.shared_profile {
+                self.workbench.browser_pane.shared_profile = prefs.shared_profile;
+            }
+        }
+    }
+
+    /// Persists `<profileDir>/computer-use.json` and `<profileDir>/browser-settings.json` so
+    /// Host `BatchRuntime` and Desktop restart pick up changes immediately.
+    pub fn save_computer_use_settings_to_disk(&mut self) {
+        let hotkey = self.settings.cu_hotkey_edit.text.trim();
+        if !hotkey.is_empty() {
+            self.settings.cu_config.kill_switch_hotkey = hotkey.to_owned();
+        }
+        let dir = self.resolve_cu_profile_dir();
+        drop(std::fs::create_dir_all(&dir));
+        let path = dir.join("computer-use.json");
+        match serde_json::to_string_pretty(&self.settings.cu_config) {
+            Ok(json) => {
+                if let Err(err) = std::fs::write(&path, json) {
+                    self.show_toast(format!("保存桌面接管策略失败：{err}"));
+                }
+            }
+            Err(err) => self.show_toast(format!("序列化桌面接管策略失败：{err}")),
+        }
+        let browser_prefs = BrowserSettingsDisk {
+            route_agent_to_builtin: self.settings.browser_route_agent_to_builtin,
+            default_homepage: self.settings.browser_homepage_edit.text.trim().to_owned(),
+            shared_profile: self.workbench.browser_pane.shared_profile,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&browser_prefs) {
+            drop(std::fs::write(dir.join("browser-settings.json"), json));
+        }
+    }
+
+    fn resolve_cu_profile_dir(&self) -> std::path::PathBuf {
+        if let Some(dir) = &self.local_profile_dir {
+            return dir.clone();
+        }
+        pigcode_host::HostConfig::resolve(None)
+            .unwrap_or_else(|_| pigcode_host::HostConfig::local_default())
+            .profile_dir
+    }
+
+    /// Adds an app identifier (macOS Bundle ID / Windows AUMID / Linux `.desktop`) to the allowlist.
+    pub fn add_computer_use_allow_app(&mut self) {
+        let raw = self.settings.cu_allow_app_edit.text.trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        if let Some(reason) = pigcode_computer_use::PolicyEngine::hard_block_app_query(&raw) {
+            self.show_toast(reason);
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.settings
+                .cu_config
+                .macos
+                .bundle_ids
+                .insert(raw.clone(), pigcode_computer_use::AllowDeny::Allow);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.settings
+                .cu_config
+                .windows
+                .aumids
+                .insert(raw.clone(), pigcode_computer_use::AllowDeny::Allow);
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        {
+            self.settings
+                .cu_config
+                .linux
+                .desktop_ids
+                .insert(raw.clone(), pigcode_computer_use::AllowDeny::Allow);
+        }
+        self.settings.cu_allow_app_edit.clear();
+        self.save_computer_use_settings_to_disk();
+        self.show_toast(format!("已加入始终允许列表：{raw}"));
+    }
+
+    /// Removes an app identifier from the current OS's allowlist/denylist map.
+    pub fn remove_computer_use_app_rule(&mut self, key: &str) {
+        #[cfg(target_os = "macos")]
+        {
+            self.settings.cu_config.macos.bundle_ids.remove(key);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.settings.cu_config.windows.aumids.remove(key);
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        {
+            self.settings.cu_config.linux.desktop_ids.remove(key);
+        }
+        self.save_computer_use_settings_to_disk();
+        self.show_toast(format!("已移除应用规则：{key}"));
     }
 
     /// Group-aware toggle for deduplicated MCP rows: turning OFF disables every currently enabled
@@ -7924,13 +8132,7 @@ impl DesktopState {
         let hid = self.usage_host_id();
         self.store
             .host_slot(&hid)
-            .map(|slot| {
-                slot.agents
-                    .iter()
-                    .filter(|a| a.enabled)
-                    .cloned()
-                    .collect()
-            })
+            .map(|slot| slot.agents.iter().filter(|a| a.enabled).cloned().collect())
             .unwrap_or_default()
     }
 
@@ -8652,7 +8854,8 @@ impl DesktopState {
         };
 
         let win = pick_critical_window(inst, now_ms);
-        let remaining_pct = win.map(|w| (100.0 - w.used_percent.clamp(0.0, 100.0)).clamp(0.0, 100.0) as f32);
+        let remaining_pct =
+            win.map(|w| (100.0 - w.used_percent.clamp(0.0, 100.0)).clamp(0.0, 100.0) as f32);
         UsageRingDisplay {
             remaining_pct,
             instance_id: Some(inst.id.clone()),
@@ -8764,10 +8967,7 @@ impl DesktopState {
         self.general_defaults_menu = None;
         let host_id = self.settings_target_host_id();
         if !self.live_mode {
-            let entry = self
-                .agent_defaults_by_host
-                .entry(host_id.0)
-                .or_default();
+            let entry = self.agent_defaults_by_host.entry(host_id.0).or_default();
             entry.default_selection = selection;
             self.show_toast("已更新全局默认 Agent");
             return;
@@ -8788,10 +8988,7 @@ impl DesktopState {
         self.general_defaults_menu = None;
         let host_id = self.settings_target_host_id();
         if !self.live_mode {
-            let entry = self
-                .agent_defaults_by_host
-                .entry(host_id.0)
-                .or_default();
+            let entry = self.agent_defaults_by_host.entry(host_id.0).or_default();
             entry.fallback_selection = selection;
             self.show_toast("已更新自动回退 Agent");
             return;
@@ -12558,4 +12755,19 @@ fn resolve_legacy_leveled_model(
         .iter()
         .find(|opt| opt.value.eq_ignore_ascii_case(level))?;
     Some((base_model.id.clone(), matched_effort.value.clone()))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserSettingsDisk {
+    #[serde(default = "default_true_bool")]
+    route_agent_to_builtin: bool,
+    #[serde(default)]
+    default_homepage: String,
+    #[serde(default)]
+    shared_profile: bool,
+}
+
+const fn default_true_bool() -> bool {
+    true
 }

@@ -43,7 +43,11 @@ pub struct WindowsExeIdentity {
     #[serde(alias = "product_name")]
     pub product_name: String,
     /// Optional case-insensitive `OriginalFilename` from signed version metadata.
-    #[serde(default, alias = "binary_name", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "binary_name",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub binary_name: Option<String>,
     pub access: AllowDeny,
 }
@@ -338,6 +342,13 @@ impl PolicyEngine {
         let user_path = profile_dir.join("computer-use.json");
         let enterprise_path = default_enterprise_requirements_path();
         Self::load_from_paths(&user_path, enterprise_path.as_deref())
+    }
+
+    /// Hot-reloads disk policy layers while preserving active per-session grants.
+    pub fn reload_from_disk(&mut self, profile_dir: &std::path::Path) {
+        let fresh = Self::load_from_disk(profile_dir);
+        self.requirements = fresh.requirements;
+        self.config = fresh.config;
     }
 
     /// Deterministic policy loader reading user JSON config and optional enterprise TOML policy.
