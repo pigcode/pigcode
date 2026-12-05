@@ -16,6 +16,7 @@ EXPECTED_PATCHES = {
     "accesskit_windows",
     "accesskit_macos",
     "accesskit_atspi_common",
+    "accesskit_unix",
 }
 
 EXPECTED_RUNE_DEPS = {"rune", "rune-kit"}
