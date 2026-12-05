@@ -246,6 +246,7 @@ impl VersionFixture {
                 claude_native_dir: Some(temp_dir.path().join("empty-claude")),
                 codex_native_dir: Some(temp_dir.path().join("empty-codex")),
                 gemini_native_dir: Some(temp_dir.path().join("empty-gemini")),
+                opencode_data_dir: Some(temp_dir.path().join("empty-opencode")),
                 claude_cli_override,
                 codex_cli_override: None,
                 agy_cli_override: None,

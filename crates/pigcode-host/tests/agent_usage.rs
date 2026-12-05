@@ -143,6 +143,7 @@ impl UsageFixture {
                 claude_native_dir: Some(temp_dir.path().join("empty-claude")),
                 codex_native_dir: Some(temp_dir.path().join("empty-codex")),
                 gemini_native_dir: Some(temp_dir.path().join("empty-gemini")),
+                opencode_data_dir: Some(temp_dir.path().join("empty-opencode")),
                 claude_cli_override: usage_config.claude_cli_override.clone(),
                 codex_cli_override: usage_config.codex_cli_override.clone(),
                 agy_cli_override: usage_config.agy_cli_override.clone(),

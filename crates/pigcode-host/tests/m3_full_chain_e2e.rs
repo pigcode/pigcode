@@ -919,6 +919,7 @@ async fn m3_full_chain_multi_instance_concurrency_usage_and_mobile_desktop_e2e()
         claude_native_dir: Some(temp.path().join("empty-claude")),
         codex_native_dir: Some(temp.path().join("empty-codex")),
         gemini_native_dir: Some(temp.path().join("empty-gemini")),
+        opencode_data_dir: Some(temp.path().join("empty-opencode")),
         claude_cli_override: None,
         codex_cli_override: None,
         agy_cli_override: Some(mock_agy.clone()),

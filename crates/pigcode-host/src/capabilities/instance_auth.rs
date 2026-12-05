@@ -197,6 +197,8 @@ pub struct InstanceScanRoots {
     pub codex_native_dir: Option<PathBuf>,
     /// Native Gemini / Antigravity config directory (`$GEMINI_HOME` or `~/.gemini`).
     pub gemini_native_dir: Option<PathBuf>,
+    /// Native OpenCode data directory (`$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`).
+    pub opencode_data_dir: Option<PathBuf>,
     /// Optional explicit Claude CLI executable override (primarily for tests).
     pub claude_cli_override: Option<PathBuf>,
     /// Optional explicit Codex CLI executable override (primarily for tests).
@@ -206,7 +208,7 @@ pub struct InstanceScanRoots {
 }
 
 impl InstanceScanRoots {
-    /// Resolves default native Claude, Codex, and Gemini directories from the current OS environment.
+    /// Resolves default native Claude, Codex, Gemini, and OpenCode directories from the OS env.
     #[must_use]
     pub fn from_env() -> Self {
         let home = home_dir();
@@ -222,10 +224,18 @@ impl InstanceScanRoots {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|h| h.join(".gemini")));
+        let opencode_data_dir = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|d| PathBuf::from(d).join("opencode"))
+            .or_else(|| {
+                home.as_ref()
+                    .map(|h| h.join(".local").join("share").join("opencode"))
+            });
         Self {
             claude_native_dir,
             codex_native_dir,
             gemini_native_dir,
+            opencode_data_dir,
             claude_cli_override: None,
             codex_cli_override: None,
             agy_cli_override: None,
@@ -526,6 +536,9 @@ impl InstanceAuthManager {
                     auth_files_for_fp.push(settings_path);
 
                     let has_token = is_non_empty_file(&token_path);
+                    let oauth_email = has_token
+                        .then(|| read_antigravity_oauth_email(&token_path))
+                        .flatten();
                     match effective_auth_method {
                         "gemini-api-key" => {
                             let has_key = env
@@ -581,9 +594,18 @@ impl InstanceAuthManager {
                                     AgentAuthState::Unauthenticated
                                 },
                                 auth_summary: Some(if has_token {
-                                    match input.gcp_project.filter(|s| !s.trim().is_empty()) {
-                                        Some(proj) => format!("Google 企业账号 · {proj}"),
-                                        None => "Google 企业账号（独立目录）".to_owned(),
+                                    match (
+                                        input.gcp_project.filter(|s| !s.trim().is_empty()),
+                                        oauth_email.as_deref(),
+                                    ) {
+                                        (Some(proj), Some(email)) => {
+                                            format!("Google 企业账号 · {proj} · {email}")
+                                        }
+                                        (Some(proj), None) => format!("Google 企业账号 · {proj}"),
+                                        (None, Some(email)) => {
+                                            format!("Google 企业账号 · {email}")
+                                        }
+                                        (None, None) => "Google 企业账号（独立目录）".to_owned(),
                                     }
                                 } else if has_proj {
                                     "Vertex / 企业配置（待登录）".to_owned()
@@ -601,7 +623,10 @@ impl InstanceAuthManager {
                                 AgentAuthState::Unauthenticated
                             },
                             auth_summary: Some(if has_token {
-                                "Google 账号（独立目录）".to_owned()
+                                oauth_email.map_or_else(
+                                    || "Google 账号（独立目录）".to_owned(),
+                                    |email| format!("已登录 · {email}"),
+                                )
                             } else {
                                 "未登录 · 请点击使用 Google 登录".to_owned()
                             }),
@@ -613,6 +638,9 @@ impl InstanceAuthManager {
                     // Default un-isolated Antigravity: plain `agy acp`, native OS login.
                     env.extend(user_env);
                     let native_has_token = inspect_native_antigravity_token_exists(
+                        self.inner.scan_roots.gemini_native_dir.as_deref(),
+                    );
+                    let native_email = inspect_native_antigravity_oauth_email(
                         self.inner.scan_roots.gemini_native_dir.as_deref(),
                     );
                     if let Some(native_dir) = self.inner.scan_roots.gemini_native_dir.as_deref() {
@@ -633,7 +661,10 @@ impl InstanceAuthManager {
                         } else {
                             AgentAuthState::Unknown
                         },
-                        auth_summary: Some("沿用本机 agy 登录".to_owned()),
+                        auth_summary: Some(native_email.map_or_else(
+                            || "沿用本机 agy 登录".to_owned(),
+                            |email| format!("已登录 · {email}"),
+                        )),
                         can_sign_in: true,
                         can_sign_out: false,
                     }
@@ -807,14 +838,42 @@ impl InstanceAuthManager {
                 env.extend(user_env);
                 let has_secrets = !input.secret_env.is_empty()
                     || input.legacy_api_key.is_some_and(|v| !v.trim().is_empty());
+                let auth_json_path = input
+                    .config_dir
+                    .map(|dir| dir.join("auth.json"))
+                    .or_else(|| {
+                        self.inner
+                            .scan_roots
+                            .opencode_data_dir
+                            .as_ref()
+                            .map(|dir| dir.join("auth.json"))
+                    });
+                if let Some(ref path) = auth_json_path {
+                    auth_files_for_fp.push(path.clone());
+                }
+                let configured_providers = auth_json_path
+                    .as_deref()
+                    .map(read_opencode_auth_providers)
+                    .unwrap_or_default();
+                let provider_summary = format_opencode_providers_summary(&configured_providers);
                 InstanceAuthInspection {
-                    auth_state: if has_secrets || input.config_dir.is_some() {
+                    auth_state: if has_secrets
+                        || input.config_dir.is_some()
+                        || provider_summary.is_some()
+                    {
                         AgentAuthState::Configured
                     } else {
                         AgentAuthState::Unknown
                     },
                     auth_summary: Some(if input.config_dir.is_some() {
-                        "独立配置目录".to_owned()
+                        provider_summary.map_or_else(
+                            || "独立配置目录".to_owned(),
+                            |s| format!("独立目录 · {s}"),
+                        )
+                    } else if let Some(summary) = provider_summary {
+                        format!("已配置 · {summary}")
+                    } else if has_secrets {
+                        "已配置凭据".to_owned()
                     } else {
                         "沿用本机 OpenCode 配置".to_owned()
                     }),
@@ -1520,9 +1579,17 @@ impl InstanceAuthManager {
                     match exit_outcome {
                         OAuthAttemptOutcome::Succeeded => {
                             if inspect_antigravity_token_exists(&config_dir) {
+                                let email = read_antigravity_oauth_email(
+                                    &config_dir
+                                        .join(ANTIGRAVITY_APP_DATA_DIR)
+                                        .join(ANTIGRAVITY_OAUTH_TOKEN_FILE),
+                                );
                                 st.phase = AgentAuthPhase::Succeeded;
                                 st.auth_state = Some(AgentAuthState::Authenticated);
-                                st.auth_summary = Some("Google 账号（独立目录）".to_owned());
+                                st.auth_summary = Some(email.map_or_else(
+                                    || "Google 账号（独立目录）".to_owned(),
+                                    |e| format!("已登录 · {e}"),
+                                ));
                                 st.message = Some("Google 账号登录成功".to_owned());
                                 true
                             } else {
@@ -3121,6 +3188,93 @@ pub fn inspect_antigravity_token_exists(config_dir: &Path) -> bool {
     )
 }
 
+/// Reads the Google account email (`id_token_email` or `email`) from an Antigravity OAuth
+/// token JSON file without exposing or retaining the underlying OAuth tokens.
+#[must_use]
+pub fn read_antigravity_oauth_email(token_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(token_path).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    value
+        .get("id_token_email")
+        .or_else(|| value.get("email"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Reads the Google account email from a native `~/.gemini` Antigravity OAuth token file.
+#[must_use]
+pub fn inspect_native_antigravity_oauth_email(native_gemini_dir: Option<&Path>) -> Option<String> {
+    let dir = native_gemini_dir?;
+    read_antigravity_oauth_email(
+        &dir.join(ANTIGRAVITY_APP_DATA_DIR)
+            .join(ANTIGRAVITY_OAUTH_TOKEN_FILE),
+    )
+    .or_else(|| {
+        read_antigravity_oauth_email(
+            &dir.join("antigravity-cli")
+                .join(ANTIGRAVITY_OAUTH_TOKEN_FILE),
+        )
+    })
+}
+
+/// Reads configured provider labels from OpenCode's `auth.json` without exposing any secret values.
+fn read_opencode_auth_providers(auth_json_path: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(auth_json_path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(obj) = value.as_object() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(u8, String)> = Vec::new();
+    for (provider_id, entry) in obj {
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        let has_cred = ["key", "access", "refresh", "token"]
+            .iter()
+            .any(|k| entry_obj.get(*k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()));
+        if !has_cred {
+            continue;
+        }
+        let slug = provider_id.trim();
+        if slug.is_empty() {
+            continue;
+        }
+        let (rank, label) = match slug.to_ascii_lowercase().as_str() {
+            "opencode-go" => (0, "OpenCode Go".to_owned()),
+            "opencode" => (1, "OpenCode".to_owned()),
+            "deepseek" => (2, "DeepSeek".to_owned()),
+            "anthropic" => (3, "Anthropic".to_owned()),
+            "openai" => (4, "OpenAI".to_owned()),
+            "google" | "gemini" => (5, "Google".to_owned()),
+            "openrouter" => (6, "OpenRouter".to_owned()),
+            "zai" | "zhipu" | "glm" => (7, "智谱".to_owned()),
+            "minimax" => (8, "MiniMax".to_owned()),
+            "kimi" | "moonshot" => (9, "Kimi".to_owned()),
+            _ => (20, slug.to_owned()),
+        };
+        if !entries.iter().any(|(_, existing)| existing == &label) {
+            entries.push((rank, label));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    entries.into_iter().map(|(_, label)| label).collect()
+}
+
+fn format_opencode_providers_summary(providers: &[String]) -> Option<String> {
+    match providers {
+        [] => None,
+        [one] => Some(one.clone()),
+        [first, second] => Some(format!("{first} / {second}")),
+        [first, second, rest @ ..] => Some(format!("{first} / {second} +{}", rest.len())),
+    }
+}
+
 /// Returns `true` when a native Antigravity OAuth token file exists under `~/.gemini`.
 #[must_use]
 pub fn inspect_native_antigravity_token_exists(native_gemini_dir: Option<&Path>) -> bool {
@@ -3666,6 +3820,7 @@ mod tests {
                 claude_native_dir: Some(dir.path().join("empty-claude")),
                 codex_native_dir: Some(dir.path().join("empty-codex")),
                 gemini_native_dir: Some(dir.path().join("empty-gemini")),
+                opencode_data_dir: Some(dir.path().join("empty-opencode")),
                 claude_cli_override: None,
                 codex_cli_override: None,
                 agy_cli_override: None,
@@ -3790,6 +3945,95 @@ mod tests {
         assert_ne!(
             api_key.auth_fingerprint, platform.auth_fingerprint,
             "switching between gemini-api-key and agent-platform must change auth_fingerprint"
+        );
+    }
+
+    #[test]
+    fn extracts_antigravity_oauth_email_and_opencode_configured_providers() {
+        let dir = TempDir::new().expect("tempdir");
+        let profile_dir = dir.path().join("profile");
+        let agy_cfg = dir.path().join("agy-isolated");
+        let agy_token_dir = agy_cfg.join(ANTIGRAVITY_APP_DATA_DIR);
+        fs::create_dir_all(&agy_token_dir).unwrap();
+        fs::write(
+            agy_token_dir.join(ANTIGRAVITY_OAUTH_TOKEN_FILE),
+            r#"{"token":{"access_token":"secret"},"auth_method":"consumer","id_token_email":"alice@gmail.com"}"#,
+        )
+        .unwrap();
+
+        let opencode_data = dir.path().join("opencode-data");
+        fs::create_dir_all(&opencode_data).unwrap();
+        fs::write(
+            opencode_data.join("auth.json"),
+            r#"{"opencode-go":{"type":"api","key":"k1"},"deepseek":{"type":"api","key":"k2"},"opendesign":{"type":"api","key":"k3"},"empty":{"type":"api","key":""}}"#,
+        )
+        .unwrap();
+
+        let manager = InstanceAuthManager::with_scan_roots(
+            profile_dir.clone(),
+            ProcessTreeRegistry::new(&profile_dir),
+            None,
+            InstanceScanRoots {
+                claude_native_dir: Some(dir.path().join("empty-claude")),
+                codex_native_dir: Some(dir.path().join("empty-codex")),
+                gemini_native_dir: Some(dir.path().join("empty-gemini")),
+                opencode_data_dir: Some(opencode_data),
+                claude_cli_override: None,
+                codex_cli_override: None,
+                agy_cli_override: None,
+            },
+        );
+
+        let agy_extra = json!({
+            "presetId": "antigravity-acp",
+            "authMethodId": "oauth-personal",
+        });
+        let empty_env = BTreeMap::new();
+        let agy_resolved = manager
+            .resolve_instance_launch(&InstanceLaunchAuthInput {
+                agent_id: "acp",
+                instance_id: "antigravity-acp",
+                binary_path: Some(Path::new("agy")),
+                launch_args: &["acp".to_owned()],
+                config_dir: Some(&agy_cfg),
+                shadow_home: None,
+                gcp_project: None,
+                gcp_location: None,
+                plain_env: &empty_env,
+                secret_env: &empty_env,
+                legacy_api_key: None,
+                extra: &agy_extra,
+            })
+            .expect("resolve agy");
+        assert_eq!(agy_resolved.inspection.auth_state, AgentAuthState::Authenticated);
+        assert_eq!(
+            agy_resolved.inspection.auth_summary.as_deref(),
+            Some("已登录 · alice@gmail.com")
+        );
+
+        let oc_extra = json!({
+            "presetId": "opencode-acp",
+        });
+        let oc_resolved = manager
+            .resolve_instance_launch(&InstanceLaunchAuthInput {
+                agent_id: "acp",
+                instance_id: "opencode-acp",
+                binary_path: Some(Path::new("opencode")),
+                launch_args: &["acp".to_owned()],
+                config_dir: None,
+                shadow_home: None,
+                gcp_project: None,
+                gcp_location: None,
+                plain_env: &empty_env,
+                secret_env: &empty_env,
+                legacy_api_key: None,
+                extra: &oc_extra,
+            })
+            .expect("resolve opencode");
+        assert_eq!(oc_resolved.inspection.auth_state, AgentAuthState::Configured);
+        assert_eq!(
+            oc_resolved.inspection.auth_summary.as_deref(),
+            Some("已配置 · OpenCode Go / DeepSeek +1")
         );
     }
 }
