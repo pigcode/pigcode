@@ -777,15 +777,28 @@ impl ComposerState {
                 out
             }
             TriggerKind::Command => {
-                let mut out: Vec<CandidateItem> = COMMAND_CANDIDATES
+                let mut matched: Vec<(u8, CandidateItem)> = COMMAND_CANDIDATES
                     .iter()
-                    .filter(|item| {
-                        q.is_empty()
-                            || item.label.to_lowercase().contains(&q)
-                            || item.description.to_lowercase().contains(&q)
+                    .filter_map(|item| {
+                        if q.is_empty() {
+                            return Some((0, item.to_item()));
+                        }
+                        let label_lower = item.label.to_lowercase();
+                        let name_lower = label_lower.trim_start_matches('/');
+                        if name_lower.starts_with(&q) || label_lower.starts_with(&q) {
+                            Some((0, item.to_item()))
+                        } else if label_lower.contains(&q) {
+                            Some((1, item.to_item()))
+                        } else if item.description.to_lowercase().contains(&q) {
+                            Some((2, item.to_item()))
+                        } else {
+                            None
+                        }
                     })
-                    .map(StaticCandidate::to_item)
                     .collect();
+                matched.sort_by_key(|(tier, _)| *tier);
+                let mut out: Vec<CandidateItem> =
+                    matched.into_iter().map(|(_, item)| item).collect();
                 let mut cap_items = rank_capability_candidates(
                     &self.available_skills,
                     &self.pending_skills,
