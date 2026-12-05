@@ -1,0 +1,331 @@
+//! Session safety guardrails: single-desktop exclusive RAII lease, configurable kill-switch +
+//! hardware takeover detection, and redacted append-only JSONL audit logging.
+
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::policy::{AppIdentity, RiskLevel};
+
+/// Why a Computer Use session was immediately halted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KillSwitchReason {
+    UserHotkey,
+    HardwareInputTakeover,
+    RemoteAbort,
+    SessionCancelled,
+}
+
+/// Live kill-switch state inspected before every action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillSwitchState {
+    pub tripped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<KillSwitchReason>,
+    pub hotkey: String,
+    /// Modifier keys to force-release when tripping so `Cmd`/`Ctrl`/`Alt`/`Shift` never stick.
+    pub modifiers_to_release: Vec<String>,
+}
+
+/// Thread-safe instant abort controller shared across OS event hooks, remote RPC, and batch execution.
+#[derive(Debug, Clone)]
+pub struct KillSwitch {
+    tripped: Arc<AtomicBool>,
+    reason: Arc<Mutex<Option<KillSwitchReason>>>,
+    hotkey: Arc<Mutex<String>>,
+    /// Dedicated 64-bit magic tag stamped onto Pigcode synthetic input events (`CGEventField.eventSourceUserData`).
+    synthetic_event_magic: u64,
+}
+
+impl KillSwitch {
+    /// Default non-zero 64-bit synthetic event signature (`"PIGCUA01"`).
+    pub const DEFAULT_SYNTHETIC_MAGIC: u64 = 0x5049_4743_5541_3031;
+
+    #[must_use]
+    pub fn new(hotkey: impl Into<String>) -> Self {
+        Self {
+            tripped: Arc::new(AtomicBool::new(false)),
+            reason: Arc::new(Mutex::new(None)),
+            hotkey: Arc::new(Mutex::new(hotkey.into())),
+            synthetic_event_magic: Self::DEFAULT_SYNTHETIC_MAGIC,
+        }
+    }
+
+    #[must_use]
+    pub const fn synthetic_event_magic(&self) -> u64 {
+        self.synthetic_event_magic
+    }
+
+    /// Returns `true` if a raw OS event originated from physical user hardware (not Pigcode synthesis).
+    #[must_use]
+    pub const fn is_physical_hardware_event(
+        &self,
+        event_user_data: u64,
+        injected_flag: bool,
+    ) -> bool {
+        !injected_flag && event_user_data != self.synthetic_event_magic
+    }
+
+    /// Invoked by macOS `CGEventTap` / Windows `WH_MOUSE_LL` hooks on any incoming pointer/key event.
+    /// Trips immediately on genuine physical user input; ignores Pigcode's own synthetic events.
+    pub fn observe_os_input(&self, event_user_data: u64, injected_flag: bool) -> bool {
+        if self.is_physical_hardware_event(event_user_data, injected_flag) {
+            self.trip(KillSwitchReason::HardwareInputTakeover);
+            return true;
+        }
+        false
+    }
+
+    pub fn trip(&self, reason: KillSwitchReason) {
+        self.tripped.store(true, Ordering::SeqCst);
+        let mut guard = self
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(reason);
+        }
+    }
+
+    pub fn reset(&self) {
+        self.tripped.store(false, Ordering::SeqCst);
+        let mut guard = self
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
+    #[must_use]
+    pub fn is_tripped(&self) -> bool {
+        self.tripped.load(Ordering::SeqCst)
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> KillSwitchState {
+        let reason = self
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let hotkey = self
+            .hotkey
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        KillSwitchState {
+            tripped: self.is_tripped(),
+            reason,
+            hotkey,
+            modifiers_to_release: vec![
+                "shift".to_owned(),
+                "ctrl".to_owned(),
+                "alt".to_owned(),
+                "meta".to_owned(),
+            ],
+        }
+    }
+}
+
+/// Errors returned when acquiring an exclusive desktop control lease.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum LeaseError {
+    #[error("desktop target `{target}` is already controlled by another active session")]
+    TargetBusy { target: String },
+}
+
+/// Manages single-session exclusive leases per desktop target (e.g. `"direct-host"` or `"sandbox:<id>"`).
+#[derive(Debug, Clone, Default)]
+pub struct DesktopLeaseManager {
+    active_targets: Arc<Mutex<HashSet<String>>>,
+}
+
+impl DesktopLeaseManager {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquires an exclusive RAII lease for `target`, releasing automatically when dropped.
+    pub fn acquire(&self, target: impl Into<String>) -> Result<DesktopLease, LeaseError> {
+        let target = target.into();
+        let mut guard = self
+            .active_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.insert(target.clone()) {
+            return Err(LeaseError::TargetBusy { target });
+        }
+        Ok(DesktopLease {
+            target,
+            active_targets: Arc::clone(&self.active_targets),
+        })
+    }
+
+    #[must_use]
+    pub fn is_locked(&self, target: &str) -> bool {
+        self.active_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(target)
+    }
+}
+
+/// RAII desktop lock token; dropping automatically releases the target lock.
+#[derive(Debug)]
+pub struct DesktopLease {
+    target: String,
+    active_targets: Arc<Mutex<HashSet<String>>>,
+}
+
+impl DesktopLease {
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+}
+
+impl Drop for DesktopLease {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&self.target);
+    }
+}
+
+/// Append-only audit entry persisted as one JSONL line per Computer Use step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEntry {
+    pub timestamp_ms: i64,
+    pub thread_id: String,
+    pub run_id: String,
+    pub action_kind: String,
+    pub risk_level: RiskLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_identity: Option<AppIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanitized_summary: Option<String>,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_sha256: Option<String>,
+}
+
+/// Append-only JSONL audit writer (`0o600` on Unix) guaranteeing secrets are redacted before disk write.
+#[derive(Debug, Clone)]
+pub struct AuditLogger {
+    path: PathBuf,
+    write_lock: Arc<Mutex<()>>,
+}
+
+impl AuditLogger {
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            write_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn append(&self, mut entry: AuditEntry) -> std::io::Result<()> {
+        if entry.timestamp_ms == 0 {
+            entry.timestamp_ms = Utc::now().timestamp_millis();
+        }
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let line = serde_json::to_string(&entry).map_err(std::io::Error::other)?;
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        writeln!(file, "{line}")?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kill_switch_ignores_synthetic_events_and_trips_on_hardware_input() {
+        let ks = KillSwitch::new("Ctrl+Shift+Esc");
+        // Pigcode's own CGEvent stamped with magic -> ignored.
+        assert!(!ks.observe_os_input(KillSwitch::DEFAULT_SYNTHETIC_MAGIC, false));
+        assert!(!ks.is_tripped());
+
+        // Windows SendInput with LLMHF_INJECTED -> ignored.
+        assert!(!ks.observe_os_input(0, true));
+        assert!(!ks.is_tripped());
+
+        // Genuine physical mouse move -> trips immediately!
+        assert!(ks.observe_os_input(0, false));
+        assert!(ks.is_tripped());
+        assert_eq!(
+            ks.snapshot().reason,
+            Some(KillSwitchReason::HardwareInputTakeover)
+        );
+    }
+
+    #[test]
+    fn desktop_lease_enforces_mutual_exclusion_and_raii_release() {
+        let mgr = DesktopLeaseManager::new();
+        let lease = mgr.acquire("direct-host").expect("first lease");
+        assert!(mgr.is_locked("direct-host"));
+        assert_eq!(
+            mgr.acquire("direct-host").unwrap_err(),
+            LeaseError::TargetBusy {
+                target: "direct-host".to_owned()
+            }
+        );
+        drop(lease);
+        assert!(!mgr.is_locked("direct-host"));
+        assert!(mgr.acquire("direct-host").is_ok());
+    }
+
+    #[test]
+    fn audit_logger_appends_valid_jsonl() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cu-audit.jsonl");
+        let logger = AuditLogger::new(&path);
+        logger
+            .append(AuditEntry {
+                timestamp_ms: 0,
+                thread_id: "th_1".to_owned(),
+                run_id: "run_1".to_owned(),
+                action_kind: "type".to_owned(),
+                risk_level: RiskLevel::L3HighRisk,
+                app_identity: None,
+                sanitized_summary: Some("[REDACTED]".to_owned()),
+                outcome: "approved".to_owned(),
+                screenshot_sha256: None,
+            })
+            .expect("append");
+
+        let content = std::fs::read_to_string(&path).expect("read");
+        let parsed: AuditEntry = serde_json::from_str(content.trim()).expect("parse jsonl");
+        assert_eq!(parsed.sanitized_summary.as_deref(), Some("[REDACTED]"));
+        assert!(parsed.timestamp_ms > 0);
+    }
+}

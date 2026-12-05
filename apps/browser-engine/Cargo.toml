@@ -1,0 +1,39 @@
+[package]
+name = "pigcode-browser-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Isolated CEF OSR Sidecar browser engine and Browser Use core (zero-port CDP, ARIA pruner, dual profiles, human takeover, and Record-to-SKILL compiler) for Pigcode."
+
+[lib]
+name = "pigcode_browser_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pigcode-browser-engine"
+path = "src/main.rs"
+
+[features]
+default = []
+# Reserved feature flag for linking `cef` (`158.x`, Apache-2.0 OR MIT) with proprietary_codecs=false.
+# Kept opt-in so fast workspace CI & headless pigcode-host builds stay zero-CEF-download.
+cef-runtime = []
+
+[dependencies]
+chrono = { workspace = true }
+clap = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

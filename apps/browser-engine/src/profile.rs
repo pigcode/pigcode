@@ -1,0 +1,317 @@
+//! Dual `CefRequestContext` profile isolation (M128+ single-level cache rules), site access
+//! policy, human takeover state machine, and Noise IK remote `localhost` proxy descriptors.
+
+use std::path::{Path, PathBuf};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use url::Url;
+
+/// Dual profile strategy backed by separate `CefRequestContext` instances.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum BrowserProfileKind {
+    /// Pure in-memory incognito profile (`cache_path = ""`); ideal for isolated automated research.
+    IsolatedMemory,
+    /// Persistent per-thread profile stored as a direct child of `root_cache_path` (`agent-<slug>`).
+    IsolatedThread { thread_slug: String },
+    /// Shared with Workbench everyday `Browser` tabs (`<root_cache_path>/default`) for seamless login/CAPTCHA handoff.
+    UserShared,
+}
+
+/// Errors returned while validating profile paths or site/upload rules.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ProfilePolicyError {
+    #[error("invalid thread profile slug `{0}` (must match `[a-zA-Z0-9_-]`, no path separators)")]
+    InvalidProfileSlug(String),
+    #[error("invalid URL `{0}`: {1}")]
+    InvalidUrl(String, String),
+    #[error("file upload path `{path}` escapes session workspace `{workspace}`")]
+    UploadOutsideWorkspace { path: String, workspace: String },
+}
+
+/// Resolves the CEF `CefRequestContextSettings.cache_path` enforcing M128+'s rule that every
+/// persistent profile MUST be a direct single-level child of `root_cache_path` (or `None` for incognito).
+pub fn resolve_profile_cache_dir(
+    root_cache_path: &Path,
+    profile: &BrowserProfileKind,
+) -> Result<Option<PathBuf>, ProfilePolicyError> {
+    match profile {
+        BrowserProfileKind::IsolatedMemory => Ok(None),
+        BrowserProfileKind::UserShared => Ok(Some(root_cache_path.join("default"))),
+        BrowserProfileKind::IsolatedThread { thread_slug } => {
+            if thread_slug.is_empty()
+                || thread_slug.len() > 64
+                || !thread_slug
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(ProfilePolicyError::InvalidProfileSlug(thread_slug.clone()));
+            }
+            Ok(Some(root_cache_path.join(format!("agent-{thread_slug}"))))
+        }
+    }
+}
+
+/// Control ownership state of a Workbench / Agent browser tab (`Take over` / `Return control`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TabControlState {
+    #[default]
+    Idle,
+    AgentControlled {
+        thread_id: String,
+        run_id: String,
+    },
+    AwaitingHumanTakeover {
+        thread_id: String,
+        reason: String,
+    },
+    HumanTakenOver {
+        thread_id: String,
+    },
+}
+
+/// Live metadata for one CEF tab managed by `pigcode-browser-engine`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TabState {
+    pub tab_id: String,
+    pub url: String,
+    pub title: String,
+    pub profile: BrowserProfileKind,
+    pub visible: bool,
+    pub control_state: TabControlState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_host_id: Option<String>,
+}
+
+/// Per-remote-host local loopback proxy rule applied strictly to that host's `CefRequestContext`
+/// (`SetPreference("proxy", ...)`), tunneling `localhost:<port>` + WebSocket HMR over Noise IK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteLoopbackProxyConfig {
+    pub remote_host_id: String,
+    /// Ephemeral local proxy endpoint (`http://127.0.0.1:<port>`).
+    pub local_proxy_url: String,
+    /// Only loopback targets (`localhost`, `127.0.0.1`, `[::1]`) route through the Noise tunnel;
+    /// public internet requests go direct unless configured otherwise.
+    #[serde(default = "default_true")]
+    pub loopback_only: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Site-level navigation and upload policy enforced by `builtin:browser-use` (independent of OS CUA).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SitePolicy {
+    #[serde(default)]
+    pub denied_domains: Vec<String>,
+    /// Optional explicit allowlist; when non-empty, only listed domains (plus `localhost`) are auto-allowed.
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    /// Domains that always escalate mutating actions to L3 human confirmation (banking, cloud billing, etc.).
+    #[serde(default = "default_sensitive_domains")]
+    pub sensitive_domains: Vec<String>,
+    /// Disallow arbitrary non-http(s) navigation (e.g. `file://`, `chrome://`, `javascript:`).
+    #[serde(default = "default_true")]
+    pub http_https_only: bool,
+}
+
+impl Default for SitePolicy {
+    fn default() -> Self {
+        Self {
+            denied_domains: Vec::new(),
+            allowed_domains: Vec::new(),
+            sensitive_domains: default_sensitive_domains(),
+            http_https_only: true,
+        }
+    }
+}
+
+fn default_sensitive_domains() -> Vec<String> {
+    vec![
+        "accounts.google.com".to_owned(),
+        "appleid.apple.com".to_owned(),
+        "login.microsoftonline.com".to_owned(),
+        "billing.stripe.com".to_owned(),
+        "dashboard.stripe.com".to_owned(),
+    ]
+}
+
+/// Result of checking a navigation target URL against [`SitePolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SiteAccessDecision {
+    Allow,
+    RequireConfirmation { reason: String },
+    Deny { reason: String },
+}
+
+impl SitePolicy {
+    /// Evaluates whether the Agent may navigate to `raw_url`.
+    pub fn evaluate_url(&self, raw_url: &str) -> Result<SiteAccessDecision, ProfilePolicyError> {
+        let parsed = Url::parse(raw_url)
+            .map_err(|e| ProfilePolicyError::InvalidUrl(raw_url.to_owned(), e.to_string()))?;
+
+        let scheme = parsed.scheme();
+        if self.http_https_only && !matches!(scheme, "http" | "https") {
+            return Ok(SiteAccessDecision::Deny {
+                reason: format!("内置浏览器策略禁止访问非 HTTP(S) 协议 `{scheme}:`"),
+            });
+        }
+
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        if host.is_empty() {
+            return Ok(SiteAccessDecision::Deny {
+                reason: "目标 URL 缺少合法主机名".to_owned(),
+            });
+        }
+
+        if self.denied_domains.iter().any(|d| host_matches(&host, d)) {
+            return Ok(SiteAccessDecision::Deny {
+                reason: format!("站点 `{host}` 已被策略列入黑名单"),
+            });
+        }
+
+        if self
+            .sensitive_domains
+            .iter()
+            .any(|d| host_matches(&host, d))
+        {
+            return Ok(SiteAccessDecision::RequireConfirmation {
+                reason: format!("站点 `{host}` 属于敏感账号/支付域，需人工确认或接管"),
+            });
+        }
+
+        let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
+        if !self.allowed_domains.is_empty()
+            && !is_loopback
+            && !self.allowed_domains.iter().any(|d| host_matches(&host, d))
+        {
+            return Ok(SiteAccessDecision::RequireConfirmation {
+                reason: format!("站点 `{host}` 不在白名单内，需人工确认后访问"),
+            });
+        }
+
+        Ok(SiteAccessDecision::Allow)
+    }
+
+    /// Confines `DOM.setFileInputFiles` uploads strictly inside the active session workspace root.
+    pub fn validate_upload_path(
+        workspace_root: &Path,
+        candidate_file: &Path,
+    ) -> Result<PathBuf, ProfilePolicyError> {
+        let canon_root = std::fs::canonicalize(workspace_root).map_err(|_| {
+            ProfilePolicyError::UploadOutsideWorkspace {
+                path: candidate_file.display().to_string(),
+                workspace: workspace_root.display().to_string(),
+            }
+        })?;
+        let canon_file = std::fs::canonicalize(candidate_file).map_err(|_| {
+            ProfilePolicyError::UploadOutsideWorkspace {
+                path: candidate_file.display().to_string(),
+                workspace: workspace_root.display().to_string(),
+            }
+        })?;
+        if !canon_file.starts_with(&canon_root) {
+            return Err(ProfilePolicyError::UploadOutsideWorkspace {
+                path: candidate_file.display().to_string(),
+                workspace: workspace_root.display().to_string(),
+            });
+        }
+        Ok(canon_file)
+    }
+}
+
+fn host_matches(host: &str, pattern: &str) -> bool {
+    let p = pattern.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    host == p || host.ends_with(&format!(".{p}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_cache_enforces_single_level_child_and_blocks_traversal() {
+        let root = Path::new("/tmp/pigcode-cef-root");
+        assert_eq!(
+            resolve_profile_cache_dir(root, &BrowserProfileKind::IsolatedMemory).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_profile_cache_dir(root, &BrowserProfileKind::UserShared).unwrap(),
+            Some(root.join("default"))
+        );
+        assert_eq!(
+            resolve_profile_cache_dir(
+                root,
+                &BrowserProfileKind::IsolatedThread {
+                    thread_slug: "th_abc-1".to_owned()
+                }
+            )
+            .unwrap(),
+            Some(root.join("agent-th_abc-1"))
+        );
+        assert!(
+            resolve_profile_cache_dir(
+                root,
+                &BrowserProfileKind::IsolatedThread {
+                    thread_slug: "../escape".to_owned()
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn site_policy_blocks_non_http_and_escalates_sensitive_domains() {
+        let policy = SitePolicy {
+            denied_domains: vec!["evil.example".to_owned()],
+            allowed_domains: vec!["docs.rs".to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.evaluate_url("http://localhost:5173").unwrap(),
+            SiteAccessDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate_url("https://docs.rs/cef").unwrap(),
+            SiteAccessDecision::Allow
+        );
+        assert!(matches!(
+            policy.evaluate_url("file:///etc/passwd").unwrap(),
+            SiteAccessDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            policy.evaluate_url("https://sub.evil.example/x").unwrap(),
+            SiteAccessDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            policy
+                .evaluate_url("https://dashboard.stripe.com/pay")
+                .unwrap(),
+            SiteAccessDecision::RequireConfirmation { .. }
+        ));
+    }
+
+    #[test]
+    fn upload_validation_rejects_paths_outside_workspace() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ok_file = ws.path().join("demo.png");
+        let bad_file = outside.path().join("secret.pem");
+        std::fs::write(&ok_file, b"ok").unwrap();
+        std::fs::write(&bad_file, b"secret").unwrap();
+
+        assert!(SitePolicy::validate_upload_path(ws.path(), &ok_file).is_ok());
+        assert!(SitePolicy::validate_upload_path(ws.path(), &bad_file).is_err());
+    }
+}

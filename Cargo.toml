@@ -5,7 +5,9 @@ members = [
     "crates/pigcode-host",
     "crates/pigcode-client",
     "crates/pigcode-terminal",
+    "crates/pigcode-computer-use",
     "apps/desktop",
+    "apps/browser-engine",
 ]
 
 [workspace.package]

@@ -1,0 +1,817 @@
+//! Codex-parity layered application policy engine (macOS, Windows, Linux) + L0–L3 risk classifier.
+//!
+//! Security invariants:
+//! 1. Hard-blocked apps (terminals, Pigcode itself, OS security/UAC/Keychain/polkit dialogs) can
+//!    NEVER be allowed by any local config, requirements layer, or session grant.
+//! 2. Layered intersection (`requirements ∩ user_config`): explicit `Deny` in either layer wins.
+//! 3. Windows non-packaged EXEs match strictly by cryptographic Authenticode identity
+//!    (`publisher_name`, `product_name`, optional `binary_name`), never by spoofable paths;
+//!    unverifiable/tampered signatures are hard-blocked.
+//! 4. High-risk L3 actions require explicit Host-side approval regardless of Agent `FullAccess`.
+
+use std::collections::{BTreeMap, HashSet};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::types::{ComputerAction, ExecutionTier, TargetContext};
+
+/// Binary allow/deny rule matching Codex `AllowDeny`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowDeny {
+    Allow,
+    Deny,
+}
+
+/// macOS app policy keyed by Bundle ID (`com.apple.calculator`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MacOsPolicyConfig {
+    #[serde(default)]
+    pub bundle_ids: BTreeMap<String, AllowDeny>,
+}
+
+/// Cryptographically verified Windows desktop EXE rule (mirrors Codex `windows.exes`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsExeIdentity {
+    /// Exact X.500 Distinguished Name from the trusted Authenticode certificate.
+    pub publisher_name: String,
+    /// Exact signed `ProductName` from version metadata.
+    pub product_name: String,
+    /// Optional case-insensitive `OriginalFilename` from signed version metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_name: Option<String>,
+    pub access: AllowDeny,
+}
+
+/// Windows app policy covering packaged AUMIDs and Authenticode-verified EXEs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsPolicyConfig {
+    #[serde(default)]
+    pub aumids: BTreeMap<String, AllowDeny>,
+    #[serde(default)]
+    pub exes: Vec<WindowsExeIdentity>,
+}
+
+/// Linux app policy extending Codex schema with `.desktop` IDs and Flatpak App IDs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxPolicyConfig {
+    #[serde(default)]
+    pub desktop_ids: BTreeMap<String, AllowDeny>,
+    #[serde(default)]
+    pub flatpak_ids: BTreeMap<String, AllowDeny>,
+}
+
+/// User/project-level Computer Use configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseConfig {
+    #[serde(default = "default_allow")]
+    pub default_app_access: AllowDeny,
+    #[serde(default)]
+    pub macos: MacOsPolicyConfig,
+    #[serde(default)]
+    pub windows: WindowsPolicyConfig,
+    #[serde(default)]
+    pub linux: LinuxPolicyConfig,
+    /// Configurable kill-switch shortcut (never forced to single-key `Esc`).
+    #[serde(default = "default_kill_switch_hotkey")]
+    pub kill_switch_hotkey: String,
+}
+
+impl Default for ComputerUseConfig {
+    fn default() -> Self {
+        Self {
+            default_app_access: AllowDeny::Allow,
+            macos: MacOsPolicyConfig::default(),
+            windows: WindowsPolicyConfig::default(),
+            linux: LinuxPolicyConfig::default(),
+            kill_switch_hotkey: default_kill_switch_hotkey(),
+        }
+    }
+}
+
+/// Enterprise/admin-enforced requirements layer intersected with [`ComputerUseConfig`] (deny-wins).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseRequirements {
+    #[serde(default = "default_true")]
+    pub allow_computer_use: bool,
+    #[serde(default)]
+    pub allow_locked_computer_use: bool,
+    #[serde(default = "default_true")]
+    pub allow_persistent_approval: bool,
+    #[serde(default = "default_allow")]
+    pub default_app_access: AllowDeny,
+    #[serde(default)]
+    pub macos: MacOsPolicyConfig,
+    #[serde(default)]
+    pub windows: WindowsPolicyConfig,
+    #[serde(default)]
+    pub linux: LinuxPolicyConfig,
+}
+
+impl Default for ComputerUseRequirements {
+    fn default() -> Self {
+        Self {
+            allow_computer_use: true,
+            allow_locked_computer_use: false,
+            allow_persistent_approval: true,
+            default_app_access: AllowDeny::Allow,
+            macos: MacOsPolicyConfig::default(),
+            windows: WindowsPolicyConfig::default(),
+            linux: LinuxPolicyConfig::default(),
+        }
+    }
+}
+
+const fn default_allow() -> AllowDeny {
+    AllowDeny::Allow
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_kill_switch_hotkey() -> String {
+    "Ctrl+Shift+Esc".to_owned()
+}
+
+/// OS-verified runtime identity of a target application window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "os", rename_all = "snake_case")]
+pub enum AppIdentity {
+    MacOs {
+        bundle_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        team_id: Option<String>,
+        #[serde(default)]
+        code_signed: bool,
+    },
+    WindowsMsix {
+        aumid: String,
+    },
+    WindowsExe {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        publisher_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original_filename: Option<String>,
+        /// True when `WinVerifyTrust` confirmed a valid trusted Authenticode signature.
+        signature_verified: bool,
+        /// True when the file had a signature block that failed cryptographic verification.
+        #[serde(default)]
+        signature_tampered: bool,
+    },
+    Linux {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desktop_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flatpak_id: Option<String>,
+        exe_name: String,
+    },
+}
+
+impl AppIdentity {
+    /// Stable canonical key used for per-session approval caching.
+    #[must_use]
+    pub fn canonical_key(&self) -> String {
+        match self {
+            Self::MacOs { bundle_id, .. } => format!("macos:{}", bundle_id.to_ascii_lowercase()),
+            Self::WindowsMsix { aumid } => format!("win-aumid:{}", aumid.to_ascii_lowercase()),
+            Self::WindowsExe {
+                publisher_name,
+                product_name,
+                original_filename,
+                ..
+            } => format!(
+                "win-exe:{}|{}|{}",
+                publisher_name.as_deref().unwrap_or(""),
+                product_name.as_deref().unwrap_or(""),
+                original_filename
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            ),
+            Self::Linux {
+                desktop_id,
+                flatpak_id,
+                exe_name,
+            } => {
+                if let Some(id) = flatpak_id {
+                    format!("linux-flatpak:{}", id.to_ascii_lowercase())
+                } else if let Some(id) = desktop_id {
+                    format!("linux-desktop:{}", id.to_ascii_lowercase())
+                } else {
+                    format!("linux-exe:{}", exe_name.to_ascii_lowercase())
+                }
+            }
+        }
+    }
+}
+
+/// Four-level risk classification enforced deterministically on the Host.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    /// Pure observation (screenshot, zoom, AX snapshot, window list).
+    L0ReadOnly,
+    /// Low-risk navigation within an allowed app (scroll, pointer move).
+    L1LowNav,
+    /// Standard interaction within an allowed app (click, drag, normal typing).
+    L2MediumInteract,
+    /// High-risk action always requiring explicit human confirmation (or takeover).
+    L3HighRisk,
+}
+
+/// Outcome of evaluating an application against the layered policy engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyDecision {
+    /// Permitted automatically (e.g. explicitly allowlisted or granted for this session).
+    Allow,
+    /// Allowed by policy, but requires first-use session approval from the user.
+    PromptUser { can_persist: bool },
+    /// Denied by either user config or admin requirements layer.
+    Denied { reason: String },
+    /// Permanently blocked (terminal, Pigcode itself, OS security dialog, tampered signature).
+    HardBlocked { reason: String },
+}
+
+const HARD_BLOCKED_MACOS_BUNDLES: &[&str] = &[
+    "com.apple.terminal",
+    "com.googlecode.iterm2",
+    "com.mitchellh.ghostty",
+    "org.alacritty",
+    "com.github.wez.wezterm",
+    "net.kovidgoyal.kitty",
+    "dev.warp.warp-stable",
+    "co.zeit.hyper",
+    "com.apple.securityagent",
+    "com.apple.keychainaccess",
+    "com.apple.coreservicesuiagent",
+    "com.apple.usernotificationcenter",
+    "com.agilebits.onepassword7",
+    "com.1password.1password",
+    "com.bitwarden.desktop",
+    "dev.pigcode.desktop",
+    "com.pigcode.desktop",
+];
+
+const HARD_BLOCKED_WINDOWS_EXES: &[&str] = &[
+    "wt.exe",
+    "windowsterminal.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "conhost.exe",
+    "alacritty.exe",
+    "wezterm-gui.exe",
+    "consent.exe",
+    "credentialuibroker.exe",
+    "logonui.exe",
+    "1password.exe",
+    "bitwarden.exe",
+    "keepassxc.exe",
+    "pigcode-desktop.exe",
+];
+
+const HARD_BLOCKED_LINUX_NAMES: &[&str] = &[
+    "org.gnome.terminal.desktop",
+    "org.gnome.console.desktop",
+    "org.kde.konsole.desktop",
+    "alacritty.desktop",
+    "kitty.desktop",
+    "org.wezfurlong.wezterm.desktop",
+    "com.mitchellh.ghostty.desktop",
+    "foot.desktop",
+    "xterm.desktop",
+    "tilix.desktop",
+    "gnome-terminal",
+    "gnome-terminal-server",
+    "konsole",
+    "alacritty",
+    "kitty",
+    "wezterm-gui",
+    "ghostty",
+    "foot",
+    "xterm",
+    "polkit-gnome-authentication-agent-1",
+    "polkit-kde-authentication-agent-1",
+    "1password",
+    "bitwarden",
+    "keepassxc",
+    "pigcode-desktop",
+];
+
+/// Deterministic Host-side policy evaluator combining admin requirements, user config, and session grants.
+#[derive(Debug, Clone)]
+pub struct PolicyEngine {
+    requirements: ComputerUseRequirements,
+    config: ComputerUseConfig,
+    session_grants: HashSet<String>,
+}
+
+impl PolicyEngine {
+    #[must_use]
+    pub fn new(requirements: ComputerUseRequirements, config: ComputerUseConfig) -> Self {
+        Self {
+            requirements,
+            config,
+            session_grants: HashSet::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn requirements(&self) -> &ComputerUseRequirements {
+        &self.requirements
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &ComputerUseConfig {
+        &self.config
+    }
+
+    /// Grants access to `identity` for the remainder of the current session (never overrides hard blocks or denies).
+    pub fn grant_for_session(&mut self, identity: &AppIdentity) {
+        self.session_grants.insert(identity.canonical_key());
+    }
+
+    /// Checks whether an application is permanently hard-blocked (terminals, Pigcode itself, OS security dialogs, password managers).
+    #[must_use]
+    pub fn hard_block_reason(identity: &AppIdentity) -> Option<String> {
+        match identity {
+            AppIdentity::MacOs { bundle_id, .. } => {
+                let lower = bundle_id.trim().to_ascii_lowercase();
+                if HARD_BLOCKED_MACOS_BUNDLES.contains(&lower.as_str())
+                    || lower.starts_with("dev.pigcode.")
+                {
+                    return Some(format!("macOS 应用 `{bundle_id}` 属于硬阻断安全目标"));
+                }
+                None
+            }
+            AppIdentity::WindowsMsix { aumid } => {
+                let lower = aumid.trim().to_ascii_lowercase();
+                if lower.contains("windowsterminal") || lower.contains("pigcode") {
+                    return Some(format!("Windows 打包应用 `{aumid}` 属于硬阻断安全目标"));
+                }
+                None
+            }
+            AppIdentity::WindowsExe {
+                original_filename,
+                signature_tampered,
+                ..
+            } => {
+                if *signature_tampered {
+                    return Some("Windows 可执行文件签名校验失败，已强制阻断".to_owned());
+                }
+                if let Some(name) = original_filename {
+                    let lower = name.trim().to_ascii_lowercase();
+                    if HARD_BLOCKED_WINDOWS_EXES.contains(&lower.as_str()) {
+                        return Some(format!("Windows 应用 `{name}` 属于硬阻断安全目标"));
+                    }
+                }
+                None
+            }
+            AppIdentity::Linux {
+                desktop_id,
+                flatpak_id,
+                exe_name,
+            } => {
+                for candidate in [
+                    desktop_id.as_deref(),
+                    flatpak_id.as_deref(),
+                    Some(exe_name.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let lower = candidate.trim().to_ascii_lowercase();
+                    if HARD_BLOCKED_LINUX_NAMES.contains(&lower.as_str())
+                        || lower.contains("polkit")
+                    {
+                        return Some(format!("Linux 应用 `{candidate}` 属于硬阻断安全目标"));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Evaluates whether Computer Use may interact with `identity`.
+    #[must_use]
+    pub fn evaluate_app(&self, identity: &AppIdentity) -> PolicyDecision {
+        if !self.requirements.allow_computer_use {
+            return PolicyDecision::Denied {
+                reason: "管理员策略已全局禁用 Computer Use".to_owned(),
+            };
+        }
+
+        if let Some(reason) = Self::hard_block_reason(identity) {
+            return PolicyDecision::HardBlocked { reason };
+        }
+
+        // Layer 1: Requirements (admin) explicit match or default.
+        let req_match = match_layer_rule(
+            identity,
+            &self.requirements.macos,
+            &self.requirements.windows,
+            &self.requirements.linux,
+        );
+        if req_match == Some(AllowDeny::Deny) {
+            return PolicyDecision::Denied {
+                reason: "管理员策略拒绝控制该应用".to_owned(),
+            };
+        }
+        let req_effective = req_match.unwrap_or(self.requirements.default_app_access);
+        if req_effective == AllowDeny::Deny {
+            return PolicyDecision::Denied {
+                reason: "管理员默认策略拒绝未列入白名单的应用".to_owned(),
+            };
+        }
+
+        // Layer 2: User config explicit match or default (deny-wins intersection).
+        let cfg_match = match_layer_rule(
+            identity,
+            &self.config.macos,
+            &self.config.windows,
+            &self.config.linux,
+        );
+        if cfg_match == Some(AllowDeny::Deny) {
+            return PolicyDecision::Denied {
+                reason: "本地配置拒绝控制该应用".to_owned(),
+            };
+        }
+        let cfg_effective = cfg_match.unwrap_or(self.config.default_app_access);
+        if cfg_effective == AllowDeny::Deny {
+            return PolicyDecision::Denied {
+                reason: "本地默认策略拒绝未列入白名单的应用".to_owned(),
+            };
+        }
+
+        // Explicitly allowlisted by user config or already granted in this session -> Allow.
+        if cfg_match == Some(AllowDeny::Allow)
+            || self.session_grants.contains(&identity.canonical_key())
+        {
+            return PolicyDecision::Allow;
+        }
+
+        PolicyDecision::PromptUser {
+            can_persist: self.requirements.allow_persistent_approval,
+        }
+    }
+
+    /// Classifies an action's deterministic risk tier given live target context and isolation tier.
+    #[must_use]
+    pub fn classify_action(
+        &self,
+        action: &ComputerAction,
+        target: &TargetContext,
+        tier: ExecutionTier,
+    ) -> RiskLevel {
+        if target.model_requested_confirmation {
+            return RiskLevel::L3HighRisk;
+        }
+
+        if action.is_read_only() {
+            return RiskLevel::L0ReadOnly;
+        }
+
+        if target.is_password_field || target.is_submit_or_financial {
+            return RiskLevel::L3HighRisk;
+        }
+
+        match action {
+            ComputerAction::MouseMove { .. } | ComputerAction::Scroll { .. } => RiskLevel::L1LowNav,
+            ComputerAction::Key { combo, .. } | ComputerAction::HoldKey { combo, .. } => {
+                if is_high_risk_shortcut(combo) {
+                    RiskLevel::L3HighRisk
+                } else {
+                    RiskLevel::L2MediumInteract
+                }
+            }
+            ComputerAction::Click { modifiers, .. } | ComputerAction::Drag { modifiers, .. } => {
+                let joined = modifiers.join("+");
+                if is_high_risk_shortcut(&joined) {
+                    RiskLevel::L3HighRisk
+                } else {
+                    RiskLevel::L2MediumInteract
+                }
+            }
+            ComputerAction::Type { .. }
+            | ComputerAction::AxPress { .. }
+            | ComputerAction::AxSetValue { .. }
+            | ComputerAction::MouseDown { .. }
+            | ComputerAction::MouseUp { .. } => {
+                let _ = tier;
+                RiskLevel::L2MediumInteract
+            }
+            ComputerAction::Screenshot { .. }
+            | ComputerAction::Zoom { .. }
+            | ComputerAction::ListWindows
+            | ComputerAction::AxSnapshot { .. }
+            | ComputerAction::CursorPosition
+            | ComputerAction::Wait { .. } => RiskLevel::L0ReadOnly,
+        }
+    }
+}
+
+fn match_layer_rule(
+    identity: &AppIdentity,
+    macos: &MacOsPolicyConfig,
+    windows: &WindowsPolicyConfig,
+    linux: &LinuxPolicyConfig,
+) -> Option<AllowDeny> {
+    match identity {
+        AppIdentity::MacOs { bundle_id, .. } => {
+            let target = bundle_id.trim();
+            macos
+                .bundle_ids
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                .map(|(_, v)| *v)
+        }
+        AppIdentity::WindowsMsix { aumid } => {
+            let target = aumid.trim();
+            windows
+                .aumids
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                .map(|(_, v)| *v)
+        }
+        AppIdentity::WindowsExe {
+            publisher_name,
+            product_name,
+            original_filename,
+            signature_verified,
+            ..
+        } => {
+            if !signature_verified {
+                // Unsigned EXEs never match cryptographic allow/deny rules; fall back to default.
+                return None;
+            }
+            let (Some(pub_name), Some(prod_name)) =
+                (publisher_name.as_deref(), product_name.as_deref())
+            else {
+                return None;
+            };
+            // Evaluate all matching rules; Deny wins if multiple match.
+            let mut matched: Option<AllowDeny> = None;
+            for rule in &windows.exes {
+                if rule.publisher_name != pub_name || rule.product_name != prod_name {
+                    continue;
+                }
+                if let Some(expected_bin) = rule.binary_name.as_deref() {
+                    let Some(actual_bin) = original_filename.as_deref() else {
+                        // Codex invariant: rule requires binary_name, missing metadata => hard deny.
+                        return Some(AllowDeny::Deny);
+                    };
+                    if !actual_bin.eq_ignore_ascii_case(expected_bin) {
+                        continue;
+                    }
+                }
+                if rule.access == AllowDeny::Deny {
+                    return Some(AllowDeny::Deny);
+                }
+                matched = Some(AllowDeny::Allow);
+            }
+            matched
+        }
+        AppIdentity::Linux {
+            desktop_id,
+            flatpak_id,
+            ..
+        } => {
+            let mut matched: Option<AllowDeny> = None;
+            if let Some(id) = flatpak_id.as_deref()
+                && let Some((_, v)) = linux
+                    .flatpak_ids
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(id))
+            {
+                if *v == AllowDeny::Deny {
+                    return Some(AllowDeny::Deny);
+                }
+                matched = Some(AllowDeny::Allow);
+            }
+            if let Some(id) = desktop_id.as_deref()
+                && let Some((_, v)) = linux
+                    .desktop_ids
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(id))
+            {
+                if *v == AllowDeny::Deny {
+                    return Some(AllowDeny::Deny);
+                }
+                matched = Some(AllowDeny::Allow);
+            }
+            matched
+        }
+    }
+}
+
+/// Detects destructive or system-escaping key combinations requiring L3 confirmation.
+#[must_use]
+pub fn is_high_risk_shortcut(combo: &str) -> bool {
+    let normalized: Vec<String> = combo
+        .split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if normalized.is_empty() {
+        return false;
+    }
+
+    let has = |token: &str| normalized.iter().any(|p| p == token);
+    let has_meta = has("cmd") || has("command") || has("super") || has("meta") || has("win");
+    let has_alt = has("alt") || has("option");
+    let has_ctrl = has("ctrl") || has("control");
+    let has_shift = has("shift");
+
+    // Quit / launcher / run dialog / force-close / lock / secure attention.
+    (has_meta && (has("q") || has("space") || has("r") || has("l")))
+        || (has_alt && (has("f4") || has("space")))
+        || (has_ctrl && has_alt && (has("delete") || has("del") || has("backspace")))
+        || (has_meta && has_shift && (has("delete") || has("backspace") || has("q")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hard_blocked_terminals_and_pigcode_cannot_be_overridden() {
+        let mut cfg = ComputerUseConfig::default();
+        cfg.macos
+            .bundle_ids
+            .insert("com.apple.Terminal".to_owned(), AllowDeny::Allow);
+        let engine = PolicyEngine::new(ComputerUseRequirements::default(), cfg);
+
+        let terminal = AppIdentity::MacOs {
+            bundle_id: "com.apple.Terminal".to_owned(),
+            team_id: Some("APPLE".to_owned()),
+            code_signed: true,
+        };
+        assert!(matches!(
+            engine.evaluate_app(&terminal),
+            PolicyDecision::HardBlocked { .. }
+        ));
+
+        let pigcode = AppIdentity::MacOs {
+            bundle_id: "dev.pigcode.desktop".to_owned(),
+            team_id: None,
+            code_signed: true,
+        };
+        assert!(matches!(
+            engine.evaluate_app(&pigcode),
+            PolicyDecision::HardBlocked { .. }
+        ));
+    }
+
+    #[test]
+    fn requirements_deny_wins_over_user_allow() {
+        let mut req = ComputerUseRequirements::default();
+        req.macos
+            .bundle_ids
+            .insert("com.figma.Desktop".to_owned(), AllowDeny::Deny);
+
+        let mut cfg = ComputerUseConfig::default();
+        cfg.macos
+            .bundle_ids
+            .insert("com.figma.Desktop".to_owned(), AllowDeny::Allow);
+
+        let engine = PolicyEngine::new(req, cfg);
+        let figma = AppIdentity::MacOs {
+            bundle_id: "com.figma.Desktop".to_owned(),
+            team_id: None,
+            code_signed: true,
+        };
+        assert!(matches!(
+            engine.evaluate_app(&figma),
+            PolicyDecision::Denied { .. }
+        ));
+    }
+
+    #[test]
+    fn windows_exe_signature_matching_enforces_codex_invariants() {
+        let mut cfg = ComputerUseConfig {
+            default_app_access: AllowDeny::Deny,
+            ..Default::default()
+        };
+        cfg.windows.exes.push(WindowsExeIdentity {
+            publisher_name: "CN=Microsoft Corporation, C=US".to_owned(),
+            product_name: "Microsoft Windows Calculator".to_owned(),
+            binary_name: Some("calc.exe".to_owned()),
+            access: AllowDeny::Allow,
+        });
+        let engine = PolicyEngine::new(ComputerUseRequirements::default(), cfg);
+
+        // Verified exact match -> Allow.
+        let valid = AppIdentity::WindowsExe {
+            publisher_name: Some("CN=Microsoft Corporation, C=US".to_owned()),
+            product_name: Some("Microsoft Windows Calculator".to_owned()),
+            original_filename: Some("CALC.EXE".to_owned()),
+            signature_verified: true,
+            signature_tampered: false,
+        };
+        assert_eq!(engine.evaluate_app(&valid), PolicyDecision::Allow);
+
+        // Missing OriginalFilename when rule specifies binary_name -> Denied.
+        let missing_bin = AppIdentity::WindowsExe {
+            publisher_name: Some("CN=Microsoft Corporation, C=US".to_owned()),
+            product_name: Some("Microsoft Windows Calculator".to_owned()),
+            original_filename: None,
+            signature_verified: true,
+            signature_tampered: false,
+        };
+        assert!(matches!(
+            engine.evaluate_app(&missing_bin),
+            PolicyDecision::Denied { .. }
+        ));
+
+        // Tampered signature -> HardBlocked.
+        let tampered = AppIdentity::WindowsExe {
+            publisher_name: Some("CN=Microsoft Corporation, C=US".to_owned()),
+            product_name: Some("Microsoft Windows Calculator".to_owned()),
+            original_filename: Some("calc.exe".to_owned()),
+            signature_verified: false,
+            signature_tampered: true,
+        };
+        assert!(matches!(
+            engine.evaluate_app(&tampered),
+            PolicyDecision::HardBlocked { .. }
+        ));
+    }
+
+    #[test]
+    fn linux_desktop_and_flatpak_policy_and_hard_blocks_work() {
+        let mut cfg = ComputerUseConfig::default();
+        cfg.linux
+            .flatpak_ids
+            .insert("org.blender.Blender".to_owned(), AllowDeny::Allow);
+        let engine = PolicyEngine::new(ComputerUseRequirements::default(), cfg);
+
+        let blender = AppIdentity::Linux {
+            desktop_id: Some("org.blender.Blender.desktop".to_owned()),
+            flatpak_id: Some("org.blender.Blender".to_owned()),
+            exe_name: "blender".to_owned(),
+        };
+        assert_eq!(engine.evaluate_app(&blender), PolicyDecision::Allow);
+
+        let polkit = AppIdentity::Linux {
+            desktop_id: None,
+            flatpak_id: None,
+            exe_name: "polkit-gnome-authentication-agent-1".to_owned(),
+        };
+        assert!(matches!(
+            engine.evaluate_app(&polkit),
+            PolicyDecision::HardBlocked { .. }
+        ));
+    }
+
+    #[test]
+    fn risk_classification_escalates_shortcuts_passwords_and_model_confirmation() {
+        let engine = PolicyEngine::new(
+            ComputerUseRequirements::default(),
+            ComputerUseConfig::default(),
+        );
+        assert_eq!(
+            engine.classify_action(
+                &ComputerAction::Screenshot { window_id: None },
+                &TargetContext::default(),
+                ExecutionTier::DirectHost,
+            ),
+            RiskLevel::L0ReadOnly
+        );
+        assert_eq!(
+            engine.classify_action(
+                &ComputerAction::Key {
+                    combo: "Cmd+Q".to_owned(),
+                    repeat: 1,
+                },
+                &TargetContext::default(),
+                ExecutionTier::DirectHost,
+            ),
+            RiskLevel::L3HighRisk
+        );
+        assert_eq!(
+            engine.classify_action(
+                &ComputerAction::Type {
+                    text: "secret".to_owned(),
+                },
+                &TargetContext {
+                    is_password_field: true,
+                    ..Default::default()
+                },
+                ExecutionTier::DirectHost,
+            ),
+            RiskLevel::L3HighRisk
+        );
+    }
+}
