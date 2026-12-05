@@ -11,15 +11,19 @@
 //! - Outbound MCP responses enforce the `4 MiB` cap (`MAX_MCP_RESPONSE_BODY_BYTES`), and captured
 //!   screenshots can be persisted to thread-scoped `AttachmentId`s via `StorageHandle`.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{HeaderMap, Method, Response, StatusCode, header};
 use pigcode_browser_engine::{
-    BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt, RecordingSession,
-    SiteAccessDecision, SitePolicy, compile_recording_to_skill_md,
+    BrowserAction, BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt,
+    BrowserBatchRequest, BrowserCommand, BrowserEngineServerHandle, BrowserProfileKind,
+    BrowserRunner, CefOsrConfig, DEFAULT_MAX_AX_BYTES, RecordingSession, SidecarClient,
+    SiteAccessDecision, SitePolicy, TabControlState, compile_recording_to_skill_md,
+    default_sidecar_socket_path, probe_cef_runtime, start_browser_engine_server,
 };
 use pigcode_computer_use::{
     ApprovalGate, ApprovalOutcome, ApprovalPrompt, AuditLogger, BatchRequest, BatchRuntime,
@@ -196,6 +200,124 @@ impl BrowserApprovalGate for HostApprovalGate {
     }
 }
 
+/// Manages lazy connection (or embedded headless startup) to the `pigcode-browser-engine` Sidecar.
+struct BrowserSidecarManager {
+    socket_path: PathBuf,
+    root_cache_path: PathBuf,
+    client: Mutex<Option<SidecarClient>>,
+    embedded_server: Mutex<Option<BrowserEngineServerHandle>>,
+    known_tabs: Mutex<HashSet<String>>,
+    runners: Mutex<HashMap<String, Arc<BrowserRunner>>>,
+    site_policy: Arc<Mutex<SitePolicy>>,
+    approval_gate: Arc<HostApprovalGate>,
+}
+
+impl BrowserSidecarManager {
+    fn new(
+        profile_dir: &Path,
+        site_policy: Arc<Mutex<SitePolicy>>,
+        approval_gate: Arc<HostApprovalGate>,
+    ) -> Self {
+        Self {
+            socket_path: default_sidecar_socket_path(profile_dir),
+            root_cache_path: profile_dir.join("browser-cache"),
+            client: Mutex::new(None),
+            embedded_server: Mutex::new(None),
+            known_tabs: Mutex::new(HashSet::new()),
+            runners: Mutex::new(HashMap::new()),
+            site_policy,
+            approval_gate,
+        }
+    }
+
+    async fn ensure_client(&self) -> Result<SidecarClient, String> {
+        {
+            let guard = self.client.lock().await;
+            if let Some(c) = guard.as_ref() {
+                return Ok(c.clone());
+            }
+        }
+
+        // 1. Prefer attaching to an already-running Desktop Sidecar on the profile socket.
+        if let Ok(client) = SidecarClient::connect(self.socket_path.clone()).await {
+            let mut guard = self.client.lock().await;
+            *guard = Some(client.clone());
+            return Ok(client);
+        }
+
+        // 2. Otherwise start the built-in compliant OSR server bound to the profile socket.
+        let mut srv_guard = self.embedded_server.lock().await;
+        if srv_guard.is_none() {
+            let cfg = CefOsrConfig::compliant(self.root_cache_path.clone(), true);
+            let handle = start_browser_engine_server(self.socket_path.clone(), cfg)
+                .await
+                .map_err(|e| format!("failed to start browser sidecar server: {e}"))?;
+            *srv_guard = Some(handle);
+        }
+        drop(srv_guard);
+
+        let client = SidecarClient::connect(self.socket_path.clone())
+            .await
+            .map_err(|e| format!("failed to connect to browser sidecar: {e}"))?;
+        let mut guard = self.client.lock().await;
+        *guard = Some(client.clone());
+        Ok(client)
+    }
+
+    async fn ensure_tab(
+        &self,
+        tab_id: &str,
+        initial_url: &str,
+        profile: BrowserProfileKind,
+    ) -> Result<(SidecarClient, Arc<BrowserRunner>), String> {
+        let client = self.ensure_client().await?;
+        let needs_create = {
+            let mut tabs = self.known_tabs.lock().await;
+            tabs.insert(tab_id.to_owned())
+        };
+        if needs_create {
+            client
+                .send_command(BrowserCommand::CreateTab {
+                    tab_id: tab_id.to_owned(),
+                    url: initial_url.to_owned(),
+                    profile,
+                    width: 1280,
+                    height: 800,
+                    scale_factor: 2.0,
+                    visible: true,
+                    remote_proxy: None,
+                })
+                .await?;
+            // Yield briefly so the Sidecar completes initial tab insertion before first CDP call.
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let mut runners = self.runners.lock().await;
+        if let Some(existing) = runners.get(tab_id) {
+            return Ok((client, Arc::clone(existing)));
+        }
+        let cdp = client.cdp_session(tab_id);
+        let policy = self.site_policy.lock().await.clone();
+        let runner = Arc::new(BrowserRunner::new(
+            cdp,
+            policy,
+            Arc::clone(&self.approval_gate) as Arc<dyn BrowserApprovalGate>,
+        ));
+        runners.insert(tab_id.to_owned(), Arc::clone(&runner));
+        Ok((client, runner))
+    }
+
+    async fn shutdown(&self) {
+        self.runners.lock().await.clear();
+        self.known_tabs.lock().await.clear();
+        *self.client.lock().await = None;
+        let srv = self.embedded_server.lock().await.take();
+        if let Some(handle) = srv {
+            handle.shutdown().await;
+        }
+    }
+}
+
 /// Live Host subsystem holding Computer Use & Browser Use runtimes, leases, kill-switch, and mounted endpoints.
 #[derive(Clone)]
 pub struct ComputerUseSubsystem {
@@ -203,6 +325,8 @@ pub struct ComputerUseSubsystem {
     browser_use_endpoint: McpBridgeEndpoint,
     kill_switch: KillSwitch,
     leases: DesktopLeaseManager,
+    backend: Arc<dyn PlatformBackend>,
+    browser_sidecar: Arc<BrowserSidecarManager>,
     _cancel_controller: Arc<CancelController>,
 }
 
@@ -211,6 +335,7 @@ impl std::fmt::Debug for ComputerUseSubsystem {
         f.debug_struct("ComputerUseSubsystem")
             .field("computer_use_endpoint", &self.computer_use_endpoint)
             .field("browser_use_endpoint", &self.browser_use_endpoint)
+            .field("browser_socket_path", &self.browser_sidecar.socket_path)
             .field("kill_switch_tripped", &self.kill_switch.is_tripped())
             .finish()
     }
@@ -236,6 +361,12 @@ impl ComputerUseSubsystem {
             backend_override.unwrap_or_else(|| Arc::new(StubPlatformBackend));
         let (cancel_controller, cancel_signal) = CancelSignal::channel();
         let approval_gate = Arc::new(HostApprovalGate::new(approvals, cancel_signal));
+        let site_policy = Arc::new(Mutex::new(SitePolicy::default()));
+        let browser_sidecar = Arc::new(BrowserSidecarManager::new(
+            profile_dir,
+            Arc::clone(&site_policy),
+            Arc::clone(&approval_gate),
+        ));
 
         let runtime = Arc::new(BatchRuntime::new(
             Arc::clone(&backend),
@@ -250,15 +381,16 @@ impl ComputerUseSubsystem {
         ));
 
         let cu_handler = Arc::new(ComputerUseMcpSubroute {
-            backend,
+            backend: Arc::clone(&backend),
             runtime,
             storage: storage.clone(),
         });
         let cu_endpoint = mcp_bridge.mount_subroute(COMPUTER_USE_SUBROUTE_PREFIX, cu_handler)?;
 
         let bu_handler = Arc::new(BrowserUseMcpSubroute {
-            site_policy: Arc::new(Mutex::new(SitePolicy::default())),
+            site_policy,
             approval_gate,
+            sidecar: Arc::clone(&browser_sidecar),
             storage,
         });
         let bu_endpoint = mcp_bridge.mount_subroute(BROWSER_USE_SUBROUTE_PREFIX, bu_handler)?;
@@ -296,6 +428,8 @@ impl ComputerUseSubsystem {
             browser_use_endpoint: bu_endpoint,
             kill_switch,
             leases,
+            backend,
+            browser_sidecar,
             _cancel_controller: Arc::new(cancel_controller),
         })
     }
@@ -318,6 +452,24 @@ impl ComputerUseSubsystem {
     #[must_use]
     pub fn leases(&self) -> &DesktopLeaseManager {
         &self.leases
+    }
+
+    #[must_use]
+    pub fn backend(&self) -> &Arc<dyn PlatformBackend> {
+        &self.backend
+    }
+
+    #[must_use]
+    pub fn browser_socket_path(&self) -> &Path {
+        &self.browser_sidecar.socket_path
+    }
+
+    pub async fn ensure_browser_client(&self) -> Result<SidecarClient, String> {
+        self.browser_sidecar.ensure_client().await
+    }
+
+    pub async fn shutdown(&self) {
+        self.browser_sidecar.shutdown().await;
     }
 }
 
@@ -507,6 +659,7 @@ impl ComputerUseMcpSubroute {
 struct BrowserUseMcpSubroute {
     site_policy: Arc<Mutex<SitePolicy>>,
     approval_gate: Arc<HostApprovalGate>,
+    sidecar: Arc<BrowserSidecarManager>,
     #[allow(dead_code)]
     storage: StorageHandle,
 }
@@ -544,18 +697,104 @@ impl BrowserUseMcpSubroute {
                     let guard = self.site_policy.lock().await;
                     guard.evaluate_url(url).map_err(|e| e.to_string())?
                 };
+                let probe = probe_cef_runtime();
                 let payload = match decision {
-                    SiteAccessDecision::Allow => json!({ "decision": "allow", "url": url }),
+                    SiteAccessDecision::Allow => {
+                        json!({ "decision": "allow", "url": url, "cefProbe": probe })
+                    }
                     SiteAccessDecision::RequireConfirmation { reason } => {
-                        json!({ "decision": "require_confirmation", "url": url, "reason": reason })
+                        json!({ "decision": "require_confirmation", "url": url, "reason": reason, "cefProbe": probe })
                     }
                     SiteAccessDecision::Deny { reason } => {
-                        json!({ "decision": "deny", "url": url, "reason": reason })
+                        json!({ "decision": "deny", "url": url, "reason": reason, "cefProbe": probe })
                     }
                 };
                 Ok(McpToolOutput::ok(
                     serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?,
                 ))
+            }
+            "browser_open" => {
+                let tab_id = args
+                    .get("tabId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("workbench-browser")
+                    .to_owned();
+                let url = args
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("about:blank")
+                    .to_owned();
+                let profile = match args.get("profile").and_then(Value::as_str) {
+                    Some("shared") => BrowserProfileKind::UserShared,
+                    Some("thread") => BrowserProfileKind::IsolatedThread {
+                        thread_slug: args
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("default")
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                            .take(48)
+                            .collect(),
+                    },
+                    _ => BrowserProfileKind::IsolatedMemory,
+                };
+                let (client, _runner) = self.sidecar.ensure_tab(&tab_id, &url, profile).await?;
+                client
+                    .send_command(BrowserCommand::Navigate {
+                        tab_id: tab_id.clone(),
+                        url: url.clone(),
+                    })
+                    .await?;
+                Ok(McpToolOutput::ok(
+                    serde_json::to_string_pretty(&json!({
+                        "tabId": tab_id,
+                        "url": url,
+                        "socket": self.sidecar.socket_path,
+                    }))
+                    .map_err(|e| e.to_string())?,
+                ))
+            }
+            "browser_snapshot" => {
+                let tab_id = args
+                    .get("tabId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("workbench-browser");
+                let max_bytes = args
+                    .get("maxBytes")
+                    .and_then(Value::as_u64)
+                    .map_or(DEFAULT_MAX_AX_BYTES, |n| (n as usize).clamp(512, 32_768));
+                self.execute_browser_batch(
+                    tab_id,
+                    args.get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("th_browser"),
+                    args.get("runId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("run_browser"),
+                    vec![BrowserAction::Snapshot { max_bytes }],
+                )
+                .await
+            }
+            "browser_screenshot" => {
+                let tab_id = args
+                    .get("tabId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("workbench-browser");
+                let full_page = args
+                    .get("fullPage")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.execute_browser_batch(
+                    tab_id,
+                    args.get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("th_browser"),
+                    args.get("runId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("run_browser"),
+                    vec![BrowserAction::Screenshot { full_page }],
+                )
+                .await
             }
             "browser_request_human" => {
                 let thread_id = args
@@ -574,6 +813,19 @@ impl BrowserUseMcpSubroute {
                     .get("reason")
                     .and_then(Value::as_str)
                     .unwrap_or("请完成登录或人机验证");
+                if let Ok(client) = self.sidecar.ensure_client().await {
+                    drop(
+                        client
+                            .send_command(BrowserCommand::SetControlState {
+                                tab_id: tab_id.to_owned(),
+                                state: TabControlState::AwaitingHumanTakeover {
+                                    thread_id: thread_id.to_owned(),
+                                    reason: reason.to_owned(),
+                                },
+                            })
+                            .await,
+                    );
+                }
                 let resumed = self
                     .approval_gate
                     .request_human_takeover(
@@ -583,6 +835,23 @@ impl BrowserUseMcpSubroute {
                         reason,
                     )
                     .await?;
+                if let Ok(client) = self.sidecar.ensure_client().await {
+                    drop(
+                        client
+                            .send_command(BrowserCommand::SetControlState {
+                                tab_id: tab_id.to_owned(),
+                                state: if resumed {
+                                    TabControlState::AgentControlled {
+                                        thread_id: thread_id.to_owned(),
+                                        run_id: run_id.to_owned(),
+                                    }
+                                } else {
+                                    TabControlState::Idle
+                                },
+                            })
+                            .await,
+                    );
+                }
                 Ok(McpToolOutput::ok(
                     serde_json::to_string_pretty(&json!({
                         "resumed": resumed,
@@ -604,10 +873,122 @@ impl BrowserUseMcpSubroute {
                     .map_err(|e| e.to_string())?,
                 ))
             }
-            "browser_run" => Ok(McpToolOutput::error(
-                "内置 CEF 浏览器 Sidecar 尚未连接到当前会话；请先在桌面端工作台打开 Browser 标签或连接 CEF Sidecar",
-            )),
+            "browser_run" => {
+                let tab_id = args
+                    .get("tabId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("workbench-browser");
+                let thread_id = args
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("th_browser");
+                let run_id = args
+                    .get("runId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("run_browser");
+                let raw_actions = args
+                    .get("actions")
+                    .cloned()
+                    .ok_or_else(|| "missing required `actions` array".to_owned())?;
+                let actions: Vec<BrowserAction> = serde_json::from_value(raw_actions)
+                    .map_err(|e| format!("invalid browser actions payload: {e}"))?;
+                self.execute_browser_batch(tab_id, thread_id, run_id, actions)
+                    .await
+            }
             other => Err(format!("unknown browser-use tool: {other}")),
+        }
+    }
+
+    async fn execute_browser_batch(
+        &self,
+        tab_id: &str,
+        thread_id: &str,
+        run_id: &str,
+        actions: Vec<BrowserAction>,
+    ) -> Result<McpToolOutput, String> {
+        let initial_url = actions
+            .iter()
+            .find_map(|a| match a {
+                BrowserAction::Navigate { url } => Some(url.as_str()),
+                _ => None,
+            })
+            .unwrap_or("about:blank");
+        let (client, runner) = self
+            .sidecar
+            .ensure_tab(tab_id, initial_url, BrowserProfileKind::IsolatedMemory)
+            .await?;
+
+        drop(
+            client
+                .send_command(BrowserCommand::SetControlState {
+                    tab_id: tab_id.to_owned(),
+                    state: TabControlState::AgentControlled {
+                        thread_id: thread_id.to_owned(),
+                        run_id: run_id.to_owned(),
+                    },
+                })
+                .await,
+        );
+
+        let report = runner
+            .run_batch(BrowserBatchRequest {
+                thread_id: thread_id.to_owned(),
+                run_id: run_id.to_owned(),
+                tab_id: tab_id.to_owned(),
+                actions,
+            })
+            .await;
+
+        let next_state = if report.awaiting_human {
+            TabControlState::AwaitingHumanTakeover {
+                thread_id: thread_id.to_owned(),
+                reason: "Agent 请求人工接管浏览器".to_owned(),
+            }
+        } else {
+            TabControlState::Idle
+        };
+        drop(
+            client
+                .send_command(BrowserCommand::SetControlState {
+                    tab_id: tab_id.to_owned(),
+                    state: next_state,
+                })
+                .await,
+        );
+
+        let mut blocks = Vec::new();
+        let mut steps_json = Vec::with_capacity(report.steps.len());
+        for step in report.steps {
+            if let Some(b64) = step.screenshot_base64 {
+                blocks.push(McpContentBlock::Image {
+                    data_base64: b64,
+                    mime_type: "image/png".to_owned(),
+                });
+            }
+            steps_json.push(json!({
+                "index": step.index,
+                "actionKind": step.action_kind,
+                "ok": step.ok,
+                "summary": step.summary,
+                "snapshot": step.snapshot,
+                "diagnosticsDelta": step.diagnostics_delta,
+                "awaitingHuman": step.awaiting_human,
+            }));
+        }
+
+        let summary_text = serde_json::to_string_pretty(&json!({
+            "tabId": report.tab_id,
+            "completed": report.completed,
+            "awaitingHuman": report.awaiting_human,
+            "steps": steps_json,
+        }))
+        .map_err(|e| e.to_string())?;
+        blocks.insert(0, McpContentBlock::Text { text: summary_text });
+
+        if report.completed {
+            Ok(McpToolOutput::ok_blocks(blocks))
+        } else {
+            Ok(McpToolOutput::error_blocks(blocks))
         }
     }
 }
@@ -658,11 +1039,45 @@ fn browser_use_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
             name: "browser_check_url".to_owned(),
-            description: "Evaluate a target URL against Pigcode built-in CEF browser site policy.".to_owned(),
+            description: "Evaluate a target URL against Pigcode built-in CEF browser site policy and inspect CEF runtime status.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": { "url": { "type": "string" } },
                 "required": ["url"]
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_open".to_owned(),
+            description: "Open or focus a tab inside Pigcode's isolated CEF OSR browser with isolated or shared profile.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "tabId": { "type": "string" },
+                    "url": { "type": "string" },
+                    "profile": { "type": "string", "enum": ["isolated", "thread", "shared"] }
+                }
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_snapshot".to_owned(),
+            description: "Capture a pruned ARIA accessibility snapshot with deterministic short refs (`e1..eN`) via zero-port CDP.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "tabId": { "type": "string" },
+                    "maxBytes": { "type": "integer" }
+                }
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_screenshot".to_owned(),
+            description: "Capture a PNG screenshot of the active built-in browser tab via zero-port CDP (returns ImageContent).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "tabId": { "type": "string" },
+                    "fullPage": { "type": "boolean" }
+                }
             }),
         },
         McpToolDescriptor {
@@ -672,6 +1087,8 @@ fn browser_use_tool_descriptors() -> Vec<McpToolDescriptor> {
                 "type": "object",
                 "properties": {
                     "tabId": { "type": "string" },
+                    "threadId": { "type": "string" },
+                    "runId": { "type": "string" },
                     "actions": { "type": "array", "items": { "type": "object" } }
                 },
                 "required": ["actions"]

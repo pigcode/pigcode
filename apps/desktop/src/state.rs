@@ -41,6 +41,7 @@ use rune_kit::diff::{DiffMode, DiffState, parse as parse_diff};
 use serde::{Deserialize, Serialize};
 
 use crate::app_update::{AppUpdateDownload, AppUpdateRelease};
+use crate::browser_pane::BrowserPaneState;
 use crate::composer::{ComposerImageDraft, ComposerState};
 use crate::host_bridge::{BridgeCommand, HostBridge, HostM3Status};
 use crate::terminal_view::TerminalViewState;
@@ -645,6 +646,7 @@ pub struct WorkbenchState {
     pub browser_url_edit: TextEdit,
     pub browser_probe: Arc<Mutex<LocalPreviewProbeStatus>>,
     pub browser_probe_snapshot: LocalPreviewProbeStatus,
+    pub browser_pane: BrowserPaneState,
     pub files: WorkspaceFilesState,
     pub terminals: HashMap<usize, TerminalViewState>,
     pub diff_state: DiffState,
@@ -730,6 +732,7 @@ impl WorkbenchState {
             browser_url_edit: TextEdit::new("http://localhost:3000"),
             browser_probe: Arc::new(Mutex::new(LocalPreviewProbeStatus::Idle)),
             browser_probe_snapshot: LocalPreviewProbeStatus::Idle,
+            browser_pane: BrowserPaneState::default(),
             files,
             terminals: HashMap::new(),
             diff_state,
@@ -789,6 +792,7 @@ impl WorkbenchState {
             browser_url_edit: TextEdit::new("http://localhost:3000"),
             browser_probe: Arc::new(Mutex::new(LocalPreviewProbeStatus::Idle)),
             browser_probe_snapshot: LocalPreviewProbeStatus::Idle,
+            browser_pane: BrowserPaneState::default(),
             files: WorkspaceFilesState::empty(),
             terminals: HashMap::new(),
             diff_state,
@@ -5462,6 +5466,9 @@ impl DesktopState {
     }
 
     pub fn on_ime(&mut self, ime: &Ime, _tx: &mut Tx) -> bool {
+        if self.workbench.browser_pane.handle_ime(ime) {
+            return true;
+        }
         if let Some(term) = self.active_bottom_terminal_mut()
             && term.handle_ime(ime)
         {

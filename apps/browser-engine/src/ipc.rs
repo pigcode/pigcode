@@ -5,8 +5,22 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::profile::{BrowserProfileKind, RemoteLoopbackProxyConfig, TabControlState};
+use crate::cdp::DiagnosticsDelta;
+use crate::profile::{BrowserProfileKind, RemoteLoopbackProxyConfig, TabControlState, TabState};
+
+/// Maximum single IPC frame payload size (`16 MiB`).
+pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Converts CEF software `OnPaint` `BGRA8` pixels into Rune `Pixels` `RGBA8` in place.
+/// Uses fixed 4-byte chunks for auto-vectorization with zero `unsafe`.
+pub fn bgra_to_rgba_in_place(buf: &mut [u8]) {
+    let (chunks, _) = buf.as_chunks_mut::<4>();
+    for px in chunks {
+        px.swap(0, 2);
+    }
+}
 
 /// Display color gamut matching Rune `Pixels` / `NativeSurface` (Display P3 & sRGB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -166,9 +180,40 @@ pub enum BrowserCommand {
         tab_id: String,
         url: String,
     },
+    GoBack {
+        tab_id: String,
+    },
+    GoForward {
+        tab_id: String,
+    },
+    Reload {
+        tab_id: String,
+    },
     SetControlState {
         tab_id: String,
         state: TabControlState,
+    },
+    /// Zero-port CDP invocation routed inside the Sidecar (`SendDevToolsMessage`).
+    CdpCall {
+        tab_id: String,
+        call_id: i32,
+        method: String,
+        #[serde(default)]
+        params: Value,
+    },
+    /// Queries current tabs known to the Sidecar.
+    ListTabs,
+    /// Drains newly observed Console/Network diagnostics for `tab_id`.
+    DrainDiagnostics {
+        tab_id: String,
+    },
+    /// Updates the zero-DOM-pollution Rune GPU target highlight overlay.
+    SetTargetHighlight {
+        tab_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect: Option<[f32; 4]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
     Shutdown,
 }
@@ -177,6 +222,11 @@ pub enum BrowserCommand {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum BrowserEvent {
+    EngineReady {
+        version: String,
+        cef_runtime_linked: bool,
+        zero_port_cdp: bool,
+    },
     FrameReady {
         tab_id: String,
         frame: FrameDelivery,
@@ -205,6 +255,36 @@ pub enum BrowserEvent {
     ControlStateChanged {
         tab_id: String,
         state: TabControlState,
+    },
+    TabList {
+        tabs: Vec<TabState>,
+    },
+    CdpResult {
+        tab_id: String,
+        call_id: i32,
+        ok: bool,
+        result: Value,
+    },
+    CdpEvent {
+        tab_id: String,
+        method: String,
+        params: Value,
+    },
+    DiagnosticsUpdated {
+        tab_id: String,
+        delta: DiagnosticsDelta,
+    },
+    TargetHighlightChanged {
+        tab_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect: Option<[f32; 4]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<String>,
+        message: String,
     },
 }
 

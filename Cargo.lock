@@ -3295,11 +3295,14 @@ checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 name = "pigcode-browser-engine"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chrono",
  "clap",
+ "png 0.18.1",
  "schemars",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3352,7 +3355,9 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "pigcode-browser-engine",
  "pigcode-client",
+ "pigcode-computer-use",
  "pigcode-host",
  "pigcode-protocol",
  "pigcode-terminal",

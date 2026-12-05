@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -38,7 +39,7 @@ pub struct CdpEvent {
 }
 
 /// Console error or uncaught JS exception captured from `Runtime.*` / `Log.*`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleDiagnostic {
     pub seq: u64,
@@ -51,7 +52,7 @@ pub struct ConsoleDiagnostic {
 }
 
 /// Failed HTTP (4xx/5xx) or network-level loading failure captured from `Network.*`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkFailureDiagnostic {
     pub seq: u64,
@@ -62,7 +63,7 @@ pub struct NetworkFailureDiagnostic {
 }
 
 /// Delta of newly arrived Console/Network diagnostics since the previous agent action.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticsDelta {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

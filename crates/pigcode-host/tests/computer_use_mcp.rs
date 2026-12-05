@@ -341,6 +341,64 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
     assert!(!skill_text.contains("TopSecret999"));
     assert!(skill_text.contains("browser_request_human"));
 
+    // 5b. Call live `browser_run` (navigate -> snapshot -> screenshot) over HTTP MCP -> zero-port Sidecar IPC!
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local test http");
+    let http_addr = http_listener.local_addr().expect("local http addr");
+    let http_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut s, _)) = http_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 512];
+            drop(s.read(&mut buf).await);
+            let body = "<html><head><title>Live Browser MCP</title></head><body><button>Ship It</button></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            drop(s.write_all(resp.as_bytes()).await);
+        }
+    });
+
+    let browser_run_resp = post_mcp_jsonrpc(
+        &cu_sub.browser_use_endpoint().url,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_run",
+                "arguments": {
+                    "tabId": "tab_mcp_e2e",
+                    "actions": [
+                        { "action": "navigate", "url": format!("http://{http_addr}/") },
+                        { "action": "snapshot" },
+                        { "action": "screenshot", "full_page": false }
+                    ]
+                }
+            }
+        }),
+    )
+    .await;
+    http_task.abort();
+    assert_eq!(browser_run_resp["result"]["isError"], false);
+    let br_blocks = browser_run_resp["result"]["content"]
+        .as_array()
+        .expect("browser_run content blocks");
+    assert_eq!(br_blocks.len(), 2);
+    assert!(
+        br_blocks[0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Ship It")
+    );
+    assert_eq!(br_blocks[1]["type"], "image");
+    assert_eq!(br_blocks[1]["mimeType"], "image/png");
+    assert!(!br_blocks[1]["data"].as_str().unwrap_or("").is_empty());
+
     // 6. Verify HostApprovalGate suspends on ApprovalBridge::request_host_tool_approval and
     // request_host_question (human takeover) and resumes cleanly even in FullAccess mode!
     let storage = runtime.storage().expect("storage").clone();

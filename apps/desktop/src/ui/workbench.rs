@@ -17,7 +17,11 @@
 #[cfg(all(target_os = "macos", not(test)))]
 use std::process::Command;
 
-use rune::{Anim, Color, El, Icon, ScrollSpec, Transition, Tx, col, el, hairline, icon, row, text};
+use pigcode_browser_engine::TabControlState;
+use rune::{
+    Align, Anim, Color, El, Icon, ScrollSpec, SurfaceFit, Transition, Tx, col, el, hairline, icon,
+    row, text,
+};
 use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::{Placement, TextInput, popover, scrim};
 
@@ -1306,23 +1310,87 @@ fn build_terminal_tab_body(seq: usize, state: &DesktopState, t: &PigcodeTheme) -
 // ============================================================================
 
 fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let bp = &state.workbench.browser_pane;
     let raw_url = state.workbench.browser_url_edit.text.trim();
     let display_url = if raw_url.is_empty() {
-        "http://localhost:3000".to_owned()
+        bp.url.clone()
     } else {
         normalize_browser_url(raw_url)
     };
     let copy_url = display_url.clone();
     let open_url = display_url.clone();
+    let launch_url = display_url.clone();
     let probe = &state.workbench.browser_probe_snapshot;
+    let err_count = bp.diagnostic_error_count();
+
+    let nav_back = el()
+        .key("wb-browser-back-btn")
+        .role("button")
+        .label("后退")
+        .help("后退")
+        .size(24.0, 24.0)
+        .radius(5.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .hover(t.hover)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(|s: &mut DesktopState| s.workbench.browser_pane.go_back())
+        .child(icon(&icons::CHEVRON_LEFT, 12.5).color(if bp.can_go_back {
+            t.text_primary
+        } else {
+            t.text_muted
+        }));
+
+    let nav_forward = el()
+        .key("wb-browser-forward-btn")
+        .role("button")
+        .label("前进")
+        .help("前进")
+        .size(24.0, 24.0)
+        .radius(5.0)
+        .center()
+        .cursor(t.interactive_cursor())
+        .hover(t.hover)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(|s: &mut DesktopState| s.workbench.browser_pane.go_forward())
+        .child(icon(&icons::CHEVRON_RIGHT, 12.5).color(if bp.can_go_forward {
+            t.text_primary
+        } else {
+            t.text_muted
+        }));
 
     let url_bar = row()
         .key("wb-browser-toolbar")
         .w_full()
         .h(38.0)
         .px(10.0)
-        .gap(6.0)
+        .gap(5.0)
         .center_y()
+        .child(nav_back)
+        .child(nav_forward)
+        .child(
+            el().key("wb-browser-probe-btn")
+                .role("button")
+                .label("刷新页面并检测服务状态")
+                .help("刷新页面")
+                .size(24.0, 24.0)
+                .radius(5.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(|s: &mut DesktopState| {
+                    let target = normalize_browser_url(s.workbench.browser_url_edit.text.trim());
+                    if s.workbench.browser_pane.connected && s.workbench.browser_pane.url == target
+                    {
+                        s.workbench.browser_pane.reload();
+                    } else {
+                        s.workbench.browser_pane.navigate(&target);
+                    }
+                    s.probe_local_preview_url();
+                })
+                .child(icon(&icons::REFRESH, 12.5).color(t.text_secondary)),
+        )
         .child(
             row()
                 .grow(1.0)
@@ -1340,11 +1408,15 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     el().grow(1.0).shrink().min_w(0.0).child(
                         TextInput::new(&state.workbench.browser_url_edit)
                             .plain()
-                            .label("本地开发预览地址")
+                            .label("内置浏览器地址栏")
                             .placeholder("http://localhost:3000")
                             .width(None)
                             .on_edit(|s: &mut DesktopState| &mut s.workbench.browser_url_edit)
                             .on_submit(|s: &mut DesktopState, _tx: &mut Tx| {
+                                let target =
+                                    normalize_browser_url(s.workbench.browser_url_edit.text.trim());
+                                s.workbench.browser_url_edit.replace_text(&target);
+                                s.workbench.browser_pane.navigate(&target);
                                 s.probe_local_preview_url();
                             })
                             .build(&t.kit)
@@ -1353,18 +1425,85 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 ),
         )
         .child(
-            el().key("wb-browser-probe-btn")
+            row()
+                .key("wb-browser-profile-btn")
                 .role("button")
-                .label("检测服务状态")
-                .help("检测服务状态")
-                .size(24.0, 24.0)
+                .label("切换隔离/共享浏览器 Profile")
+                .help("隔离 Profile（纯内存无痕）与共享 Profile（登录态复用）切换")
+                .h(24.0)
+                .px(7.0)
+                .gap(4.0)
+                .center_y()
                 .radius(5.0)
-                .center()
+                .border(0.5, t.control_border)
+                .fill(if bp.shared_profile {
+                    t.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
                 .cursor(t.interactive_cursor())
                 .hover(t.hover)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                .on_press(|s: &mut DesktopState| s.probe_local_preview_url())
-                .child(icon(&icons::REFRESH, 12.5).color(t.text_secondary)),
+                .on_press(|s: &mut DesktopState| {
+                    s.workbench.browser_pane.toggle_profile();
+                    let label = if s.workbench.browser_pane.shared_profile {
+                        "已切换至共享 Profile（支持登录态与人工接管）"
+                    } else {
+                        "已切换至隔离 Profile（纯内存无痕）"
+                    };
+                    s.show_toast(label);
+                })
+                .child(icon(&icons::SHIELD, 11.5).color(t.text_secondary))
+                .child(
+                    text(if bp.shared_profile { "共享" } else { "隔离" })
+                        .font(t.ty_small)
+                        .color(t.text_secondary)
+                        .single_line(),
+                ),
+        )
+        .child(
+            row()
+                .key("wb-browser-diag-btn")
+                .role("button")
+                .label("展开控制台与网络诊断")
+                .help("Console / Network 报错诊断抽屉")
+                .h(24.0)
+                .px(7.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .border(0.5, t.control_border)
+                .fill(if bp.diagnostics_open {
+                    t.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(|s: &mut DesktopState| {
+                    s.workbench.browser_pane.diagnostics_open =
+                        !s.workbench.browser_pane.diagnostics_open;
+                })
+                .child(icon(&icons::ALERT_CIRCLE, 11.5).color(if err_count > 0 {
+                    t.danger
+                } else {
+                    t.text_secondary
+                }))
+                .child(
+                    text(if err_count > 0 {
+                        format!("{err_count}")
+                    } else {
+                        "诊断".to_owned()
+                    })
+                    .font(t.ty_small)
+                    .color(if err_count > 0 {
+                        t.danger
+                    } else {
+                        t.text_secondary
+                    })
+                    .single_line(),
+                ),
         )
         .child(
             el().key("wb-browser-copy-url-btn")
@@ -1390,7 +1529,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .label("在系统浏览器中打开")
                 .help("在系统浏览器中打开")
                 .h(24.0)
-                .px(8.0)
+                .px(7.0)
                 .gap(4.0)
                 .center_y()
                 .radius(5.0)
@@ -1409,20 +1548,14 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     }
                     s.show_toast("已在系统浏览器打开预览地址");
                 })
-                .child(icon(&icons::EXTERNAL_LINK, 11.5).color(t.text_secondary))
-                .child(
-                    text("浏览器打开")
-                        .font(t.ty_small)
-                        .color(t.text_secondary)
-                        .single_line(),
-                ),
+                .child(icon(&icons::EXTERNAL_LINK, 11.5).color(t.text_secondary)),
         );
 
     let mut port_chips = row()
         .key("wb-browser-port-chips")
         .w_full()
-        .px(12.0)
-        .py(8.0)
+        .px(10.0)
+        .py(6.0)
         .gap(6.0)
         .center_y()
         .scroll_x();
@@ -1447,6 +1580,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
             .on_press(move |s: &mut DesktopState| {
                 s.workbench.browser_url_edit.replace_text(&click_url);
+                s.workbench.browser_pane.navigate(&click_url);
                 s.probe_local_preview_url();
             })
             .child(
@@ -1464,161 +1598,315 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         }
         port_chips = port_chips.child(chip);
     }
+    port_chips = port_chips.child(el().grow(1.0)).child(
+        text(bp.status_message.clone())
+            .font(t.ty_small)
+            .color(t.text_muted)
+            .single_line(),
+    );
 
-    let status_card = match probe {
-        LocalPreviewProbeStatus::Online {
-            status_code,
-            latency_ms,
-            title,
-        } => {
-            let code_desc = status_code
-                .map(|c| format!("HTTP {c}"))
-                .unwrap_or_else(|| "TCP 已连通".into());
-            let open_ext_url = display_url.clone();
-            let mut card = col()
-                .key("wb-browser-status-card")
+    // Ownership banner (`Take over` / `Return control`) for Agent-driven tabs.
+    let takeover_bar = match &bp.control_state {
+        TabControlState::Idle => None,
+        TabControlState::AgentControlled { .. } => Some(
+            row()
+                .key("wb-browser-takeover-bar")
                 .w_full()
-                .max_w(420.0)
-                .padding(16.0)
-                .gap(10.0)
-                .radius(10.0)
-                .border(0.5, t.hairline)
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .fill(t.field_bg)
+                .child(icon(&icons::BOT, 13.0).color(t.text_primary))
                 .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(el().size(7.0, 7.0).radius(3.5).fill(t.success))
-                        .child(
-                            text(format!("监听中 · {code_desc} · {latency_ms}ms"))
-                                .font(t.ty_ui_medium)
-                                .color(t.text_primary),
-                        ),
+                    text("Agent 正在控制内置浏览器（零端口 CDP · 零 DOM 注入）")
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .grow(1.0)
+                        .truncate(),
                 )
                 .child(
-                    text(display_url)
-                        .font(t.ty_caption)
-                        .color(t.text_muted)
-                        .truncate(),
-                );
-            if let Some(page_title) = title {
-                card = card.child(
-                    text(page_title.clone())
-                        .font(t.ty_caption)
-                        .color(t.text_secondary)
-                        .wrap(),
-                );
-            }
-            card.child(
-                row().gap(8.0).pt(4.0).child(
-                    row()
+                    el().key("wb-browser-takeover-btn")
                         .role("button")
-                        .h(28.0)
-                        .px(12.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(6.0)
+                        .h(24.0)
+                        .px(10.0)
+                        .radius(5.0)
+                        .center()
                         .fill(t.text_primary)
                         .cursor(t.interactive_cursor())
-                        .on_press(move |s: &mut DesktopState| {
-                            if !crate::state_sync::is_safe_preview_url(&open_ext_url) {
-                                s.show_toast("预览地址无效，仅支持 http:// 或 https://");
-                                return;
-                            }
-                            #[cfg(all(target_os = "macos", not(test)))]
-                            {
-                                drop(Command::new("open").arg(&open_ext_url).spawn());
-                            }
-                            s.show_toast("已在系统浏览器打开预览地址");
-                        })
-                        .child(icon(&icons::EXTERNAL_LINK, 12.5).color(t.content_bg))
-                        .child(
-                            text("在系统浏览器中打开")
-                                .font(t.ty_caption)
-                                .color(t.content_bg),
-                        ),
+                        .on_press(|s: &mut DesktopState| s.workbench.browser_pane.take_over())
+                        .child(text("接管 (Take over)").font(t.ty_small).color(t.content_bg)),
                 ),
-            )
-        }
-        LocalPreviewProbeStatus::Checking => col()
-            .key("wb-browser-status-card")
-            .w_full()
-            .max_w(420.0)
-            .padding(16.0)
-            .gap(8.0)
-            .radius(10.0)
-            .border(0.5, t.hairline)
-            .child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(icon(&icons::REFRESH, 14.0).color(t.text_muted))
-                    .child(
-                        text("正在检测本地服务…")
-                            .font(t.ty_ui)
-                            .color(t.text_secondary),
-                    ),
-            )
-            .child(text(display_url).font(t.ty_caption).color(t.text_muted)),
-        LocalPreviewProbeStatus::Idle | LocalPreviewProbeStatus::Offline { .. } => {
-            let subtitle = match probe {
-                LocalPreviewProbeStatus::Offline { reason } => reason.clone(),
-                _ => "输入本地开发服务地址按回车检测，或点击上方常用端口快速探测".into(),
-            };
-            col()
-                .key("wb-browser-status-card")
+        ),
+        TabControlState::AwaitingHumanTakeover { reason, .. } => Some(
+            row()
+                .key("wb-browser-takeover-bar")
                 .w_full()
-                .max_w(420.0)
-                .padding(16.0)
-                .gap(10.0)
-                .radius(10.0)
-                .border(0.5, t.hairline)
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .fill(t.field_bg)
+                .child(icon(&icons::HAND, 13.0).color(t.danger))
                 .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(icon(&icons::GLOBE, 15.0).color(t.text_muted))
-                        .child(
-                            text(
-                                if matches!(probe, LocalPreviewProbeStatus::Offline { .. }) {
-                                    "未检测到服务监听"
-                                } else {
-                                    "本地开发预览"
-                                },
-                            )
-                            .font(t.ty_ui_medium)
-                            .color(t.text_primary),
-                        ),
+                    text(format!("需要人工接管：{reason}"))
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .grow(1.0)
+                        .truncate(),
                 )
-                .child(text(subtitle).font(t.ty_caption).color(t.text_muted).wrap())
                 .child(
-                    row().gap(8.0).pt(4.0).child(
-                        row()
-                            .key("wb-browser-start-terminal")
-                            .role("button")
-                            .h(28.0)
-                            .px(11.0)
-                            .gap(6.0)
-                            .center_y()
-                            .radius(6.0)
-                            .border(0.5, t.control_border)
-                            .cursor(t.interactive_cursor())
-                            .hover(t.hover)
-                            .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                            .on_press(|s: &mut DesktopState| {
-                                let _ = s.open_new_workbench_terminal();
-                            })
-                            .child(icon(&icons::TERMINAL, 12.5).color(t.text_secondary))
-                            .child(
-                                text("在终端启动开发服务")
-                                    .font(t.ty_caption)
-                                    .color(t.text_primary),
-                            ),
-                    ),
+                    el().key("wb-browser-return-btn")
+                        .role("button")
+                        .h(24.0)
+                        .px(10.0)
+                        .radius(5.0)
+                        .center()
+                        .fill(t.text_primary)
+                        .cursor(t.interactive_cursor())
+                        .on_press(|s: &mut DesktopState| s.workbench.browser_pane.return_control())
+                        .child(text("完成并交还 Agent").font(t.ty_small).color(t.content_bg)),
+                ),
+        ),
+        TabControlState::HumanTakenOver { .. } => Some(
+            row()
+                .key("wb-browser-takeover-bar")
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .fill(t.field_bg)
+                .child(icon(&icons::HAND, 13.0).color(t.text_primary))
+                .child(
+                    text("当前由人工接管中，操作完成后可交还给 Agent")
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .grow(1.0)
+                        .truncate(),
                 )
-        }
+                .child(
+                    el().key("wb-browser-return-btn")
+                        .role("button")
+                        .h(24.0)
+                        .px(10.0)
+                        .radius(5.0)
+                        .center()
+                        .border(0.5, t.control_border)
+                        .cursor(t.interactive_cursor())
+                        .hover(t.hover)
+                        .on_press(|s: &mut DesktopState| s.workbench.browser_pane.return_control())
+                        .child(text("交还控制权").font(t.ty_small).color(t.text_primary)),
+                ),
+        ),
     };
 
-    col()
+    // Main viewport: live Rune `Pixels::update_rects` / `NativeSurface` canvas when connected,
+    // or crisp status launcher card before first connection.
+    let viewport = if bp.connected && bp.frame_count > 0 {
+        let surface_node = if bp.use_native_surface {
+            el().key("wb-browser-surface")
+                .w_full()
+                .h_full()
+                .native_surface(&bp.native_surface, SurfaceFit::Fill)
+                .surface_anchor(Align::Start, Align::Start)
+        } else {
+            el().key("wb-browser-surface")
+                .w_full()
+                .h_full()
+                .pixels_fit(&bp.pixels, SurfaceFit::Fit)
+                .surface_anchor(Align::Start, Align::Start)
+        };
+
+        let mut ime_anchor = el()
+            .key("wb-browser-ime-anchor")
+            .absolute(bp.ime_cursor.x as f32, bp.ime_cursor.y as f32)
+            .size(bp.ime_cursor.width.max(2) as f32, bp.ime_cursor.height.max(18) as f32);
+        if bp.focused {
+            ime_anchor = ime_anchor.ime_cursor();
+        }
+
+        let mut canvas = col()
+            .key("wb-browser-osr-canvas")
+            .focusable(true)
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .min_h(0.0)
+            .clip_soft(0.0)
+            .cursor(bp.rune_cursor())
+            .on_layout(|s: &mut DesktopState, rect| {
+                s.workbench.browser_pane.handle_layout(rect);
+            })
+            .on_pointer_move_local(|s: &mut DesktopState, ev, _tx| {
+                s.workbench.browser_pane.handle_pointer_move(ev);
+            })
+            .on_drag(|s: &mut DesktopState, drag, tx| {
+                tx.focus("wb-browser-osr-canvas", false);
+                s.workbench.browser_pane.handle_drag(drag);
+            })
+            .on_wheel(|s: &mut DesktopState, wheel, _tx| {
+                s.workbench.browser_pane.handle_wheel(wheel)
+            })
+            .on_key(|s: &mut DesktopState, ev, tx| s.workbench.browser_pane.handle_key(ev, tx))
+            .child(surface_node)
+            .child(ime_anchor);
+
+        // Secondary `PET_POPUP` overlay (`<select>` / date picker) rendered above main frame.
+        if bp.popup_visible && bp.popup_rect[2] > 0 && bp.popup_rect[3] > 0 {
+            canvas = canvas.child(
+                el().key("wb-browser-popup-overlay")
+                    .absolute(bp.popup_rect[0] as f32, bp.popup_rect[1] as f32)
+                    .size(bp.popup_rect[2] as f32, bp.popup_rect[3] as f32)
+                    .radius(4.0)
+                    .pixels(&bp.popup_pixels),
+            );
+        }
+
+        // Zero-DOM-pollution Rune GPU target highlight overlay when Agent acts on an element.
+        if let Some(([hx, hy, hw, hh], label)) = &bp.target_highlight {
+            let mut hl = el()
+                .key("wb-browser-agent-highlight")
+                .absolute(*hx, *hy)
+                .size(hw.max(4.0), hh.max(4.0))
+                .radius(4.0)
+                .border(1.5, t.text_primary);
+            if let Some(lbl) = label {
+                hl = hl.child(
+                    el().absolute(0.0, -20.0)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(3.0)
+                        .fill(t.text_primary)
+                        .child(text(lbl.clone()).font(t.ty_small).color(t.content_bg)),
+                );
+            }
+            canvas = canvas.child(hl);
+        }
+
+        // Active CJK IME preedit pill anchored at the web input caret.
+        if let Some(preedit) = &bp.ime_preedit {
+            canvas = canvas.child(
+                el().key("wb-browser-ime-preedit")
+                    .absolute(bp.ime_cursor.x as f32, bp.ime_cursor.y as f32)
+                    .px(5.0)
+                    .py(2.0)
+                    .radius(3.0)
+                    .fill(t.text_primary)
+                    .child(text(preedit.clone()).font(t.ty_small).color(t.content_bg)),
+            );
+        }
+        canvas
+    } else {
+        let subtitle = match probe {
+            LocalPreviewProbeStatus::Online {
+                status_code,
+                latency_ms,
+                title,
+            } => format!(
+                "服务监听中（HTTP {} · {}ms）{}",
+                status_code.map_or_else(|| "TCP".into(), |c| c.to_string()),
+                latency_ms,
+                title
+                    .as_deref()
+                    .map(|tt| format!(" · {tt}"))
+                    .unwrap_or_default()
+            ),
+            LocalPreviewProbeStatus::Checking => "正在检测本地服务…".to_owned(),
+            LocalPreviewProbeStatus::Offline { reason } => reason.clone(),
+            LocalPreviewProbeStatus::Idle => {
+                if bp.cef_dynamic_lib_present {
+                    "已检测到本地 CEF 动态运行时，点击下方启动内置浏览器视口（支持零端口 CDP 与 Agent 接管）"
+                        .to_owned()
+                } else {
+                    "点击下方启动内置 OSR 浏览器视口，或在地址栏输入网址按回车直连（支持零端口 CDP 与 Agent 接管；安装预签名 CEF 包后自动切换完整 Chromium）"
+                        .to_owned()
+                }
+            }
+        };
+
+        col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .px(20.0)
+            .py(24.0)
+            .child(
+                col()
+                    .key("wb-browser-status-card")
+                    .w_full()
+                    .max_w(440.0)
+                    .padding(16.0)
+                    .gap(10.0)
+                    .radius(10.0)
+                    .border(0.5, t.hairline)
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(icon(&icons::GLOBE, 15.0).color(t.text_primary))
+                            .child(
+                                text("Pigcode 内置浏览器（Sidecar OSR）")
+                                    .font(t.ty_ui_medium)
+                                    .color(t.text_primary),
+                            ),
+                    )
+                    .child(text(subtitle).font(t.ty_caption).color(t.text_muted).wrap())
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .pt(4.0)
+                            .child(
+                                row()
+                                    .key("wb-browser-launch-osr")
+                                    .role("button")
+                                    .h(28.0)
+                                    .px(12.0)
+                                    .gap(6.0)
+                                    .center_y()
+                                    .radius(6.0)
+                                    .fill(t.text_primary)
+                                    .cursor(t.interactive_cursor())
+                                    .on_press(move |s: &mut DesktopState| {
+                                        s.workbench.browser_pane.navigate(&launch_url);
+                                        s.probe_local_preview_url();
+                                    })
+                                    .child(icon(&icons::GLOBE, 12.5).color(t.content_bg))
+                                    .child(
+                                        text("启动内置浏览器视口")
+                                            .font(t.ty_caption)
+                                            .color(t.content_bg),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .key("wb-browser-start-terminal")
+                                    .role("button")
+                                    .h(28.0)
+                                    .px(11.0)
+                                    .gap(6.0)
+                                    .center_y()
+                                    .radius(6.0)
+                                    .border(0.5, t.control_border)
+                                    .cursor(t.interactive_cursor())
+                                    .hover(t.hover)
+                                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                                    .on_press(|s: &mut DesktopState| {
+                                        let _ = s.open_new_workbench_terminal();
+                                    })
+                                    .child(icon(&icons::TERMINAL, 12.5).color(t.text_secondary))
+                                    .child(
+                                        text("在终端启动开发服务")
+                                            .font(t.ty_caption)
+                                            .color(t.text_primary),
+                                    ),
+                            ),
+                    ),
+            )
+    };
+
+    let mut root = col()
         .key("wb-browser-pane")
         .w_full()
         .grow(1.0)
@@ -1628,16 +1916,58 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(url_bar)
         .child(hairline(t.hairline).w_full())
         .child(port_chips)
-        .child(hairline(t.hairline).w_full())
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .center()
-                .px(20.0)
-                .py(24.0)
-                .child(status_card),
-        )
+        .child(hairline(t.hairline).w_full());
+
+    if let Some(bar) = takeover_bar {
+        root = root.child(bar).child(hairline(t.hairline).w_full());
+    }
+    root = root.child(viewport);
+
+    if bp.diagnostics_open {
+        let mut diag_list = col()
+            .key("wb-browser-diagnostics")
+            .w_full()
+            .h(132.0)
+            .px(10.0)
+            .py(6.0)
+            .gap(4.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .fill(t.field_bg);
+        if bp.console_errors.is_empty() && bp.network_failures.is_empty() {
+            diag_list = diag_list.child(
+                text("暂无 Console 报错或 Network 4xx/5xx 失败请求")
+                    .font(t.ty_small)
+                    .color(t.text_muted),
+            );
+        } else {
+            for e in &bp.console_errors {
+                diag_list = diag_list.child(
+                    text(format!("[console.{}] {}", e.level, e.message))
+                        .font(t.ty_small)
+                        .color(t.danger)
+                        .truncate(),
+                );
+            }
+            for n in &bp.network_failures {
+                diag_list = diag_list.child(
+                    text(format!(
+                        "[network {}] {} — {}",
+                        n.status.map_or_else(|| "ERR".into(), |s| s.to_string()),
+                        n.url,
+                        n.reason
+                    ))
+                    .font(t.ty_small)
+                    .color(t.danger)
+                    .truncate(),
+                );
+            }
+        }
+        root = root.child(hairline(t.hairline).w_full()).child(diag_list);
+    }
+
+    root
 }
 
 fn build_checkpoints_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {

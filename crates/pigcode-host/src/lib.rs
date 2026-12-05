@@ -1040,7 +1040,8 @@ impl HostRuntime {
         running.scheduler.shutdown().await;
         running.acp_adapter.dispose_all().await;
 
-        // Step 3: Stop shared local MCP bridge and local admin socket server.
+        // Step 3: Stop browser sidecar, shared local MCP bridge, and local admin socket server.
+        running.computer_use.shutdown().await;
         running.mcp_bridge.shutdown().await;
         running.admin_server.shutdown().await;
 

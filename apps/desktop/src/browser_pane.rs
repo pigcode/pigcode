@@ -1,0 +1,662 @@
+//! Built-in CEF OSR Browser pane state for `pigcode-desktop` (Rune).
+//!
+//! Architecture invariants:
+//! - Connects to `pigcode-browser-engine` over local owner-only IPC (`AF_UNIX` / Named Pipe) —
+//!   zero TCP debug ports, zero `unsafe` in `pigcode-desktop`.
+//! - Renders software OSR dirty frames through `rune::Pixels::update_rects` (steady-state zero GPU
+//!   texture reallocation) and reserves a `rune::NativeSurface` slot for zero-copy GPU delivery.
+//! - Renders secondary `PET_POPUP` overlays (`<select>`, date pickers) via a dedicated `Pixels`
+//!   layer positioned at `popup_rect`.
+//! - Routes window-level `App::on_ime` events to Sidecar `ImePreedit` / `ImeCommit` / `ImeCancel`
+//!   and positions Rune's `.ime_cursor()` anchor from `ImeCursorRectChanged`.
+//! - Draws zero-DOM-pollution Agent target highlights and `Take over / Return control` banners
+//!   strictly on the Rune GPU layer.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use pigcode_browser_engine::{
+    BrowserCommand, BrowserEvent, BrowserProfileKind, CefOsrConfig, ConsoleDiagnostic,
+    FrameDelivery, ImeCursorRect, InputForwardEvent, NetworkFailureDiagnostic, SidecarClient,
+    TabControlState, default_sidecar_socket_path, probe_cef_runtime, read_shm_frame,
+    start_browser_engine_server,
+};
+use rune::{
+    Cursor, Drag, Ime, Key, KeyEvent, NativeSurface, Phase, Pixels, PointerEvent, Tx, WheelEvent,
+};
+
+/// Maximum Console/Network diagnostic entries retained in the Workbench Browser drawer.
+const MAX_UI_DIAGNOSTICS: usize = 64;
+
+/// Live state for the Workbench `Browser` tab backed by `pigcode-browser-engine`.
+pub struct BrowserPaneState {
+    pub tab_id: String,
+    pub url: String,
+    pub title: String,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub is_loading: bool,
+    pub focused: bool,
+    pub shared_profile: bool,
+    pub control_state: TabControlState,
+    pub pixels: Pixels,
+    pub popup_pixels: Pixels,
+    pub native_surface: NativeSurface,
+    pub use_native_surface: bool,
+    pub popup_visible: bool,
+    pub popup_rect: [i32; 4],
+    pub ime_cursor: ImeCursorRect,
+    pub ime_preedit: Option<String>,
+    pub cursor_name: String,
+    pub viewport_w: u32,
+    pub viewport_h: u32,
+    pub frame_count: u64,
+    pub connected: bool,
+    pub cef_runtime_linked: bool,
+    pub cef_dynamic_lib_present: bool,
+    pub status_message: String,
+    pub diagnostics_open: bool,
+    pub console_errors: VecDeque<ConsoleDiagnostic>,
+    pub network_failures: VecDeque<NetworkFailureDiagnostic>,
+    pub target_highlight: Option<([f32; 4], Option<String>)>,
+    cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<BrowserCommand>>,
+    pending_events: Arc<Mutex<VecDeque<BrowserEvent>>>,
+    frame_dir: Arc<Mutex<Option<PathBuf>>>,
+    wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    profile_dir: Option<PathBuf>,
+}
+
+impl Default for BrowserPaneState {
+    fn default() -> Self {
+        let probe = probe_cef_runtime();
+        Self {
+            tab_id: "workbench-browser".to_owned(),
+            url: "http://localhost:3000".to_owned(),
+            title: "内置浏览器".to_owned(),
+            can_go_back: false,
+            can_go_forward: false,
+            is_loading: false,
+            focused: false,
+            shared_profile: false,
+            control_state: TabControlState::Idle,
+            pixels: Pixels::new(),
+            popup_pixels: Pixels::new(),
+            native_surface: NativeSurface::new(),
+            use_native_surface: false,
+            popup_visible: false,
+            popup_rect: [0, 0, 0, 0],
+            ime_cursor: ImeCursorRect {
+                x: 24,
+                y: 68,
+                width: 2,
+                height: 22,
+            },
+            ime_preedit: None,
+            cursor_name: "default".to_owned(),
+            viewport_w: 800,
+            viewport_h: 520,
+            frame_count: 0,
+            connected: false,
+            cef_runtime_linked: probe.cef_feature_compiled,
+            cef_dynamic_lib_present: probe.dynamic_library_present,
+            status_message: if probe.dynamic_library_present && probe.cef_feature_compiled {
+                "CEF OSR 运行时就绪".to_owned()
+            } else {
+                "内置软件 OSR 引擎就绪（零端口 CDP）".to_owned()
+            },
+            diagnostics_open: false,
+            console_errors: VecDeque::new(),
+            network_failures: VecDeque::new(),
+            target_highlight: None,
+            cmd_tx: None,
+            pending_events: Arc::new(Mutex::new(VecDeque::new())),
+            frame_dir: Arc::new(Mutex::new(None)),
+            wake_cb: None,
+            profile_dir: None,
+        }
+    }
+}
+
+impl BrowserPaneState {
+    pub fn attach_runtime_context(
+        &mut self,
+        profile_dir: PathBuf,
+        wake_cb: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.profile_dir = Some(profile_dir);
+        self.wake_cb = Some(wake_cb);
+    }
+
+    /// Lazily connects to `<profile_dir>/run/browser-engine.sock` (or starts the local Sidecar
+    /// server bound to that profile socket) on a dedicated background Tokio worker thread.
+    pub fn ensure_connected(&mut self, initial_url: &str) {
+        if self.cmd_tx.is_some() {
+            return;
+        }
+        let profile_dir = self
+            .profile_dir
+            .clone()
+            .unwrap_or_else(resolve_active_profile_dir);
+        let socket_path = default_sidecar_socket_path(&profile_dir);
+        let root_cache_path = profile_dir.join("browser-cache");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BrowserCommand>();
+        self.cmd_tx = Some(tx);
+
+        let pending = Arc::clone(&self.pending_events);
+        let frame_dir_slot = Arc::clone(&self.frame_dir);
+        let wake = self.wake_cb.clone();
+        let pixels = self.pixels.clone();
+        let popup_pixels = self.popup_pixels.clone();
+        let tab_id = self.tab_id.clone();
+        let start_url = initial_url.to_owned();
+        let profile = self.profile_kind();
+        let width = self.viewport_w;
+        let height = self.viewport_h;
+        self.status_message = "正在连接内置浏览器引擎…".to_owned();
+
+        drop(
+            std::thread::Builder::new()
+                .name("pigcode-browser-ipc".to_owned())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+                    rt.block_on(async move {
+                        let mut _owned_server = None;
+                        let client = match SidecarClient::connect(socket_path.clone()).await {
+                            Ok(c) => c,
+                            Err(_) => {
+                                let cfg = CefOsrConfig::compliant(root_cache_path, false);
+                                match start_browser_engine_server(socket_path.clone(), cfg).await {
+                                    Ok(srv) => {
+                                        _owned_server = Some(srv);
+                                        match SidecarClient::connect(socket_path.clone()).await {
+                                            Ok(c) => c,
+                                            Err(err) => {
+                                                push_event(
+                                                    &pending,
+                                                    BrowserEvent::Error {
+                                                        tab_id: Some(tab_id),
+                                                        message: format!("连接 Sidecar 失败: {err}"),
+                                                    },
+                                                    wake.as_ref(),
+                                                );
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        push_event(
+                                            &pending,
+                                            BrowserEvent::Error {
+                                                tab_id: Some(tab_id),
+                                                message: format!("启动 Sidecar 失败: {err}"),
+                                            },
+                                            wake.as_ref(),
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+
+                        let fdir = client.frame_dir().to_path_buf();
+                        *frame_dir_slot
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = Some(fdir.clone());
+
+                        let mut ev_rx = client.subscribe_events();
+                        drop(
+                            client
+                                .send_command(BrowserCommand::CreateTab {
+                                    tab_id: tab_id.clone(),
+                                    url: start_url,
+                                    profile,
+                                    width,
+                                    height,
+                                    scale_factor: 2.0,
+                                    visible: true,
+                                    remote_proxy: None,
+                                })
+                                .await,
+                        );
+
+                        loop {
+                            tokio::select! {
+                                Some(cmd) = rx.recv() => {
+                                    let shutdown = matches!(cmd, BrowserCommand::Shutdown);
+                                    if client.send_command(cmd).await.is_err() || shutdown {
+                                        break;
+                                    }
+                                }
+                                Ok(evt) = ev_rx.recv() => {
+                                    // Upload RGBA dirty rects straight onto `rune::Pixels` on the
+                                    // worker thread (zero UI rebuild needed for steady-state frames!).
+                                    match &evt {
+                                        BrowserEvent::FrameReady {
+                                            frame: FrameDelivery::SoftwareDirtyRects {
+                                                width,
+                                                height,
+                                                dirty_rects,
+                                                shm_key,
+                                                ..
+                                            },
+                                            ..
+                                        } => {
+                                            if let Ok(rgba) = read_shm_frame(&fdir, shm_key) {
+                                                pixels.update_rects(*width, *height, &rgba, dirty_rects);
+                                            }
+                                        }
+                                        BrowserEvent::PopupUpdated { popup, .. } => {
+                                            if popup.visible
+                                                && let Some(key) = popup.shm_key.as_deref()
+                                                && let Ok(rgba) = read_shm_frame(&fdir, key)
+                                            {
+                                                let pw = popup.rect[2].max(1) as u32;
+                                                let ph = popup.rect[3].max(1) as u32;
+                                                popup_pixels.update_rects(
+                                                    pw,
+                                                    ph,
+                                                    &rgba,
+                                                    &[[0, 0, pw, ph]],
+                                                );
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    push_event(&pending, evt, wake.as_ref());
+                                }
+                                else => break,
+                            }
+                        }
+
+                        if let Some(srv) = _owned_server {
+                            srv.shutdown().await;
+                        }
+                    });
+                }),
+        );
+    }
+
+    #[must_use]
+    pub fn profile_kind(&self) -> BrowserProfileKind {
+        if self.shared_profile {
+            BrowserProfileKind::UserShared
+        } else {
+            BrowserProfileKind::IsolatedMemory
+        }
+    }
+
+    pub fn send(&self, cmd: BrowserCommand) {
+        if let Some(tx) = &self.cmd_tx {
+            drop(tx.send(cmd));
+        }
+    }
+
+    pub fn navigate(&mut self, url: &str) {
+        self.url = url.to_owned();
+        self.is_loading = true;
+        self.ensure_connected(url);
+        self.send(BrowserCommand::Navigate {
+            tab_id: self.tab_id.clone(),
+            url: url.to_owned(),
+        });
+    }
+
+    pub fn go_back(&self) {
+        self.send(BrowserCommand::GoBack {
+            tab_id: self.tab_id.clone(),
+        });
+    }
+
+    pub fn go_forward(&self) {
+        self.send(BrowserCommand::GoForward {
+            tab_id: self.tab_id.clone(),
+        });
+    }
+
+    pub fn reload(&mut self) {
+        self.is_loading = true;
+        self.send(BrowserCommand::Reload {
+            tab_id: self.tab_id.clone(),
+        });
+    }
+
+    pub fn toggle_profile(&mut self) {
+        self.shared_profile = !self.shared_profile;
+        let url = self.url.clone();
+        self.send(BrowserCommand::CloseTab {
+            tab_id: self.tab_id.clone(),
+        });
+        self.send(BrowserCommand::CreateTab {
+            tab_id: self.tab_id.clone(),
+            url,
+            profile: self.profile_kind(),
+            width: self.viewport_w,
+            height: self.viewport_h,
+            scale_factor: 2.0,
+            visible: true,
+            remote_proxy: None,
+        });
+    }
+
+    /// Switches ownership between `AgentControlled` / `AwaitingHumanTakeover` and `HumanTakenOver`
+    /// (`Take over` / `Return control` bar).
+    pub fn take_over(&mut self) {
+        let tid = match &self.control_state {
+            TabControlState::AgentControlled { thread_id, .. }
+            | TabControlState::AwaitingHumanTakeover { thread_id, .. }
+            | TabControlState::HumanTakenOver { thread_id } => thread_id.clone(),
+            TabControlState::Idle => "manual".to_owned(),
+        };
+        let next = TabControlState::HumanTakenOver { thread_id: tid };
+        self.control_state = next.clone();
+        self.send(BrowserCommand::SetControlState {
+            tab_id: self.tab_id.clone(),
+            state: next,
+        });
+    }
+
+    pub fn return_control(&mut self) {
+        let next = TabControlState::Idle;
+        self.control_state = next.clone();
+        self.target_highlight = None;
+        self.send(BrowserCommand::SetControlState {
+            tab_id: self.tab_id.clone(),
+            state: next,
+        });
+    }
+
+    pub fn handle_layout(&mut self, rect: [f32; 4]) {
+        if rect[2] < 120.0 || rect[3] < 80.0 {
+            return;
+        }
+        let next_w = (rect[2].round() as u32).clamp(320, 1920);
+        let next_h = (rect[3].round() as u32).clamp(200, 1280);
+        if (next_w, next_h) == (self.viewport_w, self.viewport_h) {
+            return;
+        }
+        self.viewport_w = next_w;
+        self.viewport_h = next_h;
+        self.send(BrowserCommand::ResizeTab {
+            tab_id: self.tab_id.clone(),
+            width: next_w,
+            height: next_h,
+            scale_factor: 2.0,
+        });
+    }
+
+    pub fn handle_pointer_move(&self, ev: PointerEvent) {
+        self.send(BrowserCommand::ForwardInput {
+            tab_id: self.tab_id.clone(),
+            event: InputForwardEvent::MouseMove {
+                x: ev.x,
+                y: ev.y,
+                mouse_leave: false,
+                modifiers: 0,
+            },
+        });
+    }
+
+    pub fn handle_drag(&mut self, drag: &Drag) {
+        match drag.phase {
+            Phase::Down => {
+                self.focused = true;
+                self.send(BrowserCommand::ForwardInput {
+                    tab_id: self.tab_id.clone(),
+                    event: InputForwardEvent::MouseClick {
+                        x: drag.start_x,
+                        y: drag.start_y,
+                        button: "left".to_owned(),
+                        pressed: true,
+                        click_count: drag.clicks.clamp(1, 3) as u8,
+                        modifiers: 0,
+                    },
+                });
+            }
+            Phase::Move => {
+                self.send(BrowserCommand::ForwardInput {
+                    tab_id: self.tab_id.clone(),
+                    event: InputForwardEvent::MouseMove {
+                        x: drag.x,
+                        y: drag.y,
+                        mouse_leave: false,
+                        modifiers: 0,
+                    },
+                });
+            }
+            Phase::Up => {
+                self.send(BrowserCommand::ForwardInput {
+                    tab_id: self.tab_id.clone(),
+                    event: InputForwardEvent::MouseClick {
+                        x: drag.x,
+                        y: drag.y,
+                        button: "left".to_owned(),
+                        pressed: false,
+                        click_count: 1,
+                        modifiers: 0,
+                    },
+                });
+            }
+        }
+    }
+
+    pub fn handle_wheel(&self, wheel: WheelEvent) -> bool {
+        self.send(BrowserCommand::ForwardInput {
+            tab_id: self.tab_id.clone(),
+            event: InputForwardEvent::MouseWheel {
+                x: 100.0,
+                y: 100.0,
+                delta_x: wheel.dx,
+                delta_y: wheel.dy,
+                modifiers: 0,
+            },
+        });
+        true
+    }
+
+    pub fn handle_key(&mut self, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+        if !self.focused {
+            return false;
+        }
+        // While CJK IME preedit is active, avoid forwarding duplicate character keys.
+        if self.ime_preedit.is_some() && matches!(ev.key, Key::Text(_)) {
+            return true;
+        }
+        let (dom_code, text) = match &ev.key {
+            Key::Enter => ("Enter".to_owned(), None),
+            Key::Backspace => ("Backspace".to_owned(), None),
+            Key::Tab => ("Tab".to_owned(), None),
+            Key::Escape => ("Escape".to_owned(), None),
+            Key::Up => ("ArrowUp".to_owned(), None),
+            Key::Down => ("ArrowDown".to_owned(), None),
+            Key::Left => ("ArrowLeft".to_owned(), None),
+            Key::Right => ("ArrowRight".to_owned(), None),
+            Key::Delete => ("Delete".to_owned(), None),
+            Key::Text(s) if !ev.mods.cmd => (s.clone(), Some(s.clone())),
+            _ => return false,
+        };
+        self.send(BrowserCommand::ForwardInput {
+            tab_id: self.tab_id.clone(),
+            event: InputForwardEvent::PhysicalKey {
+                dom_code,
+                pressed: true,
+                repeat: false,
+                modifiers: 0,
+                text,
+            },
+        });
+        true
+    }
+
+    /// Routes window-level Rune `App::on_ime` events to Sidecar CEF IME handlers.
+    pub fn handle_ime(&mut self, ime: &Ime) -> bool {
+        if !self.focused {
+            return false;
+        }
+        match ime {
+            Ime::Preedit(text, range, _) => {
+                // On macOS, ignore empty Preedit("") transitions immediately preceding Commit.
+                if text.is_empty() && self.ime_preedit.is_none() {
+                    return true;
+                }
+                self.ime_preedit = (!text.is_empty()).then(|| text.clone());
+                self.send(BrowserCommand::ForwardInput {
+                    tab_id: self.tab_id.clone(),
+                    event: InputForwardEvent::ImePreedit {
+                        text: text.clone(),
+                        cursor_range: *range,
+                    },
+                });
+                true
+            }
+            Ime::Commit(text) => {
+                self.ime_preedit = None;
+                self.send(BrowserCommand::ForwardInput {
+                    tab_id: self.tab_id.clone(),
+                    event: InputForwardEvent::ImeCommit { text: text.clone() },
+                });
+                true
+            }
+            Ime::Disabled => {
+                self.ime_preedit = None;
+                self.send(BrowserCommand::ForwardInput {
+                    tab_id: self.tab_id.clone(),
+                    event: InputForwardEvent::ImeCancel,
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drains queued Sidecar events on UI poll tick; returns `true` when UI state changed.
+    pub fn poll_updates(&mut self) -> bool {
+        let mut drained = Vec::new();
+        {
+            let mut guard = self
+                .pending_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            while let Some(evt) = guard.pop_front() {
+                drained.push(evt);
+            }
+        }
+        if drained.is_empty() {
+            return false;
+        }
+        for evt in drained {
+            match evt {
+                BrowserEvent::EngineReady {
+                    cef_runtime_linked, ..
+                } => {
+                    self.connected = true;
+                    self.cef_runtime_linked = cef_runtime_linked;
+                    self.status_message = if cef_runtime_linked {
+                        "CEF 158 OSR 已连接（零端口 CDP）".to_owned()
+                    } else {
+                        "内置 OSR 浏览器已连接（零端口 CDP）".to_owned()
+                    };
+                }
+                BrowserEvent::FrameReady { frame, .. } => {
+                    self.connected = true;
+                    self.frame_count = self.frame_count.saturating_add(1);
+                    self.use_native_surface =
+                        !matches!(frame, FrameDelivery::SoftwareDirtyRects { .. });
+                }
+                BrowserEvent::PopupUpdated { popup, .. } => {
+                    self.popup_visible = popup.visible;
+                    self.popup_rect = popup.rect;
+                }
+                BrowserEvent::CursorChanged { cursor_name, .. } => {
+                    self.cursor_name = cursor_name;
+                }
+                BrowserEvent::ImeCursorRectChanged { rect, .. } => {
+                    self.ime_cursor = rect;
+                }
+                BrowserEvent::NavigationStateChanged {
+                    url,
+                    title,
+                    can_go_back,
+                    can_go_forward,
+                    is_loading,
+                    ..
+                } => {
+                    self.url = url;
+                    self.title = title;
+                    self.can_go_back = can_go_back;
+                    self.can_go_forward = can_go_forward;
+                    self.is_loading = is_loading;
+                }
+                BrowserEvent::ControlStateChanged { state, .. } => {
+                    self.control_state = state;
+                }
+                BrowserEvent::DiagnosticsUpdated { delta, .. } => {
+                    for e in delta.console_errors {
+                        if self.console_errors.len() >= MAX_UI_DIAGNOSTICS {
+                            self.console_errors.pop_front();
+                        }
+                        self.console_errors.push_back(e);
+                    }
+                    for n in delta.network_failures {
+                        if self.network_failures.len() >= MAX_UI_DIAGNOSTICS {
+                            self.network_failures.pop_front();
+                        }
+                        self.network_failures.push_back(n);
+                    }
+                }
+                BrowserEvent::TargetHighlightChanged { rect, label, .. } => {
+                    self.target_highlight = rect.map(|r| (r, label));
+                }
+                BrowserEvent::Error { message, .. } => {
+                    self.status_message = message;
+                }
+                BrowserEvent::TabList { .. }
+                | BrowserEvent::CdpResult { .. }
+                | BrowserEvent::CdpEvent { .. } => {}
+            }
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn rune_cursor(&self) -> Cursor {
+        match self.cursor_name.as_str() {
+            "pointer" => Cursor::Pointer,
+            "text" => Cursor::Text,
+            "grab" => Cursor::Grab,
+            "grabbing" => Cursor::Grabbing,
+            _ => Cursor::Default,
+        }
+    }
+
+    #[must_use]
+    pub fn diagnostic_error_count(&self) -> usize {
+        self.console_errors.len() + self.network_failures.len()
+    }
+}
+
+fn push_event(
+    pending: &Arc<Mutex<VecDeque<BrowserEvent>>>,
+    evt: BrowserEvent,
+    wake: Option<&Arc<dyn Fn() + Send + Sync>>,
+) {
+    {
+        let mut guard = pending.lock().unwrap_or_else(|p| p.into_inner());
+        guard.push_back(evt);
+    }
+    if let Some(cb) = wake {
+        cb();
+    }
+}
+
+fn resolve_active_profile_dir() -> PathBuf {
+    if let Some(env_dir) = std::env::var_os("PIGCODE_PROFILE_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(env_dir);
+    }
+    pigcode_host::HostConfig::local_default().profile_dir
+}

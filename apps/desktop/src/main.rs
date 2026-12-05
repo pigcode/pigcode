@@ -13,6 +13,7 @@
 //!   Settings pages (with live Light/Dark/System & Accent switching), and `⌘K` Command Palette.
 
 mod app_update;
+mod browser_pane;
 mod composer;
 mod host_bridge;
 mod state;
@@ -3506,6 +3507,10 @@ fn main() {
             s.wake_cb = Some(Arc::clone(&wake_cb));
             s.focus_window_cb = Some(Arc::new(move || fh.focus()));
             s.workbench.files.attach_wake_cb(Arc::clone(&wake_cb));
+            s.workbench.browser_pane.attach_runtime_context(
+                pigcode_host::HostConfig::local_default().profile_dir,
+                Arc::clone(&wake_cb),
+            );
             s.attach_attachment_wake_cb(Arc::clone(&wake_cb));
             if !is_snap_mode {
                 s.allow_startup_update_check = true;

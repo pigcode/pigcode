@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use tracing::info;
+use pigcode_browser_engine::{CefOsrConfig, probe_cef_runtime, start_browser_engine_server};
+use tracing::{error, info};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -28,17 +29,22 @@ struct Cli {
     probe: bool,
 }
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let cli = Cli::parse();
     if cli.probe {
+        let probe = probe_cef_runtime();
         let payload = serde_json::json!({
             "engine": "pigcode-browser-engine",
             "version": env!("CARGO_PKG_VERSION"),
-            "cefRuntimeLinked": cfg!(feature = "cef-runtime"),
-            "zeroPortCdp": true,
+            "cefRuntimeLinked": probe.cef_feature_compiled,
+            "cefDynamicLibraryPresent": probe.dynamic_library_present,
+            "cefRuntimeDir": probe.runtime_dir,
+            "zeroPortCdp": probe.zero_port_cdp,
             "osrAlloyStyle": true,
-            "proprietaryCodecs": false,
+            "proprietaryCodecs": probe.proprietary_codecs,
             "headlessSupported": true,
+            "installGuidance": probe.install_guidance,
         });
         println!("{payload}");
         return;
@@ -51,18 +57,31 @@ fn main() {
         )
         .init();
 
+    let socket = cli
+        .socket
+        .unwrap_or_else(|| std::env::temp_dir().join("pigcode-browser-engine.sock"));
+    let root_cache = cli
+        .root_cache_path
+        .unwrap_or_else(|| std::env::temp_dir().join("pigcode-browser-cache"));
+    let config = CefOsrConfig::compliant(root_cache, cli.headless);
+
     info!(
-        socket = ?cli.socket,
+        socket = %socket.display(),
         headless = cli.headless,
-        root_cache_path = ?cli.root_cache_path,
         cef_runtime = cfg!(feature = "cef-runtime"),
-        "pigcode-browser-engine sidecar initialized"
+        "starting pigcode-browser-engine sidecar server"
     );
 
-    #[cfg(not(feature = "cef-runtime"))]
-    {
-        tracing::warn!(
-            "built without `--features cef-runtime`; runtime CEF binary loader not linked in this build"
-        );
+    match start_browser_engine_server(socket, config).await {
+        Ok(handle) => {
+            if let Err(err) = tokio::signal::ctrl_c().await {
+                error!(error = %err, "failed awaiting ctrl-c");
+            }
+            handle.shutdown().await;
+        }
+        Err(err) => {
+            error!(error = %err, "failed to start pigcode-browser-engine server");
+            std::process::exit(1);
+        }
     }
 }

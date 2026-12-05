@@ -159,6 +159,9 @@ impl DesktopState {
         if self.poll_browser_probe() {
             changed = true;
         }
+        if self.workbench.browser_pane.poll_updates() {
+            changed = true;
+        }
         if self.poll_usage_dashboard() {
             changed = true;
         }
