@@ -46,7 +46,7 @@ use crate::git::{
 use crate::storage::{
     AgentSessionRecord, AgentSessionStatus, HandoffStrategy, ItemAttribution, NewAgentSession,
     NewCheckpoint, NewRun, NewRunUsage, NewThreadEvent, RunStatusUpdate, StorageError,
-    StorageHandle, ThreadPatch, infer_model_context_window,
+    StorageHandle, ThreadPatch, resolve_thread_model_context_window,
 };
 
 /// Default maximum number of concurrently executing runs across distinct threads (RFC 02 §5.1).
@@ -1963,9 +1963,28 @@ impl RunScheduler {
                             .or_else(|| job.policy.model_id.clone());
                         let effective_context_used = usage.effective_context_used();
                         let effective_context_window = usage.context_window.or_else(|| {
-                            effective_model_id
-                                .as_deref()
-                                .and_then(infer_model_context_window)
+                            let mut cands: Vec<&str> = Vec::with_capacity(2);
+                            if let Some(ref pm) = job.policy.model_id
+                                && pm.contains('/')
+                            {
+                                cands.push(pm.as_str());
+                            }
+                            if let Some(ref em) = effective_model_id
+                                && !cands.contains(&em.as_str())
+                            {
+                                cands.push(em.as_str());
+                            }
+                            let extra_dir = job
+                                .launch_config
+                                .env
+                                .get("CODEX_HOME")
+                                .or_else(|| job.launch_config.env.get("OPENCODE_CONFIG_DIR"))
+                                .map(std::path::Path::new);
+                            resolve_thread_model_context_window(
+                                &cands,
+                                Some(job.agent_id.as_str()),
+                                extra_dir,
+                            )
                         });
                         if let Err(err) = self
                             .inner
@@ -2700,7 +2719,24 @@ impl RunEventSink for SchedulerEventSink {
                     let context_window = stats
                         .context_window
                         .or_else(|| prior.and_then(|p| p.context_window))
-                        .or_else(|| model_id.as_deref().and_then(infer_model_context_window));
+                        .or_else(|| {
+                            let mut cands: Vec<&str> = Vec::with_capacity(2);
+                            if let Some(ref pm) = self.policy_model_id
+                                && pm.contains('/')
+                            {
+                                cands.push(pm.as_str());
+                            }
+                            if let Some(ref m) = model_id
+                                && !cands.contains(&m.as_str())
+                            {
+                                cands.push(m.as_str());
+                            }
+                            resolve_thread_model_context_window(
+                                &cands,
+                                self.attribution.agent_id.as_deref(),
+                                None,
+                            )
+                        });
                     let total_cost_usd = match (
                         prior.and_then(|p| p.total_cost_usd),
                         stats.cost_usd.filter(|c| c.is_finite() && *c >= 0.0),

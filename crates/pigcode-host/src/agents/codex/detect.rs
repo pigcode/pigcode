@@ -28,7 +28,7 @@ use crate::agents::process_tree::{
     DEFAULT_TERMINATE_GRACE, capture_process_record, configure_isolated_command,
     resolve_windows_shim_command, terminate_process_tree,
 };
-use crate::storage::infer_model_context_window;
+use crate::storage::resolve_catalog_model_context_window;
 
 /// Default timeout for `codex --version` detection.
 pub const DEFAULT_CODEX_DETECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -174,6 +174,12 @@ pub async fn probe_codex_app_server(
             .get("userAgent")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let codex_home_dir = init_result
+            .get("codexHome")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
 
         let notif_line =
             serde_json::to_string(&build_initialized_notification()).unwrap_or_default();
@@ -230,7 +236,10 @@ pub async fn probe_codex_app_server(
                         snapshot.auth = parse_account_read_response(&result);
                         got_account = true;
                     } else if id.as_u64() == Some(3) {
-                        snapshot.models = parse_model_list_response(&result);
+                        snapshot.models = parse_model_list_response_with_home(
+                            &result,
+                            codex_home_dir.as_deref(),
+                        );
                         got_models = true;
                     }
                 }
@@ -407,6 +416,13 @@ pub fn reasoning_effort_label(value: &str) -> String {
 /// Parses `model/list` JSON response (`{ data: [...] }`) into ordered [`AgentModelOption`] entries.
 #[must_use]
 pub fn parse_model_list_response(result: &Value) -> Vec<AgentModelOption> {
+    parse_model_list_response_with_home(result, None)
+}
+
+fn parse_model_list_response_with_home(
+    result: &Value,
+    codex_home: Option<&Path>,
+) -> Vec<AgentModelOption> {
     let Some(data) = result.get("data").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -472,7 +488,9 @@ pub fn parse_model_list_response(result: &Value) -> Vec<AgentModelOption> {
             .filter(|def| efforts.is_empty() || efforts.iter().any(|e| e.value == *def))
             .or_else(|| efforts.first().map(|e| e.value.clone()));
 
-        let context_window = infer_model_context_window(id).and_then(|v| u32::try_from(v).ok());
+        let context_window =
+            resolve_catalog_model_context_window(id, Some("codex"), codex_home)
+                .and_then(|v| u32::try_from(v).ok());
 
         parsed.push((
             is_default,

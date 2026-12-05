@@ -415,7 +415,11 @@ fn parse_single_model(entry: &Value) -> Option<AgentModelOption> {
         .get("contextWindow")
         .or_else(|| obj.get("context_window"))
         .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok());
+        .and_then(|v| u32::try_from(v).ok())
+        .or_else(|| {
+            crate::storage::resolve_catalog_model_context_window(id, Some("claude"), None)
+                .and_then(|v| u32::try_from(v).ok())
+        });
 
     let (efforts, default_effort) = parse_claude_model_efforts(obj);
 

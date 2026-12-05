@@ -299,6 +299,7 @@ struct RunUsageThreadRow {
 }
 
 struct ExternalSessionRow {
+    provider_kind: String,
     model_id: String,
     input_tokens: u64,
     output_tokens: u64,
@@ -322,16 +323,25 @@ pub(crate) fn get_thread_context_usage_conn(
     let to_u64 = |v: i64| u64::try_from(v.max(0)).unwrap_or(0);
     let opt_u64 = |v: Option<i64>| v.and_then(|n| (n >= 0).then_some(n as u64));
 
-    let thread_model_id: Option<String> = conn
+    let (thread_model_id, thread_agent_hint): (Option<String>, Option<String>) = conn
         .query_row(
-            "SELECT last_model_id FROM threads WHERE id = ?1",
+            "SELECT last_model_id, COALESCE(last_agent_id, default_agent_id)
+             FROM threads WHERE id = ?1",
             params![thread_id.0],
-            |row| row.get::<_, Option<String>>(0),
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
         )
         .ok()
-        .flatten()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+        .map_or((None, None), |(m, a)| {
+            (
+                m.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                a.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+            )
+        });
 
     let mut run_stmt = conn.prepare(
         "SELECT model_id, input_tokens, output_tokens, cached_input_tokens,
@@ -382,7 +392,7 @@ pub(crate) fn get_thread_context_usage_conn(
     let mut ext_rows: Vec<ExternalSessionRow> = Vec::new();
     if !session_ids.is_empty() {
         let mut ext_stmt = conn.prepare(
-            "SELECT model_id, input_tokens, output_tokens, cached_input_tokens,
+            "SELECT provider_kind, model_id, input_tokens, output_tokens, cached_input_tokens,
                     cache_creation_tokens, reasoning_tokens, cost_usd, created_at_ms
              FROM external_usage_records
              WHERE session_id = ?1
@@ -392,16 +402,17 @@ pub(crate) fn get_thread_context_usage_conn(
             let mut rows = ext_stmt
                 .query_map(params![sid], |row| {
                     Ok(ExternalSessionRow {
-                        model_id: row.get::<_, String>(0)?,
-                        input_tokens: to_u64(row.get::<_, i64>(1)?),
-                        output_tokens: to_u64(row.get::<_, i64>(2)?),
-                        cached_input_tokens: to_u64(row.get::<_, i64>(3)?),
-                        cache_creation_tokens: to_u64(row.get::<_, i64>(4)?),
-                        reasoning_tokens: to_u64(row.get::<_, i64>(5)?),
+                        provider_kind: row.get::<_, String>(0)?,
+                        model_id: row.get::<_, String>(1)?,
+                        input_tokens: to_u64(row.get::<_, i64>(2)?),
+                        output_tokens: to_u64(row.get::<_, i64>(3)?),
+                        cached_input_tokens: to_u64(row.get::<_, i64>(4)?),
+                        cache_creation_tokens: to_u64(row.get::<_, i64>(5)?),
+                        reasoning_tokens: to_u64(row.get::<_, i64>(6)?),
                         cost_usd: row
-                            .get::<_, Option<f64>>(6)?
+                            .get::<_, Option<f64>>(7)?
                             .filter(|c| c.is_finite() && *c >= 0.0),
-                        created_at_ms: row.get::<_, i64>(7)?,
+                        created_at_ms: row.get::<_, i64>(8)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -449,17 +460,32 @@ pub(crate) fn get_thread_context_usage_conn(
             }
         }
 
-        let model_id = last
+        let run_model_id = last
             .model_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or(thread_model_id);
-        let context_window = last
-            .context_window
-            .filter(|&w| w > 0)
-            .or_else(|| model_id.as_deref().and_then(infer_model_context_window));
+            .map(ToOwned::to_owned);
+        let model_id = run_model_id.clone().or_else(|| thread_model_id.clone());
+        let context_window = last.context_window.filter(|&w| w > 0).or_else(|| {
+            let mut candidates: Vec<&str> = Vec::with_capacity(2);
+            // Prefer provider-qualified thread model ID when run row recorded only a bare model name.
+            if let Some(ref tm) = thread_model_id
+                && tm.contains('/')
+            {
+                candidates.push(tm.as_str());
+            }
+            if let Some(ref m) = model_id
+                && !candidates.contains(&m.as_str())
+            {
+                candidates.push(m.as_str());
+            }
+            super::model_limits::resolve_thread_model_context_window(
+                &candidates,
+                thread_agent_hint.as_deref(),
+                None,
+            )
+        });
 
         return Ok(Some(ThreadContextUsage {
             context_used_tokens: context_used,
@@ -501,11 +527,29 @@ pub(crate) fn get_thread_context_usage_conn(
             }
         }
 
-        let model_id = Some(last.model_id.trim())
+        let ext_model_id = Some(last.model_id.trim())
             .filter(|s| !s.is_empty() && *s != "unknown")
-            .map(ToOwned::to_owned)
-            .or(thread_model_id);
-        let context_window = model_id.as_deref().and_then(infer_model_context_window);
+            .map(ToOwned::to_owned);
+        let model_id = ext_model_id.clone().or_else(|| thread_model_id.clone());
+        let mut candidates: Vec<&str> = Vec::with_capacity(2);
+        if let Some(ref tm) = thread_model_id
+            && tm.contains('/')
+        {
+            candidates.push(tm.as_str());
+        }
+        if let Some(ref m) = model_id
+            && !candidates.contains(&m.as_str())
+        {
+            candidates.push(m.as_str());
+        }
+        let provider_hint = Some(last.provider_kind.trim())
+            .filter(|s| !s.is_empty())
+            .or(thread_agent_hint.as_deref());
+        let context_window = super::model_limits::resolve_thread_model_context_window(
+            &candidates,
+            provider_hint,
+            None,
+        );
 
         return Ok(Some(ThreadContextUsage {
             context_used_tokens: context_used,

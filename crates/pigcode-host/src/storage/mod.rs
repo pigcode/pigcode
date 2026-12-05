@@ -7,6 +7,7 @@ pub mod checkpoints;
 pub mod db;
 pub mod events;
 pub mod items;
+pub mod model_limits;
 pub mod projects;
 pub mod receipts;
 pub mod recovery;
@@ -44,6 +45,10 @@ pub use events::{
 };
 pub use items::{
     ItemAttribution, ThreadItem, ThreadItemKind, plan_item_id, subagent_item_id, tool_item_id,
+};
+pub use model_limits::{
+    LocalContextCatalogRoots, LocalModelContextCatalog, resolve_catalog_model_context_window,
+    resolve_thread_model_context_window,
 };
 pub use projects::{
     DEFAULT_PROJECT_LIST_LIMIT, MAX_PROJECT_LIST_LIMIT, NewProject, ProjectListQuery, ProjectPage,

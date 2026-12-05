@@ -9,7 +9,7 @@ use pigcode_protocol::{
 use serde_json::{Value, json};
 
 use crate::agents::adapter::{AgentEvent, TurnUsageStats};
-use crate::storage::infer_model_context_window;
+use crate::storage::resolve_thread_model_context_window;
 
 /// Terminal turn state observed when `turn/completed` arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +52,7 @@ impl CodexTurnNormalizer {
         let mut usage = TurnUsageStats::default();
         if let Some(ref m) = model_id {
             usage.model_id = Some(m.clone());
-            usage.context_window = infer_model_context_window(m);
+            usage.context_window = resolve_thread_model_context_window(&[m], Some("codex"), None);
         }
         Self {
             active_thread_id,

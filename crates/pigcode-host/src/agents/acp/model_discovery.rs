@@ -217,7 +217,11 @@ pub async fn discover_acp_models(
 ) -> Vec<AgentModelOption> {
     match classify_cli_fast_path(&launch.program) {
         Some(CliModelFastPath::OpenCode) => {
-            let acp_models = discover_models_via_acp_session(
+            let oc_config_dir = launch
+                .env
+                .get("OPENCODE_CONFIG_DIR")
+                .map(std::path::Path::new);
+            let mut acp_models = discover_models_via_acp_session(
                 launch,
                 profile_dir,
                 ACP_SESSION_DISCOVERY_TOTAL_TIMEOUT,
@@ -225,20 +229,41 @@ pub async fn discover_acp_models(
             )
             .await;
             if !acp_models.is_empty() {
+                for m in &mut acp_models {
+                    if m.context_window.is_none() {
+                        m.context_window = crate::storage::resolve_catalog_model_context_window(
+                            &m.id,
+                            Some("opencode"),
+                            oc_config_dir,
+                        )
+                        .and_then(|v| u32::try_from(v).ok());
+                    }
+                }
                 return acp_models;
             }
             debug!(
                 program = %launch.program.display(),
                 "OpenCode ACP session discovery returned empty; falling back to CLI `models`"
             );
-            run_cli_models_fast_path(
+            let mut cli_models = run_cli_models_fast_path(
                 launch,
                 profile_dir,
                 OPENCODE_CLI_MODELS_TIMEOUT,
                 "opencode-models",
                 parse_opencode_models_output,
             )
-            .await
+            .await;
+            for m in &mut cli_models {
+                if m.context_window.is_none() {
+                    m.context_window = crate::storage::resolve_catalog_model_context_window(
+                        &m.id,
+                        Some("opencode"),
+                        oc_config_dir,
+                    )
+                    .and_then(|v| u32::try_from(v).ok());
+                }
+            }
+            cli_models
         }
         Some(CliModelFastPath::Antigravity) => {
             if let Some(gemini_home) = isolated_antigravity_gemini_home(launch) {
