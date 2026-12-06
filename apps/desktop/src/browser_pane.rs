@@ -1023,6 +1023,9 @@ impl BrowserPaneState {
                 }
                 BrowserEvent::FrameReady { frame, .. } => {
                     self.connected = true;
+                    if self.status_message == "正在连接内置浏览器引擎…" {
+                        self.status_message = "Chromium (CEF 156) 已就绪".to_owned();
+                    }
                     self.frame_count = self.frame_count.saturating_add(1);
                     self.use_native_surface =
                         !matches!(frame, FrameDelivery::SoftwareDirtyRects { .. });
@@ -1140,6 +1143,17 @@ impl BrowserPaneState {
                         }
                         if self.tab_id == tab.tab_id {
                             self.control_state = tab.control_state;
+                        }
+                    }
+                }
+                BrowserEvent::DownloadUpdated { tab_id, download } => {
+                    if tab_id == self.tab_id {
+                        if download.state == "completed" {
+                            self.status_message =
+                                format!("已下载：{}", download.suggested_filename);
+                        } else if download.state == "in_progress" {
+                            self.status_message =
+                                format!("正在下载：{}", download.suggested_filename);
                         }
                     }
                 }

@@ -209,6 +209,7 @@ async fn windows_on_bus(
                 continue;
             };
             let title = proxy.name().await.unwrap_or_default();
+            let is_focused = state.contains(State::Active) || state.contains(State::Focused);
             windows.push(AccessibleWindow {
                 window: WindowInfo {
                     window_id: format!("atspi:{bus_name}:{}", object.path_as_str()),
@@ -219,9 +220,13 @@ async fn windows_on_bus(
                     bounds: bounds(connection, &object)
                         .await
                         .unwrap_or_else(|| RectI32::new(0, 0, 0, 0)),
-                    is_focused: state.contains(State::Active) || state.contains(State::Focused),
+                    is_focused,
                     is_minimized: false,
                     is_sensitive_excluded: excluded,
+                    subrole: None,
+                    text_preview: None,
+                    is_main: is_focused,
+                    onscreen: true,
                 },
                 object,
             });
@@ -354,6 +359,28 @@ pub(super) async fn snapshot(
         let password = role == Role::PasswordText;
         let interfaces = proxy.get_interfaces().await.map_err(atspi_error)?;
         let id = format!("{prefix}:{}", nodes.len() + 1);
+        let supports_press = interfaces.contains(Interface::Action);
+        let supports_set_value = !password
+            && interfaces.contains(Interface::EditableText)
+            && state.contains(State::Editable);
+        let mut actions = Vec::new();
+        if supports_press
+            && let Ok(name) = object_name(&object)
+            && let Ok(action_proxy) = ActionProxy::builder(&connection)
+                .destination(name)
+                .and_then(|b| b.path(object.path()))
+                .map(|b| b.cache_properties(CacheProperties::No))
+            && let Ok(action_proxy) = action_proxy.build().await
+            && let Ok(list) = action_proxy.get_actions().await
+        {
+            for idx in 0..list.len().min(12) as i32 {
+                if let Ok(aname) = action_proxy.get_name(idx).await
+                    && !aname.is_empty()
+                {
+                    actions.push(aname);
+                }
+            }
+        }
         nodes.push(AxNode {
             id: id.clone(),
             role: role.to_string(),
@@ -373,10 +400,9 @@ pub(super) async fn snapshot(
             checked: checked_state(role, state),
             expanded: expanded_state(state),
             is_password: password,
-            supports_press: interfaces.contains(Interface::Action),
-            supports_set_value: !password
-                && interfaces.contains(Interface::EditableText)
-                && state.contains(State::Editable),
+            supports_press,
+            supports_set_value,
+            actions,
         });
         if depth < max_depth.min(16)
             && let Ok(children) = proxy.get_children().await
@@ -647,6 +673,74 @@ pub(super) async fn execute(
                 Err(BackendError::Execution(
                     "AT-SPI 控件拒绝了文字替换".to_owned(),
                 ))
+            }
+        }
+        ComputerAction::AxPerformAction { ax_action, .. } if interfaces.contains(Interface::Action) => {
+            let proxy = ActionProxy::builder(conn)
+                .destination(object_name(&reference.object).map_err(BackendError::before_delivery)?)
+                .map_err(atspi_preflight)?
+                .path(reference.object.path())
+                .map_err(atspi_preflight)?
+                .cache_properties(CacheProperties::No)
+                .build()
+                .await
+                .map_err(atspi_preflight)?;
+            let want = ax_action.trim().to_ascii_lowercase();
+            let count = proxy.get_actions().await.map_err(atspi_preflight)?.len().min(16) as i32;
+            let mut matched = None;
+            for idx in 0..count {
+                let name = proxy.get_name(idx).await.map_err(atspi_preflight)?;
+                if name.eq_ignore_ascii_case(&want) {
+                    matched = Some(idx);
+                    break;
+                }
+            }
+            let idx = matched.ok_or_else(|| {
+                BackendError::NotFound(format!("控件不支持 AT-SPI 动作 `{ax_action}`"))
+                    .before_delivery()
+            })?;
+            if proxy.do_action(idx).await.map_err(atspi_error)? {
+                Ok(ActionExecution::submitted(format!("ax_perform_action({ax_action})")))
+            } else {
+                Err(BackendError::Execution(format!(
+                    "AT-SPI 控件拒绝了动作 `{ax_action}`"
+                )))
+            }
+        }
+        ComputerAction::AxSelectText {
+            text,
+            prefix,
+            suffix,
+            selection_type,
+            ..
+        } if !reference.password && interfaces.contains(Interface::Text) => {
+            let proxy = text_proxy(conn, &reference.object)
+                .await
+                .ok_or_else(|| BackendError::NotFound("无法获取 AT-SPI 文本接口".into()).before_delivery())?;
+            let count = proxy.character_count().await.map_err(atspi_preflight)?;
+            let haystack = if count > 0 {
+                proxy.get_text(0, count).await.map_err(atspi_preflight)?
+            } else {
+                String::new()
+            };
+            let (loc, len) = pigcode_computer_use::resolve_text_selection_range(
+                &haystack,
+                text,
+                prefix.as_deref(),
+                suffix.as_deref(),
+                *selection_type,
+            )
+            .map_err(|msg| BackendError::NotFound(msg).before_delivery())?;
+            let ok = proxy
+                .set_selection(0, loc as i32, (loc + len) as i32)
+                .await
+                .map_err(atspi_error)?;
+            if ok {
+                Ok(ActionExecution::submitted(format!(
+                    "ax_select_text(loc={loc}, len={len})"
+                )))
+            } else {
+                Err(BackendError::Execution("AT-SPI 拒绝设置文本选区".to_owned()))
             }
         }
         _ => Err(

@@ -31,7 +31,7 @@ use pigcode_computer_use::{
     ActionDelivery, ActionExecution, ActionVerification, AppIdentity, AxNode, BackendError,
     CaptureFreshness, ComputerAction, DesktopLeaseManager, DisplayInfo, ExecutionTier, KillSwitch,
     KillSwitchReason, MouseButton, PermissionState, PermissionStatus, PlatformBackend,
-    PolicyEngine, RectI32, ScrollDirection, TargetContext, WindowInfo,
+    PolicyEngine, RectI32, ScrollDirection, TargetContext, WindowInfo, resolve_text_selection_range,
 };
 
 use crate::{
@@ -120,8 +120,16 @@ const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 const MACOS_KEYCODE_ESCAPE: i64 = 53;
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct CFRange {
+    location: CFIndex,
+    length: CFIndex,
+}
+
 const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
 const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
+const K_AX_VALUE_CFRANGE_TYPE: u32 = 4;
 const K_AX_ERROR_SUCCESS: i32 = 0;
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -266,6 +274,7 @@ unsafe extern "C" {
         attribute: CFStringRef,
         settable: *mut u8,
     ) -> i32;
+    fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFArrayRef) -> i32;
     fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
     fn AXValueCreate(kind: u32, value: *const c_void) -> AXValueRef;
     fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> bool;
@@ -521,6 +530,72 @@ fn approved_point(target: &TargetContext) -> Result<CGPoint, BackendError> {
 
 fn ax_can_set_value(elem: AXUIElementRef) -> bool {
     ax_can_set(elem, "AXValue")
+}
+
+fn ax_action_names(elem: AXUIElementRef) -> Vec<String> {
+    let mut names: CFArrayRef = ptr::null();
+    // SAFETY: valid retained AXUIElementRef and out-pointer.
+    let err = unsafe { AXUIElementCopyActionNames(elem, &mut names) };
+    if err != K_AX_ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let Some(arr) = CfOwned::new(names) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    // SAFETY: verifies CFArray type ID before iterating CFStringRefs.
+    unsafe {
+        if CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() {
+            let count = CFArrayGetCount(arr.as_ptr());
+            for i in 0..count {
+                let item = CFArrayGetValueAtIndex(arr.as_ptr(), i);
+                if let Some(s) = cf_to_string(item)
+                    && !s.is_empty()
+                {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn cf_dict_bool(dict: CFDictionaryRef, key: &str) -> Option<bool> {
+    let k = cf_str(key)?;
+    // SAFETY: valid CFDictionaryRef and CFStringRef key.
+    let val = unsafe { CFDictionaryGetValue(dict, k.as_ptr()) };
+    if val.is_null() {
+        return None;
+    }
+    // SAFETY: type-checked before reading CFBoolean or CFNumber.
+    unsafe {
+        let ty = CFGetTypeID(val);
+        if ty == CFBooleanGetTypeID() {
+            Some(CFBooleanGetValue(val) != 0)
+        } else if ty == CFNumberGetTypeID() {
+            let mut n = 0i64;
+            (CFNumberGetValue(val, K_CF_NUMBER_SINT64_TYPE, (&raw mut n).cast()) != 0)
+                .then_some(n != 0)
+        } else {
+            None
+        }
+    }
+}
+
+fn ax_window_metadata_preview(win: &WindowInfo) -> (Option<String>, Option<String>, bool) {
+    if win.is_sensitive_excluded {
+        return (None, None, win.is_focused);
+    }
+    let Ok(root) = ax_window_for(win) else {
+        return (None, None, win.is_focused);
+    };
+    let subrole = ax_attr_string(root.as_ptr(), "AXSubrole").filter(|s| !s.is_empty());
+    let is_main = ax_attr_bool(root.as_ptr(), "AXMain") || win.is_focused;
+    let preview = ax_attr_string(root.as_ptr(), "AXValue")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| ax_attr_string(root.as_ptr(), "AXDocument").filter(|s| !s.trim().is_empty()))
+        .map(|s| s.chars().take(120).collect());
+    (subrole, preview, is_main)
 }
 
 fn ax_can_set(elem: AXUIElementRef, name: &str) -> bool {
@@ -908,18 +983,32 @@ impl MacOsNativeBackend {
             let is_sensitive_excluded = pid == my_pid
                 || self.excluded.contains(wid)
                 || PolicyEngine::hard_block_reason(&identity).is_some();
+            let onscreen = cf_dict_bool(dict, "kCGWindowIsOnscreen")
+                .unwrap_or((options & K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY) != 0);
+            let is_focused = active_pid.is_some_and(|fp| fp as u32 == pid);
 
-            out.push(WindowInfo {
+            let mut info = WindowInfo {
                 window_id: wid.to_string(),
                 pid,
                 title,
                 app_name,
                 identity,
                 bounds,
-                is_focused: active_pid.is_some_and(|fp| fp as u32 == pid),
+                is_focused,
                 is_minimized: false,
                 is_sensitive_excluded,
-            });
+                subrole: None,
+                text_preview: None,
+                is_main: is_focused,
+                onscreen,
+            };
+            if out.len() < 12 && !is_sensitive_excluded {
+                let (subrole, text_preview, is_main) = ax_window_metadata_preview(&info);
+                info.subrole = subrole;
+                info.text_preview = text_preview;
+                info.is_main = is_main;
+            }
+            out.push(info);
         }
         Ok(out)
     }
@@ -1261,6 +1350,7 @@ impl MacOsNativeBackend {
             if matches!(
                 action,
                 ComputerAction::Type { .. }
+                    | ComputerAction::Paste { .. }
                     | ComputerAction::Key { .. }
                     | ComputerAction::HoldKey { .. }
             ) && target.is_password_field != focused_or_hit_password(window, None)
@@ -1612,6 +1702,129 @@ impl MacOsNativeBackend {
                     Ok(format!("ax_set_value({element_id})"))
                 })
             }
+            ComputerAction::AxPerformAction {
+                element_id,
+                ax_action,
+            } => self.with_ax_element(element_id, |window, elem| {
+                verify_window(target.window.as_ref(), window)
+                    .map_err(BackendError::before_delivery)?;
+                let trimmed = ax_action.trim();
+                if trimmed.is_empty() {
+                    return Err(
+                        BackendError::Execution("AX action 名称不能为空".to_owned())
+                            .before_delivery(),
+                    );
+                }
+                let available = ax_action_names(elem.handle.as_ptr());
+                if !available.is_empty() && !available.iter().any(|a| a == trimmed) {
+                    return Err(BackendError::NotFound(format!(
+                        "控件不支持 AX 动作 `{trimmed}`（支持: {}）",
+                        available.join(", ")
+                    ))
+                    .before_delivery());
+                }
+                let act = cf_str(trimmed).ok_or_else(|| {
+                    BackendError::Execution("failed to allocate AX action CFString".to_owned())
+                        .before_delivery()
+                })?;
+                verify()?;
+                // SAFETY: retained and verified AXUIElementRef and CFStringRef action name.
+                let err = unsafe { AXUIElementPerformAction(elem.handle.as_ptr(), act.as_ptr()) };
+                if err != K_AX_ERROR_SUCCESS {
+                    return Err(BackendError::Execution(format!(
+                        "AXUIElementPerformAction({trimmed}) failed with AXError {err}"
+                    )));
+                }
+                Ok(format!("ax_perform_action({element_id}, {trimmed})"))
+            }),
+            ComputerAction::AxSelectText {
+                element_id,
+                text,
+                prefix,
+                suffix,
+                selection_type,
+            } => self.with_ax_element(element_id, |window, elem| {
+                verify_window(target.window.as_ref(), window)
+                    .map_err(BackendError::before_delivery)?;
+                if ax_password_field(elem.handle.as_ptr()) {
+                    return Err(BackendError::PermissionDenied(
+                        "拒绝选中密码字段中的文本".to_owned(),
+                    )
+                    .before_delivery());
+                }
+                let haystack = ax_attr_string(elem.handle.as_ptr(), "AXValue").ok_or_else(|| {
+                    BackendError::NotFound("控件没有可读的 AXValue 文本".to_owned())
+                        .before_delivery()
+                })?;
+                let (char_loc, char_len) = resolve_text_selection_range(
+                    &haystack,
+                    text,
+                    prefix.as_deref(),
+                    suffix.as_deref(),
+                    *selection_type,
+                )
+                .map_err(|msg| BackendError::NotFound(msg).before_delivery())?;
+                // macOS AXSelectedTextRange uses UTF-16 code unit indices.
+                let utf16_loc: usize = haystack
+                    .chars()
+                    .take(char_loc)
+                    .map(char::len_utf16)
+                    .sum();
+                let utf16_len: usize = haystack
+                    .chars()
+                    .skip(char_loc)
+                    .take(char_len)
+                    .map(char::len_utf16)
+                    .sum();
+                let range = CFRange {
+                    location: utf16_loc as CFIndex,
+                    length: utf16_len as CFIndex,
+                };
+                // SAFETY: AXValueCreate copies `CFRange` synchronously.
+                let ax_range = CfOwned::new(unsafe {
+                    AXValueCreate(K_AX_VALUE_CFRANGE_TYPE, (&raw const range).cast())
+                })
+                .ok_or_else(|| {
+                    BackendError::Execution("无法构造 AXSelectedTextRange".to_owned())
+                        .before_delivery()
+                })?;
+                let attr = cf_str("AXSelectedTextRange").ok_or_else(|| {
+                    BackendError::Execution("failed to allocate AXSelectedTextRange".to_owned())
+                        .before_delivery()
+                })?;
+                verify()?;
+                // SAFETY: valid retained AXUIElementRef and AXValueRef.
+                let err = unsafe {
+                    AXUIElementSetAttributeValue(
+                        elem.handle.as_ptr(),
+                        attr.as_ptr(),
+                        ax_range.as_ptr(),
+                    )
+                };
+                if err != K_AX_ERROR_SUCCESS {
+                    return Err(BackendError::Execution(format!(
+                        "AXUIElementSetAttributeValue(AXSelectedTextRange) failed with AXError {err}"
+                    )));
+                }
+                if let Some(after) = ax_copy_attr(elem.handle.as_ptr(), "AXSelectedTextRange") {
+                    let mut readback = CFRange::default();
+                    // SAFETY: AXValueGetValue verifies K_AX_VALUE_CFRANGE_TYPE before writing.
+                    if unsafe {
+                        AXValueGetValue(
+                            after.as_ptr(),
+                            K_AX_VALUE_CFRANGE_TYPE,
+                            (&raw mut readback).cast(),
+                        )
+                    } && readback.location == range.location
+                        && readback.length == range.length
+                    {
+                        verification = Some(ActionVerification::ValueReadBack);
+                    }
+                }
+                Ok(format!(
+                    "ax_select_text({element_id}, loc={utf16_loc}, len={utf16_len})"
+                ))
+            }),
             other => Err(BackendError::Execution(format!(
                 "macOS 不支持执行 {}",
                 other.kind_name()
@@ -1801,6 +2014,7 @@ fn is_window_input(action: &ComputerAction) -> bool {
             | ComputerAction::Drag { .. }
             | ComputerAction::Scroll { .. }
             | ComputerAction::Type { .. }
+            | ComputerAction::Paste { .. }
             | ComputerAction::Key { .. }
             | ComputerAction::HoldKey { .. }
     )
@@ -1990,10 +2204,12 @@ fn walk_ax_tree(
                 },
             );
         }
-        let supports_press = matches!(
-            role.as_str(),
-            "AXButton" | "AXMenuItem" | "AXCheckBox" | "AXRadioButton" | "AXLink"
-        );
+        let actions = ax_action_names(elem);
+        let supports_press = actions.iter().any(|a| a == "AXPress")
+            || matches!(
+                role.as_str(),
+                "AXButton" | "AXMenuItem" | "AXCheckBox" | "AXRadioButton" | "AXLink"
+            );
         let supports_set_value = !is_password && ax_can_set_value(elem);
         nodes.push(AxNode {
             checked: ax_state(elem, &role, false).map(|(_, v)| v),
@@ -2008,6 +2224,7 @@ fn walk_ax_tree(
             is_password,
             supports_press,
             supports_set_value,
+            actions,
         });
     }
 

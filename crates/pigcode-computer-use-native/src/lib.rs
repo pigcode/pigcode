@@ -22,8 +22,8 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 
 use pigcode_computer_use::{
-    BackendError, DesktopLeaseManager, DisplayInfo, KillSwitch, PlatformBackend, PolicyEngine,
-    RectI32, RectU32, WindowInfo,
+    BackendError, DesktopLeaseManager, DisplayInfo, KillSwitch, PasteFormat, PlatformBackend,
+    PolicyEngine, RectI32, RectU32, WindowInfo,
 };
 
 #[cfg(target_os = "macos")]
@@ -380,6 +380,208 @@ pub fn write_system_clipboard(text: &str) -> Result<(), BackendError> {
     }
 }
 
+/// Snapshot of the host clipboard so [`ClipboardGuard`] can restore the user's previous clipboard
+/// immediately after a [`pigcode_computer_use::ComputerAction::Paste`] finishes.
+#[derive(Debug, Clone)]
+pub struct ClipboardSnapshot {
+    text: Option<String>,
+}
+
+/// RAII guard that snapshots the host clipboard, writes formatted paste payload, and restores the
+/// user's original clipboard content on drop (even if paste fails midway).
+pub struct ClipboardGuard {
+    previous: ClipboardSnapshot,
+}
+
+impl ClipboardGuard {
+    /// Captures the current clipboard text and replaces it with `content` formatted per `format`.
+    pub fn swap_for_paste(content: &str, format: PasteFormat) -> Result<Self, BackendError> {
+        let previous = ClipboardSnapshot {
+            text: read_system_clipboard().ok(),
+        };
+        write_rich_clipboard(content, format)?;
+        Ok(Self { previous })
+    }
+}
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.previous.text.as_deref() {
+            drop(write_system_clipboard(prev));
+        }
+    }
+}
+
+/// Writes `content` into the host clipboard in plain text, Markdown-rendered HTML/RTF, or raw HTML.
+pub fn write_rich_clipboard(content: &str, format: PasteFormat) -> Result<(), BackendError> {
+    match format {
+        PasteFormat::Text => write_system_clipboard(content),
+        PasteFormat::Markdown => {
+            let html = markdown_to_basic_html(content);
+            write_html_clipboard(&html, content)
+        }
+        PasteFormat::Html => write_html_clipboard(content, content),
+    }
+}
+
+fn write_html_clipboard(html: &str, plain_fallback: &str) -> Result<(), BackendError> {
+    use std::io::Write as _;
+    #[cfg(target_os = "macos")]
+    {
+        // Convert HTML to RTF using macOS's built-in `textutil`, then pipe to `pbcopy -Prefer rtf`
+        // so native Cocoa/AppKit rich-text editors (Notes, Pages, Slack, Mail, Chrome) receive
+        // structured formatting cleanly without ObjC pasteboard hazards.
+        if let Ok(mut tu) = std::process::Command::new("/usr/bin/textutil")
+            .args(["-stdin", "-format", "html", "-convert", "rtf", "-stdout"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = tu.stdin.take() {
+                drop(stdin.write_all(html.as_bytes()));
+            }
+            if let Ok(out) = tu.wait_with_output()
+                && out.status.success()
+                && !out.stdout.is_empty()
+                && let Ok(mut pb) = std::process::Command::new("/usr/bin/pbcopy")
+                    .args(["-Prefer", "rtf"])
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+            {
+                if let Some(mut stdin) = pb.stdin.take() {
+                    drop(stdin.write_all(&out.stdout));
+                }
+                if pb.wait().is_ok_and(|s| s.success()) {
+                    return Ok(());
+                }
+            }
+        }
+        write_system_clipboard(plain_fallback)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for (bin, args) in [
+            ("wl-copy", &["--type", "text/html"][..]),
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "text/html"][..],
+            ),
+        ] {
+            if let Ok(mut child) = std::process::Command::new(bin)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    drop(stdin.write_all(html.as_bytes()));
+                }
+                if child.wait().is_ok_and(|s| s.success()) {
+                    return Ok(());
+                }
+            }
+        }
+        write_system_clipboard(plain_fallback)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = html;
+        write_system_clipboard(plain_fallback)
+    }
+}
+
+/// Minimal dependency-free Markdown -> HTML converter for `PasteFormat::Markdown`.
+#[must_use]
+pub fn markdown_to_basic_html(markdown: &str) -> String {
+    fn escape_html(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+    fn inline(s: &str) -> String {
+        let mut out = String::new();
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if i + 1 < chars.len()
+                && chars[i] == '*'
+                && chars[i + 1] == '*'
+                && let Some(end) = (i + 2..chars.len().saturating_sub(1))
+                    .find(|&j| chars[j] == '*' && chars[j + 1] == '*')
+            {
+                let inner: String = chars[i + 2..end].iter().collect();
+                out.push_str("<strong>");
+                out.push_str(&escape_html(&inner));
+                out.push_str("</strong>");
+                i = end + 2;
+                continue;
+            }
+            if chars[i] == '`'
+                && let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '`')
+            {
+                let inner: String = chars[i + 1..end].iter().collect();
+                out.push_str("<code>");
+                out.push_str(&escape_html(&inner));
+                out.push_str("</code>");
+                i = end + 1;
+                continue;
+            }
+            match chars[i] {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                c => out.push(c),
+            }
+            i += 1;
+        }
+        out
+    }
+
+    let mut html = String::from("<!DOCTYPE html><html><meta charset=\"utf-8\"><body>");
+    let mut in_ul = false;
+    for raw_line in markdown.replace("\r\n", "\n").lines() {
+        let line = raw_line.trim_end();
+        if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            if !in_ul {
+                html.push_str("<ul>");
+                in_ul = true;
+            }
+            html.push_str("<li>");
+            html.push_str(&inline(item));
+            html.push_str("</li>");
+            continue;
+        }
+        if in_ul {
+            html.push_str("</ul>");
+            in_ul = false;
+        }
+        if let Some(h) = line.strip_prefix("### ") {
+            html.push_str("<h3>");
+            html.push_str(&inline(h));
+            html.push_str("</h3>");
+        } else if let Some(h) = line.strip_prefix("## ") {
+            html.push_str("<h2>");
+            html.push_str(&inline(h));
+            html.push_str("</h2>");
+        } else if let Some(h) = line.strip_prefix("# ") {
+            html.push_str("<h1>");
+            html.push_str(&inline(h));
+            html.push_str("</h1>");
+        } else if line.is_empty() {
+            html.push_str("<br>");
+        } else {
+            html.push_str("<p>");
+            html.push_str(&inline(line));
+            html.push_str("</p>");
+        }
+    }
+    if in_ul {
+        html.push_str("</ul>");
+    }
+    html.push_str("</body></html>");
+    html
+}
+
 /// Computes pixel-space redaction rectangles for every hard-blocked / sensitive window overlapping
 /// `display` so password managers, OS security prompts, terminals, and Pigcode itself are blacked
 /// out before leaving the Host.
@@ -485,6 +687,10 @@ mod tests {
                 is_focused: false,
                 is_minimized: false,
                 is_sensitive_excluded: false,
+                subrole: None,
+                text_preview: None,
+                is_main: false,
+                onscreen: true,
             },
             WindowInfo {
                 window_id: "2".to_owned(),
@@ -500,6 +706,10 @@ mod tests {
                 is_focused: true,
                 is_minimized: false,
                 is_sensitive_excluded: false,
+                subrole: None,
+                text_preview: None,
+                is_main: true,
+                onscreen: true,
             },
         ];
 

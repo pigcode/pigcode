@@ -2124,6 +2124,15 @@ pub struct QueuedFollowUp {
     pub plan_mode: bool,
 }
 
+/// One read-only HTTP(S) bookmark imported from system Chrome/Edge/Brave/Arc `Bookmarks` JSON.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedBookmark {
+    pub title: String,
+    pub url: String,
+    pub source: String,
+}
+
 pub struct SettingsState {
     pub section: SettingsSection,
     pub search_edit: TextEdit,
@@ -2237,6 +2246,12 @@ pub struct SettingsState {
     pub browser_managed_binary_edit: TextEdit,
     pub browser_remote_cdp_edit: TextEdit,
     pub browser_route_agent_to_builtin: bool,
+    // Persistent site permissions (`<profileDir>/browser-site-permissions.json`) & imported bookmarks
+    pub browser_site_permissions: pigcode_browser_engine::BrowserSitePermissionsStore,
+    pub browser_perm_origin_edit: TextEdit,
+    pub browser_perm_kind: pigcode_browser_engine::SitePermissionKind,
+    pub browser_bookmarks: Vec<ImportedBookmark>,
+    pub browser_bookmarks_status: Option<String>,
 }
 
 impl SettingsState {
@@ -3467,6 +3482,11 @@ impl SettingsState {
             browser_managed_binary_edit: TextEdit::new(""),
             browser_remote_cdp_edit: TextEdit::new(""),
             browser_route_agent_to_builtin: true,
+            browser_site_permissions: pigcode_browser_engine::BrowserSitePermissionsStore::default(),
+            browser_perm_origin_edit: TextEdit::new(""),
+            browser_perm_kind: pigcode_browser_engine::SitePermissionKind::Camera,
+            browser_bookmarks: Vec::new(),
+            browser_bookmarks_status: None,
         }
     }
 }

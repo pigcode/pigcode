@@ -347,6 +347,10 @@ fn unbound_input_is_rejected_even_with_an_inspected_foreground_window() {
             is_focused: true,
             is_minimized: false,
             is_sensitive_excluded: false,
+            subrole: None,
+            text_preview: None,
+            is_main: true,
+            onscreen: true,
         }),
         ..Default::default()
     };

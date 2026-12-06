@@ -17,17 +17,18 @@ pub mod cef_runtime;
 pub mod ipc;
 pub mod profile;
 pub mod recorder;
+pub mod recording;
 pub mod runner;
 pub mod server;
 pub mod transport;
 
 pub use ax_prune::{
     BrowserNodeSource, DEFAULT_MAX_AX_BYTES, PrunedAxNode, PrunedAxSnapshot, SnapshotFilterOpts,
-    prune_cdp_ax_tree,
+    SubFrameAxTree, prune_cdp_ax_tree,
 };
 pub use cdp::{
     CdpError, CdpEvent, CdpSession, CdpTransport, ConsoleDiagnostic, DiagnosticsBuffer,
-    DiagnosticsDelta, NetworkFailureDiagnostic, NetworkRequestEntry,
+    DiagnosticsDelta, DownloadEntry, NetworkFailureDiagnostic, NetworkRequestEntry,
 };
 pub use cef_runtime::{
     CefOsrConfig, CefRuntimeProbe, TARGET_CEF_MAJOR_VERSION, default_lazy_cef_dir,
@@ -39,13 +40,19 @@ pub use ipc::{
     MAX_IPC_FRAME_BYTES, PopupOverlayFrame, bgra_to_rgba_in_place,
 };
 pub use profile::{
-    BrowserProfileKind, RemoteLoopbackProxyConfig, SiteAccessDecision, SitePolicy, TabControlState,
-    TabState, resolve_profile_cache_dir,
+    BrowserProfileKind, BrowserSitePermissionsStore, RemoteLoopbackProxyConfig,
+    SiteAccessDecision, SitePermissionDecision, SitePermissionKind, SitePermissionRule, SitePolicy,
+    TabControlState, TabState, resolve_profile_cache_dir,
 };
 pub use recorder::{RecordedAction, RecordingSession, SkillDraft, compile_recording_to_skill_md};
+pub use recording::{
+    ActiveRecording, CapturedFrame, RecordingFormat, RecordingScriptStep, encode_animated_gif,
+    encode_recording_to_file, record_scripted_demo,
+};
 pub use runner::{
     BrowserAction, BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt,
-    BrowserBatchReport, BrowserBatchRequest, BrowserRunner, BrowserStepResult, BrowserStopReason,
+    BrowserBatchReport, BrowserBatchRequest, BrowserElementQuery, BrowserRunner, BrowserStepResult,
+    BrowserStopReason, LoadState, SelectorState, validate_workspace_write_path,
 };
 pub use server::{BrowserEngineServerHandle, start_browser_engine_server};
 pub use transport::{

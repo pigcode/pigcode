@@ -35,8 +35,9 @@ use pigcode_browser_engine::{
 
 use crate::handlers::{
     EventSink, FIRST_DIAGNOSTIC_CDP_ID, PigcodeBrowserProcessHandler, PigcodeCdpObserver,
-    PigcodeCefApp, PigcodeContextMenuHandler, PigcodeDisplayHandler, PigcodeLifeSpanHandler,
-    PigcodeLoadHandler, PigcodeRenderHandler, PigcodeTabClient, RequestContextReady, TabShared,
+    PigcodeCefApp, PigcodeContextMenuHandler, PigcodeDisplayHandler, PigcodeDownloadHandler,
+    PigcodeLifeSpanHandler, PigcodeLoadHandler, PigcodePermissionHandler, PigcodeRenderHandler,
+    PigcodeTabClient, RequestContextReady, TabHandlers, TabShared,
 };
 
 const INVALID_CEF_RANGE: Range = Range {
@@ -338,6 +339,7 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
                     pending.request,
                     pending.context,
                     &mut tabs,
+                    &root_cache_path,
                     &frame_dir,
                     &sink,
                 );
@@ -386,6 +388,7 @@ fn create_tab(
     request: TabRequest,
     mut context: RequestContext,
     tabs: &mut HashMap<String, ManagedTab>,
+    root_cache_path: &std::path::Path,
     frame_dir: &std::path::Path,
     sink: &EventSink,
 ) {
@@ -440,14 +443,26 @@ fn create_tab(
     let life_span = PigcodeLifeSpanHandler::new(Arc::clone(&shared));
     let context_menu = PigcodeContextMenuHandler::new();
     let dialog = dialogs::DialogSlot::new(tab_id.clone(), Arc::clone(sink));
-    let mut client = PigcodeTabClient::new(
+    let download = PigcodeDownloadHandler::new(
+        tab_id.clone(),
+        frame_dir.join("downloads").join(&safe_id),
+        Arc::clone(sink),
+    );
+    let permission_profile_dir = root_cache_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| root_cache_path.to_path_buf());
+    let permission = PigcodePermissionHandler::new(permission_profile_dir);
+    let mut client = PigcodeTabClient::new(TabHandlers {
         render,
         display,
         load,
         life_span,
         context_menu,
-        dialogs::DialogHandler::new(dialog.clone()),
-    );
+        dialog: dialogs::DialogHandler::new(dialog.clone()),
+        download,
+        permission,
+    });
 
     let mut win_info = WindowInfo::default().set_as_windowless(Default::default());
     win_info.shared_texture_enabled = 0; // Software OnPaint -> Pixels::update_rects (works on all GPUs)
@@ -720,7 +735,7 @@ fn handle_command(
                 }
             };
             if let Some(context) = context {
-                create_tab(request, context, tabs, frame_dir, sink);
+                create_tab(request, context, tabs, root_cache_path, frame_dir, sink);
             } else {
                 sink(BrowserEvent::Error {
                     tab_id: Some(tab_id),

@@ -489,6 +489,16 @@ impl CdpTransport for IpcCdpTransport {
 
 fn dispatch_cdp_event(sessions: &Arc<Mutex<HashMap<String, Arc<CdpSession>>>>, evt: &BrowserEvent) {
     match evt {
+        BrowserEvent::DownloadUpdated { tab_id, download } => {
+            if let Some(session) = sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(tab_id)
+                .cloned()
+            {
+                session.record_download_update(download.clone());
+            }
+        }
         BrowserEvent::ControlStateChanged {
             tab_id,
             state:

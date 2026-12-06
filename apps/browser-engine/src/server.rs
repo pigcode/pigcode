@@ -1692,7 +1692,11 @@ mod tests {
                         interactive_only: false,
                         max_depth: None,
                     },
-                    BrowserAction::Screenshot { full_page: false },
+                    BrowserAction::Screenshot {
+                        full_page: false,
+                        clip: None,
+                        ref_id: None,
+                    },
                 ],
             })
             .await;

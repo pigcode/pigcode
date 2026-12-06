@@ -529,7 +529,11 @@ impl HostRuntime {
             Some(roots) => {
                 SkillsManager::with_scan_roots(&config.profile_dir, settings_store.clone(), roots)
             }
-            None => SkillsManager::new(&config.profile_dir, settings_store.clone()),
+            None => {
+                let mgr = SkillsManager::new(&config.profile_dir, settings_store.clone());
+                mgr.seed_builtin_official_skills();
+                mgr
+            }
         };
 
         let mut acp_registry =

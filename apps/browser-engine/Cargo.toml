@@ -25,6 +25,8 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 futures-util = { workspace = true }
 clap = { workspace = true }
+gif = "0.14"
+image = { version = "0.25", default-features = false, features = ["png"] }
 png = "0.18"
 schemars = { workspace = true }
 serde = { workspace = true }

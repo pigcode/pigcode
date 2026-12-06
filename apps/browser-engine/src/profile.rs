@@ -270,6 +270,142 @@ pub fn remote_cdp_endpoint(raw: &str) -> Result<url::Url, String> {
     Ok(url)
 }
 
+/// Persistent browser site permission categories (`<profileDir>/browser-site-permissions.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SitePermissionKind {
+    Camera,
+    Microphone,
+    Geolocation,
+    Notifications,
+    Clipboard,
+}
+
+impl SitePermissionKind {
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Camera => "摄像头",
+            Self::Microphone => "麦克风",
+            Self::Geolocation => "地理位置",
+            Self::Notifications => "通知",
+            Self::Clipboard => "剪贴板",
+        }
+    }
+}
+
+/// Persisted user decision for a `(origin, SitePermissionKind)` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SitePermissionDecision {
+    Allow,
+    Deny,
+    #[default]
+    Ask,
+}
+
+/// One persisted site permission entry stored in `<profileDir>/browser-site-permissions.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SitePermissionRule {
+    pub origin: String,
+    pub permission: SitePermissionKind,
+    pub decision: SitePermissionDecision,
+}
+
+/// File-backed site permissions store shared between `pigcode-desktop`, `pigcode-host`, and CEF sidecar.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSitePermissionsStore {
+    #[serde(default)]
+    pub rules: Vec<SitePermissionRule>,
+}
+
+impl BrowserSitePermissionsStore {
+    pub const FILE_NAME: &'static str = "browser-site-permissions.json";
+
+    #[must_use]
+    pub fn file_path(profile_dir: &Path) -> PathBuf {
+        profile_dir.join(Self::FILE_NAME)
+    }
+
+    #[must_use]
+    pub fn load(profile_dir: &Path) -> Self {
+        let path = Self::file_path(profile_dir);
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, profile_dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(profile_dir).map_err(|e| format!("无法创建配置目录：{e}"))?;
+        let path = Self::file_path(profile_dir);
+        let raw = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(&path, raw).map_err(|e| format!("无法保存站点权限配置：{e}"))
+    }
+
+    #[must_use]
+    pub fn normalize_origin(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        let parsed = Url::parse(trimmed)
+            .or_else(|_| Url::parse(&format!("https://{trimmed}")))
+            .ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let origin = parsed.origin().ascii_serialization();
+        (origin != "null").then_some(origin)
+    }
+
+    #[must_use]
+    pub fn evaluate(&self, origin: &str, permission: SitePermissionKind) -> SitePermissionDecision {
+        let normalized = Self::normalize_origin(origin).unwrap_or_else(|| origin.trim().to_owned());
+        self.rules
+            .iter()
+            .find(|r| r.origin.eq_ignore_ascii_case(&normalized) && r.permission == permission)
+            .map(|r| r.decision)
+            .unwrap_or(SitePermissionDecision::Ask)
+    }
+
+    pub fn set(
+        &mut self,
+        origin: &str,
+        permission: SitePermissionKind,
+        decision: SitePermissionDecision,
+    ) -> Result<(), String> {
+        let normalized = Self::normalize_origin(origin)
+            .ok_or_else(|| format!("无效的站点源 `{origin}`（需为 http:// 或 https:// 域名）"))?;
+        if let Some(existing) = self
+            .rules
+            .iter_mut()
+            .find(|r| r.origin.eq_ignore_ascii_case(&normalized) && r.permission == permission)
+        {
+            existing.decision = decision;
+        } else {
+            self.rules.push(SitePermissionRule {
+                origin: normalized,
+                permission,
+                decision,
+            });
+            self.rules.sort_by(|a, b| {
+                a.origin
+                    .cmp(&b.origin)
+                    .then_with(|| a.permission.cmp(&b.permission))
+            });
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, origin: &str, permission: SitePermissionKind) -> bool {
+        let normalized = Self::normalize_origin(origin).unwrap_or_else(|| origin.trim().to_owned());
+        let before = self.rules.len();
+        self.rules
+            .retain(|r| !(r.origin.eq_ignore_ascii_case(&normalized) && r.permission == permission));
+        self.rules.len() != before
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

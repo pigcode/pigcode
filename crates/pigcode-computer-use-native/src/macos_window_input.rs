@@ -180,6 +180,21 @@ impl WindowInput<'_> {
                 }
                 Ok(format!("向目标窗口发送 {} 个字符", text.chars().count()))
             }
+            ComputerAction::Paste { text, format } => {
+                // Swap system clipboard with formatted payload, send background Cmd+V to the
+                // verified target window, give the app a brief window to consume NSPasteboard,
+                // and unconditionally restore the user's previous clipboard on drop.
+                let _clipboard_guard = crate::ClipboardGuard::swap_for_paste(text, *format)?;
+                let (code, flags) = parse_background_key_combo("Cmd+V")?;
+                let down = self.key(code, flags, true, &[])?;
+                let up = self.key(code, flags, false, &[])?;
+                self.send(&[down, up])?;
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(format!(
+                    "已向目标窗口粘贴 {} 个字符（{format:?}）并恢复原剪贴板",
+                    text.chars().count()
+                ))
+            }
             ComputerAction::Key { combo, repeat } => {
                 let (code, flags) = parse_background_key_combo(combo)?;
                 for _ in 0..(*repeat).clamp(1, 100) {

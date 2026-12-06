@@ -67,6 +67,28 @@ impl ActionReceipt {
         Self::new(ActionDelivery::NotDelivered, ActionRetry::Safe)
     }
 
+    /// True when the input may have already reached the target application (callers must observe
+    /// before retrying non-idempotent actions).
+    #[must_use]
+    pub const fn action_sent(&self) -> bool {
+        matches!(
+            self.delivery,
+            ActionDelivery::DeliveryUncertain
+                | ActionDelivery::DeliveredUnverified
+                | ActionDelivery::DeliveredVerified
+        )
+    }
+
+    /// Machine-readable retry guidance matching ZCode's `retry: "retry" | "reobserve" | "never"`.
+    #[must_use]
+    pub const fn retry_hint(&self) -> &'static str {
+        match self.retry {
+            ActionRetry::Safe => "retry",
+            ActionRetry::ObserveFirst => "reobserve",
+            ActionRetry::NotNeeded | ActionRetry::NotApplicable => "never",
+        }
+    }
+
     const fn new(delivery: ActionDelivery, retry: ActionRetry) -> Self {
         Self {
             delivery,

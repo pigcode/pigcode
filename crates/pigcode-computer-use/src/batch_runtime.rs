@@ -8,13 +8,16 @@
 //! - Stop-on-first-failure with canonical backfill for all remaining actions;
 //! - Guarded screenshot byte budgeting (`<= 4 MiB` per batch response) and redacted JSONL audit trail.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::backend::{ActionReceipt, BoxFuture, CaptureFreshness, CaptureScope, PlatformBackend};
+use crate::backend::{
+    ActionReceipt, BackendError, BoxFuture, CaptureFreshness, CaptureScope, PlatformBackend,
+};
 use crate::geometry::{CaptureTransform, RectU32};
 use crate::imaging::{
     DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_LONG_EDGE, DEFAULT_MAX_TOOL_RESPONSE_BYTES,
@@ -23,7 +26,7 @@ use crate::imaging::{
 use crate::policy::{AppIdentity, PolicyDecision, PolicyEngine, RiskLevel};
 use crate::screenshot_reference::{FrameContext, FrameReference, FrameReferences};
 use crate::session_guard::{AuditEntry, AuditLogger, DesktopLeaseManager, KillSwitch};
-use crate::types::ComputerAction;
+use crate::types::{AxNode, AxTreeDiff, ComputerAction, ReturnStateMode, compute_ax_diff};
 
 /// Canonical backfill text returned for unexecuted steps after a batch step fails (matches Anthropic/Codex batch semantics).
 pub const NOT_EXECUTED_AFTER_FAILURE_MSG: &str =
@@ -76,6 +79,9 @@ pub struct BatchRequest {
     pub max_long_edge: u32,
     #[serde(default = "default_max_total_image_bytes")]
     pub max_total_image_bytes: usize,
+    /// Optional post-batch Accessibility observation returned alongside the step receipts.
+    #[serde(default, alias = "returnState")]
+    pub return_state: ReturnStateMode,
 }
 
 const fn default_max_long_edge() -> u32 {
@@ -126,6 +132,8 @@ pub struct BatchExecutionReport {
     pub first_error_line: Option<String>,
     pub partial_observation: bool,
     pub steps: Vec<BatchStepOutcome>,
+    /// Optional post-batch Accessibility snapshot/diff requested via [`BatchRequest::return_state`].
+    pub post_state: Option<AxTreeDiff>,
 }
 
 /// Stateful Computer Use batch runtime orchestrating backend, policy, lease, kill-switch, and audit log.
@@ -137,6 +145,9 @@ pub struct BatchRuntime {
     approval_gate: Arc<dyn ApprovalGate>,
     audit_logger: Option<AuditLogger>,
     frames: Mutex<FrameReferences>,
+    ax_cache: Mutex<HashMap<(String, String), Vec<AxNode>>>,
+    /// Optional per-thread active display preference `(display_id, isolate_ungranted_windows)`.
+    active_displays: Mutex<HashMap<String, (String, bool)>>,
 }
 
 impl BatchRuntime {
@@ -157,6 +168,8 @@ impl BatchRuntime {
             approval_gate,
             audit_logger,
             frames: Mutex::default(),
+            ax_cache: Mutex::default(),
+            active_displays: Mutex::default(),
         }
     }
 
@@ -218,6 +231,64 @@ impl BatchRuntime {
             .evaluate_app_for_thread(thread_id, identity)
     }
 
+    /// Sets or clears the thread's active display & ungranted-window isolation mode (`computer_switch_display`).
+    pub async fn set_thread_display(
+        &self,
+        thread_id: &str,
+        display_id: Option<String>,
+        isolate_ungranted_windows: bool,
+    ) {
+        let mut map = self.active_displays.lock().await;
+        match display_id {
+            Some(id) if !id.trim().is_empty() => {
+                map.insert(thread_id.to_owned(), (id, isolate_ungranted_windows));
+            }
+            _ => {
+                map.remove(thread_id);
+            }
+        }
+    }
+
+    /// Reads the thread's active display preference `(display_id, isolate_ungranted_windows)`.
+    pub async fn thread_display(&self, thread_id: &str) -> Option<(String, bool)> {
+        self.active_displays.lock().await.get(thread_id).cloned()
+    }
+
+    /// Captures an Accessibility tree and computes an incremental diff against the thread's prior
+    /// snapshot for the same window (unless `disable_diffing` is true or no prior snapshot exists).
+    pub async fn ax_snapshot_diff(
+        &self,
+        thread_id: &str,
+        window_id: Option<&str>,
+        max_depth: u8,
+        disable_diffing: bool,
+    ) -> Result<AxTreeDiff, BackendError> {
+        let current = self.backend.ax_snapshot(window_id, max_depth).await?;
+        let key = (
+            thread_id.to_owned(),
+            window_id.unwrap_or("__active__").to_owned(),
+        );
+        let mut cache = self.ax_cache.lock().await;
+        let diff = compute_ax_diff(
+            cache.get(&key).map(Vec::as_slice),
+            &current,
+            window_id,
+            disable_diffing,
+        );
+        cache.insert(key, current);
+        Ok(diff)
+    }
+
+    /// Invalidates the cached AX snapshot for `(thread_id, window_id)` so the next observation is full.
+    pub async fn clear_ax_cache(&self, thread_id: &str, window_id: Option<&str>) {
+        let mut cache = self.ax_cache.lock().await;
+        if let Some(wid) = window_id {
+            cache.remove(&(thread_id.to_owned(), wid.to_owned()));
+        } else {
+            cache.retain(|(tid, _), _| tid != thread_id);
+        }
+    }
+
     pub async fn execute_appshot_with_approval(
         &self,
         thread_id: String,
@@ -238,10 +309,12 @@ impl BatchRuntime {
                         ComputerAction::AxSnapshot {
                             window_id: None,
                             max_depth: 8,
+                            disable_diffing: true,
                         },
                     ],
                     max_long_edge: DEFAULT_MAX_LONG_EDGE,
                     max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                    return_state: ReturnStateMode::None,
                 },
                 true,
                 gate,
@@ -354,8 +427,25 @@ impl BatchRuntime {
             }
         }
 
+        let post_state = if first_error.is_none()
+            && !matches!(request.return_state, ReturnStateMode::None)
+        {
+            self.ax_snapshot_diff(
+                &request.thread_id,
+                request.window_id.as_deref(),
+                10,
+                matches!(request.return_state, ReturnStateMode::Full),
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+
         drop(lease);
-        summarize_report(request.title, total_actions, first_error, steps)
+        let mut report = summarize_report(request.title, total_actions, first_error, steps);
+        report.post_state = post_state;
+        report
     }
 
     async fn execute_single_step(
@@ -638,16 +728,14 @@ impl BatchRuntime {
             ComputerAction::AxSnapshot {
                 window_id,
                 max_depth,
+                disable_diffing,
             } => {
-                let nodes = self
-                    .backend
-                    .ax_snapshot(
-                        window_id.as_deref().or(request.window_id.as_deref()),
-                        *max_depth,
-                    )
+                let effective_wid = window_id.as_deref().or(request.window_id.as_deref());
+                let diff = self
+                    .ax_snapshot_diff(&request.thread_id, effective_wid, *max_depth, *disable_diffing)
                     .await
                     .map_err(|e| e.to_string())?;
-                serde_json::to_string(&nodes).map_err(|e| e.to_string())?
+                serde_json::to_string(&diff).map_err(|e| e.to_string())?
             }
             ComputerAction::CursorPosition => {
                 let [x, y] = self
@@ -700,14 +788,76 @@ impl BatchRuntime {
                 } else {
                     None
                 };
+                let active_display_pref = self.thread_display(&request.thread_id).await;
                 let mut raw = match action {
                     ComputerAction::DisplayScreenshot { display_id } => {
                         self.backend.capture_display(display_id).await
                     }
                     ComputerAction::Zoom { .. } => self.backend.capture_rgba(window_id).await,
+                    ComputerAction::Screenshot { .. } if window_id.is_none() => {
+                        if let Some((display_id, _)) = &active_display_pref {
+                            match self.backend.capture_display(display_id).await {
+                                Ok(frame) => Ok(frame),
+                                Err(_) => self.backend.capture_screenshot(None).await,
+                            }
+                        } else {
+                            self.backend.capture_screenshot(None).await
+                        }
+                    }
                     _ => self.backend.capture_screenshot(window_id).await,
                 }
                 .map_err(|err| err.to_string())?;
+                // Optional multi-display ungranted-window isolation redaction (`computer_switch_display`).
+                if window_id.is_none()
+                    && active_display_pref.as_ref().is_some_and(|(_, isolate)| *isolate)
+                    && let Ok(windows) = self.backend.list_windows().await
+                {
+                    let policy = self.policy.lock().await;
+                    let sx = if raw.display.logical_width > 0 {
+                        f64::from(raw.width) / f64::from(raw.display.logical_width)
+                    } else {
+                        1.0
+                    };
+                    let sy = if raw.display.logical_height > 0 {
+                        f64::from(raw.height) / f64::from(raw.display.logical_height)
+                    } else {
+                        1.0
+                    };
+                    for win in &windows {
+                        if !win.onscreen || win.is_minimized {
+                            continue;
+                        }
+                        if policy.evaluate_app_for_thread(&request.thread_id, &win.identity)
+                            == PolicyDecision::Allow
+                        {
+                            continue;
+                        }
+                        let rx0 = ((f64::from(win.bounds.x - raw.display.origin_x) * sx).floor()
+                            as i64)
+                            .clamp(0, i64::from(raw.width));
+                        let ry0 = ((f64::from(win.bounds.y - raw.display.origin_y) * sy).floor()
+                            as i64)
+                            .clamp(0, i64::from(raw.height));
+                        let rx1 = ((f64::from(
+                            win.bounds.x + win.bounds.width as i32 - raw.display.origin_x,
+                        ) * sx)
+                            .ceil() as i64)
+                            .clamp(0, i64::from(raw.width));
+                        let ry1 = ((f64::from(
+                            win.bounds.y + win.bounds.height as i32 - raw.display.origin_y,
+                        ) * sy)
+                            .ceil() as i64)
+                            .clamp(0, i64::from(raw.height));
+                        if rx1 > rx0 && ry1 > ry0 {
+                            raw.sensitive_rects.push(RectU32::new(
+                                rx0 as u32,
+                                ry0 as u32,
+                                (rx1 - rx0) as u32,
+                                (ry1 - ry0) as u32,
+                            ));
+                        }
+                    }
+                }
                 let context = if let Some(before) = before
                     && raw.scope != CaptureScope::PortalSelection
                 {
@@ -857,7 +1007,9 @@ impl BatchRuntime {
             return;
         };
         let sanitized_summary = match action {
-            ComputerAction::Type { .. } | ComputerAction::AxSetValue { .. }
+            ComputerAction::Type { .. }
+            | ComputerAction::Paste { .. }
+            | ComputerAction::AxSetValue { .. }
                 if is_password_field =>
             {
                 Some("[REDACTED]".to_owned())
@@ -932,6 +1084,7 @@ fn summarize_report(
         first_error_line,
         partial_observation: false,
         steps,
+        post_state: None,
     }
 }
 
@@ -1001,6 +1154,10 @@ mod tests {
                         is_focused: true,
                         is_minimized: false,
                         is_sensitive_excluded: false,
+                        subrole: Some("AXStandardWindow".to_owned()),
+                        text_preview: None,
+                        is_main: true,
+                        onscreen: true,
                     }),
                     ..Default::default()
                 })
@@ -1128,6 +1285,7 @@ mod tests {
                 }],
                 max_long_edge: DEFAULT_MAX_LONG_EDGE,
                 max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::None,
             })
             .await;
         assert_eq!(report.failed_actions, 1);
@@ -1175,6 +1333,7 @@ mod tests {
                 }],
                 max_long_edge: DEFAULT_MAX_LONG_EDGE,
                 max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::None,
             })
             .await;
         assert_eq!(result.failed_actions, 1);
@@ -1234,6 +1393,7 @@ mod tests {
                 ],
                 max_long_edge: 1280,
                 max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::None,
             })
             .await;
 
@@ -1305,6 +1465,7 @@ mod tests {
                 ],
                 max_long_edge: 1280,
                 max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::None,
             })
             .await;
 
@@ -1377,6 +1538,7 @@ mod tests {
                 }],
                 max_long_edge: 1280,
                 max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::None,
             })
             .await;
 
@@ -1426,10 +1588,146 @@ mod tests {
                 actions: vec![ComputerAction::Screenshot { window_id: None }],
                 max_long_edge: 1280,
                 max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::None,
             })
             .await;
 
         assert_eq!(report.failed_actions, 1);
         assert!(report.first_error_line.unwrap().contains("急停"));
+    }
+
+    #[test]
+    fn text_selection_range_disambiguates_prefix_and_suffix() {
+        use crate::types::{TextSelectionType, resolve_text_selection_range};
+
+        let hay = "hello world, hello again, hello end";
+        let (loc, len) = resolve_text_selection_range(
+            hay,
+            "hello",
+            Some("world, "),
+            Some(" again"),
+            TextSelectionType::Text,
+        )
+        .expect("disambiguated match");
+        assert_eq!((loc, len), (13, 5));
+
+        let (c_before, c_before_len) = resolve_text_selection_range(
+            hay,
+            "hello",
+            Some("again, "),
+            None,
+            TextSelectionType::CursorBefore,
+        )
+        .expect("cursor before");
+        assert_eq!((c_before, c_before_len), (26, 0));
+
+        let (c_after, c_after_len) = resolve_text_selection_range(
+            hay,
+            "hello",
+            Some("again, "),
+            None,
+            TextSelectionType::CursorAfter,
+        )
+        .expect("cursor after");
+        assert_eq!((c_after, c_after_len), (31, 0));
+    }
+
+    #[test]
+    fn ax_tree_diff_computes_added_changed_removed_and_unchanged() {
+        use crate::types::compute_ax_diff;
+
+        let make_node = |id: &str, name: &str, val: Option<&str>| AxNode {
+            id: id.to_owned(),
+            role: "AXButton".to_owned(),
+            name: Some(name.to_owned()),
+            value: val.map(str::to_owned),
+            bounds: Some(RectI32::new(10, 20, 80, 24)),
+            enabled: true,
+            focused: false,
+            checked: None,
+            expanded: None,
+            is_password: false,
+            supports_press: true,
+            supports_set_value: false,
+            actions: vec!["AXPress".to_owned()],
+        };
+        let prev = vec![
+            make_node("ax1:1", "Save", None),
+            make_node("ax1:2", "Status", Some("Idle")),
+            make_node("ax1:3", "Cancel", None),
+        ];
+        let curr = vec![
+            make_node("ax2:1", "Save", None),
+            make_node("ax2:2", "Status", Some("Saved")),
+            make_node("ax2:4", "Share", None),
+        ];
+        let diff = compute_ax_diff(Some(&prev), &curr, Some("w1"), false);
+        assert_eq!(diff.mode, "diff");
+        assert_eq!(diff.unchanged_count, 1);
+        assert_eq!(diff.changed.len(), 1);
+        assert_eq!(diff.changed[0].value.as_deref(), Some("Saved"));
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added[0].name.as_deref(), Some("Share"));
+        assert_eq!(diff.removed_ids.len(), 1);
+        assert_eq!(diff.removed_ids[0], "ax1:3");
+    }
+
+    #[tokio::test]
+    async fn batch_return_state_and_display_selection_work() {
+        let backend = Arc::new(MockBackend {
+            target_app: AppIdentity::MacOs {
+                bundle_id: "com.apple.Notes".to_owned(),
+                team_id: None,
+                code_signed: true,
+            },
+            target_pid: AtomicUsize::new(100),
+            executed: AtomicUsize::new(0),
+        });
+        let runtime = BatchRuntime::new(
+            backend,
+            PolicyEngine::new(
+                ComputerUseRequirements::default(),
+                ComputerUseConfig::default(),
+            ),
+            DesktopLeaseManager::new(),
+            KillSwitch::new("Ctrl+Shift+Esc"),
+            Arc::new(FixedApproval(
+                ApprovalOutcome::AllowOnce,
+                AtomicUsize::new(0),
+            )),
+            None,
+        );
+        runtime
+            .set_thread_display("th_1", Some("display_2".to_owned()), true)
+            .await;
+        assert_eq!(
+            runtime.thread_display("th_1").await,
+            Some(("display_2".to_owned(), true))
+        );
+
+        let report = runtime
+            .execute_batch(BatchRequest {
+                title: "compact post state".to_owned(),
+                thread_id: "th_1".to_owned(),
+                run_id: "run_1".to_owned(),
+                desktop_target: "direct-host".to_owned(),
+                window_id: Some("w1".to_owned()),
+                actions: vec![
+                    ComputerAction::Wait { duration_ms: 1 },
+                    ComputerAction::AxPress {
+                        element_id: "btn_1".to_owned(),
+                    },
+                ],
+                max_long_edge: 1280,
+                max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                return_state: ReturnStateMode::Compact,
+            })
+            .await;
+        assert_eq!(report.failed_actions, 0);
+        assert!(report.post_state.is_some());
+        assert!(!report.steps[0].receipt.action_sent());
+        assert_eq!(report.steps[0].receipt.retry_hint(), "never");
+        assert!(report.steps[1].receipt.action_sent());
+        assert_eq!(report.steps[1].receipt.retry_hint(), "reobserve");
     }
 }

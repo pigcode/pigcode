@@ -5,7 +5,9 @@
 //!   Always-allow app rules, kill-switch hotkey, self-capture exclusion) and Orca built-in
 //!   browser settings (CEF 156 status, isolated vs shared profile, agent browser routing, homepage).
 
-use pigcode_browser_engine::{discover_cef_sidecar_executable, probe_cef_runtime};
+use pigcode_browser_engine::{
+    SitePermissionDecision, SitePermissionKind, discover_cef_sidecar_executable, probe_cef_runtime,
+};
 use pigcode_computer_use::{AllowDeny, PermissionState};
 use pigcode_computer_use_native::OsPermissionKind;
 use rune::{El, col, hairline, icon, row, text};
@@ -600,7 +602,11 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
             .child(settings_field_input(Some(220.0),16.0,&state.settings.browser_remote_cdp_edit,"远端浏览器 CDP 地址","https://browser.example",t,|s|&mut s.settings.browser_remote_cdp_edit))
             .child(quiet_text_btn("settings-bu-save-connections","保存连接设置",t.text_primary,t,|s|{match s.save_browser_settings_to_disk(){
                 Ok(())=>s.show_toast("浏览器连接设置已保存"),Err(error)=>s.show_toast(error)
-            }})),t));
+            }})),t))
+        .child(hairline(t.hairline).w_full())
+        .child(build_site_permissions_block(state, t))
+        .child(hairline(t.hairline).w_full())
+        .child(build_bookmarks_import_block(state, t));
 
     // Quick usage hint footer
     let footer_hint = row()
@@ -629,4 +635,163 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
         .child(cu_group)
         .child(bu_group)
         .child(footer_hint)
+}
+
+fn build_site_permissions_block(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let perm_kind_pill = build_inline_choice_pill(
+        "settings-bu-perm-kind",
+        &[
+            ("摄像头", SitePermissionKind::Camera),
+            ("麦克风", SitePermissionKind::Microphone),
+            ("定位", SitePermissionKind::Geolocation),
+            ("通知", SitePermissionKind::Notifications),
+            ("剪贴板", SitePermissionKind::Clipboard),
+        ],
+        state.settings.browser_perm_kind,
+        t,
+        |s, kind| {
+            s.settings.browser_perm_kind = kind;
+        },
+    );
+
+    let add_controls = row()
+        .gap(8.0)
+        .center_y()
+        .child(settings_field_input(
+            Some(190.0),
+            16.0,
+            &state.settings.browser_perm_origin_edit,
+            "站点源地址",
+            "https://example.com",
+            t,
+            |s| &mut s.settings.browser_perm_origin_edit,
+        ))
+        .child(quiet_text_btn(
+            "settings-bu-perm-allow",
+            "允许",
+            t.success,
+            t,
+            |s| s.set_browser_site_permission(SitePermissionDecision::Allow),
+        ))
+        .child(quiet_text_btn(
+            "settings-bu-perm-deny",
+            "拒绝",
+            t.danger,
+            t,
+            |s| s.set_browser_site_permission(SitePermissionDecision::Deny),
+        ));
+
+    let mut block = col()
+        .key("settings-bu-site-permissions")
+        .w_full()
+        .child(settings_flat_row(
+            "站点设备与隐私权限",
+            "持久化到 browser-site-permissions.json，由内置 CEF 156 PermissionHandler 实时执行；未配置站点默认拒绝以保障安全",
+            add_controls,
+            t,
+        ))
+        .child(
+            row()
+                .w_full()
+                .pb(10.0)
+                .center_y()
+                .gap(8.0)
+                .child(text("权限类别").font(t.ty_caption).color(t.text_muted))
+                .child(perm_kind_pill),
+        );
+
+    let rules = &state.settings.browser_site_permissions.rules;
+    if !rules.is_empty() {
+        let mut list = col().w_full().pb(8.0);
+        for (idx, rule) in rules.iter().take(12).enumerate() {
+            let origin_for_rm = rule.origin.clone();
+            let perm_for_rm = rule.permission;
+            let (badge_text, badge_color) = match rule.decision {
+                SitePermissionDecision::Allow => ("允许", t.success),
+                SitePermissionDecision::Deny => ("拒绝", t.danger),
+                SitePermissionDecision::Ask => ("询问", t.text_muted),
+            };
+            list = list.child(
+                row()
+                    .key(format!("settings-bu-perm-rule-{idx}"))
+                    .w_full()
+                    .min_h(34.0)
+                    .py(4.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(
+                        text(format!(
+                            "{} · {}",
+                            rule.origin,
+                            rule.permission.display_label()
+                        ))
+                        .font(t.ty_caption)
+                        .color(t.text_primary)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                    )
+                    .child(quiet_badge(badge_text, badge_color, t))
+                    .child(quiet_text_btn(
+                        format!("settings-bu-perm-rm-{idx}"),
+                        "移除",
+                        t.text_muted,
+                        t,
+                        move |s| s.remove_browser_site_permission(&origin_for_rm, perm_for_rm),
+                    )),
+            );
+        }
+        block = block.child(list);
+    }
+    block
+}
+
+fn build_bookmarks_import_block(state: &DesktopState, t: &PigcodeTheme) -> El {
+    let count = state.settings.browser_bookmarks.len();
+    let desc = match &state.settings.browser_bookmarks_status {
+        Some(msg) => msg.clone(),
+        None if count > 0 => format!("已保存 {count} 条外部浏览器书签（只读解析 Bookmarks JSON，不读取密码或 Cookie 库）"),
+        None => "只读导入本机 Chrome / Edge / Brave / Arc 的 HTTP(S) 书签（绝不触碰加密密码与 Cookie 数据库）".to_owned(),
+    };
+
+    let import_btn = pill_secondary_btn(
+        "settings-bu-import-bookmarks-btn",
+        if count > 0 { "重新导入书签" } else { "导入外部书签" },
+        Some(&icons::GLOBE),
+        false,
+        t,
+        |s| s.import_system_browser_bookmarks(),
+    );
+
+    let mut block = col()
+        .key("settings-bu-bookmarks-import")
+        .w_full()
+        .child(settings_flat_row(
+            "外部浏览器书签导入",
+            desc,
+            import_btn,
+            t,
+        ));
+
+    if !state.settings.browser_bookmarks.is_empty() {
+        let mut strip = row()
+            .w_full()
+            .pb(10.0)
+            .gap(8.0)
+            .flex_wrap()
+            .center_y();
+        for (idx, bm) in state.settings.browser_bookmarks.iter().take(6).enumerate() {
+            let target_url = bm.url.clone();
+            strip = strip.child(quiet_text_btn(
+                format!("settings-bu-bm-open-{idx}"),
+                format!("{} ({})", bm.title, bm.source),
+                t.text_secondary,
+                t,
+                move |s| s.open_workbench_browser(Some(&target_url)),
+            ));
+        }
+        block = block.child(strip);
+    }
+    block
 }

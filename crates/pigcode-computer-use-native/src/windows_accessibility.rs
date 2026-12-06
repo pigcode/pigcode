@@ -204,6 +204,23 @@ impl Snapshot<'_> {
             |_| format!("UIA {}", identity.control_type.0),
             |role| role.to_string(),
         );
+        let supports_press = press_pattern(element).is_some();
+        let supports_set_value = value_source.as_ref().is_some_and(is_writable)
+            && (!is_native_winforms_control(element, "EDIT")
+                || legacy_pattern(element).is_some());
+        let mut actions = Vec::new();
+        if supports_press {
+            actions.push("Invoke".to_owned());
+        }
+        if supports_set_value {
+            actions.push("SetValue".to_owned());
+        }
+        if control_state(element, false).is_some() {
+            actions.push("Toggle".to_owned());
+        }
+        if control_state(element, true).is_some() {
+            actions.push("ExpandCollapse".to_owned());
+        }
         self.rows.push(AxNode {
             id: id.clone(),
             role,
@@ -215,10 +232,9 @@ impl Snapshot<'_> {
             enabled: unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool()),
             focused: unsafe { element.CurrentHasKeyboardFocus() }.is_ok_and(|v| v.as_bool()),
             is_password: identity.password,
-            supports_press: press_pattern(element).is_some(),
-            supports_set_value: value_source.as_ref().is_some_and(is_writable)
-                && (!is_native_winforms_control(element, "EDIT")
-                    || legacy_pattern(element).is_some()),
+            supports_press,
+            supports_set_value,
+            actions,
         });
         self.refs.insert(
             id,
@@ -570,6 +586,33 @@ pub(super) fn execute(
                 verification,
             ))
         }
+        ComputerAction::AxPerformAction { ax_action, .. } => {
+            let normalized = ax_action.trim().to_ascii_lowercase();
+            match normalized.as_str() {
+                "invoke" | "axpress" | "press" | "click" | "default" => {
+                    execute(reference, &ComputerAction::AxPress { element_id: String::new() })
+                }
+                "expand" => set_state(&element, true, true, native_tree),
+                "collapse" => set_state(&element, true, false, native_tree),
+                "toggle" => {
+                    let current = control_state(&element, false).unwrap_or(false);
+                    set_state(
+                        &element,
+                        false,
+                        !current,
+                        is_native_winforms_control(&element, "BUTTON"),
+                    )
+                }
+                other => Err(BackendError::NotFound(format!(
+                    "Windows UIA 暂不支持自定义动作 `{other}`"
+                ))
+                .before_delivery()),
+            }
+        }
+        ComputerAction::AxSelectText { .. } => Err(BackendError::Execution(
+            "Windows UIA 文本范围选中请改用 ax_set_value 或鼠标/快捷键选择".to_owned(),
+        )
+        .before_delivery()),
         _ => Err(
             BackendError::Execution("该动作不属于 UI Automation 元素操作".to_owned())
                 .before_delivery(),

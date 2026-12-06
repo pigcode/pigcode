@@ -68,6 +68,10 @@ impl PlatformBackend for TestCuBackend {
                 is_focused: true,
                 is_minimized: false,
                 is_sensitive_excluded: false,
+                subrole: Some("AXStandardWindow".to_owned()),
+                text_preview: None,
+                is_main: true,
+                onscreen: true,
             }])
         })
     }
@@ -93,6 +97,10 @@ impl PlatformBackend for TestCuBackend {
                     is_focused: true,
                     is_minimized: false,
                     is_sensitive_excluded: false,
+                    subrole: Some("AXStandardWindow".to_owned()),
+                    text_preview: None,
+                    is_main: true,
+                    onscreen: true,
                 }),
                 ..Default::default()
             })
@@ -155,6 +163,7 @@ impl PlatformBackend for TestCuBackend {
                     supports_set_value: false,
                     checked: None,
                     expanded: None,
+                    actions: vec!["AXPress".to_owned()],
                 })
                 .into_iter()
                 .collect())

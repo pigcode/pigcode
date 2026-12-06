@@ -37,6 +37,85 @@ pub enum ScrollDirection {
     Right,
 }
 
+/// How [`ComputerAction::AxSelectText`] positions the selection inside an editable control.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSelectionType {
+    #[default]
+    Text,
+    CursorBefore,
+    CursorAfter,
+}
+
+/// Clipboard payload encoding for [`ComputerAction::Paste`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PasteFormat {
+    #[default]
+    Text,
+    #[serde(alias = "md")]
+    Markdown,
+    Html,
+}
+
+/// Optional post-batch Accessibility state returned inside the same tool call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReturnStateMode {
+    #[default]
+    None,
+    Compact,
+    Full,
+}
+
+/// Resolves an unambiguous `(start_utf16, length_utf16)` range in `haystack` for semantic text
+/// selection (`prefix` + `text` + `suffix`), failing closed on 0 or >1 matches.
+pub fn resolve_text_selection_range(
+    haystack: &str,
+    text: &str,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    selection_type: TextSelectionType,
+) -> Result<(usize, usize), String> {
+    if text.is_empty() {
+        return Err("select_text 的 `text` 不能为空".to_owned());
+    }
+    let pre = prefix.unwrap_or("");
+    let suf = suffix.unwrap_or("");
+    let needle = format!("{pre}{text}{suf}");
+    let mut matches = Vec::new();
+    let mut offset = 0usize;
+    while offset <= haystack.len() {
+        let Some(pos) = haystack[offset..].find(&needle) else {
+            break;
+        };
+        let abs = offset + pos;
+        matches.push(abs + pre.len());
+        if matches.len() > 1 {
+            return Err(format!(
+                "文本 `{text}` 在控件中出现多次，请提供 `prefix` 或 `suffix` 消歧"
+            ));
+        }
+        let step = haystack[abs..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        offset = abs + step;
+    }
+    let Some(byte_start) = matches.first().copied() else {
+        return Err(format!("控件文本中未找到目标片段 `{text}`"));
+    };
+    let byte_end = byte_start + text.len();
+    let start_utf16 = haystack[..byte_start].encode_utf16().count();
+    let len_utf16 = haystack[byte_start..byte_end].encode_utf16().count();
+    let range = match selection_type {
+        TextSelectionType::Text => (start_utf16, len_utf16),
+        TextSelectionType::CursorBefore => (start_utf16, 0),
+        TextSelectionType::CursorAfter => (start_utf16 + len_utf16, 0),
+    };
+    Ok(range)
+}
+
 /// Normalized action set covering Anthropic/OpenAI/Gemini GA primitives plus hybrid AX actions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -69,15 +148,34 @@ pub enum ComputerAction {
         window_id: Option<String>,
         #[serde(default = "default_ax_max_depth")]
         max_depth: u8,
+        #[serde(default, alias = "disableDiffing")]
+        disable_diffing: bool,
     },
     /// Cursor-free semantic press via OS Accessibility (`AXPress` / `InvokePattern` / AT-SPI `DoAction`).
     AxPress {
         element_id: String,
     },
+    /// Invokes any OS-advertised semantic Accessibility action (e.g. `AXShowMenu`, `AXIncrement`, `Expand`).
+    AxPerformAction {
+        element_id: String,
+        #[serde(alias = "axAction")]
+        ax_action: String,
+    },
     /// Cursor-free semantic text write via OS Accessibility (`AXSetValue` / `ValuePattern::SetValue`).
     AxSetValue {
         element_id: String,
         value: String,
+    },
+    /// Selects a disambiguated text span or positions the caret inside an editable Accessibility control.
+    AxSelectText {
+        element_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suffix: Option<String>,
+        #[serde(default, alias = "selectionType")]
+        selection_type: TextSelectionType,
     },
     AxSetChecked {
         element_id: String,
@@ -131,6 +229,12 @@ pub enum ComputerAction {
     Type {
         text: String,
     },
+    /// Pastes plain text, Markdown, or HTML into the target window while saving and restoring the user's clipboard.
+    Paste {
+        text: String,
+        #[serde(default)]
+        format: PasteFormat,
+    },
     Key {
         /// Key or chord (e.g. `"Return"`, `"ctrl+s"`, `"cmd+shift+p"`).
         combo: String,
@@ -177,7 +281,9 @@ impl ComputerAction {
             Self::ListWindows => "list_windows",
             Self::AxSnapshot { .. } => "ax_snapshot",
             Self::AxPress { .. } => "ax_press",
+            Self::AxPerformAction { .. } => "ax_perform_action",
             Self::AxSetValue { .. } => "ax_set_value",
+            Self::AxSelectText { .. } => "ax_select_text",
             Self::AxSetChecked { .. } => "ax_set_checked",
             Self::AxSetExpanded { .. } => "ax_set_expanded",
             Self::MoveWindow { .. } => "move_window",
@@ -190,6 +296,7 @@ impl ComputerAction {
             Self::Drag { .. } => "drag",
             Self::Scroll { .. } => "scroll",
             Self::Type { .. } => "type",
+            Self::Paste { .. } => "paste",
             Self::Key { .. } => "key",
             Self::HoldKey { .. } => "hold_key",
             Self::OpenApp { .. } => "open_app",
@@ -217,7 +324,9 @@ impl ComputerAction {
     pub fn element_id(&self) -> Option<&str> {
         match self {
             Self::AxPress { element_id }
+            | Self::AxPerformAction { element_id, .. }
             | Self::AxSetValue { element_id, .. }
+            | Self::AxSelectText { element_id, .. }
             | Self::AxSetChecked { element_id, .. }
             | Self::AxSetExpanded { element_id, .. } => Some(element_id),
             _ => None,
@@ -277,6 +386,22 @@ pub struct WindowInfo {
     /// True if this window belongs to a password manager, OS security prompt, or Pigcode itself.
     #[serde(default)]
     pub is_sensitive_excluded: bool,
+    /// Optional OS accessibility subrole (e.g. `AXStandardWindow`, `AXDialog`); absent on leftover CG surfaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subrole: Option<String>,
+    /// Bounded content preview sampled from untitled windows to aid disambiguation (never an identifier).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_preview: Option<String>,
+    /// True when this window is the application's AX main window.
+    #[serde(default)]
+    pub is_main: bool,
+    /// True when the OS compositor reports this window as onscreen/operable (false for closed ghost surfaces).
+    #[serde(default = "default_true")]
+    pub onscreen: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl WindowInfo {
@@ -315,6 +440,140 @@ pub struct AxNode {
     pub checked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded: Option<bool>,
+    /// OS-advertised semantic actions (e.g. `AXPress`, `AXShowMenu`, `AXIncrement`, `Expand`, `Invoke`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+}
+
+/// Compact incremental diff (or full observation) of an Accessibility tree for one window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AxTreeDiff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    /// `"full"` on initial observation or `disableDiffing: true`; `"diff"` on subsequent observations.
+    pub mode: String,
+    pub total_nodes: usize,
+    pub unchanged_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<AxNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<AxNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<AxNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_ids: Vec<String>,
+}
+
+/// Computes a structural diff between `previous` and `current` AX snapshots keyed by `(role, name, bounds)`
+/// / position so unchanged controls are omitted while IDs from `current` remain directly actionable.
+#[must_use]
+pub fn compute_ax_diff(
+    previous: Option<&[AxNode]>,
+    current: &[AxNode],
+    window_id: Option<&str>,
+    disable_diffing: bool,
+) -> AxTreeDiff {
+    let Some(prev) = previous.filter(|_| !disable_diffing) else {
+        return AxTreeDiff {
+            window_id: window_id.map(str::to_owned),
+            mode: "full".to_owned(),
+            total_nodes: current.len(),
+            unchanged_count: 0,
+            nodes: current.to_vec(),
+            added: Vec::new(),
+            changed: Vec::new(),
+            removed_ids: Vec::new(),
+        };
+    };
+
+    #[derive(PartialEq, Eq)]
+    struct AxFingerprint<'a> {
+        role: &'a str,
+        name: Option<&'a str>,
+        value: Option<&'a str>,
+        enabled: bool,
+        focused: bool,
+        checked: Option<bool>,
+        expanded: Option<bool>,
+        bounds: Option<RectI32>,
+        actions: &'a [String],
+    }
+
+    #[derive(PartialEq, Eq, Hash)]
+    struct AxIdentityKey<'a> {
+        role: &'a str,
+        name: &'a str,
+        bounds: Option<(i32, i32, u32, u32)>,
+        ordinal: usize,
+    }
+
+    fn ax_fingerprint(n: &AxNode) -> AxFingerprint<'_> {
+        AxFingerprint {
+            role: n.role.as_str(),
+            name: n.name.as_deref(),
+            value: n.value.as_deref(),
+            enabled: n.enabled,
+            focused: n.focused,
+            checked: n.checked,
+            expanded: n.expanded,
+            bounds: n.bounds,
+            actions: n.actions.as_slice(),
+        }
+    }
+    fn ax_identity_key(n: &AxNode, ordinal: usize) -> AxIdentityKey<'_> {
+        AxIdentityKey {
+            role: n.role.as_str(),
+            name: n.name.as_deref().unwrap_or(""),
+            bounds: n.bounds.map(|b| (b.x, b.y, b.width, b.height)),
+            ordinal: if n.name.is_none() && n.bounds.is_none() {
+                ordinal
+            } else {
+                0
+            },
+        }
+    }
+
+    let mut prev_map = std::collections::HashMap::with_capacity(prev.len());
+    for (idx, node) in prev.iter().enumerate() {
+        prev_map.insert(ax_identity_key(node, idx), node);
+    }
+
+    let mut matched_prev = std::collections::HashSet::new();
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    let mut unchanged_count = 0usize;
+
+    for (idx, node) in current.iter().enumerate() {
+        let key = ax_identity_key(node, idx);
+        if let Some(old) = prev_map.get(&key) {
+            matched_prev.insert(old.id.as_str());
+            if ax_fingerprint(old) == ax_fingerprint(node) {
+                unchanged_count += 1;
+            } else {
+                changed.push(node.clone());
+            }
+        } else {
+            added.push(node.clone());
+        }
+    }
+
+    let removed_ids: Vec<String> = prev
+        .iter()
+        .filter(|n| !matched_prev.contains(n.id.as_str()))
+        .map(|n| n.id.clone())
+        .collect();
+
+    AxTreeDiff {
+        window_id: window_id.map(str::to_owned),
+        mode: "diff".to_owned(),
+        total_nodes: current.len(),
+        unchanged_count,
+        nodes: Vec::new(),
+        added,
+        changed,
+        removed_ids,
+    }
 }
 
 /// Live context inspected immediately before an action executes (anti-race verification).

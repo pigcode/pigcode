@@ -3357,6 +3357,8 @@ dependencies = [
  "chrono",
  "clap",
  "futures-util",
+ "gif",
+ "image",
  "png 0.18.1",
  "rustix 1.1.6",
  "schemars",

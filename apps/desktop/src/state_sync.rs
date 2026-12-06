@@ -6619,6 +6619,14 @@ impl DesktopState {
                 self.workbench.browser_pane.shared_profile = prefs.shared_profile;
             }
         }
+        self.settings.browser_site_permissions =
+            pigcode_browser_engine::BrowserSitePermissionsStore::load(&dir);
+        let bookmarks_path = dir.join("browser-bookmarks.json");
+        if let Ok(raw) = std::fs::read_to_string(&bookmarks_path)
+            && let Ok(list) = serde_json::from_str::<Vec<crate::state::ImportedBookmark>>(&raw)
+        {
+            self.settings.browser_bookmarks = list;
+        }
     }
 
     /// Persists `<profileDir>/computer-use.json` and `<profileDir>/browser-settings.json` so
@@ -6757,6 +6765,170 @@ impl DesktopState {
         }
         self.save_computer_use_settings_to_disk();
         self.show_toast(format!("已移除应用规则：{key}"));
+    }
+
+    /// Saves a persistent site permission rule into `<profileDir>/browser-site-permissions.json`.
+    pub fn set_browser_site_permission(
+        &mut self,
+        decision: pigcode_browser_engine::SitePermissionDecision,
+    ) {
+        let origin = self.settings.browser_perm_origin_edit.text.trim().to_owned();
+        if origin.is_empty() {
+            self.show_toast("请先输入站点域名（如 https://example.com）");
+            return;
+        }
+        let kind = self.settings.browser_perm_kind;
+        if let Err(err) = self
+            .settings
+            .browser_site_permissions
+            .set(&origin, kind, decision)
+        {
+            self.show_toast(err);
+            return;
+        }
+        let dir = self.resolve_cu_profile_dir();
+        match self.settings.browser_site_permissions.save(&dir) {
+            Ok(()) => {
+                self.settings.browser_perm_origin_edit.clear();
+                let label = kind.display_label();
+                let act = match decision {
+                    pigcode_browser_engine::SitePermissionDecision::Allow => "允许",
+                    pigcode_browser_engine::SitePermissionDecision::Deny => "拒绝",
+                    pigcode_browser_engine::SitePermissionDecision::Ask => "每次询问",
+                };
+                self.show_toast(format!("已保存站点权限：{origin} · {label} → {act}"));
+            }
+            Err(err) => self.show_toast(err),
+        }
+    }
+
+    /// Removes a persisted site permission rule and updates `browser-site-permissions.json`.
+    pub fn remove_browser_site_permission(
+        &mut self,
+        origin: &str,
+        kind: pigcode_browser_engine::SitePermissionKind,
+    ) {
+        if self
+            .settings
+            .browser_site_permissions
+            .remove(origin, kind)
+        {
+            let dir = self.resolve_cu_profile_dir();
+            if let Err(err) = self.settings.browser_site_permissions.save(&dir) {
+                self.show_toast(err);
+            } else {
+                self.show_toast(format!("已移除站点权限：{origin} · {}", kind.display_label()));
+            }
+        }
+    }
+
+    /// Safely imports read-only HTTP(S) bookmarks from local Chrome / Edge / Brave / Arc `Bookmarks`
+    /// JSON files without ever touching encrypted cookie or password databases.
+    pub fn import_system_browser_bookmarks(&mut self) {
+        fn collect_bookmarks(
+            node: &serde_json::Value,
+            source: &str,
+            seen: &mut std::collections::HashSet<String>,
+            out: &mut Vec<crate::state::ImportedBookmark>,
+        ) {
+            if out.len() >= 200 {
+                return;
+            }
+            if node.get("type").and_then(serde_json::Value::as_str) == Some("url")
+                && let Some(url) = node.get("url").and_then(serde_json::Value::as_str)
+                && (url.starts_with("http://") || url.starts_with("https://"))
+                && seen.insert(url.to_owned())
+            {
+                let title = node
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(url)
+                    .chars()
+                    .take(80)
+                    .collect();
+                out.push(crate::state::ImportedBookmark {
+                    title,
+                    url: url.to_owned(),
+                    source: source.to_owned(),
+                });
+            }
+            if let Some(children) = node.get("children").and_then(serde_json::Value::as_array) {
+                for child in children {
+                    collect_bookmarks(child, source, seen, out);
+                }
+            }
+        }
+
+        let mut candidates: Vec<(&'static str, std::path::PathBuf)> = Vec::new();
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            let app_sup = home.join("Library/Application Support");
+            candidates.push(("Chrome", app_sup.join("Google/Chrome/Default/Bookmarks")));
+            candidates.push(("Edge", app_sup.join("Microsoft Edge/Default/Bookmarks")));
+            candidates.push((
+                "Brave",
+                app_sup.join("BraveSoftware/Brave-Browser/Default/Bookmarks"),
+            ));
+            candidates.push(("Arc", app_sup.join("Arc/User Data/Default/Bookmarks")));
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) {
+            candidates.push(("Chrome", local.join(r"Google\Chrome\User Data\Default\Bookmarks")));
+            candidates.push(("Edge", local.join(r"Microsoft\Edge\User Data\Default\Bookmarks")));
+            candidates.push((
+                "Brave",
+                local.join(r"BraveSoftware\Brave-Browser\User Data\Default\Bookmarks"),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            let cfg = home.join(".config");
+            candidates.push(("Chrome", cfg.join("google-chrome/Default/Bookmarks")));
+            candidates.push(("Chromium", cfg.join("chromium/Default/Bookmarks")));
+            candidates.push(("Edge", cfg.join("microsoft-edge/Default/Bookmarks")));
+            candidates.push(("Brave", cfg.join("BraveSoftware/Brave-Browser/Default/Bookmarks")));
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let mut imported = Vec::new();
+        let mut sources_found = Vec::new();
+        for (source, path) in candidates {
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(roots) = val.get("roots").and_then(serde_json::Value::as_object)
+            {
+                let before = imported.len();
+                for root_val in roots.values() {
+                    collect_bookmarks(root_val, source, &mut seen, &mut imported);
+                }
+                if imported.len() > before {
+                    sources_found.push(source);
+                }
+            }
+        }
+
+        if imported.is_empty() {
+            let msg = "未在本机 Chrome / Edge / Brave / Arc 中发现可读取的 HTTP(S) 书签".to_owned();
+            self.settings.browser_bookmarks_status = Some(msg.clone());
+            self.show_toast(msg);
+            return;
+        }
+
+        let dir = self.resolve_cu_profile_dir();
+        drop(std::fs::create_dir_all(&dir));
+        if let Ok(json) = serde_json::to_string_pretty(&imported) {
+            drop(std::fs::write(dir.join("browser-bookmarks.json"), json));
+        }
+        let summary = format!(
+            "已安全导入 {} 条书签（来源：{}）",
+            imported.len(),
+            sources_found.join(" / ")
+        );
+        self.settings.browser_bookmarks = imported;
+        self.settings.browser_bookmarks_status = Some(summary.clone());
+        self.show_toast(summary);
     }
 
     /// Group-aware toggle for deduplicated MCP rows: turning OFF disables every currently enabled

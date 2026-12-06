@@ -62,6 +62,8 @@ impl DomControl {
             name: Some(normalize_inline(&self.name)),
             value: None,
             backend_dom_node_id: Some(self.target),
+            frame_id: None,
+            frame_url: None,
             depth,
             interactive: true,
             is_password: false,
@@ -69,6 +71,14 @@ impl DomControl {
             checked: self.checked,
         }
     }
+}
+
+/// Raw Accessibility tree for a child `<iframe>` merged during cross-frame snapshot capture.
+#[derive(Debug, Clone)]
+pub struct SubFrameAxTree {
+    pub frame_id: String,
+    pub frame_url: String,
+    pub raw_ax_tree: Value,
 }
 
 /// Compact pruned ARIA element exposed to Agents with a short deterministic `ref` ID.
@@ -86,6 +96,10 @@ pub struct PrunedAxNode {
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_dom_node_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_url: Option<String>,
     pub depth: u8,
     #[serde(default)]
     pub interactive: bool,
@@ -182,6 +196,29 @@ pub(crate) fn prune_with_options(
     scan_limited: bool,
     opts: SnapshotFilterOpts,
 ) -> PrunedAxSnapshot {
+    prune_with_subframes(
+        raw_ax_tree,
+        &[],
+        url,
+        title,
+        max_bytes,
+        controls,
+        scan_limited,
+        opts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prune_with_subframes(
+    raw_ax_tree: &Value,
+    subframes: &[SubFrameAxTree],
+    url: impl Into<String>,
+    title: impl Into<String>,
+    max_bytes: usize,
+    controls: &[DomControl],
+    scan_limited: bool,
+    opts: SnapshotFilterOpts,
+) -> PrunedAxSnapshot {
     let url = url.into();
     let title = title.into();
     let budget = max_bytes.max(512);
@@ -216,7 +253,12 @@ pub(crate) fn prune_with_options(
     let mut truncated = scan_limited || compact_text.len() > budget - 64;
     compact_text.truncate(compact_text.floor_char_boundary(budget - 64));
     let mut omitted_nodes = 0usize;
-    let mut append = |mut node: PrunedAxNode| {
+    let mut append = |mut node: PrunedAxNode, section_header: Option<&str>| {
+        if let Some(hdr) = section_header
+            && compact_text.len() + hdr.len() + 64 <= budget
+        {
+            compact_text.push_str(hdr);
+        }
         node.ref_id = format!("b{prefix}:e{next_ref}");
         let line = format_compact_line(
             node.depth,
@@ -270,19 +312,69 @@ pub(crate) fn prune_with_options(
                 continue;
             }
             if control.checkbox.is_some() || !ax.as_ref().is_some_and(|n| n.interactive) {
-                append(control.as_node(depth));
+                append(control.as_node(depth), None);
                 continue;
             }
         }
         if let Some(node) = ax
             && (!opts.interactive_only || node.interactive)
         {
-            append(node);
+            append(node, None);
         }
     }
     for control in controls {
         if !placed.contains(&control.target) {
-            append(control.as_node(0));
+            append(control.as_node(0), None);
+        }
+    }
+    // Penetrate child `<iframe>` AX trees so interactive controls inside embedded frames receive
+    // first-class snapshot refs tagged with `frameId` and `frameUrl`.
+    for sub in subframes {
+        let sub_nodes = sub
+            .raw_ax_tree
+            .get("nodes")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if sub_nodes.is_empty() {
+            continue;
+        }
+        let mut sub_depth: BTreeMap<String, u8> = BTreeMap::new();
+        for node in sub_nodes {
+            let Some(node_id) = node.get("nodeId").and_then(Value::as_str) else {
+                continue;
+            };
+            let parent_d = *sub_depth.entry(node_id.to_owned()).or_insert(1);
+            if let Some(children) = node.get("childIds").and_then(Value::as_array) {
+                let next_d = parent_d.saturating_add(1);
+                for child in children.iter().filter_map(Value::as_str) {
+                    sub_depth.entry(child.to_owned()).or_insert(next_d);
+                }
+            }
+        }
+        let mut emitted_header = false;
+        for raw in sub_nodes {
+            let raw_d = raw["nodeId"]
+                .as_str()
+                .and_then(|id| sub_depth.get(id))
+                .copied()
+                .unwrap_or(1);
+            if raw_d > opts.max_depth.max(1) {
+                continue;
+            }
+            if let Some(mut node) = pruned_ax_node(raw, raw_d.min(opts.max_depth.max(1)))
+                && (!opts.interactive_only || node.interactive)
+            {
+                let hdr = if !emitted_header {
+                    emitted_header = true;
+                    Some(format!("  frame [{}] ({})\n", sub.frame_id, sub.frame_url))
+                } else {
+                    None
+                };
+                node.frame_id = Some(sub.frame_id.clone());
+                node.frame_url = Some(sub.frame_url.clone());
+                append(node, hdr.as_deref());
+            }
         }
     }
     if truncated {
@@ -358,6 +450,8 @@ fn pruned_ax_node(node: &Value, depth: u8) -> Option<PrunedAxNode> {
         name,
         value,
         backend_dom_node_id,
+        frame_id: None,
+        frame_url: None,
         depth,
         interactive,
         is_password,

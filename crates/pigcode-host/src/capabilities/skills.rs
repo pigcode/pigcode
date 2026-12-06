@@ -421,6 +421,40 @@ impl SkillsManager {
         self.inner.profile_dir.join("skills")
     }
 
+    /// Materializes Pigcode's curated official built-in RFC 05 `SKILL.md` skills
+    /// (`web-gui-tester`, `pigcode-browser-use`, `pigcode-computer-use`) into `<profileDir>/skills/`
+    /// once per profile directory, respecting any subsequent user edits or deletions.
+    pub fn seed_builtin_official_skills(&self) {
+        let _lock = self
+            .inner
+            .write_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let skills_root = self.global_skills_dir();
+        let sentinel = skills_root.join(super::builtin_skills::OFFICIAL_SKILLS_SENTINEL);
+        if sentinel.exists() {
+            return;
+        }
+        if ensure_private_dir(&self.inner.profile_dir).is_err()
+            || ensure_private_dir(&skills_root).is_err()
+        {
+            return;
+        }
+        for skill in super::builtin_skills::OFFICIAL_BUILTIN_SKILLS {
+            let skill_dir = skills_root.join(skill.slug);
+            let skill_md = skill_dir.join(SKILL_FILE_NAME);
+            if skill_md.exists() {
+                continue;
+            }
+            if ensure_private_dir(&skill_dir).is_ok()
+                && let Err(err) = write_private_file_atomic(&skill_md, skill.content.as_bytes())
+            {
+                warn!(slug = skill.slug, %err, "failed to seed official built-in skill");
+            }
+        }
+        drop(write_private_file_atomic(&sentinel, b"seeded-v1\n"));
+    }
+
     /// Returns `<project_root>/.agents/skills`, Pigcode's project-level managed skills root.
     #[must_use]
     pub fn project_agents_skills_dir(project_root: &Path) -> PathBuf {
@@ -5264,5 +5298,36 @@ Body text.
             "highest-precedence tier (Claude) must win physical-dir dedup"
         );
         assert_eq!(listed.skills[0].pack.as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn builtin_official_skills_seed_valid_rfc05_skills_and_respect_user_deletions() {
+        let dir = TempDir::new().expect("tempdir");
+        let profile = dir.path().join("profile");
+        let mgr = test_manager(&profile, SkillScanRoots::default());
+
+        mgr.seed_builtin_official_skills();
+        let listed = mgr.list(None, None, false).expect("list seeded skills");
+        let slugs: Vec<&str> = listed.skills.iter().map(|s| s.slug.as_str()).collect();
+        assert!(slugs.contains(&"web-gui-tester"));
+        assert!(slugs.contains(&"pigcode-browser-use"));
+        assert!(slugs.contains(&"pigcode-computer-use"));
+        for skill in &listed.skills {
+            assert!(
+                skill.diagnostic.is_none(),
+                "official skill `{}` must have zero frontmatter diagnostics, got {:?}",
+                skill.slug,
+                skill.diagnostic
+            );
+            assert!(skill.enabled);
+        }
+
+        // Deleting one skill and calling seed again must NOT resurrect it.
+        mgr.delete("managed-global:web-gui-tester", None, None)
+            .expect("delete official skill");
+        mgr.seed_builtin_official_skills();
+        let after = mgr.list(None, None, false).expect("list after delete");
+        assert!(!after.skills.iter().any(|s| s.slug == "web-gui-tester"));
+        assert_eq!(after.skills.len(), 2);
     }
 }

@@ -349,6 +349,8 @@ impl WindowsNativeBackend {
                 || ctx.excluded.contains(wid_num)
                 || PolicyEngine::hard_block_reason(&identity).is_some();
 
+            let is_focused = hwnd == ctx.fg;
+            let is_minimized = unsafe { IsIconic(hwnd) } != 0;
             ctx.out.push(WindowInfo {
                 window_id: wid_num.to_string(),
                 pid,
@@ -356,9 +358,13 @@ impl WindowsNativeBackend {
                 app_name,
                 identity,
                 bounds: RectI32::new(rect.left, rect.top, width as u32, height as u32),
-                is_focused: hwnd == ctx.fg,
-                is_minimized: unsafe { IsIconic(hwnd) } != 0,
+                is_focused,
+                is_minimized,
                 is_sensitive_excluded,
+                subrole: None,
+                text_preview: None,
+                is_main: is_focused,
+                onscreen: !is_minimized,
             });
             1
         }
@@ -689,6 +695,13 @@ impl WindowsNativeBackend {
                 }
                 send_keyboard_inputs(&inputs)?;
                 Ok(format!("typed {} chars", text.chars().count()))
+            }
+            ComputerAction::Paste { text, format } => {
+                let _guard = crate::ClipboardGuard::swap_for_paste(text, *format)?;
+                let (mods, vk) = parse_windows_key_combo("Ctrl+V")?;
+                send_vk_chord(&mods, vk, extra)?;
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(format!("pasted {} chars ({format:?})", text.chars().count()))
             }
             ComputerAction::Key { combo, repeat } => {
                 let (mods, vk) = parse_windows_key_combo(combo)?;

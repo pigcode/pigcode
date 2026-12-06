@@ -75,6 +75,23 @@ pub struct NetworkRequestEntry {
     pub reason: String,
 }
 
+/// Download item captured by CEF `DownloadHandler` or CDP `Browser.download*` / `Page.download*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadEntry {
+    pub guid: String,
+    pub url: String,
+    pub suggested_filename: String,
+    /// `"in_progress"`, `"completed"`, or `"canceled"`.
+    pub state: String,
+    #[serde(default)]
+    pub received_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_path: Option<String>,
+}
+
 /// Delta of newly arrived Console/Network diagnostics since the previous agent action.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -615,6 +632,7 @@ pub struct CdpSession {
     document_epoch: AtomicU64,
     navigation: tokio::sync::watch::Sender<MainFrameNavigation>,
     dialog: tokio::sync::watch::Sender<Option<JavascriptDialog>>,
+    downloads: tokio::sync::watch::Sender<Vec<DownloadEntry>>,
     next_dialog: AtomicU64,
     pending: PendingCdpMap,
     events_tx: broadcast::Sender<CdpEvent>,
@@ -632,6 +650,7 @@ impl CdpSession {
             document_epoch: AtomicU64::new(0),
             navigation: tokio::sync::watch::channel(MainFrameNavigation::default()).0,
             dialog: tokio::sync::watch::channel(None).0,
+            downloads: tokio::sync::watch::channel(Vec::new()).0,
             next_dialog: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
@@ -830,6 +849,62 @@ impl CdpSession {
             "Page.javascriptDialogClosed" => {
                 self.dialog.send_replace(None);
             }
+            "Browser.downloadWillBegin" | "Page.downloadWillBegin" => {
+                let guid = event.params["guid"].as_str().unwrap_or_default().to_owned();
+                if !guid.is_empty() {
+                    self.record_download_update(DownloadEntry {
+                        guid,
+                        url: event.params["url"].as_str().unwrap_or_default().to_owned(),
+                        suggested_filename: event.params["suggestedFilename"]
+                            .as_str()
+                            .unwrap_or("download")
+                            .to_owned(),
+                        state: "in_progress".to_owned(),
+                        received_bytes: 0,
+                        total_bytes: 0,
+                        saved_path: None,
+                    });
+                }
+            }
+            "Browser.downloadProgress" | "Page.downloadProgress" => {
+                let guid = event.params["guid"].as_str().unwrap_or_default().to_owned();
+                if !guid.is_empty() {
+                    let state = event.params["state"]
+                        .as_str()
+                        .unwrap_or("in_progress")
+                        .to_ascii_lowercase();
+                    let received = event.params["receivedBytes"].as_u64().unwrap_or(0);
+                    let total = event.params["totalBytes"].as_u64().unwrap_or(0);
+                    let file_path = event.params["filePath"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    self.downloads.send_modify(|list| {
+                        if let Some(existing) = list.iter_mut().find(|d| d.guid == guid) {
+                            existing.state = state;
+                            existing.received_bytes = received;
+                            existing.total_bytes = total;
+                            if file_path.is_some() {
+                                existing.saved_path = file_path;
+                            }
+                        } else {
+                            list.push(DownloadEntry {
+                                guid,
+                                url: String::new(),
+                                suggested_filename: file_path
+                                    .as_deref()
+                                    .and_then(|p| std::path::Path::new(p).file_name())
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "download".to_owned()),
+                                state,
+                                received_bytes: received,
+                                total_bytes: total,
+                                saved_path: file_path,
+                            });
+                        }
+                    });
+                }
+            }
             _ => {}
         }
         if event.method == "Page.navigatedWithinDocument"
@@ -890,6 +965,71 @@ impl CdpSession {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .query_console(only_errors, pattern, limit, clear)
+    }
+
+    /// Records or updates a download item (invoked by CEF `DownloadHandler` IPC events or CDP).
+    pub fn record_download_update(&self, entry: DownloadEntry) {
+        self.downloads.send_modify(|list| {
+            if let Some(existing) = list.iter_mut().find(|d| d.guid == entry.guid) {
+                if !entry.url.is_empty() {
+                    existing.url = entry.url;
+                }
+                if !entry.suggested_filename.is_empty() {
+                    existing.suggested_filename = entry.suggested_filename;
+                }
+                existing.state = entry.state;
+                existing.received_bytes = entry.received_bytes;
+                existing.total_bytes = entry.total_bytes;
+                if entry.saved_path.is_some() {
+                    existing.saved_path = entry.saved_path;
+                }
+            } else {
+                if list.len() >= 100 {
+                    list.remove(0);
+                }
+                list.push(entry);
+            }
+        });
+    }
+
+    /// Returns all downloads observed for this tab so far.
+    #[must_use]
+    pub fn list_downloads(&self) -> Vec<DownloadEntry> {
+        self.downloads.borrow().clone()
+    }
+
+    /// Waits until a download completes (or cancels) after `min_completed_count`, up to `timeout_ms`.
+    pub async fn wait_for_download(
+        &self,
+        already_completed_guids: &[String],
+        timeout_ms: u64,
+    ) -> Result<DownloadEntry, String> {
+        let mut rx = self.downloads.subscribe();
+        let find_new = |list: &[DownloadEntry]| -> Option<DownloadEntry> {
+            list.iter()
+                .rev()
+                .find(|d| {
+                    matches!(d.state.as_str(), "completed" | "canceled")
+                        && !already_completed_guids.iter().any(|g| g == &d.guid)
+                })
+                .cloned()
+        };
+        if let Some(done) = find_new(&rx.borrow()) {
+            return Ok(done);
+        }
+        let deadline = Duration::from_millis(timeout_ms.clamp(100, 60_000));
+        tokio::time::timeout(deadline, async {
+            loop {
+                rx.changed()
+                    .await
+                    .map_err(|_| "浏览器会话已关闭".to_owned())?;
+                if let Some(done) = find_new(&rx.borrow()) {
+                    return Ok(done);
+                }
+            }
+        })
+        .await
+        .map_err(|_| format!("等待文件下载超时（{timeout_ms}ms）"))?
     }
 
     /// Queries captured HTTP network requests (`2xx`–`5xx` + transport failures) with optional URL filter.

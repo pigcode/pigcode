@@ -8,26 +8,32 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use cef::rc::Rc as _;
 use cef::{
-    App, Browser, BrowserProcessHandler, BrowserSettings, CefString, Client, CommandLine,
-    ContextMenuHandler, ContextMenuParams, CursorInfo, CursorType, DevToolsMessageObserver,
-    DictionaryValue, DisplayHandler, Errorcode, Frame, ImplApp, ImplBrowser,
+    App, BeforeDownloadCallback, Browser, BrowserProcessHandler, BrowserSettings, CefString,
+    Client, CommandLine, ContextMenuHandler, ContextMenuParams, CursorInfo, CursorType,
+    DevToolsMessageObserver, DictionaryValue, DisplayHandler, DownloadHandler, DownloadItem,
+    DownloadItemCallback, Errorcode, Frame, ImplApp, ImplBeforeDownloadCallback, ImplBrowser,
     ImplBrowserProcessHandler, ImplClient, ImplCommandLine, ImplContextMenuHandler,
-    ImplDevToolsMessageObserver, ImplDisplayHandler, ImplFrame, ImplLifeSpanHandler,
-    ImplLoadHandler, ImplMenuModel, ImplRenderHandler, LifeSpanHandler, LoadHandler, LogSeverity,
-    MenuModel, PaintElementType, PopupFeatures, Range, Rect, RenderHandler, RunContextMenuCallback,
-    ScreenInfo, WindowInfo, WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler, WrapClient,
-    WrapContextMenuHandler, WrapDevToolsMessageObserver, WrapDisplayHandler, WrapLifeSpanHandler,
-    WrapLoadHandler, WrapRenderHandler, sys, wrap_app, wrap_browser_process_handler, wrap_client,
-    wrap_context_menu_handler, wrap_dev_tools_message_observer, wrap_display_handler,
-    wrap_life_span_handler, wrap_load_handler, wrap_render_handler,
+    ImplDevToolsMessageObserver, ImplDisplayHandler, ImplDownloadHandler, ImplDownloadItem,
+    ImplFrame, ImplLifeSpanHandler, ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel,
+    ImplPermissionHandler, ImplPermissionPromptCallback, ImplRenderHandler, LifeSpanHandler,
+    LoadHandler, LogSeverity, MediaAccessCallback, MenuModel, PaintElementType, PermissionHandler,
+    PermissionPromptCallback, PermissionRequestResult, PopupFeatures, Range, Rect, RenderHandler,
+    RunContextMenuCallback, ScreenInfo, WindowInfo, WindowOpenDisposition, WrapApp,
+    WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler, WrapDevToolsMessageObserver,
+    WrapDisplayHandler, WrapDownloadHandler, WrapLifeSpanHandler, WrapLoadHandler,
+    WrapPermissionHandler, WrapRenderHandler, sys, wrap_app, wrap_browser_process_handler,
+    wrap_client, wrap_context_menu_handler, wrap_dev_tools_message_observer, wrap_display_handler,
+    wrap_download_handler, wrap_life_span_handler, wrap_load_handler, wrap_permission_handler,
+    wrap_render_handler,
 };
 use cef::{
     ImplRequestContextHandler, RequestContext, RequestContextHandler, WrapRequestContextHandler,
     wrap_request_context_handler,
 };
 use pigcode_browser_engine::{
-    BrowserEvent, CdpEvent, DiagnosticsBuffer, DiagnosticsDelta, FrameDelivery, ImeCursorRect,
-    PopupOverlayFrame, bgra_to_rgba_in_place, write_shm_frame,
+    BrowserEvent, BrowserSitePermissionsStore, CdpEvent, DiagnosticsBuffer, DiagnosticsDelta,
+    DownloadEntry, FrameDelivery, ImeCursorRect, PopupOverlayFrame, SitePermissionDecision,
+    SitePermissionKind, bgra_to_rgba_in_place, write_shm_frame,
 };
 
 #[cfg(target_os = "macos")]
@@ -578,34 +584,246 @@ wrap_dev_tools_message_observer! {
     }
 }
 
+wrap_download_handler! {
+    pub struct PigcodeDownloadHandler {
+        tab_id: String,
+        download_dir: PathBuf,
+        sink: EventSink,
+    }
+
+    impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _request_method: Option<&CefString>,
+        ) -> ::std::os::raw::c_int {
+            1
+        }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> ::std::os::raw::c_int {
+            let raw_name = suggested_name
+                .map(|s| s.to_string())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "download.bin".to_owned());
+            let clean_name: String = std::path::Path::new(&raw_name)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "download.bin".to_owned())
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let id = download_item.as_ref().map(|item| item.id()).unwrap_or(0);
+            let url = download_item
+                .as_ref()
+                .map(|item| CefString::from(&item.url()).to_string())
+                .unwrap_or_default();
+            let _ = std::fs::create_dir_all(&self.download_dir);
+            let target_path = self.download_dir.join(format!("{id}-{clean_name}"));
+            let target_str = target_path.to_string_lossy().into_owned();
+            if let Some(cb) = callback {
+                cb.cont(Some(&CefString::from(target_str.as_str())), 0);
+            }
+            (self.sink)(BrowserEvent::DownloadUpdated {
+                tab_id: self.tab_id.clone(),
+                download: DownloadEntry {
+                    guid: format!("cef-dl-{id}"),
+                    url,
+                    suggested_filename: clean_name,
+                    state: "in_progress".to_owned(),
+                    received_bytes: 0,
+                    total_bytes: download_item
+                        .as_ref()
+                        .map(|item| item.total_bytes().max(0) as u64)
+                        .unwrap_or(0),
+                    saved_path: Some(target_str),
+                },
+            });
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            _callback: Option<&mut DownloadItemCallback>,
+        ) {
+            let Some(item) = download_item else { return };
+            if item.is_valid() == 0 {
+                return;
+            }
+            let state = if item.is_complete() != 0 {
+                "completed"
+            } else if item.is_canceled() != 0 || item.is_interrupted() != 0 {
+                "canceled"
+            } else {
+                "in_progress"
+            };
+            let full_path = CefString::from(&item.full_path()).to_string();
+            let suggested = CefString::from(&item.suggested_file_name()).to_string();
+            (self.sink)(BrowserEvent::DownloadUpdated {
+                tab_id: self.tab_id.clone(),
+                download: DownloadEntry {
+                    guid: format!("cef-dl-{}", item.id()),
+                    url: CefString::from(&item.url()).to_string(),
+                    suggested_filename: if suggested.is_empty() {
+                        std::path::Path::new(&full_path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "download".to_owned())
+                    } else {
+                        suggested
+                    },
+                    state: state.to_owned(),
+                    received_bytes: item.received_bytes().max(0) as u64,
+                    total_bytes: item.total_bytes().max(0) as u64,
+                    saved_path: (!full_path.is_empty()).then_some(full_path),
+                },
+            });
+        }
+    }
+}
+
+wrap_permission_handler! {
+    pub struct PigcodePermissionHandler {
+        profile_dir: PathBuf,
+    }
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(cb) = callback else { return 1 };
+            let origin = requesting_origin.map(|s| s.to_string()).unwrap_or_default();
+            let store = BrowserSitePermissionsStore::load(&self.profile_dir);
+            let mut granted = 0u32;
+            let audio_bit = sys::cef_media_access_permission_types_t::CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE as u32;
+            let video_bit = sys::cef_media_access_permission_types_t::CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE as u32;
+            if (requested_permissions & audio_bit) != 0
+                && store.evaluate(&origin, SitePermissionKind::Microphone) == SitePermissionDecision::Allow
+            {
+                granted |= audio_bit;
+            }
+            if (requested_permissions & video_bit) != 0
+                && store.evaluate(&origin, SitePermissionKind::Camera) == SitePermissionDecision::Allow
+            {
+                granted |= video_bit;
+            }
+            if granted != 0 {
+                cb.cont(granted);
+            } else {
+                cb.cancel();
+            }
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            _prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(cb) = callback else { return 1 };
+            let origin = requesting_origin.map(|s| s.to_string()).unwrap_or_default();
+            let store = BrowserSitePermissionsStore::load(&self.profile_dir);
+            let mut kinds = Vec::new();
+            let check = |bit: sys::cef_permission_request_types_t| (requested_permissions & (bit as u32)) != 0;
+            if check(sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_CAMERA_STREAM)
+                || check(sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_CAMERA_PAN_TILT_ZOOM)
+            {
+                kinds.push(SitePermissionKind::Camera);
+            }
+            if check(sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_MIC_STREAM) {
+                kinds.push(SitePermissionKind::Microphone);
+            }
+            if check(sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_GEOLOCATION) {
+                kinds.push(SitePermissionKind::Geolocation);
+            }
+            if check(sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_NOTIFICATIONS) {
+                kinds.push(SitePermissionKind::Notifications);
+            }
+            if check(sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_CLIPBOARD) {
+                kinds.push(SitePermissionKind::Clipboard);
+            }
+            let allow = !kinds.is_empty()
+                && kinds
+                    .iter()
+                    .all(|k| store.evaluate(&origin, *k) == SitePermissionDecision::Allow);
+            let result = if allow {
+                PermissionRequestResult::from(
+                    sys::cef_permission_request_result_t::CEF_PERMISSION_RESULT_ACCEPT,
+                )
+            } else {
+                PermissionRequestResult::from(
+                    sys::cef_permission_request_result_t::CEF_PERMISSION_RESULT_DENY,
+                )
+            };
+            cb.cont(result);
+            1
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TabHandlers {
+    pub render: RenderHandler,
+    pub display: DisplayHandler,
+    pub load: LoadHandler,
+    pub life_span: LifeSpanHandler,
+    pub context_menu: ContextMenuHandler,
+    pub dialog: cef::JsdialogHandler,
+    pub download: DownloadHandler,
+    pub permission: PermissionHandler,
+}
+
 wrap_client! {
     pub struct PigcodeTabClient {
-        render: RenderHandler,
-        display: DisplayHandler,
-        load: LoadHandler,
-        life_span: LifeSpanHandler,
-        context_menu: ContextMenuHandler,
-        dialog:cef::JsdialogHandler,
+        handlers: TabHandlers,
     }
 
     impl Client {
         fn jsdialog_handler(&self) -> Option<cef::JsdialogHandler> {
-            Some(self.dialog.clone())
+            Some(self.handlers.dialog.clone())
+        }
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(self.handlers.download.clone())
+        }
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(self.handlers.permission.clone())
         }
         fn render_handler(&self) -> Option<RenderHandler> {
-            Some(self.render.clone())
+            Some(self.handlers.render.clone())
         }
         fn display_handler(&self) -> Option<DisplayHandler> {
-            Some(self.display.clone())
+            Some(self.handlers.display.clone())
         }
         fn load_handler(&self) -> Option<LoadHandler> {
-            Some(self.load.clone())
+            Some(self.handlers.load.clone())
         }
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(self.life_span.clone())
+            Some(self.handlers.life_span.clone())
         }
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
-            Some(self.context_menu.clone())
+            Some(self.handlers.context_menu.clone())
         }
     }
 }

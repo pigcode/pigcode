@@ -621,7 +621,7 @@ impl PolicyEngine {
                     RiskLevel::L2MediumInteract
                 }
             }
-            ComputerAction::Type { .. } => {
+            ComputerAction::Type { .. } | ComputerAction::Paste { .. } => {
                 if target_is_code_or_script_host {
                     RiskLevel::L3HighRisk
                 } else {
@@ -643,7 +643,9 @@ impl PolicyEngine {
             | ComputerAction::MoveWindow { .. }
             | ComputerAction::ResizeWindow { .. }
             | ComputerAction::AxPress { .. }
+            | ComputerAction::AxPerformAction { .. }
             | ComputerAction::AxSetValue { .. }
+            | ComputerAction::AxSelectText { .. }
             | ComputerAction::MouseDown { .. }
             | ComputerAction::MouseUp { .. }
             | ComputerAction::OpenApp { .. }

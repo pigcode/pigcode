@@ -287,6 +287,7 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     command_palette::mount_command_palette(state, &t, &mut layer);
     onboarding::mount_onboarding_modal(state, &t, &mut layer);
     mount_image_lightbox(state, &t, &mut layer);
+    mount_automation_pip_capsule(state, &t, &mut layer);
 
     if let Some(msg) = &state.toast_message {
         let toast = el()
@@ -321,6 +322,121 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             tx.focus_when_shown("composer_input", false);
         }
     })
+}
+
+/// Mounts a minimal floating PiP status capsule ONLY while Computer Use or Browser Use automation
+/// is actively running / awaiting human takeover / tripped (zero clutter when idle).
+fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
+    use pigcode_browser_engine::TabControlState;
+
+    let cu = &state.workbench.computer_use_pane;
+    let bp = &state.workbench.browser_pane;
+    let cu_tripped = cu.kill_switch.is_tripped();
+    let cu_active = cu.live_stream_enabled || cu_tripped || cu.human_taken_over;
+    let bu_active = bp.recording || !matches!(bp.control_state, TabControlState::Idle);
+    if !cu_active && !bu_active {
+        return;
+    }
+
+    let cursor = t.interactive_cursor();
+    let (dot_color, status_label) = if cu_tripped {
+        (t.danger, "桌面接管已急停")
+    } else if matches!(bp.control_state, TabControlState::AwaitingHumanTakeover { .. }) {
+        (t.warning, "浏览器等待人工接管")
+    } else if matches!(bp.control_state, TabControlState::AgentControlled { .. }) {
+        (t.primary_bg, "Agent 正在操控内置浏览器")
+    } else if matches!(bp.control_state, TabControlState::HumanTakenOver { .. }) {
+        (t.success, "已由人工接管浏览器")
+    } else if bp.recording {
+        (t.danger, "浏览器录制中")
+    } else if cu.human_taken_over {
+        (t.warning, "桌面已暂停等待人工接管")
+    } else {
+        (t.success, "桌面实时观察中")
+    };
+
+    let pill_btn = |key: &'static str,
+                    label: &'static str,
+                    fg: Color,
+                    on_click: fn(&mut DesktopState)| {
+        el().key(key)
+            .role("button")
+            .label(label)
+            .cursor(cursor)
+            .h(24.0)
+            .px(9.0)
+            .radius(12.0)
+            .center()
+            .fill(Color::TRANSPARENT)
+            .hover(t.hover)
+            .press(t.selected)
+            .transition(Transition::none())
+            .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+            .press_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+            .on_press(on_click)
+            .child(text(label).font(t.ty_small).color(fg))
+    };
+
+    let mut capsule = row()
+        .key("automation-pip-capsule")
+        .role("status")
+        .h(34.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(17.0)
+        .fill(t.elevated_bg)
+        .border(0.5, t.control_border)
+        .box_shadow(t.overlay_shadow_key)
+        .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
+        .child(text(status_label).font(t.ty_caption).color(t.text_primary));
+
+    if bu_active {
+        capsule = capsule.child(pill_btn(
+            "pip-view-browser",
+            "查看",
+            t.text_secondary,
+            |s| s.open_workbench_browser(None),
+        ));
+        match bp.control_state {
+            TabControlState::AgentControlled { .. } => {
+                capsule = capsule.child(pill_btn(
+                    "pip-browser-takeover",
+                    "人工接管",
+                    t.warning,
+                    |s| s.workbench.browser_pane.take_over(),
+                ));
+            }
+            TabControlState::AwaitingHumanTakeover { .. }
+            | TabControlState::HumanTakenOver { .. } => {
+                capsule = capsule.child(pill_btn(
+                    "pip-browser-return",
+                    "交还 Agent",
+                    t.primary_bg,
+                    |s| s.workbench.browser_pane.return_control(),
+                ));
+            }
+            TabControlState::Idle => {}
+        }
+    } else if cu_active {
+        capsule = capsule
+            .child(pill_btn("pip-view-cu", "查看", t.text_secondary, |s| {
+                s.open_workbench_computer_use();
+            }))
+            .child(pill_btn(
+                "pip-cu-kill",
+                if cu_tripped { "恢复操控" } else { "紧急停止" },
+                if cu_tripped { t.primary_bg } else { t.danger },
+                |s| s.workbench.computer_use_pane.trip_or_reset_kill_switch(),
+            ));
+    }
+
+    let wrapper = row()
+        .key("automation-pip-wrap")
+        .pin(Some(0.0), None, Some(0.0), Some(16.0))
+        .justify_center()
+        .child(capsule);
+    layer.push(wrapper);
 }
 
 /// Mounts the full-window zoomable `rune_kit::Preview` image lightbox over a translucent scrim.

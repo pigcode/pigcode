@@ -10,8 +10,9 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use pigcode_browser_engine::{
     BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt, BrowserBatchReport,
-    BrowserBatchRequest, BrowserRunner, CdpSession, CdpTransport, ConsoleDiagnostic,
-    DiagnosticsDelta, NetworkRequestEntry, PrunedAxNode, SiteAccessDecision, SitePolicy,
+    BrowserBatchRequest, BrowserElementQuery, BrowserRunner, CdpSession, CdpTransport,
+    ConsoleDiagnostic, DiagnosticsDelta, DownloadEntry, NetworkRequestEntry, PrunedAxNode,
+    SiteAccessDecision, SitePolicy,
 };
 use pigcode_protocol::{QuestionItem, QuestionOption, RunId, RunStatus, ThreadId};
 use serde::Deserialize;
@@ -500,6 +501,108 @@ impl LocalChromeTab {
             return Err("所选 Chrome 标签页当前不可观察".to_owned());
         }
         self.runner.extract_page_text(max_chars).await
+    }
+
+    pub(super) async fn query_elements(&self, query: BrowserElementQuery) -> Result<Value, String> {
+        let paused = self
+            .awaiting_human
+            .try_lock()
+            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页当前不可观察".to_owned());
+        }
+        self.runner.query_elements(query).await
+    }
+
+    pub(super) async fn element_info_at(&self, x: f64, y: f64) -> Result<Value, String> {
+        let paused = self
+            .awaiting_human
+            .try_lock()
+            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页当前不可观察".to_owned());
+        }
+        self.runner.element_info_at(x, y).await
+    }
+
+    pub(super) fn list_downloads(&self) -> Result<Vec<DownloadEntry>, String> {
+        let paused = self
+            .awaiting_human
+            .try_lock()
+            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页当前不可观察".to_owned());
+        }
+        Ok(self.runner.list_downloads())
+    }
+
+    pub(super) async fn download_media(
+        &self,
+        ref_id: Option<&str>,
+        url: Option<&str>,
+        save_to: &str,
+        workspace_root: &std::path::Path,
+    ) -> Result<Value, String> {
+        let paused = self
+            .awaiting_human
+            .try_lock()
+            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页当前不可观察".to_owned());
+        }
+        self.runner
+            .download_media(
+                ref_id,
+                url,
+                save_to,
+                workspace_root,
+                &self.owner.thread.0,
+                &self.owner.run.0,
+            )
+            .await
+    }
+
+    pub(super) async fn upload_image_bytes(
+        &self,
+        ref_id: &str,
+        image_bytes: &[u8],
+        filename: &str,
+        tab_id: &str,
+        approval: &dyn BrowserApprovalGate,
+    ) -> Result<String, String> {
+        let paused = self
+            .awaiting_human
+            .try_lock()
+            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页当前不可观察".to_owned());
+        }
+        self.runner
+            .upload_image_bytes(
+                ref_id,
+                image_bytes,
+                filename,
+                &self.owner.thread.0,
+                &self.owner.run.0,
+                tab_id,
+                approval,
+            )
+            .await
+    }
+
+    pub(super) async fn insert_text_isolated(&self, text: &str) -> Result<(), String> {
+        let paused = self
+            .awaiting_human
+            .try_lock()
+            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页当前不可观察".to_owned());
+        }
+        self.runner.insert_text_isolated(text).await
+    }
+
+    pub(super) fn runner_ref(&self) -> &BrowserRunner {
+        &self.runner
     }
 }
 

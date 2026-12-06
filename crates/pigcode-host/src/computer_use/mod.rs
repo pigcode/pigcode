@@ -11,27 +11,30 @@
 //! - Outbound MCP responses enforce the `4 MiB` cap (`MAX_MCP_RESPONSE_BODY_BYTES`), and captured
 //!   screenshots can be persisted to thread-scoped `AttachmentId`s via `StorageHandle`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base64::Engine as _;
 use crate::agents::mcp_bridge::ToolCallContext;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{HeaderMap, Method, Response, StatusCode, header};
 use pigcode_browser_engine::ipc::AgentControlOp;
 use pigcode_browser_engine::{
-    BrowserAction, BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt,
-    BrowserBatchRequest, BrowserCommand, BrowserEvent, BrowserProfileKind, BrowserRunner,
-    DEFAULT_MAX_AX_BYTES, RecordingSession, SidecarClient, SiteAccessDecision, SitePolicy,
-    compile_recording_to_skill_md, default_sidecar_socket_path, discover_cef_sidecar_executable,
-    probe_cef_runtime, spawn_cef_sidecar,
+    ActiveRecording, BrowserAction, BrowserApprovalGate, BrowserApprovalOutcome,
+    BrowserApprovalPrompt, BrowserBatchRequest, BrowserCommand, BrowserElementQuery, BrowserEvent,
+    BrowserProfileKind, BrowserRunner, BrowserSitePermissionsStore, DEFAULT_MAX_AX_BYTES,
+    RecordingFormat, RecordingScriptStep, RecordingSession, SidecarClient, SiteAccessDecision,
+    SitePolicy, TabControlState, compile_recording_to_skill_md, default_sidecar_socket_path,
+    discover_cef_sidecar_executable, encode_recording_to_file, probe_cef_runtime,
+    record_scripted_demo, spawn_cef_sidecar,
 };
 use pigcode_computer_use::{
     ApprovalGate, ApprovalOutcome, ApprovalPrompt, AuditLogger, BatchRequest, BatchRuntime,
     ComputerAction, DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_LONG_EDGE,
-    DEFAULT_MAX_TOOL_RESPONSE_BYTES, DesktopLeaseManager, KillSwitch, PlatformBackend,
-    PolicyDecision, PolicyEngine, RiskLevel,
+    DEFAULT_MAX_TOOL_RESPONSE_BYTES, DesktopLeaseManager, KillSwitch, PasteFormat, PlatformBackend,
+    PolicyDecision, PolicyEngine, ReturnStateMode, RiskLevel, TextSelectionType,
 };
 use pigcode_computer_use_native::{
     ExcludedWindowRegistry, HardwareKillSwitchGuard, default_native_backend,
@@ -681,6 +684,10 @@ impl ComputerUseSubsystem {
             approval_gate,
             sidecar: Arc::clone(&browser_sidecar),
             local_chrome: Arc::clone(&local_chrome),
+            recordings: Arc::new(Mutex::new(HashMap::new())),
+            virtual_clipboards: Arc::new(Mutex::new(HashMap::new())),
+            screenshot_cache: Arc::new(Mutex::new(HashMap::new())),
+            approved_domains_by_run: Arc::new(Mutex::new(HashMap::new())),
         });
         let bu_endpoint = mcp_bridge.mount_subroute(BROWSER_USE_SUBROUTE_PREFIX, bu_handler)?;
 
@@ -855,6 +862,9 @@ impl ComputerUseSubsystem {
                     BrowserAction::Wait {
                         text: Some(marker.clone()),
                         selector: None,
+                        selector_state: None,
+                        url_pattern: None,
+                        load_state: None,
                         duration_ms: None,
                         timeout_ms: 5000,
                     },
@@ -1189,16 +1199,66 @@ impl ComputerUseMcpSubroute {
                 let json_str = serde_json::to_string_pretty(&windows).map_err(|e| e.to_string())?;
                 Ok(McpToolOutput::ok(json_str))
             }
-            "computer_displays" => Ok(McpToolOutput::ok(
-                serde_json::to_string(
-                    &self
-                        .backend
-                        .list_displays()
-                        .await
-                        .map_err(|err| err.to_string())?,
-                )
-                .map_err(|err| err.to_string())?,
-            )),
+            "computer_displays" => {
+                let active = self.runtime.thread_display(&ctx.thread_id.0).await;
+                Ok(McpToolOutput::ok(
+                    serde_json::to_string(&json!({
+                        "activeDisplayId": active.as_ref().map(|(id, _)| id),
+                        "isolateUngrantedWindows": active.as_ref().is_some_and(|(_, iso)| *iso),
+                        "displays": self
+                            .backend
+                            .list_displays()
+                            .await
+                            .map_err(|err| err.to_string())?,
+                    }))
+                    .map_err(|err| err.to_string())?,
+                ))
+            }
+            "computer_switch_display" => {
+                let display_id = args
+                    .get("displayId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let isolate = args
+                    .get("isolateUngrantedWindows")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let displays = self
+                    .backend
+                    .list_displays()
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if let Some(id) = display_id {
+                    let matched = displays
+                        .iter()
+                        .find(|d| d.id == id)
+                        .ok_or_else(|| format!("找不到显示器 `{id}`，请先调用 computer_displays 查看可用列表"))?;
+                    self.runtime
+                        .set_thread_display(&ctx.thread_id.0, Some(matched.id.clone()), isolate)
+                        .await;
+                    Ok(McpToolOutput::ok(
+                        serde_json::to_string_pretty(&json!({
+                            "activeDisplayId": matched.id,
+                            "isolateUngrantedWindows": isolate,
+                            "display": matched,
+                        }))
+                        .map_err(|e| e.to_string())?,
+                    ))
+                } else {
+                    self.runtime
+                        .set_thread_display(&ctx.thread_id.0, None, false)
+                        .await;
+                    Ok(McpToolOutput::ok(
+                        serde_json::to_string_pretty(&json!({
+                            "activeDisplayId": Value::Null,
+                            "isolateUngrantedWindows": false,
+                            "message": "已重置为主显示器",
+                        }))
+                        .map_err(|e| e.to_string())?,
+                    ))
+                }
+            }
             "computer_screenshot" => {
                 let window_id = args
                     .get("windowId")
@@ -1231,6 +1291,7 @@ impl ComputerUseMcpSubroute {
                                     n.clamp(64, u64::from(DEFAULT_MAX_LONG_EDGE)) as u32
                                 }),
                             max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                            return_state: ReturnStateMode::None,
                         },
                         &gate,
                     )
@@ -1246,26 +1307,212 @@ impl ComputerUseMcpSubroute {
                     .get("maxDepth")
                     .and_then(Value::as_u64)
                     .map_or(10u8, |d| d.clamp(1, 16) as u8);
-                let filter = if tool_name == "computer_ax_find" {
-                    Some(AxFilter::parse(args.get("filter"))?)
+                if tool_name == "computer_ax_find" {
+                    let filter = AxFilter::parse(args.get("filter"))?;
+                    let mut nodes = self
+                        .backend
+                        .ax_snapshot(window_id, max_depth)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    nodes.retain(|node| filter.matches(node));
+                    let json_str = serde_json::to_string_pretty(&json!({
+                        "windowId": window_id,
+                        "nodeCount": nodes.len(),
+                        "nodes": nodes,
+                    }))
+                    .map_err(|e| e.to_string())?;
+                    return Ok(McpToolOutput::ok(json_str));
+                }
+                let disable_diffing = args
+                    .get("disableDiffing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let diff = self
+                    .runtime
+                    .ax_snapshot_diff(&ctx.thread_id.0, window_id, max_depth, disable_diffing)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let is_diff = diff.mode == "diff";
+                let visible_nodes = if is_diff {
+                    let mut v = diff.added.clone();
+                    v.extend(diff.changed.iter().cloned());
+                    v
                 } else {
-                    None
+                    diff.nodes.clone()
                 };
+                let json_str = serde_json::to_string_pretty(&json!({
+                    "windowId": window_id,
+                    "mode": diff.mode,
+                    "isDiff": is_diff,
+                    "totalNodes": diff.total_nodes,
+                    "unchangedCount": diff.unchanged_count,
+                    "nodeCount": visible_nodes.len(),
+                    "nodes": visible_nodes,
+                    "added": diff.added,
+                    "changed": diff.changed,
+                    "removedIds": diff.removed_ids,
+                }))
+                .map_err(|e| e.to_string())?;
+                Ok(McpToolOutput::ok(json_str))
+            }
+            "computer_ax_elements" => {
+                let window_id = args.get("windowId").and_then(Value::as_str);
+                let max_depth = args
+                    .get("maxDepth")
+                    .and_then(Value::as_u64)
+                    .map_or(12u8, |d| d.clamp(1, 16) as u8);
+                let wanted_ids: Option<Vec<String>> = args
+                    .get("elementIds")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    });
                 let mut nodes = self
                     .backend
                     .ax_snapshot(window_id, max_depth)
                     .await
                     .map_err(|e| e.to_string())?;
-                if let Some(filter) = filter {
-                    nodes.retain(|node| filter.matches(node));
+                if let Some(ids) = wanted_ids
+                    && !ids.is_empty()
+                {
+                    nodes.retain(|n| ids.iter().any(|wanted| wanted == &n.id));
                 }
                 let json_str = serde_json::to_string_pretty(&json!({
                     "windowId": window_id,
-                    "nodeCount": nodes.len(),
-                    "nodes": nodes,
+                    "elementCount": nodes.len(),
+                    "elements": nodes,
                 }))
                 .map_err(|e| e.to_string())?;
                 Ok(McpToolOutput::ok(json_str))
+            }
+            "computer_ax_perform_action" => {
+                let element_id = args
+                    .get("elementId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "missing required `elementId` from computer_ax_snapshot".to_owned()
+                    })?
+                    .to_owned();
+                let ax_action = args
+                    .get("axAction")
+                    .or_else(|| args.get("action"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required `axAction` (or `action`) name (e.g. AXPress, AXShowMenu)".to_owned())?
+                    .to_owned();
+                let report = self
+                    .runtime
+                    .execute_batch_with_approval(
+                        BatchRequest {
+                            title: format!("AXPerformAction {ax_action} on {element_id}"),
+                            thread_id: ctx.thread_id.0.clone(),
+                            run_id: ctx.run_id.0.clone(),
+                            desktop_target: "direct-host".to_owned(),
+                            window_id: args
+                                .get("windowId")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            actions: vec![ComputerAction::AxPerformAction {
+                                element_id,
+                                ax_action,
+                            }],
+                            max_long_edge: DEFAULT_MAX_LONG_EDGE,
+                            max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                            return_state: parse_return_state(args.get("returnState")),
+                        },
+                        &gate,
+                    )
+                    .await;
+                self.format_batch_output(report, &ctx.thread_id).await
+            }
+            "computer_ax_select_text" => {
+                let element_id = args
+                    .get("elementId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "missing required `elementId` from computer_ax_snapshot".to_owned()
+                    })?
+                    .to_owned();
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required `text` substring to select".to_owned())?
+                    .to_owned();
+                let prefix = args
+                    .get("prefix")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let suffix = args
+                    .get("suffix")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let selection_type = match args.get("selectionType").and_then(Value::as_str) {
+                    Some("cursor_before") => TextSelectionType::CursorBefore,
+                    Some("cursor_after") => TextSelectionType::CursorAfter,
+                    _ => TextSelectionType::Text,
+                };
+                let report = self
+                    .runtime
+                    .execute_batch_with_approval(
+                        BatchRequest {
+                            title: format!("AXSelectText on {element_id}"),
+                            thread_id: ctx.thread_id.0.clone(),
+                            run_id: ctx.run_id.0.clone(),
+                            desktop_target: "direct-host".to_owned(),
+                            window_id: args
+                                .get("windowId")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            actions: vec![ComputerAction::AxSelectText {
+                                element_id,
+                                text,
+                                prefix,
+                                suffix,
+                                selection_type,
+                            }],
+                            max_long_edge: DEFAULT_MAX_LONG_EDGE,
+                            max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                            return_state: parse_return_state(args.get("returnState")),
+                        },
+                        &gate,
+                    )
+                    .await;
+                self.format_batch_output(report, &ctx.thread_id).await
+            }
+            "computer_paste" => {
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required `text` payload to paste".to_owned())?
+                    .to_owned();
+                let format = match args.get("format").and_then(Value::as_str) {
+                    Some("markdown") => PasteFormat::Markdown,
+                    Some("html") => PasteFormat::Html,
+                    _ => PasteFormat::Text,
+                };
+                let report = self
+                    .runtime
+                    .execute_batch_with_approval(
+                        BatchRequest {
+                            title: format!("Paste ({format:?})"),
+                            thread_id: ctx.thread_id.0.clone(),
+                            run_id: ctx.run_id.0.clone(),
+                            desktop_target: "direct-host".to_owned(),
+                            window_id: args
+                                .get("windowId")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            actions: vec![ComputerAction::Paste { text, format }],
+                            max_long_edge: DEFAULT_MAX_LONG_EDGE,
+                            max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                            return_state: parse_return_state(args.get("returnState")),
+                        },
+                        &gate,
+                    )
+                    .await;
+                self.format_batch_output(report, &ctx.thread_id).await
             }
             "computer_appshot" => {
                 let window_id = match args.get("windowId").and_then(Value::as_str) {
@@ -1310,6 +1557,7 @@ impl ComputerUseMcpSubroute {
                             actions: vec![ComputerAction::OpenApp { app }],
                             max_long_edge: DEFAULT_MAX_LONG_EDGE,
                             max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                            return_state: ReturnStateMode::None,
                         },
                         &gate,
                     )
@@ -1334,6 +1582,7 @@ impl ComputerUseMcpSubroute {
                             actions: vec![ComputerAction::FocusApp { app }],
                             max_long_edge: DEFAULT_MAX_LONG_EDGE,
                             max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                            return_state: ReturnStateMode::None,
                         },
                         &gate,
                     )
@@ -1363,6 +1612,7 @@ impl ComputerUseMcpSubroute {
                             actions: vec![ComputerAction::AxPress { element_id }],
                             max_long_edge: DEFAULT_MAX_LONG_EDGE,
                             max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                            return_state: parse_return_state(args.get("returnState")),
                         },
                         &gate,
                     )
@@ -1397,6 +1647,7 @@ impl ComputerUseMcpSubroute {
                             actions: vec![ComputerAction::AxSetValue { element_id, value }],
                             max_long_edge: DEFAULT_MAX_LONG_EDGE,
                             max_total_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                            return_state: parse_return_state(args.get("returnState")),
                         },
                         &gate,
                     )
@@ -1440,6 +1691,7 @@ impl ComputerUseMcpSubroute {
                                     n.clamp(64, u64::from(DEFAULT_MAX_LONG_EDGE)) as u32
                                 }),
                             max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                            return_state: parse_return_state(args.get("returnState")),
                         },
                         &gate,
                     )
@@ -1485,6 +1737,8 @@ impl ComputerUseMcpSubroute {
                 "skipped": step.skipped,
                 "text": step.text,
                 "receipt": step.receipt,
+                "actionSent": step.receipt.action_sent(),
+                "retryHint": step.receipt.retry_hint(),
                 "captureFreshness": step.capture_freshness,
                 "captureScope": step.capture_scope,
                 "screenshotId": step.screenshot_id,
@@ -1501,6 +1755,7 @@ impl ComputerUseMcpSubroute {
             "skippedActions": report.skipped_actions,
             "firstErrorLine": report.first_error_line,
             "partialObservation": report.partial_observation,
+            "postState": report.post_state,
             "steps": step_summaries,
         }))
         .map_err(|e| e.to_string())?;
@@ -1511,6 +1766,14 @@ impl ComputerUseMcpSubroute {
         } else {
             Ok(McpToolOutput::ok_blocks(blocks))
         }
+    }
+}
+
+fn parse_return_state(value: Option<&Value>) -> ReturnStateMode {
+    match value.and_then(Value::as_str) {
+        Some("compact") => ReturnStateMode::Compact,
+        Some("full") => ReturnStateMode::Full,
+        _ => ReturnStateMode::None,
     }
 }
 
@@ -1569,6 +1832,10 @@ struct BrowserUseMcpSubroute {
     approval_gate: Arc<HostApprovalGate>,
     sidecar: Arc<BrowserSidecarManager>,
     local_chrome: Arc<LocalChromeTabs>,
+    recordings: Arc<Mutex<HashMap<(String, String), ActiveRecording>>>,
+    virtual_clipboards: Arc<Mutex<HashMap<String, String>>>,
+    screenshot_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    approved_domains_by_run: Arc<Mutex<HashMap<String, HashSet<String>>>>,
 }
 
 impl BrowserUseMcpSubroute {
@@ -1720,10 +1987,14 @@ impl BrowserUseMcpSubroute {
                 Ok(McpToolOutput::ok(tab.to_string()))
             }
             "browser_open" => {
-                let tab_id = id.to_owned();
-                if local_chrome::is_grant(&tab_id) {
-                    return Err("本机 Chrome 标签页由 browser_attach_chrome 授权接入".to_owned());
-                }
+                let explicit_tab_id = args
+                    .get("tabId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let reuse_tab = args
+                    .get("reuseTab")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let raw_url = args.get("url").and_then(Value::as_str);
                 let url = raw_url
                     .map(Self::normalize_mcp_url)
@@ -1736,6 +2007,51 @@ impl BrowserUseMcpSubroute {
                     .map_err(|e| e.to_string())?
                 {
                     return Err(reason);
+                }
+                let mut reused_existing = false;
+                let tab_id = if let Some(explicit) = explicit_tab_id {
+                    explicit.to_owned()
+                } else if reuse_tab
+                    && let Ok(parsed_target) = url::Url::parse(&url)
+                    && matches!(parsed_target.scheme(), "http" | "https")
+                {
+                    let target_origin = parsed_target.origin();
+                    let mut matched_id: Option<String> = None;
+                    if let Ok(client) = self.sidecar.ensure_client().await {
+                        let mut rx = client.subscribe_events();
+                        if client.send_command(BrowserCommand::ListTabs).await.is_ok()
+                            && let Ok(Some(tabs)) =
+                                tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                                    while let Ok(evt) = rx.recv().await {
+                                        if let BrowserEvent::TabList { tabs } = evt {
+                                            return Some(tabs);
+                                        }
+                                    }
+                                    None
+                                })
+                                .await
+                        {
+                            matched_id = tabs
+                                .into_iter()
+                                .find(|t| {
+                                    t.owner_thread.as_deref() == Some(thread)
+                                        && url::Url::parse(&t.url)
+                                            .is_ok_and(|u| u.origin() == target_origin)
+                                })
+                                .map(|t| t.tab_id);
+                        }
+                    }
+                    if let Some(found) = matched_id {
+                        reused_existing = true;
+                        found
+                    } else {
+                        id.to_owned()
+                    }
+                } else {
+                    id.to_owned()
+                };
+                if local_chrome::is_grant(&tab_id) {
+                    return Err("本机 Chrome 标签页由 browser_attach_chrome 授权接入".to_owned());
                 }
                 let profile = match args.get("profile").and_then(Value::as_str) {
                     Some("shared") => BrowserProfileKind::UserShared,
@@ -1776,6 +2092,7 @@ impl BrowserUseMcpSubroute {
                     serde_json::to_string_pretty(&json!({
                         "tabId": tab_id,
                         "url": url,
+                        "reused": reused_existing,
                     }))
                     .map_err(|e| e.to_string())?,
                 ))
@@ -1958,16 +2275,27 @@ impl BrowserUseMcpSubroute {
                 if local_chrome::is_grant(id) {
                     return Err("本机 Chrome 标签页不支持修改外部窗口尺寸".into());
                 }
-                let width = args
-                    .get("width")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| "missing required `width` integer".to_owned())?
-                    .clamp(320, 1920) as u32;
-                let height = args
-                    .get("height")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| "missing required `height` integer".to_owned())?
-                    .clamp(200, 1280) as u32;
+                let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
+                let (width, height, scale_factor) = if reset {
+                    (1280u32, 800u32, 2.0f32)
+                } else {
+                    let width = args
+                        .get("width")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| "missing required `width` integer (or set reset=true)".to_owned())?
+                        .clamp(320, 1920) as u32;
+                    let height = args
+                        .get("height")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| "missing required `height` integer (or set reset=true)".to_owned())?
+                        .clamp(200, 1280) as u32;
+                    let dpr = args
+                        .get("deviceScaleFactor")
+                        .and_then(Value::as_f64)
+                        .map(|v| (v as f32).clamp(1.0, 3.0))
+                        .unwrap_or(1.0);
+                    (width, height, dpr)
+                };
                 let turn = self
                     .sidecar
                     .acquire_cef_turn(
@@ -1983,11 +2311,469 @@ impl BrowserUseMcpSubroute {
                         tab_id: id.to_owned(),
                         width,
                         height,
-                        scale_factor: 2.0,
+                        scale_factor,
                     })
                     .await?;
                 Ok(McpToolOutput::ok(
-                    json!({ "tabId": id, "width": width, "height": height }).to_string(),
+                    json!({
+                        "tabId": id,
+                        "width": width,
+                        "height": height,
+                        "deviceScaleFactor": scale_factor,
+                        "reset": reset,
+                    })
+                    .to_string(),
+                ))
+            }
+            "browser_upload_image" => {
+                let ref_id = args
+                    .get("refId")
+                    .or_else(|| args.get("ref_id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required `refId` of <input type=file>".to_owned())?;
+                let filename = args
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or("screenshot.png");
+                let bytes = if let Some(shot_id) = args.get("screenshotId").and_then(Value::as_str) {
+                    self.screenshot_cache
+                        .lock()
+                        .await
+                        .get(shot_id)
+                        .cloned()
+                        .ok_or_else(|| format!("找不到缓存的截图 `{shot_id}`，请先执行 browser_screenshot"))?
+                } else if let Some(b64) = args.get("base64").and_then(Value::as_str) {
+                    let clean = b64
+                        .split_once(',')
+                        .map(|(_, rest)| rest)
+                        .unwrap_or(b64);
+                    base64::engine::general_purpose::STANDARD
+                        .decode(clean.as_bytes())
+                        .map_err(|e| format!("base64 图片解码失败：{e}"))?
+                } else if let Some(path_str) = args.get("path").and_then(Value::as_str) {
+                    let root = std::env::current_dir()
+                        .map_err(|e| format!("无法解析工作区根目录：{e}"))?;
+                    let valid = SitePolicy::validate_upload_path(&root, Path::new(path_str))
+                        .map_err(|e| e.to_string())?;
+                    std::fs::read(&valid).map_err(|e| format!("无法读取图片文件：{e}"))?
+                } else {
+                    return Err("browser_upload_image 需要提供 screenshotId、base64 或 path".into());
+                };
+                let summary = if local_chrome::is_grant(id) {
+                    self.local_chrome
+                        .find(id, thread, run)
+                        .await?
+                        .upload_image_bytes(ref_id, &bytes, filename, id, gate.as_ref())
+                        .await?
+                } else {
+                    let turn = self
+                        .sidecar
+                        .acquire_cef_turn(
+                            id,
+                            self.default_browser_profile(),
+                            thread,
+                            run,
+                            AgentControlOp::Begin,
+                        )
+                        .await?;
+                    turn.tab
+                        .runner
+                        .upload_image_bytes(ref_id, &bytes, filename, thread, run, id, gate.as_ref())
+                        .await?
+                };
+                Ok(McpToolOutput::ok(
+                    json!({ "tabId": id, "refId": ref_id, "summary": summary }).to_string(),
+                ))
+            }
+            "browser_recording" => {
+                let rec_action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required `action` (start|capture|status|stop|cancel|scripted)".to_owned())?;
+                let format = match args.get("format").and_then(Value::as_str) {
+                    Some("webm") => RecordingFormat::Webm,
+                    _ => RecordingFormat::Gif,
+                };
+                let fps = args
+                    .get("fps")
+                    .and_then(Value::as_u64)
+                    .map_or(5u8, |n| n.clamp(1, 15) as u8);
+                let show_cursor = args
+                    .get("showCursor")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let max_width = args
+                    .get("maxWidth")
+                    .and_then(Value::as_u64)
+                    .map_or(960u32, |n| n.clamp(320, 1440) as u32);
+                let rec_key = (thread.to_owned(), id.to_owned());
+
+                match rec_action {
+                    "start" => {
+                        let mut session = ActiveRecording::new(id, format, fps, show_cursor, max_width);
+                        let initial_png = if local_chrome::is_grant(id) {
+                            self.local_chrome
+                                .find(id, thread, run)
+                                .await?
+                                .runner_ref()
+                                .capture_png_bytes()
+                                .await
+                                .ok()
+                        } else {
+                            let turn = self
+                                .sidecar
+                                .acquire_cef_turn(
+                                    id,
+                                    self.default_browser_profile(),
+                                    thread,
+                                    run,
+                                    AgentControlOp::Begin,
+                                )
+                                .await?;
+                            turn.tab.runner.capture_png_bytes().await.ok()
+                        };
+                        if let Some(png) = initial_png {
+                            session.push_frame(png, (1000 / u32::from(fps)).max(100), None, false);
+                        }
+                        let status = session.status_json();
+                        self.recordings.lock().await.insert(rec_key, session);
+                        Ok(McpToolOutput::ok(
+                            serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?,
+                        ))
+                    }
+                    "capture" => {
+                        let cursor = args
+                            .get("cursor")
+                            .and_then(Value::as_array)
+                            .filter(|a| a.len() == 2)
+                            .and_then(|a| Some([a[0].as_f64()?, a[1].as_f64()?]));
+                        let clicked = args.get("clicked").and_then(Value::as_bool).unwrap_or(false);
+                        let delay_ms = args
+                            .get("delayMs")
+                            .and_then(Value::as_u64)
+                            .map_or(200u32, |d| d.clamp(40, 5000) as u32);
+                        let png = if local_chrome::is_grant(id) {
+                            self.local_chrome
+                                .find(id, thread, run)
+                                .await?
+                                .runner_ref()
+                                .capture_png_bytes()
+                                .await?
+                        } else {
+                            let turn = self
+                                .sidecar
+                                .acquire_cef_turn(
+                                    id,
+                                    self.default_browser_profile(),
+                                    thread,
+                                    run,
+                                    AgentControlOp::Begin,
+                                )
+                                .await?;
+                            turn.tab.runner.capture_png_bytes().await?
+                        };
+                        let mut map = self.recordings.lock().await;
+                        let rec = map
+                            .get_mut(&rec_key)
+                            .ok_or_else(|| "当前标签页未处于录屏状态，请先调用 action=start".to_owned())?;
+                        rec.push_frame(png, delay_ms, cursor, clicked);
+                        Ok(McpToolOutput::ok(
+                            serde_json::to_string_pretty(&rec.status_json())
+                                .map_err(|e| e.to_string())?,
+                        ))
+                    }
+                    "status" => {
+                        let map = self.recordings.lock().await;
+                        let payload = map
+                            .get(&rec_key)
+                            .map(ActiveRecording::status_json)
+                            .unwrap_or_else(|| json!({ "recording": false, "tabId": id }));
+                        Ok(McpToolOutput::ok(
+                            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?,
+                        ))
+                    }
+                    "cancel" => {
+                        let removed = self.recordings.lock().await.remove(&rec_key).is_some();
+                        Ok(McpToolOutput::ok(
+                            json!({ "canceled": removed, "tabId": id }).to_string(),
+                        ))
+                    }
+                    "stop" => {
+                        let output_path = args
+                            .get("outputPath")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "stop 需要提供工作区内输出路径 `outputPath`（如 demo.gif 或 demo.webm）".to_owned())?;
+                        let root = std::env::current_dir()
+                            .map_err(|e| format!("无法解析工作区根目录：{e}"))?;
+                        let mut session = self
+                            .recordings
+                            .lock()
+                            .await
+                            .remove(&rec_key)
+                            .ok_or_else(|| "当前标签页没有进行中的录屏".to_owned())?;
+                        let (saved, actual_fmt, bytes) = if local_chrome::is_grant(id) {
+                            let tab = self.local_chrome.find(id, thread, run).await?;
+                            if let Ok(png) = tab.runner_ref().capture_png_bytes().await {
+                                session.push_frame(png, 250, None, false);
+                            }
+                            encode_recording_to_file(
+                                tab.runner_ref(),
+                                &session,
+                                Path::new(output_path),
+                                &root,
+                            )
+                            .await?
+                        } else {
+                            let turn = self
+                                .sidecar
+                                .acquire_cef_turn(
+                                    id,
+                                    self.default_browser_profile(),
+                                    thread,
+                                    run,
+                                    AgentControlOp::Begin,
+                                )
+                                .await?;
+                            if let Ok(png) = turn.tab.runner.capture_png_bytes().await {
+                                session.push_frame(png, 250, None, false);
+                            }
+                            encode_recording_to_file(
+                                &turn.tab.runner,
+                                &session,
+                                Path::new(output_path),
+                                &root,
+                            )
+                            .await?
+                        };
+                        Ok(McpToolOutput::ok(
+                            serde_json::to_string_pretty(&json!({
+                                "tabId": id,
+                                "savedPath": saved.to_string_lossy(),
+                                "format": actual_fmt,
+                                "frameCount": session.frames.len(),
+                                "bytes": bytes,
+                            }))
+                            .map_err(|e| e.to_string())?,
+                        ))
+                    }
+                    "scripted" => {
+                        let output_path = args
+                            .get("outputPath")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "scripted 需要提供工作区内输出路径 `outputPath`".to_owned())?;
+                        let steps_val = args
+                            .get("steps")
+                            .cloned()
+                            .ok_or_else(|| "scripted 需要提供 `steps` 动作数组".to_owned())?;
+                        let steps: Vec<RecordingScriptStep> = serde_json::from_value(steps_val)
+                            .map_err(|e| format!("无效的录屏脚本 steps：{e}"))?;
+                        let root = std::env::current_dir()
+                            .map_err(|e| format!("无法解析工作区根目录：{e}"))?;
+                        let res = if local_chrome::is_grant(id) {
+                            let tab = self.local_chrome.find(id, thread, run).await?;
+                            record_scripted_demo(
+                                tab.runner_ref(),
+                                id,
+                                thread,
+                                run,
+                                &steps,
+                                format,
+                                fps,
+                                show_cursor,
+                                max_width,
+                                Path::new(output_path),
+                                &root,
+                            )
+                            .await?
+                        } else {
+                            let turn = self
+                                .sidecar
+                                .acquire_cef_turn(
+                                    id,
+                                    self.default_browser_profile(),
+                                    thread,
+                                    run,
+                                    AgentControlOp::Begin,
+                                )
+                                .await?;
+                            record_scripted_demo(
+                                &turn.tab.runner,
+                                id,
+                                thread,
+                                run,
+                                &steps,
+                                format,
+                                fps,
+                                show_cursor,
+                                max_width,
+                                Path::new(output_path),
+                                &root,
+                            )
+                            .await?
+                        };
+                        Ok(McpToolOutput::ok(
+                            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?,
+                        ))
+                    }
+                    other => Err(format!("未知录屏动作 `{other}`")),
+                }
+            }
+            "browser_clipboard" => {
+                let op = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required `action` (read|write|paste)".to_owned())?;
+                match op {
+                    "read" => {
+                        let text = self
+                            .virtual_clipboards
+                            .lock()
+                            .await
+                            .get(thread)
+                            .cloned()
+                            .unwrap_or_default();
+                        Ok(McpToolOutput::ok(
+                            serde_json::to_string_pretty(&json!({
+                                "isolated": true,
+                                "text": text,
+                            }))
+                            .map_err(|e| e.to_string())?,
+                        ))
+                    }
+                    "write" => {
+                        let text = args
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "write 需要 `text` 字符串".to_owned())?;
+                        if text.len() > 512 * 1024 {
+                            return Err("虚拟剪贴板内容超过 512 KiB 上限".into());
+                        }
+                        self.virtual_clipboards
+                            .lock()
+                            .await
+                            .insert(thread.to_owned(), text.to_owned());
+                        Ok(McpToolOutput::ok(
+                            json!({ "isolated": true, "writtenChars": text.chars().count() })
+                                .to_string(),
+                        ))
+                    }
+                    "paste" => {
+                        let text = self
+                            .virtual_clipboards
+                            .lock()
+                            .await
+                            .get(thread)
+                            .cloned()
+                            .unwrap_or_default();
+                        if text.is_empty() {
+                            return Err("当前会话的浏览器虚拟剪贴板为空".into());
+                        }
+                        if local_chrome::is_grant(id) {
+                            self.local_chrome
+                                .find(id, thread, run)
+                                .await?
+                                .insert_text_isolated(&text)
+                                .await?;
+                        } else {
+                            let turn = self
+                                .sidecar
+                                .acquire_cef_turn(
+                                    id,
+                                    self.default_browser_profile(),
+                                    thread,
+                                    run,
+                                    AgentControlOp::Begin,
+                                )
+                                .await?;
+                            turn.tab.runner.insert_text_isolated(&text).await?;
+                        }
+                        Ok(McpToolOutput::ok(
+                            json!({ "tabId": id, "pastedChars": text.chars().count(), "isolated": true })
+                                .to_string(),
+                        ))
+                    }
+                    other => Err(format!("未知虚拟剪贴板动作 `{other}`")),
+                }
+            }
+            "browser_site_permissions" => {
+                let store = BrowserSitePermissionsStore::load(&self.profile_dir);
+                Ok(McpToolOutput::ok(
+                    serde_json::to_string_pretty(&json!({
+                        "rules": store.rules,
+                    }))
+                    .map_err(|e| e.to_string())?,
+                ))
+            }
+            "browser_update_plan" => {
+                let domains: Vec<String> = args
+                    .get("domains")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| "missing required `domains` string array".to_owned())?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .collect();
+                if domains.is_empty() {
+                    return Err("`domains` 至少包含一个目标域名".into());
+                }
+                let summary = args
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("批量授权本次运行的浏览器访问域名");
+                let policy = self.site_policy.lock().await.clone();
+                let mut denied = Vec::new();
+                let mut candidate_domains = Vec::new();
+                for domain in &domains {
+                    let probe_url = Self::normalize_mcp_url(domain);
+                    match policy.evaluate_url(&probe_url) {
+                        Ok(SiteAccessDecision::Deny { reason }) => {
+                            denied.push(json!({ "domain": domain, "reason": reason }));
+                        }
+                        Ok(_) => candidate_domains.push(domain.clone()),
+                        Err(e) => denied.push(json!({ "domain": domain, "reason": e.to_string() })),
+                    }
+                }
+                if candidate_domains.is_empty() {
+                    return Ok(McpToolOutput::ok(
+                        serde_json::to_string_pretty(&json!({
+                            "approved": false,
+                            "approvedDomains": [],
+                            "denied": denied,
+                        }))
+                        .map_err(|e| e.to_string())?,
+                    ));
+                }
+                let decision = BrowserApprovalGate::request_approval(
+                    gate.as_ref(),
+                    BrowserApprovalPrompt {
+                        thread_id: thread.to_owned(),
+                        run_id: run.to_owned(),
+                        tab_id: id.to_owned(),
+                        action_kind: "browser_update_plan".to_owned(),
+                        reason: format!(
+                            "{summary}\n拟访问域名：{}",
+                            candidate_domains.join(", ")
+                        ),
+                    },
+                )
+                .await?;
+                let approved = decision == BrowserApprovalOutcome::Allow;
+                if approved {
+                    let mut map = self.approved_domains_by_run.lock().await;
+                    let entry = map.entry(run.to_owned()).or_default();
+                    for d in &candidate_domains {
+                        entry.insert(d.clone());
+                    }
+                }
+                Ok(McpToolOutput::ok(
+                    serde_json::to_string_pretty(&json!({
+                        "approved": approved,
+                        "approvedDomains": if approved { candidate_domains } else { Vec::new() },
+                        "denied": denied,
+                    }))
+                    .map_err(|e| e.to_string())?,
                 ))
             }
             "browser_screenshot" => {
@@ -1995,15 +2781,259 @@ impl BrowserUseMcpSubroute {
                     .get("fullPage")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let clip = args
+                    .get("clip")
+                    .and_then(Value::as_array)
+                    .filter(|arr| arr.len() == 4)
+                    .and_then(|arr| {
+                        Some([
+                            arr[0].as_f64()?,
+                            arr[1].as_f64()?,
+                            arr[2].as_f64()?,
+                            arr[3].as_f64()?,
+                        ])
+                    });
+                let ref_id = args
+                    .get("refId")
+                    .or_else(|| args.get("ref_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 self.execute_browser_batch(
                     id,
                     thread,
                     run,
-                    vec![BrowserAction::Screenshot { full_page }],
+                    vec![BrowserAction::Screenshot {
+                        full_page,
+                        clip,
+                        ref_id,
+                    }],
                     true,
                     gate.as_ref(),
                 )
                 .await
+            }
+            "browser_query" => {
+                let query = BrowserElementQuery {
+                    selector: args.get("selector").and_then(Value::as_str).map(str::to_owned),
+                    role: args.get("role").and_then(Value::as_str).map(str::to_owned),
+                    text: args.get("text").and_then(Value::as_str).map(str::to_owned),
+                    label: args.get("label").and_then(Value::as_str).map(str::to_owned),
+                    placeholder: args
+                        .get("placeholder")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    test_id: args.get("testId").and_then(Value::as_str).map(str::to_owned),
+                    frame_selector: args
+                        .get("frameSelector")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    attribute: args
+                        .get("attribute")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    limit: args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map_or(20, |n| (n as usize).clamp(1, 100)),
+                };
+                let payload = if local_chrome::is_grant(id) {
+                    self.local_chrome
+                        .find(id, thread, run)
+                        .await?
+                        .query_elements(query)
+                        .await?
+                } else {
+                    let turn = self
+                        .sidecar
+                        .acquire_cef_turn(
+                            id,
+                            self.default_browser_profile(),
+                            thread,
+                            run,
+                            AgentControlOp::Begin,
+                        )
+                        .await?;
+                    turn.tab.runner.query_elements(query).await?
+                };
+                Ok(McpToolOutput::ok(
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?,
+                ))
+            }
+            "browser_element_info" => {
+                let x = args
+                    .get("x")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "missing required numeric `x` coordinate".to_owned())?;
+                let y = args
+                    .get("y")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "missing required numeric `y` coordinate".to_owned())?;
+                let payload = if local_chrome::is_grant(id) {
+                    self.local_chrome
+                        .find(id, thread, run)
+                        .await?
+                        .element_info_at(x, y)
+                        .await?
+                } else {
+                    let turn = self
+                        .sidecar
+                        .acquire_cef_turn(
+                            id,
+                            self.default_browser_profile(),
+                            thread,
+                            run,
+                            AgentControlOp::Begin,
+                        )
+                        .await?;
+                    turn.tab.runner.element_info_at(x, y).await?
+                };
+                Ok(McpToolOutput::ok(
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?,
+                ))
+            }
+            "browser_list_downloads" => {
+                let downloads = if local_chrome::is_grant(id) {
+                    self.local_chrome
+                        .find(id, thread, run)
+                        .await?
+                        .list_downloads()?
+                } else {
+                    let turn = self
+                        .sidecar
+                        .acquire_cef_turn(
+                            id,
+                            self.default_browser_profile(),
+                            thread,
+                            run,
+                            AgentControlOp::Begin,
+                        )
+                        .await?;
+                    turn.tab.runner.list_downloads()
+                };
+                Ok(McpToolOutput::ok(
+                    serde_json::to_string_pretty(&json!({
+                        "tabId": id,
+                        "downloads": downloads,
+                    }))
+                    .map_err(|e| e.to_string())?,
+                ))
+            }
+            "browser_download_media" => {
+                let ref_id = args
+                    .get("refId")
+                    .or_else(|| args.get("ref_id"))
+                    .and_then(Value::as_str);
+                let url = args.get("url").and_then(Value::as_str);
+                let save_to = args
+                    .get("saveTo")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required `saveTo` workspace file path".to_owned())?;
+                let root = args
+                    .get("workspaceRoot")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::current_dir().ok())
+                    .ok_or_else(|| "无法解析工作区根目录".to_owned())?;
+                let result = if local_chrome::is_grant(id) {
+                    self.local_chrome
+                        .find(id, thread, run)
+                        .await?
+                        .download_media(ref_id, url, save_to, &root)
+                        .await?
+                } else {
+                    let turn = self
+                        .sidecar
+                        .acquire_cef_turn(
+                            id,
+                            self.default_browser_profile(),
+                            thread,
+                            run,
+                            AgentControlOp::Begin,
+                        )
+                        .await?;
+                    turn.tab
+                        .runner
+                        .download_media(ref_id, url, save_to, &root, thread, run)
+                        .await?
+                };
+                Ok(McpToolOutput::ok(
+                    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?,
+                ))
+            }
+            "browser_finalize_tabs" => {
+                let keep_entries = args
+                    .get("keep")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut keep_map: HashMap<String, (String, Option<String>)> = HashMap::new();
+                for entry in keep_entries {
+                    if let Some(tid) = entry.get("tabId").and_then(Value::as_str) {
+                        let status = entry
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("deliverable")
+                            .to_owned();
+                        let note = entry.get("note").and_then(Value::as_str).map(str::to_owned);
+                        keep_map.insert(tid.to_owned(), (status, note));
+                    }
+                }
+                let client = self.sidecar.ensure_client().await?;
+                let owned_ids: Vec<String> = self
+                    .sidecar
+                    .runners
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|(_, tab)| tab.thread == thread)
+                    .map(|(tid, _)| tid.clone())
+                    .collect();
+                let mut closed = Vec::new();
+                let mut kept = Vec::new();
+                for tid in owned_ids {
+                    if let Some((status, note)) = keep_map.get(&tid) {
+                        if status == "handoff" {
+                            drop(
+                                client
+                                    .send_command(BrowserCommand::SetControlState {
+                                        tab_id: tid.clone(),
+                                        state: TabControlState::AwaitingHumanTakeover {
+                                            thread_id: thread.to_owned(),
+                                            reason: note
+                                                .clone()
+                                                .unwrap_or_else(|| "Agent 已交接该标签页供人工查看".into()),
+                                        },
+                                    })
+                                    .await,
+                            );
+                        }
+                        kept.push(json!({
+                            "tabId": tid,
+                            "status": status,
+                            "note": note,
+                        }));
+                    } else {
+                        if let Some(tab) = self.sidecar.runners.lock().await.remove(&tid)
+                            && let Ok(turn) =
+                                CefTurn::acquire(client.clone(), tab, &tid, run, AgentControlOp::Begin)
+                                    .await
+                        {
+                            drop(
+                                turn.control(AgentControlOp::Close, uuid::Uuid::new_v4().to_string())
+                                    .await,
+                            );
+                        }
+                        client.detach_cdp_session(&tid);
+                        closed.push(tid);
+                    }
+                }
+                Ok(McpToolOutput::ok(
+                    serde_json::to_string_pretty(&json!({
+                        "kept": kept,
+                        "closed": closed,
+                    }))
+                    .map_err(|e| e.to_string())?,
+                ))
             }
             "browser_request_human" => {
                 let reason = args
@@ -2231,7 +3261,7 @@ impl BrowserUseMcpSubroute {
                     step.summary.push_str("。用户已交还，请重新观察后继续。");
                 }
             }
-            return Self::format_browser_report(report);
+            return self.format_browser_report(report).await;
         }
         let mut turn = self
             .sidecar
@@ -2248,6 +3278,18 @@ impl BrowserUseMcpSubroute {
             .runner
             .run_batch_with_approval(request, approval)
             .await;
+        // If this tab has an active GIF/WebM recording session, automatically append a post-batch frame.
+        {
+            let rec_key = (thread_id.to_owned(), tab_id.to_owned());
+            let has_rec = self.recordings.lock().await.contains_key(&rec_key);
+            if has_rec
+                && let Ok(png) = turn.tab.runner.capture_png_bytes().await
+                && let Some(rec) = self.recordings.lock().await.get_mut(&rec_key)
+            {
+                let delay = (1000 / u32::from(rec.fps)).max(120);
+                rec.push_frame(png, delay, None, false);
+            }
+        }
         if let Some(step) = report
             .steps
             .last_mut()
@@ -2268,10 +3310,11 @@ impl BrowserUseMcpSubroute {
             turn.control(AgentControlOp::Pause, uuid::Uuid::new_v4().to_string())
                 .await?;
         }
-        Self::format_browser_report(report)
+        self.format_browser_report(report).await
     }
 
-    fn format_browser_report(
+    async fn format_browser_report(
+        &self,
         report: pigcode_browser_engine::BrowserBatchReport,
     ) -> Result<McpToolOutput, String> {
         let held = report
@@ -2295,7 +3338,17 @@ impl BrowserUseMcpSubroute {
         let mut blocks = Vec::new();
         let mut steps_json = Vec::with_capacity(report.steps.len());
         for step in report.steps {
+            let mut screenshot_id: Option<String> = None;
             if let Some(b64) = step.screenshot_base64 {
+                if let Ok(raw_png) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                    let sid = format!("bshot_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+                    let mut cache = self.screenshot_cache.lock().await;
+                    if cache.len() >= 24 {
+                        cache.clear();
+                    }
+                    cache.insert(sid.clone(), raw_png);
+                    screenshot_id = Some(sid);
+                }
                 blocks.push(McpContentBlock::Image {
                     data_base64: b64,
                     mime_type: "image/png".to_owned(),
@@ -2307,6 +3360,7 @@ impl BrowserUseMcpSubroute {
                 "ok": step.ok,
                 "summary": step.summary,
                 "snapshot": step.snapshot,
+                "screenshotId": screenshot_id,
                 "diagnosticsDelta": step.diagnostics_delta,
                 "awaitingHuman": step.awaiting_human && report.awaiting_human,
             }));
@@ -2340,12 +3394,15 @@ fn computer_action_schema() -> Value {
         "action": { "type": "string", "enum": [
             "screenshot", "display_screenshot", "click_image", "zoom", "list_windows",
             "ax_snapshot", "ax_press", "ax_set_value", "ax_set_checked", "ax_set_expanded",
+            "ax_perform_action", "ax_select_text",
             "move_window", "resize_window", "cursor_position", "mouse_move", "click",
-            "mouse_down", "mouse_up", "drag", "scroll", "type", "key", "hold_key",
+            "mouse_down", "mouse_up", "drag", "scroll", "type", "paste", "key", "hold_key",
             "open_app", "focus_app", "wait"
         ]},
         "button": {"type": "string", "enum": ["left", "right", "middle"]},
         "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+        "format": {"type": "string", "enum": ["text", "markdown", "html"]},
+        "selection_type": {"type": "string", "enum": ["text", "cursor_before", "cursor_after"]},
         "modifiers": {"type": "array", "items": {"type": "string"}}
     });
     for field in [
@@ -2353,7 +3410,10 @@ fn computer_action_schema() -> Value {
         "display_id",
         "screenshot_id",
         "element_id",
+        "ax_action",
         "text",
+        "prefix",
+        "suffix",
         "value",
         "combo",
         "app",
@@ -2371,7 +3431,7 @@ fn computer_action_schema() -> Value {
     ] {
         properties[field] = json!({"type":"integer"});
     }
-    for field in ["checked", "expanded"] {
+    for field in ["checked", "expanded", "disable_diffing"] {
         properties[field] = json!({"type":"boolean"});
     }
     for field in ["width", "height"] {
@@ -2397,8 +3457,20 @@ fn computer_use_tool_descriptors() -> Vec<McpToolDescriptor> {
             input_schema: json!({ "type": "object", "properties": {} }),
         },
         McpToolDescriptor {
-            name: "computer_displays".to_owned(), description: "List displays available for a displayId screenshot.".to_owned(),
+            name: "computer_displays".to_owned(),
+            description: "List available displays and report the active displayId for this session.".to_owned(),
             input_schema: json!({ "type":"object", "properties":{} }),
+        },
+        McpToolDescriptor {
+            name: "computer_switch_display".to_owned(),
+            description: "Switch the active display for unscoped screenshots in this thread and optionally redact ungranted windows on that display (pass displayId from computer_displays, or omit to reset to primary display).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "displayId": { "type": "string" },
+                    "isolateUngrantedWindows": { "type": "boolean" }
+                }
+            }),
         },
         McpToolDescriptor {
             name: "computer_screenshot".to_owned(),
@@ -2416,13 +3488,71 @@ fn computer_use_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: "computer_ax_snapshot".to_owned(),
-            description: "Inspect the semantic OS accessibility tree (`AXUIElement` / `IUIAutomation` / `AT-SPI2`) for cursor-free `ax_press` and `ax_set_value`.".to_owned(),
+            description: "Inspect the semantic OS accessibility tree (`AXUIElement` / `IUIAutomation` / `AT-SPI2`). Automatically computes incremental diffs against the previous snapshot for the same window unless disableDiffing=true.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "windowId": { "type": "string" },
-                    "maxDepth": { "type": "integer" }
+                    "maxDepth": { "type": "integer" },
+                    "disableDiffing": { "type": "boolean" }
                 }
+            }),
+        },
+        McpToolDescriptor {
+            name: "computer_ax_elements".to_owned(),
+            description: "Return full un-truncated Accessibility attributes (including advertised actions, value, bounds, and state) for specific elementIds or the full window.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "windowId": { "type": "string" },
+                    "elementIds": { "type": "array", "items": { "type": "string" } },
+                    "maxDepth": { "type": "integer", "minimum": 1, "maximum": 16 }
+                }
+            }),
+        },
+        McpToolDescriptor {
+            name: "computer_ax_perform_action".to_owned(),
+            description: "Invoke any OS-advertised Accessibility action on an elementId (e.g. AXPress, AXShowMenu, AXIncrement, AXConfirm, Expand, Collapse).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "elementId": { "type": "string" },
+                    "action": { "type": "string" },
+                    "windowId": { "type": "string" },
+                    "returnState": { "type": "string", "enum": ["none", "compact", "full"] }
+                },
+                "required": ["elementId", "action"]
+            }),
+        },
+        McpToolDescriptor {
+            name: "computer_ax_select_text".to_owned(),
+            description: "Select a specific text span (or position the caret before/after it) inside an editable Accessibility element, with optional prefix/suffix disambiguation.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "elementId": { "type": "string" },
+                    "text": { "type": "string" },
+                    "prefix": { "type": "string" },
+                    "suffix": { "type": "string" },
+                    "selectionType": { "type": "string", "enum": ["text", "cursor_before", "cursor_after"] },
+                    "windowId": { "type": "string" },
+                    "returnState": { "type": "string", "enum": ["none", "compact", "full"] }
+                },
+                "required": ["elementId", "text"]
+            }),
+        },
+        McpToolDescriptor {
+            name: "computer_paste".to_owned(),
+            description: "Paste plain text, Markdown (rendered to rich RTF/HTML), or HTML into the target window while automatically saving and restoring the user's previous clipboard.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "format": { "type": "string", "enum": ["text", "markdown", "html"] },
+                    "windowId": { "type": "string" },
+                    "returnState": { "type": "string", "enum": ["none", "compact", "full"] }
+                },
+                "required": ["text"]
             }),
         },
         McpToolDescriptor {
@@ -2541,6 +3671,7 @@ fn computer_use_tool_descriptors() -> Vec<McpToolDescriptor> {
                     "runId": { "type": "string" },
                     "desktopTarget": { "type": "string" },
                     "windowId": { "type": "string", "description": "Window ID returned by computer_windows. Required for macOS pointer and keyboard input unless the screenshot already identifies its window." },
+                    "returnState": { "type": "string", "enum": ["none", "compact", "full"], "description": "Optional post-batch Accessibility state snapshot: compact returns an incremental diff, full returns the full tree." },
                     "actions": { "type": "array", "items": computer_action_schema() }
                 },
                 "required": ["actions"]
@@ -2551,16 +3682,20 @@ fn computer_use_tool_descriptors() -> Vec<McpToolDescriptor> {
 
 fn browser_action_schema() -> Value {
     json!({"type":"object","required":["action"],"properties":{
-        "action":{"type":"string","enum":["navigate","go_back","go_forward","reload","snapshot","screenshot","click","double_click","triple_click","drag","hover","select","fill","type","press_key","scroll","scroll_to","upload_file","wait","dialog","eval","request_human"]},
+        "action":{"type":"string","enum":["navigate","go_back","go_forward","reload","snapshot","screenshot","click","double_click","triple_click","drag","hover","select","fill","type","press_key","scroll","scroll_to","upload_file","wait","expect_navigation","wait_for_download","dialog","eval","request_human"]},
         "button":{"type":"string","enum":["left","right","middle"],"description":"Mouse button for click, double_click, or triple_click; defaults to left"},
         "modifiers":{"type":"array","items":{"type":"string","enum":["Alt","Control","Meta","Shift"]},"description":"Modifiers for click, double_click, triple_click, or press_key."},
-        "ref_id":{"type":"string","description":"Latest snapshot reference. Optional on click/triple_click/scroll/type."},"coordinate":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+        "ref_id":{"type":"string","description":"Latest snapshot reference. Optional on click/triple_click/scroll/type/screenshot."},"coordinate":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
         "start":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"end":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+        "clip":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,"description":"Optional [x, y, width, height] crop rectangle for screenshot."},
         "paths":{"type":"array","items":{"type":"string"},"description":"Local workspace file paths for upload_file."},
+        "save_to":{"type":"string","description":"Workspace-relative path to copy a completed download into for wait_for_download."},
         "interactive_only":{"type":"boolean"},"max_depth":{"type":"integer","minimum":1,"maximum":20},
-        "url":{"type":"string"},"text":{"type":"string"},"value":{"type":"string"},"key":{"type":"string","description":"A DOM key or modifier chord, e.g. ArrowLeft, Shift+ArrowLeft or Control+Shift+Z."},
+        "url":{"type":"string"},"url_pattern":{"type":"string"},"load_state":{"type":"string","enum":["dom_content_loaded","load"]},
+        "selector_state":{"type":"string","enum":["attached","detached","visible","hidden"]},
+        "text":{"type":"string"},"value":{"type":"string"},"key":{"type":"string","description":"A DOM key or modifier chord, e.g. ArrowLeft, Shift+ArrowLeft or Control+Shift+Z."},
         "press_enter":{"type":"boolean"},"delta_x":{"type":"number","description":"Horizontal wheel delta in CSS pixels. Supply at least one axis."},"delta_y":{"type":"number","description":"Vertical wheel delta in CSS pixels."},"selector":{"type":"string"},
-        "duration_ms":{"type":"integer","minimum":0,"maximum":15000},"timeout_ms":{"type":"integer","minimum":1,"maximum":15000},
+        "duration_ms":{"type":"integer","minimum":0,"maximum":15000},"timeout_ms":{"type":"integer","minimum":1,"maximum":60000},
         "accept":{"type":"boolean"},"prompt_text":{"type":"string"},"reason":{"type":"string"},"expression":{"type":"string"},
         "full_page":{"type":"boolean"},"max_bytes":{"type":"integer"}
     }})
@@ -2579,12 +3714,13 @@ fn browser_use_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: "browser_open".to_owned(),
-            description: "Open or focus a tab inside Pigcode's isolated CEF OSR browser with isolated or shared profile.".to_owned(),
+            description: "Open or focus a tab inside Pigcode's isolated CEF OSR browser with isolated or shared profile. Reuses an existing tab on the same origin by default when tabId is omitted (reuseTab=true).".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "tabId": { "type": "string" },
                     "url": { "type": "string" },
+                    "reuseTab": { "type": "boolean", "default": true },
                     "threadId": { "type": "string" },
                     "runId": { "type": "string" },
                     "profile": { "type": "string", "enum": ["isolated", "thread", "shared"] }
@@ -2670,27 +3806,172 @@ fn browser_use_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: "browser_resize".to_owned(),
-            description: "Resize a built-in CEF browser tab viewport (320-1920 x 200-1280) for responsive layout testing.".to_owned(),
+            description: "Resize a built-in CEF browser tab viewport (320-1920 x 200-1280) with optional deviceScaleFactor (defaults to 1.0 for responsive testing) or reset=true to restore 1280x800 @ 2x.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "tabId": { "type": "string" },
                     "width": { "type": "integer", "minimum": 320, "maximum": 1920 },
-                    "height": { "type": "integer", "minimum": 200, "maximum": 1280 }
+                    "height": { "type": "integer", "minimum": 200, "maximum": 1280 },
+                    "deviceScaleFactor": { "type": "number", "minimum": 1.0, "maximum": 3.0 },
+                    "reset": { "type": "boolean" }
+                }
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_upload_image".to_owned(),
+            description: "Upload a cached browser screenshot (by screenshotId), raw base64 image, or validated workspace image file directly into an <input type=file> identified by snapshot refId (requires user confirmation).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "tabId": { "type": "string" },
+                    "refId": { "type": "string" },
+                    "screenshotId": { "type": "string" },
+                    "base64": { "type": "string" },
+                    "path": { "type": "string" },
+                    "filename": { "type": "string" }
                 },
-                "required": ["width", "height"]
+                "required": ["refId"]
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_recording".to_owned(),
+            description: "Zero-FFmpeg browser demo recorder exporting looping GIF89a or Chromium WebM (VP8) with synthetic cursor & click-ripple overlay. Supports start/capture/status/stop/cancel or one-shot scripted demos.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "tabId": { "type": "string" },
+                    "action": { "type": "string", "enum": ["start", "capture", "status", "stop", "cancel", "scripted"] },
+                    "format": { "type": "string", "enum": ["gif", "webm"] },
+                    "fps": { "type": "integer", "minimum": 1, "maximum": 15 },
+                    "showCursor": { "type": "boolean" },
+                    "maxWidth": { "type": "integer", "minimum": 320, "maximum": 1440 },
+                    "outputPath": { "type": "string" },
+                    "cursor": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                    "clicked": { "type": "boolean" },
+                    "delayMs": { "type": "integer", "minimum": 40, "maximum": 5000 },
+                    "steps": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["action"]
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_clipboard".to_owned(),
+            description: "Session-isolated virtual clipboard for browser automation (read, write, or paste into the active browser input) without ever touching or polluting the host OS clipboard.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "tabId": { "type": "string" },
+                    "action": { "type": "string", "enum": ["read", "write", "paste"] },
+                    "text": { "type": "string" }
+                },
+                "required": ["action"]
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_site_permissions".to_owned(),
+            description: "Inspect persisted per-origin site permissions (camera, microphone, geolocation, notifications, clipboard) configured for Pigcode's built-in CEF browser.".to_owned(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        },
+        McpToolDescriptor {
+            name: "browser_update_plan".to_owned(),
+            description: "Request upfront run-scoped user approval for a batch of target domains and a brief navigation summary (respects hard-blocked/denied domain policies).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "domains": { "type": "array", "items": { "type": "string" } },
+                    "summary": { "type": "string" }
+                },
+                "required": ["domains"]
             }),
         },
         McpToolDescriptor {
             name: "browser_screenshot".to_owned(),
-            description: "Capture a PNG screenshot of a Pigcode browser tab or authorized local Chrome tab (returns ImageContent).".to_owned(),
+            description: "Capture a PNG screenshot of a Pigcode browser tab or authorized local Chrome tab (supports fullPage, viewport clip [x,y,w,h], or element refId crop; returns ImageContent).".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "tabId": { "type": "string" },
                     "threadId": { "type": "string" },
                     "runId": { "type": "string" },
-                    "fullPage": { "type": "boolean" }
+                    "fullPage": { "type": "boolean" },
+                    "clip": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                    "refId": { "type": "string" }
+                }
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_query".to_owned(),
+            description: "Run a safe read-only semantic element query (CSS selector, ARIA role, text, label, placeholder, data-testid, or same-origin iframe selector) in an isolated world without arbitrary JS evaluation. Returns match count, visibility, enabled/checked state, text/value, attribute, and bounding boxes.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "tabId": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "role": { "type": "string" },
+                    "text": { "type": "string" },
+                    "label": { "type": "string" },
+                    "placeholder": { "type": "string" },
+                    "testId": { "type": "string" },
+                    "frameSelector": { "type": "string" },
+                    "attribute": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                }
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_element_info".to_owned(),
+            description: "Inspect the deepest DOM element at viewport coordinates (x, y), penetrating shadow DOM and same-origin iframes in an isolated world.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "tabId": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" }
+                },
+                "required": ["x", "y"]
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_list_downloads".to_owned(),
+            description: "List downloads captured on the browser tab with their state, byte progress, suggested filename, and saved path.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "tabId": { "type": "string" } }
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_download_media".to_owned(),
+            description: "Download an <img>/<canvas>/<video>/<audio> element by snapshot refId or fetch a page-origin media URL using the tab's cookies and save it to a validated workspace file path.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "tabId": { "type": "string" },
+                    "refId": { "type": "string" },
+                    "url": { "type": "string" },
+                    "saveTo": { "type": "string" }
+                },
+                "required": ["saveTo"]
+            }),
+        },
+        McpToolDescriptor {
+            name: "browser_finalize_tabs".to_owned(),
+            description: "Clean up temporary tabs at task completion: close all thread tabs not listed in `keep`, leave `deliverable` tabs visible, and mark `handoff` tabs as awaiting human attention.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "keep": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tabId": { "type": "string" },
+                                "status": { "type": "string", "enum": ["deliverable", "handoff"] },
+                                "note": { "type": "string" }
+                            },
+                            "required": ["tabId", "status"]
+                        }
+                    }
                 }
             }),
         },

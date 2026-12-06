@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cdp::DiagnosticsDelta;
+use crate::cdp::{DiagnosticsDelta, DownloadEntry};
 use crate::profile::{BrowserProfileKind, RemoteLoopbackProxyConfig, TabControlState, TabState};
 
 /// Maximum single IPC frame payload size (`16 MiB`).
@@ -448,6 +448,10 @@ pub enum BrowserEvent {
         /// Present on an explicit drain response and absent on live updates.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+    },
+    DownloadUpdated {
+        tab_id: String,
+        download: DownloadEntry,
     },
     TargetHighlightChanged {
         tab_id: String,

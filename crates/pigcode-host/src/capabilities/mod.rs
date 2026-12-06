@@ -6,6 +6,7 @@ pub mod acp_registry;
 pub mod agent_usage;
 pub mod agent_versions;
 pub mod instance_auth;
+pub mod builtin_skills;
 pub mod mcp;
 pub mod skills;
 pub mod usage_sync;

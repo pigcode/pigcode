@@ -467,6 +467,7 @@ impl LinuxNativeBackend {
                 || self.excluded.contains(u64::from(wid))
                 || PolicyEngine::hard_block_reason(&identity).is_some();
 
+            let is_focused = active_wid == Some(wid);
             out.push(WindowInfo {
                 window_id: wid.to_string(),
                 pid,
@@ -482,9 +483,13 @@ impl LinuxNativeBackend {
                     .to_owned(),
                 identity,
                 bounds: RectI32::new(x, y, u32::from(geom.width), u32::from(geom.height)),
-                is_focused: active_wid == Some(wid),
+                is_focused,
                 is_minimized: false,
                 is_sensitive_excluded,
+                subrole: None,
+                text_preview: None,
+                is_main: is_focused,
+                onscreen: true,
             });
         }
         Ok(out)
@@ -843,6 +848,18 @@ impl LinuxNativeBackend {
                 }
                 send_x11_text_fallback(&conn, root, text)?;
                 Ok(format!("typed {} chars", text.chars().count()))
+            }
+            ComputerAction::Paste { text, format } => {
+                let _guard = crate::ClipboardGuard::swap_for_paste(text, *format)?;
+                let mut xdo = std::process::Command::new("xdotool");
+                if let Some(disp) = &self.display_name {
+                    xdo.env("DISPLAY", disp);
+                }
+                if !xdo.args(["key", "--", "ctrl+v"]).status().is_ok_and(|s| s.success()) {
+                    send_x11_key_combo_fallback(&conn, root, "Ctrl+V", 1)?;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(format!("pasted {} chars ({format:?})", text.chars().count()))
             }
             ComputerAction::Key { combo, repeat } => {
                 let times = (*repeat).clamp(1, 100);

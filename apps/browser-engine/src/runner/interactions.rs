@@ -5,6 +5,7 @@ use tokio::time::Instant;
 
 use super::{
     BrowserAction, BrowserBatchRequest, BrowserClickOptions, BrowserRunner, DocumentVersion,
+    LoadState, SelectorState,
 };
 
 // Form edits use fixed functions and CDP arguments. Wait predicates encode
@@ -160,16 +161,24 @@ impl BrowserRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn wait_for_page(
         &self,
         text: Option<&str>,
         selector: Option<&str>,
+        selector_state: Option<SelectorState>,
+        url_pattern: Option<&str>,
+        load_state: Option<LoadState>,
         duration: Option<u64>,
         timeout: u64,
     ) -> Result<String, String> {
         const MAX_MS: u64 = 15_000;
+        let condition_count = usize::from(text.is_some())
+            + usize::from(selector.is_some())
+            + usize::from(url_pattern.is_some())
+            + usize::from(load_state.is_some());
         if let Some(ms) = duration {
-            if ms > MAX_MS || text.is_some() || selector.is_some() {
+            if ms > MAX_MS || condition_count > 0 {
                 return Err("定时等待范围为 0–15000 毫秒，须单独使用".into());
             }
             let doc = self.document().await?;
@@ -177,13 +186,63 @@ impl BrowserRunner {
             self.require_document(&doc).await?;
             return Ok("等待完成".into());
         }
-        if text.is_some() == selector.is_some()
-            || !(1..=MAX_MS).contains(&timeout)
-            || text
-                .or(selector)
-                .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 500)
+        if condition_count != 1 || !(1..=MAX_MS).contains(&timeout) {
+            return Err(
+                "请指定一个等待条件（text / selector / url_pattern / load_state）及 1–15000 毫秒的 timeout_ms"
+                    .into(),
+            );
+        }
+        let until = Instant::now() + Duration::from_millis(timeout);
+        if let Some(pattern) = url_pattern {
+            let trimmed = pattern.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 500 {
+                return Err("url_pattern 须为 1–500 个字符".into());
+            }
+            let check = async {
+                loop {
+                    let doc = self.document().await?;
+                    if url_matches_pattern(&doc.url, trimmed) {
+                        return Ok(format!("URL 已匹配 `{trimmed}`（{}）", doc.url));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            return tokio::time::timeout_at(until, check)
+                .await
+                .map_err(|_| format!("等待 URL 匹配 `{trimmed}` 超时"))?;
+        }
+        if let Some(state) = load_state {
+            let expr = match state {
+                LoadState::DomContentLoaded => {
+                    "document.readyState === 'interactive' || document.readyState === 'complete'"
+                }
+                LoadState::Load => "document.readyState === 'complete'",
+            };
+            let check = async {
+                loop {
+                    let res = self
+                        .cdp
+                        .call(
+                            "Runtime.evaluate",
+                            json!({ "expression": expr, "returnByValue": true }),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if res["result"]["value"] == true {
+                        return Ok(format!("页面已达到加载状态 {state:?}"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            return tokio::time::timeout_at(until, check)
+                .await
+                .map_err(|_| format!("等待页面加载状态 {state:?} 超时"))?;
+        }
+        if text
+            .or(selector)
+            .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 500)
         {
-            return Err("请指定一个非空的 text 或 selector，以及 1–15000 毫秒的 timeout_ms".into());
+            return Err("text 或 selector 须为 1–500 个非空字符".into());
         }
         let expression = if let Some(text) = text {
             format!(
@@ -191,9 +250,18 @@ impl BrowserRunner {
                 json!(text)
             )
         } else {
-            format!("Boolean(document.querySelector({}))", json!(selector))
+            let sel = json!(selector);
+            match selector_state.unwrap_or(SelectorState::Attached) {
+                SelectorState::Attached => format!("Boolean(document.querySelector({sel}))"),
+                SelectorState::Detached => format!("!document.querySelector({sel})"),
+                SelectorState::Visible => format!(
+                    "(() => {{ const el = document.querySelector({sel}); if (!el) return false; const st = getComputedStyle(el); const r = el.getBoundingClientRect(); return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity) > 0 && r.width > 0 && r.height > 0; }})()"
+                ),
+                SelectorState::Hidden => format!(
+                    "(() => {{ const el = document.querySelector({sel}); if (!el) return true; const st = getComputedStyle(el); const r = el.getBoundingClientRect(); return st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0 || r.width === 0 || r.height === 0; }})()"
+                ),
+            }
         };
-        let until = Instant::now() + Duration::from_millis(timeout);
         let check = async {
             let doc = self.document().await?;
             loop {
@@ -219,6 +287,35 @@ impl BrowserRunner {
         tokio::time::timeout_at(until, check)
             .await
             .map_err(|_| "等待页面条件超时".to_owned())?
+    }
+
+    pub(super) async fn wait_for_navigation_expect(
+        &self,
+        url_pattern: Option<&str>,
+        timeout: u64,
+    ) -> Result<String, String> {
+        const MAX_MS: u64 = 15_000;
+        let ms = timeout.clamp(100, MAX_MS);
+        let initial_rev = self.cdp.navigation_revision();
+        let initial_doc = self.document().await?;
+        let until = Instant::now() + Duration::from_millis(ms);
+        let check = async {
+            loop {
+                let doc = self.document().await?;
+                let navigated = self.cdp.navigation_revision() != initial_rev
+                    || doc.loader_id != initial_doc.loader_id
+                    || doc.url != initial_doc.url;
+                let url_ok = url_pattern.is_none_or(|p| url_matches_pattern(&doc.url, p));
+                if navigated && url_ok {
+                    *self.last_snapshot.lock().await = None;
+                    return Ok(format!("页面已导航至 {}", doc.url));
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        };
+        tokio::time::timeout_at(until, check)
+            .await
+            .map_err(|_| "等待页面导航完成超时".to_owned())?
     }
 
     pub(super) async fn respond_to_dialog(
@@ -464,6 +561,43 @@ fn sensitive_reason(
     }
 }
 
+fn url_matches_pattern(url: &str, pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if !trimmed.contains('*') {
+        return url.contains(trimmed);
+    }
+    let mut parts = trimmed.split('*').peekable();
+    let starts_wildcard = trimmed.starts_with('*');
+    let ends_wildcard = trimmed.ends_with('*');
+    let mut rest = url;
+    let mut first = true;
+    while let Some(part) = parts.next() {
+        let is_last = parts.peek().is_none();
+        if part.is_empty() {
+            first = false;
+            continue;
+        }
+        if first && !starts_wildcard {
+            let Some(after) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = after;
+        } else if is_last && !ends_wildcard {
+            return rest.ends_with(part);
+        } else {
+            let Some(pos) = rest.find(part) else {
+                return false;
+            };
+            rest = &rest[pos + part.len()..];
+        }
+        first = false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,5 +609,21 @@ mod tests {
         assert!(sensitive_reason("", "", true, false, true).is_some());
         assert!(sensitive_reason("验证码", "", true, false, false).is_some());
         assert!(sensitive_reason("Continue", "Verify you are human", false, true, false).is_some());
+    }
+
+    #[test]
+    fn url_pattern_supports_substrings_and_wildcards() {
+        assert!(url_matches_pattern(
+            "https://example.com/app/orders/42?tab=1",
+            "/orders/"
+        ));
+        assert!(url_matches_pattern(
+            "https://example.com/app/orders/42?tab=1",
+            "https://example.com/*/orders/*"
+        ));
+        assert!(!url_matches_pattern(
+            "https://example.com/app/settings",
+            "https://example.com/*/orders/*"
+        ));
     }
 }

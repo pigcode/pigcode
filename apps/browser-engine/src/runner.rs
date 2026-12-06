@@ -5,9 +5,11 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use base64::Engine as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,9 +18,11 @@ use url::{Origin, Url};
 
 use crate::ax_prune::{
     BrowserNodeSource, DEFAULT_MAX_AX_BYTES, PrunedAxNode, PrunedAxSnapshot, SnapshotFilterOpts,
-    prune_with_options,
+    SubFrameAxTree, prune_with_subframes,
 };
-use crate::cdp::{CdpSession, ConsoleDiagnostic, DiagnosticsDelta, NetworkRequestEntry};
+use crate::cdp::{
+    CdpSession, ConsoleDiagnostic, DiagnosticsDelta, DownloadEntry, NetworkRequestEntry,
+};
 use crate::profile::{SiteAccessDecision, SitePolicy};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -75,6 +79,53 @@ pub struct BrowserClickOptions {
     pub modifiers: Vec<BrowserModifier>,
 }
 
+/// Page load readiness target for `BrowserAction::Wait`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadState {
+    #[serde(alias = "domcontentloaded")]
+    DomContentLoaded,
+    Load,
+}
+
+/// Element lifecycle state predicate for `BrowserAction::Wait` with a CSS selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectorState {
+    Attached,
+    Detached,
+    Visible,
+    Hidden,
+}
+
+/// Safe read-only semantic element query (runs in an isolated execution world on both CEF and local Chrome).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserElementQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute: Option<String>,
+    #[serde(default = "default_query_limit")]
+    pub limit: usize,
+}
+
+const fn default_query_limit() -> usize {
+    20
+}
+
 /// High-level semantic & visual browser actions exposed by `builtin:browser-use`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -98,6 +149,12 @@ pub enum BrowserAction {
     Screenshot {
         #[serde(default)]
         full_page: bool,
+        /// Optional viewport crop `[x, y, width, height]` in CSS pixels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<[f64; 4]>,
+        /// Optional snapshot element ref to crop the screenshot around.
+        #[serde(default, alias = "refId", skip_serializing_if = "Option::is_none")]
+        ref_id: Option<String>,
     },
     Click {
         /// Opaque ARIA reference from the latest `Snapshot`.
@@ -145,10 +202,32 @@ pub enum BrowserAction {
         text: Option<String>,
         #[serde(default, alias = "waitForSelector")]
         selector: Option<String>,
+        #[serde(default, alias = "selectorState", skip_serializing_if = "Option::is_none")]
+        selector_state: Option<SelectorState>,
+        #[serde(default, alias = "urlPattern", skip_serializing_if = "Option::is_none")]
+        url_pattern: Option<String>,
+        #[serde(default, alias = "loadState", skip_serializing_if = "Option::is_none")]
+        load_state: Option<LoadState>,
         #[serde(default, alias = "ms")]
         duration_ms: Option<u64>,
         #[serde(default = "default_wait_timeout", alias = "timeoutMs")]
         timeout_ms: u64,
+    },
+    /// Waits for a main-frame navigation (or matching URL pattern) after an action.
+    ExpectNavigation {
+        #[serde(default, alias = "urlPattern", skip_serializing_if = "Option::is_none")]
+        url_pattern: Option<String>,
+        #[serde(default = "default_wait_timeout", alias = "timeoutMs")]
+        timeout_ms: u64,
+    },
+    /// Waits for a browser download to finish and optionally copies it into the validated workspace path.
+    WaitForDownload {
+        #[serde(default = "default_wait_timeout", alias = "timeoutMs")]
+        timeout_ms: u64,
+        #[serde(default, alias = "saveTo", skip_serializing_if = "Option::is_none")]
+        save_to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_root: Option<String>,
     },
     Dialog {
         accept: bool,
@@ -225,6 +304,8 @@ impl BrowserAction {
             Self::Select { .. } => "browser_select",
             Self::Fill { .. } => "browser_fill",
             Self::Wait { .. } => "browser_wait",
+            Self::ExpectNavigation { .. } => "browser_expect_navigation",
+            Self::WaitForDownload { .. } => "browser_wait_for_download",
             Self::Dialog { .. } => "browser_dialog",
             Self::Type { .. } => "browser_type",
             Self::PressKey { .. } => "browser_press_key",
@@ -428,6 +509,592 @@ impl BrowserRunner {
             .query_network_requests(only_errors, url_pattern, limit, clear)
     }
 
+    /// Lists downloads tracked on this tab.
+    #[must_use]
+    pub fn list_downloads(&self) -> Vec<DownloadEntry> {
+        self.cdp.list_downloads()
+    }
+
+    /// Captures a single PNG screenshot as raw bytes (used by GIF/WebM recording).
+    pub async fn capture_png_bytes(&self) -> Result<Vec<u8>, String> {
+        let res = self
+            .cdp
+            .call(
+                "Page.captureScreenshot",
+                json!({ "format": "png", "captureBeyondViewport": false }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let b64 = res
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Page.captureScreenshot missing `data`".to_owned())?;
+        base64::engine::general_purpose::STANDARD
+            .decode(b64.as_bytes())
+            .map_err(|e| format!("PNG base64 解码失败：{e}"))
+    }
+
+    /// Evaluates a fixed internal script inside a dedicated isolated world (zero page global pollution).
+    pub async fn eval_in_isolated_world(
+        &self,
+        world_name: &str,
+        expression: &str,
+        await_promise: bool,
+    ) -> Result<Value, String> {
+        self.cdp
+            .call("Page.enable", json!({}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let doc = self.document().await?;
+        let world = self
+            .cdp
+            .call(
+                "Page.createIsolatedWorld",
+                json!({ "frameId": doc.frame_id, "worldName": world_name }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let ctx_id = world["executionContextId"]
+            .as_i64()
+            .ok_or("缺少隔离执行上下文")?;
+        let res = self
+            .cdp
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "contextId": ctx_id,
+                    "awaitPromise": await_promise,
+                    "returnByValue": true,
+                }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if res.get("exceptionDetails").is_some() {
+            return Err("隔离脚本执行异常".to_owned());
+        }
+        Ok(res["result"]["value"].clone())
+    }
+
+    /// Inserts UTF-8 text into the currently focused browser input via CDP without touching the OS clipboard.
+    pub async fn insert_text_isolated(&self, text: &str) -> Result<(), String> {
+        let _guard = self.batch.lock().await;
+        if self.cdp.dialog_open() {
+            return Err("JavaScript 对话框正在等待回应，请先处理对话框".into());
+        }
+        self.cdp
+            .input("Input.insertText", json!({ "text": text }))
+            .await?;
+        Ok(())
+    }
+
+    /// Stages PNG/image bytes into a private temp file and injects them into an `<input type="file">`
+    /// matched by `ref_id` after explicit approval through `approval`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_image_bytes(
+        &self,
+        ref_id: &str,
+        image_bytes: &[u8],
+        filename: &str,
+        thread_id: &str,
+        run_id: &str,
+        tab_id: &str,
+        approval: &dyn BrowserApprovalGate,
+    ) -> Result<String, String> {
+        let _guard = self.batch.lock().await;
+        if image_bytes.is_empty() {
+            return Err("待上传的图片内容为空".into());
+        }
+        if image_bytes.len() > 20 * 1024 * 1024 {
+            return Err("上传图片超过 20 MiB 上限".into());
+        }
+        let clean_name: String = Path::new(filename)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "screenshot.png".to_owned())
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let decision = approval
+            .request_approval(BrowserApprovalPrompt {
+                thread_id: thread_id.to_owned(),
+                run_id: run_id.to_owned(),
+                tab_id: tab_id.to_owned(),
+                action_kind: "browser_upload_image".to_owned(),
+                reason: format!("向网页控件上传图片 `{clean_name}`（{} 字节）需要确认", image_bytes.len()),
+            })
+            .await?;
+        if decision == BrowserApprovalOutcome::Deny {
+            return Err("用户拒绝了网页图片上传".into());
+        }
+        let req = BrowserBatchRequest {
+            thread_id: thread_id.to_owned(),
+            run_id: run_id.to_owned(),
+            tab_id: tab_id.to_owned(),
+            actions: Vec::new(),
+            stop_on_navigation: true,
+        };
+        let target = self.resolve_ref(ref_id, &req).await?;
+        let stage_dir = std::env::temp_dir().join("pigcode-browser-uploads");
+        std::fs::create_dir_all(&stage_dir).map_err(|e| format!("无法创建上传暂存目录：{e}"))?;
+        let staged = stage_dir.join(format!("{}-{clean_name}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&staged, image_bytes).map_err(|e| format!("无法写入暂存图片：{e}"))?;
+        let staged_str = staged.to_string_lossy().into_owned();
+        self.cdp
+            .call(
+                "DOM.setFileInputFiles",
+                json!({
+                    "backendNodeId": target.id,
+                    "files": [staged_str],
+                }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(format!("已向 {ref_id} 注入图片 `{clean_name}`（{} 字节）", image_bytes.len()))
+    }
+
+    /// Runs a safe read-only semantic element query inside an isolated execution world (works on
+    /// both built-in CEF and `local_chrome` without arbitrary `browser_eval` confirmation friction).
+    pub async fn query_elements(&self, query: BrowserElementQuery) -> Result<Value, String> {
+        let _guard = self.batch.lock().await;
+        if self.cdp.dialog_open() {
+            return Err("JavaScript 对话框正在等待回应，请先处理对话框".into());
+        }
+        self.cdp
+            .call("Page.enable", json!({}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let doc = self.document().await?;
+        let world = self
+            .cdp
+            .call(
+                "Page.createIsolatedWorld",
+                json!({ "frameId": doc.frame_id, "worldName": "pigcode-query" }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let ctx_id = world["executionContextId"]
+            .as_i64()
+            .ok_or("缺少元素查询隔离上下文")?;
+        let q_json = serde_json::to_string(&query).map_err(|e| e.to_string())?;
+        let expr = format!(
+            r#"((q) => {{
+                let rootDoc = document;
+                if (q.frameSelector) {{
+                    const ifr = document.querySelector(q.frameSelector);
+                    if (!ifr || !ifr.contentDocument) {{
+                        return {{ error: '找不到匹配或同源可读的 iframe: ' + q.frameSelector }};
+                    }}
+                    rootDoc = ifr.contentDocument;
+                }}
+                const isVisible = (el) => {{
+                    if (!el || !el.isConnected) return false;
+                    const st = (el.ownerDocument.defaultView || window).getComputedStyle(el);
+                    if (!st || st.visibility === 'hidden' || st.display === 'none' || parseFloat(st.opacity) === 0) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                }};
+                const implicitRole = (el) => {{
+                    const explicit = el.getAttribute('role');
+                    if (explicit) return explicit.toLowerCase();
+                    const tag = el.tagName.toLowerCase();
+                    if (tag === 'button') return 'button';
+                    if (tag === 'a' && el.hasAttribute('href')) return 'link';
+                    if (tag === 'textarea') return 'textbox';
+                    if (tag === 'select') return 'combobox';
+                    if (tag === 'input') {{
+                        const t = (el.type || 'text').toLowerCase();
+                        if (t === 'checkbox') return 'checkbox';
+                        if (t === 'radio') return 'radio';
+                        if (['button','submit','reset'].includes(t)) return 'button';
+                        return 'textbox';
+                    }}
+                    if (/^h[1-6]$/.test(tag)) return 'heading';
+                    return tag;
+                }};
+                const labelText = (el) => {{
+                    const parts = [
+                        el.getAttribute('aria-label'),
+                        el.getAttribute('placeholder'),
+                        el.getAttribute('title'),
+                        Array.from(el.labels || []).map(l => (l.innerText || '').trim()).join(' '),
+                    ];
+                    return parts.filter(Boolean).join(' ').trim();
+                }};
+                let pool;
+                try {{
+                    pool = q.selector
+                        ? Array.from(rootDoc.querySelectorAll(q.selector))
+                        : Array.from(rootDoc.querySelectorAll('a,button,input,textarea,select,[role],[data-testid],h1,h2,h3,h4,h5,h6,label,p,span,div,li,td,th,img,video,audio,canvas'));
+                }} catch (err) {{
+                    return {{ error: '无效的 CSS 选择器: ' + String(err) }};
+                }}
+                const wantRole = q.role ? q.role.trim().toLowerCase() : null;
+                const wantText = q.text ? q.text.trim().toLowerCase() : null;
+                const wantLabel = q.label ? q.label.trim().toLowerCase() : null;
+                const wantPlaceholder = q.placeholder ? q.placeholder.trim().toLowerCase() : null;
+                const wantTestId = q.testId ? q.testId.trim() : null;
+                const matches = [];
+                for (const el of pool) {{
+                    if (wantTestId && el.getAttribute('data-testid') !== wantTestId) continue;
+                    const role = implicitRole(el);
+                    if (wantRole && role !== wantRole) continue;
+                    const lbl = labelText(el);
+                    if (wantLabel && !lbl.toLowerCase().includes(wantLabel)) continue;
+                    const ph = el.getAttribute('placeholder') || '';
+                    if (wantPlaceholder && !ph.toLowerCase().includes(wantPlaceholder)) continue;
+                    const txt = (el.innerText || el.textContent || '').trim();
+                    if (wantText && !txt.toLowerCase().includes(wantText) && !lbl.toLowerCase().includes(wantText)) continue;
+                    const isPw = el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password';
+                    const r = el.getBoundingClientRect();
+                    matches.push({{
+                        tag: el.tagName.toLowerCase(),
+                        id: el.id || null,
+                        role,
+                        name: (lbl || txt).slice(0, 160) || null,
+                        text: txt.slice(0, 200),
+                        value: isPw ? '[REDACTED]' : (typeof el.value === 'string' ? el.value.slice(0, 200) : null),
+                        visible: isVisible(el),
+                        enabled: !el.matches(':disabled') && el.getAttribute('aria-disabled') !== 'true',
+                        checked: typeof el.checked === 'boolean' ? el.checked : null,
+                        attributeValue: q.attribute ? el.getAttribute(q.attribute) : null,
+                        boundingBox: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+                    }});
+                }}
+                const limit = Math.max(1, Math.min(100, q.limit || 20));
+                return {{
+                    url: location.href,
+                    count: matches.length,
+                    matches: matches.slice(0, limit),
+                    untrustedWebContent: true,
+                }};
+            }})({q_json})"#
+        );
+        let eval = self
+            .cdp
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expr,
+                    "contextId": ctx_id,
+                    "returnByValue": true,
+                }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        self.require_document(&doc).await?;
+        let val = eval["result"]["value"].clone();
+        if let Some(err) = val.get("error").and_then(Value::as_str) {
+            return Err(err.to_owned());
+        }
+        Ok(val)
+    }
+
+    /// Inspects the deepest DOM element at viewport `(x, y)` (penetrating `shadowRoot` and same-origin
+    /// `iframe`s) inside an isolated execution world.
+    pub async fn element_info_at(&self, x: f64, y: f64) -> Result<Value, String> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("查询坐标必须为有限数值".into());
+        }
+        let _guard = self.batch.lock().await;
+        if self.cdp.dialog_open() {
+            return Err("JavaScript 对话框正在等待回应，请先处理对话框".into());
+        }
+        self.cdp
+            .call("Page.enable", json!({}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let doc = self.document().await?;
+        let world = self
+            .cdp
+            .call(
+                "Page.createIsolatedWorld",
+                json!({ "frameId": doc.frame_id, "worldName": "pigcode-element-info" }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let ctx_id = world["executionContextId"]
+            .as_i64()
+            .ok_or("缺少元素命中检测隔离上下文")?;
+        let expr = format!(
+            r#"((px, py) => {{
+                let root = document, cx = px, cy = py, prev = null, frameUrl = location.href;
+                for (let d = 0; d < 16; d++) {{
+                    const el = root.elementFromPoint(cx, cy);
+                    if (!el || el === prev) break;
+                    prev = el;
+                    if (el.localName === 'iframe' || el.localName === 'frame') {{
+                        if (!el.contentDocument) break;
+                        const box = el.getBoundingClientRect();
+                        cx -= box.left + el.clientLeft;
+                        cy -= box.top + el.clientTop;
+                        frameUrl = el.src || frameUrl;
+                        root = el.contentDocument;
+                    }} else if (el.shadowRoot) {{
+                        root = el.shadowRoot;
+                    }} else {{
+                        break;
+                    }}
+                }}
+                if (!prev) return {{ found: false, x: px, y: py }};
+                const isPw = prev.tagName === 'INPUT' && (prev.type || '').toLowerCase() === 'password';
+                const r = prev.getBoundingClientRect();
+                const st = (prev.ownerDocument.defaultView || window).getComputedStyle(prev);
+                return {{
+                    found: true,
+                    frameUrl,
+                    tag: prev.tagName.toLowerCase(),
+                    id: prev.id || null,
+                    classes: typeof prev.className === 'string' ? prev.className.split(/\s+/).filter(Boolean).slice(0, 12) : [],
+                    role: prev.getAttribute('role') || prev.tagName.toLowerCase(),
+                    name: (prev.getAttribute('aria-label') || prev.getAttribute('title') || prev.innerText || '').trim().slice(0, 160) || null,
+                    href: prev.href || prev.closest?.('a')?.href || null,
+                    src: prev.currentSrc || prev.src || null,
+                    text: (prev.innerText || prev.textContent || '').trim().slice(0, 240),
+                    value: isPw ? '[REDACTED]' : (typeof prev.value === 'string' ? prev.value.slice(0, 200) : null),
+                    isPassword: isPw,
+                    visible: !!st && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0,
+                    enabled: !prev.matches(':disabled'),
+                    checked: typeof prev.checked === 'boolean' ? prev.checked : null,
+                    boundingBox: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+                    untrustedWebContent: true,
+                }};
+            }})({x}, {y})"#
+        );
+        let eval = self
+            .cdp
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expr,
+                    "contextId": ctx_id,
+                    "returnByValue": true,
+                }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        self.require_document(&doc).await?;
+        Ok(eval["result"]["value"].clone())
+    }
+
+    /// Downloads media (`<img>`, `<canvas>`, `<video>`, `<audio>`, or authenticated page-origin URL)
+    /// inside the tab's isolated world and writes it into a validated workspace path.
+    pub async fn download_media(
+        &self,
+        ref_id: Option<&str>,
+        url: Option<&str>,
+        save_to: &str,
+        workspace_root: &Path,
+        thread_id: &str,
+        run_id: &str,
+    ) -> Result<Value, String> {
+        let _guard = self.batch.lock().await;
+        let dest = validate_workspace_write_path(Path::new(save_to), workspace_root)?;
+        self.cdp
+            .call("Page.enable", json!({}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let doc = self.document().await?;
+
+        let (b64_data, mime) = if let Some(reference) = ref_id.filter(|s| !s.trim().is_empty()) {
+            let req = BrowserBatchRequest {
+                thread_id: thread_id.to_owned(),
+                run_id: run_id.to_owned(),
+                tab_id: String::new(),
+                actions: Vec::new(),
+                stop_on_navigation: true,
+            };
+            let target = self.resolve_ref(reference, &req).await?;
+            let resolved = self
+                .cdp
+                .call(
+                    "DOM.resolveNode",
+                    json!({ "backendNodeId": target.id, "objectGroup": "pigcode-media" }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let obj_id = resolved["object"]["objectId"]
+                .as_str()
+                .ok_or("找不到目标媒体元素，请重新获取快照")?;
+            const EXTRACT_MEDIA_FN: &str = r#"async function() {
+                const el = this;
+                if (el instanceof HTMLCanvasElement) {
+                    const dataUrl = el.toDataURL('image/png');
+                    const idx = dataUrl.indexOf(',');
+                    return { mime: 'image/png', base64: idx >= 0 ? dataUrl.slice(idx + 1) : '' };
+                }
+                const mediaEl = el.matches('img,video,audio,source,a') ? el : el.querySelector('img,video,audio,source,a');
+                const src = mediaEl ? (mediaEl.currentSrc || mediaEl.src || mediaEl.href) : null;
+                if (!src) return { error: '目标元素没有可下载的媒体 src/href 或 canvas 数据' };
+                const resp = await fetch(src, { credentials: 'include' });
+                if (!resp.ok) return { error: '下载媒体失败: HTTP ' + resp.status };
+                const buf = new Uint8Array(await resp.arrayBuffer());
+                if (buf.byteLength > 25 * 1024 * 1024) return { error: '媒体文件超过 25 MiB 安全上限' };
+                let bin = '';
+                for (let i = 0; i < buf.length; i += 0x8000) {
+                    bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+                }
+                return { mime: resp.headers.get('content-type') || 'application/octet-stream', base64: btoa(bin) };
+            }"#;
+            let res = self
+                .cdp
+                .call(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": obj_id,
+                        "functionDeclaration": EXTRACT_MEDIA_FN,
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                    }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            drop(
+                self.cdp
+                    .call("Runtime.releaseObject", json!({ "objectId": obj_id }))
+                    .await,
+            );
+            let val = &res["result"]["value"];
+            if let Some(err) = val.get("error").and_then(Value::as_str) {
+                return Err(err.to_owned());
+            }
+            (
+                val["base64"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("未能读取媒体二进制数据")?
+                    .to_owned(),
+                val["mime"]
+                    .as_str()
+                    .unwrap_or("application/octet-stream")
+                    .to_owned(),
+            )
+        } else if let Some(media_url) = url.filter(|s| !s.trim().is_empty()) {
+            let world = self
+                .cdp
+                .call(
+                    "Page.createIsolatedWorld",
+                    json!({ "frameId": doc.frame_id, "worldName": "pigcode-media" }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let ctx_id = world["executionContextId"]
+                .as_i64()
+                .ok_or("缺少媒体下载隔离上下文")?;
+            let expr = format!(
+                r#"(async (u) => {{
+                    const resp = await fetch(u, {{ credentials: 'include' }});
+                    if (!resp.ok) return {{ error: '下载失败: HTTP ' + resp.status }};
+                    const buf = new Uint8Array(await resp.arrayBuffer());
+                    if (buf.byteLength > 25 * 1024 * 1024) return {{ error: '媒体文件超过 25 MiB 安全上限' }};
+                    let bin = '';
+                    for (let i = 0; i < buf.length; i += 0x8000) {{
+                        bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+                    }}
+                    return {{ mime: resp.headers.get('content-type') || 'application/octet-stream', base64: btoa(bin) }};
+                }})({})"#,
+                json!(media_url)
+            );
+            let res = self
+                .cdp
+                .call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expr,
+                        "contextId": ctx_id,
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                    }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let val = &res["result"]["value"];
+            if let Some(err) = val.get("error").and_then(Value::as_str) {
+                return Err(err.to_owned());
+            }
+            (
+                val["base64"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("未能读取媒体二进制数据")?
+                    .to_owned(),
+                val["mime"]
+                    .as_str()
+                    .unwrap_or("application/octet-stream")
+                    .to_owned(),
+            )
+        } else {
+            return Err("browser_download_media 需要提供 refId 或 url".into());
+        };
+
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64_data.as_bytes())
+            .map_err(|e| format!("媒体数据 Base64 解码失败：{e}"))?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目标目录：{e}"))?;
+        }
+        std::fs::write(&dest, &bytes).map_err(|e| format!("写入下载媒体失败：{e}"))?;
+        Ok(json!({
+            "savedPath": dest.to_string_lossy(),
+            "bytes": bytes.len(),
+            "mimeType": mime,
+        }))
+    }
+
+    async fn collect_subframe_ax_trees(&self) -> Vec<SubFrameAxTree> {
+        let Ok(tree) = self.cdp.call("Page.getFrameTree", json!({})).await else {
+            return Vec::new();
+        };
+        let mut child_frames: Vec<(String, String)> = Vec::new();
+        fn walk_children(node: &Value, out: &mut Vec<(String, String)>) {
+            if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
+                for child in children {
+                    if out.len() >= 12 {
+                        break;
+                    }
+                    let frame = &child["frame"];
+                    if let Some(id) = frame.get("id").and_then(Value::as_str)
+                        && !id.is_empty()
+                    {
+                        let url = frame
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("about:blank")
+                            .to_owned();
+                        out.push((id.to_owned(), url));
+                    }
+                    walk_children(child, out);
+                }
+            }
+        }
+        walk_children(&tree["frameTree"], &mut child_frames);
+
+        let mut out = Vec::with_capacity(child_frames.len());
+        for (frame_id, frame_url) in child_frames {
+            if let Ok(raw_ax_tree) = self
+                .cdp
+                .call(
+                    "Accessibility.getFullAXTree",
+                    json!({ "frameId": frame_id }),
+                )
+                .await
+            {
+                out.push(SubFrameAxTree {
+                    frame_id,
+                    frame_url,
+                    raw_ax_tree,
+                });
+            }
+        }
+        out
+    }
+
     /// Searches the full page Accessibility + DOM control tree for `query` (case-insensitive substring
     /// on role/name/value), returning up to `max_results` actionable `PrunedAxNode`s and binding them
     /// into `last_snapshot` so their `ref_id`s can be acted on immediately (aligned with `cc-haha` `find`).
@@ -453,12 +1120,14 @@ impl BrowserRunner {
             .call("Accessibility.getFullAXTree", json!({}))
             .await
             .map_err(|e| e.to_string())?;
+        let subframes = self.collect_subframe_ax_trees().await;
         let (controls, limited) = self.dom_controls(&document).await;
         self.require_document(&document).await?;
         let title = self.current_title.lock().await.clone();
-        // Scan up to 512 KiB so below-the-fold controls are never missed.
-        let full = prune_with_options(
+        // Scan up to 512 KiB so below-the-fold and iframe controls are never missed.
+        let full = prune_with_subframes(
             &raw,
+            &subframes,
             document.url.clone(),
             title,
             512 * 1024,
@@ -770,11 +1439,13 @@ impl BrowserRunner {
                     .call("Accessibility.getFullAXTree", json!({}))
                     .await
                     .map_err(|e| e.to_string())?;
+                let subframes = self.collect_subframe_ax_trees().await;
                 let (controls, limited) = self.dom_controls(&document).await;
                 self.require_document(&document).await?;
                 let title = self.current_title.lock().await.clone();
-                let pruned = prune_with_options(
+                let pruned = prune_with_subframes(
                     &raw,
+                    &subframes,
                     document.url.clone(),
                     title,
                     *max_bytes,
@@ -847,18 +1518,53 @@ impl BrowserRunner {
                     .map_err(|e| e.to_string())?;
                 "已重新加载当前页面".into()
             }
-            BrowserAction::Screenshot { full_page } => {
+            BrowserAction::Screenshot {
+                full_page,
+                clip,
+                ref_id,
+            } => {
                 let document = if self.local_chrome_origin.is_some() {
                     Some(self.document().await?)
                 } else {
                     None
                 };
+                let effective_clip: Option<[f64; 4]> = if let Some(reference) = ref_id.as_deref() {
+                    let target = self.resolve_ref(reference, req).await?;
+                    drop(
+                        self.cdp
+                            .call(
+                                "DOM.scrollIntoViewIfNeeded",
+                                json!({ "backendNodeId": target.id }),
+                            )
+                            .await,
+                    );
+                    let bm = self
+                        .cdp
+                        .call("DOM.getBoxModel", json!({ "backendNodeId": target.id }))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let r = extract_quad_rect(&bm)
+                        .ok_or_else(|| format!("元素 {reference} 没有可见边界，无法局部截图"))?;
+                    Some([f64::from(r[0]), f64::from(r[1]), f64::from(r[2]), f64::from(r[3])])
+                } else {
+                    *clip
+                };
+                let mut params = json!({ "format": "png", "captureBeyondViewport": full_page });
+                if let Some([x, y, w, h]) = effective_clip {
+                    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                        return Err("screenshot clip 必须为正宽高的有限数值 [x, y, width, height]".into());
+                    }
+                    params["clip"] = json!({
+                        "x": x.max(0.0),
+                        "y": y.max(0.0),
+                        "width": w,
+                        "height": h,
+                        "scale": 1.0,
+                    });
+                }
                 let res = self
                     .cdp
-                    .call(
-                        "Page.captureScreenshot",
-                        json!({ "format": "png", "captureBeyondViewport": full_page }),
-                    )
+                    .call("Page.captureScreenshot", params)
                     .await
                     .map_err(|e| e.to_string())?;
                 if let Some(document) = document {
@@ -1008,16 +1714,72 @@ impl BrowserRunner {
             BrowserAction::Wait {
                 text,
                 selector,
+                selector_state,
+                url_pattern,
+                load_state,
                 duration_ms,
                 timeout_ms,
             } => {
                 self.wait_for_page(
                     text.as_deref(),
                     selector.as_deref(),
+                    *selector_state,
+                    url_pattern.as_deref(),
+                    *load_state,
                     *duration_ms,
                     *timeout_ms,
                 )
                 .await?
+            }
+            BrowserAction::ExpectNavigation {
+                url_pattern,
+                timeout_ms,
+            } => {
+                self.wait_for_navigation_expect(url_pattern.as_deref(), *timeout_ms)
+                    .await?
+            }
+            BrowserAction::WaitForDownload {
+                timeout_ms,
+                save_to,
+                workspace_root,
+            } => {
+                let already_done: Vec<String> = self
+                    .cdp
+                    .list_downloads()
+                    .into_iter()
+                    .filter(|d| matches!(d.state.as_str(), "completed" | "canceled"))
+                    .map(|d| d.guid)
+                    .collect();
+                let entry = self
+                    .cdp
+                    .wait_for_download(&already_done, *timeout_ms)
+                    .await?;
+                if entry.state == "canceled" {
+                    return Err(format!("下载已取消：{}", entry.suggested_filename));
+                }
+                let mut final_path = entry.saved_path.clone();
+                if let (Some(src), Some(target_rel)) = (entry.saved_path.as_deref(), save_to.as_deref()) {
+                    let root = workspace_root
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .or_else(|| std::env::current_dir().ok())
+                        .ok_or_else(|| "无法解析下载保存安全根目录".to_owned())?;
+                    let dest = validate_workspace_write_path(Path::new(target_rel), &root)?;
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("无法创建下载目标目录：{e}"))?;
+                    }
+                    std::fs::copy(src, &dest)
+                        .map_err(|e| format!("复制已下载文件到工作区失败：{e}"))?;
+                    final_path = Some(dest.to_string_lossy().into_owned());
+                }
+                serde_json::to_string(&json!({
+                    "guid": entry.guid,
+                    "suggestedFilename": entry.suggested_filename,
+                    "bytes": entry.received_bytes.max(entry.total_bytes),
+                    "savedPath": final_path,
+                }))
+                .unwrap_or_else(|_| format!("downloaded {}", entry.suggested_filename))
             }
             BrowserAction::Dialog {
                 accept,
@@ -1583,6 +2345,56 @@ fn extract_quad_center(box_model: &Value) -> Option<(f64, f64)> {
         quad[7].as_f64()?,
     ];
     Some((xs.iter().sum::<f64>() / 4.0, ys.iter().sum::<f64>() / 4.0))
+}
+
+/// Validates that a destination file path stays strictly within `workspace_root` (preventing `..`
+/// or symlink traversal outside the workspace when saving downloaded files/media/recordings).
+pub fn validate_workspace_write_path(
+    target: &Path,
+    workspace_root: &Path,
+) -> Result<PathBuf, String> {
+    let canonical_root = workspace_root
+        .canonicalize()
+        .map_err(|e| format!("无法解析工作区根目录：{e}"))?;
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        canonical_root.join(target)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        use std::path::Component;
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err("保存路径不允许越出工作区根目录".into());
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    if !normalized.starts_with(&canonical_root) {
+        return Err(format!(
+            "安全策略拒绝写入工作区外路径：{}",
+            target.display()
+        ));
+    }
+    // If an ancestor already exists, ensure it does not symlink outside workspace_root.
+    let mut check = normalized.parent();
+    while let Some(dir) = check {
+        if dir.exists() {
+            let real = dir
+                .canonicalize()
+                .map_err(|e| format!("无法校验目标目录：{e}"))?;
+            if !real.starts_with(&canonical_root) {
+                return Err("目标目录通过符号链接指向工作区之外，已拒绝写入".into());
+            }
+            break;
+        }
+        check = dir.parent();
+    }
+    Ok(normalized)
 }
 
 #[cfg(test)]

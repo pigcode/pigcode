@@ -47,6 +47,7 @@ pub use session_guard::{
     KillSwitchState,
 };
 pub use types::{
-    AxNode, ComputerAction, ExecutionTier, MouseButton, PermissionState, PermissionStatus,
-    ScrollDirection, TargetContext, WindowInfo,
+    AxNode, AxTreeDiff, ComputerAction, ExecutionTier, MouseButton, PasteFormat, PermissionState,
+    PermissionStatus, ReturnStateMode, ScrollDirection, TargetContext, TextSelectionType,
+    WindowInfo, compute_ax_diff, resolve_text_selection_range,
 };
