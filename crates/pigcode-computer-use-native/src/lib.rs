@@ -165,6 +165,71 @@ pub enum OsPermissionKind {
     InputMonitoring,
 }
 
+/// Identifies the concrete application that OS privacy settings (macOS TCC) will prompt/attribute
+/// permissions to — either the packaged `Pigcode.app` bundle itself or the enclosing terminal / IDE
+/// app when running via `cargo run` during development.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OsPermissionTarget {
+    /// Human-readable application name as shown in System Settings (e.g. `Pigcode`, `Ghostty`, `Cursor`).
+    pub display_name: String,
+    /// Path to the `.app` bundle (or executable fallback) that can be revealed in Finder / added via `+`.
+    pub app_path: std::path::PathBuf,
+    /// `true` when running as an unbundled dev binary so TCC attributes grants to the enclosing host app.
+    pub is_dev_host_app: bool,
+}
+
+/// Detects the exact application that macOS TCC / OS privacy settings expect the user to authorize.
+#[must_use]
+pub fn detect_os_permission_target() -> OsPermissionTarget {
+    #[cfg(target_os = "macos")]
+    {
+        macos::detect_permission_target_macos()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("pigcode"));
+        let display_name = exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Pigcode")
+            .to_owned();
+        OsPermissionTarget {
+            display_name,
+            app_path: exe,
+            is_dev_host_app: false,
+        }
+    }
+}
+
+/// Reveals the authorization target `.app` bundle / binary in Finder (macOS) or Explorer (Windows)
+/// so users can drag it directly into System Settings or select it via `+` without hunting paths.
+pub fn reveal_os_permission_target(target: &OsPermissionTarget) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&target.app_path)
+            .spawn()
+            .map_err(|e| format!("无法在访达中定位 {}：{e}", target.display_name))?;
+        Ok(format!(
+            "已在访达中高亮显示「{}」，可直接拖入系统设置列表或通过 + 添加",
+            target.display_name
+        ))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", target.app_path.display()))
+            .spawn()
+            .map_err(|e| format!("无法在资源管理器中定位 {}：{e}", target.display_name))?;
+        Ok(format!("已在资源管理器中定位「{}」", target.display_name))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(format!("当前应用路径：{}", target.app_path.display()))
+    }
+}
+
 /// Triggers the native OS permission prompt and/or opens the matching System Settings privacy pane.
 pub fn request_os_permission(kind: OsPermissionKind) -> Result<String, String> {
     #[cfg(target_os = "macos")]

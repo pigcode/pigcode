@@ -481,16 +481,48 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
         ),
     };
 
-    let perms_refresh_btn = quiet_text_btn(
-        "settings-cu-refresh-perms",
-        "重新检测",
-        t.text_secondary,
-        t,
-        |s| {
-            s.workbench.computer_use_pane.refresh_environment();
-            s.show_toast("已刷新系统权限状态");
-        },
+    let awaiting_kind = cu_pane.awaiting_permission;
+    let ax_granted = matches!(
+        ax_st,
+        PermissionState::Granted | PermissionState::NotApplicable
     );
+    let scr_granted = matches!(
+        scr_st,
+        PermissionState::Granted | PermissionState::NotApplicable
+    );
+
+    let perms_refresh_btn = if awaiting_kind.is_some() {
+        row()
+            .gap(12.0)
+            .center_y()
+            .child(status_dot_label(
+                Some(t.primary_bg),
+                "自动检测中…",
+                t.text_secondary,
+                t,
+            ))
+            .child(quiet_text_btn(
+                "settings-cu-refresh-perms",
+                "重新检测",
+                t.text_secondary,
+                t,
+                |s| {
+                    s.workbench.computer_use_pane.refresh_environment();
+                    s.show_toast("已刷新系统权限状态");
+                },
+            ))
+    } else {
+        quiet_text_btn(
+            "settings-cu-refresh-perms",
+            "重新检测",
+            t.text_secondary,
+            t,
+            |s| {
+                s.workbench.computer_use_pane.refresh_environment();
+                s.show_toast("已刷新系统权限状态");
+            },
+        )
+    };
 
     let perm_status_control = |btn_key: &'static str, st: PermissionState, kind: OsPermissionKind| {
         if matches!(
@@ -499,35 +531,33 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
         ) {
             status_dot_label(Some(t.success), "已授权", t.text_secondary, t)
         } else {
+            let is_waiting = awaiting_kind == Some(kind);
+            let (dot_color, status_text, btn_label) = if is_waiting {
+                (t.primary_bg, "等待开启…", "打开系统设置")
+            } else if matches!(st, PermissionState::Denied) {
+                (t.danger, permission_state_label(st), "去授权")
+            } else {
+                (t.text_muted, permission_state_label(st), "去授权")
+            };
             row()
                 .gap(10.0)
                 .center_y()
-                .child(status_dot_label(
-                    Some(if matches!(st, PermissionState::Denied) {
-                        t.danger
-                    } else {
-                        t.text_muted
-                    }),
-                    permission_state_label(st),
-                    t.text_muted,
-                    t,
-                ))
+                .child(status_dot_label(Some(dot_color), status_text, t.text_muted, t))
                 .child(pill_secondary_btn(
                     btn_key,
-                    "去授权",
+                    btn_label,
                     None,
                     false,
                     t,
                     move |s| {
                         let msg = s.workbench.computer_use_pane.request_permission(kind);
                         s.show_toast(msg);
-                        s.workbench.computer_use_pane.refresh_environment();
                     },
                 ))
         }
     };
 
-    let perms_group = col()
+    let mut perms_group = col()
         .key("settings-cu-perms-group")
         .w_full()
         .child(settings_group_header("系统权限", Some(perms_refresh_btn), t))
@@ -548,6 +578,120 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
             ),
             t,
         ));
+
+    // Only shown while at least one core permission is missing; disappears cleanly once granted.
+    if !ax_granted || !scr_granted {
+        let target = &cu_pane.permission_target;
+        let target_name = target.display_name.clone();
+        let target_path_str = target.app_path.display().to_string();
+        let copy_path_str = target_path_str.clone();
+        let copy_name = target_name.clone();
+        let mode_badge = if target.is_dev_host_app {
+            "开发模式宿主应用"
+        } else {
+            "应用程序"
+        };
+
+        let mut guide_col = col()
+            .key("settings-cu-perm-guide")
+            .w_full()
+            .py(12.0)
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(format!("授权对象：{target_name}"))
+                            .font(t.ty_ui_medium)
+                            .color(t.text_primary),
+                    )
+                    .child(quiet_badge(mode_badge, t.text_secondary, t)),
+            );
+
+        if target.is_dev_host_app {
+            guide_col = guide_col.child(
+                text(format!(
+                    "当前通过「{target_name}」以开发模式启动，macOS 会向该宿主应用而非裸二进制授权。"
+                ))
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .wrap(),
+            );
+        }
+
+        guide_col = guide_col
+            .child(
+                text(format!(
+                    "1. 点击上方「去授权」，系统会自动将「{target_name}」注册进隐私列表并打开系统设置；"
+                ))
+                .font(t.ty_caption)
+                .color(t.text_muted)
+                .wrap(),
+            )
+            .child(
+                text(format!(
+                    "2. 在列表中打开「{target_name}」开关；若列表未出现，点下方「在访达中显示」拖入列表或点左下角 + 选择；"
+                ))
+                .font(t.ty_caption)
+                .color(t.text_muted)
+                .wrap(),
+            )
+            .child(
+                text(format!(
+                    "3. 开启后页面会自动变绿生效（首次开启「屏幕录制」时，若系统提示重启，请重启「{target_name}」）。"
+                ))
+                .font(t.ty_caption)
+                .color(t.text_muted)
+                .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .pt(4.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(pill_secondary_btn(
+                        "settings-cu-reveal-target-app",
+                        format!("在访达中显示「{target_name}」"),
+                        Some(&icons::FOLDER_OPEN),
+                        false,
+                        t,
+                        |s| {
+                            let msg = s.workbench.computer_use_pane.reveal_permission_target();
+                            s.show_toast(msg);
+                        },
+                    ))
+                    .child(quiet_text_btn(
+                        "settings-cu-copy-target-path",
+                        "复制应用路径",
+                        t.text_primary,
+                        t,
+                        move |s| {
+                            match pigcode_computer_use_native::write_system_clipboard(
+                                &copy_path_str,
+                            ) {
+                                Ok(()) => s.show_toast(format!(
+                                    "已复制「{copy_name}」路径（在添加应用弹窗按 ⌘⇧G 可直接粘贴定位）"
+                                )),
+                                Err(err) => s.show_toast(format!("复制失败：{err}")),
+                            }
+                        },
+                    ))
+                    .child(
+                        text(target_path_str)
+                            .font(t.ty_small)
+                            .color(t.text_muted)
+                            .grow(1.0)
+                            .truncate(),
+                    ),
+            );
+
+        perms_group = perms_group
+            .child(hairline(t.hairline).w_full())
+            .child(guide_col);
+    }
 
     // ---- 可折叠高级设置（默认策略、硬件急停快捷键、应用黑白名单、输入监控） ----
     let adv_open = state.settings.cu_advanced_open;

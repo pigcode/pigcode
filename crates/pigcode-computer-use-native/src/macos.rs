@@ -136,12 +136,22 @@ const K_AX_ERROR_SUCCESS: i32 = 0;
 unsafe extern "C" {
     static kCFBooleanTrue: CFTypeRef;
     static kCFBooleanFalse: CFTypeRef;
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
     fn CFNumberGetTypeID() -> usize;
     fn CFEqual(left: CFTypeRef, right: CFTypeRef) -> u8;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
     fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
+    fn CFDictionaryCreate(
+        allocator: CFAllocatorRef,
+        keys: *const CFTypeRef,
+        values: *const CFTypeRef,
+        num_values: CFIndex,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFDictionaryRef;
     fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
     fn CFStringCreateWithBytes(
         alloc: CFAllocatorRef,
@@ -249,7 +259,9 @@ unsafe extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     fn AXUIElementCreateApplication(pid: c_int) -> AXUIElementRef;
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut c_int) -> i32;
@@ -2249,10 +2261,135 @@ fn walk_ax_tree(
 }
 
 /// Triggers macOS TCC prompt and opens the exact System Settings Privacy pane for `kind`.
+/// Checks macOS Accessibility trust and optionally prompts macOS to register the responsible app
+/// inside `Privacy & Security -> Accessibility` and display the native system trust alert.
+pub(crate) fn ax_check_trusted_with_prompt(prompt: bool) -> bool {
+    // SAFETY: Builds a 1-entry CoreFoundation dictionary `{ kAXTrustedCheckOptionPrompt: prompt }`,
+    // passes it to ApplicationServices `AXIsProcessTrustedWithOptions`, and releases it immediately.
+    unsafe {
+        let key: CFTypeRef = kAXTrustedCheckOptionPrompt.cast();
+        let val: CFTypeRef = if prompt {
+            kCFBooleanTrue
+        } else {
+            kCFBooleanFalse
+        };
+        let keys = [key];
+        let values = [val];
+        let dict = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            (&raw const kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
+            (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
+        );
+        if dict.is_null() {
+            return AXIsProcessTrusted();
+        }
+        let trusted = AXIsProcessTrustedWithOptions(dict);
+        CFRelease(dict);
+        trusted
+    }
+}
+
+/// Extracts the outermost `*.app` bundle path from an executable path (collapsing nested helper
+/// bundles such as `Cursor.app/Contents/Frameworks/Cursor Helper.app/...` back to `Cursor.app`).
+pub(crate) fn extract_outermost_app_bundle(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut acc = std::path::PathBuf::new();
+    let components: Vec<_> = path.components().collect();
+    for (idx, comp) in components.iter().enumerate() {
+        acc.push(comp.as_os_str());
+        let name = comp.as_os_str().to_string_lossy();
+        if name.to_ascii_lowercase().ends_with(".app") {
+            let followed_by_contents = components
+                .get(idx + 1)
+                .is_some_and(|next| next.as_os_str().eq_ignore_ascii_case("Contents"));
+            if followed_by_contents || idx + 1 == components.len() {
+                return Some(acc);
+            }
+        }
+    }
+    None
+}
+
+fn format_macos_bundle_display_name(bundle: &std::path::Path) -> String {
+    let stem = bundle
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Pigcode");
+    if stem.eq_ignore_ascii_case("Terminal") {
+        "终端 (Terminal)".to_owned()
+    } else {
+        stem.to_owned()
+    }
+}
+
+/// Resolves the macOS TCC Responsible Application: `Pigcode.app` when packaged, or the enclosing
+/// terminal / IDE `.app` bundle (e.g. Ghostty / Terminal / iTerm / Cursor) when run via `cargo run`.
+pub(crate) fn detect_permission_target_macos() -> crate::OsPermissionTarget {
+    let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("Pigcode"));
+    if let Some(bundle) = extract_outermost_app_bundle(&exe) {
+        return crate::OsPermissionTarget {
+            display_name: format_macos_bundle_display_name(&bundle),
+            app_path: bundle,
+            is_dev_host_app: false,
+        };
+    }
+
+    // Bare dev binary (`cargo run`): walk ancestor PIDs to locate the enclosing GUI `.app` bundle
+    // that macOS TCC actually attributes Screen Recording & Accessibility grants to.
+    let mut pid = std::process::id();
+    for _ in 0..16 {
+        let Ok(out) = std::process::Command::new("/bin/ps")
+            .args(["-o", "ppid=,comm=", "-p", &pid.to_string()])
+            .output()
+        else {
+            break;
+        };
+        if !out.status.success() {
+            break;
+        }
+        let line = String::from_utf8_lossy(&out.stdout);
+        let trimmed = line.trim();
+        let Some((ppid_str, comm)) = trimmed.split_once(char::is_whitespace) else {
+            break;
+        };
+        let comm = comm.trim();
+        if let Some(bundle) = extract_outermost_app_bundle(std::path::Path::new(comm)) {
+            return crate::OsPermissionTarget {
+                display_name: format_macos_bundle_display_name(&bundle),
+                app_path: bundle,
+                is_dev_host_app: true,
+            };
+        }
+        let Ok(next_pid) = ppid_str.trim().parse::<u32>() else {
+            break;
+        };
+        if next_pid <= 1 || next_pid == pid {
+            break;
+        }
+        pid = next_pid;
+    }
+
+    let fallback_name = exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Pigcode")
+        .to_owned();
+    crate::OsPermissionTarget {
+        display_name: fallback_name,
+        app_path: exe,
+        is_dev_host_app: true,
+    }
+}
+
 pub(crate) fn request_permission_macos(kind: OsPermissionKind) -> Result<String, String> {
-    let (pane_url, label) = match kind {
+    let target = detect_permission_target_macos();
+    let app_label = &target.display_name;
+    let (pane_url, label, extra_hint) = match kind {
         OsPermissionKind::ScreenCapture => {
-            // SAFETY: macOS CoreGraphics TCC request API (no pointers passed).
+            // SAFETY: macOS CoreGraphics TCC request API — registers the responsible app into
+            // Privacy & Security -> Screen & System Audio Recording and shows the native dialog.
             let granted = unsafe { CGRequestScreenCaptureAccess() };
             if granted {
                 return Ok("「屏幕录制」权限已授予".to_owned());
@@ -2260,16 +2397,19 @@ pub(crate) fn request_permission_macos(kind: OsPermissionKind) -> Result<String,
             (
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
                 "屏幕录制",
+                "（首次开启后若系统提示重启，请重启应用以生效）",
             )
         }
         OsPermissionKind::Accessibility => {
-            // SAFETY: checks current process Accessibility trust status.
-            if unsafe { AXIsProcessTrusted() } {
+            // Prompt = true registers the responsible app directly in macOS Accessibility list
+            // AND raises the native macOS trust alert so the user only needs to toggle the switch.
+            if ax_check_trusted_with_prompt(true) {
                 return Ok("「辅助功能」权限已授予".to_owned());
             }
             (
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
                 "辅助功能",
+                "（开启后本页将自动变绿，无需重启）",
             )
         }
         OsPermissionKind::InputMonitoring => {
@@ -2281,6 +2421,7 @@ pub(crate) fn request_permission_macos(kind: OsPermissionKind) -> Result<String,
             (
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
                 "输入监控",
+                "",
             )
         }
     };
@@ -2290,7 +2431,7 @@ pub(crate) fn request_permission_macos(kind: OsPermissionKind) -> Result<String,
         .spawn()
         .map_err(|e| format!("无法打开 macOS 系统设置（{label}）：{e}"))?;
     Ok(format!(
-        "已打开系统设置「隐私与安全性 → {label}」，勾选 Pigcode 后点击「检测环境」刷新"
+        "已打开「隐私与安全性 → {label}」，请开启「{app_label}」开关{extra_hint}"
     ))
 }
 
@@ -2465,5 +2606,47 @@ mod tests {
 
         let _windows = backend.list_windows().await.expect("list_windows");
         let _cursor = backend.cursor_position().await.expect("cursor_position");
+    }
+
+    #[test]
+    fn extract_outermost_app_bundle_collapses_nested_helpers_and_ignores_plain_binaries() {
+        assert_eq!(
+            extract_outermost_app_bundle(std::path::Path::new(
+                "/Applications/Pigcode.app/Contents/MacOS/pigcode-desktop"
+            )),
+            Some(std::path::PathBuf::from("/Applications/Pigcode.app"))
+        );
+        assert_eq!(
+            extract_outermost_app_bundle(std::path::Path::new(
+                "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper"
+            )),
+            Some(std::path::PathBuf::from("/Applications/Cursor.app"))
+        );
+        assert_eq!(
+            extract_outermost_app_bundle(std::path::Path::new(
+                "/Users/dev/pigcode/target/debug/pigcode-desktop"
+            )),
+            None
+        );
+        assert_eq!(
+            format_macos_bundle_display_name(std::path::Path::new(
+                "/System/Applications/Utilities/Terminal.app"
+            )),
+            "终端 (Terminal)"
+        );
+        assert_eq!(
+            format_macos_bundle_display_name(std::path::Path::new("/Applications/Ghostty.app")),
+            "Ghostty"
+        );
+    }
+
+    #[test]
+    fn ax_check_trusted_with_prompt_false_matches_read_only_api() {
+        let with_opts = ax_check_trusted_with_prompt(false);
+        // SAFETY: read-only Accessibility trust check.
+        let direct = unsafe { AXIsProcessTrusted() };
+        assert_eq!(with_opts, direct);
+        let target = detect_permission_target_macos();
+        assert!(!target.display_name.is_empty());
     }
 }

@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pigcode_computer_use::{
     AxNode, BackendError, CaptureScope, DisplayInfo, ExecutionTier, KillSwitch, KillSwitchReason,
@@ -22,7 +22,8 @@ use pigcode_computer_use::{
     imaging::redact_rectangles_rgba,
 };
 use pigcode_computer_use_native::{
-    ExcludedWindowRegistry, OsPermissionKind, default_native_backend, request_os_permission,
+    ExcludedWindowRegistry, OsPermissionKind, OsPermissionTarget, default_native_backend,
+    detect_os_permission_target, request_os_permission, reveal_os_permission_target,
 };
 use rune::Pixels;
 
@@ -38,6 +39,7 @@ enum CuWorkerUpdate {
         displays: Vec<DisplayInfo>,
         windows: Vec<WindowInfo>,
     },
+    PermissionsOnly(PermissionStatus),
     PreviewCaptured {
         frame: Result<PreviewFrame, String>,
         ax_nodes: Option<Result<Vec<AxNode>, BackendError>>,
@@ -55,6 +57,10 @@ pub struct ComputerUsePaneState {
     pub human_taken_over: bool,
     pub execution_tier: ExecutionTier,
     pub permissions: Option<PermissionStatus>,
+    pub permission_target: OsPermissionTarget,
+    pub awaiting_permission: Option<OsPermissionKind>,
+    pub newly_granted_toast: Option<String>,
+    last_perm_watch_poll: Option<Instant>,
     pub displays: Vec<DisplayInfo>,
     pub windows: Vec<WindowInfo>,
     pub selected_window_id: Option<String>,
@@ -90,6 +96,10 @@ impl Default for ComputerUsePaneState {
             human_taken_over: false,
             execution_tier,
             permissions: None,
+            permission_target: detect_os_permission_target(),
+            awaiting_permission: None,
+            newly_granted_toast: None,
+            last_perm_watch_poll: None,
             displays: Vec::new(),
             windows: Vec::new(),
             selected_window_id: None,
@@ -142,17 +152,93 @@ impl ComputerUsePaneState {
         self.set_exclude_cb = Some(set_exclude_cb);
     }
 
-    /// Triggers native OS permission prompt / opens System Settings privacy pane for `kind`.
+    /// Triggers native OS permission prompt / opens System Settings privacy pane for `kind`,
+    /// and enables automatic background watching so the UI flips green the moment the user toggles it.
     pub fn request_permission(&mut self, kind: OsPermissionKind) -> String {
         match request_os_permission(kind) {
             Ok(msg) => {
                 self.last_error = None;
+                if !msg.contains("已授予") {
+                    self.awaiting_permission = Some(kind);
+                    self.last_perm_watch_poll = None;
+                }
+                self.refresh_permissions_only();
                 msg
             }
             Err(err) => {
                 self.last_error = Some(err.clone());
                 err
             }
+        }
+    }
+
+    /// Reveals the concrete macOS TCC / OS authorization target app in Finder / Explorer.
+    pub fn reveal_permission_target(&mut self) -> String {
+        match reveal_os_permission_target(&self.permission_target) {
+            Ok(msg) => msg,
+            Err(err) => err,
+        }
+    }
+
+    /// Returns `true` when both core OS permissions (`Accessibility` and `ScreenCapture`) are ready.
+    #[must_use]
+    pub fn has_core_permissions(&self) -> bool {
+        self.permissions.as_ref().is_some_and(|p| {
+            matches!(
+                p.accessibility,
+                PermissionState::Granted | PermissionState::NotApplicable
+            ) && matches!(
+                p.screen_capture,
+                PermissionState::Granted | PermissionState::NotApplicable
+            )
+        })
+    }
+
+    /// Lightweight background refresh of OS permission flags only (no window enumeration).
+    pub fn refresh_permissions_only(&mut self) {
+        self.last_perm_watch_poll = Some(Instant::now());
+        let backend = Arc::clone(&self.backend);
+        let updates = Arc::clone(&self.updates);
+        let wake = self.wake_cb.clone();
+        drop(
+            std::thread::Builder::new()
+                .name("pigcode-cu-perm-poll".to_owned())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+                    rt.block_on(async move {
+                        if let Ok(perms) = backend.check_permissions().await {
+                            push_update(
+                                &updates,
+                                CuWorkerUpdate::PermissionsOnly(perms),
+                                wake.as_ref(),
+                            );
+                        }
+                    });
+                }),
+        );
+    }
+
+    /// Gently polls OS TCC status every ~1.2s while the Computer Control settings page is open
+    /// (or while awaiting a grant) and core permissions are not yet granted, stopping automatically
+    /// once both switches turn green.
+    pub fn poll_permissions_if_needed(&mut self, active_on_settings_page: bool) {
+        if self.has_core_permissions() {
+            self.awaiting_permission = None;
+            return;
+        }
+        if !active_on_settings_page && self.awaiting_permission.is_none() {
+            return;
+        }
+        let due = self
+            .last_perm_watch_poll
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200));
+        if due {
+            self.refresh_permissions_only();
         }
     }
 
@@ -436,21 +522,31 @@ impl ComputerUsePaneState {
         if drained.is_empty() {
             return false;
         }
+        let mut changed = false;
         for u in drained {
-            self.busy = false;
             match u {
                 CuWorkerUpdate::Environment {
                     permissions,
                     displays,
                     windows,
                 } => {
-                    self.execution_tier = permissions.recommended_tier;
-                    self.permissions = Some(permissions);
+                    self.busy = false;
+                    self.apply_permission_update(permissions);
                     self.displays = displays;
                     self.windows = windows;
                     self.last_error = None;
+                    changed = true;
+                }
+                CuWorkerUpdate::PermissionsOnly(permissions) => {
+                    let prev = self.permissions.clone();
+                    self.apply_permission_update(permissions);
+                    if self.permissions != prev {
+                        changed = true;
+                    }
                 }
                 CuWorkerUpdate::PreviewCaptured { frame, ax_nodes } => {
+                    self.busy = false;
+                    changed = true;
                     self.last_error = None;
                     match frame {
                         Ok(frame) => {
@@ -480,13 +576,64 @@ impl ComputerUsePaneState {
                     }
                 }
                 CuWorkerUpdate::Error(msg) => {
+                    self.busy = false;
                     self.live_stream_enabled = false;
                     self.live_stream_stop.store(true, Ordering::SeqCst);
                     self.last_error = Some(msg);
+                    changed = true;
                 }
             }
         }
-        true
+        changed
+    }
+
+    fn apply_permission_update(&mut self, permissions: PermissionStatus) {
+        let was_ax = self.permissions.as_ref().is_some_and(|p| {
+            matches!(
+                p.accessibility,
+                PermissionState::Granted | PermissionState::NotApplicable
+            )
+        });
+        let was_scr = self.permissions.as_ref().is_some_and(|p| {
+            matches!(
+                p.screen_capture,
+                PermissionState::Granted | PermissionState::NotApplicable
+            )
+        });
+        let now_ax = matches!(
+            permissions.accessibility,
+            PermissionState::Granted | PermissionState::NotApplicable
+        );
+        let now_scr = matches!(
+            permissions.screen_capture,
+            PermissionState::Granted | PermissionState::NotApplicable
+        );
+        let now_inp = matches!(
+            permissions.input_injection,
+            PermissionState::Granted | PermissionState::NotApplicable
+        );
+
+        if self.permissions.is_some() {
+            if !was_ax && now_ax {
+                self.newly_granted_toast = Some("「辅助功能」权限已授权生效".to_owned());
+            } else if !was_scr && now_scr {
+                self.newly_granted_toast = Some("「屏幕录制」权限已授权生效".to_owned());
+            }
+        }
+
+        if let Some(awaiting) = self.awaiting_permission {
+            let satisfied = match awaiting {
+                OsPermissionKind::Accessibility => now_ax,
+                OsPermissionKind::ScreenCapture => now_scr,
+                OsPermissionKind::InputMonitoring => now_inp,
+            };
+            if satisfied {
+                self.awaiting_permission = None;
+            }
+        }
+
+        self.execution_tier = permissions.recommended_tier;
+        self.permissions = Some(permissions);
     }
 
     #[must_use]

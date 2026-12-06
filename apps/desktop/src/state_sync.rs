@@ -166,8 +166,16 @@ impl DesktopState {
             changed = true;
         }
         if self.workbench.computer_use_pane.poll_updates() {
+            if let Some(msg) = self.workbench.computer_use_pane.newly_granted_toast.take() {
+                self.show_toast(msg);
+            }
             changed = true;
         }
+        let on_cu_settings = self.nav == PrimaryNav::Settings
+            && self.settings.section == SettingsSection::ComputerUse;
+        self.workbench
+            .computer_use_pane
+            .poll_permissions_if_needed(on_cu_settings);
         if self.poll_usage_dashboard() {
             changed = true;
         }

@@ -3497,7 +3497,15 @@ fn main() {
         .titlebar(Titlebar::new(40.0).traffic_lights(14.0, 14.0))
         .color_scheme(ColorScheme::Light)
         .on_focus(|s: &mut DesktopState, focused, _tx| {
+            let became_focused = focused && !s.window_focused;
             s.window_focused = focused;
+            if became_focused
+                && ((s.nav == state::PrimaryNav::Settings
+                    && s.settings.section == SettingsSection::ComputerUse)
+                    || s.workbench.computer_use_pane.awaiting_permission.is_some())
+            {
+                s.workbench.computer_use_pane.refresh_permissions_only();
+            }
         })
         .on_reopen(handle_app_reopen)
         .on_ime(DesktopState::on_ime);
@@ -16365,6 +16373,9 @@ new file mode 100644
         assert!(rt.find("settings-computer-use-page").is_some());
         assert!(rt.find("settings-cu-master-toggle").is_some());
         assert!(rt.find("settings-cu-exclude-self-toggle").is_some());
+        assert!(rt.find("settings-cu-perm-guide").is_some());
+        assert!(rt.find("settings-cu-reveal-target-app").is_some());
+        assert!(rt.find("settings-cu-copy-target-path").is_some());
         assert!(rt.find("settings-cu-default-access").is_none());
         rt.update(|s, _| s.settings.cu_advanced_open = true);
         rt.frame(0.0);
