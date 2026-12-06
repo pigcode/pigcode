@@ -3892,8 +3892,9 @@ pub enum AutomationPreviewKind {
 }
 
 /// Live preview metadata for an active (or recently completed) Browser Use / Computer Use task
-/// in a thread, backing the inline live-preview card and one-click jump to the real Workbench pane.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// in a thread, backing the floating draggable PiP preview window and one-click jump to the real
+/// interactive Workbench Browser / Computer Use pane.
+#[derive(Debug, Clone, PartialEq)]
 pub struct AutomationLivePreview {
     pub thread_id: String,
     pub run_id: Option<String>,
@@ -3904,6 +3905,11 @@ pub struct AutomationLivePreview {
     pub action_label: String,
     pub active: bool,
     pub dismissed: bool,
+    pub minimized: bool,
+    /// Explicit `[x, y]` inside `thread-conversation-col` after user drag (`None` = auto top-right).
+    pub pos: Option<[f32; 2]>,
+    /// Starting `[x, y]` captured on `Phase::Down` while dragging the floating preview header.
+    pub drag_origin: Option<[f32; 2]>,
 }
 
 pub struct DesktopState {
@@ -4085,10 +4091,11 @@ pub struct DesktopState {
     pub thread_details_popover_open: bool,
     /// Transient composer context-window details popover open state.
     pub composer_context_popover_open: bool,
-    /// Inline live Browser Use / Computer Use preview pinned above the composer for the active thread.
+    /// Floating draggable Browser Use / Computer Use live preview window for the active thread.
     pub active_automation_preview: Option<AutomationLivePreview>,
-    /// Tracks `(run_id, kind)` pairs that already auto-revealed the right-hand Workbench pane once
-    /// (ZCode `shouldReveal` parity: respects user closing Workbench mid-run).
+    /// Last measured `[width, height]` of `thread-conversation-col` used to clamp the floating PiP.
+    pub conversation_col_size: [f32; 2],
+    /// Tracks `(run_id, kind)` pairs already observed for automation preview lifecycle.
     pub auto_revealed_automation_runs: HashSet<String>,
     pub pending_restore_thread_id: Option<String>,
     pub restored_initial_thread: bool,
@@ -4577,6 +4584,7 @@ impl Default for DesktopState {
             thread_details_popover_open: false,
             composer_context_popover_open: false,
             active_automation_preview: None,
+            conversation_col_size: [760.0, 740.0],
             auto_revealed_automation_runs: HashSet::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
@@ -4827,6 +4835,7 @@ impl DesktopState {
             thread_details_popover_open: false,
             composer_context_popover_open: false,
             active_automation_preview: None,
+            conversation_col_size: [760.0, 740.0],
             auto_revealed_automation_runs: HashSet::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,

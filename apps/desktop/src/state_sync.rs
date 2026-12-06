@@ -6623,7 +6623,7 @@ impl DesktopState {
         }
     }
 
-    /// Returns the currently visible inline automation preview for the active thread (if any).
+    /// Returns the currently visible automation preview for the active thread (if any).
     #[must_use]
     pub fn active_thread_automation_preview(&self) -> Option<&crate::state::AutomationLivePreview> {
         let active_tid = match &self.home_view {
@@ -6635,10 +6635,105 @@ impl DesktopState {
             .filter(|p| !p.dismissed && p.thread_id == active_tid)
     }
 
-    /// Dismisses the inline automation live-preview card (still accessible from Workbench / PiP).
+    /// Returns the floating draggable PiP preview when it should be displayed over the active
+    /// conversation area — automatically yielding whenever the right-hand Workbench is already
+    /// displaying that exact live Browser tab or Computer Use pane (no redundant duplicate view).
+    #[must_use]
+    pub fn floating_automation_preview(&self) -> Option<&crate::state::AutomationLivePreview> {
+        use crate::state::AutomationPreviewKind;
+
+        let preview = self.active_thread_automation_preview()?;
+        let wb_showing_same = self.workbench.open
+            && self.workbench.active_tab().is_some_and(|tab| match preview.kind {
+                AutomationPreviewKind::Browser => {
+                    tab.kind == WorkbenchTabKind::Browser
+                        && self.workbench.browser_pane.tab_id == preview.tab_id
+                }
+                AutomationPreviewKind::ComputerUse => tab.kind == WorkbenchTabKind::ComputerUse,
+            });
+        if wb_showing_same {
+            None
+        } else {
+            Some(preview)
+        }
+    }
+
+    /// Computes the clamped `[x, y, width, height]` of the floating draggable PiP preview window
+    /// inside `thread-conversation-col` (defaulting to the top-right corner with 16px margin).
+    #[must_use]
+    pub fn floating_automation_preview_rect(
+        &self,
+        preview: &crate::state::AutomationLivePreview,
+    ) -> [f32; 4] {
+        let col_w = self.conversation_col_size[0].max(320.0);
+        let col_h = self.conversation_col_size[1].max(260.0);
+        let w = if preview.minimized { 244.0 } else { 276.0 };
+        let h = if preview.minimized { 34.0 } else { 242.0 };
+        let margin = 16.0_f32;
+        let max_x = (col_w - w - 12.0).max(12.0);
+        let max_y = (col_h - h - 12.0).max(12.0);
+        let (raw_x, raw_y) = match preview.pos {
+            Some([px, py]) => (px, py),
+            None => (col_w - w - margin, margin),
+        };
+        [raw_x.clamp(12.0, max_x), raw_y.clamp(12.0, max_y), w, h]
+    }
+
+    /// Updates the floating preview position during a drag gesture, clamping strictly inside
+    /// `thread-conversation-col`.
+    pub fn drag_automation_preview(&mut self, dx: f32, dy: f32, phase: rune::Phase) {
+        let Some(preview_snapshot) = self.active_automation_preview.clone() else {
+            return;
+        };
+        let rect = self.floating_automation_preview_rect(&preview_snapshot);
+        let col_w = self.conversation_col_size[0].max(320.0);
+        let col_h = self.conversation_col_size[1].max(260.0);
+        let max_x = (col_w - rect[2] - 12.0).max(12.0);
+        let max_y = (col_h - rect[3] - 12.0).max(12.0);
+
+        let Some(preview) = self.active_automation_preview.as_mut() else {
+            return;
+        };
+        match phase {
+            rune::Phase::Down => {
+                preview.drag_origin = Some([rect[0], rect[1]]);
+            }
+            rune::Phase::Move => {
+                let origin = preview.drag_origin.unwrap_or([rect[0], rect[1]]);
+                let nx = (origin[0] + dx).clamp(12.0, max_x);
+                let ny = (origin[1] + dy).clamp(12.0, max_y);
+                preview.pos = Some([nx, ny]);
+            }
+            rune::Phase::Up => {
+                if let Some(origin) = preview.drag_origin.take() {
+                    let nx = (origin[0] + dx).clamp(12.0, max_x);
+                    let ny = (origin[1] + dy).clamp(12.0, max_y);
+                    preview.pos = Some([nx, ny]);
+                }
+            }
+        }
+    }
+
+    /// Toggles minimized/expanded state of the floating draggable preview window.
+    pub fn toggle_automation_preview_minimized(&mut self) {
+        if let Some(preview) = self.active_automation_preview.as_mut() {
+            preview.minimized = !preview.minimized;
+        }
+    }
+
+    /// Snaps the floating draggable preview window back to its default top-right corner.
+    pub fn reset_automation_preview_position(&mut self) {
+        if let Some(preview) = self.active_automation_preview.as_mut() {
+            preview.pos = None;
+            preview.drag_origin = None;
+        }
+    }
+
+    /// Dismisses the floating automation live-preview window (still accessible from Workbench).
     pub fn dismiss_active_automation_preview(&mut self) {
         if let Some(preview) = self.active_automation_preview.as_mut() {
             preview.dismissed = true;
+            preview.drag_origin = None;
         }
     }
 
@@ -6720,6 +6815,11 @@ impl DesktopState {
                             })
                             .unwrap_or_else(|| tab_id.clone());
 
+                        let (prev_pos, prev_min) = self
+                            .active_automation_preview
+                            .as_ref()
+                            .filter(|p| p.thread_id == ev.thread_id.0)
+                            .map_or((None, false), |p| (p.pos, p.minimized));
                         self.active_automation_preview = Some(AutomationLivePreview {
                             thread_id: ev.thread_id.0.clone(),
                             run_id: run_id.clone(),
@@ -6730,20 +6830,15 @@ impl DesktopState {
                             action_label,
                             active: true,
                             dismissed: false,
+                            minimized: prev_min,
+                            pos: prev_pos,
+                            drag_origin: None,
                         });
-
-                        let reveal_key = format!(
+                        self.auto_revealed_automation_runs.insert(format!(
                             "{}:{}:browser",
                             ev.thread_id.0,
                             run_id.as_deref().unwrap_or("live")
-                        );
-                        if self.auto_revealed_automation_runs.insert(reveal_key) {
-                            self.open_workbench_browser_tab(
-                                &tab_id,
-                                Some(&ev.thread_id.0),
-                                url_hint.as_deref(),
-                            );
-                        }
+                        ));
                     }
                     AutomationPreviewKind::ComputerUse => {
                         let action_label = computer_tool_action_label(bare).to_owned();
@@ -6769,6 +6864,11 @@ impl DesktopState {
                                 self.workbench.computer_use_pane.last_capture_label.clone()
                             });
 
+                        let (prev_pos, prev_min) = self
+                            .active_automation_preview
+                            .as_ref()
+                            .filter(|p| p.thread_id == ev.thread_id.0)
+                            .map_or((None, false), |p| (p.pos, p.minimized));
                         self.active_automation_preview = Some(AutomationLivePreview {
                             thread_id: ev.thread_id.0.clone(),
                             run_id: run_id.clone(),
@@ -6779,16 +6879,15 @@ impl DesktopState {
                             action_label,
                             active: true,
                             dismissed: false,
+                            minimized: prev_min,
+                            pos: prev_pos,
+                            drag_origin: None,
                         });
-
-                        let reveal_key = format!(
+                        self.auto_revealed_automation_runs.insert(format!(
                             "{}:{}:computer",
                             ev.thread_id.0,
                             run_id.as_deref().unwrap_or("live")
-                        );
-                        if self.auto_revealed_automation_runs.insert(reveal_key) {
-                            self.open_workbench_computer_use();
-                        }
+                        ));
                     }
                 }
             }

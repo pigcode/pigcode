@@ -377,6 +377,7 @@ impl ComputerUsePaneState {
     pub fn trip_or_reset_kill_switch(&mut self) {
         if self.kill_switch.is_tripped() {
             self.kill_switch.reset();
+            self.human_taken_over = false;
         } else {
             self.kill_switch.trip(KillSwitchReason::UserHotkey);
             self.human_taken_over = true;

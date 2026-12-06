@@ -2598,6 +2598,9 @@ fn scene_automation_live_preview_light(s: &mut DesktopState) {
         action_label: "正在执行页面操作".to_owned(),
         active: true,
         dismissed: false,
+        minimized: false,
+        pos: None,
+        drag_origin: None,
     });
 }
 
@@ -16550,8 +16553,9 @@ new file mode 100644
         rt.frame(0.0);
         assert!(rt.find("automation-live-preview-card").is_none());
 
-        // 1. Agent calls `browser_open` on a specific tab -> inline preview mounts,
-        //    browser_pane attaches to that exact tab, and right-hand Workbench auto-reveals ONCE.
+        // 1. Agent calls `browser_open` on a specific tab -> floating draggable PiP mounts in
+        //    the top-right corner of the conversation panel synced to `agent_tab`, without
+        //    forcefully splitting the screen with the right-hand Workbench.
         let agent_tab = format!("workbench-browser-{active_tid}");
         let start_ev = ThreadEvent {
             seq: 101,
@@ -16573,14 +16577,35 @@ new file mode 100644
         rt.frame(0.0);
 
         assert!(rt.find("automation-live-preview-card").is_some());
+        assert!(rt.find("automation-live-preview-drag-handle").is_some());
         assert!(rt.find("automation-live-preview-thumb").is_some());
         assert!(rt.find("automation-preview-jump-btn").is_some());
-        assert!(rt.state.workbench.open, "first browser tool must auto-reveal Workbench");
+        assert!(!rt.state.workbench.open);
         assert_eq!(rt.state.workbench.browser_pane.tab_id, agent_tab);
 
-        // 2. If user manually closes Workbench mid-run, subsequent tools in the SAME run must NOT
-        //    force Workbench back open (ZCode `shouldReveal` parity), while keeping preview card live.
-        rt.update(|s, _| s.workbench.open = false);
+        // 2. Dragging the header moves the floating PiP smoothly and persists across subsequent tool steps.
+        let (hx, hy) = rt
+            .find("automation-live-preview-drag-handle")
+            .expect("drag handle");
+        rt.pointer_move(hx, hy);
+        rt.pointer_down(hx, hy);
+        rt.pointer_move(hx - 140.0, hy + 120.0);
+        rt.pointer_up(hx - 140.0, hy + 120.0);
+        rt.frame(0.0);
+        let dragged_pos = rt
+            .state
+            .active_automation_preview
+            .as_ref()
+            .and_then(|p| p.pos)
+            .expect("drag must persist explicit position");
+        let (hx2, hy2) = rt
+            .find("automation-live-preview-drag-handle")
+            .expect("dragged handle");
+        assert!(
+            hx2 < hx - 100.0 && hy2 > hy + 80.0,
+            "floating preview should move with drag: before=({hx},{hy}) after=({hx2},{hy2})"
+        );
+
         let snap_ev = ThreadEvent {
             seq: 102,
             thread_id: ThreadId(active_tid.clone()),
@@ -16596,13 +16621,23 @@ new file mode 100644
         };
         rt.update(|s, _| s.observe_automation_thread_event(&snap_ev));
         rt.frame(0.0);
-        assert!(
-            !rt.state.workbench.open,
-            "second tool in same run must respect user closing Workbench"
+        assert_eq!(
+            rt.state.active_automation_preview.as_ref().and_then(|p| p.pos),
+            Some(dragged_pos),
+            "subsequent tool calls must keep user's dragged preview position"
         );
-        assert!(rt.find("automation-live-preview-card").is_some());
 
-        // 3. Clicking `直达浏览器` jumps straight into the real interactive Workbench Browser tab.
+        // 3. Minimizing collapses viewport while keeping header; clicking again restores it.
+        rt.click("automation-preview-minimize-btn");
+        rt.frame(0.0);
+        assert!(rt.find("automation-live-preview-thumb").is_none());
+        rt.click("automation-preview-minimize-btn");
+        rt.frame(0.0);
+        assert!(rt.find("automation-live-preview-thumb").is_some());
+
+        // 4. Clicking `直达浏览器` jumps straight into the real interactive Workbench Browser tab,
+        //    and the floating PiP yields while Workbench shows that exact tab; closing Workbench
+        //    brings the floating PiP right back.
         rt.click("automation-preview-jump-btn");
         rt.frame(0.0);
         assert!(rt.state.workbench.open);
@@ -16610,8 +16645,16 @@ new file mode 100644
         assert!(rt.state.workbench.active_tab().is_some_and(|t| {
             t.kind == crate::state::WorkbenchTabKind::Browser
         }));
+        assert!(
+            rt.find("automation-live-preview-card").is_none(),
+            "floating PiP yields while right-hand Workbench already displays the same tab"
+        );
 
-        // 4. Dismissing hides the inline card cleanly.
+        rt.update(|s, _| s.workbench.open = false);
+        rt.frame(0.0);
+        assert!(rt.find("automation-live-preview-card").is_some());
+
+        // 5. Dismissing hides the floating preview cleanly.
         rt.click("automation-preview-dismiss-btn");
         rt.frame(0.0);
         assert!(rt.find("automation-live-preview-card").is_none());
