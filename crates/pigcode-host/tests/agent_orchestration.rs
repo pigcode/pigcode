@@ -3257,3 +3257,100 @@ async fn desktop_and_browser_endpoints_are_issued_by_the_scheduler_and_expire_wi
     }
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn invoking_builtin_browser_skill_mounts_browser_use_mcp_subroute_even_when_toggled_off() {
+    use pigcode_host::capabilities::{McpScanRoots, SkillScanRoots};
+    use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
+    use pigcode_protocol::methods::McpToggleParams;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = HostConfig::local_default();
+    cfg.profile_dir = dir.path().join("profile");
+    cfg.db_path = None;
+    let mut options = HostStartOptions::new(cfg);
+    options.lan_config_override = Some(None);
+    options.mcp_scan_roots_override = Some(McpScanRoots::default());
+    options.skill_scan_roots_override = Some(SkillScanRoots::default());
+
+    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
+    let adapter = MockAdapter::new(
+        "fixture-skill-bu",
+        Arc::new(move |_, _| Box::pin(async move { Ok(Default::default()) })),
+    )
+    .with_create_session(Arc::new(move |request| {
+        let ids: Vec<String> = request
+            .compiled_mcp
+            .iter()
+            .map(|server| server.id.clone())
+            .collect();
+        drop(tx.send(ids));
+        Box::pin(async move {
+            Ok(AdapterSessionHandle {
+                session_id: request.host_session_id,
+                native_session_id: None,
+                live_only: false,
+            })
+        })
+    }));
+    options.extra_adapters.push(Arc::new(adapter));
+    options.computer_use_backend_override =
+        Some(Arc::new(pigcode_computer_use::StubPlatformBackend));
+    let mut host = HostRuntime::start_with_options(options).await.unwrap();
+
+    // Explicitly toggle builtin:browser-use OFF first.
+    host.mcp_manager()
+        .unwrap()
+        .toggle(
+            McpToggleParams {
+                id: "builtin:browser-use".into(),
+                enabled: false,
+                project_id: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    let storage = host.storage().unwrap();
+    let project = storage
+        .create_project(NewProject {
+            id: None,
+            name: "SkillAutoMount".into(),
+            root_path: dir.path().display().to_string(),
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let thread = storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: project.id,
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "SkillAutoMount".into(),
+            default_agent_id: "fixture-skill-bu".into(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+
+    let scheduler = host.scheduler().unwrap();
+    let mut req = StartRunRequest::new(
+        thread.id.clone(),
+        "请使用 $pigcode-browser-use 打开 https://example.com",
+    );
+    req.enable_checkpoints = Some(false);
+    let started = scheduler.start_run(req).await.unwrap();
+    scheduler.wait_for_run(&started.run_id).await.unwrap();
+
+    let mounted = seen.recv().await.expect("adapter create_session called");
+    assert!(
+        mounted.iter().any(|id| id == "builtin:browser-use"),
+        "expected builtin:browser-use to auto-mount on $pigcode-browser-use prompt, got {mounted:?}"
+    );
+    host.shutdown().await;
+}

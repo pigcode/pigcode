@@ -255,7 +255,9 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
         .expect("computer_use subsystem")
         .clone();
 
-    // 1. Both toggleable built-ins appear in mcp.list (disabled by default); builtin:pigcode stays index 0.
+    // 1. Both toggleable built-ins appear in mcp.list (`builtin:browser-use` defaults enabled
+    //    because the CEF sidecar is lazy and zero-cost until invoked; `builtin:computer-use`
+    //    defaults disabled pending explicit OS permissions); `builtin:pigcode` stays index 0.
     let list = mcp.list(None, None, false).expect("mcp list");
     assert_eq!(list.servers[0].id, BUILTIN_MCP_ID);
     assert!(list.servers[0].enabled);
@@ -270,14 +272,25 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
         .iter()
         .find(|s| s.id == BUILTIN_COMPUTER_USE_MCP_ID)
         .expect("builtin:computer-use entry");
-    assert!(!bu_entry.enabled);
+    assert!(bu_entry.enabled);
     assert!(!cu_entry.enabled);
 
     // Deleting either built-in is rejected.
     assert!(mcp.delete(BUILTIN_COMPUTER_USE_MCP_ID).is_err());
     assert!(mcp.delete(BUILTIN_BROWSER_USE_MCP_ID).is_err());
 
-    // 2. Compiled list excludes both while disabled; toggling them on changes fingerprint and exposes both!
+    // 2. Toggling browser-use off excludes both; toggling them on changes fingerprint and exposes both!
+    let toggled_bu_off = mcp
+        .toggle(
+            McpToggleParams {
+                id: BUILTIN_BROWSER_USE_MCP_ID.to_owned(),
+                enabled: false,
+                project_id: None,
+            },
+            None,
+        )
+        .expect("toggle bu off");
+    assert!(!toggled_bu_off.enabled);
     let (compiled_off, fp_off) = mcp
         .compile_for_session(None, None, None)
         .expect("compile off");

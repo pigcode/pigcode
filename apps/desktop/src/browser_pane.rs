@@ -526,6 +526,22 @@ impl BrowserPaneState {
         });
     }
 
+    /// Gracefully shuts down the active CEF sidecar connection so on-disk browser data can be cleared cleanly.
+    pub fn disconnect_sidecar(&mut self) {
+        if self.cmd_tx.is_some() {
+            self.send(BrowserCommand::Shutdown);
+        }
+        self.cmd_tx = None;
+        self.connected = false;
+        self.is_loading = false;
+        self.recording = false;
+        self.control_state = TabControlState::Idle;
+        self.open_tabs.clear();
+        self.dialogs.clear();
+        self.popup_visible = false;
+        self.status_message = "内置浏览器已断开连接".to_owned();
+    }
+
     /// Opens a fresh webpage tab inside the built-in CEF browser and switches focus to it.
     pub fn open_new_webpage_tab(&mut self, initial_url: &str) {
         let prev = self.tab_id.clone();

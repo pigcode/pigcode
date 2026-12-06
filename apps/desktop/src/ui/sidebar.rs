@@ -1643,8 +1643,9 @@ fn build_settings_sidebar(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(sec_row(SettingsSection::Agents, &icons::BOT))
         .child(sec_row(SettingsSection::Mcp, &icons::PLUG))
         .child(sec_row(SettingsSection::Skills, &icons::SPARK))
+        .child(sec_row(SettingsSection::BrowserUse, &icons::GLOBE))
         .child(sec_row(SettingsSection::ComputerUse, &icons::LAPTOP))
-        .child(sec_row(SettingsSection::Daemon, &icons::GLOBE))
+        .child(sec_row(SettingsSection::Daemon, &icons::SHIELD))
 }
 
 fn flat_nav_row(

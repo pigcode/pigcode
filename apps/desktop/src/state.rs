@@ -372,6 +372,7 @@ pub enum SettingsSection {
     Agents,
     Mcp,
     Skills,
+    BrowserUse,
     ComputerUse,
     Daemon,
 }
@@ -387,7 +388,8 @@ impl SettingsSection {
             Self::Agents => "Agent",
             Self::Mcp => "MCP",
             Self::Skills => "Skills",
-            Self::ComputerUse => "桌面与浏览器",
+            Self::BrowserUse => "浏览器控制",
+            Self::ComputerUse => "电脑控制",
             Self::Daemon => "守护进程与中继",
         }
     }
@@ -2252,6 +2254,8 @@ pub struct SettingsState {
     pub browser_perm_kind: pigcode_browser_engine::SitePermissionKind,
     pub browser_bookmarks: Vec<ImportedBookmark>,
     pub browser_bookmarks_status: Option<String>,
+    pub browser_advanced_open: bool,
+    pub cu_advanced_open: bool,
 }
 
 impl SettingsState {
@@ -2531,7 +2535,7 @@ impl SettingsState {
                     headers: BTreeMap::new(),
                     secret_header_keys: Vec::new(),
                 },
-                enabled: false,
+                enabled: true,
                 agent_allowlist: Vec::new(),
                 shadowed_by: None,
                 last_probe: Some(McpProbeSummary {
@@ -3487,6 +3491,8 @@ impl SettingsState {
             browser_perm_kind: pigcode_browser_engine::SitePermissionKind::Camera,
             browser_bookmarks: Vec::new(),
             browser_bookmarks_status: None,
+            browser_advanced_open: false,
+            cu_advanced_open: false,
         }
     }
 }

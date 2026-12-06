@@ -695,7 +695,7 @@ impl ComputerUseSubsystem {
             id: BUILTIN_BROWSER_USE_MCP_ID.to_owned(),
             name: BUILTIN_BROWSER_USE_SERVER_NAME.to_owned(),
             endpoint: bu_endpoint.clone(),
-            default_enabled: false,
+            default_enabled: true,
             tools: browser_use_tool_descriptors()
                 .into_iter()
                 .map(|d| McpToolSummary {

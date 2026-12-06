@@ -3175,8 +3175,9 @@ impl DesktopState {
             "/chrome" => {
                 clear_composer(self);
                 if args.is_empty() {
-                    self.open_settings(SettingsSection::ComputerUse);
-                    self.show_toast("已打开桌面与浏览器设置（可查看本机 Chrome 144+ 接入状态）");
+                    self.settings.browser_advanced_open = true;
+                    self.open_settings(SettingsSection::BrowserUse);
+                    self.show_toast("已打开浏览器控制设置（可查看本机 Chrome 144+ 接入状态）");
                     return Some(None);
                 }
                 if !self.is_builtin_mcp_enabled("builtin:browser-use") {
@@ -3459,6 +3460,7 @@ impl DesktopState {
         tx: &mut Tx,
     ) {
         self.user_message_menu = None;
+        self.ensure_builtin_mcp_for_submission(&text, &skill_refs);
         let created_at_ms = chrono::Utc::now().timestamp_millis();
         if let HomeView::Thread(tid) = self.home_view.clone()
             && self.is_thread_running(&tid)
@@ -5970,6 +5972,10 @@ impl DesktopState {
             }
             SettingsSection::Mcp => self.refresh_settings_mcp(),
             SettingsSection::Skills => self.refresh_settings_skills(),
+            SettingsSection::BrowserUse => {
+                self.load_computer_use_settings_from_disk();
+                self.refresh_settings_mcp();
+            }
             SettingsSection::ComputerUse => {
                 self.load_computer_use_settings_from_disk();
                 self.refresh_settings_mcp();
@@ -6929,6 +6935,88 @@ impl DesktopState {
         self.settings.browser_bookmarks = imported;
         self.settings.browser_bookmarks_status = Some(summary.clone());
         self.show_toast(summary);
+    }
+
+    /// Auto-enables `builtin:browser-use` / `builtin:computer-use` when the user explicitly
+    /// invokes official `$pigcode-browser-use`, `$web-gui-tester`, or `$pigcode-computer-use`
+    /// skills (via skill chip or inline `$`/`¥` syntax) so SKILL.md and MCP tools never drift apart.
+    fn ensure_builtin_mcp_for_submission(&mut self, text: &str, skill_refs: &[SkillRef]) {
+        let lower = text.to_ascii_lowercase();
+        let needs_browser = skill_refs.iter().any(|r| {
+            r.id.ends_with(":pigcode-browser-use") || r.id.ends_with(":web-gui-tester")
+        }) || [
+            "$pigcode-browser-use",
+            "¥pigcode-browser-use",
+            "$web-gui-tester",
+            "¥web-gui-tester",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+        if needs_browser && !self.is_builtin_mcp_enabled("builtin:browser-use") {
+            self.toggle_mcp_server("builtin:browser-use", true);
+        }
+
+        let needs_computer = skill_refs
+            .iter()
+            .any(|r| r.id.ends_with(":pigcode-computer-use"))
+            || ["$pigcode-computer-use", "¥pigcode-computer-use"]
+                .iter()
+                .any(|needle| lower.contains(needle));
+        if needs_computer && !self.is_builtin_mcp_enabled("builtin:computer-use") {
+            self.toggle_mcp_server("builtin:computer-use", true);
+        }
+    }
+
+    /// Clears built-in CEF HTTP / Code / GPU / ServiceWorker caches while keeping Cookies and logins.
+    pub fn clear_builtin_browser_cache(&mut self) {
+        let cache_root = self.resolve_cu_profile_dir().join("browser-cache");
+        let subdirs = [
+            "Cache",
+            "Code Cache",
+            "GPUCache",
+            "GrShaderCache",
+            "GraphiteDawnCache",
+            "DawnGraphiteCache",
+            "DawnWebGPUCache",
+            "ShaderCache",
+            "Default/Cache",
+            "Default/Code Cache",
+            "Default/GPUCache",
+            "Default/Service Worker/CacheStorage",
+        ];
+        let mut removed = 0usize;
+        for rel in subdirs {
+            let p = cache_root.join(rel);
+            if p.exists() && std::fs::remove_dir_all(&p).is_ok() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.show_toast("已清除内置浏览器缓存（已保留登录态与 Cookie）");
+        } else {
+            self.show_toast("内置浏览器暂无可清除的缓存");
+        }
+    }
+
+    /// Gracefully disconnects the built-in CEF browser and wipes all cached profile data (Cookies,
+    /// site storage, history, caches, and silent downloads).
+    pub fn clear_all_builtin_browser_data(&mut self) {
+        self.workbench.browser_pane.disconnect_sidecar();
+        let profile_dir = self.resolve_cu_profile_dir();
+        let cache_root = profile_dir.join("browser-cache");
+        let downloads_root = profile_dir.join("run").join("browser-frames").join("downloads");
+        let mut cleared_any = false;
+        if cache_root.exists() && std::fs::remove_dir_all(&cache_root).is_ok() {
+            cleared_any = true;
+        }
+        if downloads_root.exists() && std::fs::remove_dir_all(&downloads_root).is_ok() {
+            cleared_any = true;
+        }
+        if cleared_any {
+            self.show_toast("已清除全部内置浏览器数据（Cookie、站点数据与缓存）");
+        } else {
+            self.show_toast("内置浏览器暂无本地数据可清除");
+        }
     }
 
     /// Group-aware toggle for deduplicated MCP rows: turning OFF disables every currently enabled

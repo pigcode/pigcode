@@ -289,6 +289,23 @@ impl McpManager {
         }
     }
 
+    /// Returns a compiled HTTP transport for a registered toggleable built-in MCP server by ID
+    /// (used when a turn explicitly invokes an official skill such as `$pigcode-browser-use` or
+    /// `$pigcode-computer-use` that depends on that built-in sub-route).
+    pub fn compile_toggleable_builtin(&self, id: &str) -> Option<CompiledMcpServer> {
+        self.snapshot_toggleable_builtins()
+            .into_iter()
+            .find(|b| b.id == id)
+            .map(|builtin| CompiledMcpServer {
+                id: builtin.id,
+                name: builtin.name,
+                transport: CompiledMcpTransport::Http {
+                    url: builtin.endpoint.url,
+                    headers: BTreeMap::new(),
+                },
+            })
+    }
+
     /// Lists all MCP servers visible for `project_id` / `project_root` (built-in bridge, managed
     /// entries, and read-only discovered external/project entries) with precedence shadowing applied.
     pub fn list(

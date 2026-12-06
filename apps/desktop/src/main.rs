@@ -16342,15 +16342,33 @@ new file mode 100644
         assert!(rt.find("mcp-toggle-builtin:browser-use").is_some());
         assert!(rt.find("mcp-toggle-builtin:pigcode").is_none());
 
-        // 2. Dedicated Settings -> 桌面与浏览器 page renders master switches, permissions, allowlist, CEF status.
+        // 2a. Dedicated Settings -> 浏览器控制 page renders minimal ZCode-style default rows,
+        //     with advanced options cleanly collapsed until toggled open.
+        rt.update(|s, _| s.open_settings(SettingsSection::BrowserUse));
+        rt.frame(0.0);
+        assert!(rt.find("settings-browser-use-page").is_some());
+        assert!(rt.find("settings-bu-master-toggle").is_some());
+        assert!(rt.find("settings-bu-default-browser").is_some());
+        assert!(rt.find("settings-bu-import-bookmarks-btn").is_some());
+        assert!(rt.find("settings-bu-clear-cache-btn").is_some());
+        assert!(rt.find("settings-bu-clear-all-data-btn").is_some());
+        assert!(rt.find("settings-bu-profile-mode").is_none());
+        rt.update(|s, _| s.settings.browser_advanced_open = true);
+        rt.frame(0.0);
+        assert!(rt.find("settings-bu-profile-mode").is_some());
+        assert!(rt.find("settings-bu-copy-chrome-inspect").is_some());
+
+        // 2b. Dedicated Settings -> 电脑控制 page renders minimal ZCode-style default rows,
+        //     with advanced options collapsed until toggled open.
         rt.update(|s, _| s.open_settings(SettingsSection::ComputerUse));
         rt.frame(0.0);
         assert!(rt.find("settings-computer-use-page").is_some());
         assert!(rt.find("settings-cu-master-toggle").is_some());
-        assert!(rt.find("settings-bu-master-toggle").is_some());
+        assert!(rt.find("settings-cu-exclude-self-toggle").is_some());
+        assert!(rt.find("settings-cu-default-access").is_none());
+        rt.update(|s, _| s.settings.cu_advanced_open = true);
+        rt.frame(0.0);
         assert!(rt.find("settings-cu-default-access").is_some());
-        assert!(rt.find("settings-bu-profile-mode").is_some());
-        assert!(rt.find("settings-bu-copy-chrome-inspect").is_some());
         assert!(rt.find("settings-cu-add-deny-app").is_some());
 
         // 3. Toggling builtin:computer-use ON exposes `$computer` in Composer capability candidates.
@@ -16418,6 +16436,9 @@ new file mode 100644
         });
         let pal = crate::ui::command_palette::filtered_entries(&rt.state);
         assert!(pal.iter().any(|e| e.title.contains("桌面接管")));
-        assert!(pal.iter().any(|e| e.title.contains("桌面接管与浏览器设置")));
+        assert!(pal.iter().any(|e| e.title.contains("电脑控制设置")));
+        rt.update(|s, _| s.palette.query.replace_text("browser"));
+        let pal_bu = crate::ui::command_palette::filtered_entries(&rt.state);
+        assert!(pal_bu.iter().any(|e| e.title.contains("浏览器控制设置")));
     }
 }

@@ -26,6 +26,7 @@ pub enum PaletteAction {
     CompactThread,
     OpenUsage,
     OpenSettings,
+    OpenBrowserUseSettings,
     OpenComputerUseSettings,
     OpenMcp,
     OpenSkills,
@@ -200,8 +201,15 @@ pub fn filtered_entries(state: &DesktopState) -> Vec<PaletteEntry> {
                 PaletteAction::OpenMcp,
             ),
             (
-                "管理桌面接管与浏览器设置（Computer Use & Browser）",
-                "配置 Computer Use 开关、系统权限、应用白名单、急停键与 CEF 浏览器隔离策略",
+                "浏览器控制设置（Browser Use）",
+                "开关浏览器控制、默认浏览器、书签导入与缓存清理",
+                "",
+                &icons::GLOBE,
+                PaletteAction::OpenBrowserUseSettings,
+            ),
+            (
+                "电脑控制设置（Computer Use）",
+                "开关电脑控制、查看辅助功能与屏幕录制权限",
                 "",
                 &icons::LAPTOP,
                 PaletteAction::OpenComputerUseSettings,
@@ -273,6 +281,9 @@ pub fn execute_action(state: &mut DesktopState, action: PaletteAction, tx: &mut 
         }
         PaletteAction::OpenUsage => state.open_usage_page(),
         PaletteAction::OpenSettings => state.open_settings(SettingsSection::Agents),
+        PaletteAction::OpenBrowserUseSettings => {
+            state.open_settings(SettingsSection::BrowserUse);
+        }
         PaletteAction::OpenComputerUseSettings => {
             state.open_settings(SettingsSection::ComputerUse);
         }

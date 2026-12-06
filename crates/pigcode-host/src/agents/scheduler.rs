@@ -2498,6 +2498,47 @@ impl RunScheduler {
             (Vec::new(), String::new())
         };
 
+        // If this turn explicitly invokes an official Computer Use or Browser Use skill (either
+        // via attached `resolved_skills` or literal `$skill` / `¥skill` tokens in the prompt),
+        // guarantee the matching built-in MCP sub-route is mounted on this run so the Agent
+        // never receives SKILL.md instructions without its backing `browser_*` / `computer_*` tools.
+        if let Some(mgr) = self.mcp_manager() {
+            let prompt_lower = job.prompt.to_ascii_lowercase();
+            let wants_browser = job.resolved_skills.iter().any(|s| {
+                matches!(
+                    s.name.as_str(),
+                    "pigcode-browser-use" | "web-gui-tester"
+                ) || s.id.ends_with(":pigcode-browser-use")
+                    || s.id.ends_with(":web-gui-tester")
+            }) || [
+                "$pigcode-browser-use",
+                "¥pigcode-browser-use",
+                "$web-gui-tester",
+                "¥web-gui-tester",
+            ]
+            .iter()
+            .any(|needle| prompt_lower.contains(needle));
+            let wants_computer = job.resolved_skills.iter().any(|s| {
+                s.name == "pigcode-computer-use" || s.id.ends_with(":pigcode-computer-use")
+            }) || ["$pigcode-computer-use", "¥pigcode-computer-use"]
+                .iter()
+                .any(|needle| prompt_lower.contains(needle));
+
+            for (needed, builtin_id) in [
+                (wants_browser, crate::computer_use::BUILTIN_BROWSER_USE_MCP_ID),
+                (wants_computer, crate::computer_use::BUILTIN_COMPUTER_USE_MCP_ID),
+            ] {
+                if needed
+                    && !compiled_mcp.iter().any(|s| s.id == builtin_id)
+                    && let Some(compiled) = mgr.compile_toggleable_builtin(builtin_id)
+                {
+                    compiled_mcp.push(compiled);
+                    mcp_fingerprint.push_str("|skill-");
+                    mcp_fingerprint.push_str(builtin_id);
+                }
+            }
+        }
+
         // Each enabled UI surface gets a separate credential for this adapter turn.
         // Keep its lease alive through adapter retries, and force reused sessions to
         // reconnect on the next turn without putting the credential in a fingerprint.

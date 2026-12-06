@@ -67,6 +67,9 @@ pub fn build_settings_main(state: &DesktopState, t: &PigcodeTheme, layer: &mut V
         SettingsSection::Agents => unreachable!(),
         SettingsSection::Mcp => super::settings_mcp::build_mcp_section(state, t, layer),
         SettingsSection::Skills => super::settings_skills::build_skills_section(state, t, layer),
+        SettingsSection::BrowserUse => {
+            super::settings_computer_use::build_browser_use_section(state, t)
+        }
         SettingsSection::ComputerUse => {
             super::settings_computer_use::build_computer_use_section(state, t)
         }
