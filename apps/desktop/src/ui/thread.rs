@@ -1473,6 +1473,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
                 .child(right_cluster)
         };
 
+        let live_automation_preview = build_automation_live_preview_card(state, t);
         let sticky_plan_bar = build_sticky_plan_progress_bar(state, t);
         let plan_execute_bar = build_plan_execute_bar(state, t);
         let follow_up_queue = build_composer_follow_up_queue_strip(state, t);
@@ -1481,6 +1482,7 @@ fn build_active_thread_view(state: &DesktopState, t: &PigcodeTheme, layer: &mut 
             .w_full()
             .min_w(0.0)
             .gap(8.0)
+            .children(live_automation_preview)
             .children(pending_card)
             .children(sticky_plan_bar)
             .children(plan_execute_bar)
@@ -2865,6 +2867,358 @@ fn build_plan_execute_bar(state: &DesktopState, t: &PigcodeTheme) -> Option<El> 
             ),
         );
     Some(bar)
+}
+
+fn build_automation_live_preview_card(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
+    use crate::state::{AutomationPreviewKind, WorkbenchTabKind};
+    use pigcode_browser_engine::TabControlState;
+
+    let preview = state.active_thread_automation_preview()?;
+    let cursor = t.interactive_cursor();
+    let kind = preview.kind;
+    let tab_id = preview.tab_id.clone();
+    let thread_id = preview.thread_id.clone();
+    let subtitle_for_jump = preview.subtitle.clone();
+    let bp = &state.workbench.browser_pane;
+    let cu = &state.workbench.computer_use_pane;
+
+    let is_browser = kind == AutomationPreviewKind::Browser;
+    let wb_showing_target = state.workbench.open
+        && state.workbench.active_tab().is_some_and(|tab| {
+            if is_browser {
+                tab.kind == WorkbenchTabKind::Browser && bp.tab_id == preview.tab_id
+            } else {
+                tab.kind == WorkbenchTabKind::ComputerUse
+            }
+        });
+
+    let has_live_pixels = if is_browser {
+        bp.tab_id == preview.tab_id && bp.frame_count > 0
+    } else {
+        cu.frame_count > 0
+    };
+
+    let status_dot_color = if !is_browser && cu.kill_switch.is_tripped() {
+        t.danger
+    } else if is_browser
+        && matches!(bp.control_state, TabControlState::AwaitingHumanTakeover { .. })
+    {
+        t.warning
+    } else if preview.active {
+        t.success
+    } else {
+        t.text_muted
+    };
+
+    let thumb_visual = if has_live_pixels {
+        let px_handle = if is_browser { &bp.pixels } else { &cu.pixels };
+        el().key("automation-preview-live-pixels")
+            .w_full()
+            .h_full()
+            .pixels_fit(px_handle, SurfaceFit::Fill)
+    } else {
+        col()
+            .w_full()
+            .h_full()
+            .center()
+            .gap(4.0)
+            .fill(t.field_bg)
+            .child(
+                icon(
+                    if is_browser {
+                        &icons::GLOBE
+                    } else {
+                        &icons::LAPTOP
+                    },
+                    18.0,
+                )
+                .color(t.text_muted),
+            )
+            .child(
+                text(if preview.active {
+                    "连接实时画面…"
+                } else {
+                    "点击打开视图"
+                })
+                .font(t.ty_small)
+                .color(t.text_muted),
+            )
+    };
+
+    let badge_text = if preview.active { "LIVE" } else { "已就绪" };
+    let thumb_badge = row()
+        .absolute(6.0, 6.0)
+        .h(18.0)
+        .px(6.0)
+        .gap(4.0)
+        .center_y()
+        .radius(9.0)
+        .fill(t.elevated_bg.alpha(if t.dark { 0.86 } else { 0.92 }))
+        .border(0.5, t.hairline)
+        .child(el().size(5.5, 5.5).radius(3.0).fill(status_dot_color))
+        .child(text(badge_text).font(t.ty_small).color(t.text_primary));
+
+    let tab_id_thumb = tab_id.clone();
+    let tid_thumb = thread_id.clone();
+    let url_thumb = subtitle_for_jump.clone();
+    let thumb = el()
+        .key("automation-live-preview-thumb")
+        .role("button")
+        .label(if is_browser {
+            "点击直达真实内置浏览器画面"
+        } else {
+            "点击直达电脑控制实时画面"
+        })
+        .w(152.0)
+        .h(92.0)
+        .radius(8.0)
+        .clip_soft(8.0)
+        .border(1.0, t.hairline)
+        .cursor(cursor)
+        .transition(Transition::none())
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(move |s: &mut DesktopState| {
+            if is_browser {
+                let url_hint = url_thumb.starts_with("http").then_some(url_thumb.as_str());
+                s.open_workbench_browser_tab(&tab_id_thumb, Some(&tid_thumb), url_hint);
+            } else {
+                s.open_workbench_computer_use();
+            }
+        })
+        .child(thumb_visual)
+        .child(thumb_badge);
+
+    let mode_label = if is_browser {
+        "内置浏览器 · 实时预览"
+    } else {
+        "电脑控制 · 实时预览"
+    };
+
+    let tab_id_meta = tab_id.clone();
+    let tid_meta = thread_id.clone();
+    let url_meta = subtitle_for_jump.clone();
+    let meta = col()
+        .key("automation-live-preview-meta")
+        .role("button")
+        .label("打开实时操作面板")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .cursor(cursor)
+        .on_press(move |s: &mut DesktopState| {
+            if is_browser {
+                let url_hint = url_meta.starts_with("http").then_some(url_meta.as_str());
+                s.open_workbench_browser_tab(&tab_id_meta, Some(&tid_meta), url_hint);
+            } else {
+                s.open_workbench_computer_use();
+            }
+        })
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(status_dot_color))
+                .child(text(mode_label).font(t.ty_small).color(t.text_muted))
+                .child(
+                    el().px(6.0)
+                        .py(1.5)
+                        .radius(4.0)
+                        .fill(t.field_bg)
+                        .child(
+                            text(preview.action_label.clone())
+                                .font(t.ty_small)
+                                .color(t.text_secondary)
+                                .truncate(),
+                        ),
+                ),
+        )
+        .child(
+            text(preview.title.clone())
+                .font(t.ty_ui_medium)
+                .color(t.text_primary)
+                .truncate(),
+        )
+        .child(
+            text(preview.subtitle.clone())
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .truncate(),
+        );
+
+    let mut actions = row().gap(6.0).center_y();
+    if is_browser {
+        match bp.control_state {
+            TabControlState::AgentControlled { .. } => {
+                let tab_id_take = tab_id.clone();
+                let tid_take = thread_id.clone();
+                let url_take = subtitle_for_jump.clone();
+                actions = actions.child(
+                    el().key("automation-preview-takeover-btn")
+                        .role("button")
+                        .label("人工接管浏览器")
+                        .h(28.0)
+                        .px(10.0)
+                        .radius(14.0)
+                        .center()
+                        .cursor(cursor)
+                        .fill(t.content_bg)
+                        .border(0.5, t.control_border)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .transition(Transition::none())
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .press_motion(Anim::INSTANT, Anim::INSTANT)
+                        .on_press(move |s: &mut DesktopState| {
+                            let url_hint =
+                                url_take.starts_with("http").then_some(url_take.as_str());
+                            s.open_workbench_browser_tab(&tab_id_take, Some(&tid_take), url_hint);
+                            s.workbench.browser_pane.take_over();
+                        })
+                        .child(text("人工接管").font(t.ty_small).color(t.warning)),
+                );
+            }
+            TabControlState::AwaitingHumanTakeover { .. }
+            | TabControlState::HumanTakenOver { .. } => {
+                actions = actions.child(
+                    el().key("automation-preview-return-btn")
+                        .role("button")
+                        .label("交还浏览器给 Agent")
+                        .h(28.0)
+                        .px(10.0)
+                        .radius(14.0)
+                        .center()
+                        .cursor(cursor)
+                        .fill(t.content_bg)
+                        .border(0.5, t.control_border)
+                        .hover(t.hover)
+                        .press(t.selected)
+                        .transition(Transition::none())
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .press_motion(Anim::INSTANT, Anim::INSTANT)
+                        .on_press(|s: &mut DesktopState| {
+                            s.workbench.browser_pane.return_control();
+                        })
+                        .child(text("交还 Agent").font(t.ty_small).color(t.primary_bg)),
+                );
+            }
+            TabControlState::Idle => {}
+        }
+    } else if preview.active || cu.kill_switch.is_tripped() {
+        let tripped = cu.kill_switch.is_tripped();
+        actions = actions.child(
+            el().key("automation-preview-cu-kill-btn")
+                .role("button")
+                .label(if tripped { "恢复桌面操控" } else { "紧急停止桌面操控" })
+                .h(28.0)
+                .px(10.0)
+                .radius(14.0)
+                .center()
+                .cursor(cursor)
+                .fill(t.content_bg)
+                .border(0.5, t.control_border)
+                .hover(t.hover)
+                .press(t.selected)
+                .transition(Transition::none())
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .press_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(|s: &mut DesktopState| {
+                    s.workbench.computer_use_pane.trip_or_reset_kill_switch();
+                })
+                .child(
+                    text(if tripped { "恢复操控" } else { "紧急停止" })
+                        .font(t.ty_small)
+                        .color(if tripped { t.primary_bg } else { t.danger }),
+                ),
+        );
+    }
+
+    let jump_label = if is_browser {
+        if wb_showing_target {
+            "聚焦浏览器"
+        } else {
+            "直达浏览器"
+        }
+    } else if wb_showing_target {
+        "聚焦桌面"
+    } else {
+        "直达桌面画面"
+    };
+    let mut jump_btn = row()
+        .key("automation-preview-jump-btn")
+        .role("button")
+        .label(jump_label)
+        .h(28.0)
+        .px(12.0)
+        .gap(5.0)
+        .center_y()
+        .radius(14.0)
+        .cursor(cursor)
+        .transition(Transition::none())
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(move |s: &mut DesktopState| {
+            if is_browser {
+                let url_hint = subtitle_for_jump
+                    .starts_with("http")
+                    .then_some(subtitle_for_jump.as_str());
+                s.open_workbench_browser_tab(&tab_id, Some(&thread_id), url_hint);
+            } else {
+                s.open_workbench_computer_use();
+            }
+        });
+    if wb_showing_target {
+        jump_btn = jump_btn
+            .fill(t.content_bg)
+            .border(0.5, t.control_border)
+            .hover(t.hover)
+            .press(t.selected)
+            .child(icon(&icons::EXTERNAL_LINK, 12.0).color(t.text_secondary))
+            .child(text(jump_label).font(t.ty_small).color(t.text_primary));
+    } else {
+        jump_btn = jump_btn
+            .fill(t.primary_bg)
+            .child(icon(&icons::EXTERNAL_LINK, 12.0).color(t.primary_fg))
+            .child(text(jump_label).font(t.ty_small).color(t.primary_fg));
+    }
+
+    let dismiss_btn = el()
+        .key("automation-preview-dismiss-btn")
+        .role("button")
+        .label("收起实时预览")
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .cursor(cursor)
+        .hover(t.hover)
+        .press(t.selected)
+        .transition(Transition::none())
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(|s: &mut DesktopState| s.dismiss_active_automation_preview())
+        .child(icon(&icons::CLOSE, 12.0).color(t.text_muted));
+
+    actions = actions.child(jump_btn).child(dismiss_btn);
+
+    Some(
+        row()
+            .key("automation-live-preview-card")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(9.0)
+            .gap(12.0)
+            .center_y()
+            .radius(12.0)
+            .fill(t.elevated_bg)
+            .border(1.0, t.hairline)
+            .child(thumb)
+            .child(meta)
+            .child(actions),
+    )
 }
 
 fn build_composer_follow_up_queue_strip(state: &DesktopState, t: &PigcodeTheme) -> Option<El> {
@@ -4490,22 +4844,6 @@ fn build_context_ring_icon(
     canvas(shape).size(size, size).a11y_hidden()
 }
 
-fn build_context_usage_bar(
-    used_pct: f32,
-    bar_color: Color,
-    track_color: Color,
-    height: f32,
-) -> El {
-    crate::ui::usage::build_remaining_quota_bar(
-        used_pct,
-        None,
-        bar_color,
-        track_color,
-        Color::TRANSPARENT,
-        height,
-    )
-}
-
 fn build_composer_context_indicator(
     state: &DesktopState,
     t: &PigcodeTheme,
@@ -4594,6 +4932,85 @@ fn build_composer_context_indicator(
     Some(chip)
 }
 
+fn build_segmented_context_bar(
+    usage: &ThreadContextUsage,
+    context_window: u64,
+    colors: [Color; 4],
+    height: f32,
+) -> El {
+    let [cache_read_color, cache_write_color, fresh_color, track_color] = colors;
+    let win = context_window.max(1) as f32;
+    let total_frac = (usage.context_used_tokens as f32 / win).clamp(0.0, 1.0);
+    let breakdown_sum = usage
+        .last_cache_read_tokens
+        .saturating_add(usage.last_cache_creation_tokens)
+        .saturating_add(usage.last_input_tokens);
+    let (cr_share, cw_share, fi_share) = if breakdown_sum > 0 {
+        let denom = breakdown_sum as f32;
+        (
+            usage.last_cache_read_tokens as f32 / denom,
+            usage.last_cache_creation_tokens as f32 / denom,
+            usage.last_input_tokens as f32 / denom,
+        )
+    } else {
+        (0.0, 0.0, 1.0)
+    };
+    rune::canvas_with(move |size, _scale| {
+        let w = size[0].max(1.0);
+        let h = size[1].max(1.0);
+        let r = h * 0.5;
+        let mut shape = Shape::new().rounded_rect([0.0, 0.0, w, h], r, track_color);
+        let fill_w = (w * total_frac).clamp(0.0, w);
+        if fill_w <= 0.5 {
+            return shape;
+        }
+        let eff_w = fill_w.max(h.min(w));
+        let mut segs: Vec<(f32, Color)> = Vec::with_capacity(3);
+        if cr_share > 0.0001 {
+            segs.push((cr_share, cache_read_color));
+        }
+        if cw_share > 0.0001 {
+            segs.push((cw_share, cache_write_color));
+        }
+        if fi_share > 0.0001 || segs.is_empty() {
+            segs.push((fi_share.max(0.01), fresh_color));
+        }
+        let mut x = 0.0_f32;
+        let seg_count = segs.len();
+        for (idx, (share, color)) in segs.into_iter().enumerate() {
+            let remaining = (eff_w - x).max(0.0);
+            if remaining <= 0.25 {
+                break;
+            }
+            let seg_w = if idx + 1 == seg_count {
+                remaining
+            } else {
+                (eff_w * share).max(2.0).min(remaining)
+            };
+            if idx == 0 && seg_count == 1 {
+                shape = shape.rounded_rect([0.0, 0.0, seg_w, h], r, color);
+            } else if idx == 0 {
+                shape = shape.rounded_rect([0.0, 0.0, (seg_w + r).min(eff_w), h], r, color);
+                if seg_w < eff_w {
+                    shape = shape.rect([seg_w.max(r), 0.0, r.min((eff_w - seg_w).max(0.0)), h], track_color);
+                }
+            } else if idx + 1 == seg_count {
+                shape = shape.rounded_rect([x, 0.0, seg_w, h], r, color);
+                if x > 0.0 {
+                    shape = shape.rect([x, 0.0, r.min(seg_w), h], color);
+                }
+            } else {
+                shape = shape.rect([x, 0.0, seg_w, h], color);
+            }
+            x += seg_w;
+        }
+        shape
+    })
+    .w_full()
+    .h(height)
+    .a11y_hidden()
+}
+
 fn mount_composer_context_popover(
     usage: &ThreadContextUsage,
     used_pct: Option<f64>,
@@ -4607,26 +5024,50 @@ fn mount_composer_context_popover(
         Some(p) if p >= 70.0 => t.warning,
         _ => t.text_primary,
     };
-    let bar_color = match used_pct {
+    let fresh_bar_color = match used_pct {
         Some(p) if p >= 85.0 => t.danger,
         Some(p) if p >= 70.0 => t.warning,
-        _ => t.text_primary.alpha(if t.dark { 0.85 } else { 0.78 }),
+        _ => t.code_syntax.info,
     };
+    let cache_read_color = t.success.alpha(if t.dark { 0.88 } else { 0.82 });
+    let cache_write_color = t.warning.alpha(if t.dark { 0.85 } else { 0.82 });
     let track_color = t.text_muted.alpha(if t.dark { 0.22 } else { 0.16 });
 
+    let pct_str = used_pct.map(|p| {
+        if p > 0.0 && p < 1.0 {
+            "<1%".to_owned()
+        } else if p < 10.0 {
+            format!("{p:.1}%")
+        } else {
+            format!("{:.0}%", p.round())
+        }
+    });
+
+    // Header row: 「上下文」 + 「已用 X%」 + 「1M 上限」 cap pill (OpenBot-aligned).
     let mut header = row()
         .w_full()
         .min_w(0.0)
         .center_y()
-        .gap(8.0)
+        .gap(6.0)
         .child(
             text("当前上下文")
                 .font(t.ty_ui_medium)
-                .color(t.text_primary)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
+                .color(t.text_primary),
         );
+    if let Some(ref pct) = pct_str {
+        header = header.child(
+            el().px(5.5)
+                .py(1.5)
+                .radius(4.0)
+                .fill(status_color.alpha(if t.dark { 0.16 } else { 0.10 }))
+                .child(
+                    text(format!("已用 {pct}"))
+                        .font(t.ty_small)
+                        .color(status_color),
+                ),
+        );
+    }
+    header = header.child(el().grow(1.0).shrink().min_w(0.0));
     if let Some(win) = usage.context_window.filter(|&w| w > 0) {
         header = header.child(
             el().px(5.0)
@@ -4662,83 +5103,86 @@ fn mount_composer_context_popover(
                 .shrink()
                 .min_w(0.0),
         );
-    if let Some(p) = used_pct {
-        let pct_str = if p > 0.0 && p < 1.0 {
-            "<1%".to_owned()
-        } else if p < 10.0 {
-            format!("{p:.1}%")
-        } else {
-            format!("{:.0}%", p.round())
-        };
-        hero_row = hero_row.child(text(pct_str).font(t.ty_cv_mono).color(status_color));
-    }
-
-    let mut summary_sec = col().w_full().min_w(0.0).gap(6.0).child(header).child(hero_row);
-    if let (Some(win), Some(p)) = (usage.context_window.filter(|&w| w > 0), used_pct) {
-        summary_sec = summary_sec.child(build_context_usage_bar(
-            p as f32,
-            bar_color,
-            track_color,
-            4.0,
-        ));
-        let remaining = win.saturating_sub(usage.context_used_tokens);
-        let mut sub_row = row().w_full().min_w(0.0).center_y().gap(8.0).child(
-            text(format!("剩余 {} 可用", format_compact_tokens(remaining)))
-                .font(t.ty_small)
-                .color(t.text_muted),
-        );
-        if let Some(model) = usage
-            .model_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            sub_row = sub_row.child(el().grow(1.0).shrink().min_w(0.0)).child(
-                text(model)
-                    .font(t.ty_small)
-                    .color(t.text_muted)
-                    .truncate(),
-            );
-        }
-        summary_sec = summary_sec.child(sub_row);
-    } else {
-        let sub_text = match usage
-            .model_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(model) => format!("模型 {model} · 未声明窗口上限"),
-            None => "当前模型未声明窗口上限".to_owned(),
-        };
-        summary_sec = summary_sec.child(
-            text(sub_text)
+    if let Some(model) = usage
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        hero_row = hero_row.child(
+            text(model)
                 .font(t.ty_small)
                 .color(t.text_muted)
                 .truncate(),
         );
     }
 
-    let kv_row = |label: &str, value: String, value_color: Color| {
-        row()
-            .w_full()
-            .min_w(0.0)
-            .center_y()
-            .gap(8.0)
-            .child(
-                text(label)
-                    .font(t.ty_caption)
-                    .color(t.text_secondary)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
-            )
-            .child(text(value).font(t.ty_cv_mono_sm).color(value_color))
+    let mut summary_sec = col().w_full().min_w(0.0).gap(6.0).child(header).child(hero_row);
+    if let Some(win) = usage.context_window.filter(|&w| w > 0) {
+        summary_sec = summary_sec.child(
+            el().key("composer-context-segmented-bar")
+                .w_full()
+                .child(build_segmented_context_bar(
+                    usage,
+                    win,
+                    [
+                        cache_read_color,
+                        cache_write_color,
+                        fresh_bar_color,
+                        track_color,
+                    ],
+                    6.0,
+                )),
+        );
+        let remaining = win.saturating_sub(usage.context_used_tokens);
+        summary_sec = summary_sec.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(format!("剩余 {} 可用", format_compact_tokens(remaining)))
+                        .font(t.ty_small)
+                        .color(t.text_muted)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text("单次窗口占用")
+                        .font(t.ty_small)
+                        .color(t.text_muted),
+                ),
+        );
+    } else {
+        summary_sec = summary_sec.child(
+            text("当前模型未声明窗口上限")
+                .font(t.ty_small)
+                .color(t.text_muted)
+                .truncate(),
+        );
+    }
+
+    let kv_row = |dot: Option<Color>, label: &str, value: String, value_color: Color| {
+        let mut r = row().w_full().min_w(0.0).center_y().gap(6.0);
+        if let Some(c) = dot {
+            r = r.child(el().size(6.0, 6.0).radius(3.0).fill(c).a11y_hidden());
+        }
+        r.child(
+            text(label)
+                .font(t.ty_caption)
+                .color(t.text_secondary)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(text(value).font(t.ty_cv_mono_sm).color(value_color))
     };
 
-    // Breakdown of latest single-turn context occupancy.
+    // Section 1: Current single-request context window composition (OpenBot segmented legend).
     let mut turn_sec = col().w_full().min_w(0.0).gap(5.0).child(
-        text("本轮上下文构成")
+        text("当前窗口构成 · 最近一次请求")
             .font(t.ty_small)
             .color(t.text_muted),
     );
@@ -4747,11 +5191,6 @@ fn mount_composer_context_popover(
         || usage.last_cache_creation_tokens > 0
         || usage.last_output_tokens > 0;
     if has_turn_breakdown {
-        turn_sec = turn_sec.child(kv_row(
-            "新输入",
-            format_compact_tokens(usage.last_input_tokens),
-            t.text_primary,
-        ));
         let input_denom = usage
             .last_input_tokens
             .saturating_add(usage.last_cache_read_tokens)
@@ -4761,7 +5200,7 @@ fn mount_composer_context_popover(
                 .clamp(0.0, 100.0)
                 .round();
             format!(
-                "{} · {:.0}%",
+                "{} · 命中 {:.0}%",
                 format_compact_tokens(usage.last_cache_read_tokens),
                 hit_pct
             )
@@ -4769,7 +5208,8 @@ fn mount_composer_context_popover(
             format_compact_tokens(usage.last_cache_read_tokens)
         };
         turn_sec = turn_sec.child(kv_row(
-            "缓存读取",
+            Some(cache_read_color),
+            "缓存命中",
             cache_read_val,
             if usage.last_cache_read_tokens > 0 {
                 t.text_primary
@@ -4779,9 +5219,25 @@ fn mount_composer_context_popover(
         ));
         if usage.last_cache_creation_tokens > 0 {
             turn_sec = turn_sec.child(kv_row(
+                Some(cache_write_color),
                 "缓存写入",
                 format_compact_tokens(usage.last_cache_creation_tokens),
                 t.text_primary,
+            ));
+        }
+        turn_sec = turn_sec.child(kv_row(
+            Some(fresh_bar_color),
+            "新输入",
+            format_compact_tokens(usage.last_input_tokens),
+            t.text_primary,
+        ));
+        if let Some(win) = usage.context_window.filter(|&w| w > 0) {
+            let remaining = win.saturating_sub(usage.context_used_tokens);
+            turn_sec = turn_sec.child(kv_row(
+                Some(track_color),
+                "剩余可用",
+                format_compact_tokens(remaining),
+                t.text_muted,
             ));
         }
         let output_val = if usage.last_reasoning_tokens > 0 {
@@ -4793,16 +5249,17 @@ fn mount_composer_context_popover(
         } else {
             format_compact_tokens(usage.last_output_tokens)
         };
-        turn_sec = turn_sec.child(kv_row("最近输出", output_val, t.text_primary));
+        turn_sec = turn_sec.child(kv_row(None, "最近回复输出", output_val, t.text_primary));
     } else {
         turn_sec = turn_sec.child(kv_row(
-            "上下文占用",
+            Some(fresh_bar_color),
+            "窗口占用",
             format_compact_tokens(usage.context_used_tokens),
             t.text_primary,
         ));
     }
 
-    // Cumulative thread totals & provenance.
+    // Section 2: Cumulative session billing (explicitly separated from live window occupancy).
     let total_tokens = usage
         .total_input_tokens
         .saturating_add(usage.total_output_tokens);
@@ -4824,18 +5281,23 @@ fn mount_composer_context_popover(
         .w_full()
         .min_w(0.0)
         .gap(5.0)
-        .child(text("本会话累计").font(t.ty_small).color(t.text_muted))
+        .child(
+            text("本会话累计消耗（含多步工具调用）")
+                .font(t.ty_small)
+                .color(t.text_muted),
+        )
         .child(kv_row(
-            "请求轮次",
+            None,
+            "对话轮次",
             format!("{} 轮", usage.turn_count.max(1)),
             t.text_primary,
         ))
-        .child(kv_row("累计消耗", total_display, t.text_primary))
-        .child(kv_row("数据来源", source_label.to_owned(), t.text_muted));
+        .child(kv_row(None, "累计消耗", total_display, t.text_primary))
+        .child(kv_row(None, "数据来源", source_label.to_owned(), t.text_muted));
 
     let mut body = col()
         .key("composer-context-popover")
-        .w(284.0)
+        .w(296.0)
         .px(14.0)
         .py(12.0)
         .gap(10.0)

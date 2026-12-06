@@ -165,6 +165,7 @@ impl DesktopState {
             self.workbench.browser_url_edit.replace_text(&synced_url);
             changed = true;
         }
+        changed |= self.sync_automation_preview_metadata();
         if self.workbench.computer_use_pane.poll_updates() {
             if let Some(msg) = self.workbench.computer_use_pane.newly_granted_toast.take() {
                 self.show_toast(msg);
@@ -372,6 +373,7 @@ impl DesktopState {
                         cap_changed = Some(*kind);
                     }
                     HostEvent::ThreadEvent { event: tev } => {
+                        self.observe_automation_thread_event(tev);
                         match &tev.payload {
                             ThreadEventPayload::RunCompleted { .. } => {
                                 terminal_run_thread = Some((tev.thread_id.0.clone(), true));
@@ -6592,6 +6594,373 @@ impl DesktopState {
             self.workbench.browser_pane.navigate(target);
         }
         self.probe_local_preview_url();
+    }
+
+    /// Opens the Workbench `Browser` tab and attaches directly to the Agent's live CEF `tab_id`
+    /// without reloading or clobbering the active page (ZCode direct-jump parity).
+    pub fn open_workbench_browser_tab(
+        &mut self,
+        tab_id: &str,
+        owner_thread: Option<&str>,
+        url_hint: Option<&str>,
+    ) {
+        self.nav = PrimaryNav::Home;
+        self.workbench.open = true;
+        self.workbench.open_or_replace_new_tab(WorkbenchTab {
+            id: "tab:browser".into(),
+            kind: WorkbenchTabKind::Browser,
+            title: "浏览器".into(),
+            badge: None,
+            closable: true,
+            preview: false,
+        });
+        self.workbench
+            .browser_pane
+            .attach_agent_tab(tab_id, owner_thread, url_hint);
+        let active_url = self.workbench.browser_pane.url.trim().to_owned();
+        if !active_url.is_empty() && active_url != "about:blank" {
+            self.workbench.browser_url_edit.replace_text(&active_url);
+        }
+    }
+
+    /// Returns the currently visible inline automation preview for the active thread (if any).
+    #[must_use]
+    pub fn active_thread_automation_preview(&self) -> Option<&crate::state::AutomationLivePreview> {
+        let active_tid = match &self.home_view {
+            HomeView::Thread(tid) => tid.as_str(),
+            _ => return None,
+        };
+        self.active_automation_preview
+            .as_ref()
+            .filter(|p| !p.dismissed && p.thread_id == active_tid)
+    }
+
+    /// Dismisses the inline automation live-preview card (still accessible from Workbench / PiP).
+    pub fn dismiss_active_automation_preview(&mut self) {
+        if let Some(preview) = self.active_automation_preview.as_mut() {
+            preview.dismissed = true;
+        }
+    }
+
+    /// Observes live `ThreadEvent`s for Browser Use & Computer Use tools to keep the inline
+    /// real-time preview card, live GPU frame buffer, and right-hand Workbench pane synchronized.
+    pub fn observe_automation_thread_event(&mut self, ev: &pigcode_protocol::ThreadEvent) {
+        use crate::state::{AutomationLivePreview, AutomationPreviewKind};
+
+        let is_active_thread = matches!(
+            &self.home_view,
+            HomeView::Thread(tid) if tid == &ev.thread_id.0
+        );
+        if !is_active_thread {
+            return;
+        }
+
+        match &ev.payload {
+            ThreadEventPayload::ToolStarted {
+                tool_name,
+                summary,
+                input,
+                ..
+            } => {
+                let Some((kind, bare)) = classify_automation_tool(tool_name) else {
+                    return;
+                };
+                let run_id = ev.run_id.as_ref().map(|r| r.0.clone());
+                match kind {
+                    AutomationPreviewKind::Browser => {
+                        let tab_id = input
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("tabId")
+                                    .or_else(|| v.get("tab_id"))
+                                    .and_then(serde_json::Value::as_str)
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("workbench-browser-{}", ev.thread_id.0));
+                        let url_hint = input
+                            .as_ref()
+                            .and_then(|v| v.get("url").and_then(serde_json::Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let action_label = browser_tool_action_label(bare).to_owned();
+
+                        self.workbench.browser_pane.attach_agent_tab(
+                            &tab_id,
+                            Some(&ev.thread_id.0),
+                            url_hint.as_deref(),
+                        );
+
+                        let bp_title = self.workbench.browser_pane.title.trim();
+                        let title = if self.workbench.browser_pane.tab_id == tab_id
+                            && !bp_title.is_empty()
+                            && bp_title != "内置浏览器"
+                        {
+                            bp_title.to_owned()
+                        } else {
+                            "内置浏览器 · 实时画面".to_owned()
+                        };
+                        let bp_url = self.workbench.browser_pane.url.trim();
+                        let subtitle = url_hint
+                            .clone()
+                            .or_else(|| {
+                                (self.workbench.browser_pane.tab_id == tab_id
+                                    && !bp_url.is_empty()
+                                    && bp_url != "about:blank")
+                                    .then(|| bp_url.to_owned())
+                            })
+                            .or_else(|| {
+                                summary
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                            })
+                            .unwrap_or_else(|| tab_id.clone());
+
+                        self.active_automation_preview = Some(AutomationLivePreview {
+                            thread_id: ev.thread_id.0.clone(),
+                            run_id: run_id.clone(),
+                            kind: AutomationPreviewKind::Browser,
+                            tab_id: tab_id.clone(),
+                            title,
+                            subtitle,
+                            action_label,
+                            active: true,
+                            dismissed: false,
+                        });
+
+                        let reveal_key = format!(
+                            "{}:{}:browser",
+                            ev.thread_id.0,
+                            run_id.as_deref().unwrap_or("live")
+                        );
+                        if self.auto_revealed_automation_runs.insert(reveal_key) {
+                            self.open_workbench_browser_tab(
+                                &tab_id,
+                                Some(&ev.thread_id.0),
+                                url_hint.as_deref(),
+                            );
+                        }
+                    }
+                    AutomationPreviewKind::ComputerUse => {
+                        let action_label = computer_tool_action_label(bare).to_owned();
+                        let target_hint = input
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("app")
+                                    .or_else(|| v.get("windowId"))
+                                    .or_else(|| v.get("title"))
+                                    .and_then(serde_json::Value::as_str)
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .or_else(|| {
+                                summary
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                            })
+                            .unwrap_or_else(|| {
+                                self.workbench.computer_use_pane.last_capture_label.clone()
+                            });
+
+                        self.active_automation_preview = Some(AutomationLivePreview {
+                            thread_id: ev.thread_id.0.clone(),
+                            run_id: run_id.clone(),
+                            kind: AutomationPreviewKind::ComputerUse,
+                            tab_id: format!("cu-{}", ev.thread_id.0),
+                            title: "电脑控制 · 实时画面".to_owned(),
+                            subtitle: target_hint,
+                            action_label,
+                            active: true,
+                            dismissed: false,
+                        });
+
+                        let reveal_key = format!(
+                            "{}:{}:computer",
+                            ev.thread_id.0,
+                            run_id.as_deref().unwrap_or("live")
+                        );
+                        if self.auto_revealed_automation_runs.insert(reveal_key) {
+                            self.open_workbench_computer_use();
+                        }
+                    }
+                }
+            }
+            ThreadEventPayload::ToolCompleted {
+                tool_name,
+                is_error,
+                output,
+                ..
+            } => {
+                let Some((kind, bare)) = classify_automation_tool(tool_name) else {
+                    return;
+                };
+                match kind {
+                    AutomationPreviewKind::Browser => {
+                        let parsed = output
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+                        let out_tab_id = parsed
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("tabId")
+                                    .or_else(|| v.get("tab_id"))
+                                    .and_then(serde_json::Value::as_str)
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let out_url = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("url").and_then(serde_json::Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+
+                        if bare != "browser_close" {
+                            let tab_id = out_tab_id
+                                .map(ToOwned::to_owned)
+                                .or_else(|| {
+                                    self.active_automation_preview
+                                        .as_ref()
+                                        .filter(|p| {
+                                            p.thread_id == ev.thread_id.0
+                                                && p.kind == AutomationPreviewKind::Browser
+                                        })
+                                        .map(|p| p.tab_id.clone())
+                                })
+                                .unwrap_or_else(|| format!("workbench-browser-{}", ev.thread_id.0));
+                            self.workbench.browser_pane.attach_agent_tab(
+                                &tab_id,
+                                Some(&ev.thread_id.0),
+                                out_url,
+                            );
+                        }
+                        if let Some(preview) = self.active_automation_preview.as_mut()
+                            && preview.thread_id == ev.thread_id.0
+                            && preview.kind == AutomationPreviewKind::Browser
+                        {
+                            if let Some(tid) = out_tab_id {
+                                preview.tab_id = tid.to_owned();
+                            }
+                            if let Some(u) = out_url {
+                                preview.subtitle = u.to_owned();
+                            }
+                            preview.action_label = if *is_error {
+                                "浏览器步骤出错".to_owned()
+                            } else {
+                                "页面已更新".to_owned()
+                            };
+                        }
+                    }
+                    AutomationPreviewKind::ComputerUse => {
+                        let preview_path = pigcode_host::computer_use::live_cu_preview_png_path(
+                            &self.resolve_cu_profile_dir(),
+                            &ev.thread_id.0,
+                        );
+                        let label = self
+                            .active_automation_preview
+                            .as_ref()
+                            .map(|p| p.subtitle.clone())
+                            .unwrap_or_else(|| "Agent 桌面画面".to_owned());
+                        self.workbench
+                            .computer_use_pane
+                            .load_agent_preview_png(&preview_path, &label);
+                        if let Some(preview) = self.active_automation_preview.as_mut()
+                            && preview.thread_id == ev.thread_id.0
+                            && preview.kind == AutomationPreviewKind::ComputerUse
+                        {
+                            preview.action_label = if *is_error {
+                                "桌面步骤出错".to_owned()
+                            } else {
+                                "桌面画面已更新".to_owned()
+                            };
+                        }
+                    }
+                }
+            }
+            ThreadEventPayload::RunCompleted { .. }
+            | ThreadEventPayload::RunFailed { .. }
+            | ThreadEventPayload::RunInterrupted { .. } => {
+                let mut refresh_cu_tid: Option<String> = None;
+                if let Some(preview) = self.active_automation_preview.as_mut()
+                    && preview.thread_id == ev.thread_id.0
+                {
+                    preview.active = false;
+                    preview.action_label = match preview.kind {
+                        AutomationPreviewKind::Browser => "浏览已完成 · 点击直达实时页面".to_owned(),
+                        AutomationPreviewKind::ComputerUse => {
+                            refresh_cu_tid = Some(ev.thread_id.0.clone());
+                            "桌面操控已完成 · 点击查看画面".to_owned()
+                        }
+                    };
+                }
+                if let Some(tid) = refresh_cu_tid {
+                    let preview_path = pigcode_host::computer_use::live_cu_preview_png_path(
+                        &self.resolve_cu_profile_dir(),
+                        &tid,
+                    );
+                    self.workbench
+                        .computer_use_pane
+                        .load_agent_preview_png(&preview_path, "最近桌面截图");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_automation_preview_metadata(&mut self) -> bool {
+        use crate::state::AutomationPreviewKind;
+
+        let Some(preview) = self.active_automation_preview.as_mut() else {
+            return false;
+        };
+        if preview.dismissed {
+            return false;
+        }
+        match preview.kind {
+            AutomationPreviewKind::Browser => {
+                if self.workbench.browser_pane.tab_id != preview.tab_id {
+                    return false;
+                }
+                let mut changed = false;
+                let bp_title = self.workbench.browser_pane.title.trim();
+                if !bp_title.is_empty()
+                    && bp_title != "内置浏览器"
+                    && preview.title != bp_title
+                {
+                    preview.title = bp_title.to_owned();
+                    changed = true;
+                }
+                let bp_url = self.workbench.browser_pane.url.trim();
+                if !bp_url.is_empty()
+                    && bp_url != "about:blank"
+                    && preview.subtitle != bp_url
+                {
+                    preview.subtitle = bp_url.to_owned();
+                    changed = true;
+                }
+                changed
+            }
+            AutomationPreviewKind::ComputerUse => {
+                if !preview.active {
+                    return false;
+                }
+                let tid = preview.thread_id.clone();
+                let label = preview.subtitle.clone();
+                let preview_path = pigcode_host::computer_use::live_cu_preview_png_path(
+                    &self.resolve_cu_profile_dir(),
+                    &tid,
+                );
+                self.workbench
+                    .computer_use_pane
+                    .load_agent_preview_png(&preview_path, &label)
+            }
+        }
     }
 
     /// Loads `<profileDir>/computer-use.json` and `<profileDir>/browser-settings.json` into Settings UI state.
@@ -13119,4 +13488,97 @@ struct BrowserSettingsDisk {
 
 const fn default_true_bool() -> bool {
     true
+}
+
+fn classify_automation_tool(tool_name: &str) -> Option<(crate::state::AutomationPreviewKind, &str)> {
+    use crate::state::AutomationPreviewKind;
+
+    let trimmed = tool_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bare = trimmed
+        .rsplit("__")
+        .next()
+        .unwrap_or(trimmed)
+        .rsplit(['/', ':', '.'])
+        .next()
+        .unwrap_or(trimmed);
+    let is_pigcode_browser = matches!(
+        bare,
+        "browser_open"
+            | "browser_tabs"
+            | "browser_run"
+            | "browser_snapshot"
+            | "browser_find"
+            | "browser_read_page"
+            | "browser_get_page_text"
+            | "browser_screenshot"
+            | "browser_console_messages"
+            | "browser_network_requests"
+            | "browser_resize"
+            | "browser_upload_image"
+            | "browser_recording"
+            | "browser_clipboard"
+            | "browser_update_plan"
+            | "browser_finalize_tabs"
+            | "browser_request_human_takeover"
+            | "browser_attach_chrome"
+            | "browser_close"
+    );
+    if trimmed.contains("pigcode-browser-use") || is_pigcode_browser {
+        return Some((AutomationPreviewKind::Browser, bare));
+    }
+    let is_pigcode_computer = matches!(
+        bare,
+        "computer_windows"
+            | "computer_displays"
+            | "computer_screenshot"
+            | "computer_appshot"
+            | "computer_ax_snapshot"
+            | "computer_ax_find"
+            | "computer_ax_press"
+            | "computer_ax_set_value"
+            | "computer_ax_scroll"
+            | "computer_open_app"
+            | "computer_focus_app"
+            | "computer_clipboard"
+            | "computer_run"
+    );
+    if trimmed.contains("pigcode-computer-use") || is_pigcode_computer {
+        return Some((AutomationPreviewKind::ComputerUse, bare));
+    }
+    None
+}
+
+fn browser_tool_action_label(bare: &str) -> &'static str {
+    match bare {
+        "browser_open" => "正在打开网页",
+        "browser_snapshot" | "browser_find" | "browser_read_page" | "browser_get_page_text" => {
+            "正在分析页面结构"
+        }
+        "browser_run" => "正在执行页面操作",
+        "browser_screenshot" => "正在截取页面画面",
+        "browser_recording" => "正在录制操作动图",
+        "browser_upload_image" => "正在上传图片",
+        "browser_request_human_takeover" => "等待人工接管浏览器",
+        "browser_finalize_tabs" | "browser_tabs" => "正在整理标签页",
+        "browser_console_messages" | "browser_network_requests" => "正在检查控制台与网络",
+        "browser_attach_chrome" => "正在接入本机 Chrome",
+        _ => "正在操控内置浏览器",
+    }
+}
+
+fn computer_tool_action_label(bare: &str) -> &'static str {
+    match bare {
+        "computer_appshot" | "computer_screenshot" => "正在截取桌面画面",
+        "computer_ax_snapshot" | "computer_ax_find" => "正在读取界面控件树",
+        "computer_ax_press" | "computer_ax_set_value" | "computer_ax_scroll" => {
+            "正在操作原生界面控件"
+        }
+        "computer_open_app" | "computer_focus_app" => "正在切换目标应用",
+        "computer_run" => "正在执行桌面操作",
+        "computer_windows" | "computer_displays" => "正在扫描桌面窗口",
+        _ => "正在执行电脑控制",
+    }
 }

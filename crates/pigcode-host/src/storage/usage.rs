@@ -430,20 +430,65 @@ pub(crate) fn get_thread_context_usage_conn(
     };
 
     if use_run_usage && let Some(last) = run_rows.last() {
-        let last_input = last.last_input_tokens.unwrap_or(last.input_tokens);
-        let last_cache_creation = last
+        let mut last_input = last.last_input_tokens.unwrap_or(last.input_tokens);
+        let mut last_cache_creation = last
             .last_cache_creation_tokens
             .unwrap_or(last.cache_creation_tokens);
-        let last_cache_read = last
+        let mut last_cache_read = last
             .last_cache_read_tokens
             .unwrap_or_else(|| last.cached_input_tokens.saturating_sub(last_cache_creation));
-        let last_output = last.last_output_tokens.unwrap_or(last.output_tokens);
-        let last_reasoning = last.last_reasoning_tokens.unwrap_or(last.reasoning_tokens);
-        let context_used = last.context_used_tokens.unwrap_or_else(|| {
+        let mut last_output = last.last_output_tokens.unwrap_or(last.output_tokens);
+        let mut last_reasoning = last.last_reasoning_tokens.unwrap_or(last.reasoning_tokens);
+        let mut context_used = last.context_used_tokens.unwrap_or_else(|| {
             last_input
                 .saturating_add(last_cache_read)
                 .saturating_add(last_cache_creation)
         });
+
+        // Self-heal legacy Claude multi-call rows (or multi-call rows with unknown stream context)
+        // where `run_usage` previously fell back to storing the cumulative sum across all tool
+        // roundtrips instead of the final single-request window occupancy.
+        let looks_like_legacy_cumulative = last.last_cache_creation_tokens.is_none()
+            && last.last_input_tokens == Some(last.input_tokens)
+            && last.last_cache_read_tokens == Some(last.cached_input_tokens)
+            && context_used > 0;
+        let missing_single_call_context =
+            last.context_used_tokens.is_none() && last.last_input_tokens.is_none();
+        if (looks_like_legacy_cumulative || missing_single_call_context) && !session_ids.is_empty()
+        {
+            let ext_candidate = ext_rows.last().and_then(|ext| {
+                let ext_ctx = ext
+                    .input_tokens
+                    .saturating_add(ext.cached_input_tokens)
+                    .saturating_add(ext.cache_creation_tokens);
+                (ext_ctx > 0 && (missing_single_call_context || ext_ctx < context_used)).then_some((
+                    ext_ctx,
+                    ext.input_tokens,
+                    ext.cached_input_tokens,
+                    ext.cache_creation_tokens,
+                    ext.output_tokens,
+                    ext.reasoning_tokens,
+                ))
+            });
+            if let Some((ctx, inp, cr, cc, out, reas)) = ext_candidate {
+                context_used = ctx;
+                last_input = inp;
+                last_cache_read = cr;
+                last_cache_creation = cc;
+                last_output = out;
+                last_reasoning = reas;
+            } else if let Some(recovered) = session_ids.iter().rev().find_map(|sid| {
+                crate::agents::claude::normalize::read_last_claude_session_context_usage(sid)
+            }) && let Some(rec_ctx) = recovered.context_used_tokens.filter(|&v| v > 0)
+                && (missing_single_call_context || rec_ctx < context_used)
+            {
+                context_used = rec_ctx;
+                last_input = recovered.last_input_tokens.unwrap_or(0);
+                last_cache_read = recovered.last_cache_read_tokens.unwrap_or(0);
+                last_cache_creation = recovered.last_cache_creation_tokens.unwrap_or(0);
+                last_output = recovered.last_output_tokens.unwrap_or(last_output);
+            }
+        }
 
         let mut total_input = 0_u64;
         let mut total_output = 0_u64;
@@ -1939,5 +1984,80 @@ mod thread_context_usage_tests {
         assert_eq!(latest.last_cache_creation_tokens, 1000);
         assert_eq!(latest.last_output_tokens, 420);
         assert_eq!(latest.turn_count, 1);
+    }
+
+    #[test]
+    fn heals_legacy_cumulative_run_usage_using_per_call_external_records() {
+        let conn = setup_mem_db();
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, created_at)
+             VALUES ('p_heal', 'Heal', '/tmp/heal', '2026-12-06T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads (id, project_id, title, default_agent_id, last_model_id, permission_mode, created_at, updated_at)
+             VALUES ('th_heal', 'p_heal', 'Legacy', 'claude', 'opencode-go/deepseek-v4.1-flash', 'full-access', '2026-12-06T00:00:00Z', '2026-12-06T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_sessions (id, thread_id, agent_id, native_session_id, cwd, status, created_at)
+             VALUES ('as_heal', 'th_heal', 'claude', 'ses_legacy_22calls', '/tmp/heal', 'active', '2026-12-06T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        // Per-call external records from the 22-step turn (last call = 60,397 tokens).
+        conn.execute(
+            "INSERT INTO external_usage_records (
+                record_key, instance_id, provider_kind, model_id,
+                input_tokens, output_tokens, cached_input_tokens, cache_creation_tokens, reasoning_tokens,
+                cost_usd, session_id, created_at_ms
+             ) VALUES
+             ('c1', 'claude', 'claude', 'deepseek-v4.1-flash', 20000, 300, 10000, 0, 0, 0.05, 'ses_legacy_22calls', 40000),
+             ('c22', 'claude', 'claude', 'deepseek-v4.1-flash', 749, 676, 59648, 0, 0, 0.04, 'ses_legacy_22calls', 49000)",
+            [],
+        )
+        .unwrap();
+        // Legacy corrupted run_usage row (last_cache_creation_tokens = NULL, last_input == input,
+        // last_cache_read == cached_input, context_used == 1,007,128).
+        record_run_usage_conn(
+            &conn,
+            &NewRunUsage {
+                run_id: RunId("run_legacy".to_owned()),
+                thread_id: ThreadId("th_heal".to_owned()),
+                instance_id: "claude".to_owned(),
+                agent_id: "claude".to_owned(),
+                model_id: Some("deepseek-v4.1-flash".to_owned()),
+                input_tokens: 80_152,
+                output_tokens: 6_017,
+                cached_input_tokens: 926_976,
+                cache_creation_tokens: 0,
+                reasoning_tokens: 0,
+                context_used_tokens: Some(1_007_128),
+                context_window: Some(1_000_000),
+                last_input_tokens: Some(80_152),
+                last_cache_read_tokens: Some(926_976),
+                last_cache_creation_tokens: None,
+                last_output_tokens: Some(6_017),
+                last_reasoning_tokens: None,
+                cost_usd: Some(1.01),
+                created_at_ms: 50_000,
+            },
+        )
+        .unwrap();
+
+        let healed = get_thread_context_usage_conn(&conn, &ThreadId("th_heal".to_owned()))
+            .unwrap()
+            .expect("healed context usage");
+        // Current window occupancy healed to last single request (60,397 / 1M = 6.0%)!
+        assert_eq!(healed.context_used_tokens, 60_397);
+        assert_eq!(healed.last_input_tokens, 749);
+        assert_eq!(healed.last_cache_read_tokens, 59_648);
+        assert_eq!(healed.last_output_tokens, 676);
+        // Cumulative session billing stays exact (1,007,128 input + 6,017 output, $1.01)!
+        assert_eq!(healed.total_input_tokens, 1_007_128);
+        assert_eq!(healed.total_output_tokens, 6_017);
+        assert_eq!(healed.total_cost_usd, Some(1.01));
     }
 }

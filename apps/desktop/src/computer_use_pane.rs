@@ -67,6 +67,7 @@ pub struct ComputerUsePaneState {
     pub frame_count: u64,
     pub last_frame_size: Option<(u32, u32)>,
     pub last_capture_label: String,
+    last_agent_preview_sig: Option<(PathBuf, std::time::SystemTime, u64)>,
     pub last_redacted_regions: Option<usize>,
     pub last_appshot_ax_nodes: Option<usize>,
     pub last_appshot_nodes: Vec<AxNode>,
@@ -106,6 +107,7 @@ impl Default for ComputerUsePaneState {
             frame_count: 0,
             last_frame_size: None,
             last_capture_label: "尚未抓取桌面画面".to_owned(),
+            last_agent_preview_sig: None,
             last_redacted_regions: None,
             last_appshot_ax_nodes: None,
             last_appshot_nodes: Vec::new(),
@@ -150,6 +152,33 @@ impl ComputerUsePaneState {
         #[cfg(not(target_os = "macos"))]
         set_exclude_cb(self.exclude_self_from_capture);
         self.set_exclude_cb = Some(set_exclude_cb);
+    }
+
+    /// Loads the latest Host-persisted redacted PNG preview captured by an Agent Computer Use tool
+    /// into `self.pixels` so both the inline chat preview card and Workbench live pane update live.
+    pub fn load_agent_preview_png(&mut self, path: &std::path::Path, label: &str) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let sig = (path.to_path_buf(), modified, meta.len());
+        if self.last_agent_preview_sig.as_ref() == Some(&sig) {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        let Ok((w, h, rgba)) = pigcode_computer_use::imaging::decode_png_to_rgba(&bytes) else {
+            return false;
+        };
+        self.pixels.update_rects(w, h, &rgba, &[[0, 0, w, h]]);
+        self.frame_count = self.frame_count.saturating_add(1);
+        self.last_frame_size = Some((w, h));
+        if !label.trim().is_empty() {
+            self.last_capture_label = label.to_owned();
+        }
+        self.last_agent_preview_sig = Some(sig);
+        true
     }
 
     /// Triggers native OS permission prompt / opens System Settings privacy pane for `kind`,

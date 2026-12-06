@@ -29,6 +29,8 @@ pub enum ImagingError {
     },
     #[error("PNG encoding failed: {0}")]
     PngEncode(String),
+    #[error("PNG decoding failed: {0}")]
+    PngDecode(String),
     #[error("screenshot could not fit within byte budget ({budget} bytes) even after downscaling")]
     BudgetExceeded { budget: usize },
 }
@@ -239,6 +241,66 @@ pub fn encode_screenshot_guarded(
     Err(ImagingError::BudgetExceeded { budget: max_bytes })
 }
 
+/// Decodes a PNG image buffer into tightly packed 8-bit `RGBA` pixels (`width * height * 4`).
+///
+/// Used by `pigcode-desktop` to stream live Computer Use preview screenshots onto `rune::Pixels`
+/// without extra image-crate dependencies or `unsafe` code.
+pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ImagingError> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND
+            | png::Transformations::STRIP_16
+            | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| ImagingError::PngDecode(e.to_string()))?;
+    let mut buf = vec![
+        0u8;
+        reader
+            .output_buffer_size()
+            .ok_or_else(|| ImagingError::PngDecode("PNG output buffer size overflow".to_owned()))?
+    ];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| ImagingError::PngDecode(e.to_string()))?;
+    let bytes = &buf[..info.buffer_size()];
+    let pixel_count = (info.width as usize)
+        .checked_mul(info.height as usize)
+        .ok_or_else(|| ImagingError::PngDecode("PNG dimensions overflow".to_owned()))?;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for px in bytes.as_chunks::<3>().0 {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for px in bytes.as_chunks::<2>().0 {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for &g in bytes {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        other => {
+            return Err(ImagingError::PngDecode(format!(
+                "unsupported decoded PNG color type: {other:?}"
+            )));
+        }
+    };
+    validate_rgba_len(rgba.len(), info.width, info.height)?;
+    Ok((info.width, info.height, rgba))
+}
+
 fn encode_fast_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, ImagingError> {
     let mut out = Vec::new();
     {
@@ -314,5 +376,10 @@ mod tests {
         assert_eq!(encoded.mime_type, "image/png");
         assert_eq!(&encoded.bytes[0..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(encoded.sha256_hex.len(), 64);
+
+        let (dw, dh, decoded_rgba) = decode_png_to_rgba(&encoded.bytes).expect("decode png");
+        assert_eq!((dw, dh), (1000, 500));
+        assert_eq!(decoded_rgba.len(), 1000 * 500 * 4);
+        assert_eq!(&decoded_rgba[0..4], &[42, 42, 42, 42]);
     }
 }

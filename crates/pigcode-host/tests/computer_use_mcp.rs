@@ -954,12 +954,51 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
         );
     }
 
-    // 6. Verify HostApprovalGate suspends on ApprovalBridge::request_host_tool_approval and
-    // request_host_question (human takeover) and resumes cleanly even in FullAccess mode!
+    // 6a. Under `PermissionMode::FullAccess` (ZCode yolo parity), non-hard-blocked browser_eval
+    // and computer_run actions auto-approve immediately without interrupting the user.
     let approvals = runtime.scheduler().expect("scheduler").approvals().clone();
     let mut events = runtime.scheduler().expect("scheduler").subscribe_events();
     let (_cancel_ctrl, cancel_sig) = pigcode_host::agents::CancelSignal::channel();
-    let gate = HostApprovalGate::new(approvals.clone(), cancel_sig);
+    let gate = HostApprovalGate::new(approvals.clone(), cancel_sig).with_storage(storage.clone());
+
+    let full_access_browser = pigcode_browser_engine::BrowserApprovalGate::request_approval(
+        &gate,
+        pigcode_browser_engine::BrowserApprovalPrompt {
+            thread_id: thread.id.0.clone(),
+            run_id: run.id.0.clone(),
+            tab_id: "tab_1".to_owned(),
+            action_kind: "browser_eval".to_owned(),
+            reason: "在页面内执行自定义 JS 表达式需要确认".to_owned(),
+        },
+    )
+    .await
+    .expect("full access browser_eval");
+    assert_eq!(
+        full_access_browser,
+        pigcode_browser_engine::BrowserApprovalOutcome::Allow
+    );
+
+    let full_access_cu = post_mcp_jsonrpc(
+        computer_url,
+        json!({"jsonrpc":"2.0","id":26,"method":"tools/call",
+        "params":{"name":"computer_run","arguments":{"windowId":"win_notes",
+            "actions":[{"action":"click","coordinate":[16,16],"button":"left"}]}}}),
+    )
+    .await;
+    assert_eq!(full_access_cu["result"]["isError"], false, "{full_access_cu}");
+
+    // 6b. Switch thread to `ApprovalRequired`: HostApprovalGate must now suspend on
+    // ApprovalBridge::request_host_tool_approval and resume cleanly once approved.
+    storage
+        .update_thread(
+            thread.id.clone(),
+            pigcode_host::storage::ThreadPatch {
+                permission_mode: Some(PermissionMode::ApprovalRequired),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("switch thread to ApprovalRequired");
 
     let route = computer_url.to_owned();
     let approval_task = tokio::spawn(async move {

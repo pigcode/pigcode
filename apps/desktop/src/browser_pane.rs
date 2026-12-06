@@ -183,6 +183,10 @@ impl BrowserPaneState {
     /// Lazily connects to `<profile_dir>/run/browser-engine.sock` (or starts the local Sidecar
     /// server bound to that profile socket) on a dedicated background Tokio worker thread.
     pub fn ensure_connected(&mut self, initial_url: &str) {
+        self.ensure_connected_with_owner(initial_url, None);
+    }
+
+    fn ensure_connected_with_owner(&mut self, initial_url: &str, owner_thread: Option<String>) {
         if self.cmd_tx.is_some() {
             return;
         }
@@ -276,7 +280,7 @@ impl BrowserPaneState {
                         drop(
                             client
                                 .send_command(BrowserCommand::CreateTab {
-                                    owner_thread: None,
+                                    owner_thread,
                                     tab_id: tab_id.clone(),
                                     url: start_url,
                                     profile,
@@ -588,6 +592,98 @@ impl BrowserPaneState {
                 remote_proxy: None,
             });
         }
+    }
+
+    /// Attaches (or switches focus) to an Agent-owned built-in CEF tab (`tab_id`) so both the
+    /// inline chat preview card and the real Workbench Browser pane render live frames from the
+    /// exact tab the Agent is driving — without reloading or clobbering the active page.
+    pub fn attach_agent_tab(
+        &mut self,
+        tab_id: &str,
+        owner_thread: Option<&str>,
+        url_hint: Option<&str>,
+    ) {
+        let target_tab = tab_id.trim();
+        if target_tab.is_empty() {
+            return;
+        }
+        let clean_url = url_hint
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(ToOwned::to_owned);
+        let prev = self.tab_id.clone();
+
+        if let Some(entry) = self
+            .open_tabs
+            .iter_mut()
+            .find(|entry| entry.tab_id == target_tab)
+        {
+            entry.agent_owned = true;
+            if let Some(ref u) = clean_url
+                && (entry.url.is_empty() || entry.url == "about:blank")
+            {
+                entry.url = u.clone();
+            }
+        } else {
+            self.open_tabs.push(BrowserTabEntry {
+                agent_owned: true,
+                control_state: TabControlState::Idle,
+                tab_id: target_tab.to_owned(),
+                title: "Agent 浏览器".to_owned(),
+                url: clean_url.clone().unwrap_or_else(|| "about:blank".to_owned()),
+            });
+        }
+
+        self.tab_id = target_tab.to_owned();
+        self.sync_dialog_input();
+        *self
+            .active_tab_shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = target_tab.to_owned();
+        if let Some(ref u) = clean_url
+            && (prev != target_tab
+                || self.url.is_empty()
+                || self.url == "about:blank"
+                || self.url == "http://localhost:3000")
+        {
+            self.url = u.clone();
+            self.url_sync_pending = Some(u.clone());
+        }
+        self.popup_visible = false;
+
+        if self.cmd_tx.is_none() {
+            if !cfg!(test) {
+                self.ensure_connected_with_owner(
+                    clean_url.as_deref().unwrap_or("about:blank"),
+                    owner_thread.map(ToOwned::to_owned),
+                );
+            }
+            return;
+        }
+
+        if prev != target_tab {
+            self.send(BrowserCommand::SetVisibility {
+                tab_id: prev,
+                visible: false,
+            });
+        }
+        self.send(BrowserCommand::CreateTab {
+            owner_thread: owner_thread.map(ToOwned::to_owned),
+            tab_id: target_tab.to_owned(),
+            url: clean_url.unwrap_or_else(|| "about:blank".to_owned()),
+            profile: self.profile_kind(),
+            width: self.viewport_w,
+            height: self.viewport_h,
+            scale_factor: 2.0,
+            visible: true,
+            preserve_if_exists: true,
+            remote_proxy: None,
+        });
+        self.send(BrowserCommand::SetVisibility {
+            tab_id: target_tab.to_owned(),
+            visible: true,
+        });
+        self.send(BrowserCommand::ListTabs);
     }
 
     /// Switches active view to another open webpage tab (`tab_id`) without reloading it.

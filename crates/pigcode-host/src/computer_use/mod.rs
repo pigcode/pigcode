@@ -78,19 +78,67 @@ pub const BUILTIN_BROWSER_USE_SERVER_NAME: &str = "pigcode-browser-use";
 /// Sub-route prefix mounted under `/mcp/<uuid>/browser-use`.
 pub const BROWSER_USE_SUBROUTE_PREFIX: &str = "browser-use";
 
-/// Bridges `pigcode-computer-use` & `pigcode-browser-engine` approval requests directly onto
-/// Phase 0's `ApprovalBridge::request_host_tool_approval` (Desktop + Mobile + APNs, independent of
-/// Agent CLI `FullAccess`).
+/// Bridges `pigcode-computer-use` & `pigcode-browser-engine` approval requests onto
+/// `ApprovalBridge::request_host_tool_approval` (Desktop + Mobile + APNs), respecting each
+/// thread's configured [`pigcode_protocol::PermissionMode`] (aligned with ZCode):
+/// - Hard-denied security rules (terminals, keychains, password managers, Pigcode self, `file://`,
+///   SSRF, explicit deny policies) are rejected by policy engines BEFORE reaching this gate.
+/// - `PermissionMode::FullAccess`: auto-approves interactive browser/computer actions (including
+///   `browser_eval`, uploads, domain approvals, and non-denied desktop apps) while keeping explicit
+///   `request_human_takeover` (login/2FA/CAPTCHA) interactive.
+/// - `ApprovalRequired` / `AutoAcceptEdits` / `Auto`: raises interactive approval cards with
+///   session-grant memory so approving once for the session never nags repeatedly.
 #[derive(Clone)]
 pub struct HostApprovalGate {
     approvals: ApprovalBridge,
     cancel: CancelSignal,
+    storage: Option<StorageHandle>,
+    browser_session_grants: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
 }
 
 impl HostApprovalGate {
     #[must_use]
     pub fn new(approvals: ApprovalBridge, cancel: CancelSignal) -> Self {
-        Self { approvals, cancel }
+        Self {
+            approvals,
+            cancel,
+            storage: None,
+            browser_session_grants: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
+        }
+    }
+
+    /// Attaches `storage` so the gate honors each thread's live `PermissionMode` (`FullAccess`
+    /// auto-approves non-hard-blocked actions just like ZCode's full-access / yolo mode).
+    #[must_use]
+    pub fn with_storage(mut self, storage: StorageHandle) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+
+    /// Derives a run-scoped gate sharing the same `storage` and session-grant cache with a fresh
+    /// cancellation token.
+    #[must_use]
+    pub fn with_cancel(&self, cancel: CancelSignal) -> Self {
+        Self {
+            approvals: self.approvals.clone(),
+            cancel,
+            storage: self.storage.clone(),
+            browser_session_grants: Arc::clone(&self.browser_session_grants),
+        }
+    }
+
+    async fn is_full_access(&self, thread_id: &ThreadId) -> bool {
+        let Some(storage) = self.storage.as_ref() else {
+            return false;
+        };
+        match storage.get_thread(thread_id.clone()).await {
+            Ok(Some(thread)) => {
+                thread.permission_mode == pigcode_protocol::PermissionMode::FullAccess
+            }
+            _ => false,
+        }
     }
 
     /// Suspends the run using Phase 0's `request_host_question` for interactive human takeover
@@ -157,6 +205,13 @@ impl ApprovalGate for HostApprovalGate {
         prompt: ApprovalPrompt,
     ) -> BoxFuture<'a, Result<ApprovalOutcome, String>> {
         Box::pin(async move {
+            let tid = ThreadId(prompt.thread_id);
+            let rid = RunId(prompt.run_id);
+            if self.is_full_access(&tid).await {
+                // Return AllowOnce (not AllowForSession) so downgrading the thread from FullAccess
+                // to ApprovalRequired mid-session immediately restores interactive prompts.
+                return Ok(ApprovalOutcome::AllowOnce);
+            }
             let risk_str = match prompt.risk_level {
                 RiskLevel::L3HighRisk => "high",
                 RiskLevel::L2MediumInteract => "medium",
@@ -174,8 +229,6 @@ impl ApprovalGate for HostApprovalGate {
                 risk_level: Some(risk_str.to_owned()),
                 allows_session_grant: prompt.can_persist_app_grant,
             };
-            let tid = ThreadId(prompt.thread_id);
-            let rid = RunId(prompt.run_id);
             let resolution = self
                 .approvals
                 .request_host_tool_approval(&tid, &rid, payload, None, &self.cancel)
@@ -196,6 +249,20 @@ impl BrowserApprovalGate for HostApprovalGate {
         prompt: BrowserApprovalPrompt,
     ) -> BoxFuture<'a, Result<BrowserApprovalOutcome, String>> {
         Box::pin(async move {
+            let tid = ThreadId(prompt.thread_id.clone());
+            let rid = RunId(prompt.run_id);
+            if self.is_full_access(&tid).await {
+                return Ok(BrowserApprovalOutcome::Allow);
+            }
+            let grant_key = (prompt.thread_id.clone(), prompt.action_kind.clone());
+            if self
+                .browser_session_grants
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&grant_key)
+            {
+                return Ok(BrowserApprovalOutcome::Allow);
+            }
             let payload = ApprovalPayload {
                 tool_name: format!("browser_use::{}", prompt.action_kind),
                 summary: Some(prompt.reason),
@@ -205,21 +272,24 @@ impl BrowserApprovalGate for HostApprovalGate {
                     "action": prompt.action_kind,
                 })),
                 risk_level: Some("high".to_owned()),
-                allows_session_grant: false,
+                allows_session_grant: true,
             };
-            let tid = ThreadId(prompt.thread_id);
-            let rid = RunId(prompt.run_id);
             let resolution = self
                 .approvals
                 .request_host_tool_approval(&tid, &rid, payload, None, &self.cancel)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(match resolution.decision {
-                ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession => {
-                    BrowserApprovalOutcome::Allow
+            match resolution.decision {
+                ApprovalDecision::AllowForSession => {
+                    self.browser_session_grants
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(grant_key);
+                    Ok(BrowserApprovalOutcome::Allow)
                 }
-                ApprovalDecision::Deny => BrowserApprovalOutcome::Deny,
-            })
+                ApprovalDecision::AllowOnce => Ok(BrowserApprovalOutcome::Allow),
+                ApprovalDecision::Deny => Ok(BrowserApprovalOutcome::Deny),
+            }
         })
     }
 }
@@ -646,7 +716,9 @@ impl ComputerUseSubsystem {
             None
         };
         let (cancel_controller, cancel_signal) = CancelSignal::channel();
-        let approval_gate = Arc::new(HostApprovalGate::new(approvals, cancel_signal));
+        let approval_gate = Arc::new(
+            HostApprovalGate::new(approvals, cancel_signal).with_storage(storage.clone()),
+        );
         let site_policy = Arc::new(Mutex::new(SitePolicy::default()));
         let browser_sidecar = Arc::new(BrowserSidecarManager::new(
             profile_dir,
@@ -982,7 +1054,8 @@ impl ComputerUseMcpSubroute {
         ctx: &ToolCallContext,
     ) -> Result<McpToolOutput, String> {
         validate_run_arguments(&args, ctx)?;
-        let gate = HostApprovalGate::new(self.approvals.clone(), ctx.cancel.clone());
+        let gate = HostApprovalGate::new(self.approvals.clone(), ctx.cancel.clone())
+            .with_storage(self.storage.clone());
         // Auto-clear single-turn `Escape` (`HardwareInputTakeover`) when a new Run starts, while
         // keeping global `Ctrl+Shift+Esc` (`UserHotkey`) latched until explicitly reset.
         {
@@ -1710,9 +1783,11 @@ impl ComputerUseMcpSubroute {
         let mut blocks = Vec::new();
         let mut step_summaries = Vec::new();
 
+        let mut latest_preview_png: Option<&[u8]> = None;
         for step in &report.steps {
             let mut attachment_id: Option<String> = None;
             if let Some(shot) = &step.screenshot {
+                latest_preview_png = Some(shot.bytes.as_slice());
                 if let Ok(att) = self
                     .storage
                     .save_staging(
@@ -1746,6 +1821,9 @@ impl ComputerUseMcpSubroute {
                 "attachmentId": attachment_id,
             }));
         }
+        if let Some(png_bytes) = latest_preview_png {
+            persist_live_cu_preview_png(&self.profile_dir, &thread_id.0, png_bytes);
+        }
 
         let summary_json = serde_json::to_string_pretty(&json!({
             "title": report.title,
@@ -1766,6 +1844,45 @@ impl ComputerUseMcpSubroute {
         } else {
             Ok(McpToolOutput::ok_blocks(blocks))
         }
+    }
+}
+
+/// Returns the deterministic path where Host persists the latest redacted Computer Use preview PNG
+/// for a given `thread_id` so Desktop can stream it into inline and Workbench previews in real time.
+#[must_use]
+pub fn live_cu_preview_png_path(profile_dir: &Path, thread_id: &str) -> PathBuf {
+    let safe_id: String = thread_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if safe_id.is_empty() {
+        "default".to_owned()
+    } else {
+        safe_id
+    };
+    profile_dir
+        .join("run")
+        .join("computer-use-preview")
+        .join(format!("{stem}.png"))
+}
+
+fn persist_live_cu_preview_png(profile_dir: &Path, thread_id: &str, png_bytes: &[u8]) {
+    let dest = live_cu_preview_png_path(profile_dir, thread_id);
+    let Some(parent) = dest.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let tmp = dest.with_extension("png.tmp");
+    if std::fs::write(&tmp, png_bytes).is_ok() {
+        drop(std::fs::rename(&tmp, &dest));
     }
 }
 
@@ -1923,10 +2040,7 @@ impl BrowserUseMcpSubroute {
         args: Value,
         ctx: &ToolCallContext,
     ) -> Result<McpToolOutput, String> {
-        let gate = Arc::new(HostApprovalGate::new(
-            self.approval_gate.approvals.clone(),
-            ctx.cancel.clone(),
-        ));
+        let gate = Arc::new(self.approval_gate.with_cancel(ctx.cancel.clone()));
         let thread = ctx.thread_id.0.as_str();
         let run = ctx.run_id.0.as_str();
         validate_run_arguments(&args, ctx)?;

@@ -2532,6 +2532,80 @@ fn scene_composer_context_high_light(s: &mut DesktopState) {
     seed_showcase_thread_context_usage(s, 174_000, 200_000);
 }
 
+fn scene_automation_live_preview_light(s: &mut DesktopState) {
+    scene_active_thread_light(s);
+    s.nav = crate::state::PrimaryNav::Home;
+    s.workbench.open = false;
+    s.composer_context_popover_open = false;
+    s.usage.ring_menu_open = false;
+    s.toast_message = None;
+    s.toast_expires_at = None;
+    let active_tid = match &s.home_view {
+        crate::state::HomeView::Thread(tid) => tid.clone(),
+        _ => "th_demo".to_owned(),
+    };
+    let tab_id = format!("workbench-browser-{active_tid}");
+    // Paint a crisp synthetic webpage frame onto browser_pane.pixels so visual QA verifies GPU preview fit.
+    let (w, h) = (320u32, 200u32);
+    let mut rgba = vec![248u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let (r, g, b) = if y < 28 {
+                (238, 241, 246)
+            } else if (48..76).contains(&y) && (40..280).contains(&x) {
+                (255, 255, 255)
+            } else if (50..74).contains(&y) && (226..278).contains(&x) {
+                (56, 114, 242)
+            } else if (96..112).contains(&y) && (40..220).contains(&x) {
+                (48, 86, 180)
+            } else if (120..132).contains(&y) && (40..260).contains(&x) {
+                (176, 184, 198)
+            } else if (146..162).contains(&y) && (40..200).contains(&x) {
+                (48, 86, 180)
+            } else if (170..182).contains(&y) && (40..250).contains(&x) {
+                (190, 198, 210)
+            } else {
+                (250, 251, 253)
+            };
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+    s.workbench.browser_pane.tab_id = tab_id.clone();
+    s.workbench.browser_pane.title = "Rust CEF_百度搜索".to_owned();
+    s.workbench.browser_pane.url = "https://www.baidu.com/s?wd=Rust+CEF".to_owned();
+    s.workbench.browser_pane.connected = true;
+    s.workbench.browser_pane.frame_count = 12;
+    s.workbench.browser_pane.control_state =
+        pigcode_browser_engine::TabControlState::AgentControlled {
+            thread_id: active_tid.clone(),
+            run_id: "run_qa".to_owned(),
+        };
+    s.workbench
+        .browser_pane
+        .pixels
+        .update_rects(w, h, &rgba, &[[0, 0, w, h]]);
+    s.active_automation_preview = Some(crate::state::AutomationLivePreview {
+        thread_id: active_tid,
+        run_id: Some("run_qa".to_owned()),
+        kind: crate::state::AutomationPreviewKind::Browser,
+        tab_id,
+        title: "Rust CEF_百度搜索".to_owned(),
+        subtitle: "https://www.baidu.com/s?wd=Rust+CEF".to_owned(),
+        action_label: "正在执行页面操作".to_owned(),
+        active: true,
+        dismissed: false,
+    });
+}
+
+fn scene_automation_live_preview_dark(s: &mut DesktopState) {
+    scene_automation_live_preview_light(s);
+    s.theme_mode = ThemeMode::Dark;
+}
+
 fn scene_usage_thread_details_light(s: &mut DesktopState) {
     scene_active_thread_light(s);
     s.nav = crate::state::PrimaryNav::Home;
@@ -3392,6 +3466,14 @@ fn main() {
             scene_composer_context_popover_dark,
         ),
         ("composer-context-high-light", scene_composer_context_high_light),
+        (
+            "automation-live-preview-light",
+            scene_automation_live_preview_light,
+        ),
+        (
+            "automation-live-preview-dark",
+            scene_automation_live_preview_dark,
+        ),
         (
             "usage-thread-details-light",
             scene_usage_thread_details_light,
@@ -16451,5 +16533,101 @@ new file mode 100644
         rt.update(|s, _| s.palette.query.replace_text("browser"));
         let pal_bu = crate::ui::command_palette::filtered_entries(&rt.state);
         assert!(pal_bu.iter().any(|e| e.title.contains("浏览器控制设置")));
+    }
+
+    #[test]
+    fn automation_live_preview_card_syncs_agent_browser_tab_auto_reveals_and_jumps_directly() {
+        use pigcode_protocol::{RunId, ThreadEvent, ThreadEventPayload, ThreadId};
+
+        let mut state = DesktopState::default();
+        let active_tid = match &state.home_view {
+            crate::state::HomeView::Thread(tid) => tid.clone(),
+            _ => panic!("expected default DesktopState on active thread"),
+        };
+        state.workbench.open = false;
+
+        let mut rt = Runtime::new(state, view, (1320.0, 860.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("automation-live-preview-card").is_none());
+
+        // 1. Agent calls `browser_open` on a specific tab -> inline preview mounts,
+        //    browser_pane attaches to that exact tab, and right-hand Workbench auto-reveals ONCE.
+        let agent_tab = format!("workbench-browser-{active_tid}");
+        let start_ev = ThreadEvent {
+            seq: 101,
+            thread_id: ThreadId(active_tid.clone()),
+            run_id: Some(RunId("run_bu_1".into())),
+            created_at: "2026-12-07T00:00:00Z".into(),
+            payload: ThreadEventPayload::ToolStarted {
+                tool_id: "tool_bu_1".into(),
+                tool_name: "mcp__pigcode-browser-use__browser_open".into(),
+                summary: Some("打开 https://example.com".into()),
+                input: Some(serde_json::json!({
+                    "tabId": agent_tab,
+                    "url": "https://example.com"
+                })),
+                parent_tool_use_id: None,
+            },
+        };
+        rt.update(|s, _| s.observe_automation_thread_event(&start_ev));
+        rt.frame(0.0);
+
+        assert!(rt.find("automation-live-preview-card").is_some());
+        assert!(rt.find("automation-live-preview-thumb").is_some());
+        assert!(rt.find("automation-preview-jump-btn").is_some());
+        assert!(rt.state.workbench.open, "first browser tool must auto-reveal Workbench");
+        assert_eq!(rt.state.workbench.browser_pane.tab_id, agent_tab);
+
+        // 2. If user manually closes Workbench mid-run, subsequent tools in the SAME run must NOT
+        //    force Workbench back open (ZCode `shouldReveal` parity), while keeping preview card live.
+        rt.update(|s, _| s.workbench.open = false);
+        let snap_ev = ThreadEvent {
+            seq: 102,
+            thread_id: ThreadId(active_tid.clone()),
+            run_id: Some(RunId("run_bu_1".into())),
+            created_at: "2026-12-07T00:00:01Z".into(),
+            payload: ThreadEventPayload::ToolStarted {
+                tool_id: "tool_bu_2".into(),
+                tool_name: "mcp__pigcode-browser-use__browser_snapshot".into(),
+                summary: Some("抓取 AX 快照".into()),
+                input: Some(serde_json::json!({ "tabId": agent_tab })),
+                parent_tool_use_id: None,
+            },
+        };
+        rt.update(|s, _| s.observe_automation_thread_event(&snap_ev));
+        rt.frame(0.0);
+        assert!(
+            !rt.state.workbench.open,
+            "second tool in same run must respect user closing Workbench"
+        );
+        assert!(rt.find("automation-live-preview-card").is_some());
+
+        // 3. Clicking `直达浏览器` jumps straight into the real interactive Workbench Browser tab.
+        rt.click("automation-preview-jump-btn");
+        rt.frame(0.0);
+        assert!(rt.state.workbench.open);
+        assert_eq!(rt.state.workbench.browser_pane.tab_id, agent_tab);
+        assert!(rt.state.workbench.active_tab().is_some_and(|t| {
+            t.kind == crate::state::WorkbenchTabKind::Browser
+        }));
+
+        // 4. Dismissing hides the inline card cleanly.
+        rt.click("automation-preview-dismiss-btn");
+        rt.frame(0.0);
+        assert!(rt.find("automation-live-preview-card").is_none());
+    }
+
+    #[test]
+    fn composer_context_popover_renders_openbot_segmented_bar() {
+        let mut rt = Runtime::new(
+            DesktopState::default(),
+            view,
+            (1320.0, 860.0),
+            Env::new(true, 2.0),
+        );
+        rt.update(|s, _| scene_composer_context_popover_light(s));
+        rt.frame(0.0);
+        assert!(rt.find("composer-context-popover").is_some());
+        assert!(rt.find("composer-context-segmented-bar").is_some());
     }
 }

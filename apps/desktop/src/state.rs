@@ -3884,6 +3884,28 @@ pub struct UserMessageMenuState {
 }
 
 /// Complete desktop application state.
+/// Kind of live automation preview pinned in the active thread panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AutomationPreviewKind {
+    Browser,
+    ComputerUse,
+}
+
+/// Live preview metadata for an active (or recently completed) Browser Use / Computer Use task
+/// in a thread, backing the inline live-preview card and one-click jump to the real Workbench pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomationLivePreview {
+    pub thread_id: String,
+    pub run_id: Option<String>,
+    pub kind: AutomationPreviewKind,
+    pub tab_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub action_label: String,
+    pub active: bool,
+    pub dismissed: bool,
+}
+
 pub struct DesktopState {
     pub store: ClientStore,
     pub live_mode: bool,
@@ -4063,6 +4085,11 @@ pub struct DesktopState {
     pub thread_details_popover_open: bool,
     /// Transient composer context-window details popover open state.
     pub composer_context_popover_open: bool,
+    /// Inline live Browser Use / Computer Use preview pinned above the composer for the active thread.
+    pub active_automation_preview: Option<AutomationLivePreview>,
+    /// Tracks `(run_id, kind)` pairs that already auto-revealed the right-hand Workbench pane once
+    /// (ZCode `shouldReveal` parity: respects user closing Workbench mid-run).
+    pub auto_revealed_automation_runs: HashSet<String>,
     pub pending_restore_thread_id: Option<String>,
     pub restored_initial_thread: bool,
     pub pairing_poll_counter: u32,
@@ -4549,6 +4576,8 @@ impl Default for DesktopState {
             thread_details_open: false,
             thread_details_popover_open: false,
             composer_context_popover_open: false,
+            active_automation_preview: None,
+            auto_revealed_automation_runs: HashSet::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -4797,6 +4826,8 @@ impl DesktopState {
             thread_details_open: false,
             thread_details_popover_open: false,
             composer_context_popover_open: false,
+            active_automation_preview: None,
+            auto_revealed_automation_runs: HashSet::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,

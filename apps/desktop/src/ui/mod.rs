@@ -329,6 +329,11 @@ pub fn view(state: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
 fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &mut Vec<El>) {
     use pigcode_browser_engine::TabControlState;
 
+    // Yield to the richer inline live-preview card when it is already visible on the active thread.
+    if state.nav == PrimaryNav::Home && state.active_thread_automation_preview().is_some() {
+        return;
+    }
+
     let cu = &state.workbench.computer_use_pane;
     let bp = &state.workbench.browser_pane;
     let cu_tripped = cu.kill_switch.is_tripped();
@@ -396,7 +401,23 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
             "pip-view-browser",
             "查看",
             t.text_secondary,
-            |s| s.open_workbench_browser(None),
+            |s| {
+                if let Some(preview) = s.active_automation_preview.clone()
+                    && preview.kind == crate::state::AutomationPreviewKind::Browser
+                {
+                    let url_hint = preview
+                        .subtitle
+                        .starts_with("http")
+                        .then_some(preview.subtitle.as_str());
+                    s.open_workbench_browser_tab(
+                        &preview.tab_id,
+                        Some(&preview.thread_id),
+                        url_hint,
+                    );
+                } else {
+                    s.open_workbench_browser(None);
+                }
+            },
         ));
         match bp.control_state {
             TabControlState::AgentControlled { .. } => {
