@@ -1,12 +1,11 @@
 //! Cross-platform OS backend trait (`PlatformBackend`) + per-OS capability stub.
 //!
-//! Concrete OS FFI drivers (macOS `ScreenCaptureKit`+`AXUIElement`+`CGEvent`, Windows
-//! `WGC/DXGI`+`IUIAutomation`+`SendInput`, Linux `smithay`/`wlroots`/Portal+`libei`+`AT-SPI2`)
-//! implement this trait in isolated OS-specific modules without exposing any `unsafe` to callers.
+//! The OS-specific drivers implement this trait without exposing native handles to callers.
 
 use std::future::Future;
 use std::pin::Pin;
 
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::geometry::{DisplayInfo, RectU32};
@@ -18,6 +17,141 @@ use crate::types::{
 /// Boxed future helper matching `pigcode-host` conventions without adding `async-trait`.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// The strongest evidence available for delivery of an input action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionDelivery {
+    NotApplicable,
+    NotDelivered,
+    DeliveryUncertain,
+    DeliveredUnverified,
+    DeliveredVerified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionRetry {
+    NotApplicable,
+    Safe,
+    ObserveFirst,
+    NotNeeded,
+}
+
+/// A specific postcondition actually observed by the native backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionVerification {
+    ValueReadBack,
+    ToggleStateChanged,
+    ControlStateReadBack,
+    WindowBoundsReadBack,
+    SelectionConfirmed,
+    ForegroundApplication,
+    ForegroundWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ActionReceipt {
+    pub delivery: ActionDelivery,
+    pub retry: ActionRetry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<ActionVerification>,
+}
+
+impl ActionReceipt {
+    pub(crate) const fn observation() -> Self {
+        Self::new(ActionDelivery::NotApplicable, ActionRetry::NotApplicable)
+    }
+
+    pub(crate) const fn not_delivered() -> Self {
+        Self::new(ActionDelivery::NotDelivered, ActionRetry::Safe)
+    }
+
+    const fn new(delivery: ActionDelivery, retry: ActionRetry) -> Self {
+        Self {
+            delivery,
+            retry,
+            verification: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ActionExecution {
+    pub text: String,
+    pub receipt: ActionReceipt,
+}
+
+impl ActionExecution {
+    #[must_use]
+    pub fn new(text: impl Into<String>, verification: Option<ActionVerification>) -> Self {
+        match verification {
+            Some(evidence) => Self::verified(text, evidence),
+            None => Self::submitted(text),
+        }
+    }
+
+    #[must_use]
+    pub fn submitted(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            receipt: ActionReceipt::new(
+                ActionDelivery::DeliveredUnverified,
+                ActionRetry::ObserveFirst,
+            ),
+        }
+    }
+
+    /// The live control already reported the exact requested state; no input was dispatched.
+    #[must_use]
+    pub fn unchanged_state(desired: bool) -> Self {
+        Self::unchanged(
+            format!("控件已是请求状态 {desired}"),
+            Some(ActionVerification::ControlStateReadBack),
+        )
+    }
+
+    /// The requested state required no mutation.
+    #[must_use]
+    pub fn unchanged(text: impl Into<String>, verification: Option<ActionVerification>) -> Self {
+        Self {
+            text: text.into(),
+            receipt: ActionReceipt {
+                delivery: ActionDelivery::NotDelivered,
+                retry: ActionRetry::NotNeeded,
+                verification,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn verified(text: impl Into<String>, verification: ActionVerification) -> Self {
+        Self {
+            text: text.into(),
+            receipt: ActionReceipt {
+                delivery: ActionDelivery::DeliveredVerified,
+                retry: ActionRetry::NotNeeded,
+                verification: Some(verification),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureFreshness {
+    Verified,
+    Unverified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureScope {
+    Window,
+    Display,
+    PortalSelection,
+}
+
 /// Raw RGBA capture frame produced by an OS backend prior to redaction & guarded encoding.
 #[derive(Debug, Clone)]
 pub struct RawCaptureFrame {
@@ -25,6 +159,9 @@ pub struct RawCaptureFrame {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub display: DisplayInfo,
+    /// Whether the platform supplied a fresh frame with verifiable source timing.
+    pub freshness: CaptureFreshness,
+    pub scope: CaptureScope,
     /// Sensitive third-party window rectangles (in capture pixel space) to black-box redact.
     pub sensitive_rects: Vec<RectU32>,
 }
@@ -40,6 +177,30 @@ pub enum BackendError {
     NotConnected { os: &'static str, detail: String },
     #[error("desktop input or capture failed: {0}")]
     Execution(String),
+    #[error("{0}")]
+    ActionNotDelivered(String),
+}
+
+impl BackendError {
+    /// Marks a native failure proved to have happened before any input was dispatched.
+    #[must_use]
+    pub fn before_delivery(self) -> Self {
+        match self {
+            Self::ActionNotDelivered(_) => self,
+            _ => Self::ActionNotDelivered(self.to_string()),
+        }
+    }
+
+    pub(crate) fn failed_action_receipt(&self) -> ActionReceipt {
+        if matches!(
+            self,
+            Self::ActionNotDelivered(_) | Self::NotConnected { .. }
+        ) {
+            ActionReceipt::not_delivered()
+        } else {
+            ActionReceipt::new(ActionDelivery::DeliveryUncertain, ActionRetry::ObserveFirst)
+        }
+    }
 }
 
 /// Unified async interface implemented by macOS, Windows, Linux, and mock backends.
@@ -56,17 +217,43 @@ pub trait PlatformBackend: Send + Sync {
     /// Lists visible top-level windows with verified [`crate::policy::AppIdentity`].
     fn list_windows(&self) -> BoxFuture<'_, Result<Vec<WindowInfo>, BackendError>>;
 
-    /// Inspects the live target window & field sensitivity right before an action executes (anti-race).
-    fn inspect_target(
-        &self,
-        coordinate: Option<[i32; 2]>,
-    ) -> BoxFuture<'_, Result<TargetContext, BackendError>>;
+    /// Resolves the window or element that will actually receive this action so the Host can
+    /// check its identity and sensitivity before authorizing delivery.
+    fn inspect_target<'a>(
+        &'a self,
+        action: &'a ComputerAction,
+        window_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<TargetContext, BackendError>>;
 
-    /// Captures a window (via `SCContentFilter(desktopIndependentWindow:)` / WGC `HWND`) or display.
+    /// Captures a window or display. Backends report the freshness they can prove.
     fn capture_rgba(
         &self,
         window_id: Option<&str>,
     ) -> BoxFuture<'_, Result<RawCaptureFrame, BackendError>>;
+
+    fn capture_display(
+        &self,
+        _display_id: &str,
+    ) -> BoxFuture<'_, Result<RawCaptureFrame, BackendError>> {
+        Box::pin(async {
+            Err(BackendError::NotFound(
+                "该后端不支持按显示器截图".to_owned(),
+            ))
+        })
+    }
+
+    /// Captures one explicitly requested screenshot. A backend can open a system picker here.
+    fn capture_screenshot(
+        &self,
+        window_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<RawCaptureFrame, BackendError>> {
+        self.capture_rgba(window_id)
+    }
+
+    /// Describes the scope of a system-picker screenshot for the Host approval prompt.
+    fn screenshot_consent(&self, _window_id: Option<&str>) -> Option<&'static str> {
+        None
+    }
 
     /// Extracts a bounded semantic accessibility tree (`AXUIElement` / `IUIAutomation` / `AT-SPI2`).
     fn ax_snapshot(
@@ -78,12 +265,13 @@ pub trait PlatformBackend: Send + Sync {
     /// Returns current global logical cursor coordinates `[x, y]`.
     fn cursor_position(&self) -> BoxFuture<'_, Result<[i32; 2], BackendError>>;
 
-    /// Executes a single mutating action (AX semantic or synthesized input with CJK safety).
-    fn execute_action(
-        &self,
-        action: &ComputerAction,
+    /// Executes a single mutating action against the target that was authorized.
+    fn execute_action<'a>(
+        &'a self,
+        action: &'a ComputerAction,
+        target: &'a TargetContext,
         synthetic_event_magic: u64,
-    ) -> BoxFuture<'_, Result<String, BackendError>>;
+    ) -> BoxFuture<'a, Result<ActionExecution, BackendError>>;
 }
 
 /// Default compile-safe platform backend reporting OS-specific tier recommendations before
@@ -176,10 +364,11 @@ impl PlatformBackend for StubPlatformBackend {
         })
     }
 
-    fn inspect_target(
-        &self,
-        _coordinate: Option<[i32; 2]>,
-    ) -> BoxFuture<'_, Result<TargetContext, BackendError>> {
+    fn inspect_target<'a>(
+        &'a self,
+        _action: &'a ComputerAction,
+        _window_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<TargetContext, BackendError>> {
         Box::pin(async {
             Err(BackendError::NotConnected {
                 os: Self::current_os(),
@@ -222,11 +411,12 @@ impl PlatformBackend for StubPlatformBackend {
         })
     }
 
-    fn execute_action(
-        &self,
-        _action: &ComputerAction,
+    fn execute_action<'a>(
+        &'a self,
+        _action: &'a ComputerAction,
+        _target: &'a TargetContext,
         _synthetic_event_magic: u64,
-    ) -> BoxFuture<'_, Result<String, BackendError>> {
+    ) -> BoxFuture<'a, Result<ActionExecution, BackendError>> {
         Box::pin(async {
             Err(BackendError::NotConnected {
                 os: Self::current_os(),

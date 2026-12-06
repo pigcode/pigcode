@@ -21,10 +21,13 @@ pub mod runner;
 pub mod server;
 pub mod transport;
 
-pub use ax_prune::{DEFAULT_MAX_AX_BYTES, PrunedAxNode, PrunedAxSnapshot, prune_cdp_ax_tree};
+pub use ax_prune::{
+    BrowserNodeSource, DEFAULT_MAX_AX_BYTES, PrunedAxNode, PrunedAxSnapshot, SnapshotFilterOpts,
+    prune_cdp_ax_tree,
+};
 pub use cdp::{
     CdpError, CdpEvent, CdpSession, CdpTransport, ConsoleDiagnostic, DiagnosticsBuffer,
-    DiagnosticsDelta, NetworkFailureDiagnostic,
+    DiagnosticsDelta, NetworkFailureDiagnostic, NetworkRequestEntry,
 };
 pub use cef_runtime::{
     CefOsrConfig, CefRuntimeProbe, TARGET_CEF_MAJOR_VERSION, default_lazy_cef_dir,
@@ -42,10 +45,10 @@ pub use profile::{
 pub use recorder::{RecordedAction, RecordingSession, SkillDraft, compile_recording_to_skill_md};
 pub use runner::{
     BrowserAction, BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt,
-    BrowserBatchReport, BrowserBatchRequest, BrowserRunner, BrowserStepResult,
+    BrowserBatchReport, BrowserBatchRequest, BrowserRunner, BrowserStepResult, BrowserStopReason,
 };
 pub use server::{BrowserEngineServerHandle, start_browser_engine_server};
 pub use transport::{
-    SidecarClient, default_sidecar_socket_path, frame_buffer_dir, read_shm_frame,
-    resolve_shm_frame_path, windows_pipe_name, write_shm_frame,
+    SidecarClient, default_sidecar_socket_path, frame_buffer_dir, prepare_sidecar_runtime_dir,
+    read_shm_frame, resolve_shm_frame_path, windows_pipe_name, write_shm_frame,
 };

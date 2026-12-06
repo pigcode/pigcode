@@ -9,7 +9,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Uri, header};
 use hyper_util::rt::TokioIo;
 use pigcode_computer_use::{
-    AppIdentity, AxNode, BackendError, DisplayInfo, ExecutionTier, PermissionState,
+    AppIdentity, AxNode, BackendError, ComputerAction, DisplayInfo, ExecutionTier, PermissionState,
     PermissionStatus, PlatformBackend, RectI32, TargetContext, WindowInfo,
     backend::{BoxFuture, RawCaptureFrame},
 };
@@ -72,12 +72,16 @@ impl PlatformBackend for TestCuBackend {
         })
     }
 
-    fn inspect_target(
-        &self,
-        _coordinate: Option<[i32; 2]>,
-    ) -> BoxFuture<'_, Result<TargetContext, BackendError>> {
+    fn inspect_target<'a>(
+        &'a self,
+        _action: &'a ComputerAction,
+        window_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<TargetContext, BackendError>> {
         let app = self.app.clone();
         Box::pin(async move {
+            if window_id.is_some_and(|id| id != "win_notes") {
+                return Err(BackendError::NotFound("invalid fixture window".to_owned()));
+            }
             Ok(TargetContext {
                 window: Some(WindowInfo {
                     window_id: "win_notes".to_owned(),
@@ -97,9 +101,16 @@ impl PlatformBackend for TestCuBackend {
 
     fn capture_rgba(
         &self,
-        _window_id: Option<&str>,
+        window_id: Option<&str>,
     ) -> BoxFuture<'_, Result<RawCaptureFrame, BackendError>> {
-        Box::pin(async {
+        let has_frame = window_id != Some("atspi:fixture");
+        Box::pin(async move {
+            if !has_frame {
+                return Err(BackendError::NotConnected {
+                    os: "linux",
+                    detail: "Fixture window only exposes its AX tree".to_owned(),
+                });
+            }
             Ok(RawCaptureFrame {
                 width: 32,
                 height: 32,
@@ -117,29 +128,55 @@ impl PlatformBackend for TestCuBackend {
                     is_primary: true,
                 },
                 sensitive_rects: Vec::new(),
+                freshness: pigcode_computer_use::CaptureFreshness::Unverified,
+                scope: pigcode_computer_use::CaptureScope::Window,
             })
         })
     }
 
     fn ax_snapshot(
         &self,
-        _window_id: Option<&str>,
+        window_id: Option<&str>,
         _max_depth: u8,
     ) -> BoxFuture<'_, Result<Vec<AxNode>, BackendError>> {
-        Box::pin(async { Ok(Vec::new()) })
+        let window_only = window_id == Some("atspi:fixture");
+        Box::pin(async move {
+            Ok(window_only
+                .then(|| AxNode {
+                    id: "fixture-button".to_owned(),
+                    role: "button".to_owned(),
+                    name: Some("Wayland fixture button".to_owned()),
+                    value: None,
+                    bounds: None,
+                    enabled: true,
+                    focused: false,
+                    is_password: false,
+                    supports_press: true,
+                    supports_set_value: false,
+                    checked: None,
+                    expanded: None,
+                })
+                .into_iter()
+                .collect())
+        })
     }
 
     fn cursor_position(&self) -> BoxFuture<'_, Result<[i32; 2], BackendError>> {
         Box::pin(async { Ok([16, 16]) })
     }
 
-    fn execute_action(
-        &self,
-        action: &pigcode_computer_use::ComputerAction,
+    fn execute_action<'a>(
+        &'a self,
+        action: &'a ComputerAction,
+        _target: &'a TargetContext,
         _magic: u64,
-    ) -> BoxFuture<'_, Result<String, BackendError>> {
+    ) -> BoxFuture<'a, Result<pigcode_computer_use::ActionExecution, BackendError>> {
         let name = action.kind_name().to_owned();
-        Box::pin(async move { Ok(format!("ok:{name}")) })
+        Box::pin(async move {
+            Ok(pigcode_computer_use::ActionExecution::submitted(format!(
+                "ok:{name}"
+            )))
+        })
     }
 }
 
@@ -291,244 +328,6 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
             .any(|t| t.name == "browser_compile_skill")
     );
 
-    // 4. Call `computer_screenshot` over HTTP -> receives multimodal Text + ImageContent PNG!
-    let shot_resp = post_mcp_jsonrpc(
-        &cu_sub.computer_use_endpoint().url,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 10,
-            "method": "tools/call",
-            "params": {
-                "name": "computer_screenshot",
-                "arguments": {}
-            }
-        }),
-    )
-    .await;
-    assert_eq!(shot_resp["result"]["isError"], false);
-    let blocks = shot_resp["result"]["content"]
-        .as_array()
-        .expect("content array");
-    assert_eq!(blocks.len(), 2);
-    assert_eq!(blocks[0]["type"], "text");
-    assert_eq!(blocks[1]["type"], "image");
-    assert_eq!(blocks[1]["mimeType"], "image/png");
-    assert!(!blocks[1]["data"].as_str().unwrap_or("").is_empty());
-
-    // 4b. Call `computer_appshot` over HTTP -> returns screenshot ImageContent + AX snapshot in one batch!
-    let appshot_resp = post_mcp_jsonrpc(
-        &cu_sub.computer_use_endpoint().url,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 100,
-            "method": "tools/call",
-            "params": {
-                "name": "computer_appshot",
-                "arguments": {}
-            }
-        }),
-    )
-    .await;
-    assert_eq!(appshot_resp["result"]["isError"], false);
-    let app_blocks = appshot_resp["result"]["content"]
-        .as_array()
-        .expect("appshot content blocks");
-    assert_eq!(app_blocks.len(), 2);
-    assert_eq!(app_blocks[1]["type"], "image");
-    assert!(
-        app_blocks[0]["text"]
-            .as_str()
-            .unwrap_or("")
-            .contains("\"title\": \"Appshot\"")
-    );
-
-    // 5. Call `browser_compile_skill` over HTTP -> compiles SKILL.md with secret redacted!
-    let skill_resp = post_mcp_jsonrpc(
-        &cu_sub.browser_use_endpoint().url,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 11,
-            "method": "tools/call",
-            "params": {
-                "name": "browser_compile_skill",
-                "arguments": {
-                    "slug": "login-smoke",
-                    "displayName": "Login Smoke",
-                    "description": "Smoke test",
-                    "steps": [
-                        { "kind": "input_text", "field_name": "密码", "value": "TopSecret999", "is_sensitive": true }
-                    ]
-                }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(skill_resp["result"]["isError"], false);
-    let skill_text = skill_resp["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(!skill_text.contains("TopSecret999"));
-    assert!(skill_text.contains("browser_request_human"));
-
-    // Invalid input is rejected before the Sidecar receives a navigation. A failed tab
-    // creation must not report success or prevent a subsequent open with a valid profile.
-    let browser_url = &cu_sub.browser_use_endpoint().url;
-    let invalid = post_mcp_jsonrpc(
-        browser_url,
-        json!({
-            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
-            "params": {
-                "name": "browser_open",
-                "arguments": { "tabId": "qa_invalid_url", "url": "invalid URL" }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(invalid["result"]["isError"], true, "{invalid}");
-    let listing = post_mcp_jsonrpc(
-        browser_url,
-        json!({
-            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
-            "params": { "name": "browser_list_tabs", "arguments": {} }
-        }),
-    )
-    .await;
-    assert!(!listing.to_string().contains("qa_invalid_url"));
-
-    for (profile, want_error) in [("thread", true), ("shared", false)] {
-        let opened = post_mcp_jsonrpc(
-            browser_url,
-            json!({
-                "jsonrpc": "2.0", "id": 23, "method": "tools/call",
-                "params": {
-                    "name": "browser_open",
-                    "arguments": { "tabId": "qa_profile_retry", "threadId": "", "profile": profile }
-                }
-            }),
-        )
-        .await;
-        assert_eq!(opened["result"]["isError"], want_error, "{opened}");
-    }
-
-    // 5b. Call live `browser_run` (navigate -> snapshot -> screenshot) over HTTP MCP -> zero-port Sidecar IPC!
-    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind local test http");
-    let http_addr = http_listener.local_addr().expect("local http addr");
-    let request_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let requests = Arc::clone(&request_count);
-    let http_task = tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        loop {
-            let Ok((mut s, _)) = http_listener.accept().await else {
-                break;
-            };
-            let mut buf = [0u8; 512];
-            if s.read(&mut buf).await.is_ok_and(|len| len != 0) {
-                requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            let body = "<html><head><title>Live Browser MCP</title></head><body><button>Ship It</button></body></html>";
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            drop(s.write_all(resp.as_bytes()).await);
-        }
-    });
-
-    let stopped = post_mcp_jsonrpc(
-        browser_url,
-        json!({
-            "jsonrpc": "2.0", "id": 24, "method": "tools/call",
-            "params": {
-                "name": "browser_run",
-                "arguments": {
-                    "tabId": "qa_stopped_before_navigation",
-                    "actions": [
-                        { "action": "click", "ref_id": "missing" },
-                        { "action": "navigate", "url": format!("http://{http_addr}/") }
-                    ]
-                }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(stopped["result"]["isError"], true);
-    assert_eq!(request_count.load(std::sync::atomic::Ordering::Relaxed), 0);
-
-    let browser_run_resp = post_mcp_jsonrpc(
-        &cu_sub.browser_use_endpoint().url,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 12,
-            "method": "tools/call",
-            "params": {
-                "name": "browser_run",
-                "arguments": {
-                    "tabId": "tab_mcp_e2e",
-                    "actions": [
-                        { "action": "navigate", "url": format!("http://{http_addr}/") },
-                        { "action": "snapshot" },
-                        { "action": "screenshot", "full_page": false }
-                    ]
-                }
-            }
-        }),
-    )
-    .await;
-    http_task.abort();
-    assert_eq!(browser_run_resp["result"]["isError"], false);
-    let br_blocks = browser_run_resp["result"]["content"]
-        .as_array()
-        .expect("browser_run content blocks");
-    assert_eq!(br_blocks.len(), 2);
-    assert!(
-        br_blocks[0]["text"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Ship It")
-    );
-    assert_eq!(br_blocks[1]["type"], "image");
-    assert_eq!(br_blocks[1]["mimeType"], "image/png");
-    assert!(!br_blocks[1]["data"].as_str().unwrap_or("").is_empty());
-
-    // 5c. Verify `browser_list_tabs` and `browser_diagnostics` work against the active sidecar tab.
-    let list_tabs_resp = post_mcp_jsonrpc(
-        &cu_sub.browser_use_endpoint().url,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 13,
-            "method": "tools/call",
-            "params": { "name": "browser_list_tabs", "arguments": {} }
-        }),
-    )
-    .await;
-    assert_eq!(list_tabs_resp["result"]["isError"], false);
-    assert!(
-        list_tabs_resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or("")
-            .contains("tab_mcp_e2e")
-    );
-
-    let diag_resp = post_mcp_jsonrpc(
-        &cu_sub.browser_use_endpoint().url,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 14,
-            "method": "tools/call",
-            "params": { "name": "browser_diagnostics", "arguments": { "tabId": "tab_mcp_e2e" } }
-        }),
-    )
-    .await;
-    assert_eq!(diag_resp["result"]["isError"], false);
-    assert!(
-        diag_resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or("")
-            .contains("networkFailures")
-    );
-
-    // 6. Verify HostApprovalGate suspends on ApprovalBridge::request_host_tool_approval and
-    // request_host_question (human takeover) and resumes cleanly even in FullAccess mode!
     let storage = runtime.storage().expect("storage").clone();
     let project = storage
         .create_project(NewProject {
@@ -579,30 +378,576 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
         .await
         .expect("run");
 
+    let bridge = runtime.mcp_bridge_handle().expect("bridge");
+    let (_owner, cancel) = pigcode_host::agents::CancelSignal::channel();
+    let ctx = pigcode_host::agents::ToolCallContext {
+        host_id: runtime.host_id(),
+        thread_id: thread.id.clone(),
+        run_id: run.id.clone(),
+        bot_id: None,
+        initiator_kind: "fixture".into(),
+        root_run_id: None,
+        handoff_depth: 0,
+        cancel,
+    };
+    let lease = bridge
+        .issue_subroute_session(ctx.clone(), "browser-use")
+        .unwrap();
+    let computer = bridge
+        .issue_subroute_session(ctx.clone(), "computer-use")
+        .unwrap();
+    let browser_url = &lease.endpoint().url;
+    let computer_url = &computer.endpoint().url;
+    let permissions = |args| json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"computer_permissions","arguments":args}});
+    let public =
+        post_mcp_jsonrpc(&cu_sub.computer_use_endpoint().url, permissions(json!({}))).await;
+    assert_eq!(public["result"]["isError"], true);
+    for args in [
+        json!({"threadId":"other"}),
+        json!({"runId":"other"}),
+        json!({"runId":false}),
+    ] {
+        let denied = post_mcp_jsonrpc(computer_url, permissions(args)).await;
+        assert_eq!(denied["result"]["isError"], true);
+    }
+    let catalog = post_mcp_jsonrpc(
+        computer_url,
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/list"}),
+    )
+    .await;
+    for tool in catalog["result"]["tools"].as_array().unwrap() {
+        let schema = &tool["inputSchema"];
+        for field in ["threadId", "runId"] {
+            assert!(schema["properties"].get(field).is_none());
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|f| f == field))
+            );
+        }
+    }
+    // 4. Call `computer_screenshot` over HTTP -> receives multimodal Text + ImageContent PNG!
+    let shot_resp = post_mcp_jsonrpc(
+        computer_url,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "computer_screenshot",
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(shot_resp["result"]["isError"], false);
+    let blocks = shot_resp["result"]["content"]
+        .as_array()
+        .expect("content array");
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["mimeType"], "image/png");
+    assert!(!blocks[1]["data"].as_str().unwrap_or("").is_empty());
+
+    let report: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap()).unwrap();
+    let attachment = pigcode_protocol::AttachmentId(
+        report["steps"][0]["attachmentId"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    );
+    assert!(
+        storage
+            .get_attachment(attachment.clone(), Some(thread.id.clone()))
+            .await
+            .is_ok()
+    );
+    assert!(storage.get_attachment(attachment, None).await.is_err());
+    let audit = std::fs::read_to_string(dir.path().join("logs/computer-use-audit.jsonl")).unwrap();
+    let entry: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(entry["threadId"], thread.id.0);
+    assert_eq!(entry["runId"], run.id.0);
+
+    // 4b. Call `computer_appshot` over HTTP -> returns screenshot ImageContent + AX snapshot in one batch!
+    let appshot_resp = post_mcp_jsonrpc(
+        computer_url,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "computer_appshot",
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(appshot_resp["result"]["isError"], false);
+    let app_blocks = appshot_resp["result"]["content"]
+        .as_array()
+        .expect("appshot content blocks");
+    assert_eq!(app_blocks.len(), 2);
+    assert_eq!(app_blocks[1]["type"], "image");
+    assert!(
+        app_blocks[0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("\"title\": \"Appshot\"")
+    );
+
+    for (tool, actions) in [
+        ("computer_appshot", json!(null)),
+        (
+            "computer_run",
+            json!([{ "action": "screenshot" }, { "action": "ax_snapshot" }]),
+        ),
+    ] {
+        let is_appshot = tool == "computer_appshot";
+        let response = post_mcp_jsonrpc(
+            computer_url,
+            json!({
+                "jsonrpc": "2.0", "id": 140, "method": "tools/call",
+                "params": { "name": tool, "arguments": { "windowId": "atspi:fixture", "actions": actions } }
+            }),
+        ).await;
+        let result = &response["result"];
+        assert_eq!(result["isError"], !is_appshot);
+        let blocks = result["content"].as_array().expect("structured result");
+        assert_eq!(
+            blocks.len(),
+            1,
+            "a scoped failure cannot return a desktop capture"
+        );
+        let report: Value =
+            serde_json::from_str(blocks[0]["text"].as_str().unwrap()).expect("report");
+        assert_eq!(report["partialObservation"], is_appshot);
+        assert_eq!(report["steps"][0]["ok"], false);
+        assert_eq!(report["steps"][1]["skipped"], !is_appshot);
+        if is_appshot {
+            assert!(
+                report["steps"][1]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Wayland fixture button")
+            );
+        }
+    }
+
+    let scoped = post_mcp_jsonrpc(
+        computer_url,
+        json!({
+            "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+            "params": {
+                "name": "computer_run",
+                "arguments": {
+                    "windowId": "stale-fixture-window",
+                    "actions": [{ "action": "click", "button": "left", "coordinate": [16, 16] }]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(scoped["result"]["isError"], true);
+    let scoped_report: Value = serde_json::from_str(
+        scoped["result"]["content"][0]["text"]
+            .as_str()
+            .expect("scoped report"),
+    )
+    .expect("scoped report JSON");
+    assert_eq!(
+        scoped_report["steps"][0]["receipt"]["delivery"],
+        "not_delivered"
+    );
+    assert_eq!(scoped_report["steps"][0]["receipt"]["retry"], "safe");
+    assert!(
+        scoped["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("invalid fixture window")
+    );
+
+    let check = |args| json!({"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"browser_check_url","arguments":args}});
+    let public = post_mcp_jsonrpc(
+        &cu_sub.browser_use_endpoint().url,
+        check(json!({"url":"https://example.com"})),
+    )
+    .await;
+    assert_eq!(public["result"]["isError"], true);
+    let mismatched = post_mcp_jsonrpc(
+        browser_url,
+        check(json!({"url":"https://example.com","runId":"another-run"})),
+    )
+    .await;
+    assert_eq!(mismatched["result"]["isError"], true);
+    let verified = post_mcp_jsonrpc(browser_url, check(json!({"url":"https://example.com"}))).await;
+    assert_eq!(verified["result"]["isError"], false);
+    // 5. Call `browser_compile_skill` over HTTP -> compiles SKILL.md with secret redacted!
+    let skill_resp = post_mcp_jsonrpc(
+        browser_url,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_compile_skill",
+                "arguments": {
+                    "slug": "login-smoke",
+                    "displayName": "Login Smoke",
+                    "description": "Smoke test",
+                    "steps": [
+                        { "kind": "input_text", "field_name": "密码", "value": "TopSecret999", "is_sensitive": true }
+                    ]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(skill_resp["result"]["isError"], false);
+    let skill_text = skill_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!skill_text.contains("TopSecret999"));
+    assert!(skill_text.contains("browser_request_human"));
+
+    // Invalid input is rejected before the Sidecar receives a navigation. A failed tab
+    // creation must not report success or prevent a subsequent open with a valid profile.
+    let invalid = post_mcp_jsonrpc(
+        browser_url,
+        json!({
+            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+            "params": {
+                "name": "browser_open",
+                "arguments": { "tabId": "qa_invalid_url", "url": "invalid URL" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(invalid["result"]["isError"], true, "{invalid}");
+    let listing = post_mcp_jsonrpc(
+        browser_url,
+        json!({
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": { "name": "browser_list_tabs", "arguments": {} }
+        }),
+    )
+    .await;
+    assert!(!listing.to_string().contains("qa_invalid_url"));
+
+    if pigcode_browser_engine::discover_cef_sidecar_executable().is_some() {
+        for (profile, want_error) in [("thread", true), ("shared", false)] {
+            let opened = post_mcp_jsonrpc(
+            browser_url,
+            json!({
+                "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+                "params": {
+                    "name": "browser_open",
+                    "arguments": { "tabId": "qa_profile_retry", "threadId": if want_error { "" } else { &thread.id.0 }, "profile": profile }
+                }
+            }),
+        )
+        .await;
+            assert_eq!(opened["result"]["isError"], want_error, "{opened}");
+        }
+
+        // 5b. Call live `browser_run` (navigate -> snapshot -> screenshot) over HTTP MCP -> zero-port Sidecar IPC!
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test http");
+        let http_addr = http_listener.local_addr().expect("local http addr");
+        let request_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = Arc::clone(&request_count);
+        let http_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut s, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                if s.read(&mut buf).await.is_ok_and(|len| len != 0) {
+                    requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let body = r#"<!doctype html><title>Live Browser MCP</title><button>Ship It</button>
+                    <div onclick="this.textContent='Custom clicked'">Custom widget</div>
+                    <label for="notify">Notifications demo</label>
+                    <input id="notify" type="checkbox" style="display:none"
+                           onchange="document.querySelector('output').textContent='Checked '+this.checked">
+                    <output></output><input aria-label="Keyboard fixture" id="editor">
+                    <p id="keyState"></p><p id="wheelState"></p>
+                    <div id="leftPanel" style="position:absolute;top:75px;left:10px;width:150px;height:80px;overflow:auto"><div style="height:600px"></div></div>
+                    <div id="rightPanel" style="position:absolute;top:75px;left:230px;width:150px;height:80px;overflow:auto"><div style="height:600px"><button>Wheel anchor</button></div></div>
+                    <script>
+                    editor.onkeyup=e=>{if(e.isTrusted&&e.key==="ArrowLeft"&&e.code==="ArrowLeft"&&e.shiftKey)keyState.textContent="Observed Shift ArrowLeft"};
+                    rightPanel.onscroll=()=>{if(rightPanel.scrollTop>0&&leftPanel.scrollTop===0)wheelState.textContent="Right panel scrolled"};
+                    </script>"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(s.write_all(resp.as_bytes()).await);
+            }
+        });
+
+        let stopped = post_mcp_jsonrpc(
+            browser_url,
+            json!({
+                "jsonrpc": "2.0", "id": 24, "method": "tools/call",
+                "params": {
+                    "name": "browser_run",
+                    "arguments": {
+                        "tabId": "qa_stopped_before_navigation",
+                        "actions": [
+                            { "action": "click", "ref_id": "missing" },
+                            { "action": "navigate", "url": format!("http://{http_addr}/") }
+                        ]
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(stopped["result"]["isError"], true);
+        assert_eq!(request_count.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        let navigation = post_mcp_jsonrpc(
+            browser_url,
+            json!({"jsonrpc":"2.0","id":26,"method":"tools/call",
+            "params":{"name":"browser_run","arguments":{"tabId":"tab_mcp_e2e","actions":[
+                {"action":"navigate","url":format!("http://{http_addr}/")},
+                {"action":"screenshot","full_page":false}
+            ]}}}),
+        )
+        .await;
+        let result = &navigation["result"];
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        let report: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(report["completed"], false);
+        assert_eq!(report["stoppedReason"], "navigation");
+        assert_eq!(report["stoppedBeforeAction"], 1);
+        assert_eq!(report["completedSteps"], 1);
+
+        let browser_run_resp = post_mcp_jsonrpc(
+            browser_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_run",
+                    "arguments": {
+                        "tabId": "tab_mcp_e2e",
+                        "stopOnNavigation": false,
+                        "actions": [
+                            { "action": "navigate", "url": format!("http://{http_addr}/") },
+                            { "action": "snapshot" },
+                            { "action": "screenshot", "full_page": false }
+                        ]
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(browser_run_resp["result"]["isError"], false);
+        let br_blocks = browser_run_resp["result"]["content"]
+            .as_array()
+            .expect("browser_run content blocks");
+        assert_eq!(br_blocks.len(), 2);
+        assert!(
+            br_blocks[0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Ship It")
+        );
+        assert_eq!(br_blocks[1]["type"], "image");
+        assert_eq!(br_blocks[1]["mimeType"], "image/png");
+        assert!(!br_blocks[1]["data"].as_str().unwrap_or("").is_empty());
+
+        let captured: Value = serde_json::from_str(br_blocks[0]["text"].as_str().unwrap()).unwrap();
+        let nodes = captured["steps"][1]["snapshot"]["nodes"]
+            .as_array()
+            .unwrap();
+        let widget = nodes
+            .iter()
+            .find(|n| n["name"] == "Custom widget" && n["source"] == "dom")
+            .unwrap();
+        let label = nodes
+            .iter()
+            .find(|n| n["name"] == "Notifications demo" && n["source"] == "label")
+            .unwrap();
+        assert_eq!(label["checked"], false);
+        let after=post_mcp_jsonrpc(browser_url,json!({"jsonrpc":"2.0","id":29,"method":"tools/call",
+            "params":{"name":"browser_run","arguments":{"tabId":"tab_mcp_e2e","actions":[
+                {"action":"click","ref_id":widget["refId"]},{"action":"click","ref_id":label["refId"]},{"action":"snapshot"}
+            ]}}})).await;
+        http_task.abort();
+        assert_eq!(after["result"]["isError"], false, "{after}");
+        let report: Value =
+            serde_json::from_str(after["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let observed = &report["steps"][2]["snapshot"];
+        assert!(
+            observed["compactText"]
+                .as_str()
+                .unwrap()
+                .contains("Custom clicked")
+        );
+        assert!(
+            observed["compactText"]
+                .as_str()
+                .unwrap()
+                .contains("Checked true")
+        );
+        assert!(
+            observed["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["source"] == "label" && n["checked"] == true)
+        );
+
+        let nodes = observed["nodes"].as_array().unwrap();
+        let reference = |name: &str| {
+            nodes
+                .iter()
+                .find(|n| n["name"] == name && n["interactive"] == true)
+                .unwrap()["refId"]
+                .clone()
+        };
+        let input = post_mcp_jsonrpc(
+            browser_url,
+            json!({
+                "jsonrpc":"2.0","id":30,"method":"tools/call",
+                "params":{"name":"browser_run","arguments":{"tabId":"tab_mcp_e2e","actions":[
+                    {"action":"type","ref_id":reference("Keyboard fixture"),"text":"abcdef"},
+                    {"action":"press_key","key":"Shift+ArrowLeft"},
+                    {"action":"scroll","ref_id":reference("Wheel anchor"),"delta_y":160},
+                    {"action":"wait","text":"Right panel scrolled","timeout_ms":5000},
+                    {"action":"snapshot"}
+                ]}}
+            }),
+        )
+        .await;
+        assert_eq!(input["result"]["isError"], false, "{input}");
+        let effects: Value =
+            serde_json::from_str(input["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let observed = effects["steps"][4]["snapshot"]["compactText"]
+            .as_str()
+            .unwrap();
+        assert!(
+            observed.contains("Observed Shift ArrowLeft")
+                && observed.contains("Right panel scrolled"),
+            "{observed}"
+        );
+
+        // 5c. Verify `browser_list_tabs` and `browser_diagnostics` work against the active sidecar tab.
+        let list_tabs_resp = post_mcp_jsonrpc(
+            browser_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "browser_list_tabs", "arguments": {} }
+            }),
+        )
+        .await;
+        assert_eq!(list_tabs_resp["result"]["isError"], false);
+        assert!(
+            list_tabs_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("tab_mcp_e2e")
+        );
+
+        let diag_resp = post_mcp_jsonrpc(
+            browser_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": { "name": "browser_diagnostics", "arguments": { "tabId": "tab_mcp_e2e" } }
+            }),
+        )
+        .await;
+        assert_eq!(diag_resp["result"]["isError"], false);
+        assert!(
+            diag_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("networkFailures")
+        );
+        // A user who returns from the actual workbench also settles the matching chat card.
+        let mut notices = runtime.scheduler().unwrap().subscribe_events();
+        let route = browser_url.to_owned();
+        let ask = tokio::spawn(async move {
+            post_mcp_jsonrpc(&route, json!({"jsonrpc":"2.0","id":220,"method":"tools/call",
+                "params":{"name":"browser_request_human","arguments":{"tabId":"tab_mcp_e2e","reason":"fixture"}}})).await
+        });
+        timeout(Duration::from_secs(8), async {
+            loop {
+                if matches!(
+                    notices.recv().await,
+                    Ok(pigcode_protocol::HostEvent::RequestPending { .. })
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("card pending");
+        let paused = post_mcp_jsonrpc(
+            browser_url,
+            json!({"jsonrpc":"2.0","id":221,"method":"tools/call",
+            "params":{"name":"browser_snapshot","arguments":{"tabId":"tab_mcp_e2e"}}}),
+        )
+        .await;
+        assert_eq!(paused["result"]["isError"], true);
+        cu_sub
+            .ensure_browser_client()
+            .await
+            .unwrap()
+            .send_command(pigcode_browser_engine::BrowserCommand::ReturnToAgent {
+                tab_id: "tab_mcp_e2e".into(),
+            })
+            .await
+            .unwrap();
+        let answered = timeout(Duration::from_secs(8), ask)
+            .await
+            .expect("workbench settled card")
+            .unwrap();
+        let reply: Value =
+            serde_json::from_str(answered["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(reply["resumed"], true);
+    } else {
+        let unavailable = post_mcp_jsonrpc(
+            browser_url,
+            json!({"jsonrpc":"2.0","id":25,"method":"tools/call",
+            "params":{"name":"browser_open","arguments":{}}}),
+        )
+        .await;
+        assert_eq!(unavailable["result"]["isError"], true);
+        assert!(
+            unavailable["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("CEF")
+        );
+    }
+
+    // 6. Verify HostApprovalGate suspends on ApprovalBridge::request_host_tool_approval and
+    // request_host_question (human takeover) and resumes cleanly even in FullAccess mode!
     let approvals = runtime.scheduler().expect("scheduler").approvals().clone();
     let mut events = runtime.scheduler().expect("scheduler").subscribe_events();
     let (_cancel_ctrl, cancel_sig) = pigcode_host::agents::CancelSignal::channel();
     let gate = HostApprovalGate::new(approvals.clone(), cancel_sig);
 
-    let approval_task = tokio::spawn({
-        let gate = gate.clone();
-        let tid = thread.id.0.clone();
-        let rid = run.id.0.clone();
-        async move {
-            pigcode_computer_use::ApprovalGate::request_approval(
-                &gate,
-                pigcode_computer_use::ApprovalPrompt {
-                    thread_id: tid,
-                    run_id: rid,
-                    action_kind: "key".to_owned(),
-                    risk_level: pigcode_computer_use::RiskLevel::L3HighRisk,
-                    app_identity: None,
-                    summary: "确认高危快捷键 Cmd+Q".to_owned(),
-                    can_persist_app_grant: false,
-                },
-            )
-            .await
-        }
+    let route = computer_url.to_owned();
+    let approval_task = tokio::spawn(async move {
+        post_mcp_jsonrpc(
+            &route,
+            json!({"jsonrpc":"2.0","id":27,"method":"tools/call",
+            "params":{"name":"computer_run","arguments":{"windowId":"win_notes",
+                "actions":[{"action":"click","coordinate":[16,16],"button":"left"}]}}}),
+        )
+        .await
     });
 
     // Wait for HostEvent::RequestPending and approve it as Desktop/Mobile would!
@@ -610,6 +955,12 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
         loop {
             if let Ok(pigcode_protocol::HostEvent::RequestPending { request }) = events.recv().await
             {
+                assert_eq!(request.thread_id, thread.id);
+                assert_eq!(request.run_id, run.id);
+                assert_eq!(
+                    request.approval.as_ref().unwrap().tool_name,
+                    "computer_use::click"
+                );
                 break request.id;
             }
         }
@@ -623,11 +974,11 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
         .expect("respond approval");
     assert_eq!(action_state, RequestActionState::Applied);
 
-    let gate_outcome = approval_task.await.expect("join").expect("gate ok");
-    assert_eq!(
-        gate_outcome,
-        pigcode_computer_use::ApprovalOutcome::AllowOnce
-    );
+    let approved = approval_task.await.unwrap();
+    assert_eq!(approved["result"]["isError"], false, "{approved}");
+    let report: Value =
+        serde_json::from_str(approved["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(report["succeededActions"], 1);
 
     // 7. Verify Browser Use human takeover suspends on ApprovalBridge::request_host_question!
     let takeover_task = tokio::spawn({

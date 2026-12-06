@@ -571,6 +571,7 @@ impl HostRuntime {
             Some(mcp_bridge.endpoint()),
             Some(process_tree.clone()),
         );
+        scheduler.set_mcp_bridge(mcp_bridge.handle());
         scheduler.set_mcp_manager(Some(mcp_manager.clone()));
         scheduler.set_skills_manager(Some(skills_manager.clone()));
         let agent_usage = match options.agent_usage_config_override {

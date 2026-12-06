@@ -3053,3 +3053,207 @@ async fn run_scheduler_rewind_fork_and_compact_sync_workspace_timeline_and_agent
 
     harness.storage.shutdown().await.expect("shutdown db");
 }
+
+#[tokio::test]
+async fn desktop_and_browser_endpoints_are_issued_by_the_scheduler_and_expire_with_the_turn() {
+    use pigcode_host::capabilities::{CompiledMcpTransport, McpScanRoots, SkillScanRoots};
+    use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
+    use pigcode_protocol::methods::McpToggleParams;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = HostConfig::local_default();
+    cfg.profile_dir = dir.path().join("profile");
+    cfg.db_path = None;
+    let mut options = HostStartOptions::new(cfg);
+    options.lan_config_override = Some(None);
+    options.mcp_scan_roots_override = Some(McpScanRoots::default());
+    options.skill_scan_roots_override = Some(SkillScanRoots::default());
+    let (tx, mut turns) = tokio::sync::mpsc::unbounded_channel();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::clone(&resume);
+    let adapter = MockAdapter::new(
+        "fixture-browser",
+        Arc::new(move |_, _| {
+            let release = release.clone();
+            Box::pin(async move {
+                release.notified().await;
+                Ok(Default::default())
+            })
+        }),
+    )
+    .with_create_session(Arc::new(move |request| {
+        let endpoints = ["builtin:browser-use", "builtin:computer-use"].map(|id| {
+            let server = request
+                .compiled_mcp
+                .iter()
+                .find(|server| server.id == id)
+                .unwrap();
+            let CompiledMcpTransport::Http { url, .. } = &server.transport else {
+                panic!("expected HTTP transport")
+            };
+            url.clone()
+        });
+        tx.send(endpoints).unwrap();
+        Box::pin(async move {
+            Ok(AdapterSessionHandle {
+                session_id: request.host_session_id,
+                native_session_id: None,
+                live_only: false,
+            })
+        })
+    }));
+    options.extra_adapters.push(Arc::new(adapter));
+    options.computer_use_backend_override =
+        Some(Arc::new(pigcode_computer_use::StubPlatformBackend));
+    let mut host = HostRuntime::start_with_options(options).await.unwrap();
+    for id in ["builtin:browser-use", "builtin:computer-use"] {
+        host.mcp_manager()
+            .unwrap()
+            .toggle(
+                McpToggleParams {
+                    id: id.into(),
+                    enabled: true,
+                    project_id: None,
+                },
+                None,
+            )
+            .unwrap();
+    }
+    let storage = host.storage().unwrap();
+    let project = storage
+        .create_project(NewProject {
+            id: None,
+            name: "Browser".into(),
+            root_path: dir.path().display().to_string(),
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let thread = storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: project.id,
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "Browser".into(),
+            default_agent_id: "fixture-browser".into(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let scheduler = host.scheduler().unwrap();
+    let mut req = StartRunRequest::new(thread.id.clone(), "test run context");
+    req.enable_checkpoints = Some(false);
+    let started = scheduler.start_run(req).await.unwrap();
+    let [endpoint, desktop] = tokio::time::timeout(Duration::from_secs(10), turns.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let url = url::Url::parse(&endpoint).unwrap();
+    let addr = host.mcp_endpoint().unwrap().addr;
+    let body=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"browser_check_url","arguments":{"url":"https://example.com","threadId":thread.id,"runId":started.run_id}}}).to_string();
+    let request = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+        url.path(),
+        addr,
+        body.len(),
+        body
+    );
+    let (status, body) = send_raw_http_request(addr, &request).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["result"]["isError"],
+        false
+    );
+    let other_route = request.replace(url.path(), url.path().strip_suffix("/browser-use").unwrap());
+    assert_eq!(send_raw_http_request(addr, &other_route).await.0, 404);
+    let desktop_url = url::Url::parse(&desktop).unwrap();
+    let desktop_body=json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"computer_permissions","arguments":{}}}).to_string();
+    let desktop_request = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+        desktop_url.path(),
+        addr,
+        desktop_body.len(),
+        desktop_body
+    );
+    let (code, response) = send_raw_http_request(addr, &desktop_request).await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap()["result"]["isError"],
+        false
+    );
+    for (path, bad) in [
+        (desktop_url.path(), "browser-use"),
+        (url.path(), "computer-use"),
+    ] {
+        let base = path.rsplit_once('/').unwrap().0;
+        let wrong = desktop_request.replace(desktop_url.path(), &format!("{base}/{bad}"));
+        assert_eq!(send_raw_http_request(addr, &wrong).await.0, 404);
+    }
+    // Finish the adapter turn while a real desktop batch owns the desktop lease.
+    let batch=json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"computer_run",
+        "arguments":{"actions":[{"action":"wait","duration_ms":1},{"action":"wait","duration_ms":30000},
+            {"action":"cursor_position"}]}}}).to_string();
+    let pending = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+        desktop_url.path(),
+        addr,
+        batch.len(),
+        batch
+    );
+    let pending = tokio::spawn(async move { send_raw_http_request(addr, &pending).await });
+    let audit = dir.path().join("profile/logs/computer-use-audit.jsonl");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !std::fs::read_to_string(&audit)
+            .unwrap_or_default()
+            .contains("\"wait\"")
+        {
+            assert!(!pending.is_finished(), "batch exited before first action");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first step audited");
+    resume.notify_one();
+    scheduler.wait_for_run(&started.run_id).await.unwrap();
+    let (status, _) = tokio::time::timeout(Duration::from_secs(3), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, 403);
+    assert!(
+        !std::fs::read_to_string(audit)
+            .unwrap()
+            .contains("cursor_position")
+    );
+    assert_eq!(send_raw_http_request(addr, &request).await.0, 404);
+    assert_eq!(send_raw_http_request(addr, &desktop_request).await.0, 404);
+    // A client can send valid headers and its JSON body in separate writes.
+    // It must still receive the expired-route response on a closing connection.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (headers, body) = desktop_request.split_once("\r\n\r\n").unwrap();
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        socket
+            .write_all(format!("{headers}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), socket.readable())
+                .await
+                .is_err()
+        );
+        socket.write_all(body.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(3), socket.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 404 Not Found"));
+    }
+    host.shutdown().await;
+}

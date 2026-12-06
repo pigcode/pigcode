@@ -2234,6 +2234,8 @@ pub struct SettingsState {
     pub cu_allow_app_edit: TextEdit,
     pub cu_hotkey_edit: TextEdit,
     pub browser_homepage_edit: TextEdit,
+    pub browser_managed_binary_edit: TextEdit,
+    pub browser_remote_cdp_edit: TextEdit,
     pub browser_route_agent_to_builtin: bool,
 }
 
@@ -3462,6 +3464,8 @@ impl SettingsState {
             cu_allow_app_edit: TextEdit::new(""),
             cu_hotkey_edit: TextEdit::new("Ctrl+Shift+Esc"),
             browser_homepage_edit: TextEdit::new("https://www.baidu.com"),
+            browser_managed_binary_edit: TextEdit::new(""),
+            browser_remote_cdp_edit: TextEdit::new(""),
             browser_route_agent_to_builtin: true,
         }
     }

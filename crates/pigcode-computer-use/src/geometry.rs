@@ -214,20 +214,47 @@ impl CaptureTransform {
     }
 }
 
-/// Computes exact target dimensions scaled proportionally so `max(w, h) <= max_long_edge`.
+/// Computes exact target dimensions scaled proportionally so `max(w, h) <= max_long_edge`
+/// AND (when `max_long_edge >= 1568`) `ceil(w / 28) * ceil(h / 28) <= 1568` Vision tiles,
+/// matching `cc-haha` / Anthropic vision scaling so API servers never rescale behind our back.
 #[must_use]
 pub fn fit_dimensions_within(width: u32, height: u32, max_long_edge: u32) -> (u32, u32) {
+    const VISION_TILE_PX: u32 = 28;
+    const MAX_VISION_TILES: u32 = 1568;
+
     let w = width.max(1);
     let h = height.max(1);
     let cap = max_long_edge.max(1);
     let long_edge = w.max(h);
-    if long_edge <= cap {
+    let enforce_tiles = cap >= MAX_VISION_TILES;
+    let fits_tiles = |cw: u32, ch: u32| {
+        !enforce_tiles || cw.div_ceil(VISION_TILE_PX) * ch.div_ceil(VISION_TILE_PX) <= MAX_VISION_TILES
+    };
+
+    if long_edge <= cap && fits_tiles(w, h) {
         return (w, h);
     }
-    let ratio = cap as f64 / long_edge as f64;
-    let dst_w = ((w as f64) * ratio).round().max(1.0) as u32;
-    let dst_h = ((h as f64) * ratio).round().max(1.0) as u32;
-    (dst_w.min(cap), dst_h.min(cap))
+
+    let edge_ratio = if long_edge > cap {
+        f64::from(cap) / f64::from(long_edge)
+    } else {
+        1.0
+    };
+    let tile_ratio = if enforce_tiles {
+        let max_area = f64::from(MAX_VISION_TILES) * f64::from(VISION_TILE_PX * VISION_TILE_PX);
+        (max_area / (f64::from(w) * f64::from(h))).sqrt()
+    } else {
+        1.0
+    };
+    let mut scale = edge_ratio.min(tile_ratio).min(1.0);
+    loop {
+        let dst_w = ((f64::from(w) * scale).floor().max(1.0) as u32).min(cap);
+        let dst_h = ((f64::from(h) * scale).floor().max(1.0) as u32).min(cap);
+        if fits_tiles(dst_w, dst_h) || (dst_w == 1 && dst_h == 1) {
+            return (dst_w, dst_h);
+        }
+        scale *= 0.99;
+    }
 }
 
 /// Normalizes global virtual desktop coordinates onto Windows `SendInput` `0..=65535` space
@@ -281,7 +308,11 @@ mod tests {
             is_primary: false,
         };
         let (vlm_w, vlm_h) = fit_dimensions_within(3456, 2234, 1568);
-        assert_eq!((vlm_w, vlm_h), (1568, 1014));
+        assert!(vlm_w <= 1568 && vlm_h <= 1568);
+        assert!(
+            vlm_w.div_ceil(28) * vlm_h.div_ceil(28) <= 1568,
+            "16:10 Retina capture must fit 1568 28x28 Vision tiles, got {vlm_w}x{vlm_h}"
+        );
 
         let transform = CaptureTransform::from_display(&display, 3456, 2234, vlm_w, vlm_h);
         // Center of VLM image must land on center of secondary display (-864, 559).

@@ -265,6 +265,57 @@ impl ApprovalBridge {
         .await
     }
 
+    /// A trusted workbench gesture can resolve the same card as the chat client.
+    pub(crate) async fn request_browser_handoff(
+        &self,
+        thread: &ThreadId,
+        run: &RunId,
+        question: QuestionItem,
+        cancel: &CancelSignal,
+        workbench_answer: Option<BoxFuture<'_, Option<Vec<QuestionAnswer>>>>,
+    ) -> Result<QuestionResolution, ApprovalError> {
+        let hook = self.lookup_run_hook(run);
+        self.request_question_inner(
+            thread,
+            run,
+            &ItemAttribution::default(),
+            QuestionRequest {
+                agent_request_id: None,
+                questions: vec![question],
+            },
+            cancel,
+            hook.as_ref(),
+            true,
+            workbench_answer,
+        )
+        .await
+    }
+
+    /// Shows sensitive choices on the pending-request card without copying them to thread history.
+    pub(crate) async fn request_host_private_question(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        question: QuestionItem,
+        cancel: &CancelSignal,
+    ) -> Result<QuestionResolution, ApprovalError> {
+        let hook = self.lookup_run_hook(run_id);
+        self.request_question_inner(
+            thread_id,
+            run_id,
+            &ItemAttribution::default(),
+            QuestionRequest {
+                agent_request_id: None,
+                questions: vec![question],
+            },
+            cancel,
+            hook.as_ref(),
+            false,
+            None,
+        )
+        .await
+    }
+
     fn lookup_run_hook(&self, run_id: &RunId) -> Option<InteractionStateHook> {
         let guard = self
             .state
@@ -421,6 +472,31 @@ impl ApprovalBridge {
         cancel: &CancelSignal,
         state_hook: Option<&InteractionStateHook>,
     ) -> Result<QuestionResolution, ApprovalError> {
+        self.request_question_inner(
+            thread_id,
+            run_id,
+            attribution,
+            request,
+            cancel,
+            state_hook,
+            true,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_question_inner(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        attribution: &ItemAttribution,
+        request: QuestionRequest,
+        cancel: &CancelSignal,
+        state_hook: Option<&InteractionStateHook>,
+        record_options: bool,
+        workbench_answer: Option<BoxFuture<'_, Option<Vec<QuestionAnswer>>>>,
+    ) -> Result<QuestionResolution, ApprovalError> {
         if cancel.is_cancelled() {
             return Ok(QuestionResolution::cancelled("run interrupted"));
         }
@@ -437,7 +513,7 @@ impl ApprovalBridge {
         let record = self.storage.create_pending_request(new_req).await?;
         let request_id = record.id.clone();
 
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         let registered = {
             let mut guard = self
                 .state
@@ -481,6 +557,12 @@ impl ApprovalBridge {
         self.update_run_status_best_effort(run_id, RunStatus::WaitingInput)
             .await;
 
+        let mut questions = request.questions;
+        if !record_options {
+            for question in &mut questions {
+                question.options.clear();
+            }
+        }
         let event = self
             .storage
             .append_event(
@@ -489,7 +571,7 @@ impl ApprovalBridge {
                     Some(run_id.clone()),
                     ThreadEventPayload::QuestionRequested {
                         request_id: request_id.clone(),
-                        questions: request.questions,
+                        questions,
                     },
                 )
                 .with_attribution(attribution.clone()),
@@ -502,11 +584,20 @@ impl ApprovalBridge {
 
         let resolution = tokio::select! {
             biased;
-            res = rx => {
+            res = &mut rx => {
                 match res {
                     Ok(answer) => answer,
                     Err(_) => QuestionResolution::cancelled("question channel closed"),
                 }
+            }
+            Some(answers) = async {
+                match workbench_answer {
+                    Some(answer) => answer.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                self.answer_question(&request_id, answers).await?;
+                rx.await.unwrap_or_else(|_| QuestionResolution::cancelled("question channel closed"))
             }
             () = cancel.cancelled() => {
                 let removed = {
@@ -925,8 +1016,8 @@ mod tests {
 
     #[tokio::test]
     async fn host_tool_approval_and_question_bridge_end_to_end_and_pause_run_hook() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use crate::storage::{NewAgentSession, NewProject, NewRun, NewThread};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let storage = StorageHandle::open(":memory:").expect("open in-memory db");
         let project = storage

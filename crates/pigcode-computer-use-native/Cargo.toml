@@ -8,18 +8,28 @@ description = "Isolated tri-OS native FFI drivers (macOS CoreGraphics/AXUIElemen
 
 [dependencies]
 pigcode-computer-use = { workspace = true }
-png = "0.18"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSRunningApplication", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", features = ["NSString"] }
+objc2-app-kit = { version = "0.3", features = ["NSEvent", "NSGraphicsContext", "NSRunningApplication", "NSWorkspace", "objc2-core-graphics"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn", "bitflags"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSDictionary", "NSError", "NSString", "NSValue"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "SCShareableContent", "SCStream", "block2", "dispatch2", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_UI_Accessibility",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -36,7 +46,13 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13", features = ["xtest"] }
+atspi-common = "0.13"
+atspi-proxies = "0.13"
+futures-util = { workspace = true }
+png = "0.18"
+url = { workspace = true }
+x11rb = { version = "0.13", features = ["xtest", "randr"] }
+zbus = "5.19"
 
 # Isolated FFI boundary: keeps all other workspace crates (`pigcode-host`, `pigcode-desktop`,
 # `pigcode-computer-use`, `pigcode-browser-engine`, etc.) at `unsafe_code = "forbid"`.

@@ -540,6 +540,7 @@ wrap_dev_tools_message_observer! {
         ) {
             let Some(m) = method else { return };
             let method_str = m.to_string();
+            if matches!(method_str.as_str(),"Page.javascriptDialogOpening"|"Page.javascriptDialogClosed"){return;}
             let parsed = params
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
                 .unwrap_or_else(|| serde_json::json!({}));
@@ -584,9 +585,13 @@ wrap_client! {
         load: LoadHandler,
         life_span: LifeSpanHandler,
         context_menu: ContextMenuHandler,
+        dialog:cef::JsdialogHandler,
     }
 
     impl Client {
+        fn jsdialog_handler(&self) -> Option<cef::JsdialogHandler> {
+            Some(self.dialog.clone())
+        }
         fn render_handler(&self) -> Option<RenderHandler> {
             Some(self.render.clone())
         }

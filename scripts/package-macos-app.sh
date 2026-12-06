@@ -7,7 +7,7 @@
 #     --version v0.1.0 \
 #     --target aarch64-apple-darwin \
 #     --bin-dir target/aarch64-apple-darwin/release \
-#     --dist-dir dist
+#     --cef-dir <staged CEF directory> --dist-dir dist
 #
 # Optional environment variables:
 #   APPLE_SIGNING_IDENTITY          Developer ID Application identity (enables codesign + .dmg)
@@ -24,6 +24,7 @@ VERSION="dry-run"
 TARGET="aarch64-apple-darwin"
 BIN_DIR=""
 DIST_DIR=""
+CEF_DIR=""
 
 usage() {
   cat <<'EOF'
@@ -31,6 +32,7 @@ Usage: package-macos-app.sh [OPTIONS]
   --version <LABEL>     Release version label (e.g. v0.1.0, v0.1.0-rc.1, dry-run)
   --target <TRIPLE>     Rust target triple (default: aarch64-apple-darwin)
   --bin-dir <DIR>       Directory containing compiled `pigcode-desktop` and `pigcode` binaries
+  --cef-dir <DIR>       Directory containing the staged Pigcode Browser Engine.app
   --dist-dir <DIR>      Output directory for packaged archives and SHA256SUMS
   --repo-root <DIR>     Pigcode repository root (default: parent of scripts/)
 EOF
@@ -48,6 +50,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --bin-dir)
       BIN_DIR="${2:?missing value for --bin-dir}"
+      shift 2
+      ;;
+    --cef-dir)
+      CEF_DIR="${2:?missing CEF directory}"
       shift 2
       ;;
     --dist-dir)
@@ -81,7 +87,8 @@ DESKTOP_BIN="${BIN_DIR}/pigcode-desktop"
 CLI_BIN="${BIN_DIR}/pigcode"
 ICON_SRC="${REPO_ROOT}/apps/desktop/assets/icons/Pigcode.icns"
 
-for required in "${DESKTOP_BIN}" "${CLI_BIN}" "${ICON_SRC}"; do
+CEF_APP="${CEF_DIR:?pass --cef-dir with the staged CEF runtime}/Pigcode Browser Engine.app"
+for required in "${CEF_APP}/Contents/MacOS/pigcode-cef-engine" "${DESKTOP_BIN}" "${CLI_BIN}" "${ICON_SRC}"; do
   if [[ ! -f "${required}" ]]; then
     echo "package-macos-app.sh: required file missing: ${required}" >&2
     exit 1
@@ -116,6 +123,9 @@ trap cleanup EXIT
 # 1. Assemble `Pigcode.app` bundle
 APP_DIR="${STAGE_ROOT}/Pigcode.app"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+mkdir -p "${APP_DIR}/Contents/Frameworks"
+ditto "${CEF_APP}" "${APP_DIR}/Contents/Frameworks/Pigcode Browser Engine.app"
+cp "${CLI_BIN}" "${APP_DIR}/Contents/MacOS/pigcode"
 cp "${DESKTOP_BIN}" "${APP_DIR}/Contents/MacOS/pigcode-desktop"
 chmod +x "${APP_DIR}/Contents/MacOS/pigcode-desktop"
 cp "${ICON_SRC}" "${APP_DIR}/Contents/Resources/Pigcode.icns"
@@ -166,6 +176,7 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   codesign --force --options runtime --timestamp \
     --sign "${APPLE_SIGNING_IDENTITY}" \
     "${APP_DIR}/Contents/MacOS/pigcode-desktop"
+  codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${APP_DIR}/Contents/MacOS/pigcode"
   codesign --force --options runtime --timestamp \
     --sign "${APPLE_SIGNING_IDENTITY}" \
     "${APP_DIR}"
@@ -217,6 +228,8 @@ tar -C "${STAGE_ROOT}" -czf "${DIST_DIR}/${DESKTOP_TAR}" Pigcode.app
 CLI_DIR_NAME="pigcode-cli-${VERSION}-${TARGET}"
 CLI_STAGE="${STAGE_ROOT}/${CLI_DIR_NAME}"
 mkdir -p "${CLI_STAGE}"
+mkdir -p "${CLI_STAGE}/browser-engine"
+ditto "${CEF_APP}" "${CLI_STAGE}/browser-engine/Pigcode Browser Engine.app"
 cp "${CLI_BIN}" "${CLI_STAGE}/pigcode"
 chmod +x "${CLI_STAGE}/pigcode"
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then

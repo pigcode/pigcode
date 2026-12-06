@@ -15,7 +15,7 @@ mkdir -p "$CEF_PATH"
 TARGET_DIR="${PIGCODE_CEF_TARGET_DIR:-$SIDECAR_DIR/target}"
 
 echo "Building pigcode-cef-engine (--release)..."
-cargo build -j 4 --release --manifest-path "$MANIFEST" --target-dir "$TARGET_DIR" --bins
+cargo build -j 4 --locked --release --manifest-path "$MANIFEST" --target-dir "$TARGET_DIR" --bins
 
 MAIN_BIN="$TARGET_DIR/release/pigcode-cef-engine"
 HELPER_BIN="$TARGET_DIR/release/pigcode-cef-engine-helper"
@@ -60,6 +60,12 @@ find "$APP/Contents/Frameworks/Chromium Embedded Framework.framework/Resources" 
   -maxdepth 1 -name '*.lproj' ! -name 'en.lproj' ! -name 'zh_CN.lproj' -exec rm -rf {} +
 
 SIGN_ID="${MAC_APP_SIGN:--}"
+SIGN_OPTIONS=()
+if [[ "$SIGN_ID" != "-" ]]; then SIGN_OPTIONS+=(--options runtime --timestamp); fi
+cat > "$STAGE/helper-entitlements.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>
+PLIST
 
 for SUFFIX in "Helper" "Helper (GPU)" "Helper (Renderer)" "Helper (Plugin)" "Helper (Alerts)"; do
   HNAME="pigcode-cef-engine $SUFFIX"
@@ -86,12 +92,13 @@ for SUFFIX in "Helper" "Helper (GPU)" "Helper (Renderer)" "Helper (Plugin)" "Hel
 </dict></plist>
 PLIST
   /usr/bin/plutil -convert xml1 "$HAPP/Contents/Info.plist"
-  codesign --force --sign "$SIGN_ID" "$HAPP" >/dev/null 2>&1 || codesign --force --sign - "$HAPP" >/dev/null 2>&1 || true
+  codesign --force ${SIGN_OPTIONS[@]+"${SIGN_OPTIONS[@]}"} --entitlements "$STAGE/helper-entitlements.plist" --sign "$SIGN_ID" "$HAPP"
 done
 
-codesign --force --deep --sign "$SIGN_ID" "$APP/Contents/Frameworks/Chromium Embedded Framework.framework" >/dev/null 2>&1 \
-  || codesign --force --deep --sign - "$APP/Contents/Frameworks/Chromium Embedded Framework.framework" >/dev/null 2>&1 || true
-codesign --force --sign "$SIGN_ID" "$APP" >/dev/null 2>&1 || codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+codesign --force --deep ${SIGN_OPTIONS[@]+"${SIGN_OPTIONS[@]}"} --sign "$SIGN_ID" "$APP/Contents/Frameworks/Chromium Embedded Framework.framework"
+codesign --force ${SIGN_OPTIONS[@]+"${SIGN_OPTIONS[@]}"} --sign "$SIGN_ID" "$APP"
+codesign --verify --deep --strict "$APP"
+rm "$STAGE/helper-entitlements.plist"
 
 mkdir -p "$(dirname "$DEST_ROOT")"
 rm -rf "$DEST_ROOT.old"

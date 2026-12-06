@@ -41,6 +41,26 @@ cargo run -p pigcode-desktop
 cargo run -p pigcode-desktop -- --snap /tmp/pigcode-desktop.png
 ```
 
+## macOS Computer Use 后台输入
+
+从 `computer_windows` 取得后台应用的 `windowId`，在 `computer_run` 中指定它。用窗口截图执行 `click_image`，或通过 AX 元素引用操作控件时，宿主从引用取出已绑定的窗口。目标已处于前台、窗口已经变化或无法核实接收窗口时，批次会停止。坐标点击、拖拽和键盘事件只发给已核实的目标进程，用户可以继续在另一个应用打字和移动鼠标。
+
+`click` 和 `scroll` 可以显式给坐标，也可以使用该窗口最近一次的定向指针位置。分开的鼠标按下和释放请合并为 `click` 或 `drag`。应用启动使用后台请求，`computer_focus_app` 只核实应用是否已经处于前台。
+
+操作导致目标取得前台时，如果原应用的进程身份仍一致，且期间没有真人按键、点击、拖动、滚动或新的前台归属，宿主会尝试恢复原应用。出现焦点冲突后先检查动作回执和页面状态，再决定是否重试。
+
+## macOS Computer Use 输入自测
+
+本机可以运行记录投递的原生单测，覆盖鼠标、滚轮、拖拽、Unicode、修饰键、按下／释放和前台保护。单测的 Quartz 投递入口连接到记录器。
+
+```sh
+cargo test --locked -p pigcode-computer-use-native --lib macos::
+```
+
+会启动前台应用、激活窗口、点击系统授权框或发送系统级输入的 GUI 套件，应在专用 macOS 图形测试虚机内，通过 `scripts/check-macos-input-qa.py -- <测试命令> [参数...]` 启动。启动器在客机内声明 `PIGCODE_QA_DEDICATED_GUEST=1`，检查同时核对 Apple 虚拟化硬件标识。独立配置目录、副屏和临时用户数据目录仍可共享同一套系统输入。
+
+验收后台输入时，在前台测试编辑器持续输入固定标记，同时向后台目标发送另一组操作。核对两边文本和选区、前台窗口的失焦事件、按键的按下／释放以及动作期间的系统指针位置。只采集测试夹具自己的输入。
+
 ## License
 
 MIT — see [LICENSE](./LICENSE).

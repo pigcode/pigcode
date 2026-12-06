@@ -7,8 +7,7 @@
 //! - Multi-monitor Retina & negative-offset geometry (`CGGetActiveDisplayList`, `CGDisplayBounds`).
 //! - Verified window enumeration with real `bundle_id` (`NSRunningApplication`) and Pigcode
 //!   self-window exclusion (`ExcludedWindowRegistry`).
-//! - Per-window background capture (`kCGWindowListOptionIncludingWindow`) & display capture into
-//!   straight RGBA8, plus automatic sensitive-window redaction rect calculation.
+//! - ScreenCaptureKit window and display capture with a source timestamp check.
 //! - Recursive `AXUIElement` tree capture (masking `AXSecureTextField`) and cursor-free semantic
 //!   `AXPress` / `AXSetValue`.
 //! - Synthesized `CGEvent` pointer, scroll, key-chord, and full Unicode/CJK input tagged with
@@ -18,20 +17,26 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_double, c_int, c_long, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use objc2::rc::Retained;
-use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSEvent, NSEventModifierFlags, NSEventType,
+    NSRunningApplication, NSWorkspace,
+};
+use objc2_foundation::{NSBundle, NSPoint, NSString, NSURL};
 use pigcode_computer_use::backend::{BoxFuture, RawCaptureFrame};
 use pigcode_computer_use::{
-    AppIdentity, AxNode, BackendError, ComputerAction, DesktopLeaseManager, DisplayInfo,
-    ExecutionTier, KillSwitch, KillSwitchReason, MouseButton, PermissionState, PermissionStatus,
-    PlatformBackend, PolicyEngine, RectI32, ScrollDirection, TargetContext, WindowInfo,
+    ActionDelivery, ActionExecution, ActionVerification, AppIdentity, AxNode, BackendError,
+    CaptureFreshness, ComputerAction, DesktopLeaseManager, DisplayInfo, ExecutionTier, KillSwitch,
+    KillSwitchReason, MouseButton, PermissionState, PermissionStatus, PlatformBackend,
+    PolicyEngine, RectI32, ScrollDirection, TargetContext, WindowInfo,
 };
 
 use crate::{
-    ExcludedWindowRegistry, HardwareKillSwitchGuard, OsPermissionKind, compute_sensitive_rects,
+    ExcludedWindowRegistry, HardwareKillSwitchGuard, OsPermissionKind, ax_snapshot_prefix,
+    compute_sensitive_rects, input_window, verify_window,
 };
 
 // ---------------------------------------------------------------------------
@@ -48,9 +53,6 @@ type CFIndex = c_long;
 type CGDirectDisplayID = u32;
 type CGWindowID = u32;
 type CGError = i32;
-type CGImageRef = *const c_void;
-type CGColorSpaceRef = *const c_void;
-type CGContextRef = *const c_void;
 type CGEventRef = *mut c_void;
 type CGEventSourceRef = *const c_void;
 type CGEventTapProxy = *mut c_void;
@@ -93,12 +95,12 @@ const K_CF_NUMBER_SINT64_TYPE: c_long = 4;
 const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
 const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
 const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
-const K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING: u32 = 1 << 0;
-const K_CG_WINDOW_IMAGE_BEST_RESOLUTION: u32 = 1 << 3;
-const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
-const K_CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
-const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
+const K_CG_MOUSE_EVENT_SUBTYPE: u32 = 7;
+const K_CG_MOUSE_EVENT_WINDOW_UNDER_POINTER: u32 = 91;
+const K_CG_MOUSE_EVENT_WINDOW_HANDLING_EVENT: u32 = 92;
+const NX_MOUSE_TOUCH_SUBTYPE: i64 = 3;
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
 
 const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
@@ -118,7 +120,6 @@ const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 const MACOS_KEYCODE_ESCAPE: i64 = 53;
 
-const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
 const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
 const K_AX_ERROR_SUCCESS: i32 = 0;
@@ -126,6 +127,9 @@ const K_AX_ERROR_SUCCESS: i32 = 0;
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFBooleanTrue: CFTypeRef;
+    static kCFBooleanFalse: CFTypeRef;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFEqual(left: CFTypeRef, right: CFTypeRef) -> u8;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
@@ -169,6 +173,11 @@ unsafe extern "C" {
     static kCFRunLoopCommonModes: CFStringRef;
 }
 
+unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn clock_gettime_nsec_np(clock: c_int) -> u64;
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
@@ -181,47 +190,24 @@ unsafe extern "C" {
         display_count: *mut u32,
     ) -> CGError;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
+    fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CFTypeRef;
+    fn CGDisplayModeGetPixelWidth(mode: CFTypeRef) -> usize;
+    fn CGDisplayModeGetPixelHeight(mode: CFTypeRef) -> usize;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
     fn CGDisplayIsMain(display: CGDirectDisplayID) -> bool;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: CGWindowID) -> CFArrayRef;
     fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect) -> bool;
-    fn CGWindowListCreateImage(
-        screen_bounds: CGRect,
-        list_option: u32,
-        window_id: CGWindowID,
-        image_option: u32,
-    ) -> CGImageRef;
-    fn CGImageGetWidth(image: CGImageRef) -> usize;
-    fn CGImageGetHeight(image: CGImageRef) -> usize;
-    fn CGImageRelease(image: CGImageRef);
-    fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
-    fn CGColorSpaceRelease(space: CGColorSpaceRef);
-    fn CGBitmapContextCreate(
-        data: *mut c_void,
-        width: usize,
-        height: usize,
-        bits_per_component: usize,
-        bytes_per_row: usize,
-        space: CGColorSpaceRef,
-        bitmap_info: u32,
-    ) -> CGContextRef;
-    fn CGContextDrawImage(c: CGContextRef, rect: CGRect, image: CGImageRef);
-    fn CGContextRelease(c: CGContextRef);
     fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
-    fn CGEventCreateMouseEvent(
-        source: CGEventSourceRef,
-        mouse_type: u32,
-        mouse_cursor_position: CGPoint,
-        mouse_button: u32,
-    ) -> CGEventRef;
-    fn CGEventCreateScrollWheelEvent(
+    fn CGEventSourceCreate(state: i32) -> CGEventSourceRef;
+    fn CGEventCreateScrollWheelEvent2(
         source: CGEventSourceRef,
         units: u32,
         wheel_count: u32,
         wheel1: i32,
         wheel2: i32,
+        wheel3: i32,
     ) -> CGEventRef;
     fn CGEventCreateKeyboardEvent(
         source: CGEventSourceRef,
@@ -235,9 +221,13 @@ unsafe extern "C" {
     );
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventGetFlags(event: CGEventRef) -> u64;
+    fn CGEventSourceCounterForEventType(state: i32, event_type: u32) -> u32;
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
-    fn CGEventPost(tap: u32, event: CGEventRef);
+    #[cfg(not(test))]
+    fn CGEventPostToPid(pid: c_int, event: CGEventRef);
+    fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
+    fn CGEventSetTimestamp(event: CGEventRef, nanoseconds: u64);
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -271,7 +261,13 @@ unsafe extern "C" {
         attribute: CFStringRef,
         value: CFTypeRef,
     ) -> i32;
+    fn AXUIElementIsAttributeSettable(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        settable: *mut u8,
+    ) -> i32;
     fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
+    fn AXValueCreate(kind: u32, value: *const c_void) -> AXValueRef;
     fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> bool;
 }
 
@@ -410,6 +406,39 @@ fn ax_attr_bool(elem: AXUIElementRef, attr: &str) -> bool {
     }
 }
 
+fn ax_state(elem: AXUIElementRef, role: &str, expanded: bool) -> Option<(&'static str, bool)> {
+    let attrs: &[&str] = if expanded {
+        &["AXExpanded", "AXDisclosing"]
+    } else if matches!(role, "AXCheckBox" | "AXSwitch") {
+        &["AXValue"]
+    } else {
+        return None;
+    };
+    for &attr in attrs {
+        let Some(val) = ax_copy_attr(elem, attr) else {
+            continue;
+        };
+        // SAFETY: check the CF type before reading the Boolean or numeric AX value.
+        let boolean = unsafe {
+            let ty = CFGetTypeID(val.as_ptr());
+            if ty == CFBooleanGetTypeID() {
+                Some(CFBooleanGetValue(val.as_ptr()) != 0)
+            } else if ty == CFNumberGetTypeID() {
+                let mut n = 0i64;
+                (CFNumberGetValue(val.as_ptr(), K_CF_NUMBER_SINT64_TYPE, (&raw mut n).cast()) != 0
+                    && (0..=1).contains(&n))
+                .then_some(n == 1)
+            } else {
+                None
+            }
+        };
+        if let Some(value) = boolean {
+            return Some((attr, value));
+        }
+    }
+    None
+}
+
 fn ax_attr_bounds(elem: AXUIElementRef) -> Option<RectI32> {
     let pos_val = ax_copy_attr(elem, "AXPosition")?;
     let size_val = ax_copy_attr(elem, "AXSize")?;
@@ -438,6 +467,134 @@ fn ax_attr_bounds(elem: AXUIElementRef) -> Option<RectI32> {
             sz.height.round().max(0.0) as u32,
         )
     })
+}
+
+fn ax_name(elem: AXUIElementRef) -> Option<String> {
+    ax_attr_string(elem, "AXTitle")
+        .filter(|name| !name.is_empty())
+        .or_else(|| ax_attr_string(elem, "AXDescription").filter(|name| !name.is_empty()))
+}
+
+fn ax_password_field(elem: AXUIElementRef) -> bool {
+    ["AXRole", "AXSubrole"]
+        .into_iter()
+        .any(|attr| ax_attr_string(elem, attr).as_deref() == Some("AXSecureTextField"))
+}
+
+fn focused_or_hit_password(window: &WindowInfo, coordinate: Option<[i32; 2]>) -> bool {
+    // SAFETY: only read accessibility attributes after checking the process's TCC grant.
+    if !unsafe { AXIsProcessTrusted() } {
+        return false;
+    }
+    let Some(app) = CfOwned::new(unsafe { AXUIElementCreateApplication(window.pid as i32) }) else {
+        return false;
+    };
+    if let Some([x, y]) = coordinate {
+        let mut element = ptr::null();
+        let status = unsafe {
+            AXUIElementCopyElementAtPosition(app.as_ptr(), x as f32, y as f32, &mut element)
+        };
+        if status == K_AX_ERROR_SUCCESS
+            && let Some(element) = CfOwned::new(element)
+        {
+            let mut pid = 0;
+            if unsafe { AXUIElementGetPid(element.as_ptr(), &mut pid) } == K_AX_ERROR_SUCCESS
+                && pid as u32 == window.pid
+            {
+                return ax_password_field(element.as_ptr());
+            }
+        }
+    }
+    ax_copy_attr(app.as_ptr(), "AXFocusedUIElement")
+        .is_some_and(|element| ax_password_field(element.as_ptr()))
+}
+
+fn approved_point(target: &TargetContext) -> Result<CGPoint, BackendError> {
+    let [x, y] = target
+        .coordinate
+        .ok_or_else(|| BackendError::NotFound("鼠标动作缺少已检查的坐标".to_owned()))?;
+    Ok(CGPoint {
+        x: f64::from(x),
+        y: f64::from(y),
+    })
+}
+
+fn ax_can_set_value(elem: AXUIElementRef) -> bool {
+    ax_can_set(elem, "AXValue")
+}
+
+fn ax_can_set(elem: AXUIElementRef, name: &str) -> bool {
+    let Some(attr) = cf_str(name) else {
+        return false;
+    };
+    let mut settable = 0;
+    // SAFETY: the live element, attribute name and output remain valid for this call.
+    (unsafe { AXUIElementIsAttributeSettable(elem, attr.as_ptr(), &mut settable) })
+        == K_AX_ERROR_SUCCESS
+        && settable != 0
+}
+
+fn ax_equal(left: AXUIElementRef, right: AXUIElementRef) -> bool {
+    // SAFETY: the callers keep both elements retained while comparing.
+    !left.is_null() && !right.is_null() && unsafe { CFEqual(left, right) != 0 }
+}
+
+fn ax_belongs_to_window(element: AXUIElementRef, window: AXUIElementRef) -> bool {
+    if ax_equal(element, window) {
+        return true;
+    }
+    if let Some(root) = ax_copy_attr(element, "AXWindow") {
+        return ax_equal(root.as_ptr(), window);
+    }
+    let mut parent = ax_copy_attr(element, "AXParent");
+    for _ in 0..24 {
+        let Some(node) = parent else { break };
+        if ax_equal(node.as_ptr(), window) {
+            return true;
+        }
+        parent = ax_copy_attr(node.as_ptr(), "AXParent");
+    }
+    false
+}
+
+fn ax_window_for(window: &WindowInfo) -> Result<CfOwned, BackendError> {
+    // SAFETY: preflights the caller and creates an owned AX application handle.
+    if !unsafe { AXIsProcessTrusted() } {
+        return Err(BackendError::PermissionDenied(
+            "需要 macOS 辅助功能权限".to_owned(),
+        ));
+    }
+    let app = CfOwned::new(unsafe { AXUIElementCreateApplication(window.pid as i32) })
+        .ok_or_else(|| BackendError::NotFound("目标应用已退出".to_owned()))?;
+    let not_found = || BackendError::NotFound("无法唯一匹配目标窗口的辅助功能对象".to_owned());
+    let list = ax_copy_attr(app.as_ptr(), "AXWindows").ok_or_else(not_found)?;
+    // SAFETY: verify the CoreFoundation type before treating it as an AX window array.
+    if unsafe { CFGetTypeID(list.as_ptr()) != CFArrayGetTypeID() } {
+        return Err(not_found());
+    }
+    let mut candidates = Vec::new();
+    for index in 0..unsafe { CFArrayGetCount(list.as_ptr()) } {
+        let element = unsafe { CFArrayGetValueAtIndex(list.as_ptr(), index) };
+        if !element.is_null()
+            && ax_attr_bounds(element).is_some_and(|bounds| {
+                bounds.x.abs_diff(window.bounds.x) <= 2
+                    && bounds.y.abs_diff(window.bounds.y) <= 2
+                    && bounds.width.abs_diff(window.bounds.width) <= 2
+                    && bounds.height.abs_diff(window.bounds.height) <= 2
+            })
+        {
+            let title_matches =
+                ax_attr_string(element, "AXTitle").as_deref() == Some(&window.title);
+            if let Some(owned) = CfOwned::new(unsafe { CFRetain(element) }) {
+                candidates.push((title_matches, owned));
+            }
+        }
+    }
+    candidates.sort_by_key(|(title_matches, _)| !title_matches);
+    match &candidates[..] {
+        [_] | [(true, _), (false, _), ..] => Ok(candidates.swap_remove(0).1),
+        _ => Err(not_found()),
+    }
 }
 
 fn bundle_id_for_pid(pid: i32) -> String {
@@ -482,19 +639,48 @@ fn validate_app_query(app: &str) -> Result<&str, BackendError> {
     Ok(app)
 }
 
-fn open_app(app: &str) -> Result<String, BackendError> {
-    let app = validate_app_query(app)?;
-    let is_bundle_id = app.contains('.') && !app.contains(' ');
+fn resolve_launch_app(query: &str) -> Result<(String, AppIdentity), BackendError> {
+    let query = validate_app_query(query)?;
+    let selector = NSString::from_str(query);
+    let workspace = NSWorkspace::sharedWorkspace();
+    let url = workspace
+        .URLForApplicationWithBundleIdentifier(&selector)
+        .or_else(|| {
+            // Launch Services' name lookup is the compatibility path for the existing app-name API.
+            #[allow(deprecated)]
+            workspace
+                .fullPathForApplication(&selector)
+                .map(|path| NSURL::fileURLWithPath(&path))
+        })
+        .ok_or_else(|| BackendError::NotFound(format!("找不到 macOS 应用 {query}")))?;
+    let path = url
+        .path()
+        .map(|path| path.to_string())
+        .ok_or_else(|| BackendError::NotFound("无法核实应用包路径".into()))?;
+    let bundle_id = NSBundle::bundleWithURL(&url)
+        .and_then(|bundle| bundle.bundleIdentifier())
+        .ok_or_else(|| BackendError::NotFound("无法核实应用包标识".into()))?
+        .to_string();
+    let identity = AppIdentity::MacOs {
+        bundle_id,
+        team_id: None,
+        code_signed: false,
+    };
+    if let Some(reason) = PolicyEngine::hard_block_reason(&identity) {
+        return Err(BackendError::PermissionDenied(reason));
+    }
+    Ok((path, identity))
+}
+
+fn launch_background_app(path: &str) -> Result<String, BackendError> {
     let status = std::process::Command::new("/usr/bin/open")
-        .args([if is_bundle_id { "-b" } else { "-a" }, app])
+        .args(["-g", "-a", path])
         .status()
         .map_err(|e| BackendError::Execution(format!("macOS open failed: {e}")))?;
     if !status.success() {
-        return Err(BackendError::NotFound(format!(
-            "未找到或无法打开 macOS 应用 `{app}`"
-        )));
+        return Err(BackendError::NotFound("无法在后台打开应用".into()));
     }
-    Ok(format!("opened `{app}`"))
+    Ok("已请求在后台打开应用".into())
 }
 
 fn running_app(query: &str) -> Option<Retained<NSRunningApplication>> {
@@ -510,31 +696,59 @@ fn running_app(query: &str) -> Option<Retained<NSRunningApplication>> {
         })
 }
 
-fn raise_accessible_app(pid: i32) {
-    // AppKit activation may be deferred by macOS. AX can raise an existing window
-    // when the user has already granted Accessibility permission.
-    // SAFETY: all attributes and the AX application are retained for these calls.
-    if unsafe { AXIsProcessTrusted() }
-        && let Some(app) = CfOwned::new(unsafe { AXUIElementCreateApplication(pid) })
-    {
-        if let Some(frontmost) = cf_str("AXFrontmost") {
-            unsafe {
-                AXUIElementSetAttributeValue(app.as_ptr(), frontmost.as_ptr(), kCFBooleanTrue)
-            };
-        }
-        if let Some(window) = ax_copy_attr(app.as_ptr(), "AXFocusedWindow")
-            .or_else(|| ax_copy_attr(app.as_ptr(), "AXMainWindow"))
-            && let Some(raise) = cf_str("AXRaise")
-        {
-            unsafe { AXUIElementPerformAction(window.as_ptr(), raise.as_ptr()) };
-        }
-    }
-}
+#[path = "macos_foreground.rs"]
+mod foreground;
+use foreground::{ForegroundGuard, ProcessInstance, background_target_required};
+
+#[path = "macos_window_input.rs"]
+mod window_input;
+use window_input::WindowInput;
+
+#[cfg(test)]
+#[path = "macos_input_tests.rs"]
+mod input_tests;
+#[cfg(test)]
+use input_tests::capture_pid as CGEventPostToPid;
 
 /// Concrete macOS [`PlatformBackend`].
 pub struct MacOsNativeBackend {
     excluded: ExcludedWindowRegistry,
-    ax_cache: Arc<Mutex<HashMap<String, CfOwned>>>,
+    ax_cache: Mutex<Option<MacAxSnapshot>>,
+    directed_cursor: Mutex<Option<(ProcessInstance, WindowInfo, [i32; 2])>>,
+}
+
+struct MacAxSnapshot {
+    window: WindowInfo,
+    root: CfOwned,
+    elements: HashMap<String, MacAxElement>,
+}
+
+struct MacAxElement {
+    handle: CfOwned,
+    role: String,
+    name: Option<String>,
+}
+
+type SetWindowLocation = unsafe extern "C" fn(CGEventRef, CGPoint);
+
+fn set_window_location() -> Option<SetWindowLocation> {
+    static WINDOW_LOCATION: OnceLock<Option<SetWindowLocation>> = OnceLock::new();
+    *WINDOW_LOCATION.get_or_init(|| {
+        // CoreGraphics exposes this SPI at runtime on compatible macOS releases. Probe
+        // it rather than linking it so inaccessible releases can still use AX actions.
+        // SAFETY: -2 is Darwin's RTLD_DEFAULT; the name and expected ABI are fixed.
+        let address = unsafe {
+            dlsym(
+                -2_isize as *mut c_void,
+                c"CGEventSetWindowLocation".as_ptr(),
+            )
+        };
+        if address.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute::<*mut c_void, SetWindowLocation>(address) })
+        }
+    })
 }
 
 impl MacOsNativeBackend {
@@ -542,39 +756,26 @@ impl MacOsNativeBackend {
     pub fn new(excluded: ExcludedWindowRegistry) -> Self {
         Self {
             excluded,
-            ax_cache: Arc::new(Mutex::new(HashMap::new())),
+            ax_cache: Mutex::new(None),
+            directed_cursor: Mutex::new(None),
         }
     }
 
-    fn focus_app(query: &str) -> Result<String, BackendError> {
-        let query = validate_app_query(query)?;
-        let target = running_app(query)
-            .ok_or_else(|| BackendError::NotFound(format!("macOS 应用 `{query}` 尚未运行")))?;
-
-        let pid = target.processIdentifier();
-        let identity = AppIdentity::MacOs {
-            bundle_id: target
-                .bundleIdentifier()
-                .map_or_else(String::new, |id| id.to_string()),
-            team_id: None,
-            code_signed: false,
-        };
-        if let Some(reason) = PolicyEngine::hard_block_reason(&identity) {
-            return Err(BackendError::PermissionDenied(reason));
+    fn focus_app(app: &str, target: &TargetContext) -> Result<ActionExecution, BackendError> {
+        let app = validate_app_query(app).map_err(BackendError::before_delivery)?;
+        let pid = running_app(app).map(|app| app.processIdentifier());
+        if !target
+            .window
+            .as_ref()
+            .is_some_and(|w| Some(w.pid as i32) == pid && !w.is_sensitive_excluded)
+            || frontmost_pid() != pid
+        {
+            return Err(focus_change_denied());
         }
-
-        target.unhide();
-        target.activateWithOptions(NSApplicationActivationOptions::empty());
-        raise_accessible_app(pid);
-        for _ in 0..30 {
-            if frontmost_pid() == Some(pid) {
-                return Ok(format!("focused `{query}`"));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Err(BackendError::Execution(format!(
-            "macOS 未将应用 `{query}` 切换到前台"
-        )))
+        Ok(ActionExecution::unchanged(
+            format!("{app} 已在前台"),
+            Some(ActionVerification::ForegroundApplication),
+        ))
     }
 
     fn list_displays_sync(&self) -> Result<Vec<DisplayInfo>, BackendError> {
@@ -592,10 +793,21 @@ impl MacOsNativeBackend {
         for (idx, &did) in ids.iter().take(count as usize).enumerate() {
             // SAFETY: `did` is an active CGDirectDisplayID returned by CGGetActiveDisplayList.
             let (bounds, pw, ph, is_main) = unsafe {
+                let mode = CGDisplayCopyDisplayMode(did);
+                let (width, height) = if mode.is_null() {
+                    (CGDisplayPixelsWide(did), CGDisplayPixelsHigh(did))
+                } else {
+                    let size = (
+                        CGDisplayModeGetPixelWidth(mode),
+                        CGDisplayModeGetPixelHeight(mode),
+                    );
+                    CFRelease(mode);
+                    size
+                };
                 (
                     CGDisplayBounds(did),
-                    CGDisplayPixelsWide(did) as u32,
-                    CGDisplayPixelsHigh(did) as u32,
+                    width as u32,
+                    height as u32,
                     CGDisplayIsMain(did),
                 )
             };
@@ -627,10 +839,28 @@ impl MacOsNativeBackend {
     }
 
     fn list_windows_sync(&self) -> Result<Vec<WindowInfo>, BackendError> {
-        let options =
-            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
+        self.window_info(K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, 0)
+    }
+
+    fn target_window(&self, id: &str) -> Result<WindowInfo, BackendError> {
+        let number = id
+            .parse()
+            .map_err(|_| BackendError::NotFound("无效的 macOS 窗口 ID".to_owned()))?;
+        input_window(
+            self.window_info(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, number)?,
+            Some(id),
+            None,
+        )
+    }
+
+    fn window_info(&self, options: u32, relative: u32) -> Result<Vec<WindowInfo>, BackendError> {
         // SAFETY: CoreGraphics returns retained CFArrayRef of CFDictionaryRef window entries.
-        let Some(arr) = CfOwned::new(unsafe { CGWindowListCopyWindowInfo(options, 0) }) else {
+        let Some(arr) = CfOwned::new(unsafe {
+            CGWindowListCopyWindowInfo(
+                options | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                relative,
+            )
+        }) else {
             return Ok(Vec::new());
         };
         let active_pid = frontmost_pid();
@@ -694,7 +924,11 @@ impl MacOsNativeBackend {
         Ok(out)
     }
 
-    fn capture_rgba_sync(&self, window_id: Option<&str>) -> Result<RawCaptureFrame, BackendError> {
+    async fn capture_fresh_frame(
+        &self,
+        window_id: Option<&str>,
+        display_id: Option<&str>,
+    ) -> Result<RawCaptureFrame, BackendError> {
         // SAFETY: pure preflight boolean query.
         if !unsafe { CGPreflightScreenCaptureAccess() } {
             return Err(BackendError::PermissionDenied(
@@ -703,117 +937,132 @@ impl MacOsNativeBackend {
         }
 
         let displays = self.list_displays_sync()?;
-        let primary_display = displays
-            .iter()
-            .find(|d| d.is_primary)
-            .or_else(|| displays.first())
-            .cloned()
-            .unwrap_or(DisplayInfo {
-                id: "display_main".to_owned(),
-                name: "主显示器".to_owned(),
-                origin_x: 0,
-                origin_y: 0,
-                logical_width: 1440,
-                logical_height: 900,
-                physical_width: 1440,
-                physical_height: 900,
-                scale_factor: 1.0,
-                is_primary: true,
-            });
-
-        let windows = self.list_windows_sync().unwrap_or_default();
-        let target_wid: Option<u32> = window_id.and_then(|s| s.parse::<u32>().ok());
-        if let Some(wid) = target_wid
-            && self.excluded.contains(u64::from(wid))
-        {
-            return Err(BackendError::PermissionDenied(
-                "拒绝截取 Pigcode 自身窗口（防自拍递归保护）".to_owned(),
-            ));
-        }
-
-        let null_rect = CGRect {
-            origin: CGPoint {
-                x: f64::INFINITY,
-                y: f64::INFINITY,
-            },
-            size: CGSize {
-                width: 0.0,
-                height: 0.0,
-            },
-        };
-
-        let (cg_img, capture_display) = if let Some(wid) = target_wid {
-            // SAFETY: captures single independent window even when occluded.
-            let img = unsafe {
-                CGWindowListCreateImage(
-                    null_rect,
-                    K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
-                    wid,
-                    K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING | K_CG_WINDOW_IMAGE_BEST_RESOLUTION,
-                )
-            };
-            let win_disp = windows
+        let window = window_id.map(|id| self.target_window(id)).transpose()?;
+        let display_for_capture = if let Some(id) = display_id {
+            displays.iter().find(|d| d.id == id)
+        } else if let Some(window) = &window {
+            displays.iter().max_by_key(|d| {
+                let w = window.bounds;
+                let dx = (i64::from(w.x) + i64::from(w.width))
+                    .min(i64::from(d.origin_x) + i64::from(d.logical_width))
+                    - i64::from(w.x.max(d.origin_x));
+                let dy = (i64::from(w.y) + i64::from(w.height))
+                    .min(i64::from(d.origin_y) + i64::from(d.logical_height))
+                    - i64::from(w.y.max(d.origin_y));
+                dx.max(0) * dy.max(0)
+            })
+        } else {
+            displays
                 .iter()
-                .find(|w| w.window_id == wid.to_string())
-                .map(|w| DisplayInfo {
-                    id: format!("window_{wid}"),
-                    name: w.title.clone(),
-                    origin_x: w.bounds.x,
-                    origin_y: w.bounds.y,
-                    logical_width: w.bounds.width.max(1),
-                    logical_height: w.bounds.height.max(1),
-                    physical_width: w.bounds.width.max(1),
-                    physical_height: w.bounds.height.max(1),
-                    scale_factor: primary_display.scale_factor,
-                    is_primary: false,
+                .find(|d| d.is_primary)
+                .or_else(|| displays.first())
+        }
+        .ok_or_else(|| BackendError::NotFound("目标显示器不可用".into()))?;
+        let (target, mut display) = if let Some(window) = &window {
+            let id = window
+                .window_id
+                .parse()
+                .map_err(|_| BackendError::NotFound("无效的 macOS 截图窗口 ID".to_owned()))?;
+            let display = DisplayInfo {
+                id: format!("window_{id}"),
+                name: window.title.clone(),
+                origin_x: window.bounds.x,
+                origin_y: window.bounds.y,
+                logical_width: window.bounds.width,
+                logical_height: window.bounds.height,
+                physical_width: window.bounds.width,
+                physical_height: window.bounds.height,
+                scale_factor: display_for_capture.scale_factor,
+                is_primary: false,
+            };
+            (
+                crate::macos_capture::CaptureTarget::Window {
+                    id,
+                    pid: window.pid,
+                },
+                display,
+            )
+        } else {
+            let id = display_for_capture
+                .id
+                .strip_prefix("display_")
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| BackendError::NotFound("无效的 macOS 显示器 ID".to_owned()))?;
+            (
+                crate::macos_capture::CaptureTarget::Display(id),
+                display_for_capture.clone(),
+            )
+        };
+
+        let excluded_ids: Vec<u32> = self
+            .excluded
+            .snapshot()
+            .into_iter()
+            .filter_map(|id| u32::try_from(id).ok())
+            .collect();
+        let redaction_before = if window.is_none() {
+            self.list_windows_sync()?
+                .into_iter()
+                .filter(|w| {
+                    !w.window_id
+                        .parse::<u32>()
+                        .is_ok_and(|wid| excluded_ids.contains(&wid))
                 })
-                .unwrap_or_else(|| primary_display.clone());
-            (img, win_disp)
+                .collect()
         } else {
-            let bounds = CGRect {
-                origin: CGPoint {
-                    x: f64::from(primary_display.origin_x),
-                    y: f64::from(primary_display.origin_y),
-                },
-                size: CGSize {
-                    width: f64::from(primary_display.logical_width),
-                    height: f64::from(primary_display.logical_height),
-                },
-            };
-            // SAFETY: captures on-screen display pixels excluding desktop elements.
-            let img = unsafe {
-                CGWindowListCreateImage(
-                    bounds,
-                    K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY,
-                    0,
-                    K_CG_WINDOW_IMAGE_BEST_RESOLUTION,
-                )
-            };
-            (img, primary_display.clone())
-        };
-
-        let (width, height, rgba) = if !cg_img.is_null() {
-            let res = cg_image_to_rgba(cg_img);
-            // SAFETY: `cg_img` is non-null and owned by us.
-            unsafe { CGImageRelease(cg_img) };
-            res?
-        } else {
-            // Fallback for macOS 15+ environments where CGWindowListCreateImage is gated:
-            // invoke Apple's built-in `/usr/sbin/screencapture -x -o` silently to temp PNG.
-            capture_via_screencapture_cli(target_wid)?
-        };
-
-        let sensitive_rects = if target_wid.is_some() {
             Vec::new()
-        } else {
-            compute_sensitive_rects(&windows, &capture_display, width, height)
         };
+        let frame = crate::macos_capture::capture(
+            target,
+            display.logical_width,
+            display.logical_height,
+            display.scale_factor,
+            excluded_ids.clone(),
+        )
+        .await?;
 
+        if let Some(before) = &window {
+            let after = self.target_window(&before.window_id)?;
+            verify_window(Some(before), &after)?;
+            if before.bounds != after.bounds {
+                return Err(BackendError::NotFound(
+                    "截图期间 macOS 窗口位置或尺寸已变化，请重新观察".to_owned(),
+                ));
+            }
+        }
+        display.physical_width = frame.width;
+        display.physical_height = frame.height;
+        display.scale_factor = f64::from(frame.width) / f64::from(display.logical_width.max(1));
+
+        let mut sensitive_rects =
+            compute_sensitive_rects(&redaction_before, &display, frame.width, frame.height);
+        if window.is_none() {
+            let after: Vec<WindowInfo> = self
+                .list_windows_sync()?
+                .into_iter()
+                .filter(|w| {
+                    !w.window_id
+                        .parse::<u32>()
+                        .is_ok_and(|wid| excluded_ids.contains(&wid))
+                })
+                .collect();
+            for rect in compute_sensitive_rects(&after, &display, frame.width, frame.height) {
+                if !sensitive_rects.contains(&rect) {
+                    sensitive_rects.push(rect);
+                }
+            }
+        }
         Ok(RawCaptureFrame {
-            width,
-            height,
-            rgba,
-            display: capture_display,
+            width: frame.width,
+            height: frame.height,
+            rgba: frame.rgba,
+            display,
+            freshness: CaptureFreshness::Verified,
+            scope: if window_id.is_some() {
+                pigcode_computer_use::CaptureScope::Window
+            } else {
+                pigcode_computer_use::CaptureScope::Display
+            },
             sensitive_rects,
         })
     }
@@ -823,300 +1072,553 @@ impl MacOsNativeBackend {
         window_id: Option<&str>,
         max_depth: u8,
     ) -> Result<Vec<AxNode>, BackendError> {
-        // SAFETY: pure boolean accessibility trust check.
-        if !unsafe { AXIsProcessTrusted() } {
-            return Err(BackendError::PermissionDenied(
-                "尚未授予 macOS「辅助功能」权限，无法读取语义无障碍树".to_owned(),
-            ));
-        }
-
-        let windows = self.list_windows_sync()?;
-        let target_pid = if let Some(wid) = window_id {
-            windows
-                .iter()
-                .find(|w| w.window_id == wid)
-                .map(|w| w.pid as i32)
-        } else {
-            windows
-                .iter()
-                .find(|w| w.is_focused && !w.is_sensitive_excluded)
-                .map(|w| w.pid as i32)
-        }
-        .or_else(frontmost_pid)
-        .ok_or_else(|| BackendError::NotFound("未找到可检查的目标应用窗口".to_owned()))?;
-
-        // SAFETY: creates retained AXUIElementRef for `target_pid`.
-        let Some(app_el) = CfOwned::new(unsafe { AXUIElementCreateApplication(target_pid) }) else {
-            return Err(BackendError::Execution(
-                "AXUIElementCreateApplication returned null".to_owned(),
-            ));
+        let window = match window_id {
+            Some(id) => self.target_window(id)?,
+            None => input_window(self.list_windows_sync()?, None, None)?,
         };
-
+        let root = ax_window_for(&window)?;
         let mut nodes = Vec::new();
-        let mut next_id = 1usize;
-        let mut cache_map: HashMap<String, CfOwned> = HashMap::new();
-        let max_nodes = 150usize;
+        let mut elements = HashMap::new();
+        walk_ax_tree(
+            root.as_ptr(),
+            0,
+            max_depth.min(16),
+            &ax_snapshot_prefix(),
+            &mut nodes,
+            &mut elements,
+        );
+        *self.ax_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(MacAxSnapshot {
+            window,
+            root,
+            elements,
+        });
+        Ok(nodes)
+    }
 
-        if let Some(focused_win) = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow")
-            .or_else(|| ax_copy_attr(app_el.as_ptr(), "AXMainWindow"))
+    fn with_ax_element<T>(
+        &self,
+        id: &str,
+        operation: impl FnOnce(&WindowInfo, &MacAxElement) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let guard = self.ax_cache.lock().unwrap_or_else(|p| p.into_inner());
+        let (snapshot, element) = guard
+            .as_ref()
+            .and_then(|snapshot| snapshot.elements.get(id).map(|element| (snapshot, element)))
+            .ok_or_else(|| {
+                BackendError::NotFound("元素引用已过期，请重新获取无障碍快照".to_owned())
+            })?;
+        let window = self.target_window(&snapshot.window.window_id)?;
+        verify_window(Some(&snapshot.window), &window)?;
+        let root = ax_window_for(&window)?;
+        if !ax_equal(root.as_ptr(), snapshot.root.as_ptr())
+            || !ax_belongs_to_window(element.handle.as_ptr(), root.as_ptr())
+            || ax_attr_string(element.handle.as_ptr(), "AXRole").as_deref() != Some(&element.role)
+            || ax_name(element.handle.as_ptr()) != element.name
         {
-            walk_ax_tree(
-                focused_win.as_ptr(),
-                0,
-                max_depth.min(16),
-                max_nodes,
-                &mut next_id,
-                &mut nodes,
-                &mut cache_map,
-            );
+            return Err(BackendError::NotFound(
+                "无障碍元素已变更，请重新获取快照".to_owned(),
+            ));
+        }
+        operation(&window, element)
+    }
+
+    fn inspect_action_sync(
+        &self,
+        action: &ComputerAction,
+        window_id: Option<&str>,
+    ) -> Result<TargetContext, BackendError> {
+        require_input_window(action, window_id)?;
+        if let Some(element_id) = action.element_id() {
+            return self.with_ax_element(element_id, |window, element| {
+                if window_id.is_some_and(|id| id != window.window_id) {
+                    return Err(BackendError::NotFound("元素不属于指定窗口".into()));
+                }
+                if window.is_focused {
+                    return Err(background_target_required());
+                }
+                Ok(TargetContext {
+                    window: Some(window.clone()),
+                    window_scoped: true,
+                    is_password_field: ax_password_field(element.handle.as_ptr()),
+                    ..Default::default()
+                })
+            });
+        }
+        if let ComputerAction::OpenApp { app } = action {
+            let app = validate_app_query(app)?;
+            if window_id.is_some() {
+                return Err(BackendError::Execution(
+                    "请在窗口绑定批次之外打开应用".into(),
+                ));
+            }
+            let (_, identity) = resolve_launch_app(app)?;
+            return Ok(TargetContext {
+                app_identity: Some(identity),
+                ..Default::default()
+            });
+        }
+        if let ComputerAction::FocusApp { app } = action {
+            let app = running_app(validate_app_query(app)?)
+                .ok_or_else(|| BackendError::NotFound("目标应用尚未运行".into()))?;
+            let pid = app.processIdentifier();
+            if frontmost_pid() != Some(pid) {
+                return Err(focus_change_denied());
+            }
+            let window = match window_id {
+                Some(id) => self.target_window(id)?,
+                None => self.wait_for_app_window(pid as u32)?,
+            };
+            if window.pid != pid as u32 || window.is_sensitive_excluded {
+                return Err(focus_change_denied());
+            }
+            return Ok(TargetContext {
+                window: Some(window),
+                ..Default::default()
+            });
+        }
+        let id = window_id.ok_or_else(missing_input_window)?;
+        let live = self.target_window(id)?;
+        if live.is_focused {
+            return Err(background_target_required());
+        }
+        let coordinate = if action.uses_cursor_position() {
+            let stored = self
+                .directed_cursor
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            Some(stored.as_ref()
+                .filter(|(process, window, _)| {
+                    window.same_window(&live) && window.bounds == live.bounds && process.is_current()
+                })
+                .map(|(_, _, point)| *point)
+                .ok_or_else(|| BackendError::NotFound(
+                    "目标窗口没有可用的定向指针位置，请传 coordinate 或先在该窗口内执行 mouse_move".into()
+                ))?)
         } else {
-            walk_ax_tree(
-                app_el.as_ptr(),
-                0,
-                max_depth.min(8),
-                max_nodes,
-                &mut next_id,
-                &mut nodes,
-                &mut cache_map,
+            action.target_coordinate()
+        };
+        let window = input_window(vec![live], Some(id), coordinate)?;
+        if let ComputerAction::Drag { end: [x, y], .. } = action
+            && !window.bounds.contains(*x, *y)
+        {
+            return Err(BackendError::Execution(
+                "窗口定向拖拽的起点和终点必须在同一个窗口内".into(),
+            ));
+        }
+        let is_password_field = focused_or_hit_password(&window, coordinate);
+        Ok(TargetContext {
+            window: Some(window),
+            coordinate,
+            window_scoped: true,
+            is_password_field,
+            ..Default::default()
+        })
+    }
+
+    fn execute_window_input(
+        &self,
+        action: &ComputerAction,
+        target: &TargetContext,
+        magic: u64,
+    ) -> Result<ActionExecution, BackendError> {
+        let window = target
+            .window
+            .as_ref()
+            .filter(|_| target.window_scoped)
+            .ok_or_else(missing_input_window)?;
+        let current = self
+            .inspect_action_sync(action, Some(&window.window_id))
+            .map_err(BackendError::before_delivery)?;
+        if !target.same_target(&current) {
+            return Err(
+                BackendError::NotFound("输入目标已变化，请重新观察".into()).before_delivery()
             );
         }
+        let pid = window.pid as i32;
+        let process = process_instance(pid)?;
+        let guard = ForegroundGuard::begin(Some(pid))?;
+        let root = ax_window_for(window).map_err(BackendError::before_delivery)?;
+        // SAFETY: the PID comes from the verified window.
+        let app = CfOwned::new(unsafe { AXUIElementCreateApplication(pid) })
+            .ok_or_else(|| BackendError::NotFound("目标应用已退出".into()).before_delivery())?;
+        let verify = || {
+            guard.verify_before_dispatch()?;
+            let live = self.target_window(&window.window_id)?;
+            if !window.same_window(&live)
+                || (target.coordinate.is_some() && window.bounds != live.bounds)
+            {
+                return Err(BackendError::NotFound(
+                    "目标窗口身份或位置已变化，请重新观察".into(),
+                ));
+            }
+            let receiver = ax_copy_attr(app.as_ptr(), "AXFocusedWindow")
+                .or_else(|| ax_copy_attr(app.as_ptr(), "AXMainWindow"));
+            if !receiver.is_some_and(|receiver| ax_equal(receiver.as_ptr(), root.as_ptr())) {
+                return Err(BackendError::NotFound(
+                    "无法核实目标为应用当前接收输入的窗口，请使用 AX 元素操作".into(),
+                ));
+            }
+            if matches!(
+                action,
+                ComputerAction::Type { .. }
+                    | ComputerAction::Key { .. }
+                    | ComputerAction::HoldKey { .. }
+            ) && target.is_password_field != focused_or_hit_password(window, None)
+            {
+                return Err(BackendError::PermissionDenied(
+                    "目标输入控件的敏感状态已变化，请重新观察".into(),
+                ));
+            }
+            guard.verify_before_dispatch()
+        };
+        let mut input = WindowInput {
+            pid,
+            number: window
+                .window_id
+                .parse()
+                .map_err(|_| missing_input_window())?,
+            origin: [window.bounds.x, window.bounds.y],
+            magic,
+            verify: &verify,
+            receiver_is_alive: &|| process.is_current(),
+            dispatched: false,
+        };
+        let result = input.execute(action, target);
+        if !input.dispatched {
+            return result
+                .map(|text| ActionExecution::unchanged(text, None))
+                .map_err(BackendError::before_delivery);
+        }
+        guard.finish(Some(process))?;
+        let text = result.map_err(|err| BackendError::Execution(err.to_string()))?;
+        if let Some(point) = match action {
+            ComputerAction::Drag { end, .. } => Some(*end),
+            _ => target.coordinate,
+        } {
+            *self
+                .directed_cursor
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some((process, window.clone(), point));
+        }
+        Ok(ActionExecution::submitted(text))
+    }
 
-        *self.ax_cache.lock().unwrap_or_else(|p| p.into_inner()) = cache_map;
-        Ok(nodes)
+    fn wait_for_app_window(&self, pid: u32) -> Result<WindowInfo, BackendError> {
+        for _ in 0..25 {
+            if let Some(window) = self
+                .window_info(0, 0)?
+                .into_iter()
+                .find(|window| window.pid == pid)
+            {
+                return Ok(window);
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        Err(BackendError::NotFound(
+            "目标应用没有可验证的窗口".to_owned(),
+        ))
     }
 
     fn execute_action_sync(
         &self,
         action: &ComputerAction,
+        target: &TargetContext,
         magic: u64,
-    ) -> Result<String, BackendError> {
+    ) -> Result<ActionExecution, BackendError> {
         match action {
-            ComputerAction::AxPress { element_id } => {
-                let guard = self.ax_cache.lock().unwrap_or_else(|p| p.into_inner());
-                let elem = guard.get(element_id).ok_or_else(|| {
-                    BackendError::NotFound(format!(
-                        "未在最新 AX 快照中找到元素 `{element_id}`，请先执行 ax_snapshot"
-                    ))
-                })?;
-                let act = cf_str("AXPress").ok_or_else(|| {
-                    BackendError::Execution("failed to allocate AXPress CFString".to_owned())
-                })?;
-                // SAFETY: `elem` is retained in `ax_cache` for the duration of this guard.
-                let err = unsafe { AXUIElementPerformAction(elem.as_ptr(), act.as_ptr()) };
-                if err != K_AX_ERROR_SUCCESS {
-                    return Err(BackendError::Execution(format!(
-                        "AXUIElementPerformAction(AXPress) failed with AXError {err}"
-                    )));
+            ComputerAction::OpenApp { app } => {
+                let (path, identity) =
+                    resolve_launch_app(app).map_err(BackendError::before_delivery)?;
+                if target.app_identity.as_ref() != Some(&identity) {
+                    return Err(BackendError::NotFound("启动目标已变化，请重新观察".into())
+                        .before_delivery());
                 }
-                Ok(format!("ax_press({element_id})"))
-            }
-            ComputerAction::AxSetValue { element_id, value } => {
-                let guard = self.ax_cache.lock().unwrap_or_else(|p| p.into_inner());
-                let elem = guard.get(element_id).ok_or_else(|| {
-                    BackendError::NotFound(format!("未在最新 AX 快照中找到元素 `{element_id}`"))
-                })?;
-                let attr = cf_str("AXValue").ok_or_else(|| {
-                    BackendError::Execution("failed to allocate AXValue CFString".to_owned())
-                })?;
-                let val = cf_str(value).ok_or_else(|| {
-                    BackendError::Execution("failed to allocate value CFString".to_owned())
-                })?;
-                // SAFETY: valid retained AXUIElementRef and CFStringRef values.
-                let err = unsafe {
-                    AXUIElementSetAttributeValue(elem.as_ptr(), attr.as_ptr(), val.as_ptr())
+                let AppIdentity::MacOs { bundle_id, .. } = identity else {
+                    unreachable!("launch resolver only returns a macOS identity")
                 };
-                if err != K_AX_ERROR_SUCCESS {
-                    return Err(BackendError::Execution(format!(
-                        "AXUIElementSetAttributeValue(AXValue) failed with AXError {err}"
-                    )));
+                if running_app(&bundle_id).is_some() {
+                    return Ok(ActionExecution::unchanged(format!("{app} 已运行"), None));
                 }
-                Ok(format!("ax_set_value({element_id})"))
+                let guard = ForegroundGuard::begin(None)?;
+                guard
+                    .verify_before_dispatch()
+                    .map_err(BackendError::before_delivery)?;
+                let result = launch_background_app(&path);
+                let launched = running_app(&bundle_id)
+                    .and_then(|app| ProcessInstance::read(app.processIdentifier()));
+                guard.finish(launched)?;
+                return result.map(ActionExecution::submitted);
             }
-            ComputerAction::MouseMove { coordinate } => {
-                post_mouse_event(
-                    K_CG_EVENT_MOUSE_MOVED,
-                    CGPoint {
-                        x: f64::from(coordinate[0]),
-                        y: f64::from(coordinate[1]),
-                    },
-                    0,
-                    1,
-                    0,
-                    magic,
-                )?;
-                Ok(format!("moved to ({}, {})", coordinate[0], coordinate[1]))
-            }
-            ComputerAction::Click {
-                button,
-                coordinate,
-                clicks,
-                modifiers,
-            } => {
-                let pt = match coordinate {
-                    Some([x, y]) => CGPoint {
-                        x: f64::from(*x),
-                        y: f64::from(*y),
-                    },
-                    None => current_cursor_point()?,
-                };
-                let (down_ty, up_ty, btn_id) = mouse_button_codes(*button);
-                let flags = modifier_flags(modifiers);
-                let count = (*clicks).clamp(1, 3);
-                for c in 1..=count {
-                    post_mouse_event(down_ty, pt, btn_id, i64::from(c), flags, magic)?;
-                    post_mouse_event(up_ty, pt, btn_id, i64::from(c), flags, magic)?;
-                }
-                Ok(format!(
-                    "clicked {button:?} x{count} at ({:.0}, {:.0})",
-                    pt.x, pt.y
-                ))
-            }
-            ComputerAction::MouseDown { button } => {
-                let pt = current_cursor_point()?;
-                let (down_ty, _, btn_id) = mouse_button_codes(*button);
-                post_mouse_event(down_ty, pt, btn_id, 1, 0, magic)?;
-                Ok(format!("mouse_down {button:?}"))
-            }
-            ComputerAction::MouseUp { button } => {
-                let pt = current_cursor_point()?;
-                let (_, up_ty, btn_id) = mouse_button_codes(*button);
-                post_mouse_event(up_ty, pt, btn_id, 1, 0, magic)?;
-                Ok(format!("mouse_up {button:?}"))
-            }
-            ComputerAction::Drag {
-                start,
-                end,
-                modifiers,
-            } => {
-                let flags = modifier_flags(modifiers);
-                let p0 = CGPoint {
-                    x: f64::from(start[0]),
-                    y: f64::from(start[1]),
-                };
-                let p1 = CGPoint {
-                    x: f64::from(end[0]),
-                    y: f64::from(end[1]),
-                };
-                post_mouse_event(K_CG_EVENT_LEFT_MOUSE_DOWN, p0, 0, 1, flags, magic)?;
-                post_mouse_event(K_CG_EVENT_LEFT_MOUSE_DRAGGED, p1, 0, 1, flags, magic)?;
-                post_mouse_event(K_CG_EVENT_LEFT_MOUSE_UP, p1, 0, 1, flags, magic)?;
-                Ok(format!(
-                    "dragged ({}, {}) -> ({}, {})",
-                    start[0], start[1], end[0], end[1]
-                ))
-            }
-            ComputerAction::Scroll {
-                direction,
-                amount,
-                coordinate,
-                modifiers,
-            } => {
-                if let Some([x, y]) = coordinate {
-                    post_mouse_event(
-                        K_CG_EVENT_MOUSE_MOVED,
-                        CGPoint {
-                            x: f64::from(*x),
-                            y: f64::from(*y),
-                        },
-                        0,
-                        1,
-                        0,
-                        magic,
-                    )?;
-                }
-                let step = (*amount).abs().max(1) * 40;
-                let (dy, dx) = match direction {
-                    ScrollDirection::Up => (step, 0),
-                    ScrollDirection::Down => (-step, 0),
-                    ScrollDirection::Left => (0, step),
-                    ScrollDirection::Right => (0, -step),
-                };
-                // SAFETY: creates and posts a tagged CoreGraphics scroll wheel event.
-                unsafe {
-                    let ev = CGEventCreateScrollWheelEvent(
-                        ptr::null(),
-                        K_CG_SCROLL_EVENT_UNIT_PIXEL,
-                        2,
-                        dy,
-                        dx,
-                    );
-                    if ev.is_null() {
-                        return Err(BackendError::Execution(
-                            "CGEventCreateScrollWheelEvent returned null".to_owned(),
-                        ));
-                    }
-                    let flags = modifier_flags(modifiers);
-                    if flags != 0 {
-                        CGEventSetFlags(ev, flags);
-                    }
-                    CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, magic as i64);
-                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
-                    CFRelease(ev.cast());
-                }
-                Ok(format!("scrolled {direction:?} {amount}"))
-            }
-            ComputerAction::Type { text } => {
-                let utf16: Vec<u16> = text.encode_utf16().collect();
-                for chunk in utf16.chunks(20) {
-                    // SAFETY: posts keyDown/keyUp carrying exact UTF-16 slice (full CJK support).
-                    unsafe {
-                        let down = CGEventCreateKeyboardEvent(ptr::null(), 0, true);
-                        let up = CGEventCreateKeyboardEvent(ptr::null(), 0, false);
-                        if down.is_null() || up.is_null() {
-                            if !down.is_null() {
-                                CFRelease(down.cast());
-                            }
-                            if !up.is_null() {
-                                CFRelease(up.cast());
-                            }
-                            return Err(BackendError::Execution(
-                                "CGEventCreateKeyboardEvent returned null".to_owned(),
-                            ));
-                        }
-                        CGEventKeyboardSetUnicodeString(
-                            down,
-                            chunk.len() as c_long,
-                            chunk.as_ptr(),
-                        );
-                        CGEventKeyboardSetUnicodeString(up, chunk.len() as c_long, chunk.as_ptr());
-                        CGEventSetIntegerValueField(
-                            down,
-                            K_CG_EVENT_SOURCE_USER_DATA,
-                            magic as i64,
-                        );
-                        CGEventSetIntegerValueField(up, K_CG_EVENT_SOURCE_USER_DATA, magic as i64);
-                        CGEventPost(K_CG_HID_EVENT_TAP, down);
-                        CGEventPost(K_CG_HID_EVENT_TAP, up);
-                        CFRelease(down.cast());
-                        CFRelease(up.cast());
-                    }
-                }
-                Ok(format!("typed {} chars", text.chars().count()))
-            }
-            ComputerAction::Key { combo, repeat } => {
-                let (keycode, flags) = parse_macos_key_combo(combo)?;
-                let times = (*repeat).clamp(1, 20);
-                for _ in 0..times {
-                    post_key_event(keycode, flags, true, magic)?;
-                    post_key_event(keycode, flags, false, magic)?;
-                }
-                Ok(format!("pressed `{combo}` x{times}"))
-            }
-            ComputerAction::HoldKey { combo, duration_ms } => {
-                let (keycode, flags) = parse_macos_key_combo(combo)?;
-                post_key_event(keycode, flags, true, magic)?;
-                std::thread::sleep(Duration::from_millis((*duration_ms).min(5_000)));
-                post_key_event(keycode, flags, false, magic)?;
-                Ok(format!("held `{combo}` for {duration_ms}ms"))
-            }
-            ComputerAction::OpenApp { app } => open_app(app),
-            ComputerAction::FocusApp { app } => Self::focus_app(app),
+            ComputerAction::FocusApp { app } => return Self::focus_app(app, target),
             ComputerAction::Wait { duration_ms } => {
                 std::thread::sleep(Duration::from_millis((*duration_ms).min(30_000)));
-                Ok(format!("waited {duration_ms}ms"))
+                return Ok(ActionExecution::unchanged("已完成等待", None));
             }
-            other => Ok(format!("handled {}", other.kind_name())),
+            _ if is_window_input(action) => {
+                return self.execute_window_input(action, target, magic);
+            }
+            _ => {}
         }
+
+        let pid = target
+            .window
+            .as_ref()
+            .filter(|_| target.window_scoped)
+            .ok_or_else(missing_input_window)?
+            .pid as i32;
+        let receiver = process_instance(pid)?;
+        let guard = ForegroundGuard::begin(Some(pid))?;
+        let verify = || {
+            if !receiver.is_current() {
+                return Err(
+                    BackendError::NotFound("目标应用已重新启动，请重新观察".into())
+                        .before_delivery(),
+                );
+            }
+            guard
+                .verify_before_dispatch()
+                .map_err(BackendError::before_delivery)
+        };
+        let result = self.execute_ax_action(action, target, &verify);
+        let could_have_changed_ui = match &result {
+            Ok(execution) => matches!(
+                execution.receipt.delivery,
+                ActionDelivery::DeliveredVerified | ActionDelivery::DeliveredUnverified
+            ),
+            Err(error) => !matches!(
+                error,
+                BackendError::ActionNotDelivered(_) | BackendError::NotConnected { .. }
+            ),
+        };
+        if could_have_changed_ui {
+            guard.finish(Some(receiver))?;
+        }
+        result
+    }
+
+    fn execute_ax_action(
+        &self,
+        action: &ComputerAction,
+        target: &TargetContext,
+        verify: &impl Fn() -> Result<(), BackendError>,
+    ) -> Result<ActionExecution, BackendError> {
+        let mut verification = None;
+        let result = match action {
+            ComputerAction::AxSetChecked {
+                element_id,
+                checked: requested,
+            }
+            | ComputerAction::AxSetExpanded {
+                element_id,
+                expanded: requested,
+            } => {
+                return self.with_ax_element(element_id, |window, elem| {
+                    verify_window(target.window.as_ref(), window)
+                        .map_err(BackendError::before_delivery)?;
+                    let handle = elem.handle.as_ptr();
+                    let expanded = matches!(action, ComputerAction::AxSetExpanded { .. });
+                    let (attr, before) =
+                        ax_state(handle, &elem.role, expanded).ok_or_else(|| {
+                            BackendError::NotFound("控件没有可确认的目标状态".into())
+                                .before_delivery()
+                        })?;
+                    if before == *requested {
+                        return Ok(ActionExecution::unchanged_state(*requested));
+                    }
+                    {
+                        // SAFETY: target and role are revalidated above; all CF handles live through the call.
+                        let err = if ax_can_set(handle, attr) {
+                            let name = cf_str(attr).unwrap();
+                            verify()?;
+                            unsafe {
+                                AXUIElementSetAttributeValue(
+                                    handle,
+                                    name.as_ptr(),
+                                    if *requested {
+                                        kCFBooleanTrue
+                                    } else {
+                                        kCFBooleanFalse
+                                    },
+                                )
+                            }
+                        } else if !expanded || elem.role == "AXDisclosureTriangle" {
+                            let press = cf_str("AXPress").unwrap();
+                            verify()?;
+                            unsafe { AXUIElementPerformAction(handle, press.as_ptr()) }
+                        } else {
+                            return Err(BackendError::NotFound(
+                                "控件没有可用的展开或折叠动作".into(),
+                            )
+                            .before_delivery());
+                        };
+                        if err != K_AX_ERROR_SUCCESS {
+                            return Err(BackendError::Execution(format!(
+                                "AX 状态设置失败（{err}）"
+                            )));
+                        }
+                    }
+                    for _ in 0..8 {
+                        if ax_state(handle, &elem.role, expanded)
+                            .is_some_and(|(_, v)| v == *requested)
+                        {
+                            return Ok(ActionExecution::verified(
+                                format!("已核实控件状态 {requested}"),
+                                ActionVerification::ControlStateReadBack,
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    Err(BackendError::Execution(
+                        "已投递控件动作，未能核实目标状态，请重新观察".into(),
+                    ))
+                });
+            }
+            ComputerAction::MoveWindow { .. } | ComputerAction::ResizeWindow { .. } => {
+                let window = target
+                    .window
+                    .as_ref()
+                    .filter(|_| target.window_scoped)
+                    .ok_or_else(|| {
+                        BackendError::NotFound("缺少目标窗口".into()).before_delivery()
+                    })?;
+                let live = self
+                    .target_window(&window.window_id)
+                    .map_err(BackendError::before_delivery)?;
+                verify_window(Some(window), &live).map_err(BackendError::before_delivery)?;
+                let root = ax_window_for(&live).map_err(BackendError::before_delivery)?;
+                // SAFETY: AXValueCreate copies the correctly typed point or size synchronously.
+                let (attr, value) = match action {
+                    ComputerAction::MoveWindow { x, y } => {
+                        let pt = CGPoint {
+                            x: f64::from(*x),
+                            y: f64::from(*y),
+                        };
+                        ("AXPosition", unsafe {
+                            AXValueCreate(K_AX_VALUE_CGPOINT_TYPE, (&raw const pt).cast())
+                        })
+                    }
+                    ComputerAction::ResizeWindow { width, height } => {
+                        let size = CGSize {
+                            width: f64::from(*width),
+                            height: f64::from(*height),
+                        };
+                        ("AXSize", unsafe {
+                            AXValueCreate(K_AX_VALUE_CGSIZE_TYPE, (&raw const size).cast())
+                        })
+                    }
+                    _ => unreachable!(),
+                };
+                let value = CfOwned::new(value).ok_or_else(|| {
+                    BackendError::Execution("无法编码窗口几何".into()).before_delivery()
+                })?;
+                if !ax_can_set(root.as_ptr(), attr) {
+                    return Err(
+                        BackendError::PermissionDenied("窗口不支持此几何操作".into())
+                            .before_delivery(),
+                    );
+                }
+                verify()?;
+                let attr = cf_str(attr).unwrap();
+                if unsafe {
+                    AXUIElementSetAttributeValue(root.as_ptr(), attr.as_ptr(), value.as_ptr())
+                } != K_AX_ERROR_SUCCESS
+                {
+                    return Err(BackendError::Execution("窗口未接受新几何".into()));
+                }
+                for _ in 0..10 {
+                    if self.target_window(&window.window_id).is_ok_and(|live| {
+                        window.same_window(&live) && action.matches_window_bounds(live.bounds)
+                    }) {
+                        verification = Some(ActionVerification::WindowBoundsReadBack);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if verification.is_none() {
+                    return Err(BackendError::Execution(
+                        "窗口未达到请求的位置或尺寸，请重新观察".into(),
+                    ));
+                }
+                Ok("已核实窗口几何".into())
+            }
+            ComputerAction::AxPress { element_id } => {
+                self.with_ax_element(element_id, |window, elem| {
+                    verify_window(target.window.as_ref(), window)
+                        .map_err(BackendError::before_delivery)?;
+                    let act = cf_str("AXPress").ok_or_else(|| {
+                        BackendError::Execution("failed to allocate AXPress CFString".to_owned())
+                            .before_delivery()
+                    })?;
+                    let before = if matches!(elem.role.as_str(), "AXCheckBox" | "AXSwitch") {
+                        ax_copy_attr(elem.handle.as_ptr(), "AXValue")
+                    } else {
+                        None
+                    };
+                    verify()?;
+                    // SAFETY: the snapshot retains the verified element and its Window.
+                    let err =
+                        unsafe { AXUIElementPerformAction(elem.handle.as_ptr(), act.as_ptr()) };
+                    if err != K_AX_ERROR_SUCCESS {
+                        return Err(BackendError::Execution(format!(
+                            "AXUIElementPerformAction(AXPress) failed with AXError {err}"
+                        )));
+                    }
+                    if let Some(before) = before
+                        && let Some(after) = ax_copy_attr(elem.handle.as_ptr(), "AXValue")
+                        && !ax_equal(before.as_ptr(), after.as_ptr())
+                    {
+                        verification = Some(ActionVerification::ToggleStateChanged);
+                    }
+                    Ok(format!("ax_press({element_id})"))
+                })
+            }
+            ComputerAction::AxSetValue { element_id, value } => {
+                self.with_ax_element(element_id, |window, elem| {
+                    verify_window(target.window.as_ref(), window)
+                        .map_err(BackendError::before_delivery)?;
+                    if ax_password_field(elem.handle.as_ptr()) {
+                        return Err(BackendError::PermissionDenied(
+                            "请手动输入密码字段".to_owned(),
+                        )
+                        .before_delivery());
+                    }
+                    let attr = cf_str("AXValue").ok_or_else(|| {
+                        BackendError::Execution("failed to allocate AXValue CFString".to_owned())
+                            .before_delivery()
+                    })?;
+                    let val = cf_str(value).ok_or_else(|| {
+                        BackendError::Execution("failed to allocate value CFString".to_owned())
+                            .before_delivery()
+                    })?;
+                    verify()?;
+                    // SAFETY: valid, retained AXUIElementRef and CFStringRef values.
+                    let err = unsafe {
+                        AXUIElementSetAttributeValue(
+                            elem.handle.as_ptr(),
+                            attr.as_ptr(),
+                            val.as_ptr(),
+                        )
+                    };
+                    if err != K_AX_ERROR_SUCCESS {
+                        return Err(BackendError::Execution(format!(
+                            "AXUIElementSetAttributeValue(AXValue) failed with AXError {err}"
+                        )));
+                    }
+                    if ax_copy_attr(elem.handle.as_ptr(), "AXValue")
+                        .is_some_and(|after| ax_equal(after.as_ptr(), val.as_ptr()))
+                    {
+                        verification = Some(ActionVerification::ValueReadBack);
+                    }
+                    Ok(format!("ax_set_value({element_id})"))
+                })
+            }
+            other => Err(BackendError::Execution(format!(
+                "macOS 不支持执行 {}",
+                other.kind_name()
+            ))
+            .before_delivery()),
+        };
+        Ok(ActionExecution::new(result?, verification))
     }
 }
 
@@ -1149,7 +1651,7 @@ impl PlatformBackend for MacOsNativeBackend {
             }
             if !input_ok {
                 guidance.push(
-                    "如需物理键鼠急停接管监听，请在「系统设置 → 隐私与安全性 → 输入监控」授予权限。"
+                    "如需监听 macOS 急停快捷键，请在「系统设置 → 隐私与安全性 → 输入监控」授予权限。"
                         .to_owned(),
                 );
             }
@@ -1184,51 +1686,17 @@ impl PlatformBackend for MacOsNativeBackend {
         Box::pin(async { self.list_windows_sync() })
     }
 
-    fn inspect_target(
-        &self,
-        coordinate: Option<[i32; 2]>,
-    ) -> BoxFuture<'_, Result<TargetContext, BackendError>> {
-        Box::pin(async move {
-            let windows = self.list_windows_sync()?;
-            let window = if let Some([x, y]) = coordinate {
-                windows
-                    .iter()
-                    .find(|w| {
-                        x >= w.bounds.x
-                            && x < w.bounds.x.saturating_add(w.bounds.width as i32)
-                            && y >= w.bounds.y
-                            && y < w.bounds.y.saturating_add(w.bounds.height as i32)
-                    })
-                    .cloned()
-            } else {
-                windows.iter().find(|w| w.is_focused).cloned()
-            };
+    fn inspect_target<'a>(
+        &'a self,
+        action: &'a ComputerAction,
+        window_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<TargetContext, BackendError>> {
+        Box::pin(async move { self.inspect_action_sync(action, window_id) })
+    }
 
-            let mut is_password_field = false;
-            if let Some([x, y]) = coordinate
-                && unsafe { AXIsProcessTrusted() }
-                && let Some(sys) = CfOwned::new(unsafe { AXUIElementCreateSystemWide() })
-            {
-                let mut hit: AXUIElementRef = ptr::null();
-                let status = unsafe {
-                    AXUIElementCopyElementAtPosition(sys.as_ptr(), x as f32, y as f32, &mut hit)
-                };
-                if status == K_AX_ERROR_SUCCESS
-                    && let Some(el) = CfOwned::new(hit)
-                {
-                    let role = ax_attr_string(el.as_ptr(), "AXRole").unwrap_or_default();
-                    let subrole = ax_attr_string(el.as_ptr(), "AXSubrole").unwrap_or_default();
-                    is_password_field =
-                        role == "AXSecureTextField" || subrole == "AXSecureTextField";
-                }
-            }
-
-            Ok(TargetContext {
-                window,
-                is_password_field,
-                ..Default::default()
-            })
-        })
+    fn capture_display(&self, id: &str) -> BoxFuture<'_, Result<RawCaptureFrame, BackendError>> {
+        let id = id.to_owned();
+        Box::pin(async move { self.capture_fresh_frame(None, Some(&id)).await })
     }
 
     fn capture_rgba(
@@ -1236,7 +1704,7 @@ impl PlatformBackend for MacOsNativeBackend {
         window_id: Option<&str>,
     ) -> BoxFuture<'_, Result<RawCaptureFrame, BackendError>> {
         let wid = window_id.map(str::to_owned);
-        Box::pin(async move { self.capture_rgba_sync(wid.as_deref()) })
+        Box::pin(async move { self.capture_fresh_frame(wid.as_deref(), None).await })
     }
 
     fn ax_snapshot(
@@ -1255,13 +1723,13 @@ impl PlatformBackend for MacOsNativeBackend {
         })
     }
 
-    fn execute_action(
-        &self,
-        action: &ComputerAction,
+    fn execute_action<'a>(
+        &'a self,
+        action: &'a ComputerAction,
+        target: &'a TargetContext,
         synthetic_event_magic: u64,
-    ) -> BoxFuture<'_, Result<String, BackendError>> {
-        let act = action.clone();
-        Box::pin(async move { self.execute_action_sync(&act, synthetic_event_magic) })
+    ) -> BoxFuture<'a, Result<ActionExecution, BackendError>> {
+        Box::pin(async move { self.execute_action_sync(action, target, synthetic_event_magic) })
     }
 }
 
@@ -1289,63 +1757,96 @@ fn mouse_button_codes(button: MouseButton) -> (u32, u32, u32) {
 }
 
 fn modifier_flags(modifiers: &[String]) -> u64 {
+    modifier_flags_checked(modifiers).unwrap_or(0)
+}
+
+fn modifier_flags_checked(modifiers: &[String]) -> Result<u64, BackendError> {
     let mut flags = 0u64;
     for m in modifiers {
         match m.trim().to_ascii_lowercase().as_str() {
-            "shift" => flags |= 1 << 17,
-            "ctrl" | "control" => flags |= 1 << 18,
-            "alt" | "opt" | "option" => flags |= 1 << 19,
-            "cmd" | "command" | "super" | "meta" => flags |= 1 << 20,
-            _ => {}
+            "shift" | "lshift" | "rshift" => flags |= 1 << 17,
+            "ctrl" | "control" | "lctrl" | "rctrl" => flags |= 1 << 18,
+            "alt" | "opt" | "option" | "lalt" | "ralt" => flags |= 1 << 19,
+            "cmd" | "command" | "super" | "meta" | "win" | "windows" => flags |= 1 << 20,
+            other => {
+                return Err(BackendError::Execution(format!(
+                    "unsupported macOS modifier `{other}`"
+                )));
+            }
         }
     }
-    flags
+    Ok(flags)
 }
 
-fn post_mouse_event(
-    mouse_type: u32,
-    pt: CGPoint,
-    button: u32,
-    click_state: i64,
-    flags: u64,
-    magic: u64,
+fn missing_input_window() -> BackendError {
+    BackendError::NotFound("macOS 后台输入需要从 computer_windows 取得目标 windowId".into())
+        .before_delivery()
+}
+
+fn focus_change_denied() -> BackendError {
+    BackendError::PermissionDenied(
+        "目标应用当前没有前台焦点，请用 windowId 定向操作后台窗口".into(),
+    )
+    .before_delivery()
+}
+
+fn is_window_input(action: &ComputerAction) -> bool {
+    matches!(
+        action,
+        ComputerAction::MouseMove { .. }
+            | ComputerAction::Click { .. }
+            | ComputerAction::ClickImage { .. }
+            | ComputerAction::MouseDown { .. }
+            | ComputerAction::MouseUp { .. }
+            | ComputerAction::Drag { .. }
+            | ComputerAction::Scroll { .. }
+            | ComputerAction::Type { .. }
+            | ComputerAction::Key { .. }
+            | ComputerAction::HoldKey { .. }
+    )
+}
+
+fn require_input_window(
+    action: &ComputerAction,
+    window_id: Option<&str>,
 ) -> Result<(), BackendError> {
-    // SAFETY: creates, tags, posts, and releases a CoreGraphics mouse event.
-    unsafe {
-        let ev = CGEventCreateMouseEvent(ptr::null(), mouse_type, pt, button);
-        if ev.is_null() {
-            return Err(BackendError::Execution(
-                "CGEventCreateMouseEvent returned null".to_owned(),
-            ));
-        }
-        if flags != 0 {
-            CGEventSetFlags(ev, flags);
-        }
-        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
-        CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, magic as i64);
-        CGEventPost(K_CG_HID_EVENT_TAP, ev);
-        CFRelease(ev.cast());
+    if is_window_input(action) && window_id.is_none_or(|id| id.trim().is_empty()) {
+        return Err(missing_input_window());
+    }
+    if matches!(
+        action,
+        ComputerAction::MouseDown { .. } | ComputerAction::MouseUp { .. }
+    ) {
+        return Err(
+            BackendError::Execution("macOS 后台鼠标请使用成对完成的 click 或 drag".into())
+                .before_delivery(),
+        );
+    }
+    if let ComputerAction::Key { combo, .. } | ComputerAction::HoldKey { combo, .. } = action {
+        parse_background_key_combo(combo).map_err(BackendError::before_delivery)?;
     }
     Ok(())
 }
 
-fn post_key_event(keycode: u16, flags: u64, down: bool, magic: u64) -> Result<(), BackendError> {
-    // SAFETY: creates, tags, posts, and releases a CoreGraphics keyboard event.
-    unsafe {
-        let ev = CGEventCreateKeyboardEvent(ptr::null(), keycode, down);
-        if ev.is_null() {
-            return Err(BackendError::Execution(
-                "CGEventCreateKeyboardEvent returned null".to_owned(),
-            ));
-        }
-        if flags != 0 {
-            CGEventSetFlags(ev, flags);
-        }
-        CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, magic as i64);
-        CGEventPost(K_CG_HID_EVENT_TAP, ev);
-        CFRelease(ev.cast());
+fn process_instance(pid: i32) -> Result<ProcessInstance, BackendError> {
+    ProcessInstance::read(pid).ok_or_else(|| {
+        BackendError::NotFound("无法核实目标应用的进程身份，请重新观察".into()).before_delivery()
+    })
+}
+
+fn parse_background_key_combo(combo: &str) -> Result<(u16, u64), BackendError> {
+    let (code, flags) = parse_macos_key_combo(combo)?;
+    const COMMAND: u64 = 1 << 20;
+    const OPTION: u64 = 1 << 19;
+    let system_switch =
+        flags & COMMAND != 0 && (matches!(code, 48 | 49) || (flags & OPTION != 0 && code == 53));
+    let mission_control = flags & K_CG_EVENT_FLAG_MASK_CONTROL != 0 && (123..=126).contains(&code);
+    if system_switch || mission_control {
+        return Err(BackendError::PermissionDenied(
+            "这个快捷键可能切换系统前台，无法在后台发送".into(),
+        ));
     }
-    Ok(())
+    Ok((code, flags))
 }
 
 fn parse_macos_key_combo(combo: &str) -> Result<(u16, u64), BackendError> {
@@ -1366,17 +1867,34 @@ fn parse_macos_key_combo(combo: &str) -> Result<(u16, u64), BackendError> {
     } else {
         parts[0]
     };
-    let flags = modifier_flags(&mods);
+    let flags = modifier_flags_checked(&mods)?;
     let keycode = match key_part.to_ascii_lowercase().as_str() {
         "return" | "enter" => 36,
         "tab" => 48,
         "space" => 49,
         "backspace" | "delete" => 51,
+        "forwarddelete" | "del" => 117,
         "escape" | "esc" => 53,
+        "home" => 115,
+        "pageup" | "pgup" => 116,
+        "end" => 119,
+        "pagedown" | "pgdn" => 121,
         "left" | "arrowleft" => 123,
         "right" | "arrowright" => 124,
         "down" | "arrowdown" => 125,
         "up" | "arrowup" => 126,
+        "f1" => 122,
+        "f2" => 120,
+        "f3" => 99,
+        "f4" => 118,
+        "f5" => 96,
+        "f6" => 97,
+        "f7" => 98,
+        "f8" => 100,
+        "f9" => 101,
+        "f10" => 109,
+        "f11" => 103,
+        "f12" => 111,
         "a" => 0,
         "s" => 1,
         "d" => 2,
@@ -1394,15 +1912,36 @@ fn parse_macos_key_combo(combo: &str) -> Result<(u16, u64), BackendError> {
         "r" => 15,
         "y" => 16,
         "t" => 17,
+        "1" | "!" => 18,
+        "2" | "@" => 19,
+        "3" | "#" => 20,
+        "4" | "$" => 21,
+        "6" | "^" => 22,
+        "5" | "%" => 23,
+        "=" | "+" | "equal" | "plus" => 24,
+        "9" | "(" => 25,
+        "7" | "&" => 26,
+        "-" | "_" | "minus" => 27,
+        "8" | "*" => 28,
+        "0" | ")" => 29,
+        "]" | "}" | "bracketright" => 30,
         "o" => 31,
         "u" => 32,
+        "[" | "{" | "bracketleft" => 33,
         "i" => 34,
         "p" => 35,
         "l" => 37,
         "j" => 38,
+        "'" | "\"" | "quote" => 39,
         "k" => 40,
+        ";" | ":" | "semicolon" => 41,
+        "\\" | "|" | "backslash" => 42,
+        "," | "<" | "comma" => 43,
+        "/" | "?" | "slash" => 44,
         "n" => 45,
         "m" => 46,
+        "." | ">" | "period" => 47,
+        "`" | "~" | "backquote" | "grave" => 50,
         other => {
             return Err(BackendError::Execution(format!(
                 "unsupported macOS key name `{other}`"
@@ -1412,126 +1951,21 @@ fn parse_macos_key_combo(combo: &str) -> Result<(u16, u64), BackendError> {
     Ok((keycode, flags))
 }
 
-fn cg_image_to_rgba(img: CGImageRef) -> Result<(u32, u32, Vec<u8>), BackendError> {
-    // SAFETY: `img` is a valid non-null CGImageRef.
-    let (w, h) = unsafe { (CGImageGetWidth(img), CGImageGetHeight(img)) };
-    if w == 0 || h == 0 {
-        return Err(BackendError::Execution(
-            "captured CGImage has zero dimensions".to_owned(),
-        ));
-    }
-    let mut rgba = vec![0u8; w * h * 4];
-    // SAFETY: draws CGImage into RGBA8 CGBitmapContext backed by `rgba`, then releases context & colorspace.
-    unsafe {
-        let cs = CGColorSpaceCreateDeviceRGB();
-        if cs.is_null() {
-            return Err(BackendError::Execution(
-                "CGColorSpaceCreateDeviceRGB returned null".to_owned(),
-            ));
-        }
-        let ctx = CGBitmapContextCreate(
-            rgba.as_mut_ptr().cast(),
-            w,
-            h,
-            8,
-            w * 4,
-            cs,
-            K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_BITMAP_BYTE_ORDER_32_BIG,
-        );
-        CGColorSpaceRelease(cs);
-        if ctx.is_null() {
-            return Err(BackendError::Execution(
-                "CGBitmapContextCreate returned null".to_owned(),
-            ));
-        }
-        let rect = CGRect {
-            origin: CGPoint { x: 0.0, y: 0.0 },
-            size: CGSize {
-                width: w as f64,
-                height: h as f64,
-            },
-        };
-        CGContextDrawImage(ctx, rect, img);
-        CGContextRelease(ctx);
-    }
-    Ok((w as u32, h as u32, rgba))
-}
-
-fn capture_via_screencapture_cli(
-    window_id: Option<u32>,
-) -> Result<(u32, u32, Vec<u8>), BackendError> {
-    let tmp_path = std::env::temp_dir().join(format!(
-        "pigcode-cu-{}-{}.png",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    let mut cmd = std::process::Command::new("/usr/sbin/screencapture");
-    cmd.arg("-x").arg("-o");
-    if let Some(wid) = window_id {
-        cmd.arg("-l").arg(wid.to_string());
-    }
-    cmd.arg(&tmp_path);
-    let status = cmd
-        .status()
-        .map_err(|e| BackendError::Execution(format!("screencapture fallback failed: {e}")))?;
-    if !status.success() {
-        drop(std::fs::remove_file(&tmp_path));
-        return Err(BackendError::PermissionDenied(
-            "macOS 屏幕截图失败，请确认「录屏与系统录音」权限已授予".to_owned(),
-        ));
-    }
-    let bytes = std::fs::read(&tmp_path).map_err(|e| {
-        drop(std::fs::remove_file(&tmp_path));
-        BackendError::Execution(format!("read screencapture PNG: {e}"))
-    })?;
-    drop(std::fs::remove_file(&tmp_path));
-
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let mut reader = decoder
-        .read_info()
-        .map_err(|e| BackendError::Execution(format!("decode PNG header: {e}")))?;
-    let mut raw = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
-    let info = reader
-        .next_frame(&mut raw)
-        .map_err(|e| BackendError::Execution(format!("decode PNG frame: {e}")))?;
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => raw[..info.buffer_size()].to_vec(),
-        png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-            for rgb in raw[..info.buffer_size()].as_chunks::<3>().0 {
-                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-            }
-            out
-        }
-        other => {
-            return Err(BackendError::Execution(format!(
-                "unsupported PNG color type {other:?}"
-            )));
-        }
-    };
-    Ok((info.width, info.height, rgba))
-}
-
 fn walk_ax_tree(
     elem: AXUIElementRef,
     depth: u8,
     max_depth: u8,
-    max_nodes: usize,
-    next_id: &mut usize,
+    prefix: &str,
     nodes: &mut Vec<AxNode>,
-    cache: &mut HashMap<String, CfOwned>,
+    cache: &mut HashMap<String, MacAxElement>,
 ) {
-    if depth > max_depth || nodes.len() >= max_nodes || elem.is_null() {
+    const MAX_NODES: usize = 150;
+    if depth > max_depth || nodes.len() >= MAX_NODES || elem.is_null() {
         return;
     }
     let role = ax_attr_string(elem, "AXRole").unwrap_or_else(|| "AXUnknown".to_owned());
-    let subrole = ax_attr_string(elem, "AXSubrole").unwrap_or_default();
-    let is_password = role == "AXSecureTextField" || subrole == "AXSecureTextField";
-    let name = ax_attr_string(elem, "AXTitle")
-        .or_else(|| ax_attr_string(elem, "AXDescription"))
-        .filter(|s| !s.is_empty());
+    let is_password = ax_password_field(elem);
+    let name = ax_name(elem);
     let value = if is_password {
         Some("[REDACTED]".to_owned())
     } else {
@@ -1544,21 +1978,26 @@ fn walk_ax_tree(
     let focused = ax_attr_bool(elem, "AXFocused");
 
     if !matches!(role.as_str(), "AXGroup" | "AXUnknown") || name.is_some() || value.is_some() {
-        let id = format!("ax{}", *next_id);
-        *next_id += 1;
+        let id = format!("{prefix}:{}", nodes.len() + 1);
         // SAFETY: retain element handle for subsequent `AxPress` / `AxSetValue`.
         if let Some(retained) = NonNull::new(unsafe { CFRetain(elem) }.cast_mut()) {
-            cache.insert(id.clone(), CfOwned(retained.as_ptr().cast_const()));
+            cache.insert(
+                id.clone(),
+                MacAxElement {
+                    handle: CfOwned(retained.as_ptr().cast_const()),
+                    role: role.clone(),
+                    name: name.clone(),
+                },
+            );
         }
         let supports_press = matches!(
             role.as_str(),
             "AXButton" | "AXMenuItem" | "AXCheckBox" | "AXRadioButton" | "AXLink"
         );
-        let supports_set_value = matches!(
-            role.as_str(),
-            "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
-        ) && !is_password;
+        let supports_set_value = !is_password && ax_can_set_value(elem);
         nodes.push(AxNode {
+            checked: ax_state(elem, &role, false).map(|(_, v)| v),
+            expanded: ax_state(elem, &role, true).map(|(_, v)| v),
             id,
             role,
             name,
@@ -1573,7 +2012,7 @@ fn walk_ax_tree(
     }
 
     if depth < max_depth
-        && nodes.len() < max_nodes
+        && nodes.len() < MAX_NODES
         && let Some(children) = ax_copy_attr(elem, "AXChildren")
     {
         // SAFETY: verifies CFArray type ID before iterating child AXUIElementRefs.
@@ -1581,19 +2020,11 @@ fn walk_ax_tree(
             if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
                 let count = CFArrayGetCount(children.as_ptr());
                 for i in 0..count {
-                    if nodes.len() >= max_nodes {
+                    if nodes.len() >= MAX_NODES {
                         break;
                     }
                     let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
-                    walk_ax_tree(
-                        child,
-                        depth + 1,
-                        max_depth,
-                        max_nodes,
-                        next_id,
-                        nodes,
-                        cache,
-                    );
+                    walk_ax_tree(child, depth + 1, max_depth, prefix, nodes, cache);
                 }
             }
         }
@@ -1675,7 +2106,12 @@ unsafe extern "C" fn hardware_kill_switch_tap_cb(
         let flags = unsafe { CGEventGetFlags(event) };
         let ctrl_shift = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0
             && (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0;
-        if keycode == MACOS_KEYCODE_ESCAPE && ctrl_shift {
+        let configured_match = parse_macos_key_combo(&ctx.kill_switch.hotkey()).is_ok_and(
+            |(want_code, want_flags)| {
+                want_flags != 0 && keycode == i64::from(want_code) && (flags & want_flags) == want_flags
+            },
+        );
+        if (keycode == MACOS_KEYCODE_ESCAPE && ctrl_shift) || configured_match {
             ctx.kill_switch.trip(KillSwitchReason::UserHotkey);
             return event;
         }
@@ -1688,22 +2124,13 @@ unsafe extern "C" fn hardware_kill_switch_tap_cb(
             ctx.kill_switch.observe_os_input(user_data, false);
             return event;
         }
-    } else if matches!(
-        event_type,
-        K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_RIGHT_MOUSE_DOWN | K_CG_EVENT_MOUSE_MOVED
-    ) && ctx
-        .leases
-        .as_ref()
-        .is_some_and(DesktopLeaseManager::has_any_active_lease)
-    {
-        ctx.kill_switch.observe_os_input(user_data, false);
     }
 
     event
 }
 
 /// Installs a listen-only macOS `CGEventTap` that trips `kill_switch` immediately on physical
-/// `Ctrl+Shift+Esc` (always) or physical Escape/mouse takeover during an active Agent desktop lease.
+/// `Ctrl+Shift+Esc` (always) or Escape during an active Agent desktop lease. Ordinary user input in another application stays independent.
 pub(crate) fn start_hardware_kill_switch_macos(
     kill_switch: KillSwitch,
     leases: Option<DesktopLeaseManager>,
@@ -1727,10 +2154,7 @@ pub(crate) fn start_hardware_kill_switch_macos(
                 leases,
             });
             let ctx_ptr = Box::into_raw(ctx);
-            let mask: u64 = (1u64 << K_CG_EVENT_KEY_DOWN)
-                | (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
-                | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
-                | (1u64 << K_CG_EVENT_MOUSE_MOVED);
+            let mask: u64 = 1u64 << K_CG_EVENT_KEY_DOWN;
 
             // SAFETY: listen-only tap created on this thread's own CFRunLoop; `ctx_ptr` is freed
             // strictly after the run loop exits and tap is disabled & released.

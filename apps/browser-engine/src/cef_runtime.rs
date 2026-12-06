@@ -108,15 +108,21 @@ pub fn probe_cef_runtime() -> CefRuntimeProbe {
     let sidecar_exe = discover_cef_sidecar_executable();
     let runtime_dir = discover_cef_runtime_dir();
     let dynamic_library_present =
-        sidecar_exe.is_some() || runtime_dir.as_deref().is_some_and(has_cef_dynamic_library);
+        sidecar_exe
+            .as_deref()
+            .and_then(Path::parent)
+            .is_some_and(|bin| {
+                has_cef_dynamic_library(bin)
+                    || bin
+                        .parent()
+                        .is_some_and(|p| has_cef_dynamic_library(&p.join("Frameworks")))
+            })
+            || runtime_dir.as_deref().is_some_and(has_cef_dynamic_library);
     let cef_feature_compiled = sidecar_exe.is_some() || cfg!(feature = "cef-runtime");
     let install_guidance = if dynamic_library_present && cef_feature_compiled {
         None
     } else {
-        Some(
-            "尚未安装本地 CEF 浏览器引擎包；请运行 `./apps/cef-sidecar/scripts/install-local.sh` 安装 `Pigcode Browser Engine.app` 以启用真实 Chromium 网页渲染。"
-                .to_owned(),
-        )
+        Some("请安装包含 CEF 引擎的 Pigcode 完整发布包。".to_owned())
     };
 
     CefRuntimeProbe {
@@ -134,81 +140,40 @@ pub fn probe_cef_runtime() -> CefRuntimeProbe {
 /// `pigcode-cef-engine` on Linux/Windows).
 #[must_use]
 pub fn discover_cef_sidecar_executable() -> Option<PathBuf> {
-    if let Some(env_bin) = std::env::var_os("PIGCODE_CEF_ENGINE_BIN").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(env_bin);
-        if p.is_file() {
-            return Some(p);
-        }
+    if let Some(path) = std::env::var_os("PIGCODE_CEF_ENGINE_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
     }
-
-    let mut candidates: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            candidates.push(
-                PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Pigcode")
-                    .join("browser-engine")
-                    .join("current")
-                    .join("Pigcode Browser Engine.app")
-                    .join("Contents")
-                    .join("MacOS")
-                    .join("pigcode-cef-engine"),
-            );
-        }
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            candidates.push(
-                dir.join("Pigcode Browser Engine.app")
-                    .join("Contents")
-                    .join("MacOS")
-                    .join("pigcode-cef-engine"),
-            );
-        }
-    }
+    let relative = Path::new("Pigcode Browser Engine.app/Contents/MacOS/pigcode-cef-engine");
     #[cfg(target_os = "windows")]
+    let relative = Path::new("pigcode-cef-engine.exe");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let relative = Path::new("pigcode-cef-engine");
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
     {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            candidates.push(
-                PathBuf::from(local)
-                    .join("Pigcode")
-                    .join("browser-engine")
-                    .join("current")
-                    .join("pigcode-cef-engine.exe"),
-            );
+        #[cfg(target_os = "macos")]
+        if dir.ends_with("Contents/MacOS") {
+            candidates.push(dir.parent()?.join("Frameworks").join(relative));
         }
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            candidates.push(dir.join("pigcode-cef-engine.exe"));
-        }
+        candidates.push(dir.join("browser-engine").join(relative));
+        candidates.push(dir.join(relative));
     }
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        if let Some(base) = std::env::var_os("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
-            })
-        {
-            candidates.push(
-                base.join("pigcode")
-                    .join("browser-engine")
-                    .join("current")
-                    .join("pigcode-cef-engine"),
-            );
-        }
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            candidates.push(dir.join("pigcode-cef-engine"));
-        }
+    #[cfg(target_os = "macos")]
+    let base = std::env::home_dir().map(|p| p.join("Library/Application Support/Pigcode"));
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Pigcode"));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|p| p.join(".local/share")))
+        .map(|p| p.join("pigcode"));
+    if let Some(dir) = base {
+        candidates.push(dir.join("browser-engine/current").join(relative));
     }
-
     candidates.into_iter().find(|p| p.is_file())
 }
 

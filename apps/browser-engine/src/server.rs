@@ -35,7 +35,9 @@ use crate::profile::{
     BrowserProfileKind, SiteAccessDecision, SitePolicy, TabControlState, TabState,
     resolve_profile_cache_dir,
 };
-use crate::transport::{frame_buffer_dir, read_ipc_frame, write_ipc_frame, write_shm_frame};
+use crate::transport::{
+    frame_buffer_dir, prepare_sidecar_runtime_dir, read_ipc_frame, write_ipc_frame, write_shm_frame,
+};
 
 #[derive(Debug, Clone)]
 struct ParsedDomControl {
@@ -56,6 +58,7 @@ struct TabRuntime {
     height: u32,
     scale_factor: f32,
     frame_id: u64,
+    document_id: u64,
     scroll_y: f32,
     history: Vec<String>,
     history_index: usize,
@@ -90,6 +93,7 @@ impl TabRuntime {
         let h = height.clamp(200, 1280);
         Self {
             state: TabState {
+                owner_thread: None,
                 tab_id: tab_id.clone(),
                 url: url.clone(),
                 title: url.clone(),
@@ -102,6 +106,7 @@ impl TabRuntime {
             height: h,
             scale_factor: scale_factor.clamp(1.0, 3.0),
             frame_id: 0,
+            document_id: 0,
             scroll_y: 0.0,
             history: vec![url],
             history_index: 0,
@@ -344,9 +349,7 @@ pub async fn start_browser_engine_server(
     config
         .validate()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    prepare_sidecar_runtime_dir(&socket_path)?;
     let frame_dir = frame_buffer_dir(&socket_path);
     std::fs::create_dir_all(&frame_dir)?;
 
@@ -454,8 +457,9 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let ready = BrowserEvent::EngineReady {
+        run_scoped_control: false,
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        cef_runtime_linked: cfg!(feature = "cef-runtime"),
+        cef_runtime_linked: false,
         zero_port_cdp: true,
     };
     if write_ipc_frame(&mut writer, &ready).await.is_err() {
@@ -486,7 +490,24 @@ where
 
 async fn handle_command(state: &Arc<ServerState>, cmd: BrowserCommand) {
     match cmd {
+        BrowserCommand::AgentControl { request_id, .. } => {
+            drop(state.events_tx.send(BrowserEvent::AgentControlResult {
+                request_id,
+                error: Some("需要真实 CEF 引擎".into()),
+            }));
+        }
+        BrowserCommand::AgentCdpCall {
+            tab_id, call_id, ..
+        } => {
+            drop(state.events_tx.send(BrowserEvent::CdpResult {
+                tab_id,
+                call_id,
+                ok: false,
+                result: json!({"message":"需要真实 CEF 引擎"}),
+            }));
+        }
         BrowserCommand::CreateTab {
+            owner_thread: _,
             tab_id,
             url,
             profile,
@@ -627,6 +648,15 @@ async fn handle_command(state: &Arc<ServerState>, cmd: BrowserCommand) {
                 navigate_tab(state, &tab_id, &url, false).await;
             }
         }
+        BrowserCommand::ReturnToAgent { tab_id } => {
+            if let Some(tab) = state.tabs.lock().await.get_mut(&tab_id) {
+                tab.state.control_state = TabControlState::Idle;
+            }
+            drop(state.events_tx.send(BrowserEvent::ControlStateChanged {
+                tab_id,
+                state: TabControlState::Idle,
+            }));
+        }
         BrowserCommand::SetControlState {
             tab_id,
             state: next_state,
@@ -686,7 +716,7 @@ async fn handle_command(state: &Arc<ServerState>, cmd: BrowserCommand) {
                 label,
             }));
         }
-        BrowserCommand::Shutdown => {}
+        BrowserCommand::ReplyToDialog { .. } | BrowserCommand::Shutdown => {}
     }
 }
 
@@ -724,6 +754,7 @@ async fn navigate_tab(state: &Arc<ServerState>, tab_id: &str, url: &str, push_hi
             }
         }
         tab.state.url = url.to_owned();
+        tab.document_id = tab.document_id.wrapping_add(1);
         tab.state.title = fetched.title.clone();
         let can_go_back = tab.history_index > 0;
         let can_go_forward = tab.history_index + 1 < tab.history.len();
@@ -955,6 +986,37 @@ async fn handle_cdp_call(
     params: Value,
 ) {
     match method {
+        "Page.getFrameTree" | "Page.getLayoutMetrics" | "DOM.getNodeForLocation" => {
+            let tabs = state.tabs.lock().await;
+            let frame = format!("frame_{tab_id}");
+            let result = tabs.get(tab_id).and_then(|tab| match method {
+                "Page.getFrameTree" => Some(json!({ "frameTree": { "frame": {
+                    "id": frame, "loaderId": tab.document_id.to_string(), "url": tab.state.url,
+                }}})),
+                "Page.getLayoutMetrics" => Some(json!({ "cssVisualViewport": {
+                    "pageX": 0, "pageY": tab.scroll_y,
+                    "clientWidth": tab.width, "clientHeight": tab.height,
+                }})),
+                _ => {
+                    let x = params["x"].as_i64()?;
+                    let y = params["y"].as_i64()?;
+                    let control = tab.controls.iter().find(|control| {
+                        let [left, top, w, h] = control.rect.map(i64::from);
+                        (left..left + w).contains(&x) && (top..top + h).contains(&y)
+                    })?;
+                    Some(json!({ "backendNodeId": control.backend_node_id, "frameId": frame }))
+                }
+            });
+            drop(state.events_tx.send(BrowserEvent::CdpResult {
+                tab_id: tab_id.to_owned(),
+                call_id,
+                ok: result.is_some(),
+                result:
+                    result.unwrap_or_else(
+                        || json!({ "message": "document or hit point unavailable" }),
+                    ),
+            }));
+        }
         "Page.navigate" => {
             let url = params
                 .get("url")
@@ -1008,7 +1070,11 @@ async fn handle_cdp_call(
                     t.controls
                         .iter()
                         .find(|c| c.backend_node_id == node_id)
-                        .map(|c| c.rect)
+                        .map(|c| {
+                            let mut rect = c.rect;
+                            rect[1] -= t.scroll_y as i32;
+                            rect
+                        })
                 })
             };
             let (ok, result) = match rect {
@@ -1485,6 +1551,51 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sidecar_connects_for_a_profile_with_a_long_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = dir.path().join("long-profile".repeat(14));
+        std::fs::create_dir(&profile).expect("create profile");
+        let socket = crate::default_sidecar_socket_path(&profile);
+        let runtime_dir = socket.parent().expect("runtime directory");
+        assert_eq!(runtime_dir.parent(), Some(std::path::Path::new("/tmp")));
+        let config = CefOsrConfig::compliant(profile.join("browser-cache"), true);
+        let server = start_browser_engine_server(socket.clone(), config)
+            .await
+            .expect("start sidecar with a short socket path");
+        let client = SidecarClient::connect(socket.clone())
+            .await
+            .expect("connect client");
+        let mut events = client.subscribe_events();
+        client
+            .send_command(BrowserCommand::ListTabs)
+            .await
+            .expect("list tabs");
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    events.recv().await.expect("receive event"),
+                    BrowserEvent::TabList { .. }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("receive response over the short socket path");
+        let mode = std::fs::metadata(runtime_dir)
+            .expect("runtime metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        drop(client);
+        server.shutdown().await;
+        std::fs::remove_dir_all(runtime_dir).expect("clean test runtime directory");
+    }
+
     #[tokio::test]
     async fn sidecar_server_and_client_drive_real_http_page_cdp_and_shm_frames() {
         // Start tiny local HTTP server serving real HTML with <button> and <input type="password">.
@@ -1526,6 +1637,7 @@ mod tests {
 
         client
             .send_command(BrowserCommand::CreateTab {
+                owner_thread: None,
                 tab_id: "tab_live".to_owned(),
                 url: format!("http://{http_addr}/"),
                 profile: BrowserProfileKind::IsolatedMemory,
@@ -1570,11 +1682,16 @@ mod tests {
         let runner = BrowserRunner::new(cdp, SitePolicy::default(), Arc::new(AllowAll));
         let report = runner
             .run_batch(BrowserBatchRequest {
+                stop_on_navigation: false,
                 thread_id: "th_1".to_owned(),
                 run_id: "run_1".to_owned(),
                 tab_id: "tab_live".to_owned(),
                 actions: vec![
-                    BrowserAction::Snapshot { max_bytes: 10_240 },
+                    BrowserAction::Snapshot {
+                        max_bytes: 10_240,
+                        interactive_only: false,
+                        max_depth: None,
+                    },
                     BrowserAction::Screenshot { full_page: false },
                 ],
             })

@@ -321,7 +321,7 @@ const HARD_BLOCKED_LINUX_NAMES: &[&str] = &[
 pub struct PolicyEngine {
     requirements: ComputerUseRequirements,
     config: ComputerUseConfig,
-    session_grants: HashSet<String>,
+    session_grants: HashSet<(String, String)>,
 }
 
 impl PolicyEngine {
@@ -426,7 +426,13 @@ impl PolicyEngine {
 
     /// Grants access to `identity` for the remainder of the current session (never overrides hard blocks or denies).
     pub fn grant_for_session(&mut self, identity: &AppIdentity) {
-        self.session_grants.insert(identity.canonical_key());
+        self.grant_for_thread("", identity);
+    }
+
+    /// Only the chat whose user approved the application may reuse the grant.
+    pub fn grant_for_thread(&mut self, thread: &str, identity: &AppIdentity) {
+        self.session_grants
+            .insert((thread.to_owned(), identity.canonical_key()));
     }
 
     /// Checks whether an application is permanently hard-blocked (terminals, Pigcode itself, OS security dialogs, password managers).
@@ -493,6 +499,30 @@ impl PolicyEngine {
     /// Evaluates whether Computer Use may interact with `identity`.
     #[must_use]
     pub fn evaluate_app(&self, identity: &AppIdentity) -> PolicyDecision {
+        self.evaluate_app_for_thread("", identity)
+    }
+
+    /// Lists canonical app keys currently granted for `thread_id` in this session.
+    #[must_use]
+    pub fn list_session_grants(&self, thread_id: &str) -> Vec<String> {
+        let mut list: Vec<String> = self
+            .session_grants
+            .iter()
+            .filter(|(t, _)| t == thread_id)
+            .map(|(_, app)| app.clone())
+            .collect();
+        list.sort();
+        list
+    }
+
+    /// Revokes a session grant for `(thread_id, canonical_app_key)`.
+    pub fn revoke_session_grant(&mut self, thread_id: &str, canonical_key: &str) -> bool {
+        self.session_grants
+            .remove(&(thread_id.to_owned(), canonical_key.to_owned()))
+    }
+
+    #[must_use]
+    pub fn evaluate_app_for_thread(&self, thread: &str, identity: &AppIdentity) -> PolicyDecision {
         if !self.requirements.allow_computer_use {
             return PolicyDecision::Denied {
                 reason: "管理员策略已全局禁用 Computer Use".to_owned(),
@@ -543,7 +573,9 @@ impl PolicyEngine {
 
         // Explicitly allowlisted by user config or already granted in this session -> Allow.
         if cfg_match == Some(AllowDeny::Allow)
-            || self.session_grants.contains(&identity.canonical_key())
+            || self
+                .session_grants
+                .contains(&(thread.to_owned(), identity.canonical_key()))
         {
             return PolicyDecision::Allow;
         }
@@ -573,16 +605,32 @@ impl PolicyEngine {
             return RiskLevel::L3HighRisk;
         }
 
+        let target_is_code_or_script_host = target
+            .window
+            .as_ref()
+            .map(|w| &w.identity)
+            .or(target.app_identity.as_ref())
+            .is_some_and(is_code_or_script_editor_identity);
+
         match action {
             ComputerAction::MouseMove { .. } | ComputerAction::Scroll { .. } => RiskLevel::L1LowNav,
             ComputerAction::Key { combo, .. } | ComputerAction::HoldKey { combo, .. } => {
-                if is_high_risk_shortcut(combo) {
+                if is_high_risk_shortcut(combo) || target_is_code_or_script_host {
                     RiskLevel::L3HighRisk
                 } else {
                     RiskLevel::L2MediumInteract
                 }
             }
-            ComputerAction::Click { modifiers, .. } | ComputerAction::Drag { modifiers, .. } => {
+            ComputerAction::Type { .. } => {
+                if target_is_code_or_script_host {
+                    RiskLevel::L3HighRisk
+                } else {
+                    RiskLevel::L2MediumInteract
+                }
+            }
+            ComputerAction::Click { modifiers, .. }
+            | ComputerAction::ClickImage { modifiers, .. }
+            | ComputerAction::Drag { modifiers, .. } => {
                 let joined = modifiers.join("+");
                 if is_high_risk_shortcut(&joined) {
                     RiskLevel::L3HighRisk
@@ -590,7 +638,10 @@ impl PolicyEngine {
                     RiskLevel::L2MediumInteract
                 }
             }
-            ComputerAction::Type { .. }
+            ComputerAction::AxSetChecked { .. }
+            | ComputerAction::AxSetExpanded { .. }
+            | ComputerAction::MoveWindow { .. }
+            | ComputerAction::ResizeWindow { .. }
             | ComputerAction::AxPress { .. }
             | ComputerAction::AxSetValue { .. }
             | ComputerAction::MouseDown { .. }
@@ -601,6 +652,7 @@ impl PolicyEngine {
                 RiskLevel::L2MediumInteract
             }
             ComputerAction::Screenshot { .. }
+            | ComputerAction::DisplayScreenshot { .. }
             | ComputerAction::Zoom { .. }
             | ComputerAction::ListWindows
             | ComputerAction::AxSnapshot { .. }
@@ -692,7 +744,17 @@ fn match_layer_rule(
                 }
                 matched = Some(AllowDeny::Allow);
             }
-            matched
+            if matched.is_some() {
+                return matched;
+            }
+            if let Some(actual_bin) = original_filename.as_deref() {
+                return windows
+                    .aumids
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(actual_bin))
+                    .map(|(_, v)| *v);
+            }
+            None
         }
         AppIdentity::Linux {
             desktop_id,
@@ -727,6 +789,75 @@ fn match_layer_rule(
     }
 }
 
+/// Detects IDEs and script-execution hosts (aligned with `cc-haha` click-only IDE policy) where
+/// arbitrary keyboard typing or shortcut injection could execute shell/code and must require L3 confirmation.
+fn is_code_or_script_editor_identity(identity: &AppIdentity) -> bool {
+    const IDE_BUNDLES: &[&str] = &[
+        "com.microsoft.vscode",
+        "com.microsoft.vscodeinsiders",
+        "com.vscodium",
+        "com.todesktop.230313mzl4w4u92", // Cursor
+        "dev.zed.zed",
+        "com.exafunction.windsurf",
+        "com.apple.dt.xcode",
+        "com.apple.scripteditor2",
+        "com.apple.automator",
+        "com.apple.shortcuts",
+    ];
+    const IDE_EXES: &[&str] = &[
+        "code.exe",
+        "code - insiders.exe",
+        "cursor.exe",
+        "windsurf.exe",
+        "zed.exe",
+        "devenv.exe",
+        "idea64.exe",
+    ];
+    match identity {
+        AppIdentity::MacOs { bundle_id, .. } => {
+            let low = bundle_id.trim().to_ascii_lowercase();
+            IDE_BUNDLES.contains(&low.as_str()) || low.starts_with("com.jetbrains.")
+        }
+        AppIdentity::WindowsExe {
+            original_filename,
+            product_name,
+            ..
+        } => {
+            let file_name = original_filename
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let prod = product_name
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            IDE_EXES.contains(&file_name.as_str())
+                || prod.contains("visual studio code")
+                || prod.contains("cursor")
+        }
+        AppIdentity::WindowsMsix { aumid } => {
+            let low = aumid.to_ascii_lowercase();
+            low.contains("vscode") || low.contains("cursor")
+        }
+        AppIdentity::Linux {
+            desktop_id,
+            flatpak_id,
+            exe_name,
+        } => {
+            let d = desktop_id.as_deref().unwrap_or("").to_ascii_lowercase();
+            let f = flatpak_id.as_deref().unwrap_or("").to_ascii_lowercase();
+            let e = exe_name.trim().to_ascii_lowercase();
+            d.contains("code")
+                || d.contains("cursor")
+                || d.contains("zed")
+                || f.contains("visualstudio.code")
+                || matches!(e.as_str(), "code" | "cursor" | "zed" | "windsurf")
+        }
+    }
+}
+
 /// Detects destructive or system-escaping key combinations requiring L3 confirmation.
 #[must_use]
 pub fn is_high_risk_shortcut(combo: &str) -> bool {
@@ -740,14 +871,28 @@ pub fn is_high_risk_shortcut(combo: &str) -> bool {
     }
 
     let has = |token: &str| normalized.iter().any(|p| p == token);
-    let has_meta = has("cmd") || has("command") || has("super") || has("meta") || has("win");
-    let has_alt = has("alt") || has("option");
-    let has_ctrl = has("ctrl") || has("control");
-    let has_shift = has("shift");
+    let has_meta = has("cmd")
+        || has("command")
+        || has("super")
+        || has("meta")
+        || has("win")
+        || has("windows")
+        || has("lwin")
+        || has("rwin");
+    let has_alt = has("alt") || has("option") || has("opt") || has("lalt") || has("ralt");
+    let has_ctrl = has("ctrl") || has("control") || has("lctrl") || has("rctrl");
+    let has_shift = has("shift") || has("lshift") || has("rshift");
 
-    // Quit / launcher / run dialog / force-close / lock / secure attention.
-    (has_meta && (has("q") || has("space") || has("r") || has("l")))
-        || (has_alt && (has("f4") || has("space")))
+    // Quit / app-switcher / launcher / run dialog / show-desktop / force-close / lock / secure attention.
+    (has_meta
+        && (has("q")
+            || has("tab")
+            || has("space")
+            || has("r")
+            || has("l")
+            || has("d")))
+        || (has_alt && (has("f4") || has("space") || has("tab")))
+        || (has_meta && has_alt && (has("escape") || has("esc")))
         || (has_ctrl && has_alt && (has("delete") || has("del") || has("backspace")))
         || (has_meta && has_shift && (has("delete") || has("backspace") || has("q")))
 }
@@ -806,6 +951,32 @@ mod tests {
         assert!(matches!(
             engine.evaluate_app(&figma),
             PolicyDecision::Denied { .. }
+        ));
+    }
+
+    #[test]
+    fn app_grants_are_scoped_to_the_approving_thread() {
+        let mut engine = PolicyEngine::new(
+            ComputerUseRequirements::default(),
+            ComputerUseConfig::default(),
+        );
+        let app = AppIdentity::MacOs {
+            bundle_id: "org.example.editor".into(),
+            team_id: None,
+            code_signed: true,
+        };
+        assert!(matches!(
+            engine.evaluate_app_for_thread("a", &app),
+            PolicyDecision::PromptUser { .. }
+        ));
+        engine.grant_for_thread("a", &app);
+        assert_eq!(
+            engine.evaluate_app_for_thread("a", &app),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate_app_for_thread("b", &app),
+            PolicyDecision::PromptUser { .. }
         ));
     }
 

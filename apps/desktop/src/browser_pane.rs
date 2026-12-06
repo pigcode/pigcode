@@ -33,6 +33,8 @@ const MAX_UI_DIAGNOSTICS: usize = 64;
 /// One webpage tab inside the Workbench built-in CEF Browser pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserTabEntry {
+    pub agent_owned: bool,
+    pub control_state: TabControlState,
     pub tab_id: String,
     pub title: String,
     pub url: String,
@@ -40,11 +42,15 @@ pub struct BrowserTabEntry {
 
 /// Live state for the Workbench `Browser` tab backed by `pigcode-browser-engine`.
 pub struct BrowserPaneState {
+    pub dialogs: std::collections::HashMap<String, pigcode_browser_engine::ipc::BrowserDialog>,
+    pub dialog_input: rune::TextEdit,
+    editing_dialog: Option<u64>,
     pub tab_id: String,
     pub open_tabs: Vec<BrowserTabEntry>,
     next_tab_seq: u32,
     active_tab_shared: Arc<Mutex<String>>,
     pub url: String,
+    pub default_homepage: String,
     pub title: String,
     pub can_go_back: bool,
     pub can_go_forward: bool,
@@ -95,7 +101,12 @@ impl Default for BrowserPaneState {
         let initial_tab_id = "workbench-browser".to_owned();
         Self {
             tab_id: initial_tab_id.clone(),
+            dialogs: Default::default(),
+            dialog_input: rune::TextEdit::new(""),
+            editing_dialog: None,
             open_tabs: vec![BrowserTabEntry {
+                agent_owned: false,
+                control_state: TabControlState::Idle,
                 tab_id: initial_tab_id.clone(),
                 title: "内置浏览器".to_owned(),
                 url: "http://localhost:3000".to_owned(),
@@ -103,6 +114,7 @@ impl Default for BrowserPaneState {
             next_tab_seq: 2,
             active_tab_shared: Arc::new(Mutex::new(initial_tab_id)),
             url: "http://localhost:3000".to_owned(),
+            default_homepage: "https://www.baidu.com".to_owned(),
             title: "内置浏览器".to_owned(),
             can_go_back: false,
             can_go_forward: false,
@@ -135,8 +147,7 @@ impl Default for BrowserPaneState {
             status_message: if probe.dynamic_library_present && probe.cef_feature_compiled {
                 "Chromium (CEF 156 OSR) 已就绪".to_owned()
             } else {
-                "未安装 CEF 运行时（运行 ./apps/cef-sidecar/scripts/install-local.sh 安装）"
-                    .to_owned()
+                "未找到配套 CEF 引擎，请安装 Pigcode 完整发布包".to_owned()
             },
             url_sync_pending: None,
             diagnostics_open: false,
@@ -216,56 +227,35 @@ impl BrowserPaneState {
                                     push_event(
                                         &pending,
                                         BrowserEvent::Error {
-                                            tab_id: Some(tab_id),
-                                            message: "未找到已安装的 Pigcode Browser Engine.app；请运行 `./apps/cef-sidecar/scripts/install-local.sh` 安装 CEF 156 渲染引擎"
+                                            tab_id: None,
+                                            message: "未找到配套 CEF 引擎，请安装 Pigcode 完整发布包"
                                                 .to_owned(),
                                         },
                                         wake.as_ref(),
                                     );
                                     return;
                                 };
-                                match spawn_cef_sidecar(&cef_exe, &socket_path, &root_cache_path, false) {
-                                    Ok(child) => {
-                                        owned_child = Some(child);
-                                    }
+                                let mut child = match spawn_cef_sidecar(&cef_exe, &socket_path, &root_cache_path, false) {
+                                    Ok(child) => child,
                                     Err(err) => {
-                                        push_event(
-                                            &pending,
-                                            BrowserEvent::Error {
-                                                tab_id: Some(tab_id),
-                                                message: format!("启动 CEF 浏览器进程失败: {err}"),
-                                            },
-                                            wake.as_ref(),
-                                        );
+                                        push_event(&pending, BrowserEvent::Error {
+                                            tab_id: None,
+                                            message: format!("CEF 引擎启动失败：{err}"),
+                                        }, wake.as_ref());
                                         return;
                                     }
-                                }
-
-                                // Wait up to 8s for Chromium Embedded Framework to initialize and bind IPC socket.
-                                let mut connected = None;
-                                for _ in 0..160 {
-                                    if let Ok(c) = SidecarClient::connect(socket_path.clone()).await {
-                                        connected = Some(c);
-                                        break;
+                                };
+                                match SidecarClient::connect_starting(&socket_path, &mut child).await {
+                                    Ok(client) => {
+                                        owned_child = Some(child);
+                                        client
                                     }
-                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                                }
-                                match connected {
-                                    Some(c) => c,
-                                    None => {
-                                        if let Some(mut ch) = owned_child.take() {
-                                            drop(ch.kill());
-                                            drop(ch.wait());
-                                        }
-                                        push_event(
-                                            &pending,
-                                            BrowserEvent::Error {
-                                                tab_id: Some(tab_id),
-                                                message: "CEF 浏览器进程启动超时，请检查 browser-cache/cef-debug.log"
-                                                    .to_owned(),
-                                            },
-                                            wake.as_ref(),
-                                        );
+                                    Err(message) => {
+                                        drop(child.kill());
+                                        drop(child.wait());
+                                        push_event(&pending, BrowserEvent::Error {
+                                            tab_id: None, message,
+                                        }, wake.as_ref());
                                         return;
                                     }
                                 }
@@ -277,10 +267,16 @@ impl BrowserPaneState {
                             .lock()
                             .unwrap_or_else(|p| p.into_inner()) = Some(fdir.clone());
 
+                        if let Err(message) = client.require_real_engine().await {
+                            push_event(&pending, BrowserEvent::Error { tab_id: None, message }, wake.as_ref());
+                            if let Some(mut child) = owned_child.take() { drop(child.kill()); drop(child.wait()); }
+                            return;
+                        }
                         let mut ev_rx = client.subscribe_events();
                         drop(
                             client
                                 .send_command(BrowserCommand::CreateTab {
+                                    owner_thread: None,
                                     tab_id: tab_id.clone(),
                                     url: start_url,
                                     profile,
@@ -294,10 +290,15 @@ impl BrowserPaneState {
                                 .await,
                         );
 
+                        drop(client.send_command(BrowserCommand::ListTabs).await);
+                        let mut clean_shutdown = false;
                         loop {
                             tokio::select! {
                                 Some(cmd) = rx.recv() => {
                                     let shutdown = matches!(cmd, BrowserCommand::Shutdown);
+                                    if shutdown {
+                                        clean_shutdown = true;
+                                    }
                                     if client.send_command(cmd).await.is_err() || shutdown {
                                         break;
                                     }
@@ -367,6 +368,16 @@ impl BrowserPaneState {
                             }
                         }
 
+                        if !clean_shutdown {
+                            push_event(
+                                &pending,
+                                BrowserEvent::Error {
+                                    tab_id: None,
+                                    message: "内置浏览器引擎连接已断开".to_owned(),
+                                },
+                                wake.as_ref(),
+                            );
+                        }
                         if let Some(mut ch) = owned_child.take() {
                             drop(ch.kill());
                             drop(ch.wait());
@@ -374,6 +385,16 @@ impl BrowserPaneState {
                     });
                 }),
         );
+    }
+
+    #[must_use]
+    pub fn effective_homepage(&self) -> String {
+        let trimmed = self.default_homepage.trim();
+        if trimmed.is_empty() {
+            "https://www.baidu.com".to_owned()
+        } else {
+            crate::ui::workbench::normalize_browser_url(trimmed)
+        }
     }
 
     #[must_use]
@@ -511,6 +532,8 @@ impl BrowserPaneState {
         let next_id = format!("workbench-browser-{}", self.next_tab_seq);
         self.next_tab_seq = self.next_tab_seq.saturating_add(1);
         self.open_tabs.push(BrowserTabEntry {
+            agent_owned: false,
+            control_state: TabControlState::Idle,
             tab_id: next_id.clone(),
             title: "新标签页".to_owned(),
             url: initial_url.to_owned(),
@@ -519,7 +542,9 @@ impl BrowserPaneState {
             tab_id: prev,
             visible: false,
         });
+        self.control_state = TabControlState::Idle;
         self.tab_id = next_id.clone();
+        self.sync_dialog_input();
         *self
             .active_tab_shared
             .lock()
@@ -535,6 +560,7 @@ impl BrowserPaneState {
             self.ensure_connected(initial_url);
         } else {
             self.send(BrowserCommand::CreateTab {
+                owner_thread: None,
                 tab_id: next_id,
                 url: initial_url.to_owned(),
                 profile: self.profile_kind(),
@@ -566,7 +592,9 @@ impl BrowserPaneState {
             tab_id: prev,
             visible: false,
         });
+        self.control_state = entry.control_state.clone();
         self.tab_id = entry.tab_id.clone();
+        self.sync_dialog_input();
         *self
             .active_tab_shared
             .lock()
@@ -590,6 +618,7 @@ impl BrowserPaneState {
 
     /// Closes an inner webpage tab and switches to a neighbor (always retaining at least one tab).
     pub fn close_webpage_tab(&mut self, target_id: &str) {
+        self.dialogs.remove(target_id);
         if self.open_tabs.len() <= 1 {
             return;
         }
@@ -614,6 +643,7 @@ impl BrowserPaneState {
             tab_id: self.tab_id.clone(),
         });
         self.send(BrowserCommand::CreateTab {
+            owner_thread: None,
             tab_id: self.tab_id.clone(),
             url,
             profile: self.profile_kind(),
@@ -636,20 +666,37 @@ impl BrowserPaneState {
             TabControlState::Idle => "manual".to_owned(),
         };
         let next = TabControlState::HumanTakenOver { thread_id: tid };
-        self.control_state = next.clone();
         self.send(BrowserCommand::SetControlState {
             tab_id: self.tab_id.clone(),
             state: next,
         });
     }
 
+    fn sync_dialog_input(&mut self) {
+        let active = self.dialogs.get(&self.tab_id);
+        let id = active.map(|state| state.id);
+        if self.editing_dialog != id {
+            self.dialog_input
+                .replace_text(active.map_or("", |s| s.default_prompt.as_str()));
+            self.editing_dialog = id;
+        }
+    }
+    pub fn reply_to_dialog(&self, id: u64, accept: bool) {
+        if let Some(dialog) = self.dialogs.get(&self.tab_id).filter(|d| d.id == id) {
+            self.send(BrowserCommand::ReplyToDialog {
+                tab_id: self.tab_id.clone(),
+                dialog_id: id,
+                accept,
+                prompt_text: (accept && dialog.kind == "prompt")
+                    .then(|| self.dialog_input.text.clone()),
+            });
+        }
+    }
+
     pub fn return_control(&mut self) {
-        let next = TabControlState::Idle;
-        self.control_state = next.clone();
         self.target_highlight = None;
-        self.send(BrowserCommand::SetControlState {
+        self.send(BrowserCommand::ReturnToAgent {
             tab_id: self.tab_id.clone(),
-            state: next,
         });
     }
 
@@ -837,7 +884,8 @@ impl BrowserPaneState {
                     return true;
                 }
                 "t" => {
-                    self.open_new_webpage_tab("https://www.baidu.com");
+                    let home = self.effective_homepage();
+                    self.open_new_webpage_tab(&home);
                     return true;
                 }
                 "a" | "c" | "v" | "x" | "z" => {
@@ -954,6 +1002,14 @@ impl BrowserPaneState {
         }
         for evt in drained {
             match evt {
+                BrowserEvent::JavascriptDialog { tab_id, dialog } => {
+                    if let Some(dialog) = dialog {
+                        self.dialogs.insert(tab_id, dialog);
+                    } else {
+                        self.dialogs.remove(&tab_id);
+                    }
+                    self.sync_dialog_input();
+                }
                 BrowserEvent::EngineReady {
                     cef_runtime_linked, ..
                 } => {
@@ -989,6 +1045,15 @@ impl BrowserPaneState {
                     can_go_forward,
                     is_loading,
                 } => {
+                    if !self.open_tabs.iter().any(|entry| entry.tab_id == tab_id) {
+                        self.open_tabs.push(BrowserTabEntry {
+                            agent_owned: false,
+                            tab_id: tab_id.clone(),
+                            title: title.clone(),
+                            url: url.clone(),
+                            control_state: TabControlState::Idle,
+                        });
+                    }
                     if let Some(entry) = self.open_tabs.iter_mut().find(|t| t.tab_id == tab_id) {
                         if !url.is_empty() {
                             entry.url = url.clone();
@@ -1008,8 +1073,22 @@ impl BrowserPaneState {
                         self.is_loading = is_loading;
                     }
                 }
-                BrowserEvent::ControlStateChanged { state, .. } => {
-                    self.control_state = state;
+                BrowserEvent::ControlStateChanged { tab_id, state } => {
+                    if let Some(entry) = self
+                        .open_tabs
+                        .iter_mut()
+                        .find(|entry| entry.tab_id == tab_id)
+                    {
+                        entry.agent_owned |= matches!(
+                            state,
+                            TabControlState::AgentControlled { .. }
+                                | TabControlState::AwaitingHumanTakeover { .. }
+                        );
+                        entry.control_state = state.clone();
+                    }
+                    if self.tab_id == tab_id {
+                        self.control_state = state;
+                    }
                 }
                 BrowserEvent::DiagnosticsUpdated {
                     delta,
@@ -1032,15 +1111,42 @@ impl BrowserPaneState {
                 BrowserEvent::TargetHighlightChanged { rect, label, .. } => {
                     self.target_highlight = rect.map(|r| (r, label));
                 }
-                BrowserEvent::Error { message, .. } => {
+                BrowserEvent::Error { tab_id, message } => {
                     self.is_loading = false;
-                    self.connected = false;
-                    self.cmd_tx = None;
+                    if tab_id.is_none() {
+                        self.connected = false;
+                        self.cmd_tx = None;
+                    }
                     self.status_message = message;
                 }
-                BrowserEvent::TabList { .. }
-                | BrowserEvent::DiagnosticsUpdated { .. }
+                BrowserEvent::TabList { tabs } => {
+                    for tab in tabs {
+                        if tab.owner_thread.is_none() {
+                            continue;
+                        }
+                        if let Some(entry) =
+                            self.open_tabs.iter_mut().find(|e| e.tab_id == tab.tab_id)
+                        {
+                            entry.agent_owned = true;
+                            entry.control_state = tab.control_state.clone();
+                        } else {
+                            self.open_tabs.push(BrowserTabEntry {
+                                agent_owned: true,
+                                tab_id: tab.tab_id.clone(),
+                                title: tab.title,
+                                url: tab.url,
+                                control_state: tab.control_state.clone(),
+                            });
+                        }
+                        if self.tab_id == tab.tab_id {
+                            self.control_state = tab.control_state;
+                        }
+                    }
+                }
+                BrowserEvent::DiagnosticsUpdated { .. }
                 | BrowserEvent::CdpResult { .. }
+                | BrowserEvent::WorkbenchReturned { .. }
+                | BrowserEvent::AgentControlResult { .. }
                 | BrowserEvent::CdpEvent { .. } => {}
             }
         }
@@ -1115,5 +1221,84 @@ fn extract_host_slug(url: &str) -> String {
         "workflow".to_owned()
     } else {
         trimmed_slug.chars().take(32).collect()
+    }
+}
+
+#[cfg(test)]
+mod dialog_tests {
+    use super::*;
+    use pigcode_browser_engine::ipc::BrowserDialog;
+
+    #[test]
+    fn workbench_replies_only_to_the_current_prompt_and_preserves_edits_on_replay() {
+        let mut pane = BrowserPaneState::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        pane.cmd_tx = Some(tx);
+        let dialog = BrowserDialog {
+            id: 7,
+            kind: "prompt".into(),
+            url: "https://example.test".into(),
+            message: "Question".into(),
+            default_prompt: "default".into(),
+        };
+        let event = BrowserEvent::JavascriptDialog {
+            tab_id: pane.tab_id.clone(),
+            dialog: Some(dialog),
+        };
+        pane.pending_events.lock().unwrap().push_back(event.clone());
+        pane.poll_updates();
+        assert_eq!(pane.dialog_input.text, "default");
+        pane.dialog_input.replace_text("edited");
+        pane.pending_events.lock().unwrap().push_back(event);
+        pane.poll_updates();
+        pane.reply_to_dialog(6, true);
+        assert!(rx.try_recv().is_err());
+        pane.reply_to_dialog(7, true);
+        assert!(
+            matches!(rx.try_recv(),Ok(BrowserCommand::ReplyToDialog{dialog_id:7,accept:true,prompt_text:Some(s),..}) if s=="edited")
+        );
+        pane.pending_events
+            .lock()
+            .unwrap()
+            .push_back(BrowserEvent::JavascriptDialog {
+                tab_id: pane.tab_id.clone(),
+                dialog: None,
+            });
+        pane.poll_updates();
+        pane.reply_to_dialog(7, false);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tab_scoped_error_preserves_sidecar_connection_while_global_error_disconnects() {
+        let mut pane = BrowserPaneState::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        pane.cmd_tx = Some(tx);
+        pane.connected = true;
+        pane.is_loading = true;
+
+        pane.pending_events
+            .lock()
+            .unwrap()
+            .push_back(BrowserEvent::Error {
+                tab_id: Some(pane.tab_id.clone()),
+                message: "没有这个弹窗".into(),
+            });
+        pane.poll_updates();
+        assert!(pane.connected);
+        assert!(pane.cmd_tx.is_some());
+        assert!(!pane.is_loading);
+        assert_eq!(pane.status_message, "没有这个弹窗");
+
+        pane.pending_events
+            .lock()
+            .unwrap()
+            .push_back(BrowserEvent::Error {
+                tab_id: None,
+                message: "内置浏览器引擎连接已断开".into(),
+            });
+        pane.poll_updates();
+        assert!(!pane.connected);
+        assert!(pane.cmd_tx.is_none());
     }
 }

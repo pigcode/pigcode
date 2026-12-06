@@ -191,6 +191,14 @@ const COMMAND_CANDIDATES: &[StaticCandidate] = &[
         kind: TriggerKind::Command,
     },
     StaticCandidate {
+        id: "cmd:chrome",
+        label: "/chrome",
+        insert_text: "/chrome ",
+        description: "查看本机 Chrome 144+ 远程调试状态，或附着控制已打开的本机 Chrome 标签页",
+        badge: Some("命令"),
+        kind: TriggerKind::Command,
+    },
+    StaticCandidate {
         id: "cmd:review",
         label: "/review",
         insert_text: "/review ",

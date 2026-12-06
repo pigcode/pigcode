@@ -204,21 +204,28 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
         .gap(8.0)
         .center_y()
         .child(settings_field_input(
-            Some(210.0),
+            Some(195.0),
             16.0,
             &state.settings.cu_allow_app_edit,
-            "始终允许的应用标识",
+            "应用标识（Allow / Deny）",
             allow_input_placeholder,
             t,
             |s| &mut s.settings.cu_allow_app_edit,
         ))
         .child(pill_secondary_btn(
             "settings-cu-add-allow-app",
-            "添加",
+            "允许",
             None,
             false,
             t,
-            |s| s.add_computer_use_allow_app(),
+            |s| s.add_computer_use_app_rule(AllowDeny::Allow),
+        ))
+        .child(quiet_text_btn(
+            "settings-cu-add-deny-app",
+            "禁止",
+            t.danger,
+            t,
+            |s| s.add_computer_use_app_rule(AllowDeny::Deny),
         ));
 
     let current_os_rules: Vec<(String, AllowDeny)> = {
@@ -320,14 +327,18 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
             "硬件急停快捷键",
-            "触碰物理鼠标或按下急停组合键时毫秒级中断桌面动作（不与普通 Esc 冲突）",
+            if cfg!(target_os = "macos") {
+                "按急停组合键可中断后台桌面动作。定向输入会核对目标窗口与前台归属"
+            } else {
+                "触碰物理鼠标或按下急停组合键时毫秒级中断桌面动作（不与普通 Esc 冲突）"
+            },
             hotkey_control,
             t,
         ))
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
-            "始终允许的应用（Always allow）",
-            "已加入列表的非高危应用可免去首次确认；终端、钥匙串、密码管理器与 Pigcode 自身永久硬阻断",
+            "应用访问规则（Allow / Deny）",
+            "可为指定应用配置始终允许或显式禁止；终端、钥匙串、密码管理器与 Pigcode 自身永久硬阻断",
             allow_add_control,
             t,
         ));
@@ -380,10 +391,7 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
                 .unwrap_or(rendered);
             format!("已就绪（proprietary_codecs=false · 零端口 CDP）：{short}")
         }
-        None => {
-            "未检测到已安装引擎，请运行 ./apps/cef-sidecar/scripts/install-local.sh 安装 CEF 156"
-                .to_owned()
-        }
+        None => "未找到配套 CEF 引擎，请安装 Pigcode 完整发布包".to_owned(),
     };
 
     let profile_pill = build_inline_choice_pill(
@@ -404,17 +412,60 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
         },
     );
 
+    let local_chrome_ready = pigcode_host::computer_use::has_local_chrome_devtools_port();
+    let local_chrome_control = row()
+        .gap(10.0)
+        .center_y()
+        .child(status_dot_label(
+            Some(if local_chrome_ready {
+                t.success
+            } else {
+                t.text_muted
+            }),
+            if local_chrome_ready {
+                "已就绪"
+            } else {
+                "未开启"
+            },
+            t.text_secondary,
+            t,
+        ))
+        .child(quiet_text_btn(
+            "settings-bu-copy-chrome-inspect",
+            "复制开关地址",
+            t.text_primary,
+            t,
+            |s| match pigcode_computer_use_native::write_system_clipboard(
+                "chrome://inspect/#remote-debugging",
+            ) {
+                Ok(()) => s.show_toast(
+                    "已复制 chrome://inspect/#remote-debugging，粘贴到 Chrome 地址栏开启即可",
+                ),
+                Err(err) => s.show_toast(format!("复制失败：{err}")),
+            },
+        ));
+
     let homepage_control = row()
         .gap(8.0)
         .center_y()
         .child(settings_field_input(
-            Some(220.0),
+            Some(200.0),
             16.0,
             &state.settings.browser_homepage_edit,
             "内置浏览器默认起始网址",
             "https://www.baidu.com",
             t,
             |s| &mut s.settings.browser_homepage_edit,
+        ))
+        .child(quiet_text_btn(
+            "settings-bu-save-home",
+            "保存",
+            t.text_secondary,
+            t,
+            |s| match s.save_browser_settings_to_disk() {
+                Ok(()) => s.show_toast("已保存默认启动网址"),
+                Err(error) => s.show_toast(error),
+            },
         ))
         .child(quiet_text_btn(
             "settings-bu-open-home",
@@ -475,6 +526,13 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
         ))
         .child(hairline(t.hairline).w_full())
         .child(settings_flat_row(
+            "本机 Chrome 144+（远程调试接入）",
+            "通过 /chrome 或 browser_attach_chrome 附着已登录标签页（需在 Chrome 打开 chrome://inspect/#remote-debugging）",
+            local_chrome_control,
+            t,
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(settings_flat_row(
             "默认浏览器 Profile 模式",
             "隔离无痕用于自动化调研防污染；共享登录态用于人工接管登录、2FA 与验证码后交还 Agent",
             profile_pill,
@@ -508,7 +566,41 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
             "输入裸域名（如 baidu.com）自动补全 https://，localhost 保留 http://",
             homepage_control,
             t,
-        ));
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(settings_flat_row(
+            "托管 Chrome",
+            "使用独立临时配置，留空时自动发现系统安装的 Chrome / Edge / Brave / Arc。",
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(settings_field_input(
+                    Some(210.0),
+                    16.0,
+                    &state.settings.browser_managed_binary_edit,
+                    "Chrome 可执行文件",
+                    "可执行文件的绝对路径",
+                    t,
+                    |s| &mut s.settings.browser_managed_binary_edit,
+                ))
+                .child(quiet_text_btn(
+                    "settings-bu-save-managed-binary",
+                    "保存",
+                    t.text_primary,
+                    t,
+                    |s| match s.save_browser_settings_to_disk() {
+                        Ok(()) => s.show_toast("已保存托管 Chrome 路径"),
+                        Err(error) => s.show_toast(error),
+                    },
+                )),
+            t,
+        ))
+        .child(hairline(t.hairline).w_full())
+        .child(settings_flat_row("远端 CDP","填写受信任浏览器的地址。每次运行仍需批准连接并选择标签页。",row().gap(8.0).center_y()
+            .child(settings_field_input(Some(220.0),16.0,&state.settings.browser_remote_cdp_edit,"远端浏览器 CDP 地址","https://browser.example",t,|s|&mut s.settings.browser_remote_cdp_edit))
+            .child(quiet_text_btn("settings-bu-save-connections","保存连接设置",t.text_primary,t,|s|{match s.save_browser_settings_to_disk(){
+                Ok(())=>s.show_toast("浏览器连接设置已保存"),Err(error)=>s.show_toast(error)
+            }})),t));
 
     // Quick usage hint footer
     let footer_hint = row()
@@ -518,7 +610,7 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
         .center_y()
         .child(icon(&icons::SPARK, 13.0).color(t.text_muted))
         .child(
-            text("快捷调用：输入框键入 `/computer`、`/browser` 或 `$pigcode-computer-use` / `$pigcode-browser-use`，也可按 ⌘K 搜索打开。")
+            text("快捷调用：输入框键入 `/computer`、`/browser`、`/chrome` 或 `$pigcode-computer-use` / `$pigcode-browser-use`，也可按 ⌘K 搜索打开。")
                 .font(t.ty_small)
                 .color(t.text_muted)
                 .wrap(),

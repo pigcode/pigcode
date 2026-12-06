@@ -36,7 +36,7 @@ use crate::agents::handoff::{
     DEFAULT_HANDOFF_TOKEN_BUDGET, FreshSessionHandoffRequest, HandoffConfig,
     MAX_SESSION_NOT_FOUND_RETRIES, compose_handoff_prompt, prepare_fresh_session_handoff,
 };
-use crate::agents::mcp_bridge::McpBridgeEndpoint;
+use crate::agents::mcp_bridge::{McpBridgeEndpoint, McpBridgeHandle, ToolCallContext};
 use crate::agents::process_tree::{DEFAULT_TERMINATE_GRACE, ProcessTreeRegistry};
 use crate::capabilities::skills::{
     ResolvedTurnSkill, SkillsManager, format_turn_prompt_with_skills,
@@ -373,6 +373,7 @@ struct SchedulerInner {
     approvals: ApprovalBridge,
     events_tx: broadcast::Sender<HostEvent>,
     mcp_endpoint: Mutex<Option<McpBridgeEndpoint>>,
+    mcp_bridge: Mutex<Option<McpBridgeHandle>>,
     mcp_manager: Mutex<Option<McpManager>>,
     skills_manager: Mutex<Option<SkillsManager>>,
     agent_usage: Mutex<Option<AgentUsageManager>>,
@@ -426,6 +427,7 @@ impl RunScheduler {
                 approvals,
                 events_tx,
                 mcp_endpoint: Mutex::new(None),
+                mcp_bridge: Mutex::new(None),
                 mcp_manager: Mutex::new(None),
                 skills_manager: Mutex::new(None),
                 agent_usage: Mutex::new(None),
@@ -464,6 +466,7 @@ impl RunScheduler {
                 approvals,
                 events_tx,
                 mcp_endpoint: Mutex::new(mcp_endpoint),
+                mcp_bridge: Mutex::new(None),
                 mcp_manager: Mutex::new(None),
                 skills_manager: Mutex::new(None),
                 agent_usage: Mutex::new(None),
@@ -483,7 +486,16 @@ impl RunScheduler {
         *guard = endpoint;
     }
 
-    /// Attaches or replaces the host [`McpManager`] used to compile per-run MCP server sets.
+    /// Supplies the issuer of browser credentials for scheduled turns.
+    pub(crate) fn set_mcp_bridge(&self, bridge: McpBridgeHandle) {
+        *self
+            .inner
+            .mcp_bridge
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(bridge);
+    }
+
+    /// Attaches the [`McpManager`] used to compile per-run MCP server sets.
     pub fn set_mcp_manager(&self, manager: Option<McpManager>) {
         let mut guard = self
             .inner
@@ -2466,7 +2478,7 @@ impl RunScheduler {
             guard.clone()
         };
 
-        let (compiled_mcp, mcp_fingerprint) = if let Some(mgr) = self.mcp_manager() {
+        let (mut compiled_mcp, mut mcp_fingerprint) = if let Some(mgr) = self.mcp_manager() {
             match mgr.compile_for_session(
                 Some(&job.project_id),
                 job.project_root.as_deref(),
@@ -2485,6 +2497,58 @@ impl RunScheduler {
         } else {
             (Vec::new(), String::new())
         };
+
+        // Each enabled UI surface gets a separate credential for this adapter turn.
+        // Keep its lease alive through adapter retries, and force reused sessions to
+        // reconnect on the next turn without putting the credential in a fingerprint.
+        let bridge = self
+            .inner
+            .mcp_bridge
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let mut surface_leases = Vec::new();
+        for server in &mut compiled_mcp {
+            let prefix = match server.id.as_str() {
+                crate::computer_use::BUILTIN_BROWSER_USE_MCP_ID => {
+                    crate::computer_use::BROWSER_USE_SUBROUTE_PREFIX
+                }
+                crate::computer_use::BUILTIN_COMPUTER_USE_MCP_ID => {
+                    crate::computer_use::COMPUTER_USE_SUBROUTE_PREFIX
+                }
+                _ => continue,
+            };
+            let bridge = bridge.as_ref().ok_or_else(|| RunOutcomeError::Failed {
+                code: ErrorCode::InternalError,
+                message: format!("{} 缺少宿主运行上下文", server.id),
+            })?;
+            let lease = bridge
+                .issue_subroute_session(
+                    ToolCallContext {
+                        host_id: self.inner.config.host_id.clone(),
+                        thread_id: job.thread_id.clone(),
+                        run_id: job.run_id.clone(),
+                        bot_id: None,
+                        initiator_kind: "agent".into(),
+                        root_run_id: None,
+                        handoff_depth: 0,
+                        cancel: job.cancel.clone(),
+                    },
+                    prefix,
+                )
+                .map_err(|err| RunOutcomeError::Failed {
+                    code: ErrorCode::InternalError,
+                    message: err.to_string(),
+                })?;
+            server.transport = crate::capabilities::CompiledMcpTransport::Http {
+                url: lease.endpoint().url.clone(),
+                headers: Default::default(),
+            };
+            surface_leases.push(lease);
+        }
+        if !surface_leases.is_empty() {
+            mcp_fingerprint.push_str(&format!("|ui-run:{}", job.run_id.0));
+        }
 
         let (claude_settings_json, claude_skills_fp) = if job.agent_id == "claude" {
             if let Some(skills_mgr) = self.skills_manager() {

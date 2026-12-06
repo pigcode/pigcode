@@ -3142,7 +3142,7 @@ impl DesktopState {
                     self.show_toast("已自动启用内置 Computer Use 能力（桌面接管）");
                 }
                 let prompt = format!(
-                    "请使用内置 `pigcode-computer-use` MCP 工具（优先使用 `computer_appshot`、`computer_ax_snapshot`、`computer_ax_press`、`computer_open_app` 与 `computer_run`）完成以下桌面任务，并在关键步骤遵守安全策略与人工审批：{args}"
+                    "请使用内置 `pigcode-computer-use` MCP 工具（可先调用 `computer_list_granted_apps` / `computer_request_access` 获取应用授权，再优先使用 `computer_appshot`、`computer_ax_snapshot`、`computer_ax_press`、`computer_open_app`、`computer_run` 及剪贴板工具）完成以下桌面任务，并在关键步骤遵守安全策略与人工审批：{args}"
                 );
                 Some(Some(prompt))
             }
@@ -3162,8 +3162,29 @@ impl DesktopState {
                     self.toggle_mcp_server("builtin:browser-use", true);
                     self.show_toast("已自动启用内置 Browser Use 能力（CEF 浏览器控制）");
                 }
+                let routing_hint = if self.settings.browser_route_agent_to_builtin {
+                    "当前已开启「优先使用内置浏览器」，除非用户明确指定使用本机 Chrome，请优先调用 `browser_open` 在内置 CEF 浏览器中执行"
+                } else {
+                    "可根据任务上下文选择 `browser_open`（内置 CEF 浏览器）或 `browser_attach_chrome`（用户授权附着本机 Chrome 144+ 标签页）"
+                };
                 let prompt = format!(
-                    "请使用内置 `pigcode-browser-use` MCP 工具（`browser_open`、`browser_snapshot`、`browser_run`；遇到登录或验证码时调用 `browser_request_human` 交由用户接管）完成以下网页任务：{args}"
+                    "请使用内置 `pigcode-browser-use` MCP 工具（{routing_hint}；配合 `browser_snapshot`、`browser_find`、`browser_get_text`、`browser_run`，遇到登录或验证码时调用 `browser_request_human` 交由用户接管）完成以下网页任务：{args}"
+                );
+                Some(Some(prompt))
+            }
+            "/chrome" => {
+                clear_composer(self);
+                if args.is_empty() {
+                    self.open_settings(SettingsSection::ComputerUse);
+                    self.show_toast("已打开桌面与浏览器设置（可查看本机 Chrome 144+ 接入状态）");
+                    return Some(None);
+                }
+                if !self.is_builtin_mcp_enabled("builtin:browser-use") {
+                    self.toggle_mcp_server("builtin:browser-use", true);
+                    self.show_toast("已自动启用内置 Browser Use 能力（支持附着本机 Chrome 144+）");
+                }
+                let prompt = format!(
+                    "请使用内置 `pigcode-browser-use` MCP 工具中的 `browser_attach_chrome` 连接用户本机已打开远程调试的 Chrome 144+ 标签页，并配合 `browser_snapshot`、`browser_find`、`browser_get_text`、`browser_console_messages`、`browser_network_requests` 与 `browser_run` 完成以下任务：{args}"
                 );
                 Some(Some(prompt))
             }
@@ -6569,6 +6590,10 @@ impl DesktopState {
             self.settings
                 .cu_hotkey_edit
                 .replace_text(&cfg.kill_switch_hotkey);
+            self.workbench
+                .computer_use_pane
+                .kill_switch
+                .set_hotkey(&cfg.kill_switch_hotkey);
             self.settings.cu_config = cfg;
         }
         let browser_path = dir.join("browser-settings.json");
@@ -6576,10 +6601,19 @@ impl DesktopState {
             && let Ok(prefs) = serde_json::from_str::<BrowserSettingsDisk>(&raw)
         {
             self.settings.browser_route_agent_to_builtin = prefs.route_agent_to_builtin;
-            if !prefs.default_homepage.trim().is_empty() {
+            self.settings
+                .browser_managed_binary_edit
+                .replace_text(&prefs.managed_chrome_binary);
+            self.settings
+                .browser_remote_cdp_edit
+                .replace_text(&prefs.remote_cdp_url);
+            let trimmed_home = prefs.default_homepage.trim();
+            if !trimmed_home.is_empty() {
                 self.settings
                     .browser_homepage_edit
-                    .replace_text(prefs.default_homepage.trim());
+                    .replace_text(trimmed_home);
+                self.workbench.browser_pane.default_homepage =
+                    crate::ui::workbench::normalize_browser_url(trimmed_home);
             }
             if self.workbench.browser_pane.shared_profile != prefs.shared_profile {
                 self.workbench.browser_pane.shared_profile = prefs.shared_profile;
@@ -6593,6 +6627,10 @@ impl DesktopState {
         let hotkey = self.settings.cu_hotkey_edit.text.trim();
         if !hotkey.is_empty() {
             self.settings.cu_config.kill_switch_hotkey = hotkey.to_owned();
+            self.workbench
+                .computer_use_pane
+                .kill_switch
+                .set_hotkey(hotkey);
         }
         let dir = self.resolve_cu_profile_dir();
         drop(std::fs::create_dir_all(&dir));
@@ -6605,14 +6643,45 @@ impl DesktopState {
             }
             Err(err) => self.show_toast(format!("序列化桌面接管策略失败：{err}")),
         }
-        let browser_prefs = BrowserSettingsDisk {
-            route_agent_to_builtin: self.settings.browser_route_agent_to_builtin,
-            default_homepage: self.settings.browser_homepage_edit.text.trim().to_owned(),
-            shared_profile: self.workbench.browser_pane.shared_profile,
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&browser_prefs) {
-            drop(std::fs::write(dir.join("browser-settings.json"), json));
+        if let Err(error) = self.save_browser_settings_to_disk() {
+            self.show_toast(error);
         }
+    }
+
+    pub fn save_browser_settings_to_disk(&mut self) -> Result<(), String> {
+        use std::io::Write as _;
+        let remote = self.settings.browser_remote_cdp_edit.text.trim();
+        if !remote.is_empty() {
+            pigcode_browser_engine::profile::remote_cdp_endpoint(remote)?;
+        }
+        let binary = self.settings.browser_managed_binary_edit.text.trim();
+        if !binary.is_empty()
+            && !(std::path::Path::new(binary).is_absolute()
+                && std::path::Path::new(binary).is_file())
+        {
+            return Err("请选择宿主上 Chrome 可执行文件的绝对路径".into());
+        }
+        let homepage_raw = self.settings.browser_homepage_edit.text.trim().to_owned();
+        self.workbench.browser_pane.default_homepage = if homepage_raw.is_empty() {
+            "https://www.baidu.com".to_owned()
+        } else {
+            crate::ui::workbench::normalize_browser_url(&homepage_raw)
+        };
+        let dir = self.resolve_cu_profile_dir();
+        let prefs = BrowserSettingsDisk {
+            route_agent_to_builtin: self.settings.browser_route_agent_to_builtin,
+            default_homepage: homepage_raw,
+            shared_profile: self.workbench.browser_pane.shared_profile,
+            managed_chrome_binary: binary.to_owned(),
+            remote_cdp_url: remote.to_owned(),
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec_pretty(&prefs).map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        file.persist(dir.join("browser-settings.json"))
+            .map_err(|e| format!("保存浏览器连接设置失败：{e}"))?;
+        Ok(())
     }
 
     fn resolve_cu_profile_dir(&self) -> std::path::PathBuf {
@@ -6624,13 +6693,15 @@ impl DesktopState {
             .profile_dir
     }
 
-    /// Adds an app identifier (macOS Bundle ID / Windows AUMID / Linux `.desktop`) to the allowlist.
-    pub fn add_computer_use_allow_app(&mut self) {
+    /// Adds an app identifier to the OS-specific allowlist or denylist (`Allow` / `Deny`).
+    pub fn add_computer_use_app_rule(&mut self, decision: pigcode_computer_use::AllowDeny) {
         let raw = self.settings.cu_allow_app_edit.text.trim().to_owned();
         if raw.is_empty() {
             return;
         }
-        if let Some(reason) = pigcode_computer_use::PolicyEngine::hard_block_app_query(&raw) {
+        if matches!(decision, pigcode_computer_use::AllowDeny::Allow)
+            && let Some(reason) = pigcode_computer_use::PolicyEngine::hard_block_app_query(&raw)
+        {
             self.show_toast(reason);
             return;
         }
@@ -6640,7 +6711,7 @@ impl DesktopState {
                 .cu_config
                 .macos
                 .bundle_ids
-                .insert(raw.clone(), pigcode_computer_use::AllowDeny::Allow);
+                .insert(raw.clone(), decision);
         }
         #[cfg(target_os = "windows")]
         {
@@ -6648,7 +6719,7 @@ impl DesktopState {
                 .cu_config
                 .windows
                 .aumids
-                .insert(raw.clone(), pigcode_computer_use::AllowDeny::Allow);
+                .insert(raw.clone(), decision);
         }
         #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
@@ -6656,11 +6727,18 @@ impl DesktopState {
                 .cu_config
                 .linux
                 .desktop_ids
-                .insert(raw.clone(), pigcode_computer_use::AllowDeny::Allow);
+                .insert(raw.clone(), decision);
         }
         self.settings.cu_allow_app_edit.clear();
         self.save_computer_use_settings_to_disk();
-        self.show_toast(format!("已加入始终允许列表：{raw}"));
+        match decision {
+            pigcode_computer_use::AllowDeny::Allow => {
+                self.show_toast(format!("已加入始终允许列表：{raw}"));
+            }
+            pigcode_computer_use::AllowDeny::Deny => {
+                self.show_toast(format!("已加入禁止控制列表：{raw}"));
+            }
+        }
     }
 
     /// Removes an app identifier from the current OS's allowlist/denylist map.
@@ -12765,6 +12843,10 @@ struct BrowserSettingsDisk {
     default_homepage: String,
     #[serde(default)]
     shared_profile: bool,
+    #[serde(default)]
+    managed_chrome_binary: String,
+    #[serde(default)]
+    remote_cdp_url: String,
 }
 
 const fn default_true_bool() -> bool {

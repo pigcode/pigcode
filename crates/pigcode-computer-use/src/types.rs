@@ -45,6 +45,20 @@ pub enum ComputerAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window_id: Option<String>,
     },
+    DisplayScreenshot {
+        display_id: String,
+    },
+    /// Click a pixel in the encoded image returned by a scoped screenshot.
+    ClickImage {
+        #[serde(alias = "screenshotId")]
+        screenshot_id: String,
+        coordinate: [u32; 2],
+        button: MouseButton,
+        #[serde(default = "default_click_count")]
+        clicks: u8,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
     /// Native full-resolution crop in VLM screenshot space `[x0, y0, x1, y1]`.
     Zoom {
         region: [u32; 4],
@@ -64,6 +78,22 @@ pub enum ComputerAction {
     AxSetValue {
         element_id: String,
         value: String,
+    },
+    AxSetChecked {
+        element_id: String,
+        checked: bool,
+    },
+    AxSetExpanded {
+        element_id: String,
+        expanded: bool,
+    },
+    MoveWindow {
+        x: i32,
+        y: i32,
+    },
+    ResizeWindow {
+        width: u32,
+        height: u32,
     },
     CursorPosition,
     MouseMove {
@@ -141,12 +171,17 @@ impl ComputerAction {
     #[must_use]
     pub const fn kind_name(&self) -> &'static str {
         match self {
-            Self::Screenshot { .. } => "screenshot",
+            Self::Screenshot { .. } | Self::DisplayScreenshot { .. } => "screenshot",
+            Self::ClickImage { .. } => "click_image",
             Self::Zoom { .. } => "zoom",
             Self::ListWindows => "list_windows",
             Self::AxSnapshot { .. } => "ax_snapshot",
             Self::AxPress { .. } => "ax_press",
             Self::AxSetValue { .. } => "ax_set_value",
+            Self::AxSetChecked { .. } => "ax_set_checked",
+            Self::AxSetExpanded { .. } => "ax_set_expanded",
+            Self::MoveWindow { .. } => "move_window",
+            Self::ResizeWindow { .. } => "resize_window",
             Self::CursorPosition => "cursor_position",
             Self::MouseMove { .. } => "mouse_move",
             Self::Click { .. } => "click",
@@ -169,12 +204,35 @@ impl ComputerAction {
         matches!(
             self,
             Self::Screenshot { .. }
+                | Self::DisplayScreenshot { .. }
                 | Self::Zoom { .. }
                 | Self::ListWindows
                 | Self::AxSnapshot { .. }
                 | Self::CursorPosition
                 | Self::Wait { .. }
         )
+    }
+
+    #[must_use]
+    pub fn element_id(&self) -> Option<&str> {
+        match self {
+            Self::AxPress { element_id }
+            | Self::AxSetValue { element_id, .. }
+            | Self::AxSetChecked { element_id, .. }
+            | Self::AxSetExpanded { element_id, .. } => Some(element_id),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn matches_window_bounds(&self, bounds: RectI32) -> bool {
+        match self {
+            Self::MoveWindow { x, y } => (*x, *y) == (bounds.x, bounds.y),
+            Self::ResizeWindow { width, height } => {
+                (*width, *height) == (bounds.width, bounds.height)
+            }
+            _ => false,
+        }
     }
 
     /// Returns the explicit coordinate targeted by this action, if any.
@@ -186,6 +244,21 @@ impl ComputerAction {
             Self::Drag { start, .. } => Some(*start),
             _ => None,
         }
+    }
+
+    #[must_use]
+    pub const fn uses_cursor_position(&self) -> bool {
+        matches!(
+            self,
+            Self::Click {
+                coordinate: None,
+                ..
+            } | Self::Scroll {
+                coordinate: None,
+                ..
+            } | Self::MouseDown { .. }
+                | Self::MouseUp { .. }
+        )
     }
 }
 
@@ -206,7 +279,17 @@ pub struct WindowInfo {
     pub is_sensitive_excluded: bool,
 }
 
-/// Compact semantic accessibility node with opaque short ID (`ax1..axN`).
+impl WindowInfo {
+    #[must_use]
+    pub fn same_window(&self, other: &Self) -> bool {
+        self.window_id == other.window_id
+            && self.pid == other.pid
+            && self.identity == other.identity
+            && self.is_sensitive_excluded == other.is_sensitive_excluded
+    }
+}
+
+/// Compact semantic accessibility node with an opaque ID from one observation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AxNode {
@@ -228,16 +311,46 @@ pub struct AxNode {
     pub supports_press: bool,
     #[serde(default)]
     pub supports_set_value: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
 }
 
 /// Live context inspected immediately before an action executes (anti-race verification).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TargetContext {
     pub window: Option<WindowInfo>,
+    /// Resolved identity for mutations that target an app before it has any window.
+    pub app_identity: Option<AppIdentity>,
+    pub coordinate: Option<[i32; 2]>,
+    pub window_scoped: bool,
     pub is_password_field: bool,
     pub is_submit_or_financial: bool,
     pub model_requested_confirmation: bool,
     pub confirmation_reason: Option<String>,
+}
+
+impl TargetContext {
+    /// Compares the identity, coordinate geometry and risk information authorized for an action.
+    /// Window titles and focus can change without invalidating a window-scoped element action.
+    #[must_use]
+    pub fn same_target(&self, current: &Self) -> bool {
+        let same_window = match (&self.window, &current.window) {
+            (Some(expected), Some(current)) => {
+                expected.same_window(current)
+                    && (self.coordinate.is_none() || expected.bounds == current.bounds)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        same_window
+            && self.app_identity == current.app_identity
+            && self.coordinate == current.coordinate
+            && self.window_scoped == current.window_scoped
+            && self.is_password_field == current.is_password_field
+            && self.is_submit_or_financial == current.is_submit_or_financial
+    }
 }
 
 /// Individual OS permission state.

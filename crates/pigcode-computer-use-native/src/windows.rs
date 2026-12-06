@@ -11,18 +11,20 @@
 //! - Multi-monitor negative-coordinate `SendInput` (`MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`,
 //!   `KEYEVENTF_UNICODE` for full CJK input, `dwExtraInfo = synthetic_event_magic`).
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::ptr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pigcode_computer_use::backend::{BoxFuture, RawCaptureFrame};
 use pigcode_computer_use::geometry::{VirtualDesktopBounds, global_to_windows_sendinput_abs};
 use pigcode_computer_use::{
-    AppIdentity, AxNode, BackendError, ComputerAction, DisplayInfo, ExecutionTier, MouseButton,
-    PermissionState, PermissionStatus, PlatformBackend, PolicyEngine, RectI32, ScrollDirection,
-    TargetContext, WindowInfo,
+    ActionExecution, ActionVerification, AppIdentity, AxNode, BackendError, CaptureFreshness,
+    ComputerAction, DisplayInfo, ExecutionTier, MouseButton, PermissionState, PermissionStatus,
+    PlatformBackend, PolicyEngine, RectI32, ScrollDirection, TargetContext, WindowInfo,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -55,30 +57,153 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
-    SetForegroundWindow, ShowWindow,
+    EnumWindows, GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_RESTORE, SetForegroundWindow, ShowWindow, WindowFromPhysicalPoint,
 };
 use windows_sys::core::BOOL;
 
-use crate::{ExcludedWindowRegistry, compute_sensitive_rects};
+use crate::windows_accessibility::{self as uia, ElementRef};
+use crate::{ExcludedWindowRegistry, compute_sensitive_rects, input_window, verify_window};
 
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 const WHEEL_DELTA: i32 = 120;
 
+// Win32 hit testing, window rectangles, monitor origins and BitBlt must use the
+// same coordinate space even when the embedding process is DPI-unaware.
+struct PhysicalDpi(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+impl PhysicalDpi {
+    fn enter() -> Self {
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
+    }
+}
+impl Drop for PhysicalDpi {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+}
+
 /// Concrete Windows [`PlatformBackend`].
+#[derive(Clone)]
 pub struct WindowsNativeBackend {
     excluded: ExcludedWindowRegistry,
+    ax_cache: Arc<Mutex<HashMap<String, ElementRef>>>,
 }
 
 impl WindowsNativeBackend {
     #[must_use]
     pub fn new(excluded: ExcludedWindowRegistry) -> Self {
-        Self { excluded }
+        Self {
+            excluded,
+            ax_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn action_ref(&self, id: &str, window_id: Option<&str>) -> Result<ElementRef, BackendError> {
+        let element = self
+            .ax_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .cloned()
+            .ok_or_else(|| BackendError::NotFound("UIA 元素引用已过期，请重新观察".to_owned()))?;
+        if window_id.is_some_and(|id| id != element.window.window_id) {
+            return Err(BackendError::NotFound("UIA 元素不属于指定窗口".to_owned()));
+        }
+        let live = input_window(
+            self.list_windows_sync()?,
+            Some(&element.window.window_id),
+            None,
+        )?;
+        verify_window(Some(&element.window), &live)?;
+        Ok(element)
+    }
+
+    fn inspect_action_sync(
+        &self,
+        action: &ComputerAction,
+        window_id: Option<&str>,
+    ) -> Result<TargetContext, BackendError> {
+        let _dpi = PhysicalDpi::enter();
+        if let Some(element_id) = action.element_id() {
+            let element = self.action_ref(element_id, window_id)?;
+            return Ok(TargetContext {
+                window: Some(element.window),
+                window_scoped: true,
+                is_password_field: element.password,
+                ..Default::default()
+            });
+        }
+        let coordinate = if action.uses_cursor_position() {
+            let (x, y) = current_cursor_pos()?;
+            Some([x, y])
+        } else {
+            action.target_coordinate()
+        };
+        if window_id.is_some() && matches!(action, ComputerAction::OpenApp { .. }) {
+            return Err(BackendError::Execution(
+                "请在窗口绑定批次之外打开应用".to_owned(),
+            ));
+        }
+        let windows = self.list_windows_sync()?;
+        if let ComputerAction::FocusApp { app } = action {
+            let query = app.trim().to_lowercase();
+            let window = windows
+                .into_iter()
+                .find(|window| {
+                    window_id.is_none_or(|id| id == window.window_id)
+                        && (window.app_name.to_lowercase().contains(&query)
+                            || window.title.to_lowercase().contains(&query))
+                })
+                .ok_or_else(|| {
+                    BackendError::NotFound("找不到与请求匹配的 Windows 窗口".to_owned())
+                })?;
+            if window.is_sensitive_excluded {
+                return Err(BackendError::PermissionDenied(
+                    "目标窗口受桌面操作保护".to_owned(),
+                ));
+            }
+            return Ok(TargetContext {
+                window: Some(window),
+                window_scoped: window_id.is_some(),
+                ..Default::default()
+            });
+        }
+        let window = match input_window(windows, window_id, coordinate) {
+            Ok(window) => window,
+            Err(BackendError::NotFound(_)) if matches!(action, ComputerAction::OpenApp { .. }) => {
+                return Ok(TargetContext::default());
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(point) = coordinate {
+            verify_pointer_window(&window, point)?;
+        }
+        if let ComputerAction::Drag { end: [x, y], .. } = action
+            && !window.bounds.contains(*x, *y)
+        {
+            return Err(BackendError::Execution(
+                "拖拽的起点和终点必须在同一个窗口内".to_owned(),
+            ));
+        }
+        Ok(TargetContext {
+            window: Some(window),
+            coordinate,
+            window_scoped: window_id.is_some(),
+            ..Default::default()
+        })
     }
 
     fn list_displays_sync(&self) -> Result<Vec<DisplayInfo>, BackendError> {
+        let _dpi = PhysicalDpi::enter();
         let mut displays: Vec<DisplayInfo> = Vec::new();
         // SAFETY: `EnumDisplayMonitors` synchronously invokes `enum_monitor_cb` with pointer to `displays`.
         unsafe extern "system" fn enum_monitor_cb(
@@ -135,6 +260,7 @@ impl WindowsNativeBackend {
     }
 
     fn list_windows_sync(&self) -> Result<Vec<WindowInfo>, BackendError> {
+        let _dpi = PhysicalDpi::enter();
         struct EnumCtx<'a> {
             fg: HWND,
             my_pid: u32,
@@ -245,6 +371,7 @@ impl WindowsNativeBackend {
     }
 
     fn capture_rgba_sync(&self, window_id: Option<&str>) -> Result<RawCaptureFrame, BackendError> {
+        let _dpi = PhysicalDpi::enter();
         let windows = self.list_windows_sync().unwrap_or_default();
         if let Some(wid_str) = window_id {
             let wid_num = wid_str
@@ -273,6 +400,8 @@ impl WindowsNativeBackend {
                 width: w,
                 height: h,
                 rgba,
+                freshness: CaptureFreshness::Unverified,
+                scope: pigcode_computer_use::CaptureScope::Window,
                 display: DisplayInfo {
                     id: format!("hwnd_{wid_num}"),
                     name: wid_str.to_owned(),
@@ -316,6 +445,8 @@ impl WindowsNativeBackend {
             width: vw,
             height: vh,
             rgba,
+            freshness: CaptureFreshness::Unverified,
+            scope: pigcode_computer_use::CaptureScope::Display,
             display,
             sensitive_rects,
         })
@@ -324,24 +455,127 @@ impl WindowsNativeBackend {
     fn execute_action_sync(
         &self,
         action: &ComputerAction,
+        target: &TargetContext,
         magic: u64,
     ) -> Result<String, BackendError> {
+        let _dpi = PhysicalDpi::enter();
+        let window_id = target
+            .window
+            .as_ref()
+            .filter(|_| target.window_scoped)
+            .map(|w| w.window_id.as_str());
+        if !action.is_read_only() && !matches!(action, ComputerAction::OpenApp { .. }) {
+            let live = self
+                .inspect_action_sync(action, window_id)
+                .map_err(BackendError::before_delivery)?;
+            if !target.same_target(&live) {
+                return Err(BackendError::NotFound(
+                    "Windows 输入目标已变化，请重新观察".to_owned(),
+                )
+                .before_delivery());
+            }
+            if matches!(
+                action,
+                ComputerAction::Type { .. }
+                    | ComputerAction::Key { .. }
+                    | ComputerAction::HoldKey { .. }
+            ) && !live.window.as_ref().is_some_and(|window| window.is_focused)
+            {
+                return Err(BackendError::PermissionDenied(
+                    "Windows 物理键盘需要目标窗口位于前台".to_owned(),
+                )
+                .before_delivery());
+            }
+        }
         let extra = magic as usize;
         match action {
+            ComputerAction::MoveWindow { .. } | ComputerAction::ResizeWindow { .. } => {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+                    SetWindowPos,
+                };
+                let w = target
+                    .window
+                    .as_ref()
+                    .filter(|_| target.window_scoped)
+                    .ok_or_else(|| {
+                        BackendError::NotFound("缺少目标窗口".into()).before_delivery()
+                    })?;
+                let hwnd = w
+                    .window_id
+                    .parse::<usize>()
+                    .map_err(|_| BackendError::NotFound("无效 HWND".into()).before_delivery())?
+                    as HWND;
+                let mut rect = RECT::default();
+                // GetWindowRect includes invisible borders that DWM omits in list_windows.
+                if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+                    return Err(BackendError::NotFound("窗口几何不可读".into()).before_delivery());
+                }
+                let (x, y, width, height, mask) = match action {
+                    ComputerAction::MoveWindow { x, y } => (
+                        x.saturating_add(rect.left.saturating_sub(w.bounds.x)),
+                        y.saturating_add(rect.top.saturating_sub(w.bounds.y)),
+                        0,
+                        0,
+                        SWP_NOSIZE,
+                    ),
+                    ComputerAction::ResizeWindow { width, height } => (
+                        0,
+                        0,
+                        (*width as i32).saturating_add(
+                            rect.right
+                                .saturating_sub(rect.left)
+                                .saturating_sub(w.bounds.width as i32),
+                        ),
+                        (*height as i32).saturating_add(
+                            rect.bottom
+                                .saturating_sub(rect.top)
+                                .saturating_sub(w.bounds.height as i32),
+                        ),
+                        SWP_NOMOVE,
+                    ),
+                    _ => unreachable!(),
+                };
+                if unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        x,
+                        y,
+                        width,
+                        height,
+                        mask | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                    )
+                } == 0
+                {
+                    return Err(BackendError::Execution(format!(
+                        "设置窗口几何失败：{}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+                for _ in 0..10 {
+                    if self.list_windows_sync()?.iter().any(|live| {
+                        w.same_window(live) && action.matches_window_bounds(live.bounds)
+                    }) {
+                        return Ok("已核实窗口几何".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(BackendError::Execution(
+                    "窗口未达到请求的位置或尺寸，请重新观察".into(),
+                ))
+            }
             ComputerAction::MouseMove { coordinate } => {
                 send_mouse_abs(coordinate[0], coordinate[1], MOUSEEVENTF_MOVE, 0, extra)?;
                 Ok(format!("moved to ({}, {})", coordinate[0], coordinate[1]))
             }
             ComputerAction::Click {
                 button,
-                coordinate,
+                coordinate: _,
                 clicks,
                 ..
             } => {
-                let (x, y) = match coordinate {
-                    Some([cx, cy]) => (*cx, *cy),
-                    None => current_cursor_pos()?,
-                };
+                let [x, y] = approved_point(target)?;
                 let (down, up) = match button {
                     MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
                     MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -355,7 +589,7 @@ impl WindowsNativeBackend {
                 Ok(format!("clicked {button:?} x{count} at ({x}, {y})"))
             }
             ComputerAction::MouseDown { button } => {
-                let (x, y) = current_cursor_pos()?;
+                let [x, y] = approved_point(target)?;
                 let down = match button {
                     MouseButton::Left => MOUSEEVENTF_LEFTDOWN,
                     MouseButton::Right => MOUSEEVENTF_RIGHTDOWN,
@@ -365,7 +599,7 @@ impl WindowsNativeBackend {
                 Ok(format!("mouse_down {button:?}"))
             }
             ComputerAction::MouseUp { button } => {
-                let (x, y) = current_cursor_pos()?;
+                let [x, y] = approved_point(target)?;
                 let up = match button {
                     MouseButton::Left => MOUSEEVENTF_LEFTUP,
                     MouseButton::Right => MOUSEEVENTF_RIGHTUP,
@@ -390,16 +624,10 @@ impl WindowsNativeBackend {
                 ))
             }
             ComputerAction::Scroll {
-                direction,
-                amount,
-                coordinate,
-                ..
+                direction, amount, ..
             } => {
-                let (x, y) = match coordinate {
-                    Some([cx, cy]) => (*cx, *cy),
-                    None => current_cursor_pos()?,
-                };
-                let delta = (*amount).abs().max(1) * WHEEL_DELTA;
+                let [x, y] = approved_point(target)?;
+                let delta = amount.saturating_abs().clamp(1, 100) * WHEEL_DELTA;
                 let (flags, data) = match direction {
                     ScrollDirection::Up => (MOUSEEVENTF_WHEEL, delta as u32),
                     ScrollDirection::Down => (MOUSEEVENTF_WHEEL, (-delta) as u32),
@@ -411,86 +639,102 @@ impl WindowsNativeBackend {
             }
             ComputerAction::Type { text } => {
                 let mut inputs = Vec::new();
-                for unit in text.encode_utf16() {
-                    inputs.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: 0,
-                                wScan: unit,
-                                dwFlags: KEYEVENTF_UNICODE,
-                                time: 0,
-                                dwExtraInfo: extra,
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                for ch in normalized.chars() {
+                    if ch == '\n' || ch == '\t' {
+                        let vk = if ch == '\n' { VK_RETURN } else { VK_TAB };
+                        for down in [true, false] {
+                            inputs.push(INPUT {
+                                r#type: INPUT_KEYBOARD,
+                                Anonymous: INPUT_0 {
+                                    ki: KEYBDINPUT {
+                                        wVk: vk,
+                                        wScan: 0,
+                                        dwFlags: if down { 0 } else { KEYEVENTF_KEYUP },
+                                        time: 0,
+                                        dwExtraInfo: extra,
+                                    },
+                                },
+                            });
+                        }
+                        continue;
+                    }
+                    let mut buf = [0u16; 2];
+                    for &unit in ch.encode_utf16(&mut buf).iter() {
+                        inputs.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: 0,
+                                    wScan: unit,
+                                    dwFlags: KEYEVENTF_UNICODE,
+                                    time: 0,
+                                    dwExtraInfo: extra,
+                                },
                             },
-                        },
-                    });
-                    inputs.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: 0,
-                                wScan: unit,
-                                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                                time: 0,
-                                dwExtraInfo: extra,
+                        });
+                        inputs.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: 0,
+                                    wScan: unit,
+                                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                    time: 0,
+                                    dwExtraInfo: extra,
+                                },
                             },
-                        },
-                    });
-                }
-                if !inputs.is_empty() {
-                    // SAFETY: valid contiguous INPUT slice.
-                    unsafe {
-                        SendInput(
-                            inputs.len() as u32,
-                            inputs.as_ptr(),
-                            std::mem::size_of::<INPUT>() as i32,
-                        );
+                        });
                     }
                 }
+                send_keyboard_inputs(&inputs)?;
                 Ok(format!("typed {} chars", text.chars().count()))
             }
             ComputerAction::Key { combo, repeat } => {
                 let (mods, vk) = parse_windows_key_combo(combo)?;
-                let times = (*repeat).clamp(1, 20);
+                let times = (*repeat).clamp(1, 100);
                 for _ in 0..times {
-                    send_vk_chord(&mods, vk, extra);
+                    send_vk_chord(&mods, vk, extra)?;
                 }
                 Ok(format!("pressed `{combo}` x{times}"))
             }
             ComputerAction::HoldKey { combo, duration_ms } => {
                 let (mods, vk) = parse_windows_key_combo(combo)?;
-                send_vk_slice(&mods, false, extra);
-                send_vk_slice(&[vk], false, extra);
-                std::thread::sleep(Duration::from_millis((*duration_ms).min(5_000)));
-                send_vk_slice(&[vk], true, extra);
-                send_vk_slice(&mods, true, extra);
+                let pressed = send_vk_slice(&mods, false, extra)
+                    .and_then(|()| send_vk_slice(&[vk], false, extra));
+                if pressed.is_ok() {
+                    std::thread::sleep(Duration::from_millis((*duration_ms).min(30_000)));
+                }
+                let released_key = send_vk_slice(&[vk], true, extra);
+                let released_modifiers = send_vk_slice(&mods, true, extra);
+                pressed.and(released_key).and(released_modifiers)?;
                 Ok(format!("held `{combo}` for {duration_ms}ms"))
             }
-            ComputerAction::FocusApp { app } => {
-                let q = app.trim().to_ascii_lowercase();
-                let wins = self.list_windows_sync()?;
-                let Some(win) = wins.into_iter().find(|w| {
-                    !w.is_sensitive_excluded
-                        && (w.app_name.to_ascii_lowercase().contains(&q)
-                            || w.title.to_ascii_lowercase().contains(&q))
-                }) else {
-                    return Err(BackendError::NotFound(format!(
-                        "未找到匹配 `{app}` 的可见窗口"
-                    )));
-                };
-                let hwnd = win
+            ComputerAction::FocusApp { .. } => {
+                let window = target.window.as_ref().ok_or_else(|| {
+                    BackendError::NotFound("没有已确认的 Windows 窗口".to_owned())
+                })?;
+                let hwnd = window
                     .window_id
                     .parse::<usize>()
-                    .map_err(|_| BackendError::Execution("invalid HWND".to_owned()))?
+                    .map_err(|_| BackendError::NotFound("无效的 Windows 窗口 ID".to_owned()))?
                     as HWND;
-                // SAFETY: HWND came directly from EnumWindows.
+                // SAFETY: the HWND was just revalidated against the window approved by the Host.
                 unsafe {
                     if IsIconic(hwnd) != 0 {
                         ShowWindow(hwnd, SW_RESTORE);
                     }
                     SetForegroundWindow(hwnd);
                 }
-                Ok(format!("focused `{}`", win.title))
+                for _ in 0..15 {
+                    if unsafe { GetForegroundWindow() } == hwnd {
+                        return Ok(format!("focused {}", window.title));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(BackendError::Execution(
+                    "Windows 未将窗口切换到前台".to_owned(),
+                ))
             }
             ComputerAction::OpenApp { app } => {
                 let trimmed = app.trim();
@@ -513,7 +757,10 @@ impl WindowsNativeBackend {
                 std::thread::sleep(Duration::from_millis((*duration_ms).min(30_000)));
                 Ok(format!("waited {duration_ms}ms"))
             }
-            other => Ok(format!("handled {}", other.kind_name())),
+            other => Err(BackendError::Execution(format!(
+                "Windows 不支持直接执行 {}",
+                other.kind_name()
+            ))),
         }
     }
 }
@@ -552,28 +799,39 @@ impl PlatformBackend for WindowsNativeBackend {
         Box::pin(async { self.list_windows_sync() })
     }
 
-    fn inspect_target(
-        &self,
-        coordinate: Option<[i32; 2]>,
-    ) -> BoxFuture<'_, Result<TargetContext, BackendError>> {
+    fn inspect_target<'a>(
+        &'a self,
+        action: &'a ComputerAction,
+        window_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<TargetContext, BackendError>> {
+        Box::pin(async move { self.inspect_action_sync(action, window_id) })
+    }
+
+    fn capture_display(&self, id: &str) -> BoxFuture<'_, Result<RawCaptureFrame, BackendError>> {
+        let id = id.to_owned();
         Box::pin(async move {
-            let windows = self.list_windows_sync()?;
-            let window = if let Some([x, y]) = coordinate {
-                windows
-                    .iter()
-                    .find(|w| {
-                        x >= w.bounds.x
-                            && x < w.bounds.x.saturating_add(w.bounds.width as i32)
-                            && y >= w.bounds.y
-                            && y < w.bounds.y.saturating_add(w.bounds.height as i32)
-                    })
-                    .cloned()
-            } else {
-                windows.iter().find(|w| w.is_focused).cloned()
-            };
-            Ok(TargetContext {
-                window,
-                ..Default::default()
+            let _dpi = PhysicalDpi::enter();
+            let mut display = self
+                .list_displays_sync()?
+                .into_iter()
+                .find(|d| d.id == id)
+                .ok_or_else(|| BackendError::NotFound("目标显示器不可用".into()))?;
+            let (width, height) = (display.physical_width, display.physical_height);
+            let rgba =
+                capture_virtual_desktop_bitblt(display.origin_x, display.origin_y, width, height)?;
+            display.logical_width = width;
+            display.logical_height = height;
+            display.scale_factor = 1.0;
+            let sensitive_rects =
+                compute_sensitive_rects(&self.list_windows_sync()?, &display, width, height);
+            Ok(RawCaptureFrame {
+                rgba,
+                width,
+                height,
+                display,
+                sensitive_rects,
+                scope: pigcode_computer_use::CaptureScope::Display,
+                freshness: CaptureFreshness::Unverified,
             })
         })
     }
@@ -588,27 +846,72 @@ impl PlatformBackend for WindowsNativeBackend {
 
     fn ax_snapshot(
         &self,
-        _window_id: Option<&str>,
-        _max_depth: u8,
+        window_id: Option<&str>,
+        max_depth: u8,
     ) -> BoxFuture<'_, Result<Vec<AxNode>, BackendError>> {
-        Box::pin(async { Ok(Vec::new()) })
+        let window_id = window_id.map(str::to_owned);
+        let backend = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let window =
+                    input_window(backend.list_windows_sync()?, window_id.as_deref(), None)?;
+                let (nodes, refs) = uia::snapshot(&window, max_depth)?;
+                *backend.ax_cache.lock().unwrap_or_else(|p| p.into_inner()) = refs;
+                Ok(nodes)
+            })
+            .await
+            .map_err(|err| BackendError::Execution(format!("UI Automation worker: {err}")))?
+        })
     }
 
     fn cursor_position(&self) -> BoxFuture<'_, Result<[i32; 2], BackendError>> {
         Box::pin(async {
+            let _dpi = PhysicalDpi::enter();
             let (x, y) = current_cursor_pos()?;
             Ok([x, y])
         })
     }
 
-    fn execute_action(
-        &self,
-        action: &ComputerAction,
+    fn execute_action<'a>(
+        &'a self,
+        action: &'a ComputerAction,
+        target: &'a TargetContext,
         synthetic_event_magic: u64,
-    ) -> BoxFuture<'_, Result<String, BackendError>> {
-        let act = action.clone();
-        Box::pin(async move { self.execute_action_sync(&act, synthetic_event_magic) })
+    ) -> BoxFuture<'a, Result<ActionExecution, BackendError>> {
+        Box::pin(async move {
+            if let Some(element_id) = action.element_id() {
+                let backend = self.clone();
+                let action = action.clone();
+                let id = element_id.to_owned();
+                let approved = target.window.clone();
+                return tokio::task::spawn_blocking(move || {
+                    let reference = backend
+                        .action_ref(&id, None)
+                        .map_err(BackendError::before_delivery)?;
+                    verify_window(approved.as_ref(), &reference.window)
+                        .map_err(BackendError::before_delivery)?;
+                    uia::execute(&reference, &action)
+                })
+                .await
+                .map_err(|err| BackendError::Execution(format!("UI Automation worker: {err}")))?;
+            }
+            let message = self.execute_action_sync(action, target, synthetic_event_magic)?;
+            let verification = match action {
+                ComputerAction::MoveWindow { .. } | ComputerAction::ResizeWindow { .. } => {
+                    Some(ActionVerification::WindowBoundsReadBack)
+                }
+                ComputerAction::FocusApp { .. } => Some(ActionVerification::ForegroundWindow),
+                _ => None,
+            };
+            Ok(ActionExecution::new(message, verification))
+        })
     }
+}
+
+fn approved_point(target: &TargetContext) -> Result<[i32; 2], BackendError> {
+    target
+        .coordinate
+        .ok_or_else(|| BackendError::NotFound("鼠标动作缺少已检查的坐标".to_owned()))
 }
 
 fn is_process_elevated() -> bool {
@@ -825,6 +1128,22 @@ fn current_cursor_pos() -> Result<(i32, i32), BackendError> {
     Ok((pt.x, pt.y))
 }
 
+fn verify_pointer_window(window: &WindowInfo, [x, y]: [i32; 2]) -> Result<(), BackendError> {
+    let hwnd = window
+        .window_id
+        .parse::<usize>()
+        .map_err(|_| BackendError::NotFound("无效的 Windows 窗口 ID".to_owned()))?
+        as HWND;
+    // SAFETY: the point and window handles are queried from Win32 without dereferencing them.
+    let hit = unsafe { WindowFromPhysicalPoint(POINT { x, y }) };
+    if hit.is_null() || unsafe { GetAncestor(hit, GA_ROOT) } != hwnd {
+        return Err(BackendError::NotFound(
+            "操作坐标被其他 Windows 窗口覆盖".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn send_mouse_abs(
     x: i32,
     y: i32,
@@ -886,11 +1205,15 @@ fn parse_windows_key_combo(combo: &str) -> Result<(Vec<u16>, u16), BackendError>
     let key_part = if parts.len() > 1 {
         for p in &parts[..parts.len() - 1] {
             let vk = match p.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => VK_CONTROL,
-                "shift" => VK_SHIFT,
-                "alt" | "option" => VK_MENU,
-                "win" | "super" | "meta" | "cmd" => VK_LWIN,
-                _ => continue,
+                "ctrl" | "control" | "lctrl" | "rctrl" => VK_CONTROL,
+                "shift" | "lshift" | "rshift" => VK_SHIFT,
+                "alt" | "option" | "opt" | "lalt" | "ralt" => VK_MENU,
+                "win" | "windows" | "super" | "meta" | "cmd" | "command" => VK_LWIN,
+                other => {
+                    return Err(BackendError::Execution(format!(
+                        "unsupported Windows modifier `{other}`"
+                    )));
+                }
             };
             mods.push(vk);
         }
@@ -903,12 +1226,40 @@ fn parse_windows_key_combo(combo: &str) -> Result<(Vec<u16>, u16), BackendError>
         "tab" => VK_TAB,
         "space" => VK_SPACE,
         "backspace" => VK_BACK,
-        "delete" => VK_DELETE,
+        "delete" | "forwarddelete" | "del" => VK_DELETE,
+        "insert" | "ins" => 0x2D,
+        "home" => 0x24,
+        "end" => 0x23,
+        "pageup" | "pgup" => 0x21,
+        "pagedown" | "pgdn" => 0x22,
         "escape" | "esc" => VK_ESCAPE,
         "left" | "arrowleft" => VK_LEFT,
         "right" | "arrowright" => VK_RIGHT,
         "up" | "arrowup" => VK_UP,
         "down" | "arrowdown" => VK_DOWN,
+        "f1" => 0x70,
+        "f2" => 0x71,
+        "f3" => 0x72,
+        "f4" => 0x73,
+        "f5" => 0x74,
+        "f6" => 0x75,
+        "f7" => 0x76,
+        "f8" => 0x77,
+        "f9" => 0x78,
+        "f10" => 0x79,
+        "f11" => 0x7A,
+        "f12" => 0x7B,
+        "-" | "_" | "minus" => 0xBD,
+        "=" | "+" | "equal" | "plus" => 0xBB,
+        "[" | "{" | "bracketleft" => 0xDB,
+        "]" | "}" | "bracketright" => 0xDD,
+        "\\" | "|" | "backslash" => 0xDC,
+        ";" | ":" | "semicolon" => 0xBA,
+        "'" | "\"" | "quote" => 0xDE,
+        "," | "<" | "comma" => 0xBC,
+        "." | ">" | "period" => 0xBE,
+        "/" | "?" | "slash" => 0xBF,
+        "`" | "~" | "backquote" | "grave" => 0xC0,
         s if s.len() == 1 => {
             let b = s.as_bytes()[0].to_ascii_uppercase();
             if b.is_ascii_alphanumeric() {
@@ -928,14 +1279,15 @@ fn parse_windows_key_combo(combo: &str) -> Result<(Vec<u16>, u16), BackendError>
     Ok((mods, vk))
 }
 
-fn send_vk_chord(mods: &[u16], vk: u16, extra: usize) {
-    send_vk_slice(mods, false, extra);
-    send_vk_slice(&[vk], false, extra);
-    send_vk_slice(&[vk], true, extra);
-    send_vk_slice(mods, true, extra);
+fn send_vk_chord(mods: &[u16], vk: u16, extra: usize) -> Result<(), BackendError> {
+    let pressed =
+        send_vk_slice(mods, false, extra).and_then(|()| send_vk_slice(&[vk], false, extra));
+    let released_key = send_vk_slice(&[vk], true, extra);
+    let released_modifiers = send_vk_slice(mods, true, extra);
+    pressed.and(released_key).and(released_modifiers)
 }
 
-fn send_vk_slice(vks: &[u16], key_up: bool, extra: usize) {
+fn send_vk_slice(vks: &[u16], key_up: bool, extra: usize) -> Result<(), BackendError> {
     let inputs: Vec<INPUT> = vks
         .iter()
         .map(|&vk| INPUT {
@@ -951,14 +1303,22 @@ fn send_vk_slice(vks: &[u16], key_up: bool, extra: usize) {
             },
         })
         .collect();
-    if !inputs.is_empty() {
-        // SAFETY: valid contiguous INPUT slice.
-        unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                std::mem::size_of::<INPUT>() as i32,
-            );
-        }
+    send_keyboard_inputs(&inputs)
+}
+
+fn send_keyboard_inputs(inputs: &[INPUT]) -> Result<(), BackendError> {
+    if inputs.is_empty() {
+        return Ok(());
     }
+    let count = u32::try_from(inputs.len())
+        .map_err(|_| BackendError::Execution("Windows 键盘事件过多".to_owned()))?;
+    // SAFETY: valid contiguous INPUT slice with a checked length and element size.
+    let accepted =
+        unsafe { SendInput(count, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+    if accepted != count {
+        return Err(BackendError::Execution(format!(
+            "Windows 仅接收了 {accepted}/{count} 个键盘事件，请重新观察后再操作"
+        )));
+    }
+    Ok(())
 }

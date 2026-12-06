@@ -105,6 +105,41 @@ impl KillSwitch {
         *guard = None;
     }
 
+    /// Clears a single-turn `HardwareInputTakeover` (e.g. pressing `Escape` during an Agent turn)
+    /// when the turn finishes, while keeping an explicit global `UserHotkey` (`Ctrl+Shift+Esc`)
+    /// latched until the user resets it.
+    pub fn clear_turn_takeover(&self) -> bool {
+        let mut guard = self
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard == Some(KillSwitchReason::HardwareInputTakeover) {
+            self.tripped.store(false, Ordering::SeqCst);
+            *guard = None;
+            return true;
+        }
+        false
+    }
+
+    /// Updates the configured emergency stop hotkey combo at runtime.
+    pub fn set_hotkey(&self, hotkey: impl Into<String>) {
+        let next = hotkey.into();
+        if !next.trim().is_empty() {
+            *self
+                .hotkey
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = next.trim().to_owned();
+        }
+    }
+
+    #[must_use]
+    pub fn hotkey(&self) -> String {
+        self.hotkey
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     #[must_use]
     pub fn is_tripped(&self) -> bool {
         self.tripped.load(Ordering::SeqCst)

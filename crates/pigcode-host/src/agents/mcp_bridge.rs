@@ -257,6 +257,17 @@ pub trait McpSubrouteHandler: Send + Sync {
         headers: &'a HeaderMap,
         body: Bytes,
     ) -> BoxFuture<'a, Response<Full<Bytes>>>;
+
+    fn handle_in_session<'a>(
+        &'a self,
+        _ctx: &'a ToolCallContext,
+        _method: Method,
+        _body: Bytes,
+    ) -> BoxFuture<'a, Response<Full<Bytes>>> {
+        Box::pin(async {
+            json_error_response(StatusCode::NOT_FOUND, "unknown run-scoped MCP route")
+        })
+    }
 }
 
 /// Built-in read-only `thread_read` MCP tool backed by [`StorageHandle`].
@@ -376,12 +387,18 @@ impl McpToolHandler for ThreadReadTool {
     }
 }
 
+struct RegisteredRun {
+    context: ToolCallContext,
+    subroute: Option<String>,
+    revoked: watch::Sender<()>,
+}
+
 struct BridgeSharedState {
     expected_host: String,
     expected_origin: String,
     expected_path: String,
     tools: RwLock<HashMap<String, Arc<dyn McpToolHandler>>>,
-    sessions: RwLock<HashMap<String, ToolCallContext>>,
+    sessions: RwLock<HashMap<String, RegisteredRun>>,
     subroutes: RwLock<HashMap<String, Arc<dyn McpSubrouteHandler>>>,
 }
 
@@ -414,7 +431,6 @@ pub struct McpSessionLease {
 impl fmt::Debug for McpSessionLease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("McpSessionLease")
-            .field("endpoint", &self.endpoint)
             .field("revoked", &self.revoked)
             .finish()
     }
@@ -489,15 +505,49 @@ impl McpBridgeHandle {
     /// `ctx`, returning an RAII [`McpSessionLease`] that revokes automatically on drop.
     #[must_use]
     pub fn issue_session_token(&self, ctx: ToolCallContext) -> McpSessionLease {
+        self.register_run(ctx, None)
+    }
+
+    /// Issues a credential exclusively for this mounted subroute and run.
+    pub fn issue_subroute_session(
+        &self,
+        ctx: ToolCallContext,
+        prefix: &str,
+    ) -> Result<McpSessionLease, McpBridgeError> {
+        if !self
+            .shared
+            .subroutes
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(prefix)
+        {
+            return Err(McpBridgeError::InvalidParams {
+                message: "unknown MCP subroute".into(),
+            });
+        }
+        Ok(self.register_run(ctx, Some(prefix)))
+    }
+
+    fn register_run(&self, ctx: ToolCallContext, subroute: Option<&str>) -> McpSessionLease {
         let token = Uuid::new_v4().simple().to_string();
-        let endpoint = self.endpoint.for_session_token(&token);
+        let mut endpoint = self.endpoint.for_session_token(&token);
+        if let Some(prefix) = subroute {
+            endpoint = endpoint.for_subroute(prefix);
+        }
         {
             let mut guard = self
                 .shared
                 .sessions
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.insert(token.clone(), ctx);
+            guard.insert(
+                token.clone(),
+                RegisteredRun {
+                    context: ctx,
+                    subroute: subroute.map(str::to_owned),
+                    revoked: watch::channel(()).0,
+                },
+            );
         }
         McpSessionLease {
             token,
@@ -801,6 +851,7 @@ enum ResolvedBridgeRoute {
     Pluggable {
         handler: Arc<dyn McpSubrouteHandler>,
         subpath: String,
+        session: Option<(ToolCallContext, watch::Receiver<()>)>,
     },
 }
 
@@ -823,18 +874,29 @@ fn resolve_bridge_route(
     };
 
     if first_seg == SESSION_SUBROUTE_SEGMENT {
-        let token = rest.strip_prefix('/')?;
-        if token.is_empty() || token.contains('/') {
+        let suffix = rest.strip_prefix('/')?;
+        let (token, route) = suffix
+            .split_once('/')
+            .map_or((suffix, None), |(token, route)| (token, Some(route)));
+        let sessions = shared.sessions.read().unwrap_or_else(|p| p.into_inner());
+        let registered = sessions.get(token)?;
+        let ctx = &registered.context;
+        if registered.subroute.as_deref() != route || ctx.cancel.is_cancelled() {
             return None;
         }
-        let ctx = {
-            let guard = shared
-                .sessions
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.get(token).cloned()
-        }?;
-        return Some(ResolvedBridgeRoute::SessionMcp(ctx));
+        return match route {
+            None => Some(ResolvedBridgeRoute::SessionMcp(ctx.clone())),
+            Some(prefix) => Some(ResolvedBridgeRoute::Pluggable {
+                handler: shared
+                    .subroutes
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(prefix)?
+                    .clone(),
+                subpath: String::new(),
+                session: Some((ctx.clone(), registered.revoked.subscribe())),
+            }),
+        };
     }
 
     let handler = {
@@ -847,6 +909,7 @@ fn resolve_bridge_route(
     Some(ResolvedBridgeRoute::Pluggable {
         handler,
         subpath: rest.to_owned(),
+        session: None,
     })
 }
 
@@ -864,10 +927,24 @@ async fn handle_http_request(
     }
 
     // 2. Reject any query string and match exact base path, session token route, or pluggable sub-route.
-    if req.uri().query().is_some() {
-        return json_error_response(StatusCode::NOT_FOUND, "unknown MCP bridge endpoint path");
-    }
-    let Some(route) = resolve_bridge_route(req.uri().path(), &shared) else {
+    let route = if req.uri().query().is_none() {
+        resolve_bridge_route(req.uri().path(), &shared)
+    } else {
+        None
+    };
+    let Some(route) = route else {
+        // On a closing HTTP/1 connection, unread POST bytes can turn the 404
+        // into a TCP reset on Windows. Discard bounded input without dispatch.
+        let mut body = Limited::new(req.into_body(), MAX_MCP_REQUEST_BODY_BYTES);
+        let discard = async {
+            while let Some(Ok(_)) = body.frame().await {}
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(1), discard)
+            .await
+            .is_err()
+        {
+            debug!("timed out discarding the body of an unknown MCP route");
+        }
         return json_error_response(StatusCode::NOT_FOUND, "unknown MCP bridge endpoint path");
     };
 
@@ -888,7 +965,11 @@ async fn handle_http_request(
                 "MCP bridge only accepts POST and DELETE requests",
             ),
         },
-        ResolvedBridgeRoute::Pluggable { handler, subpath } => {
+        ResolvedBridgeRoute::Pluggable {
+            handler,
+            subpath,
+            session,
+        } => {
             let method = req.method().clone();
             let headers = req.headers().clone();
             let limited = Limited::new(req.into_body(), MAX_MCP_REQUEST_BODY_BYTES);
@@ -907,6 +988,14 @@ async fn handle_http_request(
                     );
                 }
             };
+            if let Some((ctx, mut revocation)) = session {
+                return tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => json_error_response(StatusCode::FORBIDDEN, "运行已取消"),
+                    _ = revocation.changed() => json_error_response(StatusCode::FORBIDDEN, "运行授权已结束"),
+                    response = handler.handle_in_session(&ctx, method, collected.to_bytes()) => response,
+                };
+            }
             handler
                 .handle(method, &subpath, &headers, collected.to_bytes())
                 .await

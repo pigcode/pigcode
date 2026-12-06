@@ -3712,11 +3712,16 @@ async fn hydrate_local_host(
         let has_wts = !wts.is_empty();
         worktrees.insert(proj.id.clone(), wts);
         let (is_git, branch) = if let Some(root) = proj.root_path.clone() {
-            tokio::task::spawn_blocking(move || {
-                let (is_git, branch, _) = inspect_local_git(Path::new(&root));
-                (is_git, branch)
-            })
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || {
+                    let (is_git, branch, _) = inspect_local_git(Path::new(&root));
+                    (is_git, branch)
+                }),
+            )
             .await
+            .ok()
+            .and_then(Result::ok)
             .unwrap_or((false, None))
         } else {
             (false, None)

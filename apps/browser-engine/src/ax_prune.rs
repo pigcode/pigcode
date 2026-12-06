@@ -1,25 +1,85 @@
-//! Production CDP Accessibility Tree (`Accessibility.getFullAXTree`) pruner and deterministic
-//! short-reference (`e1..eN`) allocator.
+//! Production CDP Accessibility Tree (`Accessibility.getFullAXTree`) pruner with snapshot-scoped references.
 //!
 //! Solves the SPA AX-tree explosion problem (20–500 KB raw trees) by stripping ignored/redundant
 //! `generic`/`none`/`InlineTextBox` wrappers, masking password field values, and enforcing a
 //! strict UTF-8-safe byte budget (default `10 KiB`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
-/// Hard default text output budget (`10 KiB`) per ARIA snapshot so complex SPAs never blow context.
-pub const DEFAULT_MAX_AX_BYTES: usize = 10 * 1024;
+/// Hard default text output budget (`30 KiB`) per ARIA snapshot so complex SPAs preserve
+/// below-the-fold interactive controls without blowing model context.
+pub const DEFAULT_MAX_AX_BYTES: usize = 30 * 1024;
+
+/// Optional filtering controls for `prune_with_options` (aligned with `cc-haha` `read_page`).
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotFilterOpts {
+    pub interactive_only: bool,
+    pub max_depth: u8,
+}
+
+impl Default for SnapshotFilterOpts {
+    fn default() -> Self {
+        Self {
+            interactive_only: false,
+            max_depth: 12,
+        }
+    }
+}
+
+/// Origin of the semantics and pointer target in a browser observation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserNodeSource {
+    #[default]
+    Ax,
+    Dom,
+    Label,
+}
+
+pub(crate) struct DomControl {
+    pub target: i64,
+    pub checkbox: Option<i64>,
+    pub name: String,
+    pub checked: Option<bool>,
+    pub disabled: bool,
+}
+
+impl DomControl {
+    fn as_node(&self, depth: u8) -> PrunedAxNode {
+        let (source, role) = if self.checkbox.is_some() {
+            (BrowserNodeSource::Label, "checkbox")
+        } else {
+            (BrowserNodeSource::Dom, "button")
+        };
+        PrunedAxNode {
+            ref_id: String::new(),
+            source,
+            role: role.into(),
+            name: Some(normalize_inline(&self.name)),
+            value: None,
+            backend_dom_node_id: Some(self.target),
+            depth,
+            interactive: true,
+            is_password: false,
+            disabled: self.disabled,
+            checked: self.checked,
+        }
+    }
+}
 
 /// Compact pruned ARIA element exposed to Agents with a short deterministic `ref` ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrunedAxNode {
-    /// Short reference (`e1`, `e2`, ...) passed back to `browser_click` / `browser_type`.
+    /// Snapshot-scoped reference passed back verbatim to `browser_click` / `browser_type`.
     pub ref_id: String,
     pub role: String,
+    #[serde(default)]
+    pub source: BrowserNodeSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,6 +151,37 @@ pub fn prune_cdp_ax_tree(
     title: impl Into<String>,
     max_bytes: usize,
 ) -> PrunedAxSnapshot {
+    prune_with_dom_controls(raw_ax_tree, url, title, max_bytes, &[], false)
+}
+
+pub(crate) fn prune_with_dom_controls(
+    raw_ax_tree: &Value,
+    url: impl Into<String>,
+    title: impl Into<String>,
+    max_bytes: usize,
+    controls: &[DomControl],
+    scan_limited: bool,
+) -> PrunedAxSnapshot {
+    prune_with_options(
+        raw_ax_tree,
+        url,
+        title,
+        max_bytes,
+        controls,
+        scan_limited,
+        SnapshotFilterOpts::default(),
+    )
+}
+
+pub(crate) fn prune_with_options(
+    raw_ax_tree: &Value,
+    url: impl Into<String>,
+    title: impl Into<String>,
+    max_bytes: usize,
+    controls: &[DomControl],
+    scan_limited: bool,
+    opts: SnapshotFilterOpts,
+) -> PrunedAxSnapshot {
     let url = url.into();
     let title = title.into();
     let budget = max_bytes.max(512);
@@ -119,102 +210,89 @@ pub fn prune_cdp_ax_tree(
     let mut pruned = Vec::new();
     let mut ref_to_dom_node = BTreeMap::new();
     let mut compact_text = format!("page: {title} ({url})\n");
+    let snapshot_id = Uuid::new_v4().simple().to_string();
+    let prefix = &snapshot_id[..16];
     let mut next_ref = 1usize;
-    let mut truncated = false;
+    let mut truncated = scan_limited || compact_text.len() > budget - 64;
+    compact_text.truncate(compact_text.floor_char_boundary(budget - 64));
     let mut omitted_nodes = 0usize;
-
-    for node in raw_nodes {
-        if node
-            .get("ignored")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let role = extract_ax_string(node.get("role")).unwrap_or_default();
-        let role_lower = role.to_ascii_lowercase();
-        if role_lower.is_empty() || REDUNDANT_ROLES.contains(&role_lower.as_str()) {
-            continue;
-        }
-
-        let name = extract_ax_string(node.get("name"))
-            .map(|s| normalize_inline(&s))
-            .filter(|s| !s.is_empty());
-        let interactive = INTERACTIVE_ROLES.contains(&role_lower.as_str());
-
-        // Skip unnamed non-interactive static wrappers (e.g. empty groups/paragraphs/regions).
-        if !interactive
-            && name.is_none()
-            && !matches!(role_lower.as_str(), "heading" | "dialog" | "alert")
-        {
-            continue;
-        }
-
-        let is_password = role_lower == "password"
-            || has_ax_property_bool(node, "password")
-            || name
-                .as_deref()
-                .is_some_and(|n| n.to_ascii_lowercase().contains("password"));
-        let disabled = has_ax_property_bool(node, "disabled");
-        let checked = extract_ax_property_bool(node, "checked");
-
-        let value = if is_password {
-            Some("[REDACTED]".to_owned())
-        } else {
-            extract_ax_string(node.get("value"))
-                .map(|s| normalize_inline(&s))
-                .filter(|s| !s.is_empty())
-        };
-
-        let backend_dom_node_id = node.get("backendDOMNodeId").and_then(Value::as_i64);
-        let depth = node
-            .get("nodeId")
-            .and_then(Value::as_str)
-            .and_then(|id| depth_by_id.get(id).copied())
-            .unwrap_or(0)
-            .min(12);
-
-        let ref_id = format!("e{next_ref}");
+    let mut append = |mut node: PrunedAxNode| {
+        node.ref_id = format!("b{prefix}:e{next_ref}");
         let line = format_compact_line(
-            depth,
-            &ref_id,
-            &role,
-            name.as_deref(),
-            value.as_deref(),
-            disabled,
-            checked,
-            is_password,
+            node.depth,
+            &node.ref_id,
+            &node.role,
+            node.name.as_deref(),
+            node.value.as_deref(),
+            node.disabled,
+            node.checked,
+            node.is_password,
         );
-
-        // Reserve room for trailing truncation marker.
         if compact_text.len() + line.len() + 64 > budget {
             truncated = true;
             omitted_nodes += 1;
+            return;
+        }
+        compact_text.push_str(&line);
+        if let Some(id) = node.backend_dom_node_id {
+            ref_to_dom_node.insert(node.ref_id.clone(), id);
+        }
+        pruned.push(node);
+        next_ref += 1;
+    };
+
+    // A visually hidden input can still occur in AX. Give it one reference
+    // directed to the visible label, whichever of the two AX reports first.
+    let mut by_id = HashMap::new();
+    for control in controls {
+        by_id.insert(control.target, control);
+        if let Some(id) = control.checkbox {
+            by_id.insert(id, control);
+        }
+    }
+    let mut placed = HashSet::new();
+    for raw in raw_nodes {
+        let raw_depth = raw["nodeId"]
+            .as_str()
+            .and_then(|id| depth_by_id.get(id))
+            .copied()
+            .unwrap_or(0);
+        if raw_depth > opts.max_depth.max(1) {
             continue;
         }
-
-        compact_text.push_str(&line);
-        if let Some(dom_id) = backend_dom_node_id {
-            ref_to_dom_node.insert(ref_id.clone(), dom_id);
+        let depth = raw_depth.min(opts.max_depth.max(1));
+        let ax = pruned_ax_node(raw, depth);
+        if let Some(control) = raw["backendDOMNodeId"]
+            .as_i64()
+            .and_then(|id| by_id.get(&id))
+        {
+            if !placed.insert(control.target) {
+                continue;
+            }
+            if control.checkbox.is_some() || !ax.as_ref().is_some_and(|n| n.interactive) {
+                append(control.as_node(depth));
+                continue;
+            }
         }
-        pruned.push(PrunedAxNode {
-            ref_id,
-            role,
-            name,
-            value,
-            backend_dom_node_id,
-            depth,
-            interactive,
-            is_password,
-            disabled,
-            checked,
-        });
-        next_ref += 1;
+        if let Some(node) = ax
+            && (!opts.interactive_only || node.interactive)
+        {
+            append(node);
+        }
     }
-
+    for control in controls {
+        if !placed.contains(&control.target) {
+            append(control.as_node(0));
+        }
+    }
     if truncated {
+        let suffix = if scan_limited {
+            ", DOM scan incomplete"
+        } else {
+            ""
+        };
         compact_text.push_str(&format!(
-            "... [truncated: {omitted_nodes} additional ARIA nodes omitted to fit {budget}B budget]\n"
+            "... [truncated: {omitted_nodes} omitted{suffix}]\n"
         ));
     }
 
@@ -227,6 +305,65 @@ pub fn prune_cdp_ax_tree(
         truncated,
         omitted_nodes,
     }
+}
+
+fn pruned_ax_node(node: &Value, depth: u8) -> Option<PrunedAxNode> {
+    if node
+        .get("ignored")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let role = extract_ax_string(node.get("role")).unwrap_or_default();
+    let role_lower = role.to_ascii_lowercase();
+    if role_lower.is_empty() || REDUNDANT_ROLES.contains(&role_lower.as_str()) {
+        return None;
+    }
+
+    let name = extract_ax_string(node.get("name"))
+        .map(|s| normalize_inline(&s))
+        .filter(|s| !s.is_empty());
+    let interactive = INTERACTIVE_ROLES.contains(&role_lower.as_str());
+
+    // Skip unnamed non-interactive static wrappers (e.g. empty groups/paragraphs/regions).
+    if !interactive
+        && name.is_none()
+        && !matches!(role_lower.as_str(), "heading" | "dialog" | "alert")
+    {
+        return None;
+    }
+
+    let is_password = role_lower == "password"
+        || has_ax_property_bool(node, "password")
+        || name
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("password"));
+    let disabled = has_ax_property_bool(node, "disabled");
+    let checked = extract_ax_property_bool(node, "checked");
+
+    let value = if is_password {
+        Some("[REDACTED]".to_owned())
+    } else {
+        extract_ax_string(node.get("value"))
+            .map(|s| normalize_inline(&s))
+            .filter(|s| !s.is_empty())
+    };
+
+    let backend_dom_node_id = node.get("backendDOMNodeId").and_then(Value::as_i64);
+    Some(PrunedAxNode {
+        ref_id: String::new(),
+        source: BrowserNodeSource::Ax,
+        role,
+        name,
+        value,
+        backend_dom_node_id,
+        depth,
+        interactive,
+        is_password,
+        disabled,
+        checked,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -341,8 +478,74 @@ mod tests {
         assert_eq!(snap.nodes.len(), 3); // RootWebArea, textbox(Password), button(Sign In)
         assert!(!snap.compact_text.contains("s3cr3t!"));
         assert!(snap.compact_text.contains("[REDACTED]"));
-        assert_eq!(snap.ref_to_dom_node.get("e2"), Some(&401));
-        assert_eq!(snap.ref_to_dom_node.get("e3"), Some(&402));
+        assert_eq!(snap.ref_to_dom_node.get(&snap.nodes[1].ref_id), Some(&401));
+        assert_eq!(snap.ref_to_dom_node.get(&snap.nodes[2].ref_id), Some(&402));
+    }
+
+    #[test]
+    fn merged_controls_keep_native_roles_and_bind_hidden_checkboxes_to_one_visible_label() {
+        let raw = json!({"nodes":[
+            {"nodeId":"1","role":{"value":"generic"},"backendDOMNodeId":10},
+            {"nodeId":"2","role":{"value":"checkbox"},"backendDOMNodeId":21},
+            {"nodeId":"3","role":{"value":"LabelText"},"name":{"value":"Notify"},"backendDOMNodeId":20},
+            {"nodeId":"4","role":{"value":"switch"},"name":{"value":"Native switch"},"backendDOMNodeId":30}
+        ]});
+        let controls = [
+            DomControl {
+                target: 10,
+                checkbox: None,
+                name: "Custom".into(),
+                checked: None,
+                disabled: false,
+            },
+            DomControl {
+                target: 20,
+                checkbox: Some(21),
+                name: "Notify".into(),
+                checked: Some(true),
+                disabled: true,
+            },
+            DomControl {
+                target: 30,
+                checkbox: None,
+                name: "Fallback".into(),
+                checked: None,
+                disabled: false,
+            },
+            DomControl {
+                target: 40,
+                checkbox: None,
+                name: "DOM only".into(),
+                checked: None,
+                disabled: false,
+            },
+        ];
+        let snap =
+            prune_with_dom_controls(&raw, "http://localhost", "form", 2048, &controls, false);
+        assert_eq!(snap.nodes.len(), 4);
+        assert_eq!(snap.nodes[0].source, BrowserNodeSource::Dom);
+        let label = &snap.nodes[1];
+        assert_eq!(
+            (label.source, label.checked, label.disabled),
+            (BrowserNodeSource::Label, Some(true), true)
+        );
+        assert_eq!(snap.ref_to_dom_node[&label.ref_id], 20);
+        assert!(!snap.ref_to_dom_node.values().any(|&id| id == 21));
+        assert_eq!(
+            (snap.nodes[2].source, snap.nodes[2].role.as_str()),
+            (BrowserNodeSource::Ax, "switch")
+        );
+        assert_eq!(snap.nodes[3].name.as_deref(), Some("DOM only"));
+        let tiny = prune_with_dom_controls(
+            &raw,
+            "http://localhost",
+            "界".repeat(900),
+            512,
+            &controls,
+            true,
+        );
+        assert!(tiny.truncated && tiny.compact_text.len() <= 512);
+        assert!(tiny.ref_to_dom_node.is_empty());
     }
 
     #[test]

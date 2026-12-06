@@ -16350,6 +16350,8 @@ new file mode 100644
         assert!(rt.find("settings-bu-master-toggle").is_some());
         assert!(rt.find("settings-cu-default-access").is_some());
         assert!(rt.find("settings-bu-profile-mode").is_some());
+        assert!(rt.find("settings-bu-copy-chrome-inspect").is_some());
+        assert!(rt.find("settings-cu-add-deny-app").is_some());
 
         // 3. Toggling builtin:computer-use ON exposes `$computer` in Composer capability candidates.
         rt.update(|s, _| s.toggle_mcp_server("builtin:computer-use", true));
@@ -16389,6 +16391,25 @@ new file mode 100644
             t.kind,
             crate::state::WorkbenchTabKind::ComputerUse
         )));
+
+        rt.update(|s, _| {
+            s.composer.edit.replace_text("/chr");
+            s.composer.sync_after_change();
+        });
+        assert!(
+            rt.state
+                .composer
+                .filtered_candidates()
+                .iter()
+                .any(|c| c.label == "/chrome")
+        );
+        rt.update(|s, tx| {
+            let res = s.try_execute_slash_command("/chrome 总结当前打开的 Chrome 页面", tx);
+            assert!(
+                matches!(res, Some(Some(ref p)) if p.contains("browser_attach_chrome")),
+                "expected rewritten /chrome prompt, got {res:?}"
+            );
+        });
 
         // 5. Command Palette (`⌘K`) exposes Computer Use, Browser, and Settings entries.
         rt.update(|s, tx| {

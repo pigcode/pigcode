@@ -5,36 +5,18 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
-INSTALL_DIR="$DATA_HOME/pigcode/browser-engine/current"
+INSTALL_DIR="${1:-$DATA_HOME/pigcode/browser-engine/current}"
 
-echo "Building pigcode-cef-engine (--release)..."
-(cd "$ROOT_DIR" && cargo build --release --bin pigcode-cef-engine)
+echo "Building pigcode-cef-engine and its subprocess helper (--release)..."
+(cd "$ROOT_DIR" && cargo build --locked --release --bins --target-dir "$ROOT_DIR/target")
 
 BIN_PATH="$ROOT_DIR/target/release/pigcode-cef-engine"
+HELPER_PATH="$ROOT_DIR/target/release/pigcode-cef-engine-helper"
 CEF_DIR="$("$BIN_PATH" --print-cef-dir)"
 if [[ -z "$CEF_DIR" || ! -d "$CEF_DIR" ]]; then
   echo "error: CEF runtime directory not found (got '$CEF_DIR')" >&2
   exit 1
 fi
 
-rm -rf "$INSTALL_DIR"
-mkdir -p "$INSTALL_DIR/locales"
-
-cp "$BIN_PATH" "$INSTALL_DIR/pigcode-cef-engine"
-chmod +x "$INSTALL_DIR/pigcode-cef-engine"
-
-# Copy dynamically linked CEF shared libraries and essential runtime resources.
-for f in libcef.so libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1 \
-         vk_swiftshader_icd.json v8_context_snapshot.bin icudtl.dat \
-         chrome_100_percent.pak chrome_200_percent.pak resources.pak; do
-  if [[ -f "$CEF_DIR/$f" ]]; then
-    cp -a "$CEF_DIR/$f" "$INSTALL_DIR/"
-  fi
-done
-for loc in en-US.pak zh-CN.pak; do
-  if [[ -f "$CEF_DIR/locales/$loc" ]]; then
-    cp -a "$CEF_DIR/locales/$loc" "$INSTALL_DIR/locales/"
-  fi
-done
-
+python3 "$ROOT_DIR/scripts/stage-runtime.py" linux "$CEF_DIR" "$(dirname "$BIN_PATH")" "$INSTALL_DIR"
 echo "Installed real CEF OSR engine (Linux): $INSTALL_DIR/pigcode-cef-engine"

@@ -77,6 +77,8 @@ pub enum TabControlState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TabState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_thread: Option<String>,
     pub tab_id: String,
     pub url: String,
     pub title: String,
@@ -236,6 +238,36 @@ fn host_matches(host: &str, pattern: &str) -> bool {
         return false;
     }
     host == p || host.ends_with(&format!(".{p}"))
+}
+
+/// Validates an explicitly configured browser endpoint without contacting it.
+pub fn remote_cdp_endpoint(raw: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw.trim())
+        .map_err(|_| "请在宿主的「桌面与浏览器」设置中填写远端 CDP 地址".to_owned())?;
+    if !matches!(url.scheme(), "ws" | "wss" | "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "CDP 地址须为 HTTP(S) 或 WS(S) 浏览器端点，不接受内嵌用户名、密码或片段".into(),
+        );
+    }
+    if matches!(url.scheme(), "ws" | "wss")
+        && !(url.path().ends_with("/devtools/browser")
+            || url
+                .path()
+                .rsplit_once("/devtools/browser/")
+                .is_some_and(|(_, id)| {
+                    !id.is_empty()
+                        && id.len() <= 128
+                        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }))
+    {
+        return Err("WebSocket 地址需要指向浏览器级 /devtools/browser 端点".into());
+    }
+    Ok(url)
 }
 
 #[cfg(test)]

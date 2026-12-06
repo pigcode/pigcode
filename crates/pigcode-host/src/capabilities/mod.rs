@@ -735,7 +735,7 @@ fn strip_headers_on_cross_origin_redirect(headers: &mut BTreeMap<String, String>
     });
 }
 
-async fn send_http_once(
+pub(crate) async fn send_http_once(
     method: Method,
     url: &Url,
     headers: &BTreeMap<String, String>,

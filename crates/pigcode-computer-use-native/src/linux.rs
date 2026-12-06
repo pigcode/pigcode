@@ -5,20 +5,28 @@
 //! permission prompts), while also supporting live X11 (`x11rb` + `xtest`, `MIT OR Apache-2.0`)
 //! and Wayland XDG Desktop Portal / AT-SPI2 environment diagnostics.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use pigcode_computer_use::backend::{BoxFuture, RawCaptureFrame};
 use pigcode_computer_use::{
-    AppIdentity, AxNode, BackendError, ComputerAction, DisplayInfo, ExecutionTier, MouseButton,
-    PermissionState, PermissionStatus, PlatformBackend, PolicyEngine, RectI32, ScrollDirection,
-    TargetContext, WindowInfo,
+    ActionExecution, ActionVerification, AppIdentity, AxNode, BackendError, CaptureFreshness,
+    CaptureScope, ComputerAction, DisplayInfo, ExecutionTier, MouseButton, PermissionState,
+    PermissionStatus, PlatformBackend, PolicyEngine, RectI32, ScrollDirection, TargetContext,
+    WindowInfo,
 };
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, ImageFormat, Window};
+use x11rb::protocol::xproto::{
+    AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt as _, ImageFormat,
+    MOTION_NOTIFY_EVENT, Window,
+};
 use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::rust_connection::RustConnection;
 
-use crate::{ExcludedWindowRegistry, compute_sensitive_rects};
+use crate::linux_accessibility::{self as atspi, ElementRef, X11SnapshotTarget};
+use crate::{ExcludedWindowRegistry, compute_sensitive_rects, input_window, verify_window};
 
 /// RAII isolated headless display guard (`Xvfb :<n> -screen 0 WxHx24 -nolisten tcp`).
 /// Enables zero-focus-contention Computer Use on Linux (including pure Wayland hosts).
@@ -80,19 +88,225 @@ impl Drop for HeadlessDisplayGuard {
 pub struct LinuxNativeBackend {
     excluded: ExcludedWindowRegistry,
     display_name: Option<String>,
+    headless_display: bool,
+    ax_cache: Mutex<HashMap<String, ElementRef>>,
 }
 
 impl LinuxNativeBackend {
     #[must_use]
     pub fn new(excluded: ExcludedWindowRegistry) -> Self {
-        let display_name = std::env::var("PIGCODE_HEADLESS_DISPLAY")
+        let isolated_display = std::env::var("PIGCODE_HEADLESS_DISPLAY")
             .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var("DISPLAY").ok().filter(|s| !s.is_empty()));
+            .filter(|s| !s.is_empty());
+        let headless_display = isolated_display.is_some();
+        let display_name =
+            isolated_display.or_else(|| std::env::var("DISPLAY").ok().filter(|s| !s.is_empty()));
         Self {
             excluded,
             display_name,
+            headless_display,
+            ax_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn element_ref(&self, id: &str, window_id: Option<&str>) -> Result<ElementRef, BackendError> {
+        self.check_accessibility_window(window_id)?;
+        let element = self
+            .ax_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .cloned()
+            .ok_or_else(|| {
+                BackendError::NotFound("AT-SPI 元素引用已过期，请重新观察".to_owned())
+            })?;
+        if window_id.is_some_and(|id| id != element.window.window_id) {
+            return Err(BackendError::NotFound(
+                "AT-SPI 元素不属于指定窗口".to_owned(),
+            ));
+        }
+        if !element.window.window_id.starts_with("atspi:") {
+            let live = input_window(
+                self.list_windows_sync()?,
+                Some(&element.window.window_id),
+                None,
+            )?;
+            verify_window(Some(&element.window), &live)?;
+        }
+        Ok(element)
+    }
+
+    fn check_accessibility_window(&self, window_id: Option<&str>) -> Result<(), BackendError> {
+        if self.headless_display && window_id.is_some_and(|id| id.starts_with("atspi:")) {
+            return Err(BackendError::PermissionDenied(
+                "独立 X11 显示只能访问该显示中已枚举的窗口".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn cursor_position_sync(&self) -> Result<[i32; 2], BackendError> {
+        let (conn, screen_num) = self.connect_x11()?;
+        let root = conn.setup().roots[screen_num].root;
+        let ptr = conn
+            .query_pointer(root)
+            .map_err(ReplyError::from)
+            .and_then(|c| c.reply())
+            .map_err(|e| BackendError::Execution(e.to_string()))?;
+        Ok([i32::from(ptr.root_x), i32::from(ptr.root_y)])
+    }
+
+    fn inspect_physical_target(
+        &self,
+        action: &ComputerAction,
+        window_id: Option<&str>,
+    ) -> Result<TargetContext, BackendError> {
+        if window_id.is_some_and(|id| id.starts_with("atspi:")) {
+            return Err(BackendError::NotConnected {
+                os: "linux",
+                detail: "该窗口可用 AT-SPI 元素动作，物理输入需要同一 X11 会话".to_owned(),
+            });
+        }
+        if window_id.is_some() && matches!(action, ComputerAction::OpenApp { .. }) {
+            return Err(BackendError::Execution(
+                "请在窗口绑定批次之外打开应用".to_owned(),
+            ));
+        }
+        let coordinate = if action.uses_cursor_position() {
+            Some(self.cursor_position_sync()?)
+        } else {
+            action.target_coordinate()
+        };
+        let windows = self.list_windows_sync()?;
+        if let ComputerAction::FocusApp { app } = action {
+            let query = app.trim().to_lowercase();
+            let window = windows
+                .into_iter()
+                .find(|window| {
+                    window_id.is_none_or(|id| id == window.window_id)
+                        && (window.app_name.to_lowercase().contains(&query)
+                            || window.title.to_lowercase().contains(&query))
+                })
+                .ok_or_else(|| BackendError::NotFound("找不到与请求匹配的 X11 窗口".to_owned()))?;
+            if window.is_sensitive_excluded {
+                return Err(BackendError::PermissionDenied(
+                    "目标窗口受桌面操作保护".to_owned(),
+                ));
+            }
+            return Ok(TargetContext {
+                window: Some(window),
+                window_scoped: window_id.is_some(),
+                ..Default::default()
+            });
+        }
+        let window = match input_window(windows, window_id, coordinate) {
+            Ok(window) => window,
+            Err(BackendError::NotFound(_)) if matches!(action, ComputerAction::OpenApp { .. }) => {
+                return Ok(TargetContext::default());
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(point) = coordinate {
+            self.verify_pointer_window(&window, point)?;
+        }
+        if let ComputerAction::Drag { end: [x, y], .. } = action
+            && !window.bounds.contains(*x, *y)
+        {
+            return Err(BackendError::Execution(
+                "拖拽的起点和终点必须在同一个窗口内".to_owned(),
+            ));
+        }
+        Ok(TargetContext {
+            window: Some(window),
+            coordinate,
+            window_scoped: window_id.is_some(),
+            ..Default::default()
+        })
+    }
+
+    fn verify_pointer_window(
+        &self,
+        window: &WindowInfo,
+        [x, y]: [i32; 2],
+    ) -> Result<(), BackendError> {
+        let (conn, screen_num) = self.connect_x11()?;
+        let root = conn.setup().roots[screen_num].root;
+        let x = i16::try_from(x).map_err(x11_error)?;
+        let y = i16::try_from(y).map_err(x11_error)?;
+        let hit = conn
+            .translate_coordinates(root, root, x, y)
+            .map_err(x11_error)?
+            .reply()
+            .map_err(x11_error)?
+            .child;
+        let mut client = window.window_id.parse::<Window>().map_err(x11_error)?;
+        // A reparenting WM may put the client inside a frame directly below the root.
+        for _ in 0..16 {
+            let parent = conn
+                .query_tree(client)
+                .map_err(x11_error)?
+                .reply()
+                .map_err(x11_error)?
+                .parent;
+            if parent == root {
+                if hit == client {
+                    return Ok(());
+                }
+                break;
+            }
+            if parent == 0 || parent == client {
+                break;
+            }
+            client = parent;
+        }
+        Err(BackendError::NotFound(
+            "操作坐标被其他 X11 窗口覆盖".to_owned(),
+        ))
+    }
+
+    fn snapshot_target(
+        &self,
+        windows: Vec<WindowInfo>,
+        window_id: Option<&str>,
+    ) -> Result<X11SnapshotTarget, BackendError> {
+        let window = input_window(windows.clone(), window_id, None)?;
+        let unique_title = windows
+            .iter()
+            .filter(|other| other.pid == window.pid && other.title == window.title)
+            .take(2)
+            .count()
+            == 1;
+        let frame_bounds = (!unique_title)
+            .then(|| self.x11_frame_bounds(&window))
+            .flatten();
+        Ok(X11SnapshotTarget {
+            window,
+            frame_bounds,
+            unique_title,
+        })
+    }
+
+    fn x11_frame_bounds(&self, window: &WindowInfo) -> Option<RectI32> {
+        let (conn, _) = self.connect_x11().ok()?;
+        let client = window.window_id.parse::<Window>().ok()?;
+        let extents = intern_atom(&conn, b"_NET_FRAME_EXTENTS").ok()?;
+        let reply = conn
+            .get_property(false, client, extents, AtomEnum::CARDINAL, 0, 4)
+            .ok()?
+            .reply()
+            .ok()?;
+        let mut extents = reply.value32()?;
+        let left = extents.next()?;
+        let right = extents.next()?;
+        let top = extents.next()?;
+        let bottom = extents.next()?;
+        let bounds = window.bounds;
+        Some(RectI32::new(
+            bounds.x.checked_sub(i32::try_from(left).ok()?)?,
+            bounds.y.checked_sub(i32::try_from(top).ok()?)?,
+            bounds.width.checked_add(left)?.checked_add(right)?,
+            bounds.height.checked_add(top)?.checked_add(bottom)?,
+        ))
     }
 
     fn connect_x11(&self) -> Result<(x11rb::rust_connection::RustConnection, usize), BackendError> {
@@ -114,6 +328,38 @@ impl LinuxNativeBackend {
     fn list_displays_sync(&self) -> Result<Vec<DisplayInfo>, BackendError> {
         let (conn, screen_num) = self.connect_x11()?;
         let screen = &conn.setup().roots[screen_num];
+        use x11rb::protocol::randr::ConnectionExt as _;
+        if let Some(reply) = conn
+            .randr_get_monitors(screen.root, true)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            && !reply.monitors.is_empty()
+        {
+            return Ok(reply
+                .monitors
+                .into_iter()
+                .map(|m| {
+                    let name = conn
+                        .get_atom_name(m.name)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .and_then(|r| String::from_utf8(r.name).ok())
+                        .unwrap_or_else(|| format!("Monitor {}", m.name));
+                    DisplayInfo {
+                        id: format!("x11_monitor_{}_{}", screen.root, m.name),
+                        name,
+                        origin_x: i32::from(m.x),
+                        origin_y: i32::from(m.y),
+                        logical_width: u32::from(m.width),
+                        logical_height: u32::from(m.height),
+                        physical_width: u32::from(m.width),
+                        physical_height: u32::from(m.height),
+                        scale_factor: 1.0,
+                        is_primary: m.primary,
+                    }
+                })
+                .collect());
+        }
         let w = u32::from(screen.width_in_pixels);
         let h = u32::from(screen.height_in_pixels);
         Ok(vec![DisplayInfo {
@@ -139,6 +385,7 @@ impl LinuxNativeBackend {
         let my_pid = std::process::id();
 
         let atom_client_list = intern_atom(&conn, b"_NET_CLIENT_LIST")?;
+        let atom_stacking = intern_atom(&conn, b"_NET_CLIENT_LIST_STACKING")?;
         let atom_active_win = intern_atom(&conn, b"_NET_ACTIVE_WINDOW")?;
         let atom_wm_name = intern_atom(&conn, b"_NET_WM_NAME")?;
         let atom_wm_pid = intern_atom(&conn, b"_NET_WM_PID")?;
@@ -150,12 +397,22 @@ impl LinuxNativeBackend {
             .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32()?.next());
 
-        let client_wids: Vec<Window> = conn
-            .get_property(false, root, atom_client_list, AtomEnum::WINDOW, 0, 256)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .and_then(|r| r.value32().map(|it| it.collect()))
-            .unwrap_or_default();
+        let read_windows = |atom| -> Option<Vec<Window>> {
+            let reply = conn
+                .get_property(false, root, atom, AtomEnum::WINDOW, 0, 256)
+                .ok()?
+                .reply()
+                .ok()?;
+            Some(reply.value32()?.collect())
+        };
+        // EWMH reports the stacking list bottom-to-top. Hit matching needs the frontmost window first.
+        let client_wids =
+            if let Some(mut stacking) = read_windows(atom_stacking).filter(|w| !w.is_empty()) {
+                stacking.reverse();
+                stacking
+            } else {
+                read_windows(atom_client_list).unwrap_or_default()
+            };
 
         let mut out = Vec::new();
         for wid in client_wids {
@@ -234,6 +491,27 @@ impl LinuxNativeBackend {
     }
 
     fn capture_rgba_sync(&self, window_id: Option<&str>) -> Result<RawCaptureFrame, BackendError> {
+        self.capture_x11_region(window_id, None)
+    }
+
+    fn capture_x11_region(
+        &self,
+        window_id: Option<&str>,
+        monitor: Option<DisplayInfo>,
+    ) -> Result<RawCaptureFrame, BackendError> {
+        if window_id.is_some_and(|id| id.starts_with("atspi:")) {
+            self.check_accessibility_window(window_id)?;
+            return Err(BackendError::NotConnected {
+                os: "linux",
+                detail: "当前 Wayland 窗口支持 AT-SPI 观察。需要截图时，请单独请求 Portal 并在系统界面确认范围。".to_owned(),
+            });
+        }
+        if window_id.is_none() && self.screenshot_consent(None).is_some() {
+            return Err(BackendError::NotConnected {
+                os: "linux",
+                detail: "Wayland 截图需要单次 Portal 授权。".to_owned(),
+            });
+        }
         let (conn, screen_num) = self.connect_x11()?;
         let root = conn.setup().roots[screen_num].root;
         let target_win = if let Some(wid_str) = window_id {
@@ -255,16 +533,32 @@ impl LinuxNativeBackend {
             .map_err(ReplyError::from)
             .and_then(|c| c.reply())
             .map_err(|e| BackendError::Execution(format!("X11 GetGeometry failed: {e}")))?;
-        let w = u32::from(geom.width);
-        let h = u32::from(geom.height);
+        let (x, y, width, height) = if let Some(d) = &monitor {
+            let invalid = || BackendError::NotFound("显示布局已变化，请重新观察".into());
+            let x = i16::try_from(d.origin_x).map_err(|_| invalid())?;
+            let y = i16::try_from(d.origin_y).map_err(|_| invalid())?;
+            let w = u16::try_from(d.physical_width).map_err(|_| invalid())?;
+            let h = u16::try_from(d.physical_height).map_err(|_| invalid())?;
+            if x < 0
+                || y < 0
+                || u32::from(x as u16) + u32::from(w) > u32::from(geom.width)
+                || u32::from(y as u16) + u32::from(h) > u32::from(geom.height)
+            {
+                return Err(invalid());
+            }
+            (x, y, w, h)
+        } else {
+            (0, 0, geom.width, geom.height)
+        };
+        let (w, h) = (u32::from(width), u32::from(height));
         let reply = conn
             .get_image(
                 ImageFormat::Z_PIXMAP,
                 target_win,
-                0,
-                0,
-                geom.width,
-                geom.height,
+                x,
+                y,
+                width,
+                height,
                 u32::MAX,
             )
             .map_err(ReplyError::from)
@@ -287,18 +581,23 @@ impl LinuxNativeBackend {
             )));
         }
 
-        let display = DisplayInfo {
+        let origin = conn
+            .translate_coordinates(target_win, root, 0, 0)
+            .map_err(|e| BackendError::Execution(e.to_string()))?
+            .reply()
+            .map_err(|e| BackendError::Execution(e.to_string()))?;
+        let display = monitor.unwrap_or_else(|| DisplayInfo {
             id: format!("x11_{target_win}"),
             name: "Linux Display".to_owned(),
-            origin_x: 0,
-            origin_y: 0,
+            origin_x: i32::from(origin.dst_x),
+            origin_y: i32::from(origin.dst_y),
             logical_width: w,
             logical_height: h,
             physical_width: w,
             physical_height: h,
             scale_factor: 1.0,
             is_primary: target_win == root,
-        };
+        });
         let sensitive_rects = if window_id.is_some() {
             Vec::new()
         } else {
@@ -310,48 +609,92 @@ impl LinuxNativeBackend {
             width: w,
             height: h,
             rgba,
+            freshness: CaptureFreshness::Unverified,
+            scope: if window_id.is_some() {
+                CaptureScope::Window
+            } else {
+                CaptureScope::Display
+            },
             display,
             sensitive_rects,
         })
     }
 
-    fn execute_action_sync(&self, action: &ComputerAction) -> Result<String, BackendError> {
-        let (conn, screen_num) = self.connect_x11()?;
+    fn execute_action_sync(
+        &self,
+        action: &ComputerAction,
+        target: &TargetContext,
+    ) -> Result<String, BackendError> {
+        if !action.is_read_only() && !matches!(action, ComputerAction::OpenApp { .. }) {
+            let window_id = target
+                .window
+                .as_ref()
+                .filter(|_| target.window_scoped)
+                .map(|w| w.window_id.as_str());
+            let live = self
+                .inspect_physical_target(action, window_id)
+                .map_err(BackendError::before_delivery)?;
+            if !target.same_target(&live) {
+                return Err(
+                    BackendError::NotFound("X11 输入目标已变化，请重新观察".to_owned())
+                        .before_delivery(),
+                );
+            }
+        }
+        let (conn, screen_num) = self.connect_x11().map_err(BackendError::before_delivery)?;
         let root = conn.setup().roots[screen_num].root;
 
         match action {
-            ComputerAction::MouseMove { coordinate } => {
-                conn.xtest_fake_input(
-                    x11rb::protocol::xproto::MOTION_NOTIFY_EVENT,
-                    0,
-                    0,
+            ComputerAction::MoveWindow { .. } | ComputerAction::ResizeWindow { .. } => {
+                use x11rb::protocol::xproto::{ClientMessageEvent, EventMask};
+                let w = target
+                    .window
+                    .as_ref()
+                    .filter(|_| target.window_scoped)
+                    .ok_or_else(|| {
+                        BackendError::NotFound("缺少目标窗口".into()).before_delivery()
+                    })?;
+                let wid = w.window_id.parse::<u32>().map_err(|_| {
+                    BackendError::NotFound("无效 X11 窗口".into()).before_delivery()
+                })?;
+                let data = match action {
+                    ComputerAction::MoveWindow { x, y } => {
+                        [10 | (3 << 8) | (2 << 12), *x as u32, *y as u32, 0, 0]
+                    }
+                    ComputerAction::ResizeWindow { width, height } => {
+                        [10 | (12 << 8) | (2 << 12), 0, 0, *width, *height]
+                    }
+                    _ => unreachable!(),
+                };
+                let atom = intern_atom(&conn, b"_NET_MOVERESIZE_WINDOW")?;
+                conn.send_event(
+                    false,
                     root,
-                    coordinate[0] as i16,
-                    coordinate[1] as i16,
-                    0,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    ClientMessageEvent::new(32, wid, atom, data),
                 )
-                .map_err(|e| BackendError::Execution(e.to_string()))?;
-                conn.flush()
-                    .map_err(|e| BackendError::Execution(e.to_string()))?;
+                .map_err(x11_error)?
+                .check()
+                .map_err(x11_error)?;
+                for _ in 0..15 {
+                    if self.list_windows_sync()?.iter().any(|live| {
+                        w.same_window(live) && action.matches_window_bounds(live.bounds)
+                    }) {
+                        return Ok("已核实窗口几何".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(BackendError::Execution(
+                    "窗口管理器未确认请求的位置或尺寸，请重新观察".into(),
+                ))
+            }
+            ComputerAction::MouseMove { coordinate } => {
+                send_pointer_event(&conn, root, MOTION_NOTIFY_EVENT, 0, *coordinate)?;
                 Ok(format!("moved to ({}, {})", coordinate[0], coordinate[1]))
             }
-            ComputerAction::Click {
-                button,
-                coordinate,
-                clicks,
-                ..
-            } => {
-                if let Some([x, y]) = coordinate {
-                    conn.xtest_fake_input(
-                        x11rb::protocol::xproto::MOTION_NOTIFY_EVENT,
-                        0,
-                        0,
-                        root,
-                        *x as i16,
-                        *y as i16,
-                        0,
-                    )
-                    .map_err(|e| BackendError::Execution(e.to_string()))?;
+            ComputerAction::Click { button, clicks, .. } => {
+                if let Some(point) = target.coordinate {
+                    send_pointer_event(&conn, root, MOTION_NOTIFY_EVENT, 0, point)?;
                 }
                 let btn = match button {
                     MouseButton::Left => 1u8,
@@ -359,29 +702,9 @@ impl LinuxNativeBackend {
                     MouseButton::Right => 3u8,
                 };
                 for _ in 0..(*clicks).clamp(1, 3) {
-                    conn.xtest_fake_input(
-                        x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
-                        btn,
-                        0,
-                        root,
-                        0,
-                        0,
-                        0,
-                    )
-                    .map_err(|e| BackendError::Execution(e.to_string()))?;
-                    conn.xtest_fake_input(
-                        x11rb::protocol::xproto::BUTTON_RELEASE_EVENT,
-                        btn,
-                        0,
-                        root,
-                        0,
-                        0,
-                        0,
-                    )
-                    .map_err(|e| BackendError::Execution(e.to_string()))?;
+                    send_pointer_event(&conn, root, BUTTON_PRESS_EVENT, btn, [0, 0])?;
+                    send_pointer_event(&conn, root, BUTTON_RELEASE_EVENT, btn, [0, 0])?;
                 }
-                conn.flush()
-                    .map_err(|e| BackendError::Execution(e.to_string()))?;
                 Ok(format!("clicked {button:?}"))
             }
             ComputerAction::Scroll {
@@ -393,30 +716,13 @@ impl LinuxNativeBackend {
                     ScrollDirection::Left => 6u8,
                     ScrollDirection::Right => 7u8,
                 };
-                for _ in 0..(*amount).abs().clamp(1, 12) {
-                    conn.xtest_fake_input(
-                        x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
-                        btn,
-                        0,
-                        root,
-                        0,
-                        0,
-                        0,
-                    )
-                    .map_err(|e| BackendError::Execution(e.to_string()))?;
-                    conn.xtest_fake_input(
-                        x11rb::protocol::xproto::BUTTON_RELEASE_EVENT,
-                        btn,
-                        0,
-                        root,
-                        0,
-                        0,
-                        0,
-                    )
-                    .map_err(|e| BackendError::Execution(e.to_string()))?;
+                if let Some(point) = target.coordinate {
+                    send_pointer_event(&conn, root, MOTION_NOTIFY_EVENT, 0, point)?;
                 }
-                conn.flush()
-                    .map_err(|e| BackendError::Execution(e.to_string()))?;
+                for _ in 0..amount.saturating_abs().clamp(1, 12) {
+                    send_pointer_event(&conn, root, BUTTON_PRESS_EVENT, btn, [0, 0])?;
+                    send_pointer_event(&conn, root, BUTTON_RELEASE_EVENT, btn, [0, 0])?;
+                }
                 Ok(format!("scrolled {direction:?} {amount}"))
             }
             ComputerAction::OpenApp { app } => {
@@ -444,18 +750,11 @@ impl LinuxNativeBackend {
                     .map_err(|e| BackendError::Execution(format!("启动 Linux 应用失败: {e}")))?;
                 Ok(format!("launched `{trimmed}`"))
             }
-            ComputerAction::FocusApp { app } => {
-                let q = app.trim().to_ascii_lowercase();
-                let wins = self.list_windows_sync()?;
-                let Some(win) = wins.into_iter().find(|w| {
-                    !w.is_sensitive_excluded
-                        && (w.app_name.to_ascii_lowercase().contains(&q)
-                            || w.title.to_ascii_lowercase().contains(&q))
-                }) else {
-                    return Err(BackendError::NotFound(format!(
-                        "未找到匹配 `{app}` 的 Linux 窗口"
-                    )));
-                };
+            ComputerAction::FocusApp { .. } => {
+                let win = target
+                    .window
+                    .as_ref()
+                    .ok_or_else(|| BackendError::NotFound("没有已确认的 X11 窗口".to_owned()))?;
                 let wid = win
                     .window_id
                     .parse::<u32>()
@@ -477,22 +776,121 @@ impl LinuxNativeBackend {
                 .map_err(|e| BackendError::Execution(e.to_string()))?;
                 conn.flush()
                     .map_err(|e| BackendError::Execution(e.to_string()))?;
-                Ok(format!("focused `{}`", win.title))
+                for _ in 0..15 {
+                    let active = conn
+                        .get_property(false, root, atom_active, AtomEnum::WINDOW, 0, 1)
+                        .ok()
+                        .and_then(|cookie| cookie.reply().ok())
+                        .and_then(|reply| reply.value32()?.next());
+                    if active == Some(wid) {
+                        return Ok(format!("focused {}", win.title));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(BackendError::Execution(
+                    "X11 窗口管理器未将目标切换到前台".to_owned(),
+                ))
+            }
+            ComputerAction::Drag { start, end, .. } => {
+                send_pointer_event(&conn, root, MOTION_NOTIFY_EVENT, 0, *start)?;
+                send_pointer_event(&conn, root, BUTTON_PRESS_EVENT, 1, [0, 0])?;
+                let steps = 8i32;
+                for i in 1..=steps {
+                    let x = start[0] + (end[0] - start[0]) * i / steps;
+                    let y = start[1] + (end[1] - start[1]) * i / steps;
+                    send_pointer_event(&conn, root, MOTION_NOTIFY_EVENT, 0, [x, y])?;
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+                send_pointer_event(&conn, root, BUTTON_RELEASE_EVENT, 1, [0, 0])?;
+                Ok(format!("dragged ({}, {}) -> ({}, {})", start[0], start[1], end[0], end[1]))
+            }
+            ComputerAction::MouseDown { button } => {
+                if let Some(point) = target.coordinate {
+                    send_pointer_event(&conn, root, MOTION_NOTIFY_EVENT, 0, point)?;
+                }
+                let btn = match button {
+                    MouseButton::Left => 1u8,
+                    MouseButton::Middle => 2u8,
+                    MouseButton::Right => 3u8,
+                };
+                send_pointer_event(&conn, root, BUTTON_PRESS_EVENT, btn, [0, 0])?;
+                Ok(format!("mouse_down {button:?}"))
+            }
+            ComputerAction::MouseUp { button } => {
+                if let Some(point) = target.coordinate {
+                    send_pointer_event(&conn, root, MOTION_NOTIFY_EVENT, 0, point)?;
+                }
+                let btn = match button {
+                    MouseButton::Left => 1u8,
+                    MouseButton::Middle => 2u8,
+                    MouseButton::Right => 3u8,
+                };
+                send_pointer_event(&conn, root, BUTTON_RELEASE_EVENT, btn, [0, 0])?;
+                Ok(format!("mouse_up {button:?}"))
+            }
+            ComputerAction::Type { text } => {
+                // Prefer xdotool on X11 for full Unicode typing; fall back to XTest ASCII keycodes.
+                let mut xdo = std::process::Command::new("xdotool");
+                if let Some(disp) = &self.display_name {
+                    xdo.env("DISPLAY", disp);
+                }
+                if xdo
+                    .args(["type", "--delay", "8", "--", text])
+                    .status()
+                    .is_ok_and(|s| s.success())
+                {
+                    return Ok(format!("typed {} chars", text.chars().count()));
+                }
+                send_x11_text_fallback(&conn, root, text)?;
+                Ok(format!("typed {} chars", text.chars().count()))
+            }
+            ComputerAction::Key { combo, repeat } => {
+                let times = (*repeat).clamp(1, 100);
+                let mut xdo = std::process::Command::new("xdotool");
+                if let Some(disp) = &self.display_name {
+                    xdo.env("DISPLAY", disp);
+                }
+                xdo.args(["key", "--repeat", &times.to_string(), "--", combo]);
+                if xdo.status().is_ok_and(|s| s.success()) {
+                    return Ok(format!("pressed `{combo}` x{times}"));
+                }
+                send_x11_key_combo_fallback(&conn, root, combo, times)?;
+                Ok(format!("pressed `{combo}` x{times}"))
+            }
+            ComputerAction::HoldKey { combo, duration_ms } => {
+                let ms = (*duration_ms).min(30_000);
+                let mut down = std::process::Command::new("xdotool");
+                if let Some(disp) = &self.display_name {
+                    down.env("DISPLAY", disp);
+                }
+                if down.args(["keydown", "--", combo]).status().is_ok_and(|s| s.success()) {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    let mut up = std::process::Command::new("xdotool");
+                    if let Some(disp) = &self.display_name {
+                        up.env("DISPLAY", disp);
+                    }
+                    let _ = up.args(["keyup", "--", combo]).status();
+                    return Ok(format!("held `{combo}` for {ms}ms"));
+                }
+                send_x11_hold_key_fallback(&conn, root, combo, ms)?;
+                Ok(format!("held `{combo}` for {ms}ms"))
             }
             ComputerAction::Wait { duration_ms } => {
                 std::thread::sleep(Duration::from_millis((*duration_ms).min(30_000)));
                 Ok(format!("waited {duration_ms}ms"))
             }
-            other => Ok(format!("handled {}", other.kind_name())),
+            other => Err(BackendError::Execution(format!(
+                "Linux 不支持直接执行 {}，可使用 AT-SPI 元素动作",
+                other.kind_name()
+            ))
+            .before_delivery()),
         }
     }
 }
 
 impl PlatformBackend for LinuxNativeBackend {
     fn execution_tier(&self) -> ExecutionTier {
-        if std::env::var_os("PIGCODE_HEADLESS_DISPLAY").is_some()
-            || std::env::var_os("WAYLAND_DISPLAY").is_none()
-        {
+        if self.headless_display {
             ExecutionTier::HeadlessCompositor
         } else {
             ExecutionTier::DirectHost
@@ -503,8 +901,9 @@ impl PlatformBackend for LinuxNativeBackend {
         Box::pin(async {
             let has_x11 = self.connect_x11().is_ok();
             let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-            let has_atspi = std::env::var_os("AT_SPI_BUS_ADDRESS").is_some()
-                || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
+            let has_atspi = tokio::time::timeout(atspi::OBSERVATION_TIMEOUT, atspi::available())
+                .await
+                .unwrap_or(false);
             let mut guidance = Vec::new();
             if !has_x11 {
                 guidance.push(
@@ -514,13 +913,13 @@ impl PlatformBackend for LinuxNativeBackend {
             }
             if has_wayland {
                 guidance.push(
-                    "检测到 Wayland 会话：前台协作模式需 `xdg-desktop-portal` 1.20+（ScreenCast + RemoteDesktop restore_token）。"
+                    "Wayland 支持 AT-SPI 应用观察。单次桌面截图需要通过 XDG Desktop Portal 确认授权范围。"
                         .to_owned(),
                 );
             }
             Ok(PermissionStatus {
                 os: "linux".to_owned(),
-                screen_capture: if has_x11 {
+                screen_capture: if has_x11 && self.screenshot_consent(None).is_none() {
                     PermissionState::Granted
                 } else {
                     PermissionState::NotDetermined
@@ -546,32 +945,51 @@ impl PlatformBackend for LinuxNativeBackend {
     }
 
     fn list_windows(&self) -> BoxFuture<'_, Result<Vec<WindowInfo>, BackendError>> {
-        Box::pin(async { self.list_windows_sync() })
+        Box::pin(async {
+            if self.headless_display {
+                return self.list_windows_sync();
+            }
+            let mut windows = self.list_windows_sync().unwrap_or_default();
+            if windows.is_empty() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                match with_atspi_deadline(atspi::list_windows()).await {
+                    Ok(accessible) => {
+                        let x11_count = windows.len();
+                        for window in accessible {
+                            if !windows[..x11_count].iter().any(|native| {
+                                native.pid == window.pid
+                                    && native.title == window.title
+                                    && (native.bounds == window.bounds
+                                        || self.x11_frame_bounds(native) == Some(window.bounds))
+                            }) {
+                                windows.push(window);
+                            }
+                        }
+                    }
+                    Err(err) if windows.is_empty() => return Err(err),
+                    Err(_) => {}
+                }
+            }
+            Ok(windows)
+        })
     }
 
-    fn inspect_target(
-        &self,
-        coordinate: Option<[i32; 2]>,
-    ) -> BoxFuture<'_, Result<TargetContext, BackendError>> {
+    fn inspect_target<'a>(
+        &'a self,
+        action: &'a ComputerAction,
+        window_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<TargetContext, BackendError>> {
         Box::pin(async move {
-            let windows = self.list_windows_sync()?;
-            let window = if let Some([x, y]) = coordinate {
-                windows
-                    .iter()
-                    .find(|w| {
-                        x >= w.bounds.x
-                            && x < w.bounds.x.saturating_add(w.bounds.width as i32)
-                            && y >= w.bounds.y
-                            && y < w.bounds.y.saturating_add(w.bounds.height as i32)
-                    })
-                    .cloned()
-            } else {
-                windows.iter().find(|w| w.is_focused).cloned()
-            };
-            Ok(TargetContext {
-                window,
-                ..Default::default()
-            })
+            if let Some(element_id) = action.element_id() {
+                let element = self.element_ref(element_id, window_id)?;
+                with_atspi_deadline(atspi::verify(&element)).await?;
+                return Ok(TargetContext {
+                    window: Some(element.window),
+                    window_scoped: true,
+                    is_password_field: element.password,
+                    ..Default::default()
+                });
+            }
+            self.inspect_physical_target(action, window_id)
         })
     }
 
@@ -583,35 +1001,334 @@ impl PlatformBackend for LinuxNativeBackend {
         Box::pin(async move { self.capture_rgba_sync(wid.as_deref()) })
     }
 
-    fn ax_snapshot(
-        &self,
-        _window_id: Option<&str>,
-        _max_depth: u8,
-    ) -> BoxFuture<'_, Result<Vec<AxNode>, BackendError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn cursor_position(&self) -> BoxFuture<'_, Result<[i32; 2], BackendError>> {
-        Box::pin(async {
-            let (conn, screen_num) = self.connect_x11()?;
-            let root = conn.setup().roots[screen_num].root;
-            let ptr = conn
-                .query_pointer(root)
-                .map_err(ReplyError::from)
-                .and_then(|c| c.reply())
-                .map_err(|e| BackendError::Execution(e.to_string()))?;
-            Ok([i32::from(ptr.root_x), i32::from(ptr.root_y)])
+    fn capture_display(&self, id: &str) -> BoxFuture<'_, Result<RawCaptureFrame, BackendError>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            let display = self
+                .list_displays_sync()?
+                .into_iter()
+                .find(|d| d.id == id)
+                .ok_or_else(|| BackendError::NotFound("目标显示器不可用".into()))?;
+            self.capture_x11_region(None, Some(display))
         })
     }
 
-    fn execute_action(
+    fn capture_screenshot(
         &self,
-        action: &ComputerAction,
-        _synthetic_event_magic: u64,
-    ) -> BoxFuture<'_, Result<String, BackendError>> {
-        let act = action.clone();
-        Box::pin(async move { self.execute_action_sync(&act) })
+        window_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<RawCaptureFrame, BackendError>> {
+        if self.screenshot_consent(window_id).is_some() {
+            Box::pin(crate::linux_portal::screenshot())
+        } else {
+            self.capture_rgba(window_id)
+        }
     }
+
+    fn screenshot_consent(&self, window_id: Option<&str>) -> Option<&'static str> {
+        (window_id.is_none() && !self.headless_display && std::env::var_os("WAYLAND_DISPLAY").is_some())
+            .then_some("允许本次 Wayland 截图请求。Portal 会按桌面设置处理截图范围，截图无法自动匹配敏感窗口脱敏规则。")
+    }
+
+    fn ax_snapshot(
+        &self,
+        window_id: Option<&str>,
+        max_depth: u8,
+    ) -> BoxFuture<'_, Result<Vec<AxNode>, BackendError>> {
+        let window_id = window_id.map(str::to_owned);
+        Box::pin(async move {
+            self.check_accessibility_window(window_id.as_deref())?;
+            let x11_window = match window_id.as_deref() {
+                Some(id) if !id.starts_with("atspi:") => {
+                    Some(self.snapshot_target(self.list_windows_sync()?, Some(id))?)
+                }
+                None => {
+                    let windows = self.list_windows_sync().unwrap_or_default();
+                    if self.headless_display || windows.iter().any(|window| window.is_focused) {
+                        Some(self.snapshot_target(windows, None)?)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let (nodes, refs) = with_atspi_deadline(atspi::snapshot(
+                window_id.as_deref(),
+                x11_window.as_ref(),
+                max_depth,
+            ))
+            .await?;
+            *self.ax_cache.lock().unwrap_or_else(|p| p.into_inner()) = refs;
+            Ok(nodes)
+        })
+    }
+
+    fn cursor_position(&self) -> BoxFuture<'_, Result<[i32; 2], BackendError>> {
+        Box::pin(async { self.cursor_position_sync() })
+    }
+
+    fn execute_action<'a>(
+        &'a self,
+        action: &'a ComputerAction,
+        target: &'a TargetContext,
+        _synthetic_event_magic: u64,
+    ) -> BoxFuture<'a, Result<ActionExecution, BackendError>> {
+        Box::pin(async move {
+            if let Some(element_id) = action.element_id() {
+                let element = self
+                    .element_ref(element_id, None)
+                    .map_err(BackendError::before_delivery)?;
+                verify_window(target.window.as_ref(), &element.window)
+                    .map_err(BackendError::before_delivery)?;
+                return with_atspi_deadline(atspi::execute(&element, action)).await;
+            }
+            let message = self.execute_action_sync(action, target)?;
+            let verification = match action {
+                ComputerAction::MoveWindow { .. } | ComputerAction::ResizeWindow { .. } => {
+                    Some(ActionVerification::WindowBoundsReadBack)
+                }
+                ComputerAction::FocusApp { .. } => Some(ActionVerification::ForegroundWindow),
+                _ => None,
+            };
+            Ok(ActionExecution::new(message, verification))
+        })
+    }
+}
+
+async fn with_atspi_deadline<T>(
+    task: impl std::future::Future<Output = Result<T, BackendError>>,
+) -> Result<T, BackendError> {
+    tokio::time::timeout(atspi::OBSERVATION_TIMEOUT, task)
+        .await
+        .map_err(|_| {
+            BackendError::Execution("Linux AT-SPI 响应超时，请先读取当前窗口状态".to_owned())
+        })?
+}
+
+fn send_pointer_event(
+    conn: &RustConnection,
+    root: Window,
+    event_type: u8,
+    detail: u8,
+    [x, y]: [i32; 2],
+) -> Result<(), BackendError> {
+    let x = i16::try_from(x).map_err(x11_error)?;
+    let y = i16::try_from(y).map_err(x11_error)?;
+    // Wait for the X server to process the request before the connection closes.
+    conn.xtest_fake_input(event_type, detail, 0, root, x, y, 0)
+        .map_err(x11_error)?
+        .check()
+        .map_err(x11_error)
+}
+
+const KEY_PRESS_EVENT: u8 = 2;
+const KEY_RELEASE_EVENT: u8 = 3;
+
+fn send_x11_key_event(
+    conn: &RustConnection,
+    root: Window,
+    event_type: u8,
+    keycode: u8,
+) -> Result<(), BackendError> {
+    conn.xtest_fake_input(event_type, keycode, 0, root, 0, 0, 0)
+        .map_err(x11_error)?
+        .check()
+        .map_err(x11_error)
+}
+
+fn parse_evdev_x11_key(part: &str) -> Option<(u8, bool)> {
+    // Standard X11 evdev keycodes (evdev + 8).
+    match part {
+        "return" | "enter" => Some((36, false)),
+        "tab" => Some((23, false)),
+        "space" => Some((65, false)),
+        "backspace" => Some((22, false)),
+        "delete" | "del" => Some((119, false)),
+        "escape" | "esc" => Some((9, false)),
+        "left" | "arrowleft" => Some((113, false)),
+        "right" | "arrowright" => Some((114, false)),
+        "up" | "arrowup" => Some((111, false)),
+        "down" | "arrowdown" => Some((116, false)),
+        "home" => Some((110, false)),
+        "end" => Some((115, false)),
+        "pageup" | "pgup" => Some((112, false)),
+        "pagedown" | "pgdn" => Some((117, false)),
+        "a" => Some((38, false)),
+        "b" => Some((56, false)),
+        "c" => Some((54, false)),
+        "d" => Some((40, false)),
+        "e" => Some((26, false)),
+        "f" => Some((41, false)),
+        "g" => Some((42, false)),
+        "h" => Some((43, false)),
+        "i" => Some((31, false)),
+        "j" => Some((44, false)),
+        "k" => Some((45, false)),
+        "l" => Some((46, false)),
+        "m" => Some((58, false)),
+        "n" => Some((57, false)),
+        "o" => Some((32, false)),
+        "p" => Some((33, false)),
+        "q" => Some((24, false)),
+        "r" => Some((27, false)),
+        "s" => Some((39, false)),
+        "t" => Some((28, false)),
+        "u" => Some((30, false)),
+        "v" => Some((55, false)),
+        "w" => Some((25, false)),
+        "x" => Some((53, false)),
+        "y" => Some((29, false)),
+        "z" => Some((52, false)),
+        "1" => Some((10, false)),
+        "2" => Some((11, false)),
+        "3" => Some((12, false)),
+        "4" => Some((13, false)),
+        "5" => Some((14, false)),
+        "6" => Some((15, false)),
+        "7" => Some((16, false)),
+        "8" => Some((17, false)),
+        "9" => Some((18, false)),
+        "0" => Some((19, false)),
+        "-" => Some((20, false)),
+        "=" => Some((21, false)),
+        "/" => Some((61, false)),
+        "." => Some((60, false)),
+        "," => Some((59, false)),
+        ";" => Some((47, false)),
+        "'" => Some((48, false)),
+        "[" => Some((34, false)),
+        "]" => Some((35, false)),
+        "\\" => Some((51, false)),
+        "`" => Some((49, false)),
+        _ => None,
+    }
+}
+
+fn parse_x11_combo(combo: &str) -> Result<(Vec<u8>, u8), BackendError> {
+    let parts: Vec<&str> = combo
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err(BackendError::Execution("empty X11 key combo".into()));
+    }
+    let mut mods = Vec::new();
+    for m in &parts[..parts.len() - 1] {
+        let code = match m.to_ascii_lowercase().as_str() {
+            "shift" | "lshift" | "rshift" => 50u8,
+            "ctrl" | "control" | "lctrl" | "rctrl" => 37u8,
+            "alt" | "option" | "opt" | "lalt" | "ralt" => 64u8,
+            "super" | "meta" | "win" | "cmd" | "command" => 133u8,
+            other => {
+                return Err(BackendError::Execution(format!(
+                    "unsupported Linux modifier `{other}`"
+                )));
+            }
+        };
+        mods.push(code);
+    }
+    let key_str = parts[parts.len() - 1].to_ascii_lowercase();
+    let (key, need_shift) = parse_evdev_x11_key(&key_str).ok_or_else(|| {
+        BackendError::Execution(format!("unsupported Linux X11 key `{key_str}` (install xdotool for extended keys)"))
+    })?;
+    if need_shift && !mods.contains(&50) {
+        mods.push(50);
+    }
+    Ok((mods, key))
+}
+
+fn send_x11_key_combo_fallback(
+    conn: &RustConnection,
+    root: Window,
+    combo: &str,
+    times: u32,
+) -> Result<(), BackendError> {
+    let (mods, key) = parse_x11_combo(combo)?;
+    for _ in 0..times {
+        for &m in &mods {
+            send_x11_key_event(conn, root, KEY_PRESS_EVENT, m)?;
+        }
+        send_x11_key_event(conn, root, KEY_PRESS_EVENT, key)?;
+        send_x11_key_event(conn, root, KEY_RELEASE_EVENT, key)?;
+        for &m in mods.iter().rev() {
+            send_x11_key_event(conn, root, KEY_RELEASE_EVENT, m)?;
+        }
+    }
+    Ok(())
+}
+
+fn send_x11_hold_key_fallback(
+    conn: &RustConnection,
+    root: Window,
+    combo: &str,
+    ms: u64,
+) -> Result<(), BackendError> {
+    let (mods, key) = parse_x11_combo(combo)?;
+    for &m in &mods {
+        send_x11_key_event(conn, root, KEY_PRESS_EVENT, m)?;
+    }
+    send_x11_key_event(conn, root, KEY_PRESS_EVENT, key)?;
+    std::thread::sleep(Duration::from_millis(ms));
+    let _ = send_x11_key_event(conn, root, KEY_RELEASE_EVENT, key);
+    for &m in mods.iter().rev() {
+        let _ = send_x11_key_event(conn, root, KEY_RELEASE_EVENT, m);
+    }
+    Ok(())
+}
+
+fn send_x11_text_fallback(
+    conn: &RustConnection,
+    root: Window,
+    text: &str,
+) -> Result<(), BackendError> {
+    for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
+        let (token, shifted) = match ch {
+            '\n' => ("return".to_owned(), false),
+            '\t' => ("tab".to_owned(), false),
+            ' ' => ("space".to_owned(), false),
+            c if c.is_ascii_uppercase() => (c.to_ascii_lowercase().to_string(), true),
+            '!' => ("1".to_owned(), true),
+            '@' => ("2".to_owned(), true),
+            '#' => ("3".to_owned(), true),
+            '$' => ("4".to_owned(), true),
+            '%' => ("5".to_owned(), true),
+            '^' => ("6".to_owned(), true),
+            '&' => ("7".to_owned(), true),
+            '*' => ("8".to_owned(), true),
+            '(' => ("9".to_owned(), true),
+            ')' => ("0".to_owned(), true),
+            '_' => ("-".to_owned(), true),
+            '+' => ("=".to_owned(), true),
+            ':' => (";".to_owned(), true),
+            '"' => ("'".to_owned(), true),
+            '<' => (",".to_owned(), true),
+            '>' => (".".to_owned(), true),
+            '?' => ("/".to_owned(), true),
+            '{' => ("[".to_owned(), true),
+            '}' => ("]".to_owned(), true),
+            '|' => ("\\".to_owned(), true),
+            '~' => ("`".to_owned(), true),
+            c => (c.to_string(), false),
+        };
+        let (code, _) = parse_evdev_x11_key(&token).ok_or_else(|| {
+            BackendError::Execution(
+                "X11 非 ASCII 文本输入需要安装 xdotool，或改用 AT-SPI ax_set_value".into(),
+            )
+        })?;
+        if shifted {
+            send_x11_key_event(conn, root, KEY_PRESS_EVENT, 50)?;
+        }
+        send_x11_key_event(conn, root, KEY_PRESS_EVENT, code)?;
+        send_x11_key_event(conn, root, KEY_RELEASE_EVENT, code)?;
+        if shifted {
+            send_x11_key_event(conn, root, KEY_RELEASE_EVENT, 50)?;
+        }
+    }
+    Ok(())
+}
+
+fn x11_error(err: impl std::fmt::Display) -> BackendError {
+    BackendError::Execution(err.to_string())
 }
 
 fn intern_atom(

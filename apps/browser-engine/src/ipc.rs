@@ -151,10 +151,127 @@ pub enum InputForwardEvent {
 }
 
 /// Commands sent from Desktop/Host to `pigcode-browser-engine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentControlOp {
+    Begin,
+    Finish,
+    Pause,
+    Ask,
+    Dismiss,
+    Return,
+    Close,
+    Diagnostics,
+}
+
+/// Admission is checked on Chromium's UI thread, in the same queue as user takeover.
+#[derive(Debug, Default)]
+pub struct AgentTabGuard {
+    owner: Option<String>,
+    ticket: Option<String>,
+}
+
+impl AgentTabGuard {
+    pub fn claim(&mut self, thread: &str) -> Result<(), &'static str> {
+        if self.owner.as_deref().is_some_and(|owner| owner != thread) {
+            return Err("标签页属于另一个聊天");
+        }
+        self.owner.get_or_insert_with(|| thread.to_owned());
+        Ok(())
+    }
+
+    pub fn owner(&self) -> Option<String> {
+        self.owner.clone()
+    }
+
+    pub fn user_changed_control(&mut self) {
+        self.ticket = None;
+    }
+
+    pub fn pending_question(&self, state: &TabControlState) -> Option<&str> {
+        if matches!(state, TabControlState::AwaitingHumanTakeover { .. }) {
+            self.ticket.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn permits(&self, ticket: &str, state: &TabControlState) -> bool {
+        self.ticket.as_deref() == Some(ticket)
+            && matches!(state, TabControlState::AgentControlled { .. })
+    }
+
+    pub fn transition(
+        &mut self,
+        state: &mut TabControlState,
+        op: AgentControlOp,
+        thread: &str,
+        run: &str,
+        ticket: &str,
+    ) -> Result<(), &'static str> {
+        if self.owner.as_deref().is_some_and(|owner| owner != thread) {
+            return Err("标签页属于另一个聊天");
+        }
+        let human = matches!(
+            state,
+            TabControlState::AwaitingHumanTakeover { .. } | TabControlState::HumanTakenOver { .. }
+        );
+        match op {
+            AgentControlOp::Begin if !human => {
+                *state = TabControlState::AgentControlled {
+                    thread_id: thread.to_owned(),
+                    run_id: run.to_owned(),
+                };
+                self.ticket = Some(ticket.to_owned());
+            }
+            AgentControlOp::Ask => {
+                *state = TabControlState::AwaitingHumanTakeover {
+                    thread_id: thread.to_owned(),
+                    reason: "等待用户明确交还标签页".into(),
+                };
+                self.ticket = Some(ticket.to_owned());
+            }
+            AgentControlOp::Dismiss if human && self.ticket.as_deref() == Some(ticket) => {
+                self.ticket = None;
+            }
+            AgentControlOp::Return if human && self.ticket.as_deref() == Some(ticket) => {
+                *state = TabControlState::AgentControlled {
+                    thread_id: thread.to_owned(),
+                    run_id: run.to_owned(),
+                };
+                self.ticket = None;
+            }
+            AgentControlOp::Pause if self.permits(ticket, state) => {
+                *state = TabControlState::AwaitingHumanTakeover {
+                    thread_id: thread.to_owned(),
+                    reason: "等待人工操作".into(),
+                };
+                self.ticket = None;
+            }
+            AgentControlOp::Finish if self.permits(ticket, state) => {
+                *state = TabControlState::Idle;
+                self.ticket = None;
+            }
+            AgentControlOp::Close | AgentControlOp::Diagnostics if self.permits(ticket, state) => {}
+            _ => return Err("标签页控制权已变化，人工接管后需要用户明确交还"),
+        }
+        self.owner.get_or_insert_with(|| thread.to_owned());
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum BrowserCommand {
+    ReplyToDialog {
+        tab_id: String,
+        dialog_id: u64,
+        accept: bool,
+        prompt_text: Option<String>,
+    },
     CreateTab {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_thread: Option<String>,
         tab_id: String,
         url: String,
         profile: BrowserProfileKind,
@@ -199,9 +316,28 @@ pub enum BrowserCommand {
     Reload {
         tab_id: String,
     },
+    /// Explicit gesture from the local workbench.
+    ReturnToAgent {
+        tab_id: String,
+    },
     SetControlState {
         tab_id: String,
         state: TabControlState,
+    },
+    AgentControl {
+        tab_id: String,
+        thread_id: String,
+        run_id: String,
+        ticket: String,
+        request_id: String,
+        op: AgentControlOp,
+    },
+    AgentCdpCall {
+        tab_id: String,
+        ticket: String,
+        call_id: i32,
+        method: String,
+        params: Value,
     },
     /// Zero-port CDP invocation routed inside the Sidecar (`SendDevToolsMessage`).
     CdpCall {
@@ -230,11 +366,35 @@ pub enum BrowserCommand {
     Shutdown,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserDialog {
+    pub id: u64,
+    pub kind: String,
+    pub url: String,
+    pub message: String,
+    pub default_prompt: String,
+}
+
 /// Events pushed from `pigcode-browser-engine` back to Desktop/Host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum BrowserEvent {
+    JavascriptDialog {
+        tab_id: String,
+        dialog: Option<BrowserDialog>,
+    },
+    WorkbenchReturned {
+        tab_id: String,
+        question_ticket: String,
+    },
+    AgentControlResult {
+        request_id: String,
+        error: Option<String>,
+    },
     EngineReady {
+        #[serde(default)]
+        run_scoped_control: bool,
         version: String,
         cef_runtime_linked: bool,
         zero_port_cdp: bool,
@@ -361,5 +521,95 @@ mod tests {
         let mut fake = Vec::new();
         fake.extend_from_slice(&(10_000_000u32).to_be_bytes());
         assert!(decode_ipc_frame::<BrowserEvent>(&fake, 1024).is_err());
+    }
+}
+
+#[cfg(test)]
+mod agent_control_tests {
+    use super::*;
+    #[test]
+    fn human_takeover_retires_in_flight_commands_and_stale_returns() {
+        let mut tab = AgentTabGuard::default();
+        let mut state = TabControlState::Idle;
+        tab.transition(
+            &mut state,
+            AgentControlOp::Begin,
+            "chat-a",
+            "run-a",
+            "first",
+        )
+        .unwrap();
+        assert!(tab.permits("first", &state));
+        state = TabControlState::HumanTakenOver {
+            thread_id: "chat-a".into(),
+        };
+        tab.user_changed_control();
+        assert!(tab.pending_question(&state).is_none());
+        assert!(
+            tab.transition(
+                &mut state,
+                AgentControlOp::Finish,
+                "chat-a",
+                "run-a",
+                "first"
+            )
+            .is_err()
+        );
+        assert!(
+            tab.transition(
+                &mut state,
+                AgentControlOp::Begin,
+                "chat-a",
+                "run-a",
+                "second"
+            )
+            .is_err()
+        );
+        tab.transition(
+            &mut state,
+            AgentControlOp::Ask,
+            "chat-a",
+            "run-a",
+            "question",
+        )
+        .unwrap();
+        tab.user_changed_control();
+        assert!(
+            tab.transition(
+                &mut state,
+                AgentControlOp::Return,
+                "chat-a",
+                "run-a",
+                "question"
+            )
+            .is_err()
+        );
+        tab.transition(
+            &mut state,
+            AgentControlOp::Ask,
+            "chat-a",
+            "run-a",
+            "new-question",
+        )
+        .unwrap();
+        tab.transition(
+            &mut state,
+            AgentControlOp::Return,
+            "chat-a",
+            "run-a",
+            "new-question",
+        )
+        .unwrap();
+        assert!(!tab.permits("first", &state));
+        assert!(
+            tab.transition(
+                &mut state,
+                AgentControlOp::Begin,
+                "chat-b",
+                "run-b",
+                "foreign"
+            )
+            .is_err()
+        );
     }
 }

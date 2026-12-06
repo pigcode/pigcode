@@ -23,6 +23,7 @@ cef-runtime = []
 [dependencies]
 base64 = { workspace = true }
 chrono = { workspace = true }
+futures-util = { workspace = true }
 clap = { workspace = true }
 png = "0.18"
 schemars = { workspace = true }
@@ -34,6 +35,10 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

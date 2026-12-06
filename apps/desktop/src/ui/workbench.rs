@@ -1538,9 +1538,8 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .hover(t.hover)
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(|s: &mut DesktopState| {
-                    s.workbench
-                        .browser_pane
-                        .open_new_webpage_tab("https://www.baidu.com");
+                    let home = s.workbench.browser_pane.effective_homepage();
+                    s.workbench.browser_pane.open_new_webpage_tab(&home);
                 })
                 .child(icon(&icons::PLUS, 12.5).color(t.text_secondary)),
         )
@@ -1793,8 +1792,15 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
 
     // Ownership banner (`Take over` / `Return control`) for Agent-driven tabs.
     let takeover_bar = match &bp.control_state {
-        TabControlState::Idle => None,
-        TabControlState::AgentControlled { .. } => Some(
+        TabControlState::Idle
+            if !bp
+                .open_tabs
+                .iter()
+                .any(|tab| tab.tab_id == bp.tab_id && tab.agent_owned) =>
+        {
+            None
+        }
+        TabControlState::Idle | TabControlState::AgentControlled { .. } => Some(
             row()
                 .key("wb-browser-takeover-bar")
                 .w_full()
@@ -1805,11 +1811,15 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .fill(t.field_bg)
                 .child(icon(&icons::BOT, 13.0).color(t.text_primary))
                 .child(
-                    text("Agent 正在控制内置浏览器（零端口 CDP · 零 DOM 注入）")
-                        .font(t.ty_caption)
-                        .color(t.text_primary)
-                        .grow(1.0)
-                        .truncate(),
+                    text(if matches!(bp.control_state, TabControlState::Idle) {
+                        "Agent 可操作此标签页"
+                    } else {
+                        "Agent 正在使用此标签页"
+                    })
+                    .font(t.ty_caption)
+                    .color(t.text_primary)
+                    .grow(1.0)
+                    .truncate(),
                 )
                 .child(
                     el().key("wb-browser-takeover-btn")
@@ -2021,8 +2031,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                         "已就绪 Chromium (CEF 156 OSR) 引擎；在上方地址栏输入网址（如 baidu.com 或 localhost:3000）按回车打开"
                             .to_owned()
                     } else {
-                        "未检测到已安装的 Pigcode Browser Engine.app；运行 ./apps/cef-sidecar/scripts/install-local.sh 安装 CEF 156 后即可浏览任意网站"
-                            .to_owned()
+                        "未找到配套 CEF 引擎，请安装 Pigcode 完整发布包".to_owned()
                     }
                 }
             }
@@ -2205,6 +2214,62 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
 
     if let Some(bar) = takeover_bar {
         root = root.child(bar).child(hairline(t.hairline).w_full());
+    }
+    if let Some(dialog) = bp.dialogs.get(&bp.tab_id) {
+        let id = dialog.id;
+        let origin = url::Url::parse(&dialog.url)
+            .ok()
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default();
+        let mut panel = col()
+            .key("wb-js-dialog")
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(5.0)
+            .fill(t.field_bg)
+            .child(
+                text(format!("网页对话框 · {origin}"))
+                    .font(t.ty_caption)
+                    .color(t.text_secondary),
+            )
+            .child(
+                text(dialog.message.clone())
+                    .font(t.ty_small)
+                    .color(t.text_primary)
+                    .wrap(),
+            );
+        if dialog.kind == "prompt" {
+            panel = panel.child(
+                TextInput::new(&bp.dialog_input)
+                    .plain()
+                    .label("网页提示框回复")
+                    .width(None)
+                    .on_edit(|s: &mut DesktopState| &mut s.workbench.browser_pane.dialog_input)
+                    .build(&t.kit),
+            );
+        }
+        let choice = |accept, label: &'static str| {
+            el().role("button")
+                .label(label)
+                .px(9.0)
+                .h(24.0)
+                .radius(4.0)
+                .center()
+                .cursor(t.interactive_cursor())
+                .hover(t.hover)
+                .on_press(move |s: &mut DesktopState| {
+                    s.workbench.browser_pane.reply_to_dialog(id, accept)
+                })
+                .child(text(label).font(t.ty_small).color(t.text_primary))
+        };
+        let mut buttons = row().gap(6.0).child(choice(true, "确定"));
+        if dialog.kind != "alert" {
+            buttons = buttons.child(choice(false, "取消"));
+        }
+        root = root
+            .child(panel.child(buttons))
+            .child(hairline(t.hairline).w_full());
     }
     root = root.child(viewport);
 
@@ -2778,13 +2843,13 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
     }
 
     // Preview canvas or onboarding / guidance card
-    let body = if cu.frame_count > 0 {
+    let body = if let Some((width, height)) = cu.last_frame_size {
         let meta = format!(
-            "{} · {} · 已脱敏 {} 处敏感窗口{}",
+            "{} · {width}×{height}{}{}",
             cu.last_capture_label,
-            cu.last_frame_size
-                .map_or_else(|| "-".into(), |(w, h)| format!("{w}×{h}")),
-            cu.last_redacted_regions,
+            cu.last_redacted_regions
+                .map(|n| format!(" · 已脱敏 {n} 处敏感窗口"))
+                .unwrap_or_else(|| " · 按系统授权范围显示".to_owned()),
             cu.last_appshot_ax_nodes
                 .map(|n| format!(" · AX 节点 {n}"))
                 .unwrap_or_default()

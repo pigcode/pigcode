@@ -17,14 +17,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pigcode_computer_use::{
-    AxNode, DisplayInfo, ExecutionTier, KillSwitch, KillSwitchReason, PermissionState,
-    PermissionStatus, PlatformBackend, WindowInfo, imaging::redact_rectangles_rgba,
+    AxNode, BackendError, CaptureScope, DisplayInfo, ExecutionTier, KillSwitch, KillSwitchReason,
+    PermissionState, PermissionStatus, PlatformBackend, WindowInfo,
+    imaging::redact_rectangles_rgba,
 };
 use pigcode_computer_use_native::{
-    ExcludedWindowRegistry, HardwareKillSwitchGuard, OsPermissionKind, default_native_backend,
-    request_os_permission, start_hardware_kill_switch_monitor,
+    ExcludedWindowRegistry, OsPermissionKind, default_native_backend, request_os_permission,
 };
 use rune::Pixels;
+
+struct PreviewFrame {
+    size: (u32, u32),
+    target_label: String,
+    redacted_count: Option<usize>,
+}
 
 enum CuWorkerUpdate {
     Environment {
@@ -33,11 +39,8 @@ enum CuWorkerUpdate {
         windows: Vec<WindowInfo>,
     },
     PreviewCaptured {
-        width: u32,
-        height: u32,
-        target_label: String,
-        redacted_count: usize,
-        ax_nodes: Option<Vec<AxNode>>,
+        frame: Result<PreviewFrame, String>,
+        ax_nodes: Option<Result<Vec<AxNode>, BackendError>>,
     },
     Error(String),
 }
@@ -58,7 +61,7 @@ pub struct ComputerUsePaneState {
     pub frame_count: u64,
     pub last_frame_size: Option<(u32, u32)>,
     pub last_capture_label: String,
-    pub last_redacted_regions: usize,
+    pub last_redacted_regions: Option<usize>,
     pub last_appshot_ax_nodes: Option<usize>,
     pub last_appshot_nodes: Vec<AxNode>,
     pub inspector_drawer_open: bool,
@@ -71,7 +74,6 @@ pub struct ComputerUsePaneState {
     updates: Arc<Mutex<VecDeque<CuWorkerUpdate>>>,
     wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     set_exclude_cb: Option<Arc<dyn Fn(bool) + Send + Sync>>,
-    _kill_switch_guard: Option<HardwareKillSwitchGuard>,
 }
 
 impl Default for ComputerUsePaneState {
@@ -94,7 +96,7 @@ impl Default for ComputerUsePaneState {
             frame_count: 0,
             last_frame_size: None,
             last_capture_label: "尚未抓取桌面画面".to_owned(),
-            last_redacted_regions: 0,
+            last_redacted_regions: None,
             last_appshot_ax_nodes: None,
             last_appshot_nodes: Vec::new(),
             inspector_drawer_open: false,
@@ -107,7 +109,6 @@ impl Default for ComputerUsePaneState {
             updates: Arc::new(Mutex::new(VecDeque::new())),
             wake_cb: None,
             set_exclude_cb: None,
-            _kill_switch_guard: None,
         }
     }
 }
@@ -129,14 +130,16 @@ impl ComputerUsePaneState {
         self.wake_cb = Some(wake_cb);
         if let Some(wn) = window_number {
             self.own_window_number = Some(wn);
-            self.excluded_windows.add(u64::from(wn));
+            if self.exclude_self_from_capture {
+                self.excluded_windows.add(u64::from(wn));
+            }
         }
+        // On macOS, `SCContentFilter(display:excludingWindows:)` already excludes Pigcode's window
+        // from Pigcode's own Computer Use captures without setting `NSWindowSharingNone` (which
+        // would black out user screenshots and screen-sharing).
+        #[cfg(not(target_os = "macos"))]
         set_exclude_cb(self.exclude_self_from_capture);
         self.set_exclude_cb = Some(set_exclude_cb);
-        if !cfg!(test) && self._kill_switch_guard.is_none() {
-            self._kill_switch_guard =
-                start_hardware_kill_switch_monitor(self.kill_switch.clone(), None);
-        }
     }
 
     /// Triggers native OS permission prompt / opens System Settings privacy pane for `kind`.
@@ -202,10 +205,11 @@ impl ComputerUsePaneState {
                                     push_update(
                                         &updates,
                                         CuWorkerUpdate::PreviewCaptured {
-                                            width: frame.width,
-                                            height: frame.height,
-                                            target_label: frame.display.name,
-                                            redacted_count,
+                                            frame: Ok(PreviewFrame {
+                                                size: (frame.width, frame.height),
+                                                target_label: frame.display.name,
+                                                redacted_count: Some(redacted_count),
+                                            }),
                                             ax_nodes: None,
                                         },
                                         wake.as_ref(),
@@ -240,9 +244,12 @@ impl ComputerUsePaneState {
 
     pub fn toggle_exclude_self_from_capture(&mut self) {
         self.exclude_self_from_capture = !self.exclude_self_from_capture;
+        #[cfg(not(target_os = "macos"))]
         if let Some(cb) = &self.set_exclude_cb {
             cb(self.exclude_self_from_capture);
         }
+        #[cfg(target_os = "macos")]
+        let _ = &self.set_exclude_cb;
         if let Some(wn) = self.own_window_number {
             if self.exclude_self_from_capture {
                 self.excluded_windows.add(u64::from(wn));
@@ -320,6 +327,9 @@ impl ComputerUsePaneState {
     /// Captures a single privacy-redacted frame (and optional AX tree when `include_ax` is true
     /// for Appshots) and publishes straight to `rune::Pixels::update_rects`.
     pub fn capture_preview(&mut self, include_ax: bool) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         self.last_error = None;
         let backend = Arc::clone(&self.backend);
@@ -339,46 +349,75 @@ impl ComputerUsePaneState {
                         return;
                     };
                     rt.block_on(async move {
-                        let mut frame = match backend.capture_rgba(window_id.as_deref()).await {
-                            Ok(f) => f,
-                            Err(err) => {
-                                push_update(
-                                    &updates,
-                                    CuWorkerUpdate::Error(err.to_string()),
-                                    wake.as_ref(),
-                                );
-                                return;
+                        let window_id = if include_ax && window_id.is_none() {
+                            let focused = backend.list_windows().await.and_then(|windows| {
+                                windows
+                                    .into_iter()
+                                    .find(|window| {
+                                        window.is_focused && !window.is_sensitive_excluded
+                                    })
+                                    .map(|window| window.window_id)
+                                    .ok_or_else(|| {
+                                        BackendError::NotFound(
+                                            "没有可采集的前台窗口，请先选择窗口".to_owned(),
+                                        )
+                                    })
+                            });
+                            match focused {
+                                Ok(id) => Some(id),
+                                Err(err) => {
+                                    push_update(
+                                        &updates,
+                                        CuWorkerUpdate::Error(err.to_string()),
+                                        wake.as_ref(),
+                                    );
+                                    return;
+                                }
                             }
+                        } else {
+                            window_id
                         };
-                        let redacted_count = frame.sensitive_rects.len();
-                        if !frame.sensitive_rects.is_empty() {
-                            drop(redact_rectangles_rgba(
-                                &mut frame.rgba,
-                                frame.width,
-                                frame.height,
-                                &frame.sensitive_rects,
-                            ));
-                        }
-                        pixels.update_rects(
-                            frame.width,
-                            frame.height,
-                            &frame.rgba,
-                            &[[0, 0, frame.width, frame.height]],
-                        );
+                        let frame = backend
+                            .capture_screenshot(window_id.as_deref())
+                            .await
+                            .map(|mut frame| {
+                                let redacted_count = (frame.scope != CaptureScope::PortalSelection)
+                                    .then_some(frame.sensitive_rects.len());
+                                if !frame.sensitive_rects.is_empty() {
+                                    drop(redact_rectangles_rgba(
+                                        &mut frame.rgba,
+                                        frame.width,
+                                        frame.height,
+                                        &frame.sensitive_rects,
+                                    ));
+                                }
+                                pixels.update_rects(
+                                    frame.width,
+                                    frame.height,
+                                    &frame.rgba,
+                                    &[[0, 0, frame.width, frame.height]],
+                                );
+                                PreviewFrame {
+                                    size: (frame.width, frame.height),
+                                    target_label: frame.display.name,
+                                    redacted_count,
+                                }
+                            })
+                            .map_err(|err| err.to_string());
                         let ax_nodes = if include_ax {
-                            backend.ax_snapshot(window_id.as_deref(), 8).await.ok()
+                            Some(backend.ax_snapshot(window_id.as_deref(), 8).await)
                         } else {
                             None
                         };
+                        if ax_nodes.is_none()
+                            && let Err(err) = frame
+                        {
+                            push_update(&updates, CuWorkerUpdate::Error(err), wake.as_ref());
+                            return;
+                        }
                         push_update(
                             &updates,
-                            CuWorkerUpdate::PreviewCaptured {
-                                width: frame.width,
-                                height: frame.height,
-                                target_label: frame.display.name,
-                                redacted_count,
-                                ax_nodes,
-                            },
+                            CuWorkerUpdate::PreviewCaptured { frame, ax_nodes },
                             wake.as_ref(),
                         );
                     });
@@ -411,23 +450,34 @@ impl ComputerUsePaneState {
                     self.windows = windows;
                     self.last_error = None;
                 }
-                CuWorkerUpdate::PreviewCaptured {
-                    width,
-                    height,
-                    target_label,
-                    redacted_count,
-                    ax_nodes,
-                } => {
-                    self.frame_count = self.frame_count.saturating_add(1);
-                    self.last_frame_size = Some((width, height));
-                    self.last_capture_label = target_label;
-                    self.last_redacted_regions = redacted_count;
-                    if let Some(nodes) = ax_nodes {
-                        self.last_appshot_ax_nodes = Some(nodes.len());
-                        self.last_appshot_nodes = nodes;
-                        self.inspector_drawer_open = true;
-                    }
+                CuWorkerUpdate::PreviewCaptured { frame, ax_nodes } => {
                     self.last_error = None;
+                    match frame {
+                        Ok(frame) => {
+                            self.frame_count = self.frame_count.saturating_add(1);
+                            self.last_frame_size = Some(frame.size);
+                            self.last_capture_label = frame.target_label;
+                            self.last_redacted_regions = frame.redacted_count;
+                        }
+                        Err(err) => {
+                            self.last_frame_size = None;
+                            self.last_error = Some(err);
+                        }
+                    }
+                    if let Some(result) = ax_nodes {
+                        self.last_appshot_ax_nodes = None;
+                        self.last_appshot_nodes.clear();
+                        match result {
+                            Ok(nodes) => {
+                                self.last_appshot_ax_nodes = Some(nodes.len());
+                                self.last_appshot_nodes = nodes;
+                                self.inspector_drawer_open = true;
+                            }
+                            Err(err) => {
+                                self.last_error.get_or_insert_with(|| err.to_string());
+                            }
+                        }
+                    }
                 }
                 CuWorkerUpdate::Error(msg) => {
                     self.live_stream_enabled = false;

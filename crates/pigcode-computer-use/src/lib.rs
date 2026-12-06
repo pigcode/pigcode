@@ -20,10 +20,14 @@ pub mod batch_runtime;
 pub mod geometry;
 pub mod imaging;
 pub mod policy;
+mod screenshot_reference;
 pub mod session_guard;
 pub mod types;
 
-pub use backend::{BackendError, PlatformBackend, StubPlatformBackend};
+pub use backend::{
+    ActionDelivery, ActionExecution, ActionReceipt, ActionRetry, ActionVerification, BackendError,
+    CaptureFreshness, CaptureScope, PlatformBackend, StubPlatformBackend,
+};
 pub use batch_runtime::{
     ApprovalGate, ApprovalOutcome, ApprovalPrompt, BatchExecutionReport, BatchRequest,
     BatchRuntime, BatchStepOutcome, NOT_EXECUTED_AFTER_FAILURE_MSG,
