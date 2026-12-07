@@ -1,9 +1,31 @@
 """Stage the native CEF distribution and the matching Pigcode helper binaries."""
 import argparse
+import json
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+
+def extract_cef_dir(jsonl_path: Path) -> str:
+    found = ""
+    with jsonl_path.open("r", encoding="utf-8-sig") as stream:
+        for line in stream:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("reason") != "build-script-executed":
+                continue
+            for pair in msg.get("env", []):
+                if isinstance(pair, list) and len(pair) == 2 and pair[0] == "PIGCODE_CEF_DIR" and pair[1]:
+                    found = str(pair[1])
+    if not found:
+        raise RuntimeError(f"PIGCODE_CEF_DIR not found in Cargo JSON log: {jsonl_path}")
+    return found
 
 def stage(platform, sdk, binaries, destination):
     destination.mkdir(parents=True, exist_ok=True)
@@ -39,6 +61,9 @@ def stage(platform, sdk, binaries, destination):
             subprocess.run(["strip", "--strip-unneeded", target], check=True)
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--extract-cef-dir":
+        print(extract_cef_dir(Path(sys.argv[2])))
+        sys.exit(0)
     parser = argparse.ArgumentParser()
     parser.add_argument("platform", choices=["linux", "windows"])
     for argument in ("sdk", "binaries", "destination"):
