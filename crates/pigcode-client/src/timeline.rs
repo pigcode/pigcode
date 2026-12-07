@@ -1334,6 +1334,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     builder.explicitly_ended = true;
                     builder.pending_approvals.clear();
                     builder.pending_questions.clear();
@@ -1350,6 +1351,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     builder.explicitly_ended = true;
                     builder.pending_approvals.clear();
                     builder.pending_questions.clear();

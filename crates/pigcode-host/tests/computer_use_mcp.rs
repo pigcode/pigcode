@@ -410,6 +410,9 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
         initiator_kind: "fixture".into(),
         root_run_id: None,
         handoff_depth: 0,
+        permission_mode: None,
+        plan_mode: false,
+        workspace_path: Some(dir.path().to_path_buf()),
         cancel,
     };
     let lease = bridge
@@ -968,6 +971,8 @@ async fn host_mounts_toggleable_computer_use_and_browser_use_mcp_subroutes_end_t
             run_id: run.id.0.clone(),
             tab_id: "tab_1".to_owned(),
             action_kind: "browser_eval".to_owned(),
+            origin: Some("https://example.com".to_owned()),
+            can_persist: true,
             reason: "在页面内执行自定义 JS 表达式需要确认".to_owned(),
         },
     )

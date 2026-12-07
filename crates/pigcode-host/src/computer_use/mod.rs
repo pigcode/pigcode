@@ -11,7 +11,7 @@
 //! - Outbound MCP responses enforce the `4 MiB` cap (`MAX_MCP_RESPONSE_BODY_BYTES`), and captured
 //!   screenshots can be persisted to thread-scoped `AttachmentId`s via `StorageHandle`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -32,17 +32,17 @@ use pigcode_browser_engine::{
 };
 use pigcode_computer_use::{
     ApprovalGate, ApprovalOutcome, ApprovalPrompt, AuditLogger, BatchRequest, BatchRuntime,
-    ComputerAction, DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_LONG_EDGE,
-    DEFAULT_MAX_TOOL_RESPONSE_BYTES, DesktopLeaseManager, KillSwitch, PasteFormat, PlatformBackend,
-    PolicyDecision, PolicyEngine, ReturnStateMode, RiskLevel, TextSelectionType,
+    ComputerAction, DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_LONG_EDGE, DesktopLeaseManager,
+    KillSwitch, PasteFormat, PlatformBackend, PolicyDecision, PolicyEngine, ReturnStateMode,
+    RiskLevel, TextSelectionType,
 };
 use pigcode_computer_use_native::{
     ExcludedWindowRegistry, HardwareKillSwitchGuard, default_native_backend,
     read_system_clipboard, start_hardware_kill_switch_monitor, write_system_clipboard,
 };
 use pigcode_protocol::{
-    ApprovalDecision, ApprovalPayload, McpToolSummary, QuestionAnswer, QuestionItem,
-    QuestionOption, RunId, ThreadId,
+    ApprovalDecision, ApprovalPayload, McpToolSummary, PermissionMode, QuestionAnswer,
+    QuestionItem, QuestionOption, RunId, ThreadId,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -78,22 +78,31 @@ pub const BUILTIN_BROWSER_USE_SERVER_NAME: &str = "pigcode-browser-use";
 /// Sub-route prefix mounted under `/mcp/<uuid>/browser-use`.
 pub const BROWSER_USE_SUBROUTE_PREFIX: &str = "browser-use";
 
+/// Maximum cumulative raw image bytes inside a single `computer_run` batch so Base64 expansion
+/// (~1.33x) plus JSON step metadata always stays safely under the 4 MiB MCP response cap.
+const MAX_BATCH_RAW_IMAGE_BYTES: usize = 2_500_000;
+
 /// Bridges `pigcode-computer-use` & `pigcode-browser-engine` approval requests onto
 /// `ApprovalBridge::request_host_tool_approval` (Desktop + Mobile + APNs), respecting each
-/// thread's configured [`pigcode_protocol::PermissionMode`] (aligned with ZCode):
+/// run's effective [`PermissionMode`] and `plan_mode`:
 /// - Hard-denied security rules (terminals, keychains, password managers, Pigcode self, `file://`,
 ///   SSRF, explicit deny policies) are rejected by policy engines BEFORE reaching this gate.
-/// - `PermissionMode::FullAccess`: auto-approves interactive browser/computer actions (including
-///   `browser_eval`, uploads, domain approvals, and non-denied desktop apps) while keeping explicit
-///   `request_human_takeover` (login/2FA/CAPTCHA) interactive.
-/// - `ApprovalRequired` / `AutoAcceptEdits` / `Auto`: raises interactive approval cards with
-///   session-grant memory so approving once for the session never nags repeatedly.
+/// - `plan_mode == true` or non-`FullAccess` runs ALWAYS require explicit approval.
+/// - Even under `PermissionMode::FullAccess`, L3 redlines (OS clipboard, password/payment fields,
+///   IDE AX mutations, high-risk hotkeys, browser file/image uploads, Chrome attachment, and
+///   sensitive domains) ALWAYS prompt the user; normal L2 desktop actions and `browser_eval` stay
+///   auto-approved (ZCode alignment).
+type BrowserSessionGrantKey = (String, String, Option<String>);
+type BrowserSessionGrants = Arc<std::sync::Mutex<HashSet<BrowserSessionGrantKey>>>;
+
 #[derive(Clone)]
 pub struct HostApprovalGate {
     approvals: ApprovalBridge,
     cancel: CancelSignal,
     storage: Option<StorageHandle>,
-    browser_session_grants: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
+    permission_mode: Option<PermissionMode>,
+    plan_mode: bool,
+    browser_session_grants: BrowserSessionGrants,
 }
 
 impl HostApprovalGate {
@@ -103,14 +112,14 @@ impl HostApprovalGate {
             approvals,
             cancel,
             storage: None,
-            browser_session_grants: Arc::new(std::sync::Mutex::new(
-                std::collections::HashSet::new(),
-            )),
+            permission_mode: None,
+            plan_mode: false,
+            browser_session_grants: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
     }
 
-    /// Attaches `storage` so the gate honors each thread's live `PermissionMode` (`FullAccess`
-    /// auto-approves non-hard-blocked actions just like ZCode's full-access / yolo mode).
+    /// Attaches `storage` so the gate can resolve each thread's live `PermissionMode` / `plan_mode`
+    /// when per-run policy overrides were not explicitly passed.
     #[must_use]
     pub fn with_storage(mut self, storage: StorageHandle) -> Self {
         self.storage = Some(storage);
@@ -121,21 +130,41 @@ impl HostApprovalGate {
     /// cancellation token.
     #[must_use]
     pub fn with_cancel(&self, cancel: CancelSignal) -> Self {
+        self.with_run_policy(cancel, self.permission_mode, self.plan_mode)
+    }
+
+    /// Derives a run-scoped gate carrying the scheduler's authoritative `permission_mode` and
+    /// `plan_mode` snapshot (honoring per-run downgrades and Plan Mode).
+    #[must_use]
+    pub fn with_run_policy(
+        &self,
+        cancel: CancelSignal,
+        permission_mode: Option<PermissionMode>,
+        plan_mode: bool,
+    ) -> Self {
         Self {
             approvals: self.approvals.clone(),
             cancel,
             storage: self.storage.clone(),
+            permission_mode,
+            plan_mode,
             browser_session_grants: Arc::clone(&self.browser_session_grants),
         }
     }
 
     async fn is_full_access(&self, thread_id: &ThreadId) -> bool {
+        if self.plan_mode {
+            return false;
+        }
+        if let Some(mode) = self.permission_mode {
+            return mode == PermissionMode::FullAccess;
+        }
         let Some(storage) = self.storage.as_ref() else {
             return false;
         };
         match storage.get_thread(thread_id.clone()).await {
             Ok(Some(thread)) => {
-                thread.permission_mode == pigcode_protocol::PermissionMode::FullAccess
+                !thread.plan_mode && thread.permission_mode == PermissionMode::FullAccess
             }
             _ => false,
         }
@@ -207,7 +236,9 @@ impl ApprovalGate for HostApprovalGate {
         Box::pin(async move {
             let tid = ThreadId(prompt.thread_id);
             let rid = RunId(prompt.run_id);
-            if self.is_full_access(&tid).await {
+            // Hard L3 redlines (OS clipboard, password/payment fields, IDE AX edits, high-risk
+            // hotkeys) ALWAYS require explicit human confirmation even in FullAccess mode.
+            if prompt.risk_level != RiskLevel::L3HighRisk && self.is_full_access(&tid).await {
                 // Return AllowOnce (not AllowForSession) so downgrading the thread from FullAccess
                 // to ApprovalRequired mid-session immediately restores interactive prompts.
                 return Ok(ApprovalOutcome::AllowOnce);
@@ -251,15 +282,30 @@ impl BrowserApprovalGate for HostApprovalGate {
         Box::pin(async move {
             let tid = ThreadId(prompt.thread_id.clone());
             let rid = RunId(prompt.run_id);
-            if self.is_full_access(&tid).await {
+            // Uploads, Chrome attachment, sensitive banking/auth domains, and upfront domain plan
+            // approvals ALWAYS require explicit user confirmation even under FullAccess.
+            let is_hard_high_risk = matches!(
+                prompt.action_kind.as_str(),
+                "upload_file"
+                    | "upload_image"
+                    | "browser_attach_chrome"
+                    | "navigate_sensitive"
+                    | "browser_update_plan"
+            );
+            if !is_hard_high_risk && self.is_full_access(&tid).await {
                 return Ok(BrowserApprovalOutcome::Allow);
             }
-            let grant_key = (prompt.thread_id.clone(), prompt.action_kind.clone());
-            if self
-                .browser_session_grants
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .contains(&grant_key)
+            let grant_key = (
+                prompt.thread_id.clone(),
+                prompt.action_kind.clone(),
+                prompt.origin.clone(),
+            );
+            if prompt.can_persist
+                && self
+                    .browser_session_grants
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(&grant_key)
             {
                 return Ok(BrowserApprovalOutcome::Allow);
             }
@@ -270,9 +316,10 @@ impl BrowserApprovalGate for HostApprovalGate {
                 input: Some(json!({
                     "tabId": prompt.tab_id,
                     "action": prompt.action_kind,
+                    "origin": prompt.origin,
                 })),
                 risk_level: Some("high".to_owned()),
-                allows_session_grant: true,
+                allows_session_grant: prompt.can_persist,
             };
             let resolution = self
                 .approvals
@@ -281,10 +328,12 @@ impl BrowserApprovalGate for HostApprovalGate {
                 .map_err(|e| e.to_string())?;
             match resolution.decision {
                 ApprovalDecision::AllowForSession => {
-                    self.browser_session_grants
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(grant_key);
+                    if prompt.can_persist {
+                        self.browser_session_grants
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(grant_key);
+                    }
                     Ok(BrowserApprovalOutcome::Allow)
                 }
                 ApprovalDecision::AllowOnce => Ok(BrowserApprovalOutcome::Allow),
@@ -502,9 +551,15 @@ impl BrowserSidecarManager {
                 Ok(client)
             }
             Err(error) => {
-                drop(process.kill());
-                drop(process.wait());
-                *child = None;
+                if let Some(mut failed_child) = child.take() {
+                    drop(
+                        tokio::task::spawn_blocking(move || {
+                            drop(failed_child.kill());
+                            drop(failed_child.wait());
+                        })
+                        .await,
+                    );
+                }
                 Err(error)
             }
         }
@@ -517,13 +572,17 @@ impl BrowserSidecarManager {
         thread: &str,
     ) -> Result<(SidecarClient, Arc<CefTab>), String> {
         let client = self.ensure_client().await?;
-        let mut runners = self.runners.lock().await;
-        if let Some(existing) = runners.get(tab_id) {
-            if existing.thread != thread {
-                return Err("标签页属于另一个聊天".into());
+        {
+            let runners = self.runners.lock().await;
+            if let Some(existing) = runners.get(tab_id) {
+                if existing.thread != thread {
+                    return Err("标签页属于另一个聊天".into());
+                }
+                return Ok((client, Arc::clone(existing)));
             }
-            return Ok((client, Arc::clone(existing)));
         }
+        // Release `runners` mutex before awaiting sidecar tab creation (up to 10s) so other
+        // threads' browser operations are never blocked.
         let mut events = client.subscribe_events();
         client
             .send_command(BrowserCommand::CreateTab {
@@ -564,6 +623,13 @@ impl BrowserSidecarManager {
         .await
         .map_err(|_| format!("browser sidecar did not confirm creation of tab {tab_id}"))??;
 
+        let mut runners = self.runners.lock().await;
+        if let Some(existing) = runners.get(tab_id) {
+            if existing.thread != thread {
+                return Err("标签页属于另一个聊天".into());
+            }
+            return Ok((client, Arc::clone(existing)));
+        }
         let ticket = Arc::new(std::sync::Mutex::new(None));
         let cdp = client.agent_cdp_session(tab_id, Arc::clone(&ticket));
         let policy = self.site_policy.lock().await.clone();
@@ -638,8 +704,13 @@ impl BrowserSidecarManager {
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
             if matches!(child.try_wait(), Ok(None)) {
-                drop(child.kill());
-                drop(child.wait());
+                drop(
+                    tokio::task::spawn_blocking(move || {
+                        drop(child.kill());
+                        drop(child.wait());
+                    })
+                    .await,
+                );
             }
         }
     }
@@ -719,7 +790,7 @@ impl ComputerUseSubsystem {
         let approval_gate = Arc::new(
             HostApprovalGate::new(approvals, cancel_signal).with_storage(storage.clone()),
         );
-        let site_policy = Arc::new(Mutex::new(SitePolicy::default()));
+        let site_policy = Arc::new(Mutex::new(SitePolicy::load_from_profile(profile_dir)));
         let browser_sidecar = Arc::new(BrowserSidecarManager::new(
             profile_dir,
             Arc::clone(&site_policy),
@@ -754,12 +825,13 @@ impl ComputerUseSubsystem {
             profile_dir: profile_dir.to_path_buf(),
             site_policy,
             approval_gate,
+            kill_switch: kill_switch.clone(),
+            storage,
             sidecar: Arc::clone(&browser_sidecar),
             local_chrome: Arc::clone(&local_chrome),
             recordings: Arc::new(Mutex::new(HashMap::new())),
             virtual_clipboards: Arc::new(Mutex::new(HashMap::new())),
-            screenshot_cache: Arc::new(Mutex::new(HashMap::new())),
-            approved_domains_by_run: Arc::new(Mutex::new(HashMap::new())),
+            screenshot_cache: Arc::new(Mutex::new(ScreenshotCache::default())),
         });
         let bu_endpoint = mcp_bridge.mount_subroute(BROWSER_USE_SUBROUTE_PREFIX, bu_handler)?;
 
@@ -883,6 +955,7 @@ impl ComputerUseSubsystem {
                 run_id: "release-check".into(),
                 tab_id: id.into(),
                 actions,
+                workspace_root: None,
             };
             let report = turn
                 .tab
@@ -1047,6 +1120,38 @@ impl McpSubrouteHandler for ComputerUseMcpSubroute {
 }
 
 impl ComputerUseMcpSubroute {
+    async fn verify_window_read_allowed(
+        &self,
+        thread_id: &str,
+        window_id: Option<&str>,
+    ) -> Result<(), String> {
+        let windows = self.backend.list_windows().await.unwrap_or_default();
+        let target = if let Some(wid) = window_id {
+            windows.into_iter().find(|w| w.window_id == wid)
+        } else {
+            windows.into_iter().find(|w| w.is_focused)
+        };
+        if let Some(win) = target {
+            if win.is_sensitive_excluded {
+                return Err(format!(
+                    "目标窗口「{}」属于隐私排除窗口，已拒绝读取",
+                    win.app_name
+                ));
+            }
+            match self
+                .runtime
+                .evaluate_app_for_thread(thread_id, &win.identity)
+                .await
+            {
+                PolicyDecision::HardBlocked { reason } | PolicyDecision::Denied { reason } => {
+                    return Err(reason);
+                }
+                PolicyDecision::Allow | PolicyDecision::PromptUser { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
     async fn dispatch_tool(
         &self,
         tool_name: &str,
@@ -1055,7 +1160,8 @@ impl ComputerUseMcpSubroute {
     ) -> Result<McpToolOutput, String> {
         validate_run_arguments(&args, ctx)?;
         let gate = HostApprovalGate::new(self.approvals.clone(), ctx.cancel.clone())
-            .with_storage(self.storage.clone());
+            .with_storage(self.storage.clone())
+            .with_run_policy(ctx.cancel.clone(), ctx.permission_mode, ctx.plan_mode);
         // Auto-clear single-turn `Escape` (`HardwareInputTakeover`) when a new Run starts, while
         // keeping global `Ctrl+Shift+Esc` (`UserHotkey`) latched until explicitly reset.
         {
@@ -1069,11 +1175,17 @@ impl ComputerUseMcpSubroute {
         self.runtime
             .reload_policy_from_disk(&self.profile_dir)
             .await;
-        let fresh_hotkey = PolicyEngine::load_from_disk(&self.profile_dir)
-            .config()
-            .kill_switch_hotkey
-            .clone();
-        self.kill_switch.set_hotkey(fresh_hotkey);
+        let loaded_policy = PolicyEngine::load_from_disk(&self.profile_dir);
+        self.kill_switch
+            .set_hotkey(loaded_policy.config().kill_switch_hotkey.clone());
+        if tool_name != "computer_permissions" {
+            if self.kill_switch.is_tripped() {
+                return Err("全局急停已激活，已阻止所有桌面自动化操作".to_owned());
+            }
+            if !loaded_policy.requirements().allow_computer_use {
+                return Err("当前策略已禁用 Computer Use（allowComputerUse=false）".to_owned());
+            }
+        }
         match tool_name {
             "computer_list_granted_apps" => {
                 let grants = self.runtime.list_thread_grants(&ctx.thread_id.0).await;
@@ -1381,6 +1493,8 @@ impl ComputerUseMcpSubroute {
                     .and_then(Value::as_u64)
                     .map_or(10u8, |d| d.clamp(1, 16) as u8);
                 if tool_name == "computer_ax_find" {
+                    self.verify_window_read_allowed(&ctx.thread_id.0, window_id)
+                        .await?;
                     let filter = AxFilter::parse(args.get("filter"))?;
                     let mut nodes = self
                         .backend
@@ -1430,6 +1544,8 @@ impl ComputerUseMcpSubroute {
             }
             "computer_ax_elements" => {
                 let window_id = args.get("windowId").and_then(Value::as_str);
+                self.verify_window_read_allowed(&ctx.thread_id.0, window_id)
+                    .await?;
                 let max_depth = args
                     .get("maxDepth")
                     .and_then(Value::as_u64)
@@ -1763,7 +1879,7 @@ impl ComputerUseMcpSubroute {
                                 .map_or(DEFAULT_MAX_LONG_EDGE, |n| {
                                     n.clamp(64, u64::from(DEFAULT_MAX_LONG_EDGE)) as u32
                                 }),
-                            max_total_image_bytes: DEFAULT_MAX_TOOL_RESPONSE_BYTES,
+                            max_total_image_bytes: MAX_BATCH_RAW_IMAGE_BYTES,
                             return_state: parse_return_state(args.get("returnState")),
                         },
                         &gate,
@@ -1880,9 +1996,40 @@ fn persist_live_cu_preview_png(profile_dir: &Path, thread_id: &str, png_bytes: &
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    let tmp = dest.with_extension("png.tmp");
-    if std::fs::write(&tmp, png_bytes).is_ok() {
-        drop(std::fs::rename(&tmp, &dest));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        drop(std::fs::set_permissions(
+            parent,
+            std::fs::Permissions::from_mode(0o700),
+        ));
+    }
+    let stem = dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("preview");
+    let tmp = parent.join(format!(
+        ".{stem}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_ok = opts.open(&tmp).and_then(|mut file| {
+        use std::io::Write as _;
+        file.write_all(png_bytes)
+    });
+    if write_ok.is_ok() {
+        if std::fs::rename(&tmp, &dest).is_err() {
+            drop(std::fs::remove_file(&tmp));
+        }
+    } else {
+        drop(std::fs::remove_file(&tmp));
     }
 }
 
@@ -1943,19 +2090,86 @@ impl AxFilter {
     }
 }
 
+#[derive(Default)]
+struct ScreenshotCache {
+    order: VecDeque<(String, String)>,
+    entries: HashMap<(String, String), Vec<u8>>,
+}
+
+impl ScreenshotCache {
+    const MAX_ENTRIES: usize = 24;
+
+    fn insert(&mut self, thread_id: &str, shot_id: String, bytes: Vec<u8>) {
+        let key = (thread_id.to_owned(), shot_id);
+        if self.entries.insert(key.clone(), bytes).is_none() {
+            self.order.push_back(key);
+        }
+        while self.entries.len() > Self::MAX_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn get(&self, thread_id: &str, shot_id: &str) -> Option<Vec<u8>> {
+        self.entries
+            .get(&(thread_id.to_owned(), shot_id.to_owned()))
+            .cloned()
+    }
+}
+
 struct BrowserUseMcpSubroute {
     profile_dir: PathBuf,
     site_policy: Arc<Mutex<SitePolicy>>,
     approval_gate: Arc<HostApprovalGate>,
+    kill_switch: KillSwitch,
+    storage: StorageHandle,
     sidecar: Arc<BrowserSidecarManager>,
     local_chrome: Arc<LocalChromeTabs>,
     recordings: Arc<Mutex<HashMap<(String, String), ActiveRecording>>>,
     virtual_clipboards: Arc<Mutex<HashMap<String, String>>>,
-    screenshot_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
-    approved_domains_by_run: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    screenshot_cache: Arc<Mutex<ScreenshotCache>>,
 }
 
 impl BrowserUseMcpSubroute {
+    async fn resolve_workspace_root(&self, ctx: &ToolCallContext) -> Result<PathBuf, String> {
+        if let Some(path) = &ctx.workspace_path {
+            return Ok(path.clone());
+        }
+        let thread = self
+            .storage
+            .get_thread(ctx.thread_id.clone())
+            .await
+            .map_err(|e| format!("无法查询会话工作区：{e}"))?
+            .ok_or_else(|| "无法解析会话所属工作区根目录".to_owned())?;
+        if let Some(worktree_id) = &thread.worktree_id
+            && let Ok(Some(wt)) = self.storage.get_worktree(worktree_id.clone()).await
+        {
+            let dir = wt.cwd.unwrap_or(wt.path);
+            if !dir.trim().is_empty() {
+                return Ok(PathBuf::from(dir));
+            }
+        }
+        let project = self
+            .storage
+            .get_project(thread.project_id)
+            .await
+            .map_err(|e| format!("无法查询项目根目录：{e}"))?
+            .ok_or_else(|| "无法解析项目工作区根目录".to_owned())?;
+        let root_path = project
+            .root_path
+            .filter(|p| !p.trim().is_empty())
+            .ok_or_else(|| "无法解析项目工作区根目录".to_owned())?;
+        Ok(PathBuf::from(root_path))
+    }
+
+    async fn reload_site_policy(&self) -> SitePolicy {
+        let fresh = SitePolicy::load_from_profile(&self.profile_dir);
+        *self.site_policy.lock().await = fresh.clone();
+        fresh
+    }
     fn default_browser_profile(&self) -> BrowserProfileKind {
         let path = self.profile_dir.join("browser-settings.json");
         if let Ok(raw) = std::fs::read_to_string(path)
@@ -2040,7 +2254,15 @@ impl BrowserUseMcpSubroute {
         args: Value,
         ctx: &ToolCallContext,
     ) -> Result<McpToolOutput, String> {
-        let gate = Arc::new(self.approval_gate.with_cancel(ctx.cancel.clone()));
+        if self.kill_switch.is_tripped() {
+            return Err("全局急停已激活，已阻止所有浏览器自动化操作".to_owned());
+        }
+        let _ = self.reload_site_policy().await;
+        let gate = Arc::new(self.approval_gate.with_run_policy(
+            ctx.cancel.clone(),
+            ctx.permission_mode,
+            ctx.plan_mode,
+        ));
         let thread = ctx.thread_id.0.as_str();
         let run = ctx.run_id.0.as_str();
         validate_run_arguments(&args, ctx)?;
@@ -2194,6 +2416,7 @@ impl BrowserUseMcpSubroute {
                                 run_id: run.to_owned(),
                                 tab_id: tab_id.clone(),
                                 actions: vec![BrowserAction::Navigate { url: url.clone() }],
+                                workspace_root: None,
                             },
                             gate.as_ref(),
                         )
@@ -2226,8 +2449,7 @@ impl BrowserUseMcpSubroute {
                     .map(|d| d.clamp(1, 20) as u8);
                 self.execute_browser_batch(
                     id,
-                    thread,
-                    run,
+                    ctx,
                     vec![BrowserAction::Snapshot {
                         max_bytes,
                         interactive_only,
@@ -2453,8 +2675,7 @@ impl BrowserUseMcpSubroute {
                     self.screenshot_cache
                         .lock()
                         .await
-                        .get(shot_id)
-                        .cloned()
+                        .get(thread, shot_id)
                         .ok_or_else(|| format!("找不到缓存的截图 `{shot_id}`，请先执行 browser_screenshot"))?
                 } else if let Some(b64) = args.get("base64").and_then(Value::as_str) {
                     let clean = b64
@@ -2465,8 +2686,7 @@ impl BrowserUseMcpSubroute {
                         .decode(clean.as_bytes())
                         .map_err(|e| format!("base64 图片解码失败：{e}"))?
                 } else if let Some(path_str) = args.get("path").and_then(Value::as_str) {
-                    let root = std::env::current_dir()
-                        .map_err(|e| format!("无法解析工作区根目录：{e}"))?;
+                    let root = self.resolve_workspace_root(ctx).await?;
                     let valid = SitePolicy::validate_upload_path(&root, Path::new(path_str))
                         .map_err(|e| e.to_string())?;
                     std::fs::read(&valid).map_err(|e| format!("无法读取图片文件：{e}"))?
@@ -2529,7 +2749,6 @@ impl BrowserUseMcpSubroute {
                             self.local_chrome
                                 .find(id, thread, run)
                                 .await?
-                                .runner_ref()
                                 .capture_png_bytes()
                                 .await
                                 .ok()
@@ -2570,7 +2789,6 @@ impl BrowserUseMcpSubroute {
                             self.local_chrome
                                 .find(id, thread, run)
                                 .await?
-                                .runner_ref()
                                 .capture_png_bytes()
                                 .await?
                         } else {
@@ -2617,8 +2835,7 @@ impl BrowserUseMcpSubroute {
                             .get("outputPath")
                             .and_then(Value::as_str)
                             .ok_or_else(|| "stop 需要提供工作区内输出路径 `outputPath`（如 demo.gif 或 demo.webm）".to_owned())?;
-                        let root = std::env::current_dir()
-                            .map_err(|e| format!("无法解析工作区根目录：{e}"))?;
+                        let root = self.resolve_workspace_root(ctx).await?;
                         let mut session = self
                             .recordings
                             .lock()
@@ -2627,12 +2844,8 @@ impl BrowserUseMcpSubroute {
                             .ok_or_else(|| "当前标签页没有进行中的录屏".to_owned())?;
                         let (saved, actual_fmt, bytes) = if local_chrome::is_grant(id) {
                             let tab = self.local_chrome.find(id, thread, run).await?;
-                            if let Ok(png) = tab.runner_ref().capture_png_bytes().await {
-                                session.push_frame(png, 250, None, false);
-                            }
-                            encode_recording_to_file(
-                                tab.runner_ref(),
-                                &session,
+                            tab.encode_recording_to_file(
+                                &mut session,
                                 Path::new(output_path),
                                 &root,
                             )
@@ -2681,15 +2894,11 @@ impl BrowserUseMcpSubroute {
                             .ok_or_else(|| "scripted 需要提供 `steps` 动作数组".to_owned())?;
                         let steps: Vec<RecordingScriptStep> = serde_json::from_value(steps_val)
                             .map_err(|e| format!("无效的录屏脚本 steps：{e}"))?;
-                        let root = std::env::current_dir()
-                            .map_err(|e| format!("无法解析工作区根目录：{e}"))?;
+                        let root = self.resolve_workspace_root(ctx).await?;
                         let res = if local_chrome::is_grant(id) {
                             let tab = self.local_chrome.find(id, thread, run).await?;
-                            record_scripted_demo(
-                                tab.runner_ref(),
+                            tab.record_scripted_demo(
                                 id,
-                                thread,
-                                run,
                                 &steps,
                                 format,
                                 fps,
@@ -2697,6 +2906,7 @@ impl BrowserUseMcpSubroute {
                                 max_width,
                                 Path::new(output_path),
                                 &root,
+                                gate.as_ref(),
                             )
                             .await?
                         } else {
@@ -2722,6 +2932,7 @@ impl BrowserUseMcpSubroute {
                                 max_width,
                                 Path::new(output_path),
                                 &root,
+                                gate.as_ref(),
                             )
                             .await?
                         };
@@ -2866,6 +3077,8 @@ impl BrowserUseMcpSubroute {
                         run_id: run.to_owned(),
                         tab_id: id.to_owned(),
                         action_kind: "browser_update_plan".to_owned(),
+                        origin: None,
+                        can_persist: false,
                         reason: format!(
                             "{summary}\n拟访问域名：{}",
                             candidate_domains.join(", ")
@@ -2874,13 +3087,6 @@ impl BrowserUseMcpSubroute {
                 )
                 .await?;
                 let approved = decision == BrowserApprovalOutcome::Allow;
-                if approved {
-                    let mut map = self.approved_domains_by_run.lock().await;
-                    let entry = map.entry(run.to_owned()).or_default();
-                    for d in &candidate_domains {
-                        entry.insert(d.clone());
-                    }
-                }
                 Ok(McpToolOutput::ok(
                     serde_json::to_string_pretty(&json!({
                         "approved": approved,
@@ -2914,8 +3120,7 @@ impl BrowserUseMcpSubroute {
                     .map(str::to_owned);
                 self.execute_browser_batch(
                     id,
-                    thread,
-                    run,
+                    ctx,
                     vec![BrowserAction::Screenshot {
                         full_page,
                         clip,
@@ -3042,12 +3247,10 @@ impl BrowserUseMcpSubroute {
                     .get("saveTo")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "missing required `saveTo` workspace file path".to_owned())?;
-                let root = args
-                    .get("workspaceRoot")
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from)
-                    .or_else(|| std::env::current_dir().ok())
-                    .ok_or_else(|| "无法解析工作区根目录".to_owned())?;
+                if args.get("workspaceRoot").is_some() {
+                    return Err("工作区根目录由宿主决定，不允许调用方传入 `workspaceRoot`".to_owned());
+                }
+                let root = self.resolve_workspace_root(ctx).await?;
                 let result = if local_chrome::is_grant(id) {
                     self.local_chrome
                         .find(id, thread, run)
@@ -3333,8 +3536,7 @@ impl BrowserUseMcpSubroute {
                 };
                 self.execute_browser_batch(
                     id,
-                    thread,
-                    run,
+                    ctx,
                     actions,
                     stop_on_navigation,
                     gate.as_ref(),
@@ -3348,22 +3550,25 @@ impl BrowserUseMcpSubroute {
     async fn execute_browser_batch(
         &self,
         tab_id: &str,
-        thread_id: &str,
-        run_id: &str,
+        ctx: &ToolCallContext,
         actions: Vec<BrowserAction>,
         stop_on_navigation: bool,
         approval: &HostApprovalGate,
     ) -> Result<McpToolOutput, String> {
+        let thread_id = ctx.thread_id.0.as_str();
+        let run_id = ctx.run_id.0.as_str();
+        let workspace_root = self.resolve_workspace_root(ctx).await.ok();
         let request = BrowserBatchRequest {
             stop_on_navigation,
             thread_id: thread_id.to_owned(),
             run_id: run_id.to_owned(),
             tab_id: tab_id.to_owned(),
             actions,
+            workspace_root,
         };
         if local_chrome::is_grant(tab_id) {
             let tab = self.local_chrome.find(tab_id, thread_id, run_id).await?;
-            let mut report = tab.run(request).await?;
+            let mut report = tab.run(request, approval).await?;
             if let Some(step) = report
                 .steps
                 .last_mut()
@@ -3375,7 +3580,7 @@ impl BrowserUseMcpSubroute {
                     step.summary.push_str("。用户已交还，请重新观察后继续。");
                 }
             }
-            return self.format_browser_report(report).await;
+            return self.format_browser_report(thread_id, report).await;
         }
         let mut turn = self
             .sidecar
@@ -3424,11 +3629,12 @@ impl BrowserUseMcpSubroute {
             turn.control(AgentControlOp::Pause, uuid::Uuid::new_v4().to_string())
                 .await?;
         }
-        self.format_browser_report(report).await
+        self.format_browser_report(thread_id, report).await
     }
 
     async fn format_browser_report(
         &self,
+        thread_id: &str,
         report: pigcode_browser_engine::BrowserBatchReport,
     ) -> Result<McpToolOutput, String> {
         let held = report
@@ -3456,11 +3662,10 @@ impl BrowserUseMcpSubroute {
             if let Some(b64) = step.screenshot_base64 {
                 if let Ok(raw_png) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
                     let sid = format!("bshot_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-                    let mut cache = self.screenshot_cache.lock().await;
-                    if cache.len() >= 24 {
-                        cache.clear();
-                    }
-                    cache.insert(sid.clone(), raw_png);
+                    self.screenshot_cache
+                        .lock()
+                        .await
+                        .insert(thread_id, sid.clone(), raw_png);
                     screenshot_id = Some(sid);
                 }
                 blocks.push(McpContentBlock::Image {

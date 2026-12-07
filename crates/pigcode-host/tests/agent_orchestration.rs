@@ -3259,7 +3259,7 @@ async fn desktop_and_browser_endpoints_are_issued_by_the_scheduler_and_expire_wi
 }
 
 #[tokio::test]
-async fn invoking_builtin_browser_skill_mounts_browser_use_mcp_subroute_even_when_toggled_off() {
+async fn disabled_builtin_ui_mcp_cannot_be_mounted_via_prompt_substring_and_enabled_reuses_fingerprint() {
     use pigcode_host::capabilities::{McpScanRoots, SkillScanRoots};
     use pigcode_host::{HostConfig, HostRuntime, HostStartOptions};
     use pigcode_protocol::methods::McpToggleParams;
@@ -3273,7 +3273,8 @@ async fn invoking_builtin_browser_skill_mounts_browser_use_mcp_subroute_even_whe
     options.mcp_scan_roots_override = Some(McpScanRoots::default());
     options.skill_scan_roots_override = Some(SkillScanRoots::default());
 
-    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
+    let (tx, mut seen) =
+        tokio::sync::mpsc::unbounded_channel::<(Vec<String>, String, Option<String>)>();
     let adapter = MockAdapter::new(
         "fixture-skill-bu",
         Arc::new(move |_, _| Box::pin(async move { Ok(Default::default()) })),
@@ -3284,7 +3285,17 @@ async fn invoking_builtin_browser_skill_mounts_browser_use_mcp_subroute_even_whe
             .iter()
             .map(|server| server.id.clone())
             .collect();
-        drop(tx.send(ids));
+        let browser_url = request
+            .compiled_mcp
+            .iter()
+            .find(|s| s.id == "builtin:browser-use")
+            .and_then(|s| match &s.transport {
+                pigcode_host::capabilities::CompiledMcpTransport::Http { url, .. } => {
+                    Some(url.clone())
+                }
+                _ => None,
+            });
+        drop(tx.send((ids, request.capabilities_fingerprint.clone(), browser_url)));
         Box::pin(async move {
             Ok(AdapterSessionHandle {
                 session_id: request.host_session_id,
@@ -3298,7 +3309,7 @@ async fn invoking_builtin_browser_skill_mounts_browser_use_mcp_subroute_even_whe
         Some(Arc::new(pigcode_computer_use::StubPlatformBackend));
     let mut host = HostRuntime::start_with_options(options).await.unwrap();
 
-    // Explicitly toggle builtin:browser-use OFF first.
+    // Explicitly toggle builtin:browser-use OFF (builtin:computer-use is OFF by default).
     host.mcp_manager()
         .unwrap()
         .toggle(
@@ -3339,18 +3350,52 @@ async fn invoking_builtin_browser_skill_mounts_browser_use_mcp_subroute_even_whe
         .unwrap();
 
     let scheduler = host.scheduler().unwrap();
+    // P0-6: Raw prompt substrings MUST NOT bypass Host MCP disable settings.
     let mut req = StartRunRequest::new(
         thread.id.clone(),
-        "请使用 $pigcode-browser-use 打开 https://example.com",
+        "请使用 $pigcode-browser-use 和 $pigcode-computer-use 打开 https://example.com",
     );
     req.enable_checkpoints = Some(false);
     let started = scheduler.start_run(req).await.unwrap();
     scheduler.wait_for_run(&started.run_id).await.unwrap();
 
-    let mounted = seen.recv().await.expect("adapter create_session called");
+    let (mounted, _, _) = seen.recv().await.expect("adapter create_session called");
     assert!(
-        mounted.iter().any(|id| id == "builtin:browser-use"),
-        "expected builtin:browser-use to auto-mount on $pigcode-browser-use prompt, got {mounted:?}"
+        !mounted.iter().any(|id| id == "builtin:browser-use" || id == "builtin:computer-use"),
+        "disabled built-in UI MCP must never be mounted via prompt substring, got {mounted:?}"
     );
+
+    // P1 3.1.1: Once explicitly enabled, consecutive runs on the same thread must preserve both
+    // the thread-stable subroute URL and `mcp_fingerprint` (no per-run `|ui-run:` cache busting).
+    host.mcp_manager()
+        .unwrap()
+        .toggle(
+            McpToggleParams {
+                id: "builtin:browser-use".into(),
+                enabled: true,
+                project_id: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    let mut req1 = StartRunRequest::new(thread.id.clone(), "turn 1");
+    req1.enable_checkpoints = Some(false);
+    let r1 = scheduler.start_run(req1).await.unwrap();
+    scheduler.wait_for_run(&r1.run_id).await.unwrap();
+    let (m1, fp1, url1) = seen.recv().await.expect("turn 1 session");
+    assert!(m1.iter().any(|id| id == "builtin:browser-use"));
+    assert!(!fp1.contains("|ui-run:"), "fingerprint must not contain run_id: {fp1}");
+    assert!(url1.is_some());
+
+    let mut req2 = StartRunRequest::new(thread.id.clone(), "turn 2");
+    req2.enable_checkpoints = Some(false);
+    let r2 = scheduler.start_run(req2).await.unwrap();
+    scheduler.wait_for_run(&r2.run_id).await.unwrap();
+    let (m2, fp2, url2) = seen.recv().await.expect("turn 2 session");
+    assert!(m2.iter().any(|id| id == "builtin:browser-use"));
+    assert_eq!(fp1, fp2, "mcp_fingerprint must remain stable across turns");
+    assert_eq!(url1, url2, "thread-scoped browser subroute URL must remain stable across turns");
+
     host.shutdown().await;
 }

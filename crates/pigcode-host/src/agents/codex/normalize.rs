@@ -384,7 +384,7 @@ impl CodexTurnNormalizer {
                     tool_id: item_id,
                     tool_name: tool_name.clone(),
                     summary: Some(format!("{server}.{tool}")),
-                    input: item.get("arguments").cloned(),
+                    input: item.get("arguments").map(strip_large_base64_fields),
                     parent_tool_use_id: None,
                 }]
             }
@@ -399,7 +399,7 @@ impl CodexTurnNormalizer {
                     tool_id: item_id,
                     tool_name: tool_name.clone(),
                     summary: Some(tool_name),
-                    input: item.get("arguments").cloned(),
+                    input: item.get("arguments").map(strip_large_base64_fields),
                     parent_tool_use_id: None,
                 }]
             }
@@ -592,7 +592,7 @@ impl CodexTurnNormalizer {
                 let output = item
                     .get("contentItems")
                     .filter(|v| !v.is_null())
-                    .map(|v| v.to_string());
+                    .map(summarize_mcp_tool_result);
                 vec![AgentEvent::ToolCompleted {
                     tool_id: item_id,
                     tool_name,
@@ -1003,8 +1003,13 @@ fn strip_large_base64_fields(value: &Value) -> Value {
                     && s.len() > 2048
                     && (k.eq_ignore_ascii_case("data")
                         || k.eq_ignore_ascii_case("blob")
+                        || k.eq_ignore_ascii_case("base64")
                         || k.eq_ignore_ascii_case("image_url")
-                        || k.eq_ignore_ascii_case("imageUrl"))
+                        || k.eq_ignore_ascii_case("imageUrl")
+                        || k.eq_ignore_ascii_case("image_base64")
+                        || k.eq_ignore_ascii_case("imageBase64")
+                        || k.eq_ignore_ascii_case("data_url")
+                        || k.eq_ignore_ascii_case("dataUrl"))
                 {
                     let approx_kib = ((s.len() * 3) / 4).div_ceil(1024);
                     out.insert(

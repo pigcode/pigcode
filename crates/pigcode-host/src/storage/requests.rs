@@ -372,4 +372,39 @@ impl StorageHandle {
         })
         .await
     }
+
+    /// Scrubs private option lists (e.g. host Chrome tab titles/URLs) from a persisted question
+    /// request's `payload_json` once the picker has been answered or expired.
+    pub async fn scrub_pending_request_question_options(
+        &self,
+        id: RequestId,
+    ) -> Result<(), StorageError> {
+        self.run(move |conn| {
+            let Some(record) = get_pending_request_conn(conn, &id)? else {
+                return Ok(());
+            };
+            if record.kind != PendingRequestKind::Question {
+                return Ok(());
+            }
+            let target = record
+                .payload
+                .get("questions")
+                .cloned()
+                .unwrap_or(record.payload);
+            let Ok(mut questions) = serde_json::from_value::<Vec<QuestionItem>>(target) else {
+                return Ok(());
+            };
+            for q in &mut questions {
+                q.options.clear();
+            }
+            let scrubbed = serde_json::to_string(&json!({ "questions": questions }))?;
+            conn.execute(
+                "UPDATE pending_requests SET payload_json = ?1 WHERE id = ?2",
+                params![scrubbed, id.0],
+            )
+            .map_err(|err| map_sqlite_err(err, "pending_request"))?;
+            Ok(())
+        })
+        .await
+    }
 }

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
@@ -14,7 +15,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, header};
 use hyper_util::rt::TokioIo;
-use pigcode_protocol::{HostId, RunId, ThreadId};
+use pigcode_protocol::{HostId, PermissionMode, RunId, ThreadId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -220,6 +221,9 @@ pub struct ToolCallContext {
     pub initiator_kind: String,
     pub root_run_id: Option<RunId>,
     pub handoff_depth: u8,
+    pub permission_mode: Option<PermissionMode>,
+    pub plan_mode: bool,
+    pub workspace_path: Option<PathBuf>,
     pub cancel: CancelSignal,
 }
 
@@ -388,10 +392,13 @@ impl McpToolHandler for ThreadReadTool {
 }
 
 struct RegisteredRun {
+    activation_id: Uuid,
     context: ToolCallContext,
     subroute: Option<String>,
     revoked: watch::Sender<()>,
 }
+
+type ThreadSubrouteSlot = Arc<RwLock<Option<RegisteredRun>>>;
 
 struct BridgeSharedState {
     expected_host: String,
@@ -399,6 +406,11 @@ struct BridgeSharedState {
     expected_path: String,
     tools: RwLock<HashMap<String, Arc<dyn McpToolHandler>>>,
     sessions: RwLock<HashMap<String, RegisteredRun>>,
+    /// Stable per-`(thread_id, subroute_prefix)` token URL so persistent Agent subprocesses
+    /// (Claude / Codex / ACP) can reuse their warm process across turns without invalidating
+    /// `mcp_fingerprint`, while per-turn authorization still opens/closes strictly per run.
+    thread_subroute_tokens: RwLock<HashMap<(String, String), String>>,
+    thread_subroute_slots: RwLock<HashMap<String, ThreadSubrouteSlot>>,
     subroutes: RwLock<HashMap<String, Arc<dyn McpSubrouteHandler>>>,
 }
 
@@ -473,6 +485,59 @@ impl Drop for McpSessionLease {
     }
 }
 
+/// Per-run RAII activation guard for a thread-stable subroute endpoint
+/// (`/mcp/<uuid>/s/<thread_subroute_token>/<prefix>`).
+///
+/// The endpoint URL stays stable across turns of the same thread (preserving persistent CLI
+/// subprocess reuse), while dropping this guard immediately clears the active `ToolCallContext`
+/// and revokes any in-flight tool calls until the next run activates the slot.
+pub struct McpSubrouteTurnGuard {
+    endpoint: McpBridgeEndpoint,
+    slot: ThreadSubrouteSlot,
+    activation_id: Uuid,
+    deactivated: bool,
+}
+
+impl fmt::Debug for McpSubrouteTurnGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpSubrouteTurnGuard")
+            .field("deactivated", &self.deactivated)
+            .finish()
+    }
+}
+
+impl McpSubrouteTurnGuard {
+    #[must_use]
+    pub fn endpoint(&self) -> &McpBridgeEndpoint {
+        &self.endpoint
+    }
+
+    fn deactivate_inner(&mut self) {
+        if !self.deactivated {
+            self.deactivated = true;
+            let mut guard = self
+                .slot
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|active| active.activation_id == self.activation_id)
+            {
+                let old = guard.take();
+                if let Some(run) = old {
+                    let _notified = run.revoked.send(()).is_ok();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for McpSubrouteTurnGuard {
+    fn drop(&mut self) {
+        self.deactivate_inner();
+    }
+}
+
 impl McpBridgeHandle {
     /// Returns the base bound endpoint (`/mcp/<uuid>`).
     #[must_use]
@@ -528,6 +593,73 @@ impl McpBridgeHandle {
         Ok(self.register_run(ctx, Some(prefix)))
     }
 
+    /// Activates a per-run [`ToolCallContext`] on a thread-stable subroute URL
+    /// (`/mcp/<uuid>/s/<thread_subroute_token>/<prefix>`).
+    ///
+    /// Subsequent turns on the same `(thread_id, prefix)` receive the exact same URL (so
+    /// persistent Claude/Codex/ACP subprocesses are reused instead of killed every turn), while
+    /// dropping the returned [`McpSubrouteTurnGuard`] immediately disables the route between turns.
+    pub fn activate_thread_subroute(
+        &self,
+        ctx: ToolCallContext,
+        prefix: &str,
+    ) -> Result<McpSubrouteTurnGuard, McpBridgeError> {
+        if !self
+            .shared
+            .subroutes
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(prefix)
+        {
+            return Err(McpBridgeError::InvalidParams {
+                message: "unknown MCP subroute".into(),
+            });
+        }
+        let key = (ctx.thread_id.0.clone(), prefix.to_owned());
+        let token = {
+            let mut tokens = self
+                .shared
+                .thread_subroute_tokens
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            tokens
+                .entry(key)
+                .or_insert_with(|| Uuid::new_v4().simple().to_string())
+                .clone()
+        };
+        let slot = {
+            let mut slots = self
+                .shared
+                .thread_subroute_slots
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            Arc::clone(
+                slots
+                    .entry(token.clone())
+                    .or_insert_with(|| Arc::new(RwLock::new(None))),
+            )
+        };
+        let activation_id = Uuid::new_v4();
+        {
+            let mut active = slot.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = active.replace(RegisteredRun {
+                activation_id,
+                context: ctx,
+                subroute: Some(prefix.to_owned()),
+                revoked: watch::channel(()).0,
+            }) {
+                let _notified = prev.revoked.send(()).is_ok();
+            }
+        }
+        let endpoint = self.endpoint.for_session_token(&token).for_subroute(prefix);
+        Ok(McpSubrouteTurnGuard {
+            endpoint,
+            slot,
+            activation_id,
+            deactivated: false,
+        })
+    }
+
     fn register_run(&self, ctx: ToolCallContext, subroute: Option<&str>) -> McpSessionLease {
         let token = Uuid::new_v4().simple().to_string();
         let mut endpoint = self.endpoint.for_session_token(&token);
@@ -543,6 +675,7 @@ impl McpBridgeHandle {
             guard.insert(
                 token.clone(),
                 RegisteredRun {
+                    activation_id: Uuid::new_v4(),
                     context: ctx,
                     subroute: subroute.map(str::to_owned),
                     revoked: watch::channel(()).0,
@@ -655,6 +788,8 @@ impl McpBridge {
             expected_path: path,
             tools: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
+            thread_subroute_tokens: RwLock::new(HashMap::new()),
+            thread_subroute_slots: RwLock::new(HashMap::new()),
             subroutes: RwLock::new(HashMap::new()),
         });
 
@@ -878,25 +1013,51 @@ fn resolve_bridge_route(
         let (token, route) = suffix
             .split_once('/')
             .map_or((suffix, None), |(token, route)| (token, Some(route)));
-        let sessions = shared.sessions.read().unwrap_or_else(|p| p.into_inner());
-        let registered = sessions.get(token)?;
+        {
+            let sessions = shared.sessions.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(registered) = sessions.get(token) {
+                let ctx = &registered.context;
+                if registered.subroute.as_deref() != route || ctx.cancel.is_cancelled() {
+                    return None;
+                }
+                return match route {
+                    None => Some(ResolvedBridgeRoute::SessionMcp(ctx.clone())),
+                    Some(prefix) => Some(ResolvedBridgeRoute::Pluggable {
+                        handler: shared
+                            .subroutes
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(prefix)?
+                            .clone(),
+                        subpath: String::new(),
+                        session: Some((ctx.clone(), registered.revoked.subscribe())),
+                    }),
+                };
+            }
+        }
+        let slot = shared
+            .thread_subroute_slots
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(token)
+            .cloned()?;
+        let active_guard = slot.read().unwrap_or_else(|p| p.into_inner());
+        let registered = active_guard.as_ref()?;
         let ctx = &registered.context;
         if registered.subroute.as_deref() != route || ctx.cancel.is_cancelled() {
             return None;
         }
-        return match route {
-            None => Some(ResolvedBridgeRoute::SessionMcp(ctx.clone())),
-            Some(prefix) => Some(ResolvedBridgeRoute::Pluggable {
-                handler: shared
-                    .subroutes
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(prefix)?
-                    .clone(),
-                subpath: String::new(),
-                session: Some((ctx.clone(), registered.revoked.subscribe())),
-            }),
-        };
+        let prefix = route?;
+        return Some(ResolvedBridgeRoute::Pluggable {
+            handler: shared
+                .subroutes
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(prefix)?
+                .clone(),
+            subpath: String::new(),
+            session: Some((ctx.clone(), registered.revoked.subscribe())),
+        });
     }
 
     let handler = {
@@ -1433,6 +1594,9 @@ mod tests {
             initiator_kind: "bot".to_owned(),
             root_run_id: Some(RunId("run-root".to_owned())),
             handoff_depth: 2,
+            permission_mode: None,
+            plan_mode: false,
+            workspace_path: None,
             cancel,
         });
         let session_path = lease.endpoint().path.clone();

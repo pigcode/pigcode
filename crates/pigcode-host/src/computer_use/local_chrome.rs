@@ -3,16 +3,17 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use pigcode_browser_engine::{
-    BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt, BrowserBatchReport,
-    BrowserBatchRequest, BrowserElementQuery, BrowserRunner, CdpSession, CdpTransport,
-    ConsoleDiagnostic, DiagnosticsDelta, DownloadEntry, NetworkRequestEntry, PrunedAxNode,
-    SiteAccessDecision, SitePolicy,
+    ActiveRecording, BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt,
+    BrowserBatchReport, BrowserBatchRequest, BrowserElementQuery, BrowserRunner, CdpSession,
+    CdpTransport, ConsoleDiagnostic, DiagnosticsDelta, DownloadEntry, NetworkRequestEntry,
+    PrunedAxNode, RecordingFormat, RecordingScriptStep, SiteAccessDecision, SitePolicy,
+    encode_recording_to_file, record_scripted_demo,
 };
 use pigcode_protocol::{QuestionItem, QuestionOption, RunId, RunStatus, ThreadId};
 use serde::Deserialize;
@@ -140,6 +141,8 @@ impl LocalChromeTabs {
                 run_id: run_id.to_owned(),
                 tab_id: id.clone(),
                 action_kind: "browser_attach_chrome".to_owned(),
+                origin: None,
+                can_persist: false,
                 reason: plan.consent(),
             })
             .await?
@@ -389,15 +392,16 @@ impl LocalChromeTab {
     pub(super) async fn run(
         &self,
         request: BrowserBatchRequest,
+        approval: &dyn BrowserApprovalGate,
     ) -> Result<BrowserBatchReport, String> {
         let mut paused = self
             .awaiting_human
             .try_lock()
             .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
-        if *paused {
-            return Err("所选 Chrome 标签页正在等待人工接管".to_owned());
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页正在等待人工接管或已失效".to_owned());
         }
-        let report = self.runner.run_batch(request).await;
+        let report = self.runner.run_batch_with_approval(request, approval).await;
         *paused = report.awaiting_human;
         Ok(report)
     }
@@ -601,8 +605,77 @@ impl LocalChromeTab {
         self.runner.insert_text_isolated(text).await
     }
 
-    pub(super) fn runner_ref(&self) -> &BrowserRunner {
-        &self.runner
+    pub(super) async fn capture_png_bytes(&self) -> Result<Vec<u8>, String> {
+        let paused = self
+            .awaiting_human
+            .try_lock()
+            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页当前不可观察".to_owned());
+        }
+        self.runner.capture_png_bytes().await
+    }
+
+    pub(super) async fn encode_recording_to_file(
+        &self,
+        session: &mut ActiveRecording,
+        output_path: &Path,
+        workspace_root: &Path,
+    ) -> Result<(PathBuf, RecordingFormat, usize), String> {
+        let paused = self
+            .awaiting_human
+            .try_lock()
+            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页当前不可录屏".to_owned());
+        }
+        if let Ok(png) = self.runner.capture_png_bytes().await {
+            session.push_frame(png, 250, None, false);
+        }
+        encode_recording_to_file(&self.runner, session, output_path, workspace_root).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn record_scripted_demo(
+        &self,
+        id: &str,
+        steps: &[RecordingScriptStep],
+        format: RecordingFormat,
+        fps: u8,
+        show_cursor: bool,
+        max_width: u32,
+        output_path: &Path,
+        workspace_root: &Path,
+        approval: &dyn BrowserApprovalGate,
+    ) -> Result<Value, String> {
+        let mut paused = self
+            .awaiting_human
+            .try_lock()
+            .map_err(|_| "所选 Chrome 标签页正忙".to_owned())?;
+        if *paused || self.stop.is_cancelled() {
+            return Err("所选 Chrome 标签页正在等待人工接管或已失效".to_owned());
+        }
+        let result = record_scripted_demo(
+            &self.runner,
+            id,
+            &self.owner.thread.0,
+            &self.owner.run.0,
+            steps,
+            format,
+            fps,
+            show_cursor,
+            max_width,
+            output_path,
+            workspace_root,
+            approval,
+        )
+        .await;
+        if let Err(ref msg) = result
+            && msg.contains("人工接管")
+        {
+            *paused = true;
+        }
+        result
     }
 }
 
@@ -797,11 +870,21 @@ fn valid_browser_path(path: &str) -> bool {
 }
 
 async fn connect() -> Result<ChromeSocket, String> {
-    let (port, path) = chrome_data_dirs()
+    let endpoints: Vec<(u16, String)> = chrome_data_dirs()
         .into_iter()
-        .find_map(|p| devtools_endpoint(&p))
-        .ok_or_else(|| CHROME_GUIDANCE.to_owned())?;
-    connect_loopback(port, &path).await
+        .filter_map(|p| devtools_endpoint(&p))
+        .collect();
+    if endpoints.is_empty() {
+        return Err(CHROME_GUIDANCE.to_owned());
+    }
+    let mut last_err = format!("未能连接本机 Chrome。{CHROME_GUIDANCE}");
+    for (port, path) in endpoints {
+        match connect_loopback(port, &path).await {
+            Ok(socket) => return Ok(socket),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
 }
 
 async fn connect_loopback(port: u16, path: &str) -> Result<ChromeSocket, String> {

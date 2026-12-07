@@ -890,7 +890,7 @@ impl StreamNormalizer {
                             tool_id,
                             tool_name,
                             summary,
-                            input: (!input.is_null()).then_some(input),
+                            input: (!input.is_null()).then(|| strip_large_base64_fields(&input)),
                             parent_tool_use_id: parent_tool_use_id.clone(),
                         });
                         if let Some(steps) = maybe_plan_steps {
@@ -1786,7 +1786,40 @@ fn flatten_tool_result_content(value: &Value) -> Option<String> {
             }
             (!parts.is_empty()).then(|| parts.join("\n"))
         }
-        other => serde_json::to_string(other).ok(),
+        other => serde_json::to_string(&strip_large_base64_fields(other)).ok(),
+    }
+}
+
+fn strip_large_base64_fields(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if let Value::String(s) = v
+                    && s.len() > 2048
+                    && (k.eq_ignore_ascii_case("data")
+                        || k.eq_ignore_ascii_case("blob")
+                        || k.eq_ignore_ascii_case("base64")
+                        || k.eq_ignore_ascii_case("image_url")
+                        || k.eq_ignore_ascii_case("imageUrl")
+                        || k.eq_ignore_ascii_case("image_base64")
+                        || k.eq_ignore_ascii_case("imageBase64")
+                        || k.eq_ignore_ascii_case("data_url")
+                        || k.eq_ignore_ascii_case("dataUrl"))
+                {
+                    let approx_kib = ((s.len() * 3) / 4).div_ceil(1024);
+                    out.insert(
+                        k.clone(),
+                        Value::String(format!("[binary payload omitted, ~{approx_kib} KiB]")),
+                    );
+                } else {
+                    out.insert(k.clone(), strip_large_base64_fields(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(strip_large_base64_fields).collect()),
+        other => other.clone(),
     }
 }
 
@@ -1835,7 +1868,7 @@ fn extract_error_value_string(val: &Value) -> Option<String> {
             .map(ToOwned::to_owned)
             .or_else(|| serde_json::to_string(val).ok()),
         Value::Null => None,
-        other => serde_json::to_string(other).ok(),
+        other => serde_json::to_string(&strip_large_base64_fields(other)).ok(),
     }
 }
 

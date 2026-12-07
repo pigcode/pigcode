@@ -96,6 +96,7 @@ struct PendingWaiter {
     thread_id: ThreadId,
     run_id: RunId,
     permission_suggestions: Option<serde_json::Value>,
+    scrub_options_on_finish: bool,
     sender: WaiterSender,
 }
 
@@ -371,6 +372,7 @@ impl ApprovalBridge {
                         thread_id: thread_id.clone(),
                         run_id: run_id.clone(),
                         permission_suggestions: request.permission_suggestions.clone(),
+                        scrub_options_on_finish: false,
                         sender: WaiterSender::Approval(tx),
                     },
                 );
@@ -528,6 +530,7 @@ impl ApprovalBridge {
                         thread_id: thread_id.clone(),
                         run_id: run_id.clone(),
                         permission_suggestions: None,
+                        scrub_options_on_finish: !record_options,
                         sender: WaiterSender::Question(tx),
                     },
                 );
@@ -548,6 +551,14 @@ impl ApprovalBridge {
                 json!({ "answered": false, "reason": reason }),
             )
             .await;
+            if !record_options
+                && let Err(err) = self
+                    .storage
+                    .scrub_pending_request_question_options(request_id.clone())
+                    .await
+            {
+                debug!(request_id = %request_id.0, error = %err, "scrub private question options failed");
+            }
             return Ok(QuestionResolution::cancelled(reason));
         }
 
@@ -615,6 +626,14 @@ impl ApprovalBridge {
                         json!({ "answered": false, "reason": "run-interrupted" }),
                     )
                     .await;
+                    if !record_options
+                        && let Err(err) = self
+                            .storage
+                            .scrub_pending_request_question_options(request_id.clone())
+                            .await
+                    {
+                        debug!(request_id = %request_id.0, error = %err, "scrub private question options failed");
+                    }
                 }
                 QuestionResolution::cancelled("run interrupted")
             }
@@ -765,6 +784,18 @@ impl ApprovalBridge {
             guard.waiters.remove(request_id)
         };
 
+        let scrub_options = waiter
+            .as_ref()
+            .is_some_and(|w| w.scrub_options_on_finish);
+        if scrub_options
+            && let Err(err) = self
+                .storage
+                .scrub_pending_request_question_options(request_id.clone())
+                .await
+        {
+            debug!(request_id = %request_id.0, error = %err, "scrub private question options failed");
+        }
+
         let event = self
             .storage
             .append_event(NewThreadEvent::new(
@@ -866,12 +897,26 @@ impl ApprovalBridge {
                     json!({ "answered": false, "reason": reason })
                 }
             };
-            to_expire.push((request_id, waiter.thread_id, waiter.run_id, resolution_json));
+            to_expire.push((
+                request_id,
+                waiter.thread_id,
+                waiter.run_id,
+                resolution_json,
+                waiter.scrub_options_on_finish,
+            ));
         }
 
-        for (request_id, thread_id, run_id, resolution_json) in to_expire {
+        for (request_id, thread_id, run_id, resolution_json, scrub_options) in to_expire {
             self.expire_request_in_storage(&request_id, &thread_id, &run_id, resolution_json)
                 .await;
+            if scrub_options
+                && let Err(err) = self
+                    .storage
+                    .scrub_pending_request_question_options(request_id.clone())
+                    .await
+            {
+                debug!(request_id = %request_id.0, error = %err, "scrub private question options failed");
+            }
         }
     }
 

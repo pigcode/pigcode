@@ -747,7 +747,7 @@ impl TurnNormalizer {
                 tool_id: tool_id.clone(),
                 tool_name: entry.tool_name.clone(),
                 summary: entry.summary.clone(),
-                input,
+                input: input.as_ref().map(strip_large_base64_fields),
                 parent_tool_use_id: entry.parent_tool_use_id.clone(),
             });
         }
@@ -830,7 +830,7 @@ impl TurnNormalizer {
                 tool_id: tool_id.clone(),
                 tool_name: entry.tool_name.clone(),
                 summary: entry.summary.clone(),
-                input,
+                input: input.as_ref().map(strip_large_base64_fields),
                 parent_tool_use_id: entry.parent_tool_use_id.clone(),
             });
         }
@@ -1865,7 +1865,7 @@ fn extract_tool_output(update: &Value) -> Option<String> {
             if !s.is_empty() {
                 parts.push(s.to_owned());
             }
-        } else if let Ok(serialized) = serde_json::to_string(raw_output)
+        } else if let Ok(serialized) = serde_json::to_string(&strip_large_base64_fields(raw_output))
             && !serialized.is_empty()
         {
             parts.push(serialized);
@@ -1876,6 +1876,39 @@ fn extract_tool_output(update: &Value) -> Option<String> {
         None
     } else {
         Some(parts.join("\n"))
+    }
+}
+
+fn strip_large_base64_fields(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if let Value::String(s) = v
+                    && s.len() > 2048
+                    && (k.eq_ignore_ascii_case("data")
+                        || k.eq_ignore_ascii_case("blob")
+                        || k.eq_ignore_ascii_case("base64")
+                        || k.eq_ignore_ascii_case("image_url")
+                        || k.eq_ignore_ascii_case("imageUrl")
+                        || k.eq_ignore_ascii_case("image_base64")
+                        || k.eq_ignore_ascii_case("imageBase64")
+                        || k.eq_ignore_ascii_case("data_url")
+                        || k.eq_ignore_ascii_case("dataUrl"))
+                {
+                    let approx_kib = ((s.len() * 3) / 4).div_ceil(1024);
+                    out.insert(
+                        k.clone(),
+                        Value::String(format!("[binary payload omitted, ~{approx_kib} KiB]")),
+                    );
+                } else {
+                    out.insert(k.clone(), strip_large_base64_fields(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(strip_large_base64_fields).collect()),
+        other => other.clone(),
     }
 }
 

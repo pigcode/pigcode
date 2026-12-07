@@ -290,12 +290,20 @@ impl McpManager {
     }
 
     /// Returns a compiled HTTP transport for a registered toggleable built-in MCP server by ID
-    /// (used when a turn explicitly invokes an official skill such as `$pigcode-browser-use` or
-    /// `$pigcode-computer-use` that depends on that built-in sub-route).
+    /// ONLY when that built-in capability is currently enabled in Host settings (respecting both
+    /// explicit `overrides` and `default_enabled`, failing closed on unreadable settings).
     pub fn compile_toggleable_builtin(&self, id: &str) -> Option<CompiledMcpServer> {
+        let state = self.load_state().ok()?;
         self.snapshot_toggleable_builtins()
             .into_iter()
             .find(|b| b.id == id)
+            .filter(|builtin| {
+                state
+                    .overrides
+                    .get(&builtin.id)
+                    .copied()
+                    .unwrap_or(builtin.default_enabled)
+            })
             .map(|builtin| CompiledMcpServer {
                 id: builtin.id,
                 name: builtin.name,

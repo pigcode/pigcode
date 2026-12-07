@@ -2498,31 +2498,20 @@ impl RunScheduler {
             (Vec::new(), String::new())
         };
 
-        // If this turn explicitly invokes an official Computer Use or Browser Use skill (either
-        // via attached `resolved_skills` or literal `$skill` / `¥skill` tokens in the prompt),
-        // guarantee the matching built-in MCP sub-route is mounted on this run so the Agent
-        // never receives SKILL.md instructions without its backing `browser_*` / `computer_*` tools.
+        // Never elevate disabled built-in capabilities from raw prompt substrings (e.g. pasted
+        // `$pigcode-computer-use` text). Only mount built-ins that are explicitly enabled in Host
+        // settings (checked inside `compile_toggleable_builtin`) when referenced via resolved skills.
         if let Some(mgr) = self.mcp_manager() {
-            let prompt_lower = job.prompt.to_ascii_lowercase();
             let wants_browser = job.resolved_skills.iter().any(|s| {
                 matches!(
                     s.name.as_str(),
                     "pigcode-browser-use" | "web-gui-tester"
                 ) || s.id.ends_with(":pigcode-browser-use")
                     || s.id.ends_with(":web-gui-tester")
-            }) || [
-                "$pigcode-browser-use",
-                "¥pigcode-browser-use",
-                "$web-gui-tester",
-                "¥web-gui-tester",
-            ]
-            .iter()
-            .any(|needle| prompt_lower.contains(needle));
+            });
             let wants_computer = job.resolved_skills.iter().any(|s| {
                 s.name == "pigcode-computer-use" || s.id.ends_with(":pigcode-computer-use")
-            }) || ["$pigcode-computer-use", "¥pigcode-computer-use"]
-                .iter()
-                .any(|needle| prompt_lower.contains(needle));
+            });
 
             for (needed, builtin_id) in [
                 (wants_browser, crate::computer_use::BUILTIN_BROWSER_USE_MCP_ID),
@@ -2539,16 +2528,16 @@ impl RunScheduler {
             }
         }
 
-        // Each enabled UI surface gets a separate credential for this adapter turn.
-        // Keep its lease alive through adapter retries, and force reused sessions to
-        // reconnect on the next turn without putting the credential in a fingerprint.
+        // Bind each enabled UI surface to a thread-stable subroute URL whose active run context is
+        // switched per turn via an RAII turn guard. Keeping the URL stable preserves persistent
+        // Claude/Codex/ACP subprocess reuse across turns while closing the route between runs.
         let bridge = self
             .inner
             .mcp_bridge
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let mut surface_leases = Vec::new();
+        let mut _surface_guards = Vec::new();
         for server in &mut compiled_mcp {
             let prefix = match server.id.as_str() {
                 crate::computer_use::BUILTIN_BROWSER_USE_MCP_ID => {
@@ -2563,8 +2552,8 @@ impl RunScheduler {
                 code: ErrorCode::InternalError,
                 message: format!("{} 缺少宿主运行上下文", server.id),
             })?;
-            let lease = bridge
-                .issue_subroute_session(
+            let guard = bridge
+                .activate_thread_subroute(
                     ToolCallContext {
                         host_id: self.inner.config.host_id.clone(),
                         thread_id: job.thread_id.clone(),
@@ -2573,6 +2562,9 @@ impl RunScheduler {
                         initiator_kind: "agent".into(),
                         root_run_id: None,
                         handoff_depth: 0,
+                        permission_mode: Some(job.policy.permission_mode),
+                        plan_mode: job.policy.plan_mode,
+                        workspace_path: Some(job.workspace_path.clone()),
                         cancel: job.cancel.clone(),
                     },
                     prefix,
@@ -2582,13 +2574,10 @@ impl RunScheduler {
                     message: err.to_string(),
                 })?;
             server.transport = crate::capabilities::CompiledMcpTransport::Http {
-                url: lease.endpoint().url.clone(),
+                url: guard.endpoint().url.clone(),
                 headers: Default::default(),
             };
-            surface_leases.push(lease);
-        }
-        if !surface_leases.is_empty() {
-            mcp_fingerprint.push_str(&format!("|ui-run:{}", job.run_id.0));
+            _surface_guards.push(guard);
         }
 
         let (claude_settings_json, claude_skills_fp) = if job.agent_id == "claude" {
