@@ -1,0 +1,768 @@
+{
+  "schema_version": 1,
+  "name": "nested_lists_and_tasks",
+  "description": "Nested unordered/ordered lists and task checkbox (`- [ ]` / `- [x]`) prefix-only reveal rules.",
+  "markdown": "- 一级无序项\n  - 嵌套子项含 **粗体**\n1. 一级有序项\n- [ ] 待办任务 [[笔记|链接]]\n  - [x] 已完成子任务",
+  "expected_frontmatter": null,
+  "cases": [
+    {
+      "id": "live_preview_inactive",
+      "mode": "live_preview",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "list_item",
+          "raw": "- 一级无序项",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [
+            {
+              "range": [
+                0,
+                1
+              ],
+              "display": "•",
+              "kind": "bullet"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                0,
+                1
+              ],
+              "style": "list_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "list_item",
+          "raw": "  - 嵌套子项含 **粗体**",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              20,
+              22
+            ],
+            [
+              28,
+              30
+            ]
+          ],
+          "replacements": [
+            {
+              "range": [
+                2,
+                3
+              ],
+              "display": "•",
+              "kind": "bullet"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                2,
+                3
+              ],
+              "style": "list_marker"
+            },
+            {
+              "range": [
+                22,
+                28
+              ],
+              "style": "bold"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "list_item",
+          "raw": "1. 一级有序项",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                2
+              ],
+              "style": "list_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "list_item",
+          "raw": "- [ ] 待办任务 [[笔记|链接]]",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [
+            {
+              "range": [
+                0,
+                5
+              ],
+              "display": "☐",
+              "kind": "task_unchecked"
+            },
+            {
+              "range": [
+                19,
+                36
+              ],
+              "display": "链接",
+              "kind": "wikilink_alias"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                0,
+                5
+              ],
+              "style": "task_checkbox"
+            },
+            {
+              "range": [
+                19,
+                36
+              ],
+              "style": "wikilink"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                19,
+                36
+              ],
+              "target": "笔记",
+              "kind": "wikilink"
+            }
+          ]
+        },
+        {
+          "kind": "list_item",
+          "raw": "  - [x] 已完成子任务",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [
+            {
+              "range": [
+                2,
+                7
+              ],
+              "display": "☑",
+              "kind": "task_checked"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                2,
+                7
+              ],
+              "style": "task_checkbox"
+            },
+            {
+              "range": [
+                8,
+                26
+              ],
+              "style": "task_done"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "live_preview_caret_in_task_body",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 3,
+          "utf8": 12
+        },
+        "focus": {
+          "block": 3,
+          "utf8": 12
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "list_item",
+          "raw": "- 一级无序项",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [
+            {
+              "range": [
+                0,
+                1
+              ],
+              "display": "•",
+              "kind": "bullet"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                0,
+                1
+              ],
+              "style": "list_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "list_item",
+          "raw": "  - 嵌套子项含 **粗体**",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              20,
+              22
+            ],
+            [
+              28,
+              30
+            ]
+          ],
+          "replacements": [
+            {
+              "range": [
+                2,
+                3
+              ],
+              "display": "•",
+              "kind": "bullet"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                2,
+                3
+              ],
+              "style": "list_marker"
+            },
+            {
+              "range": [
+                22,
+                28
+              ],
+              "style": "bold"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "list_item",
+          "raw": "1. 一级有序项",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                2
+              ],
+              "style": "list_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "list_item",
+          "raw": "- [ ] 待办任务 [[笔记|链接]]",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [],
+          "replacements": [
+            {
+              "range": [
+                0,
+                5
+              ],
+              "display": "☐",
+              "kind": "task_unchecked"
+            },
+            {
+              "range": [
+                19,
+                36
+              ],
+              "display": "链接",
+              "kind": "wikilink_alias"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                0,
+                5
+              ],
+              "style": "task_checkbox"
+            },
+            {
+              "range": [
+                19,
+                36
+              ],
+              "style": "wikilink"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                19,
+                36
+              ],
+              "target": "笔记",
+              "kind": "wikilink"
+            }
+          ]
+        },
+        {
+          "kind": "list_item",
+          "raw": "  - [x] 已完成子任务",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [
+            {
+              "range": [
+                2,
+                7
+              ],
+              "display": "☑",
+              "kind": "task_checked"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                2,
+                7
+              ],
+              "style": "task_checkbox"
+            },
+            {
+              "range": [
+                8,
+                26
+              ],
+              "style": "task_done"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "live_preview_caret_in_task_prefix",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 3,
+          "utf8": 3
+        },
+        "focus": {
+          "block": 3,
+          "utf8": 3
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "list_item",
+          "raw": "- 一级无序项",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [
+            {
+              "range": [
+                0,
+                1
+              ],
+              "display": "•",
+              "kind": "bullet"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                0,
+                1
+              ],
+              "style": "list_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "list_item",
+          "raw": "  - 嵌套子项含 **粗体**",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              20,
+              22
+            ],
+            [
+              28,
+              30
+            ]
+          ],
+          "replacements": [
+            {
+              "range": [
+                2,
+                3
+              ],
+              "display": "•",
+              "kind": "bullet"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                2,
+                3
+              ],
+              "style": "list_marker"
+            },
+            {
+              "range": [
+                22,
+                28
+              ],
+              "style": "bold"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "list_item",
+          "raw": "1. 一级有序项",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                2
+              ],
+              "style": "list_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "list_item",
+          "raw": "- [ ] 待办任务 [[笔记|链接]]",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [],
+          "replacements": [
+            {
+              "range": [
+                19,
+                36
+              ],
+              "display": "链接",
+              "kind": "wikilink_alias"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                0,
+                5
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                19,
+                36
+              ],
+              "style": "wikilink"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                19,
+                36
+              ],
+              "target": "笔记",
+              "kind": "wikilink"
+            }
+          ]
+        },
+        {
+          "kind": "list_item",
+          "raw": "  - [x] 已完成子任务",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [
+            {
+              "range": [
+                2,
+                7
+              ],
+              "display": "☑",
+              "kind": "task_checked"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                2,
+                7
+              ],
+              "style": "task_checkbox"
+            },
+            {
+              "range": [
+                8,
+                26
+              ],
+              "style": "task_done"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "source_mode",
+      "mode": "source",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "list_item",
+          "raw": "- 一级无序项",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                1
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "list_item",
+          "raw": "  - 嵌套子项含 **粗体**",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                2,
+                3
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                20,
+                22
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                22,
+                28
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                28,
+                30
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "list_item",
+          "raw": "1. 一级有序项",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                2
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "list_item",
+          "raw": "- [ ] 待办任务 [[笔记|链接]]",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                5
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                19,
+                21
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                21,
+                27
+              ],
+              "style": "wikilink_raw"
+            },
+            {
+              "range": [
+                27,
+                28
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                28,
+                34
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                34,
+                36
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                19,
+                36
+              ],
+              "target": "笔记",
+              "kind": "wikilink"
+            }
+          ]
+        },
+        {
+          "kind": "list_item",
+          "raw": "  - [x] 已完成子任务",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                2,
+                7
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                8,
+                26
+              ],
+              "style": "task_done"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    }
+  ]
+}

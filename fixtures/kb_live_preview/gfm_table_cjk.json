@@ -1,0 +1,258 @@
+{
+  "schema_version": 1,
+  "name": "gfm_table_cjk",
+  "description": "GFM table with CJK text, inline wikilink alias (`\\|`), escaped literal pipe (`a\\|b`), and inline code.",
+  "markdown": "| 能力模块 | 语法示例 | 说明与转义 |\n| :--- | :---: | ---: |\n| 双链别名 | [[adr/存储\\|存储层]] | 支持 a\\|b 与 `x\\|y` |\n| 任务列表 | **高优** 项 | 正常中文对齐 |",
+  "expected_frontmatter": null,
+  "cases": [
+    {
+      "id": "live_preview_inactive",
+      "mode": "live_preview",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "table",
+          "raw": "| 能力模块 | 语法示例 | 说明与转义 |\n| :--- | :---: | ---: |\n| 双链别名 | [[adr/存储\\|存储层]] | 支持 a\\|b 与 `x\\|y` |\n| 任务列表 | **高优** 项 | 正常中文对齐 |",
+          "widget_kind": "table",
+          "active": false,
+          "concealed": [
+            [
+              127,
+              128
+            ],
+            [
+              135,
+              136
+            ],
+            [
+              140,
+              141
+            ],
+            [
+              161,
+              163
+            ],
+            [
+              169,
+              171
+            ]
+          ],
+          "replacements": [
+            {
+              "range": [
+                91,
+                116
+              ],
+              "display": "存储层",
+              "kind": "wikilink_alias"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                2,
+                14
+              ],
+              "style": "table_header"
+            },
+            {
+              "range": [
+                17,
+                29
+              ],
+              "style": "table_header"
+            },
+            {
+              "range": [
+                32,
+                47
+              ],
+              "style": "table_header"
+            },
+            {
+              "range": [
+                50,
+                73
+              ],
+              "style": "table_delimiter"
+            },
+            {
+              "range": [
+                91,
+                116
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                136,
+                140
+              ],
+              "style": "inline_code"
+            },
+            {
+              "range": [
+                163,
+                169
+              ],
+              "style": "bold"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                91,
+                116
+              ],
+              "target": "adr/存储",
+              "kind": "wikilink"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "source_mode",
+      "mode": "source",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "table",
+          "raw": "| 能力模块 | 语法示例 | 说明与转义 |\n| :--- | :---: | ---: |\n| 双链别名 | [[adr/存储\\|存储层]] | 支持 a\\|b 与 `x\\|y` |\n| 任务列表 | **高优** 项 | 正常中文对齐 |",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                2,
+                14
+              ],
+              "style": "table_header"
+            },
+            {
+              "range": [
+                17,
+                29
+              ],
+              "style": "table_header"
+            },
+            {
+              "range": [
+                32,
+                47
+              ],
+              "style": "table_header"
+            },
+            {
+              "range": [
+                50,
+                73
+              ],
+              "style": "table_delimiter"
+            },
+            {
+              "range": [
+                91,
+                93
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                93,
+                103
+              ],
+              "style": "wikilink_raw"
+            },
+            {
+              "range": [
+                103,
+                105
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                105,
+                114
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                114,
+                116
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                127,
+                128
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                135,
+                136
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                136,
+                140
+              ],
+              "style": "inline_code"
+            },
+            {
+              "range": [
+                140,
+                141
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                161,
+                163
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                163,
+                169
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                169,
+                171
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                91,
+                116
+              ],
+              "target": "adr/存储",
+              "kind": "wikilink"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

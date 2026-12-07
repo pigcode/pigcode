@@ -1,0 +1,649 @@
+{
+  "schema_version": 1,
+  "name": "wikilink_variants",
+  "description": "Wikilink variants (plain, path#heading, #^block, aliased replacement) and inline/standalone image & note embeds.",
+  "markdown": "基础 [[笔记]]、章节 [[目录/笔记#标题]]、块引用 [[笔记#^blk123]]、别名 [[adr/架构决策#存储层|存储设计]] 与行内嵌入 ![[图标.png]]。\n![[assets/架构图.png]]\n![[notes/设计综述#核心结论]]",
+  "expected_frontmatter": null,
+  "cases": [
+    {
+      "id": "live_preview_collapsed",
+      "mode": "live_preview",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "基础 [[笔记]]、章节 [[目录/笔记#标题]]、块引用 [[笔记#^blk123]]、别名 [[adr/架构决策#存储层|存储设计]] 与行内嵌入 ![[图标.png]]。",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              7,
+              9
+            ],
+            [
+              15,
+              17
+            ],
+            [
+              27,
+              29
+            ],
+            [
+              49,
+              51
+            ],
+            [
+              64,
+              66
+            ],
+            [
+              80,
+              82
+            ]
+          ],
+          "replacements": [
+            {
+              "range": [
+                92,
+                135
+              ],
+              "display": "存储设计",
+              "kind": "wikilink_alias"
+            },
+            {
+              "range": [
+                152,
+                167
+              ],
+              "display": "图标.png",
+              "kind": "embed_image"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                9,
+                15
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                29,
+                49
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                66,
+                80
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                92,
+                135
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                152,
+                167
+              ],
+              "style": "embed"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                9,
+                15
+              ],
+              "target": "笔记",
+              "kind": "wikilink"
+            },
+            {
+              "range": [
+                29,
+                49
+              ],
+              "target": "目录/笔记#标题",
+              "kind": "wikilink"
+            },
+            {
+              "range": [
+                66,
+                80
+              ],
+              "target": "笔记#^blk123",
+              "kind": "wikilink"
+            },
+            {
+              "range": [
+                92,
+                135
+              ],
+              "target": "adr/架构决策#存储层",
+              "kind": "wikilink"
+            },
+            {
+              "range": [
+                152,
+                167
+              ],
+              "target": "图标.png",
+              "kind": "embed"
+            }
+          ]
+        },
+        {
+          "kind": "embed_block",
+          "raw": "![[assets/架构图.png]]",
+          "widget_kind": "embed_image",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                25
+              ],
+              "style": "embed"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                0,
+                25
+              ],
+              "target": "assets/架构图.png",
+              "kind": "embed"
+            }
+          ]
+        },
+        {
+          "kind": "embed_block",
+          "raw": "![[notes/设计综述#核心结论]]",
+          "widget_kind": "embed_note",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                36
+              ],
+              "style": "embed"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                0,
+                36
+              ],
+              "target": "notes/设计综述#核心结论",
+              "kind": "embed"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "live_preview_alias_expanded",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 121
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 121
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "基础 [[笔记]]、章节 [[目录/笔记#标题]]、块引用 [[笔记#^blk123]]、别名 [[adr/架构决策#存储层|存储设计]] 与行内嵌入 ![[图标.png]]。",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [
+            [
+              7,
+              9
+            ],
+            [
+              15,
+              17
+            ],
+            [
+              27,
+              29
+            ],
+            [
+              49,
+              51
+            ],
+            [
+              64,
+              66
+            ],
+            [
+              80,
+              82
+            ]
+          ],
+          "replacements": [
+            {
+              "range": [
+                152,
+                167
+              ],
+              "display": "图标.png",
+              "kind": "embed_image"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                9,
+                15
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                29,
+                49
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                66,
+                80
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                92,
+                94
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                94,
+                120
+              ],
+              "style": "wikilink_raw"
+            },
+            {
+              "range": [
+                120,
+                121
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                121,
+                133
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                133,
+                135
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                152,
+                167
+              ],
+              "style": "embed"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                9,
+                15
+              ],
+              "target": "笔记",
+              "kind": "wikilink"
+            },
+            {
+              "range": [
+                29,
+                49
+              ],
+              "target": "目录/笔记#标题",
+              "kind": "wikilink"
+            },
+            {
+              "range": [
+                66,
+                80
+              ],
+              "target": "笔记#^blk123",
+              "kind": "wikilink"
+            },
+            {
+              "range": [
+                92,
+                135
+              ],
+              "target": "adr/架构决策#存储层",
+              "kind": "wikilink"
+            },
+            {
+              "range": [
+                152,
+                167
+              ],
+              "target": "图标.png",
+              "kind": "embed"
+            }
+          ]
+        },
+        {
+          "kind": "embed_block",
+          "raw": "![[assets/架构图.png]]",
+          "widget_kind": "embed_image",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                25
+              ],
+              "style": "embed"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                0,
+                25
+              ],
+              "target": "assets/架构图.png",
+              "kind": "embed"
+            }
+          ]
+        },
+        {
+          "kind": "embed_block",
+          "raw": "![[notes/设计综述#核心结论]]",
+          "widget_kind": "embed_note",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                36
+              ],
+              "style": "embed"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                0,
+                36
+              ],
+              "target": "notes/设计综述#核心结论",
+              "kind": "embed"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "live_preview_embed_block_active",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 1,
+          "utf8": 5
+        },
+        "focus": {
+          "block": 1,
+          "utf8": 5
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "基础 [[笔记]]、章节 [[目录/笔记#标题]]、块引用 [[笔记#^blk123]]、别名 [[adr/架构决策#存储层|存储设计]] 与行内嵌入 ![[图标.png]]。",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              7,
+              9
+            ],
+            [
+              15,
+              17
+            ],
+            [
+              27,
+              29
+            ],
+            [
+              49,
+              51
+            ],
+            [
+              64,
+              66
+            ],
+            [
+              80,
+              82
+            ]
+          ],
+          "replacements": [
+            {
+              "range": [
+                92,
+                135
+              ],
+              "display": "存储设计",
+              "kind": "wikilink_alias"
+            },
+            {
+              "range": [
+                152,
+                167
+              ],
+              "display": "图标.png",
+              "kind": "embed_image"
+            }
+          ],
+          "spans": [
+            {
+              "range": [
+                9,
+                15
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                29,
+                49
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                66,
+                80
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                92,
+                135
+              ],
+              "style": "wikilink"
+            },
+            {
+              "range": [
+                152,
+                167
+              ],
+              "style": "embed"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                9,
+                15
+              ],
+              "target": "笔记",
+              "kind": "wikilink"
+            },
+            {
+              "range": [
+                29,
+                49
+              ],
+              "target": "目录/笔记#标题",
+              "kind": "wikilink"
+            },
+            {
+              "range": [
+                66,
+                80
+              ],
+              "target": "笔记#^blk123",
+              "kind": "wikilink"
+            },
+            {
+              "range": [
+                92,
+                135
+              ],
+              "target": "adr/架构决策#存储层",
+              "kind": "wikilink"
+            },
+            {
+              "range": [
+                152,
+                167
+              ],
+              "target": "图标.png",
+              "kind": "embed"
+            }
+          ]
+        },
+        {
+          "kind": "embed_block",
+          "raw": "![[assets/架构图.png]]",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                3
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                3,
+                23
+              ],
+              "style": "embed_raw"
+            },
+            {
+              "range": [
+                23,
+                25
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                0,
+                25
+              ],
+              "target": "assets/架构图.png",
+              "kind": "embed"
+            }
+          ]
+        },
+        {
+          "kind": "embed_block",
+          "raw": "![[notes/设计综述#核心结论]]",
+          "widget_kind": "embed_note",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                36
+              ],
+              "style": "embed"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                0,
+                36
+              ],
+              "target": "notes/设计综述#核心结论",
+              "kind": "embed"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

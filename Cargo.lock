@@ -3460,6 +3460,7 @@ dependencies = [
  "pigcode-computer-use",
  "pigcode-computer-use-native",
  "pigcode-host",
+ "pigcode-kb",
  "pigcode-protocol",
  "pigcode-terminal",
  "qrcode",
@@ -3531,6 +3532,16 @@ dependencies = [
  "zeroize",
  "zip",
  "zstd",
+]
+
+[[package]]
+name = "pigcode-kb"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "unicode-width",
 ]
 
 [[package]]

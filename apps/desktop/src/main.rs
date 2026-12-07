@@ -21,6 +21,7 @@ mod browser_pane;
 mod composer;
 mod computer_use_pane;
 mod host_bridge;
+mod kb_poc;
 mod local_html_preview;
 mod state;
 mod state_sync;
@@ -3622,7 +3623,26 @@ fn handle_app_reopen(s: &mut DesktopState, has_visible: bool, _tx: &mut rune::Tx
     false
 }
 
+fn requested_scene_arg() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--scene" {
+            return args.next();
+        }
+        if let Some(val) = arg.strip_prefix("--scene=") {
+            return Some(val.to_owned());
+        }
+    }
+    None
+}
+
 fn main() {
+    if let Some(scene) = requested_scene_arg()
+        && kb_poc::is_kb_poc_scene(&scene)
+    {
+        kb_poc::run_scene(&scene);
+        return;
+    }
     let is_snap_mode = std::env::args().any(|arg| arg == "--snap" || arg == "--scene");
     if !is_snap_mode {
         rune::url_schemes(["pigcode"]);

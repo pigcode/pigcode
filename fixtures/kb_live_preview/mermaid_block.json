@@ -1,0 +1,196 @@
+{
+  "schema_version": 1,
+  "name": "mermaid_block",
+  "description": "Mermaid fenced block projection across inactive widget, active source edit, reading, and source modes.",
+  "markdown": "```mermaid\nflowchart TD\n    A[用户输入] --> B[投影引擎]\n```",
+  "expected_frontmatter": null,
+  "cases": [
+    {
+      "id": "live_preview_inactive",
+      "mode": "live_preview",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "mermaid_block",
+          "raw": "```mermaid\nflowchart TD\n    A[用户输入] --> B[投影引擎]\n```",
+          "widget_kind": "mermaid_block",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              11
+            ],
+            [
+              63,
+              67
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                11,
+                63
+              ],
+              "style": "code_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                67
+              ],
+              "kind": "code_block"
+            }
+          ],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "live_preview_active",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 15
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 15
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "mermaid_block",
+          "raw": "```mermaid\nflowchart TD\n    A[用户输入] --> B[投影引擎]\n```",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                10
+              ],
+              "style": "code_fence_marker"
+            },
+            {
+              "range": [
+                11,
+                63
+              ],
+              "style": "code_block"
+            },
+            {
+              "range": [
+                64,
+                67
+              ],
+              "style": "code_fence_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                67
+              ],
+              "kind": "code_block"
+            }
+          ],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "reading_mode",
+      "mode": "reading",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "mermaid_block",
+          "raw": "```mermaid\nflowchart TD\n    A[用户输入] --> B[投影引擎]\n```",
+          "widget_kind": "mermaid_block",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              11
+            ],
+            [
+              63,
+              67
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                11,
+                63
+              ],
+              "style": "code_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                67
+              ],
+              "kind": "code_block"
+            }
+          ],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "source_mode",
+      "mode": "source",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "mermaid_block",
+          "raw": "```mermaid\nflowchart TD\n    A[用户输入] --> B[投影引擎]\n```",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                10
+              ],
+              "style": "code_fence_marker"
+            },
+            {
+              "range": [
+                11,
+                63
+              ],
+              "style": "code_block"
+            },
+            {
+              "range": [
+                64,
+                67
+              ],
+              "style": "code_fence_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,406 @@
+//! Property/sequence tests for `DocumentBuffer` cross-block edits, incremental parsing parity,
+//! lossless Markdown serialization, unified Undo/Redo roundtrips, and CJK/emoji UTF-8 safety.
+
+use pigcode_kb::{
+    BlockKind, DocPos, DocSelection, DocumentBuffer, ViewMode, clamp_to_char_boundary,
+    project_block,
+};
+
+/// Minimal deterministic PRNG (xorshift64*) so property tests are 100% reproducible without
+/// pulling external crates.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn gen_range(&mut self, upper: usize) -> usize {
+        if upper == 0 {
+            return 0;
+        }
+        (self.next_u64() as usize) % upper
+    }
+}
+
+fn assert_incremental_matches_full_reparse(doc: &DocumentBuffer) {
+    let serialized = doc.to_markdown();
+    let fresh = DocumentBuffer::from_markdown(&serialized);
+    assert_eq!(doc.frontmatter(), fresh.frontmatter());
+    assert_eq!(
+        doc.blocks().len(),
+        fresh.blocks().len(),
+        "incremental block count diverged from full reparse for:\n{serialized:?}"
+    );
+    for (idx, (inc, full)) in doc.blocks().iter().zip(fresh.blocks().iter()).enumerate() {
+        assert_eq!(
+            inc.raw, full.raw,
+            "block[{idx}].raw diverged from full reparse"
+        );
+        assert_eq!(
+            inc.kind, full.kind,
+            "block[{idx}].kind diverged from full reparse for raw={:?}",
+            inc.raw
+        );
+        assert_eq!(
+            inc.inline, full.inline,
+            "block[{idx}].inline diverged from full reparse for raw={:?}",
+            inc.raw
+        );
+    }
+}
+
+#[test]
+fn lossless_roundtrip_edge_cases() {
+    let samples = [
+        "",
+        "\n",
+        "\n\n\n",
+        "# 单行标题",
+        "# 带尾部换行\n",
+        "---\nid: 1\n---",
+        "---\nid: 1\n---\n",
+        "---\nid: 1\n---\n\n",
+        "---\nid: 1\ntags: [a, b]\n---\n\n# 标题\n\n第一段 🚀\n\n```rust\nfn x() {}\n```\n",
+        "---\n---\n# 空 Frontmatter",
+        "---\n未闭合分隔符\n段落",
+        "| 列1 | 列2 |\n| --- | :---: |\n| [[a\\|b]] | `c\\|d` |",
+        "> [!tip]- 折叠\n> 第一行\n> > 嵌套行",
+        "```rust\nlet unclosed = true;",
+        "$$\nE = mc^2\n$$",
+        "Line1\r\nLine2\r\n",
+    ];
+
+    for sample in samples {
+        let doc = DocumentBuffer::from_markdown(sample);
+        assert_eq!(
+            doc.to_markdown(),
+            sample,
+            "lossless roundtrip failed for sample: {sample:?}"
+        );
+    }
+}
+
+#[test]
+fn split_merge_cross_block_delete_and_undo_redo() {
+    let initial = "# 标题一\n\n第一段 **粗体** 内容。\n- [ ] 待办任务\n- [x] 已完成\n\n尾段 🚀。";
+    let mut doc = DocumentBuffer::from_markdown(initial);
+    assert_eq!(doc.to_markdown(), initial);
+
+    // 1. Split paragraph block in the middle of CJK text.
+    let p_id = doc.blocks()[2].id;
+    let split_offset = "第一段 ".len();
+    let after_split = doc
+        .split_block(DocPos::new(p_id, split_offset))
+        .expect("split should succeed");
+    assert_eq!(doc.blocks()[2].id, p_id, "top half keeps original BlockId");
+    assert_eq!(doc.blocks()[2].raw, "第一段 ");
+    assert_eq!(doc.blocks()[3].raw, "**粗体** 内容。");
+    assert_eq!(after_split, DocPos::new(doc.blocks()[3].id, 0));
+    assert_incremental_matches_full_reparse(&doc);
+
+    // 2. Merge back with previous block.
+    let merged_pos = doc
+        .merge_with_previous(doc.blocks()[3].id)
+        .expect("merge succeeds")
+        .expect("has previous block");
+    assert_eq!(merged_pos, DocPos::new(p_id, split_offset));
+    assert_eq!(doc.to_markdown(), initial);
+    assert_incremental_matches_full_reparse(&doc);
+
+    // 3. Toggle task checkbox and verify Undo restores `[ ]`.
+    let task_id = doc.blocks()[3].id;
+    let checked = doc.toggle_task_checkbox(task_id).expect("toggle task");
+    assert!(checked);
+    assert_eq!(doc.block(task_id).unwrap().raw, "- [x] 待办任务");
+
+    // 4. Cross-block selection extraction & deletion across heading -> paragraph -> task -> done.
+    let sel = DocSelection::new(
+        DocPos::new(doc.blocks()[0].id, "# ".len()),
+        DocPos::new(doc.blocks()[4].id, "- [x] ".len()),
+    );
+    let copied = doc.extract_markdown(sel).expect("extract markdown");
+    assert_eq!(
+        copied,
+        "标题一\n\n第一段 **粗体** 内容。\n- [x] 待办任务\n- [x] "
+    );
+
+    let after_del = doc.delete_selection(sel).expect("cross-block delete");
+    assert_eq!(doc.blocks()[0].raw, "# 已完成");
+    assert_eq!(after_del, DocPos::new(doc.blocks()[0].id, "# ".len()));
+    assert_incremental_matches_full_reparse(&doc);
+
+    // 5. Undo step by step back to exact initial bytes.
+    let mut history_forward = vec![doc.to_markdown()];
+    while doc.can_undo() {
+        let _restored_sel = doc.undo();
+        assert_incremental_matches_full_reparse(&doc);
+        history_forward.push(doc.to_markdown());
+    }
+    assert_eq!(doc.to_markdown(), initial);
+
+    // 6. Redo step by step back to final state.
+    let final_expected = history_forward[0].clone();
+    while doc.can_redo() {
+        let _restored_sel = doc.redo();
+        assert_incremental_matches_full_reparse(&doc);
+    }
+    assert_eq!(doc.to_markdown(), final_expected);
+}
+
+#[test]
+fn grouped_transaction_undo_and_abort() {
+    let initial = "第一行\n第二行";
+    let mut doc = DocumentBuffer::from_markdown(initial);
+
+    doc.begin_transaction("batch_insert");
+    let p0 = doc.first_pos();
+    let p1 = doc
+        .replace_selection(DocSelection::collapsed(p0), "**加粗** ")
+        .unwrap();
+    let _p2 = doc
+        .replace_selection(DocSelection::collapsed(p1), "[[笔记|别名]] ")
+        .unwrap();
+    doc.commit_transaction();
+
+    assert_eq!(doc.undo_len(), 1);
+    assert_eq!(doc.to_markdown(), "**加粗** [[笔记|别名]] 第一行\n第二行");
+
+    doc.undo();
+    assert_eq!(doc.to_markdown(), initial);
+    doc.redo();
+    assert_eq!(doc.to_markdown(), "**加粗** [[笔记|别名]] 第一行\n第二行");
+
+    // Abort transaction reverts cleanly without pushing onto undo stack.
+    let undo_before = doc.undo_len();
+    doc.begin_transaction("aborted");
+    let end = doc.last_pos();
+    doc.replace_selection(DocSelection::collapsed(end), "\n临时行")
+        .unwrap();
+    assert!(doc.to_markdown().ends_with("临时行"));
+    doc.abort_transaction();
+    assert_eq!(doc.undo_len(), undo_before);
+    assert_eq!(doc.to_markdown(), "**加粗** [[笔记|别名]] 第一行\n第二行");
+}
+
+#[test]
+fn table_cell_editing_escapes_pipes_and_undoes() {
+    let initial = "| 列1 | 列2 |\n| :--- | ---: |\n| 原值 | 备注 |";
+    let mut doc = DocumentBuffer::from_markdown(initial);
+    let table_id = doc.blocks()[0].id;
+    assert!(matches!(doc.blocks()[0].kind, BlockKind::Table { .. }));
+
+    doc.update_table_cell(table_id, Some(0), 0, "新值 | 含竖线")
+        .expect("update table cell");
+    assert_eq!(
+        doc.blocks()[0].raw,
+        "| 列1 | 列2 |\n| :--- | ---: |\n| 新值 \\| 含竖线 | 备注 |"
+    );
+    if let BlockKind::Table { table } = &doc.blocks()[0].kind {
+        assert_eq!(table.rows[0][0].text, "新值 | 含竖线");
+        assert_eq!(table.rows[0][1].text, "备注");
+    } else {
+        panic!("expected Table block after cell edit");
+    }
+
+    doc.undo();
+    assert_eq!(doc.to_markdown(), initial);
+}
+
+#[test]
+fn property_random_cross_block_edits_undo_redo_byte_exact() {
+    let initial = "\
+---
+id: prop-test-01
+title: 随机跨块编辑属性测试
+---
+
+# 第一章：中文 🚀 Emoji
+
+普通段落含 **粗体**、*斜体*、[[目标#节|别名]] 与 #标签/子标签。
+
+- [ ] 待办 A
+  - [x] 已完成 B
+
+> [!warning]+ 折叠提示
+> 引用正文 `a + b`
+
+```rust
+fn demo() -> usize { 42 }
+```
+
+| 名称 | 表达式 |
+| :--- | :---: |
+| 管道 | a\\|b |
+
+$$
+E = mc^2
+$$";
+
+    let snippets = [
+        "",
+        "中文",
+        "🦀🚀✨",
+        "\n",
+        "\n\n",
+        "**粗体**",
+        "[[笔记|别名]]",
+        "- [ ] 新任务\n",
+        "> 引用行\n",
+        "```rust\nlet a = 1;\n```\n",
+        "~~~python\nx = 1\n~~~\n",
+        "| A | B |\n| --- | --- |\n| 1 | 2 |\n",
+        "$$\nx^2\n$$\n",
+        "# 新标题 ",
+        "\\*转义\\*",
+        "#父/子 ",
+    ];
+
+    for seed in [1u64, 42, 2026, 99_999] {
+        let mut rng = Rng::new(seed);
+        let mut doc = DocumentBuffer::from_markdown(initial);
+        let mut snapshots = vec![doc.to_markdown()];
+
+        for step in 0..80 {
+            let body_len = doc.body_byte_len();
+            let raw_a = rng.gen_range(body_len + 1);
+            let raw_b = rng.gen_range(body_len + 1);
+            let pos_a = doc.body_offset_to_doc_pos(raw_a);
+            let pos_b = doc.body_offset_to_doc_pos(raw_b);
+            let sel = DocSelection::new(pos_a, pos_b);
+            let snippet = snippets[rng.gen_range(snippets.len())];
+
+            // Verify lossless extraction matches slicing body_markdown directly.
+            let body_str = doc.body_markdown();
+            let norm_a = doc.doc_pos_to_body_offset(pos_a).unwrap();
+            let norm_b = doc.doc_pos_to_body_offset(pos_b).unwrap();
+            let (s, e) = if norm_a <= norm_b {
+                (norm_a, norm_b)
+            } else {
+                (norm_b, norm_a)
+            };
+            assert_eq!(doc.extract_markdown(sel).unwrap(), body_str[s..e]);
+
+            let before_str = doc.to_markdown();
+            let _caret = doc.replace_selection(sel, snippet).expect("replace succeeds");
+            let after_str = doc.to_markdown();
+
+            // Verify incremental AST parity after every single random edit!
+            assert_incremental_matches_full_reparse(&doc);
+
+            // Verify projection invariants on every block in all 3 ViewModes!
+            if step % 8 == 0 {
+                for block in doc.blocks() {
+                    for mode in [ViewMode::LivePreview, ViewMode::Source, ViewMode::Reading] {
+                        let p = project_block(block, None, mode);
+                        p.validate(&block.raw)
+                            .unwrap_or_else(|e| panic!("seed={seed} step={step}: {e}"));
+                    }
+                }
+            }
+
+            if after_str != before_str {
+                snapshots.push(after_str);
+            }
+        }
+
+        // Undo ALL the way back to initial snapshot, asserting byte-exact equality at every step!
+        for expected in snapshots.iter().rev().skip(1) {
+            let restored = doc.undo();
+            assert!(restored.is_some());
+            assert_eq!(&doc.to_markdown(), expected, "seed={seed} undo mismatch");
+            assert_incremental_matches_full_reparse(&doc);
+        }
+        assert!(!doc.can_undo());
+        assert_eq!(doc.to_markdown(), initial);
+
+        // Redo ALL the way forward, asserting byte-exact equality at every step!
+        for expected in snapshots.iter().skip(1) {
+            let restored = doc.redo();
+            assert!(restored.is_some());
+            assert_eq!(&doc.to_markdown(), expected, "seed={seed} redo mismatch");
+            assert_incremental_matches_full_reparse(&doc);
+        }
+        assert!(!doc.can_redo());
+    }
+}
+
+#[test]
+fn cjk_and_emoji_utf8_boundary_safety() {
+    let text = "中文测试 🚀👨‍👩‍👧‍👦 **粗体🔥** [[路径/中文#节|别名🎯]] ==高亮🎉== ~~删💡~~ `码⚡` $α+β$ #标签/中文";
+    let mut doc = DocumentBuffer::from_markdown(text);
+    let block_id = doc.blocks()[0].id;
+    let raw_len = doc.blocks()[0].raw.len();
+
+    // Probe EVERY SINGLE byte offset (including mid-UTF-8 continuation bytes!) without panic.
+    for byte_off in 0..=(raw_len + 5) {
+        let clamped = clamp_to_char_boundary(&doc.blocks()[0].raw, byte_off);
+        assert!(doc.blocks()[0].raw.is_char_boundary(clamped));
+
+        let pos = DocPos::new(block_id, byte_off);
+        let sel = DocSelection::collapsed(pos);
+        for mode in [ViewMode::LivePreview, ViewMode::Source, ViewMode::Reading] {
+            let proj = doc
+                .project_block(block_id, Some(sel), mode)
+                .expect("projection succeeds");
+            proj.validate(&doc.blocks()[0].raw)
+                .unwrap_or_else(|e| panic!("byte_off={byte_off} mode={mode:?}: {e}"));
+        }
+
+        let _trigger = doc.completion_trigger_at(pos);
+    }
+
+    // Inserting at a mid-character byte offset clamps safely instead of panicking.
+    let mid_emoji_offset = "中文测试 ".len() + 2; // Inside 4-byte 🚀
+    assert!(!doc.blocks()[0].raw.is_char_boundary(mid_emoji_offset));
+    let _pos = doc
+        .replace_selection(
+            DocSelection::collapsed(DocPos::new(block_id, mid_emoji_offset)),
+            "插入",
+        )
+        .expect("clamped insert must not panic");
+    assert!(doc.to_markdown().contains("插入🚀"));
+    doc.undo();
+    assert_eq!(doc.to_markdown(), text);
+}
+
+#[test]
+fn completion_trigger_detection_wikilink_and_slash() {
+    let doc = DocumentBuffer::from_markdown("参考 [[adr/架构\n/callout\n已闭合 [[笔记]] 后\n```rust\n[[code\n```");
+    let b0 = doc.blocks()[0].id;
+    let b1 = doc.blocks()[1].id;
+    let b2 = doc.blocks()[2].id;
+    let b3 = doc.blocks()[3].id;
+
+    let t0 = doc
+        .completion_trigger_at(DocPos::new(b0, doc.blocks()[0].raw.len()))
+        .expect("wikilink trigger");
+    assert_eq!(t0.kind, pigcode_kb::CompletionKind::Wikilink);
+    assert_eq!(t0.query, "adr/架构");
+
+    let t1 = doc
+        .completion_trigger_at(DocPos::new(b1, doc.blocks()[1].raw.len()))
+        .expect("slash trigger");
+    assert_eq!(t1.kind, pigcode_kb::CompletionKind::Slash);
+    assert_eq!(t1.query, "callout");
+
+    assert!(
+        doc.completion_trigger_at(DocPos::new(b2, doc.blocks()[2].raw.len()))
+            .is_none(),
+        "closed wikilink must not trigger completion"
+    );
+    assert!(
+        doc.completion_trigger_at(DocPos::new(b3, doc.blocks()[3].raw.len()))
+            .is_none(),
+        "code fence must not trigger completion"
+    );
+}

@@ -1,0 +1,457 @@
+{
+  "schema_version": 1,
+  "name": "cjk_mixed_inline",
+  "description": "Mixed CJK/English + 4-byte Emoji + bold, italic, strikethrough, highlight, and inline code.",
+  "markdown": "你好 🚀 **粗体Bold**、*斜体*、~~删除线~~、==高亮== 与 `code_片段` ✨。",
+  "expected_frontmatter": null,
+  "cases": [
+    {
+      "id": "live_preview_inactive",
+      "mode": "live_preview",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "你好 🚀 **粗体Bold**、*斜体*、~~删除线~~、==高亮== 与 `code_片段` ✨。",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              12,
+              14
+            ],
+            [
+              24,
+              26
+            ],
+            [
+              29,
+              30
+            ],
+            [
+              36,
+              37
+            ],
+            [
+              40,
+              42
+            ],
+            [
+              51,
+              53
+            ],
+            [
+              56,
+              58
+            ],
+            [
+              64,
+              66
+            ],
+            [
+              71,
+              72
+            ],
+            [
+              83,
+              84
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                14,
+                24
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                30,
+                36
+              ],
+              "style": "italic"
+            },
+            {
+              "range": [
+                42,
+                51
+              ],
+              "style": "strikethrough"
+            },
+            {
+              "range": [
+                58,
+                64
+              ],
+              "style": "highlight"
+            },
+            {
+              "range": [
+                72,
+                83
+              ],
+              "style": "inline_code"
+            }
+          ],
+          "strikes": [
+            [
+              42,
+              51
+            ]
+          ],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "live_preview_caret_in_highlight",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 58
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 58
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "你好 🚀 **粗体Bold**、*斜体*、~~删除线~~、==高亮== 与 `code_片段` ✨。",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [
+            [
+              12,
+              14
+            ],
+            [
+              24,
+              26
+            ],
+            [
+              29,
+              30
+            ],
+            [
+              36,
+              37
+            ],
+            [
+              40,
+              42
+            ],
+            [
+              51,
+              53
+            ],
+            [
+              71,
+              72
+            ],
+            [
+              83,
+              84
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                14,
+                24
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                30,
+                36
+              ],
+              "style": "italic"
+            },
+            {
+              "range": [
+                42,
+                51
+              ],
+              "style": "strikethrough"
+            },
+            {
+              "range": [
+                56,
+                58
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                58,
+                64
+              ],
+              "style": "highlight"
+            },
+            {
+              "range": [
+                64,
+                66
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                72,
+                83
+              ],
+              "style": "inline_code"
+            }
+          ],
+          "strikes": [
+            [
+              42,
+              51
+            ]
+          ],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "source_mode",
+      "mode": "source",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "你好 🚀 **粗体Bold**、*斜体*、~~删除线~~、==高亮== 与 `code_片段` ✨。",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                12,
+                14
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                14,
+                24
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                24,
+                26
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                29,
+                30
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                30,
+                36
+              ],
+              "style": "italic"
+            },
+            {
+              "range": [
+                36,
+                37
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                40,
+                42
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                42,
+                51
+              ],
+              "style": "strikethrough"
+            },
+            {
+              "range": [
+                51,
+                53
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                56,
+                58
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                58,
+                64
+              ],
+              "style": "highlight"
+            },
+            {
+              "range": [
+                64,
+                66
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                71,
+                72
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                72,
+                83
+              ],
+              "style": "inline_code"
+            },
+            {
+              "range": [
+                83,
+                84
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [
+            [
+              42,
+              51
+            ]
+          ],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "reading_mode",
+      "mode": "reading",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "你好 🚀 **粗体Bold**、*斜体*、~~删除线~~、==高亮== 与 `code_片段` ✨。",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              12,
+              14
+            ],
+            [
+              24,
+              26
+            ],
+            [
+              29,
+              30
+            ],
+            [
+              36,
+              37
+            ],
+            [
+              40,
+              42
+            ],
+            [
+              51,
+              53
+            ],
+            [
+              56,
+              58
+            ],
+            [
+              64,
+              66
+            ],
+            [
+              71,
+              72
+            ],
+            [
+              83,
+              84
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                14,
+                24
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                30,
+                36
+              ],
+              "style": "italic"
+            },
+            {
+              "range": [
+                42,
+                51
+              ],
+              "style": "strikethrough"
+            },
+            {
+              "range": [
+                58,
+                64
+              ],
+              "style": "highlight"
+            },
+            {
+              "range": [
+                72,
+                83
+              ],
+              "style": "inline_code"
+            }
+          ],
+          "strikes": [
+            [
+              42,
+              51
+            ]
+          ],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    }
+  ]
+}

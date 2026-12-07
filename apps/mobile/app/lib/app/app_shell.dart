@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:math' show max;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
 import '../features/bots/bots_page.dart';
+import '../features/kb_poc/kb_poc_page.dart';
 import '../features/pairing/host_list_page.dart';
 import '../features/sidebar/sidebar_page.dart';
 import '../features/thread/thread_page.dart';
@@ -19,14 +21,33 @@ class AppShell extends ConsumerStatefulWidget {
     super.key,
     this.autoBootstrap = true,
     this.initialTab = threadsTab,
+    this.showKbPocDevEntry = const bool.fromEnvironment(
+      'PIGCODE_KB_POC_DEV',
+      defaultValue: false,
+    ),
   });
 
   static const int threadsTab = 0;
   static const int botsTab = 1;
   static const int hostsTab = 2;
 
+  static const String kbPocRouteName = '/dev/kb-poc';
+
+  static const bool _launchKbPocDirectly = bool.fromEnvironment(
+    'PIGCODE_KB_POC_INITIAL',
+    defaultValue: false,
+  );
+
+  static Route<void> buildKbPocRoute({bool startInBenchMode = false}) {
+    return MaterialPageRoute<void>(
+      settings: const RouteSettings(name: kbPocRouteName),
+      builder: (_) => KbPocPage(startInBenchMode: startInBenchMode),
+    );
+  }
+
   final bool autoBootstrap;
   final int initialTab;
+  final bool showKbPocDevEntry;
 
   @override
   ConsumerState<AppShell> createState() => _AppShellState();
@@ -440,6 +461,9 @@ class _AppShellState extends ConsumerState<AppShell> {
 
   @override
   Widget build(BuildContext context) {
+    if (kDebugMode && AppShell._launchKbPocDirectly) {
+      return const KbPocPage();
+    }
     ref.listen<PushState>(pushProvider, (previous, next) {
       if (next.pendingDeepLink != null &&
           next.pendingDeepLink != previous?.pendingDeepLink) {
@@ -529,6 +553,12 @@ class _AppShellState extends ConsumerState<AppShell> {
         threadBadgeIsWarning: hasThreadPendingApprovals,
         botsBadgeCount: botsBadgeCount,
         showHostAlertDot: hasRevokedHost,
+        onOpenKbPocDev: kDebugMode
+            ? () => unawaited(
+                Navigator.of(context).push<void>(AppShell.buildKbPocRoute()),
+              )
+            : null,
+        showKbPocDevButton: kDebugMode && widget.showKbPocDevEntry,
       ),
     );
   }
@@ -542,6 +572,8 @@ class _HairlineBottomBar extends StatelessWidget {
     required this.threadBadgeIsWarning,
     required this.botsBadgeCount,
     required this.showHostAlertDot,
+    this.onOpenKbPocDev,
+    this.showKbPocDevButton = false,
   });
 
   final int selectedIndex;
@@ -550,6 +582,8 @@ class _HairlineBottomBar extends StatelessWidget {
   final bool threadBadgeIsWarning;
   final int botsBadgeCount;
   final bool showHostAlertDot;
+  final VoidCallback? onOpenKbPocDev;
+  final bool showKbPocDevButton;
 
   @override
   Widget build(BuildContext context) {
@@ -607,8 +641,20 @@ class _HairlineBottomBar extends StatelessWidget {
                   selected: selectedIndex == AppShell.hostsTab,
                   showAlertDot: showHostAlertDot,
                   onTap: () => onSelect(AppShell.hostsTab),
+                  onLongPress: onOpenKbPocDev,
                 ),
               ),
+              if (showKbPocDevButton && onOpenKbPocDev != null)
+                Expanded(
+                  child: _BottomBarDestination(
+                    key: const ValueKey<String>('dev-open-kb-poc'),
+                    label: 'KB PoC',
+                    icon: Icons.edit_note_outlined,
+                    selectedIcon: Icons.edit_note_rounded,
+                    selected: false,
+                    onTap: onOpenKbPocDev!,
+                  ),
+                ),
             ],
           ),
         ),
@@ -625,6 +671,7 @@ class _BottomBarDestination extends StatelessWidget {
     required this.selectedIcon,
     required this.selected,
     required this.onTap,
+    this.onLongPress,
     this.badgeCount = 0,
     this.badgeColor,
     this.badgeFg,
@@ -636,6 +683,7 @@ class _BottomBarDestination extends StatelessWidget {
   final IconData selectedIcon;
   final bool selected;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
   final int badgeCount;
   final Color? badgeColor;
   final Color? badgeFg;
@@ -651,6 +699,7 @@ class _BottomBarDestination extends StatelessWidget {
       button: true,
       child: InkWell(
         onTap: onTap,
+        onLongPress: onLongPress,
         splashColor: Colors.transparent,
         highlightColor: c.hover,
         child: Column(

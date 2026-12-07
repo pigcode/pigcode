@@ -1,0 +1,727 @@
+{
+  "schema_version": 1,
+  "name": "headings_and_outline",
+  "description": "ATX headings H1-H6 inactive `# ` conceal vs active-line reveal with nested bold.",
+  "markdown": "# 一级标题\n## 二级 **重点** 标题\n### 三级标题\n#### 四级标题\n##### 五级标题\n###### 六级标题",
+  "expected_frontmatter": null,
+  "cases": [
+    {
+      "id": "live_preview_all_inactive",
+      "mode": "live_preview",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "heading",
+          "raw": "# 一级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              2
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                2,
+                14
+              ],
+              "style": "heading_1"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "## 二级 **重点** 标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              3
+            ],
+            [
+              10,
+              12
+            ],
+            [
+              18,
+              20
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                3,
+                27
+              ],
+              "style": "heading_2"
+            },
+            {
+              "range": [
+                12,
+                18
+              ],
+              "style": "bold"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "### 三级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              4
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                4,
+                16
+              ],
+              "style": "heading_3"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "#### 四级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              5
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                5,
+                17
+              ],
+              "style": "heading_4"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "##### 五级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              6
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                6,
+                18
+              ],
+              "style": "heading_5"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "###### 六级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              7
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                7,
+                19
+              ],
+              "style": "heading_6"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "live_preview_h2_active",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 1,
+          "utf8": 3
+        },
+        "focus": {
+          "block": 1,
+          "utf8": 3
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "heading",
+          "raw": "# 一级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              2
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                2,
+                14
+              ],
+              "style": "heading_1"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "## 二级 **重点** 标题",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [
+            [
+              10,
+              12
+            ],
+            [
+              18,
+              20
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                3
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                0,
+                27
+              ],
+              "style": "heading_2"
+            },
+            {
+              "range": [
+                12,
+                18
+              ],
+              "style": "bold"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "### 三级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              4
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                4,
+                16
+              ],
+              "style": "heading_3"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "#### 四级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              5
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                5,
+                17
+              ],
+              "style": "heading_4"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "##### 五级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              6
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                6,
+                18
+              ],
+              "style": "heading_5"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "###### 六级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              7
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                7,
+                19
+              ],
+              "style": "heading_6"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "reading_mode",
+      "mode": "reading",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "heading",
+          "raw": "# 一级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              2
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                2,
+                14
+              ],
+              "style": "heading_1"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "## 二级 **重点** 标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              3
+            ],
+            [
+              10,
+              12
+            ],
+            [
+              18,
+              20
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                3,
+                27
+              ],
+              "style": "heading_2"
+            },
+            {
+              "range": [
+                12,
+                18
+              ],
+              "style": "bold"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "### 三级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              4
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                4,
+                16
+              ],
+              "style": "heading_3"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "#### 四级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              5
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                5,
+                17
+              ],
+              "style": "heading_4"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "##### 五级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              6
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                6,
+                18
+              ],
+              "style": "heading_5"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "###### 六级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              7
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                7,
+                19
+              ],
+              "style": "heading_6"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "source_mode",
+      "mode": "source",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "heading",
+          "raw": "# 一级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                2
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                0,
+                14
+              ],
+              "style": "heading_1"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "## 二级 **重点** 标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                3
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                0,
+                27
+              ],
+              "style": "heading_2"
+            },
+            {
+              "range": [
+                10,
+                12
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                12,
+                18
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                18,
+                20
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "### 三级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                4
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                0,
+                16
+              ],
+              "style": "heading_3"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "#### 四级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                5
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                0,
+                17
+              ],
+              "style": "heading_4"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "##### 五级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                6
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                0,
+                18
+              ],
+              "style": "heading_5"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "heading",
+          "raw": "###### 六级标题",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                7
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                0,
+                19
+              ],
+              "style": "heading_6"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    }
+  ]
+}

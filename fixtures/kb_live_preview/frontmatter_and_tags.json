@@ -1,0 +1,305 @@
+{
+  "schema_version": 1,
+  "name": "frontmatter_and_tags",
+  "description": "Isolated top-of-file YAML frontmatter (excluded from body blocks) and nested `#tags` excluding URL fragments, pure digits, inline code, and code blocks.",
+  "markdown": "---\nid: note-kb-012\ntitle: Frontmatter 与标签\ntags:\n  - meta/frontmatter\n---\n正文含 #父标签/子标签、#rust-2024，排除 [官网](https://pigcode.dev/docs#anchor)、https://pigcode.dev/api#v1、纯数字 #123 与行内 `#code_tag`。\n```bash\n# 代码块内注释不是标签\necho \"#not_a_tag\"\n```",
+  "expected_frontmatter": {
+    "raw": "---\nid: note-kb-012\ntitle: Frontmatter 与标签\ntags:\n  - meta/frontmatter\n---",
+    "yaml": "id: note-kb-012\ntitle: Frontmatter 与标签\ntags:\n  - meta/frontmatter",
+    "line_count": 6
+  },
+  "cases": [
+    {
+      "id": "live_preview_inactive",
+      "mode": "live_preview",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "正文含 #父标签/子标签、#rust-2024，排除 [官网](https://pigcode.dev/docs#anchor)、https://pigcode.dev/api#v1、纯数字 #123 与行内 `#code_tag`。",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              53,
+              54
+            ],
+            [
+              60,
+              94
+            ],
+            [
+              151,
+              152
+            ],
+            [
+              161,
+              162
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                10,
+                30
+              ],
+              "style": "tag"
+            },
+            {
+              "range": [
+                33,
+                43
+              ],
+              "style": "tag"
+            },
+            {
+              "range": [
+                54,
+                60
+              ],
+              "style": "link"
+            },
+            {
+              "range": [
+                97,
+                123
+              ],
+              "style": "link"
+            },
+            {
+              "range": [
+                152,
+                161
+              ],
+              "style": "inline_code"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                10,
+                30
+              ],
+              "target": "父标签/子标签",
+              "kind": "tag"
+            },
+            {
+              "range": [
+                33,
+                43
+              ],
+              "target": "rust-2024",
+              "kind": "tag"
+            },
+            {
+              "range": [
+                54,
+                60
+              ],
+              "target": "https://pigcode.dev/docs#anchor",
+              "kind": "external"
+            },
+            {
+              "range": [
+                97,
+                123
+              ],
+              "target": "https://pigcode.dev/api#v1",
+              "kind": "external"
+            }
+          ]
+        },
+        {
+          "kind": "code_fence",
+          "raw": "```bash\n# 代码块内注释不是标签\necho \"#not_a_tag\"\n```",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              8
+            ],
+            [
+              58,
+              62
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                8,
+                58
+              ],
+              "style": "code_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                62
+              ],
+              "kind": "code_block"
+            }
+          ],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "source_mode",
+      "mode": "source",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "正文含 #父标签/子标签、#rust-2024，排除 [官网](https://pigcode.dev/docs#anchor)、https://pigcode.dev/api#v1、纯数字 #123 与行内 `#code_tag`。",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                10,
+                30
+              ],
+              "style": "tag"
+            },
+            {
+              "range": [
+                33,
+                43
+              ],
+              "style": "tag"
+            },
+            {
+              "range": [
+                53,
+                54
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                54,
+                60
+              ],
+              "style": "link"
+            },
+            {
+              "range": [
+                60,
+                94
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                97,
+                123
+              ],
+              "style": "link"
+            },
+            {
+              "range": [
+                151,
+                152
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                152,
+                161
+              ],
+              "style": "inline_code"
+            },
+            {
+              "range": [
+                161,
+                162
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": [
+            {
+              "range": [
+                10,
+                30
+              ],
+              "target": "父标签/子标签",
+              "kind": "tag"
+            },
+            {
+              "range": [
+                33,
+                43
+              ],
+              "target": "rust-2024",
+              "kind": "tag"
+            },
+            {
+              "range": [
+                53,
+                94
+              ],
+              "target": "https://pigcode.dev/docs#anchor",
+              "kind": "external"
+            },
+            {
+              "range": [
+                97,
+                123
+              ],
+              "target": "https://pigcode.dev/api#v1",
+              "kind": "external"
+            }
+          ]
+        },
+        {
+          "kind": "code_fence",
+          "raw": "```bash\n# 代码块内注释不是标签\necho \"#not_a_tag\"\n```",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                7
+              ],
+              "style": "code_fence_marker"
+            },
+            {
+              "range": [
+                8,
+                58
+              ],
+              "style": "code_block"
+            },
+            {
+              "range": [
+                59,
+                62
+              ],
+              "style": "code_fence_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    }
+  ]
+}

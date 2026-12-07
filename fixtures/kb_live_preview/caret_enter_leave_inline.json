@@ -1,0 +1,393 @@
+{
+  "schema_version": 1,
+  "name": "caret_enter_leave_inline",
+  "description": "Closed-interval expand/collapse across 6 caret/selection states on `**词**` while sibling `**另**` remains collapsed.",
+  "markdown": "前 **词** 中 **另** 后",
+  "expected_frontmatter": null,
+  "cases": [
+    {
+      "id": "outside_before",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 0
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 0
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "前 **词** 中 **另** 后",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [
+            [
+              4,
+              6
+            ],
+            [
+              9,
+              11
+            ],
+            [
+              16,
+              18
+            ],
+            [
+              21,
+              23
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                6,
+                9
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                18,
+                21
+              ],
+              "style": "bold"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "left_boundary",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 4
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 4
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "前 **词** 中 **另** 后",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [
+            [
+              16,
+              18
+            ],
+            [
+              21,
+              23
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                4,
+                6
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                6,
+                9
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                9,
+                11
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                18,
+                21
+              ],
+              "style": "bold"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "inside_word",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 6
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 6
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "前 **词** 中 **另** 后",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [
+            [
+              16,
+              18
+            ],
+            [
+              21,
+              23
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                4,
+                6
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                6,
+                9
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                9,
+                11
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                18,
+                21
+              ],
+              "style": "bold"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "right_boundary",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 11
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 11
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "前 **词** 中 **另** 后",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [
+            [
+              16,
+              18
+            ],
+            [
+              21,
+              23
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                4,
+                6
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                6,
+                9
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                9,
+                11
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                18,
+                21
+              ],
+              "style": "bold"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "outside_after",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 12
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 12
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "前 **词** 中 **另** 后",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [
+            [
+              4,
+              6
+            ],
+            [
+              9,
+              11
+            ],
+            [
+              16,
+              18
+            ],
+            [
+              21,
+              23
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                6,
+                9
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                18,
+                21
+              ],
+              "style": "bold"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "cross_selection",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 0
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 9
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "前 **词** 中 **另** 后",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [
+            [
+              16,
+              18
+            ],
+            [
+              21,
+              23
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                4,
+                6
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                6,
+                9
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                9,
+                11
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                18,
+                21
+              ],
+              "style": "bold"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    }
+  ]
+}

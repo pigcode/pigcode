@@ -1,0 +1,441 @@
+{
+  "schema_version": 1,
+  "name": "fenced_code_and_lang",
+  "description": "Backtick & tilde fenced code blocks with language info strings plus unclosed fence editing state.",
+  "markdown": "```rust\nfn main() {\n    println!(\"你好\");\n}\n```\n\n~~~python\nx = \"#not_a_tag\"\n~~~\n\n```toml\nname = \"unclosed\"",
+  "expected_frontmatter": null,
+  "cases": [
+    {
+      "id": "live_preview_inactive",
+      "mode": "live_preview",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "code_fence",
+          "raw": "```rust\nfn main() {\n    println!(\"你好\");\n}\n```",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              8
+            ],
+            [
+              45,
+              49
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                8,
+                45
+              ],
+              "style": "code_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                49
+              ],
+              "kind": "code_block"
+            }
+          ],
+          "links": []
+        },
+        {
+          "kind": "paragraph",
+          "raw": "",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "code_fence",
+          "raw": "~~~python\nx = \"#not_a_tag\"\n~~~",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              10
+            ],
+            [
+              26,
+              30
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                10,
+                26
+              ],
+              "style": "code_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                30
+              ],
+              "kind": "code_block"
+            }
+          ],
+          "links": []
+        },
+        {
+          "kind": "paragraph",
+          "raw": "",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "code_fence",
+          "raw": "```toml\nname = \"unclosed\"",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                7
+              ],
+              "style": "code_fence_marker"
+            },
+            {
+              "range": [
+                8,
+                25
+              ],
+              "style": "code_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                25
+              ],
+              "kind": "code_block"
+            }
+          ],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "live_preview_rust_fence_active",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 10
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 10
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "code_fence",
+          "raw": "```rust\nfn main() {\n    println!(\"你好\");\n}\n```",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                7
+              ],
+              "style": "code_fence_marker"
+            },
+            {
+              "range": [
+                8,
+                45
+              ],
+              "style": "code_block"
+            },
+            {
+              "range": [
+                46,
+                49
+              ],
+              "style": "code_fence_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                49
+              ],
+              "kind": "code_block"
+            }
+          ],
+          "links": []
+        },
+        {
+          "kind": "paragraph",
+          "raw": "",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "code_fence",
+          "raw": "~~~python\nx = \"#not_a_tag\"\n~~~",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              10
+            ],
+            [
+              26,
+              30
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                10,
+                26
+              ],
+              "style": "code_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                30
+              ],
+              "kind": "code_block"
+            }
+          ],
+          "links": []
+        },
+        {
+          "kind": "paragraph",
+          "raw": "",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "code_fence",
+          "raw": "```toml\nname = \"unclosed\"",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                7
+              ],
+              "style": "code_fence_marker"
+            },
+            {
+              "range": [
+                8,
+                25
+              ],
+              "style": "code_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                25
+              ],
+              "kind": "code_block"
+            }
+          ],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "reading_mode",
+      "mode": "reading",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "code_fence",
+          "raw": "```rust\nfn main() {\n    println!(\"你好\");\n}\n```",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              8
+            ],
+            [
+              45,
+              49
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                8,
+                45
+              ],
+              "style": "code_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                49
+              ],
+              "kind": "code_block"
+            }
+          ],
+          "links": []
+        },
+        {
+          "kind": "paragraph",
+          "raw": "",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "code_fence",
+          "raw": "~~~python\nx = \"#not_a_tag\"\n~~~",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              10
+            ],
+            [
+              26,
+              30
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                10,
+                26
+              ],
+              "style": "code_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                30
+              ],
+              "kind": "code_block"
+            }
+          ],
+          "links": []
+        },
+        {
+          "kind": "paragraph",
+          "raw": "",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [],
+          "replacements": [],
+          "spans": [],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "code_fence",
+          "raw": "```toml\nname = \"unclosed\"",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              8
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                8,
+                25
+              ],
+              "style": "code_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                25
+              ],
+              "kind": "code_block"
+            }
+          ],
+          "links": []
+        }
+      ]
+    }
+  ]
+}

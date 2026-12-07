@@ -1,0 +1,367 @@
+{
+  "schema_version": 1,
+  "name": "math_inline_and_block",
+  "description": "Inline `$E=mc^2$` (excluding `$10`..`$20` currency), multi-line `$$...$$`, and single-line `$$...$$` math blocks.",
+  "markdown": "质能方程 $E=mc^2$ 与价格 $10 到 $20 区分。\n$$\n\\int_0^\\infty e^{-x^2} dx = \\frac{\\sqrt{\\pi}}{2}\n$$\n$$a^2 + b^2 = c^2$$",
+  "expected_frontmatter": null,
+  "cases": [
+    {
+      "id": "live_preview_inactive",
+      "mode": "live_preview",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "质能方程 $E=mc^2$ 与价格 $10 到 $20 区分。",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              13,
+              14
+            ],
+            [
+              20,
+              21
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                14,
+                20
+              ],
+              "style": "inline_math"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "math_block",
+          "raw": "$$\n\\int_0^\\infty e^{-x^2} dx = \\frac{\\sqrt{\\pi}}{2}\n$$",
+          "widget_kind": "math_block",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              3
+            ],
+            [
+              51,
+              54
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                3,
+                51
+              ],
+              "style": "math_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                54
+              ],
+              "kind": "math_block"
+            }
+          ],
+          "links": []
+        },
+        {
+          "kind": "math_block",
+          "raw": "$$a^2 + b^2 = c^2$$",
+          "widget_kind": "math_block",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              2
+            ],
+            [
+              17,
+              19
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                2,
+                17
+              ],
+              "style": "math_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                19
+              ],
+              "kind": "math_block"
+            }
+          ],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "live_preview_inline_math_active",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 14
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 14
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "质能方程 $E=mc^2$ 与价格 $10 到 $20 区分。",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                13,
+                14
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                14,
+                20
+              ],
+              "style": "inline_math"
+            },
+            {
+              "range": [
+                20,
+                21
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "math_block",
+          "raw": "$$\n\\int_0^\\infty e^{-x^2} dx = \\frac{\\sqrt{\\pi}}{2}\n$$",
+          "widget_kind": "math_block",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              3
+            ],
+            [
+              51,
+              54
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                3,
+                51
+              ],
+              "style": "math_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                54
+              ],
+              "kind": "math_block"
+            }
+          ],
+          "links": []
+        },
+        {
+          "kind": "math_block",
+          "raw": "$$a^2 + b^2 = c^2$$",
+          "widget_kind": "math_block",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              2
+            ],
+            [
+              17,
+              19
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                2,
+                17
+              ],
+              "style": "math_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                19
+              ],
+              "kind": "math_block"
+            }
+          ],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "live_preview_block_math_active",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 1,
+          "utf8": 5
+        },
+        "focus": {
+          "block": 1,
+          "utf8": 5
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "质能方程 $E=mc^2$ 与价格 $10 到 $20 区分。",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              13,
+              14
+            ],
+            [
+              20,
+              21
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                14,
+                20
+              ],
+              "style": "inline_math"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        },
+        {
+          "kind": "math_block",
+          "raw": "$$\n\\int_0^\\infty e^{-x^2} dx = \\frac{\\sqrt{\\pi}}{2}\n$$",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                0,
+                2
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                3,
+                51
+              ],
+              "style": "math_block"
+            },
+            {
+              "range": [
+                52,
+                54
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                54
+              ],
+              "kind": "math_block"
+            }
+          ],
+          "links": []
+        },
+        {
+          "kind": "math_block",
+          "raw": "$$a^2 + b^2 = c^2$$",
+          "widget_kind": "math_block",
+          "active": false,
+          "concealed": [
+            [
+              0,
+              2
+            ],
+            [
+              17,
+              19
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                2,
+                17
+              ],
+              "style": "math_block"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [
+            {
+              "range": [
+                0,
+                19
+              ],
+              "kind": "math_block"
+            }
+          ],
+          "links": []
+        }
+      ]
+    }
+  ]
+}

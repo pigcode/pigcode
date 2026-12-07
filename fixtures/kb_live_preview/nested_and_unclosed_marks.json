@@ -1,0 +1,293 @@
+{
+  "schema_version": 1,
+  "name": "nested_and_unclosed_marks",
+  "description": "Nested `**_粗斜_**`, backslash escapes `\\*字面\\*`, intra-word `snake_case_id`, and unclosed `**半截`.",
+  "markdown": "嵌套 **_粗斜_**、转义 \\*字面\\*、标识 snake_case_id 与未闭合 **半截",
+  "expected_frontmatter": null,
+  "cases": [
+    {
+      "id": "live_preview_collapsed",
+      "mode": "live_preview",
+      "selection": null,
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "嵌套 **_粗斜_**、转义 \\*字面\\*、标识 snake_case_id 与未闭合 **半截",
+          "widget_kind": "text",
+          "active": false,
+          "concealed": [
+            [
+              7,
+              9
+            ],
+            [
+              9,
+              10
+            ],
+            [
+              16,
+              17
+            ],
+            [
+              17,
+              19
+            ],
+            [
+              29,
+              30
+            ],
+            [
+              37,
+              38
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                9,
+                17
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                10,
+                16
+              ],
+              "style": "italic"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "live_preview_caret_bold_edge",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 7
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 7
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "嵌套 **_粗斜_**、转义 \\*字面\\*、标识 snake_case_id 与未闭合 **半截",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [
+            [
+              9,
+              10
+            ],
+            [
+              16,
+              17
+            ],
+            [
+              29,
+              30
+            ],
+            [
+              37,
+              38
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                7,
+                9
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                9,
+                17
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                10,
+                16
+              ],
+              "style": "italic"
+            },
+            {
+              "range": [
+                17,
+                19
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "live_preview_caret_inner_italic",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 10
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 10
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "嵌套 **_粗斜_**、转义 \\*字面\\*、标识 snake_case_id 与未闭合 **半截",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [
+            [
+              29,
+              30
+            ],
+            [
+              37,
+              38
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                7,
+                9
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                9,
+                10
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                9,
+                17
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                10,
+                16
+              ],
+              "style": "italic"
+            },
+            {
+              "range": [
+                16,
+                17
+              ],
+              "style": "syntax_marker"
+            },
+            {
+              "range": [
+                17,
+                19
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    },
+    {
+      "id": "live_preview_caret_on_escape",
+      "mode": "live_preview",
+      "selection": {
+        "anchor": {
+          "block": 0,
+          "utf8": 29
+        },
+        "focus": {
+          "block": 0,
+          "utf8": 29
+        }
+      },
+      "expected_blocks": [
+        {
+          "kind": "paragraph",
+          "raw": "嵌套 **_粗斜_**、转义 \\*字面\\*、标识 snake_case_id 与未闭合 **半截",
+          "widget_kind": "text",
+          "active": true,
+          "concealed": [
+            [
+              7,
+              9
+            ],
+            [
+              9,
+              10
+            ],
+            [
+              16,
+              17
+            ],
+            [
+              17,
+              19
+            ],
+            [
+              37,
+              38
+            ]
+          ],
+          "replacements": [],
+          "spans": [
+            {
+              "range": [
+                9,
+                17
+              ],
+              "style": "bold"
+            },
+            {
+              "range": [
+                10,
+                16
+              ],
+              "style": "italic"
+            },
+            {
+              "range": [
+                29,
+                30
+              ],
+              "style": "syntax_marker"
+            }
+          ],
+          "strikes": [],
+          "line_fills": [],
+          "links": []
+        }
+      ]
+    }
+  ]
+}
