@@ -220,14 +220,12 @@ pub enum BrowserAction {
         #[serde(default = "default_wait_timeout", alias = "timeoutMs")]
         timeout_ms: u64,
     },
-    /// Waits for a browser download to finish and optionally copies it into the validated workspace path.
+    /// Waits for a browser download to finish and optionally copies it into the Host-bound workspace path.
     WaitForDownload {
         #[serde(default = "default_wait_timeout", alias = "timeoutMs")]
         timeout_ms: u64,
         #[serde(default, alias = "saveTo", skip_serializing_if = "Option::is_none")]
         save_to: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        workspace_root: Option<String>,
     },
     Dialog {
         accept: bool,
@@ -267,8 +265,6 @@ pub enum BrowserAction {
     UploadFile {
         ref_id: String,
         paths: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        workspace_root: Option<String>,
     },
     Eval {
         expression: String,
@@ -326,6 +322,10 @@ pub struct BrowserApprovalPrompt {
     pub tab_id: String,
     pub action_kind: String,
     pub reason: String,
+    /// Normalized page or target origin (`https://host[:port]`) used to scope session grants.
+    pub origin: Option<String>,
+    /// Whether the Host may offer/persist a per-session grant for this specific prompt.
+    pub can_persist: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,6 +352,9 @@ pub struct BrowserBatchRequest {
     pub actions: Vec<BrowserAction>,
     #[serde(default = "stop_on_navigation_by_default")]
     pub stop_on_navigation: bool,
+    /// Authoritative thread workspace root injected by Host (never deserialized from LLM JSON).
+    #[serde(skip)]
+    pub workspace_root: Option<PathBuf>,
 }
 
 const fn stop_on_navigation_by_default() -> bool {
@@ -582,14 +585,37 @@ impl BrowserRunner {
         if self.cdp.dialog_open() {
             return Err("JavaScript 对话框正在等待回应，请先处理对话框".into());
         }
+        let doc = self.document().await?;
+        self.enforce_document_site_policy(&doc.url)?;
+        let req = BrowserBatchRequest {
+            thread_id: String::new(),
+            run_id: String::new(),
+            tab_id: String::new(),
+            actions: Vec::new(),
+            stop_on_navigation: true,
+            workspace_root: None,
+        };
+        if let Some(reason) = self
+            .sensitive_action(
+                &BrowserAction::Type {
+                    ref_id: None,
+                    text: String::new(),
+                    press_enter: false,
+                },
+                &req,
+            )
+            .await?
+        {
+            return Err(format!("{reason}，请改用 browser_request_human 交由人工输入"));
+        }
         self.cdp
             .input("Input.insertText", json!({ "text": text }))
             .await?;
         Ok(())
     }
 
-    /// Stages PNG/image bytes into a private temp file and injects them into an `<input type="file">`
-    /// matched by `ref_id` after explicit approval through `approval`.
+    /// Stages PNG/image bytes into a private `0o700`/`0o600` temp file and injects them into an
+    /// `<input type="file">` matched by `ref_id` after explicit approval through `approval`.
     #[allow(clippy::too_many_arguments)]
     pub async fn upload_image_bytes(
         &self,
@@ -608,6 +634,9 @@ impl BrowserRunner {
         if image_bytes.len() > 20 * 1024 * 1024 {
             return Err("上传图片超过 20 MiB 上限".into());
         }
+        let doc = self.document().await?;
+        self.enforce_document_site_policy(&doc.url)?;
+        let page_origin = origin_label(&doc.url);
         let clean_name: String = Path::new(filename)
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -627,7 +656,13 @@ impl BrowserRunner {
                 run_id: run_id.to_owned(),
                 tab_id: tab_id.to_owned(),
                 action_kind: "browser_upload_image".to_owned(),
-                reason: format!("向网页控件上传图片 `{clean_name}`（{} 字节）需要确认", image_bytes.len()),
+                reason: format!(
+                    "向站点 {} 的网页控件上传图片 `{clean_name}`（{} 字节）需要确认",
+                    page_origin.as_deref().unwrap_or(&doc.url),
+                    image_bytes.len()
+                ),
+                origin: page_origin,
+                can_persist: false,
             })
             .await?;
         if decision == BrowserApprovalOutcome::Deny {
@@ -639,14 +674,15 @@ impl BrowserRunner {
             tab_id: tab_id.to_owned(),
             actions: Vec::new(),
             stop_on_navigation: true,
+            workspace_root: None,
         };
         let target = self.resolve_ref(ref_id, &req).await?;
-        let stage_dir = std::env::temp_dir().join("pigcode-browser-uploads");
-        std::fs::create_dir_all(&stage_dir).map_err(|e| format!("无法创建上传暂存目录：{e}"))?;
+        let stage_dir = private_upload_stage_dir()?;
         let staged = stage_dir.join(format!("{}-{clean_name}", uuid::Uuid::new_v4().simple()));
-        std::fs::write(&staged, image_bytes).map_err(|e| format!("无法写入暂存图片：{e}"))?;
+        write_private_file(&staged, image_bytes)?;
         let staged_str = staged.to_string_lossy().into_owned();
-        self.cdp
+        let res = self
+            .cdp
             .call(
                 "DOM.setFileInputFiles",
                 json!({
@@ -655,8 +691,15 @@ impl BrowserRunner {
                 }),
             )
             .await
-            .map_err(|e| e.to_string())?;
-        Ok(format!("已向 {ref_id} 注入图片 `{clean_name}`（{} 字节）", image_bytes.len()))
+            .map_err(|e| e.to_string());
+        if res.is_err() {
+            drop(std::fs::remove_file(&staged));
+        }
+        res?;
+        Ok(format!(
+            "已向 {ref_id} 注入图片 `{clean_name}`（{} 字节）",
+            image_bytes.len()
+        ))
     }
 
     /// Runs a safe read-only semantic element query inside an isolated execution world (works on
@@ -901,6 +944,7 @@ impl BrowserRunner {
             .await
             .map_err(|e| e.to_string())?;
         let doc = self.document().await?;
+        self.enforce_document_site_policy(&doc.url)?;
 
         let (b64_data, mime) = if let Some(reference) = ref_id.filter(|s| !s.trim().is_empty()) {
             let req = BrowserBatchRequest {
@@ -909,6 +953,7 @@ impl BrowserRunner {
                 tab_id: String::new(),
                 actions: Vec::new(),
                 stop_on_navigation: true,
+                workspace_root: Some(workspace_root.to_path_buf()),
             };
             let target = self.resolve_ref(reference, &req).await?;
             let resolved = self
@@ -976,6 +1021,22 @@ impl BrowserRunner {
                     .to_owned(),
             )
         } else if let Some(media_url) = url.filter(|s| !s.trim().is_empty()) {
+            let resolved_url = Url::parse(media_url)
+                .or_else(|_| Url::parse(&doc.url).and_then(|base| base.join(media_url)))
+                .map_err(|e| format!("无效的媒体下载 URL：{e}"))?;
+            let resolved_str = resolved_url.as_str();
+            if let Some(origin) = &self.local_chrome_origin {
+                Self::require_chrome_origin(origin, resolved_str)?;
+            }
+            match self
+                .policy
+                .evaluate_url(resolved_str)
+                .map_err(|e| e.to_string())?
+            {
+                SiteAccessDecision::Allow => {}
+                SiteAccessDecision::Deny { reason }
+                | SiteAccessDecision::RequireConfirmation { reason } => return Err(reason),
+            }
             let world = self
                 .cdp
                 .call(
@@ -1403,6 +1464,8 @@ impl BrowserRunner {
                                 tab_id: req.tab_id.clone(),
                                 action_kind: action.kind_name().to_owned(),
                                 reason,
+                                origin: origin_label(url),
+                                can_persist: false,
                             })
                             .await?;
                         if decision == BrowserApprovalOutcome::Deny {
@@ -1499,6 +1562,30 @@ impl BrowserRunner {
                 if let Some(origin) = &self.local_chrome_origin {
                     Self::require_chrome_origin(origin, entry_url)?;
                 }
+                match self
+                    .policy
+                    .evaluate_url(entry_url)
+                    .map_err(|e| e.to_string())?
+                {
+                    SiteAccessDecision::Deny { reason } => return Err(reason),
+                    SiteAccessDecision::RequireConfirmation { reason } => {
+                        let decision = approval
+                            .request_approval(BrowserApprovalPrompt {
+                                thread_id: req.thread_id.clone(),
+                                run_id: req.run_id.clone(),
+                                tab_id: req.tab_id.clone(),
+                                action_kind: action.kind_name().to_owned(),
+                                reason,
+                                origin: origin_label(entry_url),
+                                can_persist: false,
+                            })
+                            .await?;
+                        if decision == BrowserApprovalOutcome::Deny {
+                            return Err("用户拒绝导航至该历史页面".to_owned());
+                        }
+                    }
+                    SiteAccessDecision::Allow => {}
+                }
                 *self.last_snapshot.lock().await = None;
                 self.cdp
                     .call("Page.navigateToHistoryEntry", json!({ "entryId": entry_id }))
@@ -1564,17 +1651,29 @@ impl BrowserRunner {
                 }
                 let res = self
                     .cdp
-                    .call("Page.captureScreenshot", params)
+                    .call("Page.captureScreenshot", params.clone())
                     .await
                     .map_err(|e| e.to_string())?;
-                if let Some(document) = document {
-                    self.require_document(&document).await?;
+                if let Some(document) = &document {
+                    self.require_document(document).await?;
                 }
-                let b64 = res
+                let mut b64 = res
                     .get("data")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "Page.captureScreenshot missing `data` field".to_owned())?
                     .to_owned();
+                const MAX_B64_SCREENSHOT_CHARS: usize = 3_200_000;
+                if b64.len() > MAX_B64_SCREENSHOT_CHARS {
+                    let mut jpeg_params = params;
+                    jpeg_params["format"] = json!("jpeg");
+                    jpeg_params["quality"] = json!(78);
+                    if let Ok(jres) = self.cdp.call("Page.captureScreenshot", jpeg_params).await
+                        && let Some(jb64) = jres.get("data").and_then(Value::as_str)
+                        && jb64.len() < b64.len()
+                    {
+                        b64 = jb64.to_owned();
+                    }
+                }
                 let approx_len = b64.len();
                 screenshot_out = Some(b64);
                 format!("captured screenshot ({approx_len} base64 chars)")
@@ -1741,7 +1840,6 @@ impl BrowserRunner {
             BrowserAction::WaitForDownload {
                 timeout_ms,
                 save_to,
-                workspace_root,
             } => {
                 let already_done: Vec<String> = self
                     .cdp
@@ -1758,13 +1856,14 @@ impl BrowserRunner {
                     return Err(format!("下载已取消：{}", entry.suggested_filename));
                 }
                 let mut final_path = entry.saved_path.clone();
-                if let (Some(src), Some(target_rel)) = (entry.saved_path.as_deref(), save_to.as_deref()) {
-                    let root = workspace_root
+                if let (Some(src), Some(target_rel)) =
+                    (entry.saved_path.as_deref(), save_to.as_deref())
+                {
+                    let root = req
+                        .workspace_root
                         .as_deref()
-                        .map(PathBuf::from)
-                        .or_else(|| std::env::current_dir().ok())
-                        .ok_or_else(|| "无法解析下载保存安全根目录".to_owned())?;
-                    let dest = validate_workspace_write_path(Path::new(target_rel), &root)?;
+                        .ok_or_else(|| "当前会话未绑定工作区根目录，拒绝保存下载文件".to_owned())?;
+                    let dest = validate_workspace_write_path(Path::new(target_rel), root)?;
                     if let Some(parent) = dest.parent() {
                         std::fs::create_dir_all(parent)
                             .map_err(|e| format!("无法创建下载目标目录：{e}"))?;
@@ -1872,38 +1971,48 @@ impl BrowserRunner {
                     .map_err(|e| e.to_string())?;
                 format!("已将 {ref_id} 滚动至可视区域")
             }
-            BrowserAction::UploadFile {
-                ref_id,
-                paths,
-                workspace_root,
-            } => {
+            BrowserAction::UploadFile { ref_id, paths } => {
                 if paths.is_empty() {
                     return Err("upload_file 需要至少一个本地文件路径".into());
                 }
-                let root = workspace_root
+                let root = req
+                    .workspace_root
                     .as_deref()
-                    .map(std::path::PathBuf::from)
-                    .or_else(|| std::env::current_dir().ok())
-                    .ok_or_else(|| "无法解析上传安全根目录".to_owned())?;
+                    .ok_or_else(|| "当前会话未绑定工作区根目录，拒绝上传本地文件".to_owned())?;
                 let mut validated = Vec::with_capacity(paths.len());
                 for p in paths {
-                    let canonical = SitePolicy::validate_upload_path(std::path::Path::new(p), &root)
-                        .map_err(|e| e.to_string())?;
+                    let candidate = if Path::new(p).is_absolute() {
+                        PathBuf::from(p)
+                    } else {
+                        root.join(p)
+                    };
+                    let canonical =
+                        SitePolicy::validate_upload_path(root, &candidate).map_err(|e| e.to_string())?;
                     validated.push(canonical.to_string_lossy().into_owned());
                 }
+                let target = self.resolve_ref(ref_id, req).await?;
+                let page_origin = origin_label(&target.document.url);
+                let paths_preview = validated.join(", ");
                 let decision = approval
                     .request_approval(BrowserApprovalPrompt {
                         thread_id: req.thread_id.clone(),
                         run_id: req.run_id.clone(),
                         tab_id: req.tab_id.clone(),
                         action_kind: action.kind_name().to_owned(),
-                        reason: format!("向网页上传 {} 个本地文件需要确认", validated.len()),
+                        reason: format!(
+                            "向站点 {} 上传 {} 个本地文件需要确认：{}",
+                            page_origin.as_deref().unwrap_or(&target.document.url),
+                            validated.len(),
+                            paths_preview
+                        ),
+                        origin: page_origin,
+                        can_persist: false,
                     })
                     .await?;
                 if decision == BrowserApprovalOutcome::Deny {
                     return Err("用户拒绝了网页文件上传".into());
                 }
-                let target = self.resolve_ref(ref_id, req).await?;
+                self.require_document(&target.document).await?;
                 self.cdp
                     .call(
                         "DOM.setFileInputFiles",
@@ -1917,13 +2026,27 @@ impl BrowserRunner {
                 format!("已向 {ref_id} 设置 {} 个上传文件", validated.len())
             }
             BrowserAction::Eval { expression } => {
+                let current_url = self.current_url.lock().await.clone();
+                let page_origin = origin_label(&current_url);
+                let snippet: String = expression
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(120)
+                    .collect();
                 let decision = approval
                     .request_approval(BrowserApprovalPrompt {
                         thread_id: req.thread_id.clone(),
                         run_id: req.run_id.clone(),
                         tab_id: req.tab_id.clone(),
                         action_kind: action.kind_name().to_owned(),
-                        reason: "在页面内执行自定义 JS 表达式需要确认".to_owned(),
+                        reason: format!(
+                            "在站点 {} 执行自定义 JS 表达式需要确认：`{snippet}`",
+                            page_origin.as_deref().unwrap_or(&current_url)
+                        ),
+                        origin: page_origin,
+                        can_persist: false,
                     })
                     .await?;
                 if decision == BrowserApprovalOutcome::Deny {
@@ -1983,17 +2106,13 @@ impl BrowserRunner {
     async fn wait_for_navigation_settled(&self, target_url: &str) {
         let want_non_blank = !target_url.eq_ignore_ascii_case("about:blank");
         for _ in 0..60 {
-            let Ok(eval) = self
-                .cdp
-                .call(
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": "JSON.stringify({ready: document.readyState, href: location.href, title: document.title})",
-                        "returnByValue": true
-                    }),
-                )
-                .await
-            else {
+            let expr = "JSON.stringify({ready: document.readyState, href: location.href, title: document.title})";
+            let isolated_ctx = self.isolated_world_context_id("pigcode-nav-wait").await;
+            let eval_params = match isolated_ctx {
+                Some(ctx_id) => json!({ "expression": expr, "contextId": ctx_id, "returnByValue": true }),
+                None => json!({ "expression": expr, "returnByValue": true }),
+            };
+            let Ok(eval) = self.cdp.call("Runtime.evaluate", eval_params).await else {
                 break;
             };
             let Some(raw_str) = eval
@@ -2024,6 +2143,32 @@ impl BrowserRunner {
         }
     }
 
+    pub(super) async fn isolated_world_context_id(&self, world_name: &str) -> Option<i64> {
+        let tree = self.cdp.call("Page.getFrameTree", json!({})).await.ok()?;
+        let frame_id = tree["frameTree"]["frame"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())?;
+        let world = self
+            .cdp
+            .call(
+                "Page.createIsolatedWorld",
+                json!({ "frameId": frame_id, "worldName": world_name }),
+            )
+            .await
+            .ok()?;
+        world["executionContextId"].as_i64()
+    }
+
+    fn enforce_document_site_policy(&self, url: &str) -> Result<(), String> {
+        if url.is_empty() || url.eq_ignore_ascii_case("about:blank") {
+            return Ok(());
+        }
+        match self.policy.evaluate_url(url).map_err(|e| e.to_string())? {
+            SiteAccessDecision::Deny { reason } => Err(reason),
+            SiteAccessDecision::Allow | SiteAccessDecision::RequireConfirmation { .. } => Ok(()),
+        }
+    }
+
     async fn read_main_document(&self) -> Result<DocumentVersion, String> {
         let tree = self
             .cdp
@@ -2048,6 +2193,7 @@ impl BrowserRunner {
         if let Some(origin) = &self.local_chrome_origin {
             Self::require_chrome_origin(origin, &url)?;
         }
+        self.enforce_document_site_policy(&url)?;
         let frame_id = field("id")?;
         self.cdp.remember_main_frame(&frame_id);
         Ok(DocumentVersion {
@@ -2347,8 +2493,56 @@ fn extract_quad_center(box_model: &Value) -> Option<(f64, f64)> {
     Some((xs.iter().sum::<f64>() / 4.0, ys.iter().sum::<f64>() / 4.0))
 }
 
+fn origin_label(raw_url: &str) -> Option<String> {
+    crate::profile::BrowserSitePermissionsStore::normalize_origin(raw_url)
+}
+
+fn private_upload_stage_dir() -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("pigcode-browser-uploads-{}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("无法创建私有上传暂存目录：{e}")),
+        }
+        let meta = std::fs::symlink_metadata(&dir)
+            .map_err(|e| format!("无法校验上传暂存目录：{e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("上传暂存目录被符号链接篡改，已拒绝写入".into());
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("无法收紧上传暂存目录权限：{e}"))?;
+        let _ = meta.uid();
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建上传暂存目录：{e}"))?;
+    }
+    Ok(dir)
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("无法创建私有暂存图片：{e}"))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("无法写入私有暂存图片：{e}"))?;
+    Ok(())
+}
+
 /// Validates that a destination file path stays strictly within `workspace_root` (preventing `..`
-/// or symlink traversal outside the workspace when saving downloaded files/media/recordings).
+/// or symlink traversal — including leaf/dangling symlinks — outside the workspace when saving
+/// downloaded files/media/recordings).
 pub fn validate_workspace_write_path(
     target: &Path,
     workspace_root: &Path,
@@ -2374,25 +2568,31 @@ pub fn validate_workspace_write_path(
             other => normalized.push(other),
         }
     }
-    if !normalized.starts_with(&canonical_root) {
+    if !normalized.starts_with(&canonical_root) || normalized == canonical_root {
         return Err(format!(
             "安全策略拒绝写入工作区外路径：{}",
             target.display()
         ));
     }
-    // If an ancestor already exists, ensure it does not symlink outside workspace_root.
-    let mut check = normalized.parent();
-    while let Some(dir) = check {
-        if dir.exists() {
-            let real = dir
-                .canonicalize()
-                .map_err(|e| format!("无法校验目标目录：{e}"))?;
-            if !real.starts_with(&canonical_root) {
-                return Err("目标目录通过符号链接指向工作区之外，已拒绝写入".into());
+    // Walk every relative segment beneath `canonical_root` with `symlink_metadata` so neither
+    // intermediate directories nor the leaf file (including dangling symlinks) can point outside.
+    let rel = normalized
+        .strip_prefix(&canonical_root)
+        .map_err(|_| "保存路径不允许越出工作区根目录".to_owned())?;
+    let mut cursor = canonical_root.clone();
+    for comp in rel.components() {
+        cursor.push(comp);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("目标路径或其上级包含符号链接，已拒绝写入".into());
+                }
             }
-            break;
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                break;
+            }
+            Err(err) => return Err(format!("无法校验目标路径安全性：{err}")),
         }
-        check = dir.parent();
     }
     Ok(normalized)
 }
@@ -2520,6 +2720,7 @@ mod tests {
             tab_id: "tab_1".to_owned(),
             stop_on_navigation: true,
             actions,
+            workspace_root: None,
         }
     }
 

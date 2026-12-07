@@ -185,7 +185,7 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   echo "Creating ${DMG_NAME}..."
   DMG_STAGE="${STAGE_ROOT}/dmg-root"
   mkdir -p "${DMG_STAGE}"
-  cp -R "${APP_DIR}" "${DMG_STAGE}/Pigcode.app"
+  ditto "${APP_DIR}" "${DMG_STAGE}/Pigcode.app"
   ln -s /Applications "${DMG_STAGE}/Applications"
   hdiutil create \
     -volname "Pigcode" \
@@ -236,6 +236,25 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   codesign --force --options runtime --timestamp \
     --sign "${APPLE_SIGNING_IDENTITY}" \
     "${CLI_STAGE}/pigcode"
+  if [[ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" || ( -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ) ]]; then
+    CLI_NOTARY_ZIP="${STAGE_ROOT}/${CLI_DIR_NAME}-notary.zip"
+    ditto -c -k --keepParent "${CLI_STAGE}" "${CLI_NOTARY_ZIP}"
+    if [[ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
+      echo "Submitting ${CLI_DIR_NAME} CLI bundle for Apple notarization (keychain profile)..."
+      xcrun notarytool submit "${CLI_NOTARY_ZIP}" \
+        --keychain-profile "${APPLE_NOTARY_KEYCHAIN_PROFILE}" \
+        --wait
+    else
+      echo "Submitting ${CLI_DIR_NAME} CLI bundle for Apple notarization (Apple ID)..."
+      xcrun notarytool submit "${CLI_NOTARY_ZIP}" \
+        --apple-id "${APPLE_ID}" \
+        --team-id "${APPLE_TEAM_ID}" \
+        --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+        --wait
+    fi
+    xcrun stapler staple "${CLI_STAGE}/browser-engine/Pigcode Browser Engine.app" || true
+    rm -f "${CLI_NOTARY_ZIP}"
+  fi
 fi
 if [[ -f "${REPO_ROOT}/LICENSE" ]]; then
   cp "${REPO_ROOT}/LICENSE" "${CLI_STAGE}/"

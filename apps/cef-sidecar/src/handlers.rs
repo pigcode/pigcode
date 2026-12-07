@@ -3,26 +3,28 @@
 //! Pigcode's `BrowserEvent` IPC stream.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use cef::rc::Rc as _;
 use cef::{
     App, BeforeDownloadCallback, Browser, BrowserProcessHandler, BrowserSettings, CefString,
-    Client, CommandLine, ContextMenuHandler, ContextMenuParams, CursorInfo, CursorType,
-    DevToolsMessageObserver, DictionaryValue, DisplayHandler, DownloadHandler, DownloadItem,
-    DownloadItemCallback, Errorcode, Frame, ImplApp, ImplBeforeDownloadCallback, ImplBrowser,
+    CefStringList, Client, CommandLine, ContextMenuHandler, ContextMenuParams, CursorInfo,
+    CursorType, DevToolsMessageObserver, DialogHandler, DictionaryValue, DisplayHandler,
+    DownloadHandler, DownloadItem, DownloadItemCallback, Errorcode, FileDialogCallback,
+    FileDialogMode, Frame, ImplApp, ImplBeforeDownloadCallback, ImplBrowser,
     ImplBrowserProcessHandler, ImplClient, ImplCommandLine, ImplContextMenuHandler,
-    ImplDevToolsMessageObserver, ImplDisplayHandler, ImplDownloadHandler, ImplDownloadItem,
-    ImplFrame, ImplLifeSpanHandler, ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel,
-    ImplPermissionHandler, ImplPermissionPromptCallback, ImplRenderHandler, LifeSpanHandler,
-    LoadHandler, LogSeverity, MediaAccessCallback, MenuModel, PaintElementType, PermissionHandler,
-    PermissionPromptCallback, PermissionRequestResult, PopupFeatures, Range, Rect, RenderHandler,
-    RunContextMenuCallback, ScreenInfo, WindowInfo, WindowOpenDisposition, WrapApp,
-    WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler, WrapDevToolsMessageObserver,
-    WrapDisplayHandler, WrapDownloadHandler, WrapLifeSpanHandler, WrapLoadHandler,
-    WrapPermissionHandler, WrapRenderHandler, sys, wrap_app, wrap_browser_process_handler,
-    wrap_client, wrap_context_menu_handler, wrap_dev_tools_message_observer, wrap_display_handler,
+    ImplDevToolsMessageObserver, ImplDialogHandler, ImplDisplayHandler, ImplDownloadHandler,
+    ImplDownloadItem, ImplFileDialogCallback, ImplFrame, ImplLifeSpanHandler, ImplLoadHandler,
+    ImplMediaAccessCallback, ImplMenuModel, ImplPermissionHandler, ImplPermissionPromptCallback,
+    ImplRenderHandler, LifeSpanHandler, LoadHandler, LogSeverity, MediaAccessCallback, MenuModel,
+    PaintElementType, PermissionHandler, PermissionPromptCallback, PermissionRequestResult,
+    PopupFeatures, Range, Rect, RenderHandler, RunContextMenuCallback, ScreenInfo, WindowInfo,
+    WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler,
+    WrapDevToolsMessageObserver, WrapDialogHandler, WrapDisplayHandler, WrapDownloadHandler,
+    WrapLifeSpanHandler, WrapLoadHandler, WrapPermissionHandler, WrapRenderHandler, sys, wrap_app,
+    wrap_browser_process_handler, wrap_client, wrap_context_menu_handler,
+    wrap_dev_tools_message_observer, wrap_dialog_handler, wrap_display_handler,
     wrap_download_handler, wrap_life_span_handler, wrap_load_handler, wrap_permission_handler,
     wrap_render_handler,
 };
@@ -32,8 +34,8 @@ use cef::{
 };
 use pigcode_browser_engine::{
     BrowserEvent, BrowserSitePermissionsStore, CdpEvent, DiagnosticsBuffer, DiagnosticsDelta,
-    DownloadEntry, FrameDelivery, ImeCursorRect, PopupOverlayFrame, SitePermissionDecision,
-    SitePermissionKind, bgra_to_rgba_in_place, write_shm_frame,
+    DownloadEntry, FrameDelivery, ImeCursorRect, PopupOverlayFrame, SiteAccessDecision,
+    SitePermissionDecision, SitePermissionKind, SitePolicy, bgra_to_rgba_in_place, write_shm_frame,
 };
 
 #[cfg(target_os = "macos")]
@@ -443,12 +445,33 @@ wrap_load_handler! {
 wrap_life_span_handler! {
     pub struct PigcodeLifeSpanHandler {
         shared: Arc<Mutex<TabShared>>,
+        profile_dir: PathBuf,
+        open_browsers: Arc<AtomicUsize>,
     }
 
     impl LifeSpanHandler {
-        /// Intercepts `target="_blank"` and `window.open(...)` links (such as Baidu search results
+        fn on_after_created(&self, _browser: Option<&mut Browser>) {
+            self.open_browsers.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            let mut current = self.open_browsers.load(Ordering::Acquire);
+            while current > 0 {
+                match self.open_browsers.compare_exchange_weak(
+                    current,
+                    current - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+
+        /// Intercepts `target="_blank"` and `window.open(...)` links (such as search results
         /// or external doc links) so they load cleanly in the current Pigcode Browser tab instead
-        /// of spawning an unattached native Chromium popup window.
+        /// of spawning an unattached native Chromium popup window, subject to [`SitePolicy`].
         fn on_before_popup(
             &self,
             browser: Option<&mut Browser>,
@@ -467,6 +490,10 @@ wrap_life_span_handler! {
         ) -> ::std::os::raw::c_int {
             if let Some(url) = target_url.map(|u| u.to_string())
                 && (url.starts_with("http://") || url.starts_with("https://"))
+                && matches!(
+                    SitePolicy::load_from_profile(&self.profile_dir).evaluate_url(&url),
+                    Ok(SiteAccessDecision::Allow)
+                )
                 && let Some(b) = browser
                 && let Some(main) = b.main_frame()
             {
@@ -474,6 +501,31 @@ wrap_life_span_handler! {
                     s.url = url.clone();
                 }
                 main.load_url(Some(&CefString::from(url.as_str())));
+            }
+            1
+        }
+    }
+}
+
+// Cancels native OS file-chooser modals in OSR mode so `<input type="file">` clicks
+// never block headless or windowless sessions; file uploads go through explicit CDP.
+wrap_dialog_handler! {
+    pub struct PigcodeFileDialogHandler;
+
+    impl DialogHandler {
+        fn on_file_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            _mode: FileDialogMode,
+            _title: Option<&CefString>,
+            _default_file_path: Option<&CefString>,
+            _accept_filters: Option<&mut CefStringList>,
+            _accept_extensions: Option<&mut CefStringList>,
+            _accept_descriptions: Option<&mut CefStringList>,
+            callback: Option<&mut FileDialogCallback>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(cb) = callback {
+                cb.cancel();
             }
             1
         }
@@ -524,7 +576,7 @@ wrap_dev_tools_message_observer! {
             success: i32,
             result: Option<&[u8]>,
         ) {
-            if (FIRST_DIAGNOSTIC_CDP_ID..=FIRST_DIAGNOSTIC_CDP_ID + 1).contains(&message_id) {
+            if (FIRST_DIAGNOSTIC_CDP_ID..=FIRST_DIAGNOSTIC_CDP_ID + 2).contains(&message_id) {
                 return;
             }
             let parsed = result
@@ -535,6 +587,14 @@ wrap_dev_tools_message_observer! {
                 call_id: message_id,
                 ok: success != 0,
                 result: parsed,
+            });
+        }
+
+        fn on_dev_tools_agent_detached(&self, _browser: Option<&mut Browser>) {
+            (self.sink)(BrowserEvent::CdpEvent {
+                tab_id: self.tab_id.clone(),
+                method: "Inspector.detached".to_owned(),
+                params: serde_json::json!({ "reason": "cef_devtools_agent_detached" }),
             });
         }
 
@@ -551,11 +611,13 @@ wrap_dev_tools_message_observer! {
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
                 .unwrap_or_else(|| serde_json::json!({}));
 
-            // Console messages also arrive through the display handler with source and line
-            // information. Only ingest CDP's network events into the sidecar ring.
+            // Track request URLs (`requestWillBeSent`), HTTP/network failures, and Chromium `Log.entryAdded`.
             if matches!(
                 method_str.as_str(),
-                "Network.responseReceived" | "Network.loadingFailed"
+                "Network.requestWillBeSent"
+                    | "Network.responseReceived"
+                    | "Network.loadingFailed"
+                    | "Log.entryAdded"
             ) {
                 let delta = {
                     let mut buf = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
@@ -630,7 +692,16 @@ wrap_download_handler! {
                 .as_ref()
                 .map(|item| CefString::from(&item.url()).to_string())
                 .unwrap_or_default();
-            let _ = std::fs::create_dir_all(&self.download_dir);
+            if std::fs::create_dir_all(&self.download_dir).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &self.download_dir,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+            }
             let target_path = self.download_dir.join(format!("{id}-{clean_name}"));
             let target_str = target_path.to_string_lossy().into_owned();
             if let Some(cb) = callback {
@@ -791,6 +862,7 @@ pub struct TabHandlers {
     pub life_span: LifeSpanHandler,
     pub context_menu: ContextMenuHandler,
     pub dialog: cef::JsdialogHandler,
+    pub file_dialog: DialogHandler,
     pub download: DownloadHandler,
     pub permission: PermissionHandler,
 }
@@ -801,6 +873,9 @@ wrap_client! {
     }
 
     impl Client {
+        fn dialog_handler(&self) -> Option<DialogHandler> {
+            Some(self.handlers.file_dialog.clone())
+        }
         fn jsdialog_handler(&self) -> Option<cef::JsdialogHandler> {
             Some(self.handlers.dialog.clone())
         }
@@ -859,9 +934,15 @@ wrap_app! {
             let Some(cmd) = command_line else { return };
             cmd.append_switch(Some(&CefString::from("disable-background-timer-throttling")));
             cmd.append_switch(Some(&CefString::from("disable-renderer-backgrounding")));
-            // Keep macOS dev/ad-hoc runs from blocking on Keychain unlock prompts.
+            // Only bypass Keychain prompts in debug/explicitly opted-in test environments;
+            // production builds must encrypt persistent cookies via the real macOS Keychain.
             #[cfg(target_os = "macos")]
-            cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
+            if cfg!(debug_assertions)
+                || std::env::var_os("PIGCODE_CEF_MOCK_KEYCHAIN").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+            {
+                cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
+            }
             if self.headless {
                 #[cfg(target_os = "linux")]
                 cmd.append_switch_with_value(

@@ -220,12 +220,14 @@ impl BrowserRunner {
             };
             let check = async {
                 loop {
+                    let ctx_id = self.isolated_world_context_id("pigcode-wait").await;
+                    let params = match ctx_id {
+                        Some(id) => json!({ "expression": expr, "contextId": id, "returnByValue": true }),
+                        None => json!({ "expression": expr, "returnByValue": true }),
+                    };
                     let res = self
                         .cdp
-                        .call(
-                            "Runtime.evaluate",
-                            json!({ "expression": expr, "returnByValue": true }),
-                        )
+                        .call("Runtime.evaluate", params)
                         .await
                         .map_err(|e| e.to_string())?;
                     if res["result"]["value"] == true {
@@ -266,12 +268,14 @@ impl BrowserRunner {
             let doc = self.document().await?;
             loop {
                 self.require_document(&doc).await?;
+                let ctx_id = self.isolated_world_context_id("pigcode-wait").await;
+                let params = match ctx_id {
+                    Some(id) => json!({"expression":expression,"contextId":id,"returnByValue":true}),
+                    None => json!({"expression":expression,"returnByValue":true}),
+                };
                 let res = self
                     .cdp
-                    .call(
-                        "Runtime.evaluate",
-                        json!({"expression":expression,"returnByValue":true}),
-                    )
+                    .call("Runtime.evaluate", params)
                     .await
                     .map_err(|e| e.to_string())?;
                 if res.get("exceptionDetails").is_some() {
@@ -380,7 +384,8 @@ impl BrowserRunner {
         let activating = match action {
             BrowserAction::Click { .. }
             | BrowserAction::DoubleClick { .. }
-            | BrowserAction::TripleClick { .. } => true,
+            | BrowserAction::TripleClick { .. }
+            | BrowserAction::Drag { .. } => true,
             BrowserAction::PressKey { key, modifiers } => matches!(
                 super::KeyStroke::parse(key, modifiers)?.key.as_str(),
                 "Enter" | " "
@@ -448,8 +453,22 @@ impl BrowserRunner {
                 BrowserAction::Click {
                     coordinate: Some([x, y]),
                     ..
-                } if x.is_finite() && y.is_finite() => json!([x, y]),
-                BrowserAction::PressKey { .. } => Value::Null,
+                }
+                | BrowserAction::TripleClick {
+                    coordinate: Some([x, y]),
+                    ..
+                }
+                | BrowserAction::Drag { start: [x, y], .. }
+                    if x.is_finite() && y.is_finite() =>
+                {
+                    json!([x, y])
+                }
+                BrowserAction::Type { ref_id: None, .. } | BrowserAction::PressKey { .. } => {
+                    Value::Null
+                }
+                BrowserAction::Type {
+                    ref_id: Some(r), ..
+                } if r.trim().is_empty() => Value::Null,
                 _ => return Err("无效的浏览器输入目标".into()),
             };
             let inspect = r#"function(point,info) {
@@ -466,12 +485,14 @@ impl BrowserRunner {
                 return {unavailable:true};
             }"#;
             let expr = format!("({inspect})({point}, {CONTROL_INFO})");
+            let ctx_id = self.isolated_world_context_id("pigcode-control-info").await;
+            let eval_params = match ctx_id {
+                Some(id) => json!({"expression":expr,"contextId":id,"returnByValue":true}),
+                None => json!({"expression":expr,"returnByValue":true}),
+            };
             let data = self
                 .cdp
-                .call(
-                    "Runtime.evaluate",
-                    json!({"expression":expr,"returnByValue":true}),
-                )
+                .call("Runtime.evaluate", eval_params)
                 .await
                 .map_err(|e| e.to_string())?;
             if data.get("exceptionDetails").is_some() {
@@ -529,6 +550,8 @@ fn sensitive_reason(
                 "one-time password",
                 "authenticator",
                 "password",
+                "密码",
+                "口令",
                 "验证码",
                 "动态口令",
                 "两步验证",

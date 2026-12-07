@@ -468,9 +468,15 @@ where
 
     let mut events_rx = state.events_tx.subscribe();
     let writer_task = tokio::spawn(async move {
-        while let Ok(evt) = events_rx.recv().await {
-            if write_ipc_frame(&mut writer, &evt).await.is_err() {
-                break;
+        loop {
+            match events_rx.recv().await {
+                Ok(evt) => {
+                    if write_ipc_frame(&mut writer, &evt).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -1686,6 +1692,7 @@ mod tests {
                 thread_id: "th_1".to_owned(),
                 run_id: "run_1".to_owned(),
                 tab_id: "tab_live".to_owned(),
+                workspace_root: None,
                 actions: vec![
                     BrowserAction::Snapshot {
                         max_bytes: 10_240,

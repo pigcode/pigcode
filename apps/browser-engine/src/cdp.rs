@@ -339,6 +339,14 @@ impl DiagnosticsBuffer {
         self.network.iter().cloned().collect()
     }
 
+    fn truncate_diag_str(input: String, max_chars: usize) -> String {
+        if input.chars().count() <= max_chars {
+            return input;
+        }
+        let prefix: String = input.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{prefix}...")
+    }
+
     pub fn push_console(
         &mut self,
         level: &str,
@@ -346,6 +354,8 @@ impl DiagnosticsBuffer {
         url: Option<String>,
         line: Option<u32>,
     ) -> ConsoleDiagnostic {
+        let message = Self::truncate_diag_str(message, 1024);
+        let url = url.map(|u| Self::truncate_diag_str(u, 512));
         let seq = self.next_seq;
         self.next_seq += 1;
         if self.console.len() >= self.max_entries {
@@ -373,6 +383,8 @@ impl DiagnosticsBuffer {
         url: Option<String>,
         line: Option<u32>,
     ) {
+        let message = Self::truncate_diag_str(message, 1024);
+        let url = url.map(|u| Self::truncate_diag_str(u, 512));
         let seq = self.next_seq;
         self.next_seq += 1;
         if self.all_console.len() >= self.max_entries * 2 {
@@ -414,6 +426,8 @@ impl DiagnosticsBuffer {
         status: Option<u16>,
         reason: String,
     ) -> NetworkFailureDiagnostic {
+        let url = Self::truncate_diag_str(url, 512);
+        let reason = Self::truncate_diag_str(reason, 512);
         let seq = self.next_seq;
         self.next_seq += 1;
         if self.network.len() >= self.max_entries {
@@ -448,6 +462,8 @@ impl DiagnosticsBuffer {
         ok: bool,
         reason: String,
     ) {
+        let url = Self::truncate_diag_str(url, 512);
+        let reason = Self::truncate_diag_str(reason, 512);
         let seq = self.next_seq;
         self.next_seq += 1;
         if self.all_network.len() >= self.max_entries * 2 {

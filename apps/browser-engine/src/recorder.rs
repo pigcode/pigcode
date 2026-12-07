@@ -66,8 +66,9 @@ pub fn compile_recording_to_skill_md(session: &RecordingSession) -> Result<Skill
     let mut steps_md = String::new();
 
     if let Some(url) = session.start_url.as_deref().filter(|u| !u.is_empty()) {
+        let safe_url = strip_url_query_and_fragment(url);
         steps_md.push_str(&format!(
-            "0. 调用 `browser_open` 打开 `{url}`，记录返回的 `tabId` 并用于后续步骤。\n"
+            "0. 调用 `browser_open` 打开 `{safe_url}`，记录返回的 `tabId` 并用于后续步骤。\n"
         ));
     }
 
@@ -75,8 +76,9 @@ pub fn compile_recording_to_skill_md(session: &RecordingSession) -> Result<Skill
         let num = idx + 1;
         match step {
             RecordedAction::Navigate { url } => {
+                let safe_url = strip_url_query_and_fragment(url);
                 steps_md.push_str(&format!(
-                    "{num}. 调用 `browser_run` 执行 `navigate` 动作，将 `url` 设置为 `{url}`。\n"
+                    "{num}. 调用 `browser_run` 执行 `navigate` 动作，将 `url` 设置为 `{safe_url}`。\n"
                 ));
             }
             RecordedAction::ClickElement {
@@ -98,7 +100,7 @@ pub fn compile_recording_to_skill_md(session: &RecordingSession) -> Result<Skill
                 is_sensitive,
                 parameter_name,
             } => {
-                if *is_sensitive {
+                if *is_sensitive || is_sensitive_field_name(field_name) {
                     steps_md.push_str(&format!(
                         "{num}. 定位敏感字段「{field_name}」后，**严禁代填明文凭据**，调用 `browser_request_human` 请用户在内置浏览器中人工完成输入。\n"
                     ));
@@ -167,11 +169,55 @@ fn sanitize_slug(raw: &str) -> Result<String, String> {
     Ok(trimmed)
 }
 
+fn strip_url_query_and_fragment(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) => {
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => raw
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(raw)
+            .to_owned(),
+    }
+}
+
+fn is_sensitive_field_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "otp",
+        "2fa",
+        "cvv",
+        "密码",
+        "口令",
+        "验证码",
+        "私钥",
+        "令牌",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
 fn escape_yaml_scalar(raw: &str) -> String {
     let cleaned = raw.replace(['\r', '\n'], " ");
     let trimmed = cleaned.trim();
-    if trimmed.contains(':') || trimmed.contains('#') || trimmed.starts_with('"') {
-        format!("\"{}\"", trimmed.replace('"', "\\\""))
+    let needs_quote = trimmed.is_empty()
+        || trimmed.starts_with(['-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`'])
+        || trimmed.contains([':', '#', '"', '\\', '\t', '{', '}', '[', ']'])
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~"
+        );
+    if needs_quote {
+        serde_json::to_string(trimmed).unwrap_or_else(|_| "\"\"".to_owned())
     } else {
         trimmed.to_owned()
     }

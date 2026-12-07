@@ -59,6 +59,19 @@ ditto "$CEF_DIR/Chromium Embedded Framework.framework" "$APP/Contents/Frameworks
 find "$APP/Contents/Frameworks/Chromium Embedded Framework.framework/Resources" \
   -maxdepth 1 -name '*.lproj' ! -name 'en.lproj' ! -name 'zh_CN.lproj' -exec rm -rf {} +
 
+# Bundle mandatory Chromium & CEF third-party license notices inside the app bundle.
+if [[ -f "$CEF_DIR/CREDITS.html" ]]; then
+  cp "$CEF_DIR/CREDITS.html" "$APP/Contents/Resources/CREDITS.html"
+else
+  echo "ERROR: CREDITS.html not found under CEF_DIR='$CEF_DIR'" >&2
+  exit 1
+fi
+if [[ -f "$CEF_DIR/LICENSE.txt" ]]; then
+  cp "$CEF_DIR/LICENSE.txt" "$APP/Contents/Resources/CEF_LICENSE.txt"
+else
+  cp "$SIDECAR_DIR/THIRD_PARTY_CEF_LICENSE.txt" "$APP/Contents/Resources/CEF_LICENSE.txt"
+fi
+
 SIGN_ID="${MAC_APP_SIGN:--}"
 SIGN_OPTIONS=()
 if [[ "$SIGN_ID" != "-" ]]; then SIGN_OPTIONS+=(--options runtime --timestamp); fi
@@ -92,10 +105,20 @@ for SUFFIX in "Helper" "Helper (GPU)" "Helper (Renderer)" "Helper (Plugin)" "Hel
 </dict></plist>
 PLIST
   /usr/bin/plutil -convert xml1 "$HAPP/Contents/Info.plist"
+  codesign --force ${SIGN_OPTIONS[@]+"${SIGN_OPTIONS[@]}"} --entitlements "$STAGE/helper-entitlements.plist" --sign "$SIGN_ID" "$HAPP/Contents/MacOS/$HNAME"
   codesign --force ${SIGN_OPTIONS[@]+"${SIGN_OPTIONS[@]}"} --entitlements "$STAGE/helper-entitlements.plist" --sign "$SIGN_ID" "$HAPP"
 done
 
-codesign --force --deep ${SIGN_OPTIONS[@]+"${SIGN_OPTIONS[@]}"} --sign "$SIGN_ID" "$APP/Contents/Frameworks/Chromium Embedded Framework.framework"
+# Sign Chromium Embedded Framework inside-out (never use deprecated `codesign --deep`).
+CEF_FW="$APP/Contents/Frameworks/Chromium Embedded Framework.framework"
+if [[ -d "$CEF_FW/Libraries" ]]; then
+  while IFS= read -r -d '' dylib; do
+    codesign --force ${SIGN_OPTIONS[@]+"${SIGN_OPTIONS[@]}"} --sign "$SIGN_ID" "$dylib"
+  done < <(find "$CEF_FW/Libraries" -type f \( -name '*.dylib' -o -name '*.so' \) -print0)
+fi
+codesign --force ${SIGN_OPTIONS[@]+"${SIGN_OPTIONS[@]}"} --sign "$SIGN_ID" "$CEF_FW/Chromium Embedded Framework"
+codesign --force ${SIGN_OPTIONS[@]+"${SIGN_OPTIONS[@]}"} --sign "$SIGN_ID" "$CEF_FW"
+codesign --force ${SIGN_OPTIONS[@]+"${SIGN_OPTIONS[@]}"} --sign "$SIGN_ID" "$APP/Contents/MacOS/pigcode-cef-engine"
 codesign --force ${SIGN_OPTIONS[@]+"${SIGN_OPTIONS[@]}"} --sign "$SIGN_ID" "$APP"
 codesign --verify --deep --strict "$APP"
 rm "$STAGE/helper-entitlements.plist"

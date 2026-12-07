@@ -24,6 +24,10 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: apps/cef-sidecar/Cargo.toml
+          command: check
 
   rust:
     name: Rust check, clippy, schema & test (${{ matrix.os }})

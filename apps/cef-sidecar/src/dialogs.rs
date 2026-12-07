@@ -11,21 +11,26 @@ use pigcode_browser_engine::{BrowserEvent, ipc::BrowserDialog};
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 #[derive(Clone)]
 pub struct DialogSlot {
     tab: String,
     sink: EventSink,
+    active_clients: Arc<AtomicUsize>,
     pending: Rc<RefCell<Option<(BrowserDialog, JsdialogCallback)>>>,
 }
 
 impl DialogSlot {
-    pub fn new(tab: String, sink: EventSink) -> Self {
+    pub fn new(tab: String, sink: EventSink, active_clients: Arc<AtomicUsize>) -> Self {
         Self {
             tab,
             sink,
+            active_clients,
             pending: Rc::default(),
         }
     }
@@ -39,6 +44,11 @@ impl DialogSlot {
     ) -> i32 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let Some(callback) = cb else { return 0 };
+        if self.active_clients.load(Ordering::Acquire) == 0 {
+            let empty = CefString::from("");
+            callback.cont(0, Some(&empty));
+            return 1;
+        }
         let state = BrowserDialog {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             kind: kind.into(),

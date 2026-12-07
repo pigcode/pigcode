@@ -22,9 +22,13 @@ def stage(platform, sdk, binaries, destination):
         files["libcef.so"] = sdk / "libcef.so"
         files["chrome-sandbox"] = sdk / "chrome-sandbox"
         libraries = sdk.glob("*.so*")
-    for source in [*libraries, sdk / "vk_swiftshader_icd.json", sdk / "LICENSE.txt"]:
+    for source in [*libraries, sdk / "vk_swiftshader_icd.json"]:
         if source.is_file():
             files[source.name] = source
+    cef_license = sdk / "LICENSE.txt"
+    if not cef_license.is_file():
+        cef_license = Path(__file__).resolve().parents[1] / "THIRD_PARTY_CEF_LICENSE.txt"
+    files["CEF_LICENSE.txt"] = cef_license
     for name, source in files.items():
         if not source.is_file():
             raise FileNotFoundError(f"CEF distribution is missing {source}")

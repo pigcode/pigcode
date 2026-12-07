@@ -169,7 +169,11 @@ impl SitePolicy {
             });
         }
 
-        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let host = parsed
+            .host_str()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         if host.is_empty() {
             return Ok(SiteAccessDecision::Deny {
                 reason: "目标 URL 缺少合法主机名".to_owned(),
@@ -205,6 +209,28 @@ impl SitePolicy {
         Ok(SiteAccessDecision::Allow)
     }
 
+    /// Loads user/enterprise browser site policy from `<profileDir>/browser-site-policy.json`.
+    /// Missing file falls back to `Default`; malformed/unreadable existing file fails closed.
+    #[must_use]
+    pub fn load_from_profile(profile_dir: &Path) -> Self {
+        let path = profile_dir.join("browser-site-policy.json");
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str::<Self>(&raw).unwrap_or_else(|_| Self {
+                http_https_only: true,
+                allowed_domains: vec!["__policy_parse_failed__".to_owned()],
+                denied_domains: Vec::new(),
+                sensitive_domains: Vec::new(),
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => Self {
+                http_https_only: true,
+                allowed_domains: vec!["__policy_read_failed__".to_owned()],
+                denied_domains: Vec::new(),
+                sensitive_domains: Vec::new(),
+            },
+        }
+    }
+
     /// Confines `DOM.setFileInputFiles` uploads strictly inside the active session workspace root.
     pub fn validate_upload_path(
         workspace_root: &Path,
@@ -234,10 +260,15 @@ impl SitePolicy {
 
 fn host_matches(host: &str, pattern: &str) -> bool {
     let p = pattern.trim().to_ascii_lowercase();
+    let p = p
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .trim_end_matches('.');
     if p.is_empty() {
         return false;
     }
-    host == p || host.ends_with(&format!(".{p}"))
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h == p || h.ends_with(&format!(".{p}"))
 }
 
 /// Validates an explicitly configured browser endpoint without contacting it.
@@ -342,17 +373,50 @@ impl BrowserSitePermissionsStore {
         std::fs::create_dir_all(profile_dir).map_err(|e| format!("无法创建配置目录：{e}"))?;
         let path = Self::file_path(profile_dir);
         let raw = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, raw).map_err(|e| format!("无法保存站点权限配置：{e}"))
+        let tmp = profile_dir.join(format!(
+            ".{}.{}.{}.tmp",
+            Self::FILE_NAME,
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        {
+            use std::io::Write as _;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp)
+                .map_err(|e| format!("无法创建站点权限临时文件：{e}"))?;
+            file.write_all(raw.as_bytes())
+                .map_err(|e| format!("无法写入站点权限配置：{e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("无法刷盘站点权限配置：{e}"))?;
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            drop(std::fs::remove_file(&tmp));
+            format!("无法提交站点权限配置：{e}")
+        })
     }
 
     #[must_use]
     pub fn normalize_origin(raw: &str) -> Option<String> {
         let trimmed = raw.trim();
-        let parsed = Url::parse(trimmed)
+        let mut parsed = Url::parse(trimmed)
             .or_else(|_| Url::parse(&format!("https://{trimmed}")))
             .ok()?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return None;
+        }
+        if let Some(clean) = parsed
+            .host_str()
+            .filter(|h| h.ends_with('.'))
+            .map(|h| h.trim_end_matches('.').to_owned())
+        {
+            parsed.set_host(Some(&clean)).ok()?;
         }
         let origin = parsed.origin().ascii_serialization();
         (origin != "null").then_some(origin)

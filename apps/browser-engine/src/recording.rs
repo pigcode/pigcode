@@ -13,7 +13,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::runner::{BrowserAction, BrowserBatchRequest, BrowserRunner, validate_workspace_write_path};
+use crate::runner::{
+    BrowserAction, BrowserApprovalGate, BrowserBatchRequest, BrowserRunner,
+    validate_workspace_write_path,
+};
 
 /// Output video/animation format for browser recording.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -236,17 +239,28 @@ pub async fn encode_recording_to_file(
         return Ok((dest, RecordingFormat::Webm, webm_bytes.len()));
     }
 
-    let gif_bytes = encode_animated_gif(&recording.frames, recording.show_cursor, recording.max_width)?;
-    let final_dest = if recording.format == RecordingFormat::Webm
-        && dest
+    let final_candidate = if recording.format == RecordingFormat::Webm
+        && output_path
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("webm"))
     {
-        dest.with_extension("gif")
+        output_path.with_extension("gif")
     } else {
-        dest
+        output_path.to_path_buf()
     };
+    let final_dest = validate_workspace_write_path(&final_candidate, workspace_root)?;
+    let frames = recording.frames.clone();
+    let show_cursor = recording.show_cursor;
+    let max_width = recording.max_width;
+    let gif_bytes = tokio::task::spawn_blocking(move || {
+        encode_animated_gif(&frames, show_cursor, max_width)
+    })
+    .await
+    .map_err(|e| format!("GIF 编码后台线程异常：{e}"))??;
+    if let Some(parent) = final_dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建录屏输出目录：{e}"))?;
+    }
     std::fs::write(&final_dest, &gif_bytes).map_err(|e| format!("写入 GIF 文件失败：{e}"))?;
     Ok((final_dest, RecordingFormat::Gif, gif_bytes.len()))
 }
@@ -356,12 +370,29 @@ pub async fn record_scripted_demo(
     max_width: u32,
     output_path: &Path,
     workspace_root: &Path,
+    approval: &dyn BrowserApprovalGate,
 ) -> Result<Value, String> {
     let mut rec = ActiveRecording::new(tab_id, format, fps, show_cursor, max_width);
     let base_delay = (1000u32 / u32::from(rec.fps)).max(80);
     if let Ok(png) = runner.capture_png_bytes().await {
         rec.push_frame(png, base_delay, None, false);
     }
+    let check_report = |report: crate::runner::BrowserBatchReport| -> Result<(), String> {
+        if report.awaiting_human {
+            return Err("录屏步骤触发人工接管，已立即中止脚本录屏".to_owned());
+        }
+        if !report.completed {
+            let reason = report
+                .steps
+                .iter()
+                .rev()
+                .find(|s| !s.ok)
+                .map(|s| s.summary.clone())
+                .unwrap_or_else(|| "录屏动作执行失败".to_owned());
+            return Err(reason);
+        }
+        Ok(())
+    };
     for step in steps.iter().take(60) {
         let (cursor, clicked, delay_ms) = match step {
             RecordingScriptStep::Wait { ms } => {
@@ -386,19 +417,24 @@ pub async fn record_scripted_demo(
             }
             RecordingScriptStep::Click { ref_id, x, y } => {
                 let coord = x.zip(*y).map(|(px, py)| [px, py]);
-                let _ = runner
-                    .run_batch(BrowserBatchRequest {
-                        thread_id: thread_id.to_owned(),
-                        run_id: run_id.to_owned(),
-                        tab_id: tab_id.to_owned(),
-                        stop_on_navigation: false,
-                        actions: vec![BrowserAction::Click {
-                            ref_id: ref_id.clone(),
-                            coordinate: coord,
-                            pointer: Default::default(),
-                        }],
-                    })
+                let report = runner
+                    .run_batch_with_approval(
+                        BrowserBatchRequest {
+                            thread_id: thread_id.to_owned(),
+                            run_id: run_id.to_owned(),
+                            tab_id: tab_id.to_owned(),
+                            stop_on_navigation: false,
+                            workspace_root: Some(workspace_root.to_path_buf()),
+                            actions: vec![BrowserAction::Click {
+                                ref_id: ref_id.clone(),
+                                coordinate: coord,
+                                pointer: Default::default(),
+                            }],
+                        },
+                        approval,
+                    )
                     .await;
+                check_report(report)?;
                 (coord.or(rec.last_cursor), true, base_delay.max(220))
             }
             RecordingScriptStep::Type {
@@ -406,51 +442,66 @@ pub async fn record_scripted_demo(
                 text,
                 press_enter,
             } => {
-                let _ = runner
-                    .run_batch(BrowserBatchRequest {
-                        thread_id: thread_id.to_owned(),
-                        run_id: run_id.to_owned(),
-                        tab_id: tab_id.to_owned(),
-                        stop_on_navigation: false,
-                        actions: vec![BrowserAction::Type {
-                            ref_id: ref_id.clone(),
-                            text: text.clone(),
-                            press_enter: *press_enter,
-                        }],
-                    })
+                let report = runner
+                    .run_batch_with_approval(
+                        BrowserBatchRequest {
+                            thread_id: thread_id.to_owned(),
+                            run_id: run_id.to_owned(),
+                            tab_id: tab_id.to_owned(),
+                            stop_on_navigation: false,
+                            workspace_root: Some(workspace_root.to_path_buf()),
+                            actions: vec![BrowserAction::Type {
+                                ref_id: ref_id.clone(),
+                                text: text.clone(),
+                                press_enter: *press_enter,
+                            }],
+                        },
+                        approval,
+                    )
                     .await;
+                check_report(report)?;
                 (rec.last_cursor, false, base_delay.max(260))
             }
             RecordingScriptStep::Scroll { delta_x, delta_y } => {
-                let _ = runner
-                    .run_batch(BrowserBatchRequest {
-                        thread_id: thread_id.to_owned(),
-                        run_id: run_id.to_owned(),
-                        tab_id: tab_id.to_owned(),
-                        stop_on_navigation: false,
-                        actions: vec![BrowserAction::Scroll {
-                            ref_id: None,
-                            coordinate: rec.last_cursor,
-                            delta_x: Some(*delta_x),
-                            delta_y: Some(*delta_y),
-                        }],
-                    })
+                let report = runner
+                    .run_batch_with_approval(
+                        BrowserBatchRequest {
+                            thread_id: thread_id.to_owned(),
+                            run_id: run_id.to_owned(),
+                            tab_id: tab_id.to_owned(),
+                            stop_on_navigation: false,
+                            workspace_root: Some(workspace_root.to_path_buf()),
+                            actions: vec![BrowserAction::Scroll {
+                                ref_id: None,
+                                coordinate: rec.last_cursor,
+                                delta_x: Some(*delta_x),
+                                delta_y: Some(*delta_y),
+                            }],
+                        },
+                        approval,
+                    )
                     .await;
+                check_report(report)?;
                 (rec.last_cursor, false, base_delay.max(220))
             }
             RecordingScriptStep::Drag { start, end } => {
-                let _ = runner
-                    .run_batch(BrowserBatchRequest {
-                        thread_id: thread_id.to_owned(),
-                        run_id: run_id.to_owned(),
-                        tab_id: tab_id.to_owned(),
-                        stop_on_navigation: false,
-                        actions: vec![BrowserAction::Drag {
-                            start: *start,
-                            end: *end,
-                        }],
-                    })
+                let report = runner
+                    .run_batch_with_approval(
+                        BrowserBatchRequest {
+                            thread_id: thread_id.to_owned(),
+                            run_id: run_id.to_owned(),
+                            tab_id: tab_id.to_owned(),
+                            stop_on_navigation: false,
+                            workspace_root: Some(workspace_root.to_path_buf()),
+                            actions: vec![BrowserAction::Drag {
+                                start: *start,
+                                end: *end,
+                            }],
+                        },
+                        approval,
+                    )
                     .await;
+                check_report(report)?;
                 (Some(*end), true, base_delay.max(260))
             }
             RecordingScriptStep::WaitFor {
@@ -458,23 +509,28 @@ pub async fn record_scripted_demo(
                 selector,
                 timeout_ms,
             } => {
-                let _ = runner
-                    .run_batch(BrowserBatchRequest {
-                        thread_id: thread_id.to_owned(),
-                        run_id: run_id.to_owned(),
-                        tab_id: tab_id.to_owned(),
-                        stop_on_navigation: false,
-                        actions: vec![BrowserAction::Wait {
-                            text: text.clone(),
-                            selector: selector.clone(),
-                            selector_state: None,
-                            url_pattern: None,
-                            load_state: None,
-                            duration_ms: None,
-                            timeout_ms: *timeout_ms,
-                        }],
-                    })
+                let report = runner
+                    .run_batch_with_approval(
+                        BrowserBatchRequest {
+                            thread_id: thread_id.to_owned(),
+                            run_id: run_id.to_owned(),
+                            tab_id: tab_id.to_owned(),
+                            stop_on_navigation: false,
+                            workspace_root: Some(workspace_root.to_path_buf()),
+                            actions: vec![BrowserAction::Wait {
+                                text: text.clone(),
+                                selector: selector.clone(),
+                                selector_state: None,
+                                url_pattern: None,
+                                load_state: None,
+                                duration_ms: None,
+                                timeout_ms: *timeout_ms,
+                            }],
+                        },
+                        approval,
+                    )
                     .await;
+                check_report(report)?;
                 (rec.last_cursor, false, base_delay)
             }
         };

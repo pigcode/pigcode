@@ -84,14 +84,27 @@ fn verify_short_runtime_dir(parent: &Path) -> io::Result<()> {
 pub fn prepare_sidecar_runtime_dir(socket_path: &Path) -> io::Result<()> {
     if let Some(parent) = socket_path.parent() {
         #[cfg(unix)]
-        if is_short_runtime_dir(parent) {
-            match std::fs::DirBuilder::new().mode(0o700).create(parent) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
+        {
+            if is_short_runtime_dir(parent) {
+                match std::fs::DirBuilder::new().mode(0o700).create(parent) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+                return verify_short_runtime_dir(parent);
             }
-            return verify_short_runtime_dir(parent);
+            std::fs::create_dir_all(parent)?;
+            let meta = std::fs::symlink_metadata(parent)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "browser IPC directory must not be a symlink",
+                ));
+            }
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            return Ok(());
         }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(parent)?;
     }
     Ok(())
@@ -119,12 +132,36 @@ pub fn resolve_shm_frame_path(frame_dir: &Path, shm_key: &str) -> Result<PathBuf
     Ok(frame_dir.join(format!("{shm_key}.rgba")))
 }
 
-/// Atomically writes an RGBA8 framebuffer for cross-process `Pixels::update_rects` consumption.
+/// Atomically writes an RGBA8 framebuffer for cross-process `Pixels::update_rects` consumption
+/// with private `0o700`/`0o600` permissions on Unix.
 pub fn write_shm_frame(frame_dir: &Path, shm_key: &str, rgba: &[u8]) -> Result<PathBuf, String> {
     std::fs::create_dir_all(frame_dir).map_err(|e| format!("create frame dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(frame_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod frame dir: {e}"))?;
+    }
     let target = resolve_shm_frame_path(frame_dir, shm_key)?;
-    let tmp = frame_dir.join(format!(".{shm_key}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, rgba).map_err(|e| format!("write tmp frame: {e}"))?;
+    let tmp = frame_dir.join(format!(
+        ".{shm_key}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .map_err(|e| format!("open tmp frame: {e}"))?;
+        file.write_all(rgba)
+            .map_err(|e| format!("write tmp frame: {e}"))?;
+    }
     std::fs::rename(&tmp, &target).map_err(|e| {
         drop(std::fs::remove_file(&tmp));
         format!("commit frame file: {e}")
@@ -540,6 +577,9 @@ fn dispatch_cdp_event(sessions: &Arc<Mutex<HashMap<String, Arc<CdpSession>>>>, e
                 .cloned();
             if let Some(s) = sess {
                 s.handle_event(method, params.clone());
+                if method == "Inspector.detached" {
+                    s.handle_detached();
+                }
             }
         }
         _ => {}

@@ -27,6 +27,10 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: apps/cef-sidecar/Cargo.toml
+          command: check
 
   package:
     name: Build & package (${{ matrix.target }})
@@ -126,7 +130,13 @@ jobs:
             if (-not $SignTool) {
               throw "signtool.exe not found on Windows runner"
             }
-            foreach ($Bin in @("$BinDir\pigcode-desktop.exe", "$BinDir\pigcode.exe")) {
+            $CefDir = Join-Path $env:RUNNER_TEMP "pigcode-cef"
+            foreach ($Bin in @(
+              "$BinDir\pigcode-desktop.exe",
+              "$BinDir\pigcode.exe",
+              "$CefDir\pigcode-cef-engine.exe",
+              "$CefDir\pigcode-cef-engine.dll"
+            )) {
               & $SignTool.FullName sign /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 /f $PfxPath /p $env:WINDOWS_CERT_PASSWORD $Bin
               if ($LASTEXITCODE -ne 0) {
                 throw "signtool failed for $Bin with exit code $LASTEXITCODE"

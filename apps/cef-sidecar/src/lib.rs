@@ -16,7 +16,7 @@ use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -36,9 +36,43 @@ use pigcode_browser_engine::{
 use crate::handlers::{
     EventSink, FIRST_DIAGNOSTIC_CDP_ID, PigcodeBrowserProcessHandler, PigcodeCdpObserver,
     PigcodeCefApp, PigcodeContextMenuHandler, PigcodeDisplayHandler, PigcodeDownloadHandler,
-    PigcodeLifeSpanHandler, PigcodeLoadHandler, PigcodePermissionHandler, PigcodeRenderHandler,
-    PigcodeTabClient, RequestContextReady, TabHandlers, TabShared,
+    PigcodeFileDialogHandler, PigcodeLifeSpanHandler, PigcodeLoadHandler, PigcodePermissionHandler,
+    PigcodeRenderHandler, PigcodeTabClient, RequestContextReady, TabHandlers, TabShared,
 };
+
+#[cfg(unix)]
+static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_termination_signal(_sig: std::os::raw::c_int) {
+    SHUTDOWN_SIGNALED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_unix_signal_handlers() {
+    unsafe extern "C" {
+        fn signal(
+            sig: std::os::raw::c_int,
+            handler: extern "C" fn(std::os::raw::c_int),
+        ) -> usize;
+    }
+    const SIGINT: std::os::raw::c_int = 2;
+    const SIGTERM: std::os::raw::c_int = 15;
+    // SAFETY: `handle_termination_signal` only performs an async-signal-safe atomic store.
+    unsafe {
+        let _ = signal(SIGINT, handle_termination_signal);
+        let _ = signal(SIGTERM, handle_termination_signal);
+    }
+}
+
+#[cfg(unix)]
+fn current_parent_pid() -> u32 {
+    unsafe extern "C" {
+        fn getppid() -> u32;
+    }
+    // SAFETY: `getppid` is a standard POSIX syscall with no preconditions.
+    unsafe { getppid() }
+}
 
 const INVALID_CEF_RANGE: Range = Range {
     from: u32::MAX,
@@ -73,6 +107,8 @@ struct Cli {
 }
 
 struct ManagedTab {
+    // Dropped before `host`/`browser` to avoid CEF DevTools observer teardown races (`cef#4353`).
+    _cdp_registration: Option<Registration>,
     dialog: dialogs::DialogSlot,
     agent_guard: pigcode_browser_engine::ipc::AgentTabGuard,
     browser: Browser,
@@ -82,7 +118,12 @@ struct ManagedTab {
     awake: Arc<AtomicBool>,
     profile: BrowserProfileKind,
     control_state: TabControlState,
-    _cdp_registration: Option<Registration>,
+}
+
+fn close_managed_tab(mut tab: ManagedTab) {
+    tab._cdp_registration = None;
+    tab.dialog.reset();
+    tab.host.close_browser(1);
 }
 
 struct TabRequest {
@@ -104,12 +145,39 @@ struct PendingTab {
 }
 
 const TAB_CONTEXT_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_CLIENT_EVENT_QUEUE: usize = 512;
 
 #[cfg(unix)]
-type EventSender = mpsc::Sender<Vec<u8>>;
+type EventSender = mpsc::SyncSender<Vec<u8>>;
 #[cfg(windows)]
-type EventSender = tokio::sync::mpsc::UnboundedSender<Vec<u8>>;
+type EventSender = tokio::sync::mpsc::Sender<Vec<u8>>;
 type Clients = Arc<Mutex<Vec<EventSender>>>;
+
+struct ActiveClientGuard(Arc<AtomicUsize>);
+
+impl ActiveClientGuard {
+    fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        let mut current = self.0.load(Ordering::Acquire);
+        while current > 0 {
+            match self.0.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
 
 fn print_metadata(cli: &Cli) -> bool {
     if cli.print_cef_dir {
@@ -189,17 +257,32 @@ pub extern "C" fn RunWinMain(
 }
 
 fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
+    #[cfg(unix)]
+    install_unix_signal_handlers();
+    #[cfg(unix)]
+    let initial_ppid = current_parent_pid();
+
     let socket_path = cli
         .socket
         .unwrap_or_else(|| std::env::temp_dir().join("pigcode-browser-engine.sock"));
-    let root_cache_path = cli
+    let raw_root_cache_path = cli
         .root_cache_path
         .unwrap_or_else(|| std::env::temp_dir().join("pigcode-cef-cache"));
+    std::fs::create_dir_all(&raw_root_cache_path).expect("create CEF root cache dir");
+    // CEF M128+ requires an absolute canonical `root_cache_path` (and `cache_path` inside it).
+    let root_cache_path =
+        std::fs::canonicalize(&raw_root_cache_path).unwrap_or(raw_root_cache_path);
     let default_cache_path = root_cache_path.join("default");
-    std::fs::create_dir_all(&default_cache_path).expect("create CEF root/default cache dir");
+    std::fs::create_dir_all(&default_cache_path).expect("create CEF default cache dir");
     prepare_sidecar_runtime_dir(&socket_path).expect("prepare browser IPC directory");
     let frame_dir = frame_buffer_dir(&socket_path);
     std::fs::create_dir_all(&frame_dir).expect("create browser frame dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&frame_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod browser frame dir 0700");
+    }
 
     #[cfg(target_os = "macos")]
     mac_app::ensure_ns_application();
@@ -278,6 +361,8 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
     // Start local multi-client IPC server thread.
     let (cmd_tx, cmd_rx) = mpsc::channel::<BrowserCommand>();
     let clients: Clients = Arc::new(Mutex::new(Vec::new()));
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    let open_browsers = Arc::new(AtomicUsize::new(0));
     let sink: EventSink = {
         let clients = Arc::clone(&clients);
         Arc::new(move |evt: BrowserEvent| {
@@ -285,20 +370,52 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
                 return;
             };
             let mut guard = clients.lock().unwrap_or_else(|p| p.into_inner());
-            guard.retain(|tx| tx.send(encoded.clone()).is_ok());
+            #[cfg(unix)]
+            guard.retain(|tx| match tx.try_send(encoded.clone()) {
+                Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
+                Err(mpsc::TrySendError::Disconnected(_)) => false,
+            });
+            #[cfg(windows)]
+            guard.retain(|tx| match tx.try_send(encoded.clone()) {
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+            });
         })
     };
 
-    start_ipc_listener(&socket_path, cmd_tx, Arc::clone(&clients));
+    start_ipc_listener(
+        &socket_path,
+        cmd_tx,
+        Arc::clone(&clients),
+        Arc::clone(&active_clients),
+    );
 
     // Main CEF OSR event & message pump loop.
     let mut tabs: HashMap<String, ManagedTab> = HashMap::new();
     let mut pending_tabs: HashMap<String, PendingTab> = HashMap::new();
     let mut last_pump = Instant::now();
     let mut pump_at: Option<Instant> = Some(Instant::now());
+    #[cfg(unix)]
+    let mut orphan_since: Option<Instant> = None;
     let mut running = true;
 
     while running {
+        #[cfg(unix)]
+        if SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
+            break;
+        }
+        #[cfg(unix)]
+        if initial_ppid > 1 {
+            if current_parent_pid() != initial_ppid && active_clients.load(Ordering::Acquire) == 0 {
+                let since = *orphan_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(2) {
+                    break;
+                }
+            } else {
+                orphan_since = None;
+            }
+        }
+
         while let Ok(delay_ms) = pump_rx.try_recv() {
             let target = Instant::now() + Duration::from_millis(delay_ms.max(0) as u64);
             pump_at = Some(match pump_at {
@@ -321,6 +438,8 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
                         &root_cache_path,
                         &frame_dir,
                         &sink,
+                        &active_clients,
+                        &open_browsers,
                     );
                     pump_at = Some(Instant::now());
                 }
@@ -342,6 +461,8 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
                     &root_cache_path,
                     &frame_dir,
                     &sink,
+                    &active_clients,
+                    &open_browsers,
                 );
             } else {
                 sink(BrowserEvent::Error {
@@ -370,9 +491,14 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
 
     pending_tabs.clear();
     for (_, tab) in tabs.drain() {
-        tab.host.close_browser(1);
+        close_managed_tab(tab);
     }
-    for _ in 0..20 {
+    let close_deadline = Instant::now() + Duration::from_secs(2);
+    while open_browsers.load(Ordering::Acquire) > 0 && Instant::now() < close_deadline {
+        cef::do_message_loop_work();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..10 {
         cef::do_message_loop_work();
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -384,6 +510,7 @@ fn run_browser(cli: Cli, main_args: &cef::MainArgs, sandbox_info: *mut c_void) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_tab(
     request: TabRequest,
     mut context: RequestContext,
@@ -391,6 +518,8 @@ fn create_tab(
     root_cache_path: &std::path::Path,
     frame_dir: &std::path::Path,
     sink: &EventSink,
+    active_clients: &Arc<AtomicUsize>,
+    open_browsers: &Arc<AtomicUsize>,
 ) {
     let TabRequest {
         agent_guard,
@@ -440,18 +569,27 @@ fn create_tab(
         Arc::clone(&diagnostics),
         Arc::clone(sink),
     );
-    let life_span = PigcodeLifeSpanHandler::new(Arc::clone(&shared));
+    let permission_profile_dir = root_cache_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| root_cache_path.to_path_buf());
+    let life_span = PigcodeLifeSpanHandler::new(
+        Arc::clone(&shared),
+        permission_profile_dir.clone(),
+        Arc::clone(open_browsers),
+    );
     let context_menu = PigcodeContextMenuHandler::new();
-    let dialog = dialogs::DialogSlot::new(tab_id.clone(), Arc::clone(sink));
+    let dialog = dialogs::DialogSlot::new(
+        tab_id.clone(),
+        Arc::clone(sink),
+        Arc::clone(active_clients),
+    );
+    let file_dialog = PigcodeFileDialogHandler::new();
     let download = PigcodeDownloadHandler::new(
         tab_id.clone(),
         frame_dir.join("downloads").join(&safe_id),
         Arc::clone(sink),
     );
-    let permission_profile_dir = root_cache_path
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| root_cache_path.to_path_buf());
     let permission = PigcodePermissionHandler::new(permission_profile_dir);
     let mut client = PigcodeTabClient::new(TabHandlers {
         render,
@@ -460,6 +598,7 @@ fn create_tab(
         life_span,
         context_menu,
         dialog: dialogs::DialogHandler::new(dialog.clone()),
+        file_dialog,
         download,
         permission,
     });
@@ -502,10 +641,11 @@ fn create_tab(
     let mut observer =
         PigcodeCdpObserver::new(tab_id.clone(), Arc::clone(&diagnostics), Arc::clone(sink));
     let cdp_reg = host.add_dev_tools_message_observer(Some(&mut observer));
-    // Enable live JS exception & HTTP 4xx/5xx diagnostics via zero-port CDP.
+    // Enable live JS exception, browser log & HTTP 4xx/5xx diagnostics via zero-port CDP.
     for (cid, method) in [
         (FIRST_DIAGNOSTIC_CDP_ID, "Runtime.enable"),
         (FIRST_DIAGNOSTIC_CDP_ID + 1, "Network.enable"),
+        (FIRST_DIAGNOSTIC_CDP_ID + 2, "Log.enable"),
     ] {
         host.execute_dev_tools_method(cid, Some(&CefString::from(method)), None);
     }
@@ -513,6 +653,7 @@ fn create_tab(
     tabs.insert(
         tab_id,
         ManagedTab {
+            _cdp_registration: cdp_reg,
             dialog,
             agent_guard,
             browser,
@@ -522,7 +663,6 @@ fn create_tab(
             awake,
             profile,
             control_state: TabControlState::Idle,
-            _cdp_registration: cdp_reg,
         },
     );
     shared
@@ -531,6 +671,7 @@ fn create_tab(
         .emit_nav(sink);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_command(
     cmd: BrowserCommand,
     tabs: &mut HashMap<String, ManagedTab>,
@@ -538,6 +679,8 @@ fn handle_command(
     root_cache_path: &std::path::Path,
     frame_dir: &std::path::Path,
     sink: &EventSink,
+    active_clients: &Arc<AtomicUsize>,
+    open_browsers: &Arc<AtomicUsize>,
 ) {
     use pigcode_browser_engine::ipc::AgentControlOp;
     let cmd = match cmd {
@@ -672,7 +815,7 @@ fn handle_command(
             }
             pending_tabs.remove(&tab_id);
             if let Some(old) = tabs.remove(&tab_id) {
-                old.host.close_browser(1);
+                close_managed_tab(old);
             }
             let cache_dir = match resolve_profile_cache_dir(root_cache_path, &profile) {
                 Ok(dir) => dir,
@@ -735,7 +878,16 @@ fn handle_command(
                 }
             };
             if let Some(context) = context {
-                create_tab(request, context, tabs, root_cache_path, frame_dir, sink);
+                create_tab(
+                    request,
+                    context,
+                    tabs,
+                    root_cache_path,
+                    frame_dir,
+                    sink,
+                    active_clients,
+                    open_browsers,
+                );
             } else {
                 sink(BrowserEvent::Error {
                     tab_id: Some(tab_id),
@@ -751,8 +903,7 @@ fn handle_command(
                 });
             }
             if let Some(tab) = tabs.remove(&tab_id) {
-                tab.dialog.reset();
-                tab.host.close_browser(1);
+                close_managed_tab(tab);
                 let list: Vec<TabState> = tabs
                     .values()
                     .map(|t| {
@@ -1158,6 +1309,9 @@ fn dispatch_input(browser: &cef::Browser, host: &BrowserHost, event: InputForwar
                 }
                 return;
             }
+            if !pressed {
+                return;
+            }
             let (vk, ch_opt) = match dom_code.as_str() {
                 "Enter" => (0x0D, Some('\r' as u16)),
                 "Backspace" => (0x08, None),
@@ -1168,6 +1322,10 @@ fn dispatch_input(browser: &cef::Browser, host: &BrowserHost, event: InputForwar
                 "ArrowUp" => (0x26, None),
                 "ArrowRight" => (0x27, None),
                 "ArrowDown" => (0x28, None),
+                "Home" => (0x24, None),
+                "End" => (0x23, None),
+                "PageUp" => (0x21, None),
+                "PageDown" => (0x22, None),
                 _ => return,
             };
             let down = KeyEvent {
@@ -1235,6 +1393,7 @@ fn start_ipc_listener(
     socket_path: &std::path::Path,
     cmd_tx: mpsc::Sender<BrowserCommand>,
     clients: Clients,
+    active_clients: Arc<AtomicUsize>,
 ) {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
@@ -1243,7 +1402,8 @@ fn start_ipc_listener(
         let _ = std::fs::remove_file(socket_path);
     }
     let listener = UnixListener::bind(socket_path).expect("bind CEF IPC UnixListener");
-    let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod CEF IPC socket 0600");
 
     std::thread::Builder::new()
         .name("pigcode-cef-ipc-accept".to_owned())
@@ -1253,7 +1413,7 @@ fn start_ipc_listener(
                 let Ok(mut write_stream) = stream.try_clone() else {
                     continue;
                 };
-                let (ev_tx, ev_rx) = mpsc::channel::<Vec<u8>>();
+                let (ev_tx, ev_rx) = mpsc::sync_channel::<Vec<u8>>(MAX_CLIENT_EVENT_QUEUE);
 
                 // Send EngineReady immediately to the new client.
                 if let Ok(ready) = encode_ipc_frame(&BrowserEvent::EngineReady {
@@ -1262,7 +1422,7 @@ fn start_ipc_listener(
                     cef_runtime_linked: true,
                     zero_port_cdp: true,
                 }) {
-                    let _ = ev_tx.send(ready);
+                    let _ = ev_tx.try_send(ready);
                 }
 
                 clients
@@ -1282,7 +1442,9 @@ fn start_ipc_listener(
 
                 // Per-client reader thread
                 let cmd_tx_c = cmd_tx.clone();
+                let client_guard = ActiveClientGuard::enter(Arc::clone(&active_clients));
                 std::thread::spawn(move || {
+                    let _guard = client_guard;
                     let mut read_stream = stream;
                     let mut header = [0u8; 4];
                     loop {
@@ -1322,6 +1484,7 @@ fn start_ipc_listener(
     socket_path: &std::path::Path,
     cmd_tx: mpsc::Sender<BrowserCommand>,
     clients: Clients,
+    active_clients: Arc<AtomicUsize>,
 ) {
     use pigcode_browser_engine::windows_pipe_name;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1352,14 +1515,15 @@ fn start_ipc_listener(
                         continue;
                     }
                     let (mut reader, mut writer) = tokio::io::split(server);
-                    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                    let (ev_tx, mut ev_rx) =
+                        tokio::sync::mpsc::channel::<Vec<u8>>(MAX_CLIENT_EVENT_QUEUE);
                     if let Ok(ready) = encode_ipc_frame(&BrowserEvent::EngineReady {
                         run_scoped_control: true,
                         version: env!("CARGO_PKG_VERSION").to_owned(),
                         cef_runtime_linked: true,
                         zero_port_cdp: true,
                     }) {
-                        let _ = ev_tx.send(ready);
+                        let _ = ev_tx.try_send(ready);
                     }
                     clients
                         .lock()
@@ -1377,7 +1541,9 @@ fn start_ipc_listener(
                     });
 
                     let cmd_tx_c = cmd_tx.clone();
+                    let client_guard = ActiveClientGuard::enter(Arc::clone(&active_clients));
                     tokio::spawn(async move {
+                        let _guard = client_guard;
                         let mut header = [0u8; 4];
                         loop {
                             if reader.read_exact(&mut header).await.is_err() {

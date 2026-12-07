@@ -428,9 +428,12 @@ fn pruned_ax_node(node: &Value, depth: u8) -> Option<PrunedAxNode> {
 
     let is_password = role_lower == "password"
         || has_ax_property_bool(node, "password")
-        || name
-            .as_deref()
-            .is_some_and(|n| n.to_ascii_lowercase().contains("password"));
+        || extract_ax_property_str(node, "inputType")
+            .is_some_and(|t| t.eq_ignore_ascii_case("password"))
+        || name.as_deref().is_some_and(|n| {
+            let low = n.to_ascii_lowercase();
+            low.contains("password") || low.contains("密码") || low.contains("口令")
+        });
     let disabled = has_ax_property_bool(node, "disabled");
     let checked = extract_ax_property_bool(node, "checked");
 
@@ -502,6 +505,20 @@ fn extract_ax_string(field: Option<&Value>) -> Option<String> {
 
 fn has_ax_property_bool(node: &Value, prop_name: &str) -> bool {
     extract_ax_property_bool(node, prop_name).unwrap_or(false)
+}
+
+fn extract_ax_property_str(node: &Value, prop_name: &str) -> Option<String> {
+    let props = node.get("properties")?.as_array()?;
+    for p in props {
+        if p.get("name").and_then(Value::as_str) == Some(prop_name) {
+            return p
+                .get("value")
+                .and_then(|v| v.get("value"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+    }
+    None
 }
 
 fn extract_ax_property_bool(node: &Value, prop_name: &str) -> Option<bool> {
