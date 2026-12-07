@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use pigcode_client::{
     ProjectedTurn, SummaryCounts, SummaryIconKind, ThreadTimeline, ToolFamily, ToolStatus,
-    TurnQuestionItem, TurnStatus, TurnSubagentCall, TurnToolCall, TurnWorkItem, WorkEntry,
-    active_summary_item, classify_tool_family, summary_counts, summary_icon_kind,
+    TurnNotice, TurnQuestionItem, TurnStatus, TurnSubagentCall, TurnToolCall, TurnWorkItem,
+    WorkEntry, active_summary_item, classify_tool_family, summary_counts, summary_icon_kind,
 };
 use pigcode_protocol::{
     CheckpointId, CheckpointPhase, NoticeLevel, RunId, SkillRef, ThreadEvent, ThreadEventPayload,
@@ -1859,8 +1859,10 @@ fn append_projected_turn(
 
     // 3. Pre-answer notices (always outside `work` so they stay visible when work is collapsed).
     //    Post-answer notices (e.g. `/compact` after the turn ended) render at Step 9 below the answer.
+    //    Resolved or ended-turn `run.stalled` notices are archived quietly inside `work` instead of
+    //    leaving a bright warning banner above a completed final answer.
     let answer_seq = turn.answer.as_ref().and_then(|a| a.seq);
-    let is_post_answer_notice = |n: &pigcode_client::TurnNotice| -> bool {
+    let is_post_answer_notice = |n: &TurnNotice| -> bool {
         let Some(ans_seq) = answer_seq else {
             return false;
         };
@@ -1869,12 +1871,17 @@ fn append_projected_turn(
             .and_then(|s| s.parse::<u64>().ok())
             .is_some_and(|n_seq| n_seq > ans_seq)
     };
-    for notice in turn.notices.iter().filter(|n| !is_post_answer_notice(n)) {
+    for notice in turn
+        .notices
+        .iter()
+        .filter(|n| !is_archived_stall_notice(n, turn) && !is_post_answer_notice(n))
+    {
         has_body = true;
+        let (level, display_msg) = format_notice_display(notice, turn.status);
         turn_col = turn_col.child(render_notice_banner(
             format!("turn-notice-{}-{}", turn.key, notice.key),
-            notice.level,
-            &notice.message,
+            level,
+            &display_msg,
             t,
         ));
     }
@@ -1954,12 +1961,17 @@ fn append_projected_turn(
     }
 
     // 9. Post-answer notices (e.g. `/compact` triggered after the reply finished)
-    for notice in turn.notices.iter().filter(|n| is_post_answer_notice(n)) {
+    for notice in turn
+        .notices
+        .iter()
+        .filter(|n| !is_archived_stall_notice(n, turn) && is_post_answer_notice(n))
+    {
         has_body = true;
+        let (level, display_msg) = format_notice_display(notice, turn.status);
         turn_col = turn_col.child(render_notice_banner(
             format!("turn-notice-{}-{}", turn.key, notice.key),
-            notice.level,
-            &notice.message,
+            level,
+            &display_msg,
             t,
         ));
     }
@@ -2517,6 +2529,29 @@ fn render_work_list(
                 ));
             }
         }
+    }
+
+    if let Some(note) = format_archived_stall_work_note(turn) {
+        list = list.child(
+            row()
+                .key(format!("work-stall-note-{}", turn.key))
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::CLOCK, 13.0).color(t.cv_subtlest))
+                .child(
+                    text(note)
+                        .font(t.ty_cv_sm)
+                        .color(t.cv_subtle)
+                        .wrap()
+                        .selectable(true)
+                        .selection_color(t.selection_bg)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
     }
 
     list
@@ -5372,28 +5407,145 @@ fn render_question_block(question: &TurnQuestionItem, t: &PigcodeTheme) -> El {
     card
 }
 
-fn render_notice_banner(key: String, level: NoticeLevel, message: &str, t: &PigcodeTheme) -> El {
-    let (glyph, accent, bg): (&'static Icon, Color, Color) = match level {
-        NoticeLevel::Info => (&icons::INFO_CIRCLE, t.cv_subtle, t.cv_inline_code),
-        NoticeLevel::Warning => (&icons::ALERT_CIRCLE, t.warning, t.warning.alpha(0.14)),
-        NoticeLevel::Error => (&icons::ALERT_CIRCLE, t.danger, t.danger.alpha(0.10)),
+fn is_archived_stall_notice(notice: &TurnNotice, turn: &ProjectedTurn) -> bool {
+    if !notice.is_stall_notice() {
+        return false;
+    }
+    notice.resolved
+        || turn.status == TurnStatus::Completed
+        || (turn.status.is_ended() && !turn.work.is_empty())
+}
+
+fn format_stall_secs(secs: u64) -> String {
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{} 分钟", secs / 60)
+    } else {
+        format!("{secs} 秒")
+    }
+}
+
+fn extract_stall_duration_label(message: &str) -> String {
+    if let Some(rest) = message.split("has produced no events for ").nth(1) {
+        let token = rest.trim_end_matches('.').trim();
+        if let Some(ms) = token.strip_suffix("ms")
+            && !ms.is_empty()
+            && ms.chars().all(|c| c.is_ascii_digit())
+        {
+            return format!("{ms}ms");
+        }
+        if let Some(secs_str) = token.strip_suffix('s')
+            && let Ok(secs) = secs_str.parse::<u64>()
+        {
+            return format_stall_secs(secs);
+        }
+    }
+    if let Some(rest) = message.split("超过 ").nth(1) {
+        let token = rest.split("无新进展").next().unwrap_or("").trim();
+        if !token.is_empty() {
+            return token.to_owned();
+        }
+    }
+    "2 分钟".to_owned()
+}
+
+fn format_archived_stall_work_note(turn: &ProjectedTurn) -> Option<String> {
+    let archived: Vec<&TurnNotice> = turn
+        .notices
+        .iter()
+        .filter(|n| is_archived_stall_notice(n, turn))
+        .collect();
+    let latest = *archived.last()?;
+    let dur = extract_stall_duration_label(&latest.message);
+    let recovered = archived.iter().all(|n| n.resolved) || turn.status == TurnStatus::Completed;
+    let count_suffix = if archived.len() > 1 {
+        format!("（共 {} 次）", archived.len())
+    } else {
+        String::new()
     };
+    if recovered {
+        Some(format!(
+            "执行期间曾等待响应超过 {dur}{count_suffix}，随后已恢复"
+        ))
+    } else {
+        Some(format!("执行曾超过 {dur}无新进展{count_suffix}"))
+    }
+}
+
+fn format_notice_display(notice: &TurnNotice, turn_status: TurnStatus) -> (NoticeLevel, String) {
+    if notice.is_stall_notice() {
+        let dur = extract_stall_duration_label(&notice.message);
+        return if !notice.resolved && !turn_status.is_ended() {
+            (
+                NoticeLevel::Warning,
+                format!(
+                    "当前任务已超过 {dur}无新进展，可能正在等待响应或系统权限弹窗；如持续无变化可点击停止后重试。"
+                ),
+            )
+        } else if notice.resolved || turn_status == TurnStatus::Completed {
+            (
+                NoticeLevel::Info,
+                format!("执行期间曾等待响应超过 {dur}，随后已恢复"),
+            )
+        } else {
+            (NoticeLevel::Info, format!("执行曾超过 {dur}无新进展"))
+        };
+    }
+
+    match notice.notice_key.as_deref() {
+        Some("host.restarted") => (
+            notice.level,
+            "服务在任务执行期间重启，该轮已自动中断。".to_owned(),
+        ),
+        Some("agent.session_handoff") => (
+            notice.level,
+            "原会话上下文不可用，已自动切换新会话并携带历史记录继续执行。".to_owned(),
+        ),
+        _ => (notice.level, notice.message.clone()),
+    }
+}
+
+fn render_notice_banner(key: String, level: NoticeLevel, message: &str, t: &PigcodeTheme) -> El {
+    let (glyph, icon_color, text_color, bg, border): (&'static Icon, Color, Color, Color, Color) =
+        match level {
+            NoticeLevel::Info => (
+                &icons::INFO_CIRCLE,
+                t.cv_subtle,
+                t.cv_subtle,
+                t.cv_inline_code,
+                t.cv_hairline,
+            ),
+            NoticeLevel::Warning => (
+                &icons::ALERT_CIRCLE,
+                t.warning,
+                t.text_primary,
+                t.warning.alpha(0.08),
+                t.warning.alpha(0.24),
+            ),
+            NoticeLevel::Error => (
+                &icons::ALERT_CIRCLE,
+                t.danger,
+                t.danger,
+                t.danger.alpha(0.08),
+                t.danger.alpha(0.22),
+            ),
+        };
 
     row()
         .key(key)
         .w_full()
         .min_w(0.0)
         .px(12.0)
-        .py(6.0)
+        .py(8.0)
         .gap(8.0)
         .items_start()
         .radius(8.0)
         .fill(bg)
-        .child(el().pt(3.0).child(icon(glyph, 14.0).color(accent)))
+        .border(1.0, border)
+        .child(el().pt(2.5).child(icon(glyph, 14.0).color(icon_color)))
         .child(
             text(message.to_owned())
                 .font(t.ty_cv_sm)
-                .color(accent)
+                .color(text_color)
                 .wrap()
                 .selectable(true)
                 .selection_color(t.selection_bg)

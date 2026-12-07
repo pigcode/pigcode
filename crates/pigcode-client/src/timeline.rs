@@ -161,12 +161,30 @@ pub struct TurnAnswer {
     pub streaming: bool,
 }
 
+/// Canonical notice key emitted by `pigcode-host` when a run stays silent past `stall_timeout`.
+pub const RUN_STALLED_NOTICE_KEY: &str = "run.stalled";
+
 /// System notice rendered outside the collapsible `work` region so it remains visible when collapsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnNotice {
     pub key: String,
+    /// Optional semantic notice key from `ThreadEventPayload::Notice.key` (e.g. `"run.stalled"`).
+    pub notice_key: Option<String>,
     pub level: NoticeLevel,
     pub message: String,
+    /// `true` when subsequent forward activity or clean completion has superseded a transient
+    /// notice (such as `"run.stalled"`).
+    pub resolved: bool,
+}
+
+impl TurnNotice {
+    /// Returns `true` when this notice is a scheduler stall alert (`"run.stalled"` or its legacy
+    /// persisted English message format).
+    #[must_use]
+    pub fn is_stall_notice(&self) -> bool {
+        self.notice_key.as_deref() == Some(RUN_STALLED_NOTICE_KEY)
+            || self.message.contains("has produced no events for ")
+    }
 }
 
 /// Checkpoint recorded for a turn (kept outside `work` so checkpoints never split summary groups).
@@ -945,6 +963,7 @@ impl ThreadTimeline {
                         ev.seq,
                         &ev.created_at,
                     );
+                    builders[idx].resolve_stall_notices();
                     builders[idx].turn.work.push(TurnWorkItem::Reasoning {
                         key: format!("reasoning-{}", ev.seq),
                         seq: Some(ev.seq),
@@ -966,6 +985,7 @@ impl ThreadTimeline {
                         ev.seq,
                         &ev.created_at,
                     );
+                    builders[idx].resolve_stall_notices();
                     builders[idx].turn.work.push(TurnWorkItem::Message {
                         key: format!("msg-{}", ev.seq),
                         seq: ev.seq,
@@ -1006,6 +1026,7 @@ impl ThreadTimeline {
                         pending_approval: false,
                     };
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     if let Some(inp) = input.as_ref() {
                         builder.tool_inputs.insert(tool_id.clone(), inp.clone());
                     }
@@ -1045,6 +1066,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     let status = if *is_error {
                         ToolStatus::Error
                     } else {
@@ -1091,6 +1113,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     let subagent = TurnSubagentCall {
                         tool_id: tool_id.clone(),
                         name: name.clone(),
@@ -1127,6 +1150,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     if let Some(&pos) = builder.subagent_positions.get(tool_id)
                         && let Some(TurnWorkItem::Subagent { subagent, .. }) =
                             builder.turn.work.get_mut(pos)
@@ -1151,6 +1175,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     builder.pending_approvals.retain(|(id, _)| id != request_id);
                     builder
                         .pending_approvals
@@ -1168,6 +1193,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     builder.pending_approvals.retain(|(id, _)| id != request_id);
                     if !builder.explicitly_ended
                         && builder.pending_approvals.is_empty()
@@ -1189,6 +1215,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     if !builder.pending_questions.contains(request_id) {
                         builder.pending_questions.push(request_id.clone());
                     }
@@ -1226,6 +1253,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     builder.pending_questions.retain(|id| id != request_id);
                     if let Some(&pos) = builder.question_positions.get(&request_id.0)
                         && let Some(TurnWorkItem::Question { question, .. }) =
@@ -1260,7 +1288,11 @@ impl ThreadTimeline {
                         label: label.clone(),
                     });
                 }
-                ThreadEventPayload::Notice { message, level, .. } => {
+                ThreadEventPayload::Notice {
+                    key,
+                    message,
+                    level,
+                } => {
                     // Notices live outside `turn.work` so they stay visible when work is collapsed.
                     let idx = ensure_turn_for_event(
                         &mut builders,
@@ -1271,8 +1303,10 @@ impl ThreadTimeline {
                     );
                     builders[idx].turn.notices.push(TurnNotice {
                         key: format!("notice-{}", ev.seq),
+                        notice_key: key.clone(),
                         level: level.unwrap_or(NoticeLevel::Info),
                         message: message.clone(),
+                        resolved: false,
                     });
                 }
                 ThreadEventPayload::RunCompleted { .. } => {
@@ -1284,6 +1318,7 @@ impl ThreadTimeline {
                         &ev.created_at,
                     );
                     let builder = &mut builders[idx];
+                    builder.resolve_stall_notices();
                     builder.explicitly_ended = true;
                     builder.pending_approvals.clear();
                     builder.pending_questions.clear();
@@ -1322,7 +1357,14 @@ impl ThreadTimeline {
                     builder.turn.ended_at = Some(ev.created_at.clone());
                     builder.turn.interrupted_reason = reason.clone();
                 }
-                ThreadEventPayload::PlanUpdated { .. } | ThreadEventPayload::Unknown => {}
+                ThreadEventPayload::PlanUpdated { .. } => {
+                    if let Some(run_id) = ev.run_id.as_ref()
+                        && let Some(&idx) = run_to_turn.get(&run_id.0)
+                    {
+                        builders[idx].resolve_stall_notices();
+                    }
+                }
+                ThreadEventPayload::Unknown => {}
             }
         }
 
@@ -2037,6 +2079,14 @@ impl TurnBuilder {
         })
     }
 
+    fn resolve_stall_notices(&mut self) {
+        for notice in &mut self.turn.notices {
+            if notice.is_stall_notice() {
+                notice.resolved = true;
+            }
+        }
+    }
+
     fn implicitly_end(&mut self) {
         self.explicitly_ended = true;
         self.pending_approvals.clear();
@@ -2045,10 +2095,14 @@ impl TurnBuilder {
             self.turn.status = TurnStatus::Interrupted;
         } else {
             self.turn.status = TurnStatus::Completed;
+            self.resolve_stall_notices();
         }
     }
 
     fn finalize(mut self) -> ProjectedTurn {
+        if self.turn.status == TurnStatus::Completed {
+            self.resolve_stall_notices();
+        }
         if self.turn.status.is_ended() {
             // Stop any still-running tools/subagents left behind when a turn ends.
             for item in &mut self.turn.work {
@@ -3562,5 +3616,88 @@ mod tests {
             TimelineItem::UserMessage { seq: 6, skill_refs, .. }
                 if skill_refs.len() == 1 && skill_refs[0].id == "project-agents:review"
         )));
+    }
+
+    #[test]
+    fn stall_notice_tracks_resolution_and_recognizes_legacy_format() {
+        let mut tl = ThreadTimeline::default();
+        tl.apply_event(mk_event(
+            1,
+            Some("run_s1"),
+            "2026-12-07T01:00:00Z",
+            ThreadEventPayload::MessageUser {
+                text: "请打开 example.com".into(),
+                attachments: Vec::new(),
+                skill_refs: Vec::new(),
+            },
+        ));
+        tl.apply_event(mk_event(
+            2,
+            Some("run_s1"),
+            "2026-12-07T01:00:01Z",
+            ThreadEventPayload::RunStarted {
+                agent_id: Some("claude".into()),
+                instance_id: None,
+                model_id: None,
+            },
+        ));
+        tl.apply_event(mk_event(
+            3,
+            Some("run_s1"),
+            "2026-12-07T01:02:01Z",
+            ThreadEventPayload::Notice {
+                key: Some(RUN_STALLED_NOTICE_KEY.into()),
+                message: "Run run_s1 has produced no events for 120s.".into(),
+                level: Some(NoticeLevel::Warning),
+            },
+        ));
+
+        // While still silent and running, stall notice remains unresolved.
+        let active_turns = tl.projected_turns();
+        assert_eq!(active_turns.len(), 1);
+        assert_eq!(active_turns[0].notices.len(), 1);
+        assert!(active_turns[0].notices[0].is_stall_notice());
+        assert_eq!(
+            active_turns[0].notices[0].notice_key.as_deref(),
+            Some(RUN_STALLED_NOTICE_KEY)
+        );
+        assert!(!active_turns[0].notices[0].resolved);
+
+        // Once forward activity arrives, earlier stall notice is marked resolved.
+        tl.apply_event(mk_event(
+            4,
+            Some("run_s1"),
+            "2026-12-07T01:05:00Z",
+            ThreadEventPayload::MessageAssistant {
+                text: "已打开 https://example.com。".into(),
+                parent_tool_use_id: None,
+            },
+        ));
+        let resumed_turns = tl.projected_turns();
+        assert!(resumed_turns[0].notices[0].resolved);
+
+        // Legacy stall notice persisted without `key` is still recognized.
+        let mut legacy = ThreadTimeline::default();
+        legacy.apply_event(mk_event(
+            1,
+            Some("run_legacy"),
+            "2026-12-07T01:00:00Z",
+            ThreadEventPayload::Notice {
+                key: None,
+                message: "Run run_legacy has produced no events for 120s.".into(),
+                level: Some(NoticeLevel::Warning),
+            },
+        ));
+        legacy.apply_event(mk_event(
+            2,
+            Some("run_legacy"),
+            "2026-12-07T01:02:05Z",
+            ThreadEventPayload::RunCompleted {
+                checkpoint_id: None,
+            },
+        ));
+        let legacy_turns = legacy.projected_turns();
+        assert!(legacy_turns[0].notices[0].is_stall_notice());
+        assert!(legacy_turns[0].notices[0].resolved);
     }
 }

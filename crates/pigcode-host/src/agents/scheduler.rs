@@ -3268,16 +3268,7 @@ impl RunScheduler {
                         }
 
                         stall_alerts.fetch_add(1, Ordering::AcqRel);
-                        let secs = stall_timeout.as_secs();
-                        let message = if secs > 0 {
-                            format!("Run {} has produced no events for {secs}s.", run_id.0)
-                        } else {
-                            format!(
-                                "Run {} has produced no events for {}ms.",
-                                run_id.0,
-                                stall_timeout.as_millis()
-                            )
-                        };
+                        let message = format_run_stalled_notice(stall_timeout);
                         if let Ok(event) = inner
                             .storage
                             .append_event(NewThreadEvent::new(
@@ -3857,6 +3848,20 @@ fn format_compact_tokens(tokens: u64) -> String {
         format!("{:.1}K", tokens as f64 / 1_000.0)
     } else {
         tokens.to_string()
+    }
+}
+
+fn format_run_stalled_notice(stall_timeout: Duration) -> String {
+    let secs = stall_timeout.as_secs();
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!(
+            "当前任务已超过 {} 分钟无新进展，可能正在等待响应或系统权限确认。",
+            secs / 60
+        )
+    } else if secs > 0 {
+        format!("当前任务已超过 {secs} 秒无新进展，可能正在等待响应或系统权限确认。")
+    } else {
+        format!("当前任务已超过 {}ms 无新进展。", stall_timeout.as_millis())
     }
 }
 

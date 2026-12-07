@@ -6249,6 +6249,147 @@ mod tests {
     }
 
     #[test]
+    fn stall_notice_renders_live_then_archives_into_work_when_completed() {
+        use pigcode_protocol::{
+            HostEvent, NoticeLevel, RunId, ThreadEvent, ThreadEventPayload, ThreadId,
+        };
+
+        let env = Env::new(false, 2.0);
+        let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
+
+        let tid = ThreadId("th_showcase".into());
+        let rid = RunId("run_stall_ui".into());
+        rt.update(|s, _| {
+            s.live_mode = true;
+            s.workbench.open = false;
+            s.terminal_drawer_open = false;
+            s.transcript_block_expanded.clear();
+            let mut seq = 0u64;
+            let mut push = |created_at: &str, payload: ThreadEventPayload| {
+                seq += 1;
+                s.store.apply_event(HostEvent::ThreadEvent {
+                    event: ThreadEvent {
+                        seq,
+                        thread_id: tid.clone(),
+                        run_id: Some(rid.clone()),
+                        created_at: created_at.into(),
+                        payload,
+                    },
+                });
+            };
+            push(
+                "2026-12-07T05:00:00Z",
+                ThreadEventPayload::MessageUser {
+                    text: "请测试悬浮预览".into(),
+                    attachments: Vec::new(),
+                    skill_refs: Vec::new(),
+                },
+            );
+            push(
+                "2026-12-07T05:00:01Z",
+                ThreadEventPayload::RunStarted {
+                    agent_id: Some("claude".into()),
+                    instance_id: None,
+                    model_id: None,
+                },
+            );
+            push(
+                "2026-12-07T05:00:02Z",
+                ThreadEventPayload::ToolStarted {
+                    tool_id: "tool_stall_1".into(),
+                    tool_name: "browser_open".into(),
+                    summary: Some("打开 example.com".into()),
+                    input: None,
+                    parent_tool_use_id: None,
+                },
+            );
+            push(
+                "2026-12-07T05:02:02Z",
+                ThreadEventPayload::Notice {
+                    key: Some("run.stalled".into()),
+                    message: "Run run_stall_ui has produced no events for 120s.".into(),
+                    level: Some(NoticeLevel::Warning),
+                },
+            );
+            s.home_view = HomeView::Thread("th_showcase".into());
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // 1. While actively stalled, the localized warning banner is visible in the live turn.
+        assert!(
+            rt.find("turn-notice-run:run_stall_ui-notice-4").is_some(),
+            "active stalled turn must show live warning banner"
+        );
+        assert!(rt.find("work-stall-note-run:run_stall_ui").is_none());
+
+        // 2. Once tool finishes, assistant answers, and run completes, the loud banner clears from
+        //    the main answer area and is archived quietly inside the collapsible work section.
+        rt.update(|s, _| {
+            let mut push = |seq: u64, created_at: &str, payload: ThreadEventPayload| {
+                s.store.apply_event(HostEvent::ThreadEvent {
+                    event: ThreadEvent {
+                        seq,
+                        thread_id: tid.clone(),
+                        run_id: Some(rid.clone()),
+                        created_at: created_at.into(),
+                        payload,
+                    },
+                });
+            };
+            push(
+                5,
+                "2026-12-07T05:05:00Z",
+                ThreadEventPayload::ToolCompleted {
+                    tool_id: "tool_stall_1".into(),
+                    tool_name: "browser_open".into(),
+                    is_error: false,
+                    output: Some("ok".into()),
+                    parent_tool_use_id: None,
+                },
+            );
+            push(
+                6,
+                "2026-12-07T05:05:01Z",
+                ThreadEventPayload::MessageAssistant {
+                    text: "已打开 https://example.com。".into(),
+                    parent_tool_use_id: None,
+                },
+            );
+            push(
+                7,
+                "2026-12-07T05:05:02Z",
+                ThreadEventPayload::RunCompleted {
+                    checkpoint_id: None,
+                },
+            );
+        });
+        rt.frame(0.1);
+        rt.frame(0.15);
+
+        assert!(
+            rt.find("turn-notice-run:run_stall_ui-notice-4").is_none(),
+            "completed turn must NOT keep the orange stall banner above the final answer"
+        );
+        assert!(rt.find("turn-answer-run:run_stall_ui").is_some());
+        assert!(rt.find("work-stall-note-run:run_stall_ui").is_none());
+
+        // 3. Expanding Layer 1 work header reveals the quiet archived stall note inside work.
+        let (x, y) = rt
+            .find("work-toggle-run:run_stall_ui")
+            .expect("work toggle header should be rendered");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.2);
+
+        assert!(
+            rt.find("work-stall-note-run:run_stall_ui").is_some(),
+            "expanding work process must show the quiet archived stall recovery note"
+        );
+    }
+
+    #[test]
     fn m2_sidebar_thread_hover_actions_pin_and_archive() {
         let env = Env::new(false, 2.0);
         let mut rt = Runtime::new(DesktopState::default(), view, (1360.0, 860.0), env);
