@@ -8,13 +8,11 @@
 //!   (site permissions, remote CDP, managed Chrome binary, app Allow/Deny rules, kill-switch hotkey)
 //!   stay 1 click away behind a quiet `高级设置` disclosure row.
 
-use pigcode_browser_engine::{
-    SitePermissionDecision, SitePermissionKind, discover_cef_sidecar_executable, probe_cef_runtime,
-};
+use pigcode_browser_engine::{SitePermissionDecision, SitePermissionKind};
 use pigcode_computer_use::{AllowDeny, PermissionState};
 use pigcode_computer_use_native::OsPermissionKind;
 use rune::{Anim, Color, El, Transition, col, hairline, icon, row, text};
-use rune_kit::Switch;
+use rune_kit::{Placement, Switch, popover, scrim};
 
 use crate::computer_use_pane::permission_state_label;
 use crate::state::DesktopState;
@@ -29,12 +27,14 @@ use crate::ui::theme::PigcodeTheme;
 // Settings → 浏览器控制 (Browser Use)
 // ============================================================================
 
-pub fn build_browser_use_section(state: &DesktopState, t: &PigcodeTheme) -> El {
+pub fn build_browser_use_section(
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
     let bu_enabled = state.is_builtin_mcp_enabled("builtin:browser-use");
     let bp = &state.workbench.browser_pane;
-    let cef_probe = probe_cef_runtime();
-    let cef_bin = discover_cef_sidecar_executable();
-    let cef_ready = cef_bin.is_some() && cef_probe.cef_feature_compiled;
+    let cef_ready = state.settings.cef_runtime_ready;
 
     let open_browser_btn = pill_secondary_btn(
         "settings-bu-open-pane-btn",
@@ -59,8 +59,13 @@ pub fn build_browser_use_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         state.settings.browser_route_agent_to_builtin,
         t,
         |s, use_builtin| {
+            let prev = s.settings.browser_route_agent_to_builtin;
             s.settings.browser_route_agent_to_builtin = use_builtin;
-            s.save_computer_use_settings_to_disk();
+            if let Err(err) = s.save_computer_use_settings_to_disk() {
+                s.settings.browser_route_agent_to_builtin = prev;
+                s.show_toast(err);
+                return;
+            }
             s.show_toast(if use_builtin {
                 "默认浏览器已设为「内置浏览器 (CEF 156)」"
             } else {
@@ -70,14 +75,15 @@ pub fn build_browser_use_section(state: &DesktopState, t: &PigcodeTheme) -> El {
     );
 
     let default_browser_desc = if cef_ready {
-        "选择 Agent 网页任务默认使用的浏览器（内置 CEF 156 渲染引擎已就绪）"
+        "选择 Agent 网页操作默认使用的浏览器（内置 CEF 156 渲染引擎已就绪）"
     } else {
-        "选择 Agent 网页任务默认使用的浏览器（内置 CEF 156 待安装，可优先使用本机 Chrome）"
+        "选择 Agent 网页操作默认使用的浏览器（内置 CEF 156 待安装，可优先使用本机 Chrome）"
     };
 
     let core_group = col()
         .key("settings-bu-core-group")
         .w_full()
+        .child(settings_group_header("基本设置", None, t))
         .child(settings_flat_row(
             "启用浏览器控制",
             "启用 Browser Use 能力，使会话可以操作内置浏览器或本机 Chrome",
@@ -216,7 +222,7 @@ pub fn build_browser_use_section(state: &DesktopState, t: &PigcodeTheme) -> El {
         .child(adv_toggle);
 
     if adv_open {
-        page = page.child(build_browser_advanced_group(state, bp, t));
+        page = page.child(build_browser_advanced_group(state, bp, t, layer));
     }
 
     page
@@ -226,6 +232,7 @@ fn build_browser_advanced_group(
     state: &DesktopState,
     bp: &crate::browser_pane::BrowserPaneState,
     t: &PigcodeTheme,
+    layer: &mut Vec<El>,
 ) -> El {
     let profile_pill = build_inline_choice_pill(
         "settings-bu-profile-mode",
@@ -234,8 +241,13 @@ fn build_browser_advanced_group(
         t,
         |s, want_shared| {
             if s.workbench.browser_pane.shared_profile != want_shared {
+                let prev = s.workbench.browser_pane.shared_profile;
                 s.workbench.browser_pane.shared_profile = want_shared;
-                s.save_computer_use_settings_to_disk();
+                if let Err(err) = s.save_computer_use_settings_to_disk() {
+                    s.workbench.browser_pane.shared_profile = prev;
+                    s.show_toast(err);
+                    return;
+                }
                 s.show_toast(if want_shared {
                     "内置浏览器已切换为「共享登录态」Profile"
                 } else {
@@ -245,7 +257,7 @@ fn build_browser_advanced_group(
         },
     );
 
-    let local_chrome_ready = pigcode_host::computer_use::has_local_chrome_devtools_port();
+    let local_chrome_ready = state.settings.local_chrome_devtools_ready;
     let local_chrome_control = row()
         .gap(10.0)
         .center_y()
@@ -303,8 +315,10 @@ fn build_browser_advanced_group(
                     &raw
                 });
                 s.settings.browser_homepage_edit.replace_text(&normalized);
-                s.save_computer_use_settings_to_disk();
-                s.show_toast(format!("默认起始网址已更新为 {normalized}"));
+                match s.save_computer_use_settings_to_disk() {
+                    Ok(()) => s.show_toast(format!("默认起始网址已更新为 {normalized}")),
+                    Err(err) => s.show_toast(err),
+                }
             },
         ))
         .child(quiet_text_btn(
@@ -319,7 +333,10 @@ fn build_browser_advanced_group(
                 } else {
                     &raw
                 });
-                s.save_computer_use_settings_to_disk();
+                if let Err(err) = s.save_computer_use_settings_to_disk() {
+                    s.show_toast(err);
+                    return;
+                }
                 s.open_workbench_browser(Some(&url));
             },
         ));
@@ -341,9 +358,9 @@ fn build_browser_advanced_group(
             "保存",
             t.text_primary,
             t,
-            |s| {
-                s.save_computer_use_settings_to_disk();
-                s.show_toast("托管 Chrome 路径已保存");
+            |s| match s.save_computer_use_settings_to_disk() {
+                Ok(()) => s.show_toast("托管 Chrome 路径已保存"),
+                Err(err) => s.show_toast(err),
             },
         ));
 
@@ -364,9 +381,9 @@ fn build_browser_advanced_group(
             "保存",
             t.text_primary,
             t,
-            |s| {
-                s.save_computer_use_settings_to_disk();
-                s.show_toast("远端 CDP 地址已保存");
+            |s| match s.save_computer_use_settings_to_disk() {
+                Ok(()) => s.show_toast("远端 CDP 地址已保存"),
+                Err(err) => s.show_toast(err),
             },
         ));
 
@@ -409,7 +426,7 @@ fn build_browser_advanced_group(
         ))
         .child(hairline(t.hairline).w_full());
 
-    group = append_site_permissions_rows(group, state, t);
+    group = append_site_permissions_rows(group, state, t, layer);
     group
 }
 
@@ -433,6 +450,7 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
     let core_group = col()
         .key("settings-cu-core-group")
         .w_full()
+        .child(settings_group_header("基本设置", None, t))
         .child(settings_flat_row(
             "启用电脑控制",
             "启用后可操控本机桌面应用、读取语义 UI 树与后台截图",
@@ -610,83 +628,135 @@ pub fn build_computer_use_section(state: &DesktopState, t: &PigcodeTheme) -> El 
                     .child(quiet_badge(mode_badge, t.text_secondary, t)),
             );
 
-        if target.is_dev_host_app {
-            guide_col = guide_col.child(
-                text(format!(
-                    "当前通过「{target_name}」以开发模式启动，macOS 会向该宿主应用而非裸二进制授权。"
-                ))
-                .font(t.ty_caption)
-                .color(t.text_secondary)
-                .wrap(),
-            );
-        }
+        #[cfg(target_os = "macos")]
+        {
+            if target.is_dev_host_app {
+                guide_col = guide_col.child(
+                    text(format!(
+                        "当前通过「{target_name}」以开发模式启动，macOS 会向该宿主应用而非裸二进制授权。"
+                    ))
+                    .font(t.ty_caption)
+                    .color(t.text_secondary)
+                    .wrap(),
+                );
+            }
 
-        guide_col = guide_col
-            .child(
-                text(format!(
-                    "1. 点击上方「去授权」，系统会自动将「{target_name}」注册进隐私列表并打开系统设置；"
-                ))
-                .font(t.ty_caption)
-                .color(t.text_muted)
-                .wrap(),
-            )
-            .child(
-                text(format!(
-                    "2. 在列表中打开「{target_name}」开关；若列表未出现，点下方「在访达中显示」拖入列表或点左下角 + 选择；"
-                ))
-                .font(t.ty_caption)
-                .color(t.text_muted)
-                .wrap(),
-            )
-            .child(
-                text(format!(
-                    "3. 开启后页面会自动变绿生效（首次开启「屏幕录制」时，若系统提示重启，请重启「{target_name}」）。"
-                ))
-                .font(t.ty_caption)
-                .color(t.text_muted)
-                .wrap(),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .pt(4.0)
-                    .gap(10.0)
-                    .center_y()
-                    .child(pill_secondary_btn(
-                        "settings-cu-reveal-target-app",
-                        format!("在访达中显示「{target_name}」"),
-                        Some(&icons::FOLDER_OPEN),
-                        false,
-                        t,
-                        |s| {
-                            let msg = s.workbench.computer_use_pane.reveal_permission_target();
-                            s.show_toast(msg);
-                        },
+            guide_col = guide_col
+                .child(
+                    text(format!(
+                        "1. 点击上方「去授权」，系统会自动将「{target_name}」注册进隐私列表并打开系统设置；"
                     ))
-                    .child(quiet_text_btn(
-                        "settings-cu-copy-target-path",
-                        "复制应用路径",
-                        t.text_primary,
-                        t,
-                        move |s| {
-                            match pigcode_computer_use_native::write_system_clipboard(
-                                &copy_path_str,
-                            ) {
-                                Ok(()) => s.show_toast(format!(
-                                    "已复制「{copy_name}」路径（在添加应用弹窗按 ⌘⇧G 可直接粘贴定位）"
-                                )),
-                                Err(err) => s.show_toast(format!("复制失败：{err}")),
-                            }
-                        },
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
+                    .wrap(),
+                )
+                .child(
+                    text(format!(
+                        "2. 在列表中打开「{target_name}」开关；若列表未出现，点下方「在访达中显示」拖入列表或点左下角 + 选择；"
                     ))
-                    .child(
-                        text(target_path_str)
-                            .font(t.ty_small)
-                            .color(t.text_muted)
-                            .grow(1.0)
-                            .truncate(),
-                    ),
-            );
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
+                    .wrap(),
+                )
+                .child(
+                    text(format!(
+                        "3. 开启后页面会自动变绿生效（首次开启「屏幕录制」时，若系统提示重启，请重启「{target_name}」）。"
+                    ))
+                    .font(t.ty_caption)
+                    .color(t.text_muted)
+                    .wrap(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .pt(4.0)
+                        .gap(10.0)
+                        .center_y()
+                        .child(pill_secondary_btn(
+                            "settings-cu-reveal-target-app",
+                            format!("在访达中显示「{target_name}」"),
+                            Some(&icons::FOLDER_OPEN),
+                            false,
+                            t,
+                            |s| {
+                                let msg = s.workbench.computer_use_pane.reveal_permission_target();
+                                s.show_toast(msg);
+                            },
+                        ))
+                        .child(quiet_text_btn(
+                            "settings-cu-copy-target-path",
+                            "复制应用路径",
+                            t.text_primary,
+                            t,
+                            move |s| {
+                                match pigcode_computer_use_native::write_system_clipboard(
+                                    &copy_path_str,
+                                ) {
+                                    Ok(()) => s.show_toast(format!(
+                                        "已复制「{copy_name}」路径（在添加应用弹窗按 ⌘⇧G 可直接粘贴定位）"
+                                    )),
+                                    Err(err) => s.show_toast(format!("复制失败：{err}")),
+                                }
+                            },
+                        ))
+                        .child(
+                            text(target_path_str)
+                                .font(t.ty_small)
+                                .color(t.text_muted)
+                                .grow(1.0)
+                                .truncate(),
+                        ),
+                );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            guide_col = guide_col
+                .child(
+                    text("请点击上方「去授权」完成当前操作系统的辅助访问与屏幕采集授权，完成后页面会自动刷新。")
+                        .font(t.ty_caption)
+                        .color(t.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .pt(4.0)
+                        .gap(10.0)
+                        .center_y()
+                        .child(pill_secondary_btn(
+                            "settings-cu-reveal-target-app",
+                            format!("定位「{target_name}」"),
+                            Some(&icons::FOLDER_OPEN),
+                            false,
+                            t,
+                            |s| {
+                                let msg = s.workbench.computer_use_pane.reveal_permission_target();
+                                s.show_toast(msg);
+                            },
+                        ))
+                        .child(quiet_text_btn(
+                            "settings-cu-copy-target-path",
+                            "复制应用路径",
+                            t.text_primary,
+                            t,
+                            move |s| {
+                                match pigcode_computer_use_native::write_system_clipboard(
+                                    &copy_path_str,
+                                ) {
+                                    Ok(()) => s.show_toast(format!("已复制「{copy_name}」路径")),
+                                    Err(err) => s.show_toast(format!("复制失败：{err}")),
+                                }
+                            },
+                        ))
+                        .child(
+                            text(target_path_str)
+                                .font(t.ty_small)
+                                .color(t.text_muted)
+                                .grow(1.0)
+                                .truncate(),
+                        ),
+                );
+        }
 
         perms_group = perms_group
             .child(hairline(t.hairline).w_full())
@@ -738,8 +808,13 @@ fn build_computer_advanced_group(
         state.settings.cu_config.default_app_access,
         t,
         |s, choice| {
+            let prev = s.settings.cu_config.default_app_access;
             s.settings.cu_config.default_app_access = choice;
-            s.save_computer_use_settings_to_disk();
+            if let Err(err) = s.save_computer_use_settings_to_disk() {
+                s.settings.cu_config.default_app_access = prev;
+                s.show_toast(err);
+                return;
+            }
             s.show_toast("已保存默认应用控制策略并即时生效");
         },
     );
@@ -763,17 +838,14 @@ fn build_computer_advanced_group(
             t,
             |s| {
                 let hk = s.settings.cu_hotkey_edit.text.trim().to_owned();
-                if hk.is_empty() {
-                    s.show_toast("急停快捷键不能为空");
+                if let Err(err) = crate::state_sync::validate_kill_switch_hotkey(&hk) {
+                    s.show_toast(err);
                     return;
                 }
-                s.settings.cu_config.kill_switch_hotkey = hk.clone();
-                s.workbench
-                    .computer_use_pane
-                    .kill_switch
-                    .set_hotkey(hk.clone());
-                s.save_computer_use_settings_to_disk();
-                s.show_toast(format!("已更新硬件急停快捷键为 {hk}"));
+                match s.save_computer_use_settings_to_disk() {
+                    Ok(()) => s.show_toast(format!("已更新硬件急停快捷键为 {hk}")),
+                    Err(err) => s.show_toast(err),
+                }
             },
         ));
 
@@ -990,22 +1062,113 @@ fn site_permission_kind_label(kind: SitePermissionKind) -> &'static str {
     }
 }
 
-fn append_site_permissions_rows(mut group: El, state: &DesktopState, t: &PigcodeTheme) -> El {
-    let kind_pill = build_inline_choice_pill(
-        "settings-bu-perm-kind",
-        &[
-            ("摄像头", SitePermissionKind::Camera),
-            ("麦克风", SitePermissionKind::Microphone),
-            ("定位", SitePermissionKind::Geolocation),
-            ("通知", SitePermissionKind::Notifications),
-            ("剪贴板", SitePermissionKind::Clipboard),
-        ],
-        state.settings.browser_perm_kind,
-        t,
-        |s, kind| {
-            s.settings.browser_perm_kind = kind;
-        },
-    );
+fn append_site_permissions_rows(
+    mut group: El,
+    state: &DesktopState,
+    t: &PigcodeTheme,
+    layer: &mut Vec<El>,
+) -> El {
+    let menu_open = state.settings.browser_perm_kind_menu_open;
+    let anchor_key = "settings-bu-perm-kind-dd";
+    let mut kind_dd = row()
+        .key(anchor_key)
+        .role("button")
+        .label("选择站点权限类别")
+        .cursor(t.interactive_cursor())
+        .h(32.0)
+        .px(11.0)
+        .gap(6.0)
+        .center_y()
+        .radius(16.0)
+        .fill(if menu_open { t.selected } else { t.content_bg })
+        .border(0.5, t.control_border)
+        .transition(Transition::none())
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .press_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(|s: &mut DesktopState| {
+            s.settings.browser_perm_kind_menu_open = !s.settings.browser_perm_kind_menu_open;
+        })
+        .child(
+            text(site_permission_kind_label(state.settings.browser_perm_kind))
+                .font(t.ty_caption)
+                .color(t.text_primary)
+                .single_line(),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_muted));
+    if !menu_open {
+        kind_dd = kind_dd.hover(t.hover).press(t.selected);
+    }
+
+    if menu_open {
+        const KINDS: [SitePermissionKind; 5] = [
+            SitePermissionKind::Camera,
+            SitePermissionKind::Microphone,
+            SitePermissionKind::Geolocation,
+            SitePermissionKind::Notifications,
+            SitePermissionKind::Clipboard,
+        ];
+        let mut body = col()
+            .key("settings-bu-perm-kind-popover")
+            .w(156.0)
+            .padding(6.0)
+            .gap(2.0);
+        for (idx, kind) in KINDS.into_iter().enumerate() {
+            let selected = state.settings.browser_perm_kind == kind;
+            let mut item = row()
+                .key(format!("settings-bu-perm-kind-opt-{idx}"))
+                .role("menuitem")
+                .cursor(t.interactive_cursor())
+                .w_full()
+                .h(30.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if selected {
+                    t.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .transition(Transition::none())
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .press_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(move |s: &mut DesktopState| {
+                    s.settings.browser_perm_kind = kind;
+                    s.settings.browser_perm_kind_menu_open = false;
+                })
+                .child(
+                    text(site_permission_kind_label(kind))
+                        .font(t.ty_caption)
+                        .color(if selected {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        })
+                        .grow(1.0)
+                        .single_line(),
+                );
+            if selected {
+                item = item.child(icon(&icons::CHECK, 12.0).color(t.text_primary));
+            } else {
+                item = item.hover(t.hover).press(t.selected);
+            }
+            body = body.child(item);
+        }
+        layer.push(
+            scrim::<DesktopState>("settings-bu-perm-kind-scrim", |s| {
+                s.settings.browser_perm_kind_menu_open = false;
+            })
+            .fill(Color::TRANSPARENT),
+        );
+        let surface = popover::raised(&t.kit, body, 10.0).on_press(|_: &mut DesktopState| {});
+        layer.push(popover::anchored(
+            &t.kit,
+            surface,
+            anchor_key,
+            Placement::BottomEnd,
+            6.0,
+        ));
+    }
 
     let add_perm_control = row()
         .gap(8.0)
@@ -1019,6 +1182,7 @@ fn append_site_permissions_rows(mut group: El, state: &DesktopState, t: &Pigcode
             t,
             |s| &mut s.settings.browser_perm_origin_edit,
         ))
+        .child(kind_dd)
         .child(quiet_text_btn(
             "settings-bu-perm-allow",
             "允许",
@@ -1034,22 +1198,12 @@ fn append_site_permissions_rows(mut group: El, state: &DesktopState, t: &Pigcode
             |s| s.set_browser_site_permission(SitePermissionDecision::Deny),
         ));
 
-    group = group
-        .child(settings_flat_row(
-            "站点设备与隐私权限",
-            "由内置 CEF 156 PermissionHandler 实时执行；未配置站点默认拒绝",
-            add_perm_control,
-            t,
-        ))
-        .child(
-            row()
-                .w_full()
-                .pb(10.0)
-                .gap(10.0)
-                .center_y()
-                .child(text("权限类别").font(t.ty_caption).color(t.text_muted))
-                .child(kind_pill),
-        );
+    group = group.child(settings_flat_row(
+        "站点设备与隐私权限",
+        "由内置 CEF 156 PermissionHandler 实时执行；未配置站点默认拒绝",
+        add_perm_control,
+        t,
+    ));
 
     for (idx, rule) in state.settings.browser_site_permissions.rules.iter().enumerate() {
         let rm_origin = rule.origin.clone();

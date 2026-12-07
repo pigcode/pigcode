@@ -2575,6 +2575,7 @@ fn scene_automation_live_preview_light(s: &mut DesktopState) {
         }
     }
     s.workbench.browser_pane.tab_id = tab_id.clone();
+    s.workbench.browser_pane.rendered_tab_id = Some(tab_id.clone());
     s.workbench.browser_pane.title = "Rust CEF_百度搜索".to_owned();
     s.workbench.browser_pane.url = "https://www.baidu.com/s?wd=Rust+CEF".to_owned();
     s.workbench.browser_pane.connected = true;
@@ -3568,6 +3569,7 @@ fn main() {
         ("p0-1-diff-approval-light", scene_p0_1_diff_approval_light),
     ];
     spec.poll = Some(|s: &mut DesktopState, now, tx| {
+        s.workbench.browser_pane.set_scale_factor(tx.scale());
         let mut changed = s.poll_runtime();
         changed |= s.poll_image_lightbox(now, tx);
         changed |= s.sync_runtime_font_families(tx);

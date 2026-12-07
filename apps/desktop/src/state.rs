@@ -828,9 +828,13 @@ impl WorkbenchState {
 
     pub fn select_tab(&mut self, id: &str) {
         if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
+            let is_browser = tab.kind == WorkbenchTabKind::Browser;
             if let WorkbenchTabKind::FilePreview(path) = &tab.kind {
                 let p = path.clone();
                 self.files.ensure_loaded(&p);
+            }
+            if !is_browser {
+                self.browser_pane.handle_focus_change(false);
             }
             self.active_tab_id = Some(id.to_owned());
             self.open = true;
@@ -2252,6 +2256,9 @@ pub struct SettingsState {
     pub browser_site_permissions: pigcode_browser_engine::BrowserSitePermissionsStore,
     pub browser_perm_origin_edit: TextEdit,
     pub browser_perm_kind: pigcode_browser_engine::SitePermissionKind,
+    pub browser_perm_kind_menu_open: bool,
+    pub cef_runtime_ready: bool,
+    pub local_chrome_devtools_ready: bool,
     pub browser_bookmarks: Vec<ImportedBookmark>,
     pub browser_bookmarks_status: Option<String>,
     pub browser_advanced_open: bool,
@@ -3489,6 +3496,9 @@ impl SettingsState {
             browser_site_permissions: pigcode_browser_engine::BrowserSitePermissionsStore::default(),
             browser_perm_origin_edit: TextEdit::new(""),
             browser_perm_kind: pigcode_browser_engine::SitePermissionKind::Camera,
+            browser_perm_kind_menu_open: false,
+            cef_runtime_ready: false,
+            local_chrome_devtools_ready: false,
             browser_bookmarks: Vec::new(),
             browser_bookmarks_status: None,
             browser_advanced_open: false,
@@ -4095,8 +4105,6 @@ pub struct DesktopState {
     pub active_automation_preview: Option<AutomationLivePreview>,
     /// Last measured `[width, height]` of `thread-conversation-col` used to clamp the floating PiP.
     pub conversation_col_size: [f32; 2],
-    /// Tracks `(run_id, kind)` pairs already observed for automation preview lifecycle.
-    pub auto_revealed_automation_runs: HashSet<String>,
     pub pending_restore_thread_id: Option<String>,
     pub restored_initial_thread: bool,
     pub pairing_poll_counter: u32,
@@ -4585,7 +4593,6 @@ impl Default for DesktopState {
             composer_context_popover_open: false,
             active_automation_preview: None,
             conversation_col_size: [760.0, 740.0],
-            auto_revealed_automation_runs: HashSet::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -4836,7 +4843,6 @@ impl DesktopState {
             composer_context_popover_open: false,
             active_automation_preview: None,
             conversation_col_size: [760.0, 740.0],
-            auto_revealed_automation_runs: HashSet::new(),
             pending_restore_thread_id: None,
             restored_initial_thread: false,
             pairing_poll_counter: 0,
@@ -5408,6 +5414,8 @@ impl DesktopState {
         self.sidebar_open = true;
         self.settings.section = section;
         self.settings.agent_version_picker_open = false;
+        self.settings.browser_perm_kind_menu_open = false;
+        self.workbench.browser_pane.handle_focus_change(false);
         self.general_defaults_menu = None;
         self.usage.ring_menu_open = false;
         self.rail_hovered = None;
@@ -5425,6 +5433,7 @@ impl DesktopState {
         self.palette.selected = 0;
         self.palette.query.focused = true;
         self.composer.edit.focused = false;
+        self.workbench.browser_pane.handle_focus_change(false);
         self.unfocus_all_terminals();
         tx.focus_when_shown("palette_search_input", false);
     }
@@ -5540,6 +5549,7 @@ impl DesktopState {
             self.workbench.open = false;
             self.workbench.maximized = false;
             self.workbench.add_menu_open = false;
+            self.workbench.browser_pane.handle_focus_change(false);
         } else {
             self.workbench.open = true;
             if self.workbench.tabs.is_empty() {
@@ -5582,6 +5592,7 @@ impl DesktopState {
     pub fn focus_terminal(&mut self, tx: &mut Tx) {
         self.composer.edit.focused = false;
         self.palette.query.focused = false;
+        self.workbench.browser_pane.handle_focus_change(false);
         self.unfocus_all_terminals();
         self.terminal_drawer_open = true;
         if self.bottom_terminals.is_empty() {
@@ -5596,6 +5607,7 @@ impl DesktopState {
     pub fn focus_workbench_terminal(&mut self, seq: usize, tx: &mut Tx) {
         self.composer.edit.focused = false;
         self.palette.query.focused = false;
+        self.workbench.browser_pane.handle_focus_change(false);
         self.unfocus_all_terminals();
         if let Some(term) = self.workbench.terminals.get_mut(&seq) {
             term.focused = true;
@@ -5627,7 +5639,13 @@ impl DesktopState {
     }
 
     pub fn on_ime(&mut self, ime: &Ime, _tx: &mut Tx) -> bool {
-        if self.workbench.browser_pane.handle_ime(ime) {
+        let browser_visible = self.nav == PrimaryNav::Home
+            && self.workbench.open
+            && self
+                .workbench
+                .active_tab()
+                .is_some_and(|t| t.kind == WorkbenchTabKind::Browser);
+        if browser_visible && self.workbench.browser_pane.handle_ime(ime) {
             return true;
         }
         if let Some(term) = self.active_bottom_terminal_mut()

@@ -454,7 +454,7 @@ fn mount_automation_pip_capsule(state: &DesktopState, t: &PigcodeTheme, layer: &
 
     let wrapper = row()
         .key("automation-pip-wrap")
-        .pin(Some(0.0), None, Some(0.0), Some(16.0))
+        .pin(Some(0.0), Some(12.0), Some(0.0), None)
         .justify_center()
         .child(capsule);
     layer.push(wrapper);

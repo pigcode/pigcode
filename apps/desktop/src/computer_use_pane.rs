@@ -11,10 +11,23 @@
 //!   `ExcludedWindowRegistry` to guarantee Pigcode never screenshots itself.
 
 use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Maximum duration to keep background-polling TCC after clicking "去授权".
+const PERMISSION_WATCH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Maximum trailing bytes read from `computer-use-audit.jsonl` for the UI inspector drawer.
+const MAX_AUDIT_TAIL_BYTES: u64 = 64 * 1024;
+
+struct AtomicFlagReset(Arc<AtomicBool>);
+impl Drop for AtomicFlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 use pigcode_computer_use::{
     AxNode, BackendError, CaptureScope, DisplayInfo, ExecutionTier, KillSwitch, KillSwitchReason,
@@ -44,6 +57,13 @@ enum CuWorkerUpdate {
         frame: Result<PreviewFrame, String>,
         ax_nodes: Option<Result<Vec<AxNode>, BackendError>>,
     },
+    AgentPreviewLoaded {
+        thread_id: String,
+        size: (u32, u32),
+        label: String,
+        sig: (PathBuf, std::time::SystemTime, u64),
+    },
+    AuditTailLoaded(Vec<String>),
     Error(String),
 }
 
@@ -59,15 +79,20 @@ pub struct ComputerUsePaneState {
     pub permissions: Option<PermissionStatus>,
     pub permission_target: OsPermissionTarget,
     pub awaiting_permission: Option<OsPermissionKind>,
+    awaiting_permission_since: Option<Instant>,
     pub newly_granted_toast: Option<String>,
     last_perm_watch_poll: Option<Instant>,
+    perm_poll_in_flight: Arc<AtomicBool>,
     pub displays: Vec<DisplayInfo>,
     pub windows: Vec<WindowInfo>,
     pub selected_window_id: Option<String>,
     pub frame_count: u64,
+    pub rendered_thread_id: Option<String>,
     pub last_frame_size: Option<(u32, u32)>,
     pub last_capture_label: String,
     last_agent_preview_sig: Option<(PathBuf, std::time::SystemTime, u64)>,
+    preview_load_in_flight: Arc<AtomicBool>,
+    audit_load_in_flight: Arc<AtomicBool>,
     pub last_redacted_regions: Option<usize>,
     pub last_appshot_ax_nodes: Option<usize>,
     pub last_appshot_nodes: Vec<AxNode>,
@@ -99,15 +124,20 @@ impl Default for ComputerUsePaneState {
             permissions: None,
             permission_target: detect_os_permission_target(),
             awaiting_permission: None,
+            awaiting_permission_since: None,
             newly_granted_toast: None,
             last_perm_watch_poll: None,
+            perm_poll_in_flight: Arc::new(AtomicBool::new(false)),
             displays: Vec::new(),
             windows: Vec::new(),
             selected_window_id: None,
             frame_count: 0,
+            rendered_thread_id: None,
             last_frame_size: None,
             last_capture_label: "尚未抓取桌面画面".to_owned(),
             last_agent_preview_sig: None,
+            preview_load_in_flight: Arc::new(AtomicBool::new(false)),
+            audit_load_in_flight: Arc::new(AtomicBool::new(false)),
             last_redacted_regions: None,
             last_appshot_ax_nodes: None,
             last_appshot_nodes: Vec::new(),
@@ -139,6 +169,9 @@ impl ComputerUsePaneState {
         set_exclude_cb: Arc<dyn Fn(bool) + Send + Sync>,
         window_number: Option<u32>,
     ) {
+        let wake_for_ks = Arc::clone(&wake_cb);
+        self.kill_switch
+            .register_on_trip(Arc::new(move |_reason| wake_for_ks()));
         self.wake_cb = Some(wake_cb);
         if let Some(wn) = window_number {
             self.own_window_number = Some(wn);
@@ -154,31 +187,74 @@ impl ComputerUsePaneState {
         self.set_exclude_cb = Some(set_exclude_cb);
     }
 
-    /// Loads the latest Host-persisted redacted PNG preview captured by an Agent Computer Use tool
-    /// into `self.pixels` so both the inline chat preview card and Workbench live pane update live.
-    pub fn load_agent_preview_png(&mut self, path: &std::path::Path, label: &str) -> bool {
+    /// Returns `true` only when `self.pixels` currently holds a preview frame rendered for
+    /// `thread_id`, preventing cross-thread pixel leakage inside the floating PiP card.
+    #[must_use]
+    pub fn has_rendered_thread(&self, thread_id: &str) -> bool {
+        self.rendered_thread_id.as_deref() == Some(thread_id) && self.frame_count > 0
+    }
+
+    /// Schedules an off-UI-thread load & PNG decode of the latest Host-persisted redacted preview
+    /// for `thread_id`, uploading directly into `self.pixels` and waking the UI upon completion.
+    pub fn load_agent_preview_png(
+        &mut self,
+        thread_id: &str,
+        path: &std::path::Path,
+        label: &str,
+    ) -> bool {
         let Ok(meta) = std::fs::metadata(path) else {
             return false;
         };
         let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
         let sig = (path.to_path_buf(), modified, meta.len());
-        if self.last_agent_preview_sig.as_ref() == Some(&sig) {
+        if self.last_agent_preview_sig.as_ref() == Some(&sig)
+            && self.rendered_thread_id.as_deref() == Some(thread_id)
+        {
             return false;
         }
-        let Ok(bytes) = std::fs::read(path) else {
+        if self.preview_load_in_flight.swap(true, Ordering::AcqRel) {
             return false;
-        };
-        let Ok((w, h, rgba)) = pigcode_computer_use::imaging::decode_png_to_rgba(&bytes) else {
-            return false;
-        };
-        self.pixels.update_rects(w, h, &rgba, &[[0, 0, w, h]]);
-        self.frame_count = self.frame_count.saturating_add(1);
-        self.last_frame_size = Some((w, h));
-        if !label.trim().is_empty() {
-            self.last_capture_label = label.to_owned();
         }
-        self.last_agent_preview_sig = Some(sig);
-        true
+        let in_flight = Arc::clone(&self.preview_load_in_flight);
+        let pixels = self.pixels.clone();
+        let updates = Arc::clone(&self.updates);
+        let wake = self.wake_cb.clone();
+        let path_owned = path.to_path_buf();
+        let thread_owned = thread_id.to_owned();
+        let label_owned = label.to_owned();
+        let spawned = std::thread::Builder::new()
+            .name("pigcode-cu-preview".to_owned())
+            .spawn(move || {
+                let _reset = AtomicFlagReset(in_flight);
+                let Ok(bytes) = std::fs::read(&path_owned) else {
+                    return;
+                };
+                let Ok((w, h, rgba)) = pigcode_computer_use::imaging::decode_png_to_rgba(&bytes)
+                else {
+                    return;
+                };
+                let expected = (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|n| n.checked_mul(4));
+                if expected != Some(rgba.len()) || rgba.is_empty() {
+                    return;
+                }
+                pixels.update_rects(w, h, &rgba, &[[0, 0, w, h]]);
+                push_update(
+                    &updates,
+                    CuWorkerUpdate::AgentPreviewLoaded {
+                        thread_id: thread_owned,
+                        size: (w, h),
+                        label: label_owned,
+                        sig,
+                    },
+                    wake.as_ref(),
+                );
+            });
+        if spawned.is_err() {
+            self.preview_load_in_flight.store(false, Ordering::Release);
+        }
+        false
     }
 
     /// Triggers native OS permission prompt / opens System Settings privacy pane for `kind`,
@@ -189,6 +265,7 @@ impl ComputerUsePaneState {
                 self.last_error = None;
                 if !msg.contains("已授予") {
                     self.awaiting_permission = Some(kind);
+                    self.awaiting_permission_since = Some(Instant::now());
                     self.last_perm_watch_poll = None;
                 }
                 self.refresh_permissions_only();
@@ -223,44 +300,78 @@ impl ComputerUsePaneState {
         })
     }
 
+    fn is_permission_kind_granted(&self, kind: OsPermissionKind) -> bool {
+        self.permissions.as_ref().is_some_and(|p| {
+            let state = match kind {
+                OsPermissionKind::Accessibility => p.accessibility,
+                OsPermissionKind::ScreenCapture => p.screen_capture,
+                OsPermissionKind::InputMonitoring => p.input_injection,
+            };
+            matches!(
+                state,
+                PermissionState::Granted | PermissionState::NotApplicable
+            )
+        })
+    }
+
     /// Lightweight background refresh of OS permission flags only (no window enumeration).
+    /// Coalesces overlapping requests so slow OS calls never pile up threads.
     pub fn refresh_permissions_only(&mut self) {
+        if self.perm_poll_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.last_perm_watch_poll = Some(Instant::now());
+        let in_flight = Arc::clone(&self.perm_poll_in_flight);
         let backend = Arc::clone(&self.backend);
         let updates = Arc::clone(&self.updates);
         let wake = self.wake_cb.clone();
-        drop(
-            std::thread::Builder::new()
-                .name("pigcode-cu-perm-poll".to_owned())
-                .spawn(move || {
-                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    else {
-                        return;
-                    };
-                    rt.block_on(async move {
-                        if let Ok(perms) = backend.check_permissions().await {
-                            push_update(
-                                &updates,
-                                CuWorkerUpdate::PermissionsOnly(perms),
-                                wake.as_ref(),
-                            );
-                        }
-                    });
-                }),
-        );
+        let spawned = std::thread::Builder::new()
+            .name("pigcode-cu-perm-poll".to_owned())
+            .spawn(move || {
+                let _reset = AtomicFlagReset(in_flight);
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async move {
+                    if let Ok(perms) = backend.check_permissions().await {
+                        push_update(
+                            &updates,
+                            CuWorkerUpdate::PermissionsOnly(perms),
+                            wake.as_ref(),
+                        );
+                    }
+                });
+            });
+        if spawned.is_err() {
+            self.perm_poll_in_flight.store(false, Ordering::Release);
+        }
     }
 
     /// Gently polls OS TCC status every ~1.2s while the Computer Control settings page is open
-    /// (or while awaiting a grant) and core permissions are not yet granted, stopping automatically
-    /// once both switches turn green.
+    /// (or while awaiting a specific grant, including `InputMonitoring`) with a 120s watchdog
+    /// timeout so background polling never runs indefinitely.
     pub fn poll_permissions_if_needed(&mut self, active_on_settings_page: bool) {
-        if self.has_core_permissions() {
+        if let Some(since) = self.awaiting_permission_since
+            && since.elapsed() >= PERMISSION_WATCH_TIMEOUT
+        {
             self.awaiting_permission = None;
-            return;
+            self.awaiting_permission_since = None;
         }
-        if !active_on_settings_page && self.awaiting_permission.is_none() {
+        if let Some(kind) = self.awaiting_permission
+            && self.is_permission_kind_granted(kind)
+        {
+            self.awaiting_permission = None;
+            self.awaiting_permission_since = None;
+        }
+        let need_poll = if self.awaiting_permission.is_some() {
+            true
+        } else {
+            active_on_settings_page && !self.has_core_permissions()
+        };
+        if !need_poll {
             return;
         }
         let due = self
@@ -346,15 +457,26 @@ impl ComputerUsePaneState {
         );
     }
 
-    /// Loads the latest redacted lines from `<profileDir>/logs/computer-use-audit.jsonl`.
+    /// Loads the latest redacted lines (at most 64 KiB from EOF) from
+    /// `<profileDir>/logs/computer-use-audit.jsonl` off the UI thread.
     pub fn refresh_audit_tail(&mut self) {
-        let path = resolve_audit_log_path();
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            self.audit_lines.clear();
+        if self.audit_load_in_flight.swap(true, Ordering::AcqRel) {
             return;
-        };
-        let lines: Vec<String> = raw.lines().rev().take(24).map(str::to_owned).collect();
-        self.audit_lines = lines;
+        }
+        let in_flight = Arc::clone(&self.audit_load_in_flight);
+        let updates = Arc::clone(&self.updates);
+        let wake = self.wake_cb.clone();
+        let path = resolve_audit_log_path();
+        let spawned = std::thread::Builder::new()
+            .name("pigcode-cu-audit".to_owned())
+            .spawn(move || {
+                let _reset = AtomicFlagReset(in_flight);
+                let lines = read_audit_tail_lines(&path, MAX_AUDIT_TAIL_BYTES, 24);
+                push_update(&updates, CuWorkerUpdate::AuditTailLoaded(lines), wake.as_ref());
+            });
+        if spawned.is_err() {
+            self.audit_load_in_flight.store(false, Ordering::Release);
+        }
     }
 
     pub fn toggle_exclude_self_from_capture(&mut self) {
@@ -542,6 +664,12 @@ impl ComputerUsePaneState {
     }
 
     pub fn poll_updates(&mut self) -> bool {
+        let mut changed = false;
+        let ks_tripped = self.kill_switch.is_tripped();
+        if ks_tripped != self.human_taken_over {
+            self.human_taken_over = ks_tripped;
+            changed = true;
+        }
         let mut drained = Vec::new();
         {
             let mut guard = self.updates.lock().unwrap_or_else(|p| p.into_inner());
@@ -550,9 +678,8 @@ impl ComputerUsePaneState {
             }
         }
         if drained.is_empty() {
-            return false;
+            return changed;
         }
-        let mut changed = false;
         for u in drained {
             match u {
                 CuWorkerUpdate::Environment {
@@ -605,6 +732,25 @@ impl ComputerUsePaneState {
                         }
                     }
                 }
+                CuWorkerUpdate::AgentPreviewLoaded {
+                    thread_id,
+                    size,
+                    label,
+                    sig,
+                } => {
+                    self.frame_count = self.frame_count.saturating_add(1);
+                    self.rendered_thread_id = Some(thread_id);
+                    self.last_frame_size = Some(size);
+                    if !label.trim().is_empty() {
+                        self.last_capture_label = label;
+                    }
+                    self.last_agent_preview_sig = Some(sig);
+                    changed = true;
+                }
+                CuWorkerUpdate::AuditTailLoaded(lines) => {
+                    self.audit_lines = lines;
+                    changed = true;
+                }
                 CuWorkerUpdate::Error(msg) => {
                     self.busy = false;
                     self.live_stream_enabled = false;
@@ -630,6 +776,12 @@ impl ComputerUsePaneState {
                 PermissionState::Granted | PermissionState::NotApplicable
             )
         });
+        let was_inp = self.permissions.as_ref().is_some_and(|p| {
+            matches!(
+                p.input_injection,
+                PermissionState::Granted | PermissionState::NotApplicable
+            )
+        });
         let now_ax = matches!(
             permissions.accessibility,
             PermissionState::Granted | PermissionState::NotApplicable
@@ -648,6 +800,8 @@ impl ComputerUsePaneState {
                 self.newly_granted_toast = Some("「辅助功能」权限已授权生效".to_owned());
             } else if !was_scr && now_scr {
                 self.newly_granted_toast = Some("「屏幕录制」权限已授权生效".to_owned());
+            } else if !was_inp && now_inp {
+                self.newly_granted_toast = Some("「输入监控」权限已授权生效".to_owned());
             }
         }
 
@@ -659,6 +813,7 @@ impl ComputerUsePaneState {
             };
             if satisfied {
                 self.awaiting_permission = None;
+                self.awaiting_permission_since = None;
             }
         }
 
@@ -698,6 +853,31 @@ fn push_update(
     if let Some(cb) = wake {
         cb();
     }
+}
+
+fn read_audit_tail_lines(path: &std::path::Path, max_bytes: u64, limit: usize) -> Vec<String> {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    // Drop a potentially split leading UTF-8 line when reading from a mid-file offset.
+    let slice = if start > 0 {
+        raw.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        raw.as_ref()
+    };
+    slice.lines().rev().take(limit).map(str::to_owned).collect()
 }
 
 fn resolve_audit_log_path() -> PathBuf {

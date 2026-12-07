@@ -373,7 +373,7 @@ impl DesktopState {
                         cap_changed = Some(*kind);
                     }
                     HostEvent::ThreadEvent { event: tev } => {
-                        self.observe_automation_thread_event(tev);
+                        self.observe_automation_thread_event_for_host(&host_id, tev);
                         match &tev.payload {
                             ThreadEventPayload::RunCompleted { .. } => {
                                 terminal_run_thread = Some((tev.thread_id.0.clone(), true));
@@ -3147,12 +3147,13 @@ impl DesktopState {
                 if args.is_empty() {
                     return Some(None);
                 }
+                let target_host = self.active_thread_host_id();
                 if !self.is_builtin_mcp_enabled("builtin:computer-use") {
-                    self.toggle_mcp_server("builtin:computer-use", true);
+                    self.toggle_mcp_server_on_host(target_host, "builtin:computer-use", true);
                     self.show_toast("已自动启用内置 Computer Use 能力（桌面接管）");
                 }
                 let prompt = format!(
-                    "请使用内置 `pigcode-computer-use` MCP 工具（可先调用 `computer_list_granted_apps` / `computer_request_access` 获取应用授权，再优先使用 `computer_appshot`、`computer_ax_snapshot`、`computer_ax_press`、`computer_open_app`、`computer_run` 及剪贴板工具）完成以下桌面任务，并在关键步骤遵守安全策略与人工审批：{args}"
+                    "请使用内置 `pigcode-computer-use` MCP 工具（可先调用 `computer_list_granted_apps` / `computer_request_access` 获取应用授权，再优先使用 `computer_appshot`、`computer_ax_snapshot`、`computer_ax_press`、`computer_open_app`、`computer_run` 及剪贴板工具）完成以下桌面操作，并在关键步骤遵守安全策略与人工审批：{args}"
                 );
                 Some(Some(prompt))
             }
@@ -3168,17 +3169,18 @@ impl DesktopState {
                     return Some(None);
                 }
                 self.open_workbench_browser(None);
+                let target_host = self.active_thread_host_id();
                 if !self.is_builtin_mcp_enabled("builtin:browser-use") {
-                    self.toggle_mcp_server("builtin:browser-use", true);
+                    self.toggle_mcp_server_on_host(target_host, "builtin:browser-use", true);
                     self.show_toast("已自动启用内置 Browser Use 能力（CEF 浏览器控制）");
                 }
                 let routing_hint = if self.settings.browser_route_agent_to_builtin {
                     "当前已开启「优先使用内置浏览器」，除非用户明确指定使用本机 Chrome，请优先调用 `browser_open` 在内置 CEF 浏览器中执行"
                 } else {
-                    "可根据任务上下文选择 `browser_open`（内置 CEF 浏览器）或 `browser_attach_chrome`（用户授权附着本机 Chrome 144+ 标签页）"
+                    "可根据上下文选择 `browser_open`（内置 CEF 浏览器）或 `browser_attach_chrome`（用户授权附着本机 Chrome 144+ 标签页）"
                 };
                 let prompt = format!(
-                    "请使用内置 `pigcode-browser-use` MCP 工具（{routing_hint}；配合 `browser_snapshot`、`browser_find`、`browser_get_text`、`browser_run`，遇到登录或验证码时调用 `browser_request_human` 交由用户接管）完成以下网页任务：{args}"
+                    "请使用内置 `pigcode-browser-use` MCP 工具（{routing_hint}；配合 `browser_snapshot`、`browser_find`、`browser_get_text`、`browser_run`，遇到登录或验证码时调用 `browser_request_human` 交由用户接管）完成以下网页操作：{args}"
                 );
                 Some(Some(prompt))
             }
@@ -3190,12 +3192,13 @@ impl DesktopState {
                     self.show_toast("已打开浏览器控制设置（可查看本机 Chrome 144+ 接入状态）");
                     return Some(None);
                 }
+                let target_host = self.active_thread_host_id();
                 if !self.is_builtin_mcp_enabled("builtin:browser-use") {
-                    self.toggle_mcp_server("builtin:browser-use", true);
+                    self.toggle_mcp_server_on_host(target_host, "builtin:browser-use", true);
                     self.show_toast("已自动启用内置 Browser Use 能力（支持附着本机 Chrome 144+）");
                 }
                 let prompt = format!(
-                    "请使用内置 `pigcode-browser-use` MCP 工具中的 `browser_attach_chrome` 连接用户本机已打开远程调试的 Chrome 144+ 标签页，并配合 `browser_snapshot`、`browser_find`、`browser_get_text`、`browser_console_messages`、`browser_network_requests` 与 `browser_run` 完成以下任务：{args}"
+                    "请使用内置 `pigcode-browser-use` MCP 工具中的 `browser_attach_chrome` 连接用户本机已打开远程调试的 Chrome 144+ 标签页，并配合 `browser_snapshot`、`browser_find`、`browser_get_text`、`browser_console_messages`、`browser_network_requests` 与 `browser_run` 完成以下操作：{args}"
                 );
                 Some(Some(prompt))
             }
@@ -3470,7 +3473,6 @@ impl DesktopState {
         tx: &mut Tx,
     ) {
         self.user_message_menu = None;
-        self.ensure_builtin_mcp_for_submission(&text, &skill_refs);
         let created_at_ms = chrono::Utc::now().timestamp_millis();
         if let HomeView::Thread(tid) = self.home_view.clone()
             && self.is_thread_running(&tid)
@@ -6532,16 +6534,41 @@ impl DesktopState {
         });
     }
 
+    /// Resolves the Host owning the currently viewed thread (falling back to the selected host).
+    #[must_use]
+    pub fn active_thread_host_id(&self) -> HostId {
+        if let HomeView::Thread(tid) = &self.home_view
+            && let Some(th) = self.store.thread(&ThreadId(tid.clone()))
+        {
+            return th.host_id.clone();
+        }
+        if !self.selected_host_id.is_empty() {
+            HostId(self.selected_host_id.clone())
+        } else {
+            self.settings_target_host_id()
+        }
+    }
+
     pub fn toggle_mcp_server(&mut self, id: &str, enabled: bool) {
-        if let Some(s) = self.settings.mcp_servers.iter_mut().find(|s| s.id == id) {
+        let host_id = self.settings_target_host_id();
+        self.toggle_mcp_server_on_host(host_id, id, enabled);
+    }
+
+    pub fn toggle_mcp_server_on_host(&mut self, host_id: HostId, id: &str, enabled: bool) {
+        if host_id == self.settings_target_host_id()
+            && let Some(s) = self.settings.mcp_servers.iter_mut().find(|s| s.id == id)
+        {
             s.enabled = enabled;
         }
         if !self.live_mode {
             self.composer.available_mcps = self.settings.mcp_servers.clone();
             return;
         }
-        let host_id = self.settings_target_host_id();
-        let project_id = self.settings.mcp_project_id.clone().map(ProjectId);
+        let project_id = if host_id == self.settings_target_host_id() {
+            self.settings.mcp_project_id.clone().map(ProjectId)
+        } else {
+            None
+        };
         self.send_bridge(BridgeCommand::McpToggle {
             host_id,
             params: McpToggleParams {
@@ -6665,9 +6692,13 @@ impl DesktopState {
         &self,
         preview: &crate::state::AutomationLivePreview,
     ) -> [f32; 4] {
-        let col_w = self.conversation_col_size[0].max(320.0);
+        let col_w = self.conversation_col_size[0].max(220.0);
         let col_h = self.conversation_col_size[1].max(260.0);
-        let w = if preview.minimized { 244.0 } else { 276.0 };
+        let w = if preview.minimized {
+            (col_w - 24.0).clamp(180.0, 244.0)
+        } else {
+            (col_w - 24.0).clamp(200.0, 276.0)
+        };
         let h = if preview.minimized { 34.0 } else { 242.0 };
         let margin = 16.0_f32;
         let max_x = (col_w - w - 12.0).max(12.0);
@@ -6737,10 +6768,62 @@ impl DesktopState {
         }
     }
 
+    /// Host-scoped entry point: ignores automation preview events emitted by remote Hosts so
+    /// remote Agent runs never hijack the local CEF Sidecar or local Computer Use preview pane.
+    pub fn observe_automation_thread_event_for_host(
+        &mut self,
+        host_id: &HostId,
+        ev: &pigcode_protocol::ThreadEvent,
+    ) {
+        if self
+            .local_host_id
+            .as_ref()
+            .is_some_and(|local_id| local_id != host_id)
+        {
+            return;
+        }
+        self.observe_automation_thread_event(ev);
+    }
+
     /// Observes live `ThreadEvent`s for Browser Use & Computer Use tools to keep the inline
     /// real-time preview card, live GPU frame buffer, and right-hand Workbench pane synchronized.
     pub fn observe_automation_thread_event(&mut self, ev: &pigcode_protocol::ThreadEvent) {
         use crate::state::{AutomationLivePreview, AutomationPreviewKind};
+
+        // Always process run termination for the tracked preview thread even if the user switched
+        // to another thread mid-run, so `preview.active` never gets stuck in `LIVE` state.
+        if matches!(
+            ev.payload,
+            ThreadEventPayload::RunCompleted { .. }
+                | ThreadEventPayload::RunFailed { .. }
+                | ThreadEventPayload::RunInterrupted { .. }
+        ) {
+            let mut refresh_cu_tid: Option<String> = None;
+            if let Some(preview) = self.active_automation_preview.as_mut()
+                && preview.thread_id == ev.thread_id.0
+            {
+                preview.active = false;
+                preview.action_label = match preview.kind {
+                    AutomationPreviewKind::Browser => "浏览已完成 · 点击直达实时页面".to_owned(),
+                    AutomationPreviewKind::ComputerUse => {
+                        refresh_cu_tid = Some(ev.thread_id.0.clone());
+                        "桌面操控已完成 · 点击查看画面".to_owned()
+                    }
+                };
+            }
+            if let Some(tid) = refresh_cu_tid {
+                let preview_path = pigcode_host::computer_use::live_cu_preview_png_path(
+                    &self.resolve_cu_profile_dir(),
+                    &tid,
+                );
+                self.workbench.computer_use_pane.load_agent_preview_png(
+                    &tid,
+                    &preview_path,
+                    "最近桌面截图",
+                );
+            }
+            return;
+        }
 
         let is_active_thread = matches!(
             &self.home_view,
@@ -6761,6 +6844,9 @@ impl DesktopState {
                     return;
                 };
                 let run_id = ev.run_id.as_ref().map(|r| r.0.clone());
+                let same_run_dismissed = self.active_automation_preview.as_ref().is_some_and(|p| {
+                    p.dismissed && p.thread_id == ev.thread_id.0 && p.run_id == run_id
+                });
                 match kind {
                     AutomationPreviewKind::Browser => {
                         let tab_id = input
@@ -6822,23 +6908,18 @@ impl DesktopState {
                             .map_or((None, false), |p| (p.pos, p.minimized));
                         self.active_automation_preview = Some(AutomationLivePreview {
                             thread_id: ev.thread_id.0.clone(),
-                            run_id: run_id.clone(),
+                            run_id,
                             kind: AutomationPreviewKind::Browser,
-                            tab_id: tab_id.clone(),
+                            tab_id,
                             title,
                             subtitle,
                             action_label,
                             active: true,
-                            dismissed: false,
+                            dismissed: same_run_dismissed,
                             minimized: prev_min,
                             pos: prev_pos,
                             drag_origin: None,
                         });
-                        self.auto_revealed_automation_runs.insert(format!(
-                            "{}:{}:browser",
-                            ev.thread_id.0,
-                            run_id.as_deref().unwrap_or("live")
-                        ));
                     }
                     AutomationPreviewKind::ComputerUse => {
                         let action_label = computer_tool_action_label(bare).to_owned();
@@ -6871,23 +6952,18 @@ impl DesktopState {
                             .map_or((None, false), |p| (p.pos, p.minimized));
                         self.active_automation_preview = Some(AutomationLivePreview {
                             thread_id: ev.thread_id.0.clone(),
-                            run_id: run_id.clone(),
+                            run_id,
                             kind: AutomationPreviewKind::ComputerUse,
                             tab_id: format!("cu-{}", ev.thread_id.0),
                             title: "电脑控制 · 实时画面".to_owned(),
                             subtitle: target_hint,
                             action_label,
                             active: true,
-                            dismissed: false,
+                            dismissed: same_run_dismissed,
                             minimized: prev_min,
                             pos: prev_pos,
                             drag_origin: None,
                         });
-                        self.auto_revealed_automation_runs.insert(format!(
-                            "{}:{}:computer",
-                            ev.thread_id.0,
-                            run_id.as_deref().unwrap_or("live")
-                        ));
                     }
                 }
             }
@@ -6966,9 +7042,11 @@ impl DesktopState {
                             .as_ref()
                             .map(|p| p.subtitle.clone())
                             .unwrap_or_else(|| "Agent 桌面画面".to_owned());
-                        self.workbench
-                            .computer_use_pane
-                            .load_agent_preview_png(&preview_path, &label);
+                        self.workbench.computer_use_pane.load_agent_preview_png(
+                            &ev.thread_id.0,
+                            &preview_path,
+                            &label,
+                        );
                         if let Some(preview) = self.active_automation_preview.as_mut()
                             && preview.thread_id == ev.thread_id.0
                             && preview.kind == AutomationPreviewKind::ComputerUse
@@ -6980,32 +7058,6 @@ impl DesktopState {
                             };
                         }
                     }
-                }
-            }
-            ThreadEventPayload::RunCompleted { .. }
-            | ThreadEventPayload::RunFailed { .. }
-            | ThreadEventPayload::RunInterrupted { .. } => {
-                let mut refresh_cu_tid: Option<String> = None;
-                if let Some(preview) = self.active_automation_preview.as_mut()
-                    && preview.thread_id == ev.thread_id.0
-                {
-                    preview.active = false;
-                    preview.action_label = match preview.kind {
-                        AutomationPreviewKind::Browser => "浏览已完成 · 点击直达实时页面".to_owned(),
-                        AutomationPreviewKind::ComputerUse => {
-                            refresh_cu_tid = Some(ev.thread_id.0.clone());
-                            "桌面操控已完成 · 点击查看画面".to_owned()
-                        }
-                    };
-                }
-                if let Some(tid) = refresh_cu_tid {
-                    let preview_path = pigcode_host::computer_use::live_cu_preview_png_path(
-                        &self.resolve_cu_profile_dir(),
-                        &tid,
-                    );
-                    self.workbench
-                        .computer_use_pane
-                        .load_agent_preview_png(&preview_path, "最近桌面截图");
                 }
             }
             _ => {}
@@ -7057,13 +7109,21 @@ impl DesktopState {
                 );
                 self.workbench
                     .computer_use_pane
-                    .load_agent_preview_png(&preview_path, &label)
+                    .load_agent_preview_png(&tid, &preview_path, &label)
             }
         }
     }
 
-    /// Loads `<profileDir>/computer-use.json` and `<profileDir>/browser-settings.json` into Settings UI state.
+    /// Loads `<profileDir>/computer-use.json` and `<profileDir>/browser-settings.json` into Settings UI state,
+    /// and refreshes cached runtime probes (never polled synchronously during `view()`).
     pub fn load_computer_use_settings_from_disk(&mut self) {
+        let cef_probe = pigcode_browser_engine::probe_cef_runtime();
+        self.settings.cef_runtime_ready =
+            pigcode_browser_engine::discover_cef_sidecar_executable().is_some()
+                && cef_probe.cef_feature_compiled;
+        self.settings.local_chrome_devtools_ready =
+            pigcode_host::computer_use::has_local_chrome_devtools_port();
+
         let dir = self.resolve_cu_profile_dir();
         let path = dir.join("computer-use.json");
         if let Ok(raw) = std::fs::read_to_string(&path)
@@ -7111,31 +7171,34 @@ impl DesktopState {
         }
     }
 
-    /// Persists `<profileDir>/computer-use.json` and `<profileDir>/browser-settings.json` so
-    /// Host `BatchRuntime` and Desktop restart pick up changes immediately.
-    pub fn save_computer_use_settings_to_disk(&mut self) {
-        let hotkey = self.settings.cu_hotkey_edit.text.trim();
+    /// Persists `<profileDir>/computer-use.json` and `<profileDir>/browser-settings.json` atomically,
+    /// returning an error on validation or disk failure so callers never show a false success toast.
+    pub fn save_computer_use_settings_to_disk(&mut self) -> Result<(), String> {
+        use std::io::Write as _;
+
+        let hotkey = self.settings.cu_hotkey_edit.text.trim().to_owned();
         if !hotkey.is_empty() {
-            self.settings.cu_config.kill_switch_hotkey = hotkey.to_owned();
+            validate_kill_switch_hotkey(&hotkey)?;
+            self.settings.cu_config.kill_switch_hotkey = hotkey.clone();
             self.workbench
                 .computer_use_pane
                 .kill_switch
-                .set_hotkey(hotkey);
+                .set_hotkey(&hotkey);
         }
         let dir = self.resolve_cu_profile_dir();
-        drop(std::fs::create_dir_all(&dir));
-        let path = dir.join("computer-use.json");
-        match serde_json::to_string_pretty(&self.settings.cu_config) {
-            Ok(json) => {
-                if let Err(err) = std::fs::write(&path, json) {
-                    self.show_toast(format!("保存桌面接管策略失败：{err}"));
-                }
-            }
-            Err(err) => self.show_toast(format!("序列化桌面接管策略失败：{err}")),
-        }
-        if let Err(error) = self.save_browser_settings_to_disk() {
-            self.show_toast(error);
-        }
+        std::fs::create_dir_all(&dir).map_err(|err| format!("创建配置目录失败：{err}"))?;
+        let json = serde_json::to_vec_pretty(&self.settings.cu_config)
+            .map_err(|err| format!("序列化桌面接管策略失败：{err}"))?;
+        let mut cu_tmp = tempfile::NamedTempFile::new_in(&dir)
+            .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
+        cu_tmp
+            .write_all(&json)
+            .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
+        cu_tmp
+            .persist(dir.join("computer-use.json"))
+            .map_err(|err| format!("保存桌面接管策略失败：{err}"))?;
+        self.save_browser_settings_to_disk()?;
+        Ok(())
     }
 
     pub fn save_browser_settings_to_disk(&mut self) -> Result<(), String> {
@@ -7220,7 +7283,10 @@ impl DesktopState {
                 .insert(raw.clone(), decision);
         }
         self.settings.cu_allow_app_edit.clear();
-        self.save_computer_use_settings_to_disk();
+        if let Err(err) = self.save_computer_use_settings_to_disk() {
+            self.show_toast(err);
+            return;
+        }
         match decision {
             pigcode_computer_use::AllowDeny::Allow => {
                 self.show_toast(format!("已加入始终允许列表：{raw}"));
@@ -7245,7 +7311,10 @@ impl DesktopState {
         {
             self.settings.cu_config.linux.desktop_ids.remove(key);
         }
-        self.save_computer_use_settings_to_disk();
+        if let Err(err) = self.save_computer_use_settings_to_disk() {
+            self.show_toast(err);
+            return;
+        }
         self.show_toast(format!("已移除应用规则：{key}"));
     }
 
@@ -7413,36 +7482,6 @@ impl DesktopState {
         self.show_toast(summary);
     }
 
-    /// Auto-enables `builtin:browser-use` / `builtin:computer-use` when the user explicitly
-    /// invokes official `$pigcode-browser-use`, `$web-gui-tester`, or `$pigcode-computer-use`
-    /// skills (via skill chip or inline `$`/`¥` syntax) so SKILL.md and MCP tools never drift apart.
-    fn ensure_builtin_mcp_for_submission(&mut self, text: &str, skill_refs: &[SkillRef]) {
-        let lower = text.to_ascii_lowercase();
-        let needs_browser = skill_refs.iter().any(|r| {
-            r.id.ends_with(":pigcode-browser-use") || r.id.ends_with(":web-gui-tester")
-        }) || [
-            "$pigcode-browser-use",
-            "¥pigcode-browser-use",
-            "$web-gui-tester",
-            "¥web-gui-tester",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle));
-        if needs_browser && !self.is_builtin_mcp_enabled("builtin:browser-use") {
-            self.toggle_mcp_server("builtin:browser-use", true);
-        }
-
-        let needs_computer = skill_refs
-            .iter()
-            .any(|r| r.id.ends_with(":pigcode-computer-use"))
-            || ["$pigcode-computer-use", "¥pigcode-computer-use"]
-                .iter()
-                .any(|needle| lower.contains(needle));
-        if needs_computer && !self.is_builtin_mcp_enabled("builtin:computer-use") {
-            self.toggle_mcp_server("builtin:computer-use", true);
-        }
-    }
-
     /// Clears built-in CEF HTTP / Code / GPU / ServiceWorker caches while keeping Cookies and logins.
     pub fn clear_builtin_browser_cache(&mut self) {
         let cache_root = self.resolve_cu_profile_dir().join("browser-cache");
@@ -7475,20 +7514,52 @@ impl DesktopState {
     }
 
     /// Gracefully disconnects the built-in CEF browser and wipes all cached profile data (Cookies,
-    /// site storage, history, caches, and silent downloads).
+    /// site storage, history, caches, and silent downloads), waiting briefly for CEF file locks
+    /// to release and surfacing any remaining deletion error.
     pub fn clear_all_builtin_browser_data(&mut self) {
         self.workbench.browser_pane.disconnect_sidecar();
         let profile_dir = self.resolve_cu_profile_dir();
+        let socket_path = pigcode_browser_engine::default_sidecar_socket_path(&profile_dir);
+        for _ in 0..10 {
+            if !socket_path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
         let cache_root = profile_dir.join("browser-cache");
         let downloads_root = profile_dir.join("run").join("browser-frames").join("downloads");
         let mut cleared_any = false;
-        if cache_root.exists() && std::fs::remove_dir_all(&cache_root).is_ok() {
-            cleared_any = true;
+        let mut errors: Vec<String> = Vec::new();
+        for (label, target) in [("浏览器缓存与站点数据", cache_root), ("下载目录", downloads_root)] {
+            if !target.exists() {
+                continue;
+            }
+            let mut last_err = None;
+            for attempt in 0..5 {
+                match std::fs::remove_dir_all(&target) {
+                    Ok(()) => {
+                        cleared_any = true;
+                        last_err = None;
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        if attempt < 4 {
+                            std::thread::sleep(Duration::from_millis(80));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                errors.push(format!("{label}（{err}）"));
+            }
         }
-        if downloads_root.exists() && std::fs::remove_dir_all(&downloads_root).is_ok() {
-            cleared_any = true;
-        }
-        if cleared_any {
+        if !errors.is_empty() {
+            self.show_toast(format!(
+                "部分浏览器数据未能清除，请关闭占用进程后重试：{}",
+                errors.join("；")
+            ));
+        } else if cleared_any {
             self.show_toast("已清除全部内置浏览器数据（Cookie、站点数据与缓存）");
         } else {
             self.show_toast("内置浏览器暂无本地数据可清除");
@@ -13680,4 +13751,34 @@ fn computer_tool_action_label(bare: &str) -> &'static str {
         "computer_windows" | "computer_displays" => "正在扫描桌面窗口",
         _ => "正在执行电脑控制",
     }
+}
+
+pub(crate) fn validate_kill_switch_hotkey(hotkey: &str) -> Result<(), String> {
+    let trimmed = hotkey.trim();
+    if trimmed.is_empty() {
+        return Err("急停快捷键不能为空".to_owned());
+    }
+    let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
+        return Err("急停快捷键格式无效，需包含修饰键与主键（如 Ctrl+Shift+Esc）".to_owned());
+    }
+    let mut mod_count = 0usize;
+    let mut key_count = 0usize;
+    for part in parts {
+        let lower = part.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "ctrl" | "control" | "cmd" | "command" | "meta" | "super" | "alt" | "option" | "shift"
+        ) {
+            mod_count += 1;
+        } else if part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            key_count += 1;
+        } else {
+            return Err(format!("急停快捷键包含不支持的按键：{part}"));
+        }
+    }
+    if mod_count == 0 || key_count != 1 {
+        return Err("急停快捷键须由至少一个修饰键加一个主键组成（如 Ctrl+Shift+Esc）".to_owned());
+    }
+    Ok(())
 }

@@ -12,7 +12,7 @@
 //! - Draws zero-DOM-pollution Agent target highlights and `Take over / Return control` banners
 //!   strictly on the Rune GPU layer.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -47,8 +47,11 @@ pub struct BrowserPaneState {
     editing_dialog: Option<u64>,
     pub tab_id: String,
     pub open_tabs: Vec<BrowserTabEntry>,
+    desktop_owned_tabs: HashSet<String>,
     next_tab_seq: u32,
     active_tab_shared: Arc<Mutex<String>>,
+    pub rendered_tab_id: Option<String>,
+    rendered_tab_shared: Arc<Mutex<Option<String>>>,
     pub url: String,
     pub default_homepage: String,
     pub title: String,
@@ -69,6 +72,9 @@ pub struct BrowserPaneState {
     pub cursor_name: String,
     pub viewport_w: u32,
     pub viewport_h: u32,
+    pub scale_factor: f32,
+    layout_w: f32,
+    layout_h: f32,
     pub last_mouse_x: f32,
     pub last_mouse_y: f32,
     pub frame_count: u64,
@@ -111,8 +117,11 @@ impl Default for BrowserPaneState {
                 title: "内置浏览器".to_owned(),
                 url: "http://localhost:3000".to_owned(),
             }],
+            desktop_owned_tabs: HashSet::new(),
             next_tab_seq: 2,
             active_tab_shared: Arc::new(Mutex::new(initial_tab_id)),
+            rendered_tab_id: None,
+            rendered_tab_shared: Arc::new(Mutex::new(None)),
             url: "http://localhost:3000".to_owned(),
             default_homepage: "https://www.baidu.com".to_owned(),
             title: "内置浏览器".to_owned(),
@@ -138,6 +147,9 @@ impl Default for BrowserPaneState {
             cursor_name: "default".to_owned(),
             viewport_w: 800,
             viewport_h: 520,
+            scale_factor: if cfg!(target_os = "macos") { 2.0 } else { 1.0 },
+            layout_w: 800.0,
+            layout_h: 520.0,
             last_mouse_x: 100.0,
             last_mouse_y: 100.0,
             frame_count: 0,
@@ -180,6 +192,59 @@ impl BrowserPaneState {
         self.wake_cb = Some(wake_cb);
     }
 
+    /// Updates the physical HiDPI scale factor from the active Rune window and resizes the
+    /// active CEF tab when the monitor DPI changes.
+    pub fn set_scale_factor(&mut self, scale: f32) {
+        if !scale.is_finite() {
+            return;
+        }
+        let clamped = scale.clamp(0.5, 4.0);
+        if (clamped - self.scale_factor).abs() <= 0.01 {
+            return;
+        }
+        self.scale_factor = clamped;
+        if self.cmd_tx.is_some() {
+            self.send(BrowserCommand::ResizeTab {
+                tab_id: self.tab_id.clone(),
+                width: self.viewport_w,
+                height: self.viewport_h,
+                scale_factor: self.scale_factor,
+            });
+        }
+    }
+
+    /// Returns `true` only when `self.pixels` holds at least one rendered frame belonging to
+    /// `tab_id`, preventing cross-tab pixel flashes inside the floating PiP preview.
+    #[must_use]
+    pub fn has_rendered_tab(&self, tab_id: &str) -> bool {
+        self.rendered_tab_id.as_deref() == Some(tab_id) && self.frame_count > 0
+    }
+
+    fn clear_rendered_tab(&mut self) {
+        self.rendered_tab_id = None;
+        *self
+            .rendered_tab_shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    fn map_pointer_coords(&self, x: f32, y: f32) -> (f32, f32) {
+        let sx = if self.layout_w > 1.0 {
+            self.viewport_w as f32 / self.layout_w
+        } else {
+            1.0
+        };
+        let sy = if self.layout_h > 1.0 {
+            self.viewport_h as f32 / self.layout_h
+        } else {
+            1.0
+        };
+        (
+            (x * sx).clamp(0.0, self.viewport_w as f32),
+            (y * sy).clamp(0.0, self.viewport_h as f32),
+        )
+    }
+
     /// Lazily connects to `<profile_dir>/run/browser-engine.sock` (or starts the local Sidecar
     /// server bound to that profile socket) on a dedicated background Tokio worker thread.
     pub fn ensure_connected(&mut self, initial_url: &str) {
@@ -189,6 +254,9 @@ impl BrowserPaneState {
     fn ensure_connected_with_owner(&mut self, initial_url: &str, owner_thread: Option<String>) {
         if self.cmd_tx.is_some() {
             return;
+        }
+        if owner_thread.is_none() {
+            self.desktop_owned_tabs.insert(self.tab_id.clone());
         }
         let profile_dir = self
             .profile_dir
@@ -202,6 +270,7 @@ impl BrowserPaneState {
         let pending = Arc::clone(&self.pending_events);
         let frame_dir_slot = Arc::clone(&self.frame_dir);
         let active_tab_shared = Arc::clone(&self.active_tab_shared);
+        let rendered_tab_shared = Arc::clone(&self.rendered_tab_shared);
         let wake = self.wake_cb.clone();
         let pixels = self.pixels.clone();
         let popup_pixels = self.popup_pixels.clone();
@@ -210,6 +279,7 @@ impl BrowserPaneState {
         let profile = self.profile_kind();
         let width = self.viewport_w;
         let height = self.viewport_h;
+        let scale_factor = self.scale_factor;
         self.status_message = "正在连接内置浏览器引擎…".to_owned();
 
         drop(
@@ -286,7 +356,7 @@ impl BrowserPaneState {
                                     profile,
                                     width,
                                     height,
-                                    scale_factor: 2.0,
+                                    scale_factor,
                                     visible: true,
                                     preserve_if_exists: true,
                                     remote_proxy: None,
@@ -296,6 +366,8 @@ impl BrowserPaneState {
 
                         drop(client.send_command(BrowserCommand::ListTabs).await);
                         let mut clean_shutdown = false;
+                        let mut last_notified_use_native: Option<bool> = None;
+                        let mut last_popup_layout: Option<(String, bool, [i32; 4])> = None;
                         loop {
                             tokio::select! {
                                 Some(cmd) = rx.recv() => {
@@ -307,29 +379,83 @@ impl BrowserPaneState {
                                         break;
                                     }
                                 }
-                                Ok(evt) = ev_rx.recv() => {
+                                res = ev_rx.recv() => {
+                                    let evt = match res {
+                                        Ok(evt) => evt,
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                            continue;
+                                        }
+                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                            break;
+                                        }
+                                    };
                                     // Upload RGBA dirty rects straight onto `rune::Pixels` on the
-                                    // worker thread (zero UI rebuild needed for steady-state frames!).
+                                    // worker thread; `Pixels::update_rects` notifies Rune's GPU
+                                    // compositor directly so steady-state 60 FPS frames never
+                                    // trigger a full UI tree rebuild.
+                                    let mut should_push_to_ui = true;
                                     match &evt {
                                         BrowserEvent::FrameReady {
                                             tab_id: evt_tab,
-                                            frame: FrameDelivery::SoftwareDirtyRects {
-                                                width,
-                                                height,
-                                                dirty_rects,
-                                                shm_key,
-                                                ..
-                                            },
+                                            frame,
                                         } => {
                                             let is_active = active_tab_shared
                                                 .lock()
                                                 .unwrap_or_else(|p| p.into_inner())
                                                 .as_str()
                                                 == evt_tab.as_str();
-                                            if is_active
-                                                && let Ok(rgba) = read_shm_frame(&fdir, shm_key)
-                                            {
-                                                pixels.update_rects(*width, *height, &rgba, dirty_rects);
+                                            if !is_active {
+                                                should_push_to_ui = false;
+                                            } else {
+                                                let mut uploaded = true;
+                                                if let FrameDelivery::SoftwareDirtyRects {
+                                                    width,
+                                                    height,
+                                                    dirty_rects,
+                                                    shm_key,
+                                                    ..
+                                                } = frame
+                                                {
+                                                    let expected_len = (*width as usize)
+                                                        .checked_mul(*height as usize)
+                                                        .and_then(|n| n.checked_mul(4));
+                                                    if let Some(need) = expected_len
+                                                        && need > 0
+                                                        && let Ok(rgba) =
+                                                            read_shm_frame(&fdir, shm_key)
+                                                        && rgba.len() == need
+                                                    {
+                                                        pixels.update_rects(
+                                                            *width,
+                                                            *height,
+                                                            &rgba,
+                                                            dirty_rects,
+                                                        );
+                                                    } else {
+                                                        uploaded = false;
+                                                    }
+                                                }
+                                                if !uploaded {
+                                                    should_push_to_ui = false;
+                                                } else {
+                                                    let is_native = !matches!(
+                                                        frame,
+                                                        FrameDelivery::SoftwareDirtyRects { .. }
+                                                    );
+                                                    let mut rendered_guard = rendered_tab_shared
+                                                        .lock()
+                                                        .unwrap_or_else(|p| p.into_inner());
+                                                    let same_tab = rendered_guard.as_deref()
+                                                        == Some(evt_tab.as_str());
+                                                    let same_mode = last_notified_use_native
+                                                        == Some(is_native);
+                                                    if same_tab && same_mode {
+                                                        should_push_to_ui = false;
+                                                    } else {
+                                                        *rendered_guard = Some(evt_tab.clone());
+                                                        last_notified_use_native = Some(is_native);
+                                                    }
+                                                }
                                             }
                                         }
                                         BrowserEvent::PopupUpdated {
@@ -341,32 +467,57 @@ impl BrowserPaneState {
                                                 .unwrap_or_else(|p| p.into_inner())
                                                 .as_str()
                                                 == evt_tab.as_str();
-                                            if is_active
-                                                && popup.visible
-                                                && let Some(key) = popup.shm_key.as_deref()
-                                                && let Ok(rgba) = read_shm_frame(&fdir, key)
-                                            {
-                                                let pw = if popup.pixel_width > 0 {
-                                                    popup.pixel_width
-                                                } else {
-                                                    popup.rect[2].max(1) as u32
-                                                };
-                                                let ph = if popup.pixel_height > 0 {
-                                                    popup.pixel_height
-                                                } else {
-                                                    popup.rect[3].max(1) as u32
-                                                };
-                                                popup_pixels.update_rects(
-                                                    pw,
-                                                    ph,
-                                                    &rgba,
-                                                    &[[0, 0, pw, ph]],
+                                            if !is_active {
+                                                should_push_to_ui = false;
+                                            } else {
+                                                if popup.visible
+                                                    && let Some(key) = popup.shm_key.as_deref()
+                                                    && let Ok(rgba) = read_shm_frame(&fdir, key)
+                                                {
+                                                    let pw = if popup.pixel_width > 0 {
+                                                        popup.pixel_width
+                                                    } else {
+                                                        popup.rect[2].max(1) as u32
+                                                    };
+                                                    let ph = if popup.pixel_height > 0 {
+                                                        popup.pixel_height
+                                                    } else {
+                                                        popup.rect[3].max(1) as u32
+                                                    };
+                                                    let expected_len = (pw as usize)
+                                                        .checked_mul(ph as usize)
+                                                        .and_then(|n| n.checked_mul(4));
+                                                    if expected_len == Some(rgba.len())
+                                                        && !rgba.is_empty()
+                                                    {
+                                                        popup_pixels.update_rects(
+                                                            pw,
+                                                            ph,
+                                                            &rgba,
+                                                            &[[0, 0, pw, ph]],
+                                                        );
+                                                    }
+                                                }
+                                                let layout_sig = (
+                                                    evt_tab.clone(),
+                                                    popup.visible,
+                                                    popup.rect,
                                                 );
+                                                if popup.visible
+                                                    && last_popup_layout.as_ref()
+                                                        == Some(&layout_sig)
+                                                {
+                                                    should_push_to_ui = false;
+                                                } else {
+                                                    last_popup_layout = Some(layout_sig);
+                                                }
                                             }
                                         }
                                         _ => {}
                                     }
-                                    push_event(&pending, evt, wake.as_ref());
+                                    if should_push_to_ui {
+                                        push_event(&pending, evt, wake.as_ref());
+                                    }
                                 }
                                 else => break,
                             }
@@ -541,6 +692,8 @@ impl BrowserPaneState {
         self.recording = false;
         self.control_state = TabControlState::Idle;
         self.open_tabs.clear();
+        self.desktop_owned_tabs.clear();
+        self.clear_rendered_tab();
         self.dialogs.clear();
         self.popup_visible = false;
         self.status_message = "内置浏览器已断开连接".to_owned();
@@ -551,6 +704,7 @@ impl BrowserPaneState {
         let prev = self.tab_id.clone();
         let next_id = format!("workbench-browser-{}", self.next_tab_seq);
         self.next_tab_seq = self.next_tab_seq.saturating_add(1);
+        self.desktop_owned_tabs.insert(next_id.clone());
         self.open_tabs.push(BrowserTabEntry {
             agent_owned: false,
             control_state: TabControlState::Idle,
@@ -564,6 +718,7 @@ impl BrowserPaneState {
         });
         self.control_state = TabControlState::Idle;
         self.tab_id = next_id.clone();
+        self.clear_rendered_tab();
         self.sync_dialog_input();
         *self
             .active_tab_shared
@@ -586,7 +741,7 @@ impl BrowserPaneState {
                 profile: self.profile_kind(),
                 width: self.viewport_w,
                 height: self.viewport_h,
-                scale_factor: 2.0,
+                scale_factor: self.scale_factor,
                 visible: true,
                 preserve_if_exists: false,
                 remote_proxy: None,
@@ -634,7 +789,12 @@ impl BrowserPaneState {
             });
         }
 
+        self.desktop_owned_tabs.remove(target_tab);
         self.tab_id = target_tab.to_owned();
+        if prev != target_tab {
+            self.clear_rendered_tab();
+            self.target_highlight = None;
+        }
         self.sync_dialog_input();
         *self
             .active_tab_shared
@@ -674,7 +834,7 @@ impl BrowserPaneState {
             profile: self.profile_kind(),
             width: self.viewport_w,
             height: self.viewport_h,
-            scale_factor: 2.0,
+            scale_factor: self.scale_factor,
             visible: true,
             preserve_if_exists: true,
             remote_proxy: None,
@@ -706,6 +866,7 @@ impl BrowserPaneState {
         });
         self.control_state = entry.control_state.clone();
         self.tab_id = entry.tab_id.clone();
+        self.clear_rendered_tab();
         self.sync_dialog_input();
         *self
             .active_tab_shared
@@ -720,7 +881,7 @@ impl BrowserPaneState {
             tab_id: entry.tab_id.clone(),
             width: self.viewport_w,
             height: self.viewport_h,
-            scale_factor: 2.0,
+            scale_factor: self.scale_factor,
         });
         self.send(BrowserCommand::SetVisibility {
             tab_id: entry.tab_id,
@@ -731,6 +892,7 @@ impl BrowserPaneState {
     /// Closes an inner webpage tab and switches to a neighbor (always retaining at least one tab).
     pub fn close_webpage_tab(&mut self, target_id: &str) {
         self.dialogs.remove(target_id);
+        self.desktop_owned_tabs.remove(target_id);
         if self.open_tabs.len() <= 1 {
             return;
         }
@@ -751,6 +913,7 @@ impl BrowserPaneState {
     pub fn toggle_profile(&mut self) {
         self.shared_profile = !self.shared_profile;
         let url = self.url.clone();
+        self.clear_rendered_tab();
         self.send(BrowserCommand::CloseTab {
             tab_id: self.tab_id.clone(),
         });
@@ -761,7 +924,7 @@ impl BrowserPaneState {
             profile: self.profile_kind(),
             width: self.viewport_w,
             height: self.viewport_h,
-            scale_factor: 2.0,
+            scale_factor: self.scale_factor,
             visible: true,
             preserve_if_exists: false,
             remote_proxy: None,
@@ -816,6 +979,8 @@ impl BrowserPaneState {
         if rect[2] < 120.0 || rect[3] < 80.0 {
             return;
         }
+        self.layout_w = rect[2];
+        self.layout_h = rect[3];
         let next_w = (rect[2].round() as u32).clamp(320, 1920);
         let next_h = (rect[3].round() as u32).clamp(200, 1280);
         if (next_w, next_h) == (self.viewport_w, self.viewport_h) {
@@ -827,18 +992,40 @@ impl BrowserPaneState {
             tab_id: self.tab_id.clone(),
             width: next_w,
             height: next_h,
-            scale_factor: 2.0,
+            scale_factor: self.scale_factor,
         });
     }
 
+    /// Synchronizes canvas focus with Rune focus transitions and cancels stale IME composition on blur.
+    pub fn handle_focus_change(&mut self, focused: bool) {
+        let changed = self.focused != focused;
+        self.focused = focused;
+        if !focused {
+            let had_preedit = self.ime_preedit.take().is_some();
+            if changed || had_preedit {
+                self.send(BrowserCommand::ForwardInput {
+                    tab_id: self.tab_id.clone(),
+                    event: InputForwardEvent::ImeCancel,
+                });
+            }
+        }
+        if changed {
+            self.send(BrowserCommand::ForwardInput {
+                tab_id: self.tab_id.clone(),
+                event: InputForwardEvent::Focus { focused },
+            });
+        }
+    }
+
     pub fn handle_pointer_move(&mut self, ev: PointerEvent) {
-        self.last_mouse_x = ev.x;
-        self.last_mouse_y = ev.y;
+        let (x, y) = self.map_pointer_coords(ev.x, ev.y);
+        self.last_mouse_x = x;
+        self.last_mouse_y = y;
         self.send(BrowserCommand::ForwardInput {
             tab_id: self.tab_id.clone(),
             event: InputForwardEvent::MouseMove {
-                x: ev.x,
-                y: ev.y,
+                x,
+                y,
                 mouse_leave: false,
                 modifiers: 0,
             },
@@ -848,30 +1035,23 @@ impl BrowserPaneState {
     pub fn handle_drag(&mut self, drag: &Drag) {
         match drag.phase {
             Phase::Down => {
-                self.focused = true;
-                self.last_mouse_x = drag.start_x;
-                self.last_mouse_y = drag.start_y;
+                self.handle_focus_change(true);
+                let (x, y) = self.map_pointer_coords(drag.start_x, drag.start_y);
+                self.last_mouse_x = x;
+                self.last_mouse_y = y;
                 if self.recording {
                     self.flush_recorded_typing();
                     self.recorded_steps.push(RecordedAction::ClickElement {
                         role: "interactive".to_owned(),
-                        name: format!(
-                            "元素({:.0},{:.0})",
-                            drag.start_x.round(),
-                            drag.start_y.round()
-                        ),
-                        selector_hint: Some(format!(
-                            "viewport_pt:{:.0},{:.0}",
-                            drag.start_x.round(),
-                            drag.start_y.round()
-                        )),
+                        name: format!("元素({:.0},{:.0})", x.round(), y.round()),
+                        selector_hint: Some(format!("viewport_pt:{:.0},{:.0}", x.round(), y.round())),
                     });
                 }
                 self.send(BrowserCommand::ForwardInput {
                     tab_id: self.tab_id.clone(),
                     event: InputForwardEvent::MouseClick {
-                        x: drag.start_x,
-                        y: drag.start_y,
+                        x,
+                        y,
                         button: "left".to_owned(),
                         pressed: true,
                         click_count: drag.clicks.clamp(1, 3) as u8,
@@ -880,26 +1060,28 @@ impl BrowserPaneState {
                 });
             }
             Phase::Move => {
-                self.last_mouse_x = drag.x;
-                self.last_mouse_y = drag.y;
+                let (x, y) = self.map_pointer_coords(drag.x, drag.y);
+                self.last_mouse_x = x;
+                self.last_mouse_y = y;
                 self.send(BrowserCommand::ForwardInput {
                     tab_id: self.tab_id.clone(),
                     event: InputForwardEvent::MouseMove {
-                        x: drag.x,
-                        y: drag.y,
+                        x,
+                        y,
                         mouse_leave: false,
                         modifiers: 0,
                     },
                 });
             }
             Phase::Up => {
-                self.last_mouse_x = drag.x;
-                self.last_mouse_y = drag.y;
+                let (x, y) = self.map_pointer_coords(drag.x, drag.y);
+                self.last_mouse_x = x;
+                self.last_mouse_y = y;
                 self.send(BrowserCommand::ForwardInput {
                     tab_id: self.tab_id.clone(),
                     event: InputForwardEvent::MouseClick {
-                        x: drag.x,
-                        y: drag.y,
+                        x,
+                        y,
                         button: "left".to_owned(),
                         pressed: false,
                         click_count: 1,
@@ -911,7 +1093,7 @@ impl BrowserPaneState {
     }
 
     pub fn handle_secondary_click(&mut self) {
-        self.focused = true;
+        self.handle_focus_change(true);
         let x = self.last_mouse_x;
         let y = self.last_mouse_y;
         self.send(BrowserCommand::ForwardInput {
@@ -952,7 +1134,7 @@ impl BrowserPaneState {
         true
     }
 
-    pub fn handle_key(&mut self, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if !self.focused {
             return false;
         }
@@ -964,47 +1146,58 @@ impl BrowserPaneState {
         if ev.mods.shift {
             cef_mods |= 1 << 1; // EVENTFLAG_SHIFT_DOWN
         }
-        if ev.mods.ctrl {
+        if ev.mods.ctrl || (!cfg!(target_os = "macos") && ev.mods.cmd) {
             cef_mods |= 1 << 2; // EVENTFLAG_CONTROL_DOWN
         }
         if ev.mods.alt {
             cef_mods |= 1 << 3; // EVENTFLAG_ALT_DOWN
         }
-        if ev.mods.cmd {
+        if ev.mods.logo || (cfg!(target_os = "macos") && ev.mods.cmd) {
             cef_mods |= 1 << 7; // EVENTFLAG_COMMAND_DOWN
         }
 
-        if let Key::Text(s) = &ev.key
-            && ev.mods.cmd
-        {
-            match s.to_ascii_lowercase().as_str() {
-                "r" => {
+        // Rune dispatches primary shortcuts (Cmd on macOS, Ctrl on Windows/Linux) as
+        // `Key::Command(ch)` — also accept `Key::Text(s)` when `ev.mods.cmd` is set.
+        let shortcut_char = match &ev.key {
+            Key::Command(ch) => Some(ch.to_ascii_lowercase()),
+            Key::Text(s) if ev.mods.cmd => {
+                let mut chars = s.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) => Some(ch.to_ascii_lowercase()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(ch) = shortcut_char {
+            match ch {
+                'r' => {
                     self.reload();
                     return true;
                 }
-                "l" => {
-                    self.focused = false;
-                    _tx.focus("wb-browser-url-input", true);
+                'l' => {
+                    self.handle_focus_change(false);
+                    tx.focus("wb-browser-url-input", true);
                     return true;
                 }
-                "[" => {
+                '[' => {
                     self.go_back();
                     return true;
                 }
-                "]" => {
+                ']' => {
                     self.go_forward();
                     return true;
                 }
-                "t" => {
+                't' => {
                     let home = self.effective_homepage();
                     self.open_new_webpage_tab(&home);
                     return true;
                 }
-                "a" | "c" | "v" | "x" | "z" => {
+                'a' | 'c' | 'v' | 'x' | 'z' => {
                     self.send(BrowserCommand::ForwardInput {
                         tab_id: self.tab_id.clone(),
                         event: InputForwardEvent::PhysicalKey {
-                            dom_code: s.to_ascii_lowercase(),
+                            dom_code: ch.to_string(),
                             pressed: true,
                             repeat: false,
                             modifiers: cef_mods,
@@ -1017,6 +1210,7 @@ impl BrowserPaneState {
             }
         }
 
+        let has_non_shift_mod = ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd;
         let (dom_code, text) = match &ev.key {
             Key::Enter => ("Enter".to_owned(), None),
             Key::Backspace => ("Backspace".to_owned(), None),
@@ -1027,7 +1221,11 @@ impl BrowserPaneState {
             Key::Left => ("ArrowLeft".to_owned(), None),
             Key::Right => ("ArrowRight".to_owned(), None),
             Key::Delete => ("Delete".to_owned(), None),
-            Key::Text(s) if !ev.mods.cmd => (s.clone(), Some(s.clone())),
+            Key::Home => ("Home".to_owned(), None),
+            Key::End => ("End".to_owned(), None),
+            Key::PageUp => ("PageUp".to_owned(), None),
+            Key::PageDown => ("PageDown".to_owned(), None),
+            Key::Text(s) => (s.clone(), (!has_non_shift_mod).then(|| s.clone())),
             _ => return false,
         };
         if self.recording {
@@ -1060,11 +1258,13 @@ impl BrowserPaneState {
         }
         match ime {
             Ime::Preedit(text, range, _) => {
-                // On macOS, ignore empty Preedit("") transitions immediately preceding Commit.
-                if text.is_empty() && self.ime_preedit.is_none() {
+                // On macOS, an empty `Preedit("")` immediately precedes `Commit`; clear local
+                // preedit without forwarding an empty preedit that would cancel CEF composition.
+                if text.is_empty() {
+                    self.ime_preedit = None;
                     return true;
                 }
-                self.ime_preedit = (!text.is_empty()).then(|| text.clone());
+                self.ime_preedit = Some(text.clone());
                 self.send(BrowserCommand::ForwardInput {
                     tab_id: self.tab_id.clone(),
                     event: InputForwardEvent::ImePreedit {
@@ -1133,24 +1333,36 @@ impl BrowserPaneState {
                         "内置 OSR 浏览器已连接（零端口 CDP）".to_owned()
                     };
                 }
-                BrowserEvent::FrameReady { frame, .. } => {
+                BrowserEvent::FrameReady { tab_id, frame } => {
                     self.connected = true;
                     if self.status_message == "正在连接内置浏览器引擎…" {
                         self.status_message = "Chromium (CEF 156) 已就绪".to_owned();
                     }
-                    self.frame_count = self.frame_count.saturating_add(1);
-                    self.use_native_surface =
-                        !matches!(frame, FrameDelivery::SoftwareDirtyRects { .. });
+                    if tab_id == self.tab_id {
+                        self.frame_count = self.frame_count.saturating_add(1);
+                        self.rendered_tab_id = Some(tab_id);
+                        self.use_native_surface =
+                            !matches!(frame, FrameDelivery::SoftwareDirtyRects { .. });
+                    }
                 }
-                BrowserEvent::PopupUpdated { popup, .. } => {
-                    self.popup_visible = popup.visible;
-                    self.popup_rect = popup.rect;
+                BrowserEvent::PopupUpdated { tab_id, popup } => {
+                    if tab_id == self.tab_id {
+                        self.popup_visible = popup.visible;
+                        self.popup_rect = popup.rect;
+                    }
                 }
-                BrowserEvent::CursorChanged { cursor_name, .. } => {
-                    self.cursor_name = cursor_name;
+                BrowserEvent::CursorChanged {
+                    tab_id,
+                    cursor_name,
+                } => {
+                    if tab_id == self.tab_id {
+                        self.cursor_name = cursor_name;
+                    }
                 }
-                BrowserEvent::ImeCursorRectChanged { rect, .. } => {
-                    self.ime_cursor = rect;
+                BrowserEvent::ImeCursorRectChanged { tab_id, rect } => {
+                    if tab_id == self.tab_id {
+                        self.ime_cursor = rect;
+                    }
                 }
                 BrowserEvent::NavigationStateChanged {
                     tab_id,
@@ -1206,25 +1418,33 @@ impl BrowserPaneState {
                     }
                 }
                 BrowserEvent::DiagnosticsUpdated {
+                    tab_id,
                     delta,
                     request_id: None,
-                    ..
                 } => {
-                    for e in delta.console_errors {
-                        if self.console_errors.len() >= MAX_UI_DIAGNOSTICS {
-                            self.console_errors.pop_front();
+                    if tab_id == self.tab_id {
+                        for e in delta.console_errors {
+                            if self.console_errors.len() >= MAX_UI_DIAGNOSTICS {
+                                self.console_errors.pop_front();
+                            }
+                            self.console_errors.push_back(e);
                         }
-                        self.console_errors.push_back(e);
-                    }
-                    for n in delta.network_failures {
-                        if self.network_failures.len() >= MAX_UI_DIAGNOSTICS {
-                            self.network_failures.pop_front();
+                        for n in delta.network_failures {
+                            if self.network_failures.len() >= MAX_UI_DIAGNOSTICS {
+                                self.network_failures.pop_front();
+                            }
+                            self.network_failures.push_back(n);
                         }
-                        self.network_failures.push_back(n);
                     }
                 }
-                BrowserEvent::TargetHighlightChanged { rect, label, .. } => {
-                    self.target_highlight = rect.map(|r| (r, label));
+                BrowserEvent::TargetHighlightChanged {
+                    tab_id,
+                    rect,
+                    label,
+                } => {
+                    if tab_id == self.tab_id {
+                        self.target_highlight = rect.map(|r| (r, label));
+                    }
                 }
                 BrowserEvent::Error { tab_id, message } => {
                     self.is_loading = false;
@@ -1298,8 +1518,12 @@ impl BrowserPaneState {
 
 impl Drop for BrowserPaneState {
     fn drop(&mut self) {
+        // Only close tabs owned by the Desktop UI; never broadcast a global `Shutdown` on drop
+        // so background Host Agent tabs keep running on the shared CEF sidecar.
         if let Some(tx) = self.cmd_tx.take() {
-            drop(tx.send(BrowserCommand::Shutdown));
+            for tab_id in self.desktop_owned_tabs.drain() {
+                drop(tx.send(BrowserCommand::CloseTab { tab_id }));
+            }
         }
     }
 }

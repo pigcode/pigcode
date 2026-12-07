@@ -2891,9 +2891,9 @@ fn build_floating_automation_preview_window(state: &DesktopState, t: &PigcodeThe
     let cu = &state.workbench.computer_use_pane;
 
     let has_live_pixels = if is_browser {
-        bp.tab_id == preview.tab_id && bp.frame_count > 0
+        bp.has_rendered_tab(&preview.tab_id)
     } else {
-        cu.frame_count > 0
+        cu.has_rendered_thread(&preview.thread_id)
     };
 
     let status_dot_color = if !is_browser && cu.kill_switch.is_tripped() {
@@ -3097,6 +3097,7 @@ fn build_floating_automation_preview_window(state: &DesktopState, t: &PigcodeThe
     let badge_text = if preview.active { "LIVE" } else { "已就绪" };
     let mut overlay_badges = row()
         .absolute(8.0, 8.0)
+        .max_w((rect[2] - 16.0).max(80.0))
         .gap(4.0)
         .center_y()
         .child(
@@ -3109,12 +3110,14 @@ fn build_floating_automation_preview_window(state: &DesktopState, t: &PigcodeThe
                 .fill(t.elevated_bg.alpha(if t.dark { 0.86 } else { 0.92 }))
                 .border(0.5, t.hairline)
                 .child(el().size(5.5, 5.5).radius(3.0).fill(status_dot_color))
-                .child(text(badge_text).font(t.ty_small).color(t.text_primary)),
+                .child(text(badge_text).font(t.ty_small).color(t.text_primary).single_line()),
         );
     if preview.active && !preview.action_label.is_empty() {
         overlay_badges = overlay_badges.child(
             el().h(18.0)
                 .px(6.0)
+                .shrink()
+                .min_w(0.0)
                 .radius(9.0)
                 .center()
                 .fill(t.elevated_bg.alpha(if t.dark { 0.86 } else { 0.92 }))

@@ -5408,12 +5408,10 @@ fn render_question_block(question: &TurnQuestionItem, t: &PigcodeTheme) -> El {
 }
 
 fn is_archived_stall_notice(notice: &TurnNotice, turn: &ProjectedTurn) -> bool {
-    if !notice.is_stall_notice() {
+    if !notice.is_stall_notice() || turn.work.is_empty() {
         return false;
     }
-    notice.resolved
-        || turn.status == TurnStatus::Completed
-        || (turn.status.is_ended() && !turn.work.is_empty())
+    notice.resolved || turn.status.is_ended()
 }
 
 fn format_stall_secs(secs: u64) -> String {
@@ -5478,7 +5476,7 @@ fn format_notice_display(notice: &TurnNotice, turn_status: TurnStatus) -> (Notic
             (
                 NoticeLevel::Warning,
                 format!(
-                    "当前任务已超过 {dur}无新进展，可能正在等待响应或系统权限弹窗；如持续无变化可点击停止后重试。"
+                    "当前运行已超过 {dur}无新进展，可能正在等待响应或系统权限弹窗；如持续无变化可点击停止后重试。"
                 ),
             )
         } else if notice.resolved || turn_status == TurnStatus::Completed {
@@ -5494,7 +5492,7 @@ fn format_notice_display(notice: &TurnNotice, turn_status: TurnStatus) -> (Notic
     match notice.notice_key.as_deref() {
         Some("host.restarted") => (
             notice.level,
-            "服务在任务执行期间重启，该轮已自动中断。".to_owned(),
+            "服务在运行期间重启，该轮已自动中断。".to_owned(),
         ),
         Some("agent.session_handoff") => (
             notice.level,

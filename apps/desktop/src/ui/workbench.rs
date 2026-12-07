@@ -1543,8 +1543,8 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 })
                 .child(icon(&icons::PLUS, 12.5).color(t.text_secondary)),
         )
-        .child(
-            row()
+        .child({
+            let mut btn = row()
                 .key("wb-browser-profile-btn")
                 .role("button")
                 .label("切换隔离/共享浏览器 Profile")
@@ -1561,7 +1561,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     Color::TRANSPARENT
                 })
                 .cursor(t.interactive_cursor())
-                .hover(t.hover)
+                .transition(Transition::none())
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(|s: &mut DesktopState| {
                     s.workbench.browser_pane.toggle_profile();
@@ -1582,10 +1582,15 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .font(t.ty_small)
                     .color(t.text_secondary)
                     .single_line(),
-                ),
-        )
-        .child(
-            row()
+                );
+            if !bp.shared_profile {
+                btn = btn.hover(t.hover);
+            }
+            btn
+        })
+        .child({
+            let rec_active = bp.recording || bp.skill_drawer_open;
+            let mut btn = row()
                 .key("wb-browser-record-btn")
                 .role("button")
                 .label(if bp.recording {
@@ -1615,6 +1620,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     Color::TRANSPARENT
                 })
                 .cursor(t.interactive_cursor())
+                .transition(Transition::none())
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(|s: &mut DesktopState| {
                     if let Some(res) = s.workbench.browser_pane.toggle_recording() {
@@ -1644,10 +1650,14 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                         t.text_secondary
                     })
                     .single_line(),
-                ),
-        )
-        .child(
-            row()
+                );
+            if !rec_active {
+                btn = btn.hover(t.hover);
+            }
+            btn
+        })
+        .child({
+            let mut btn = row()
                 .key("wb-browser-diag-btn")
                 .role("button")
                 .label("展开控制台与网络诊断")
@@ -1664,7 +1674,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     Color::TRANSPARENT
                 })
                 .cursor(t.interactive_cursor())
-                .hover(t.hover)
+                .transition(Transition::none())
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(|s: &mut DesktopState| {
                     s.workbench.browser_pane.diagnostics_open =
@@ -1688,8 +1698,12 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                         t.text_secondary
                     })
                     .single_line(),
-                ),
-        )
+                );
+            if !bp.diagnostics_open {
+                btn = btn.hover(t.hover);
+            }
+            btn
+        })
         .child(
             el().key("wb-browser-copy-url-btn")
                 .role("button")
@@ -1727,10 +1741,22 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                         s.show_toast("预览地址无效，仅支持 http:// 或 https://");
                         return;
                     }
-                    #[cfg(all(target_os = "macos", not(test)))]
+                    #[cfg(not(test))]
                     {
-                        drop(Command::new("open").arg(&open_url).spawn());
+                        #[cfg(target_os = "macos")]
+                        let spawned = Command::new("open").arg(&open_url).spawn();
+                        #[cfg(target_os = "windows")]
+                        let spawned = Command::new("rundll32")
+                            .args(["url.dll,FileProtocolHandler", &open_url])
+                            .spawn();
+                        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+                        let spawned = Command::new("xdg-open").arg(&open_url).spawn();
+                        match spawned {
+                            Ok(_) => s.show_toast("已在系统浏览器打开预览地址"),
+                            Err(err) => s.show_toast(format!("打开系统浏览器失败：{err}")),
+                        }
                     }
+                    #[cfg(test)]
                     s.show_toast("已在系统浏览器打开预览地址");
                 })
                 .child(icon(&icons::EXTERNAL_LINK, 11.5).color(t.text_secondary)),
@@ -1943,6 +1969,9 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
             .min_h(0.0)
             .clip_soft(0.0)
             .cursor(bp.rune_cursor())
+            .on_focus_change(|s: &mut DesktopState, focused, _tx| {
+                s.workbench.browser_pane.handle_focus_change(focused);
+            })
             .on_pointer_move_local(|s: &mut DesktopState, ev, _tx| {
                 s.workbench.browser_pane.handle_pointer_move(ev);
             })
@@ -2154,52 +2183,58 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
             } else {
                 tab.title.clone()
             };
-            web_tab_strip = web_tab_strip.child(
-                row()
-                    .key(format!("wb-browser-wtab-{}", tab.tab_id))
-                    .role("button")
-                    .h(22.0)
-                    .max_w(160.0)
-                    .px(7.0)
-                    .gap(5.0)
-                    .center_y()
-                    .radius(5.0)
-                    .border(0.5, t.hairline)
-                    .fill(if active {
-                        t.surface_active
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .cursor(t.interactive_cursor())
-                    .hover(t.hover)
-                    .on_press(move |s: &mut DesktopState| {
-                        s.workbench.browser_pane.switch_webpage_tab(&tid);
-                    })
-                    .child(
-                        text(label)
-                            .font(t.ty_small)
-                            .color(if active {
-                                t.text_primary
-                            } else {
-                                t.text_secondary
-                            })
-                            .truncate()
-                            .shrink()
-                            .min_w(0.0),
-                    )
-                    .child(
-                        el().key(format!("wb-browser-wtab-close-{}", tab.tab_id))
-                            .role("button")
-                            .size(14.0, 14.0)
-                            .radius(3.0)
-                            .center()
-                            .hover(t.hover)
-                            .on_press(move |s: &mut DesktopState| {
-                                s.workbench.browser_pane.close_webpage_tab(&close_tid);
-                            })
-                            .child(icon(&icons::CLOSE, 9.0).color(t.text_muted)),
-                    ),
-            );
+            let mut tab_pill = row()
+                .key(format!("wb-browser-wtab-{}", tab.tab_id))
+                .role("button")
+                .h(22.0)
+                .max_w(160.0)
+                .px(7.0)
+                .gap(5.0)
+                .center_y()
+                .radius(5.0)
+                .border(0.5, t.hairline)
+                .fill(if active {
+                    t.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .cursor(t.interactive_cursor())
+                .transition(Transition::none())
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .on_press(move |s: &mut DesktopState| {
+                    s.workbench.browser_pane.switch_webpage_tab(&tid);
+                })
+                .child(
+                    text(label)
+                        .font(t.ty_small)
+                        .color(if active {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        })
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    el().key(format!("wb-browser-wtab-close-{}", tab.tab_id))
+                        .role("button")
+                        .size(14.0, 14.0)
+                        .radius(3.0)
+                        .center()
+                        .cursor(t.interactive_cursor())
+                        .hover(t.hover)
+                        .transition(Transition::none())
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                        .on_press(move |s: &mut DesktopState| {
+                            s.workbench.browser_pane.close_webpage_tab(&close_tid);
+                        })
+                        .child(icon(&icons::CLOSE, 9.0).color(t.text_muted)),
+                );
+            if !active {
+                tab_pill = tab_pill.hover(t.hover);
+            }
+            web_tab_strip = web_tab_strip.child(tab_pill);
         }
         root = root
             .child(web_tab_strip)
@@ -2229,7 +2264,7 @@ fn build_browser_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
             .gap(5.0)
             .fill(t.field_bg)
             .child(
-                text(format!("网页对话框 · {origin}"))
+                text(format!("网页弹窗 · {origin}"))
                     .font(t.ty_caption)
                     .color(t.text_secondary),
             )
@@ -2442,8 +2477,8 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .single_line(),
         )
         .child(el().grow(1.0))
-        .child(
-            row()
+        .child({
+            let mut btn = row()
                 .key("wb-cu-exclude-self")
                 .role("button")
                 .label("防自拍隐藏 Pigcode 窗口")
@@ -2460,7 +2495,7 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     Color::TRANSPARENT
                 })
                 .cursor(t.interactive_cursor())
-                .hover(t.hover)
+                .transition(Transition::none())
                 .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(|s: &mut DesktopState| {
                     s.workbench
@@ -2477,8 +2512,12 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     .font(t.ty_small)
                     .color(t.text_secondary)
                     .single_line(),
-                ),
-        )
+                );
+            if !cu.exclude_self_from_capture {
+                btn = btn.hover(t.hover);
+            }
+            btn
+        })
         .child(
             row()
                 .key("wb-cu-takeover-toggle")
@@ -2655,8 +2694,8 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .child(icon(&icons::REFRESH, 11.5).color(t.text_secondary))
                 .child(text("检测环境").font(t.ty_small).color(t.text_secondary)),
         )
-        .child(
-            row()
+        .child({
+            let mut btn = row()
                 .key("wb-cu-live-stream-btn")
                 .role("button")
                 .help("开启/关闭 2 fps 实时脱敏桌面画面流")
@@ -2672,7 +2711,8 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     Color::TRANSPARENT
                 })
                 .cursor(t.interactive_cursor())
-                .hover(t.hover)
+                .transition(Transition::none())
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(|s: &mut DesktopState| {
                     s.workbench.computer_use_pane.toggle_live_stream();
                 })
@@ -2693,8 +2733,12 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     })
                     .font(t.ty_small)
                     .color(t.text_primary),
-                ),
-        )
+                );
+            if !cu.live_stream_enabled {
+                btn = btn.hover(t.hover);
+            }
+            btn
+        })
         .child(
             row()
                 .key("wb-cu-capture-once")
@@ -2707,6 +2751,8 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .border(0.5, t.control_border)
                 .cursor(t.interactive_cursor())
                 .hover(t.hover)
+                .transition(Transition::none())
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(|s: &mut DesktopState| {
                     s.workbench.computer_use_pane.capture_preview(false);
                 })
@@ -2730,8 +2776,8 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                 .child(icon(&icons::SPARK, 11.5).color(t.content_bg))
                 .child(text("Appshot").font(t.ty_small).color(t.content_bg)),
         )
-        .child(
-            row()
+        .child({
+            let mut btn = row()
                 .key("wb-cu-inspector-btn")
                 .role("button")
                 .help("展开 Appshot AX 语义树与脱敏审计日志")
@@ -2747,7 +2793,8 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     Color::TRANSPARENT
                 })
                 .cursor(t.interactive_cursor())
-                .hover(t.hover)
+                .transition(Transition::none())
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
                 .on_press(|s: &mut DesktopState| {
                     s.workbench.computer_use_pane.inspector_drawer_open =
                         !s.workbench.computer_use_pane.inspector_drawer_open;
@@ -2756,8 +2803,12 @@ fn build_computer_use_tab_body(state: &DesktopState, t: &PigcodeTheme) -> El {
                     }
                 })
                 .child(icon(&icons::FILE, 11.5).color(t.text_secondary))
-                .child(text("AX / 审计").font(t.ty_small).color(t.text_secondary)),
-        );
+                .child(text("AX / 审计").font(t.ty_small).color(t.text_secondary));
+            if !cu.inspector_drawer_open {
+                btn = btn.hover(t.hover);
+            }
+            btn
+        });
 
     // Selectable target windows strip (filtered to non-sensitive windows + "整个主屏")
     let mut win_strip = row()
