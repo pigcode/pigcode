@@ -184,33 +184,38 @@ pub enum AppIdentity {
 }
 
 impl AppIdentity {
-    /// Returns `false` for unverified Windows EXEs that carry no cryptographic or PE metadata,
-    /// preventing unrelated unsigned binaries from colliding on a shared session grant key.
+    /// Returns `false` for unsigned/tampered Windows EXEs or empty identities, preventing
+    /// spoofable or colliding unsigned binaries from persisting reusable session grants.
     #[must_use]
     pub fn can_persist_session_grant(&self) -> bool {
         match self {
+            Self::MacOs { bundle_id, .. } => !bundle_id.trim().is_empty(),
+            Self::WindowsMsix { aumid } => !aumid.trim().is_empty(),
             Self::WindowsExe {
                 publisher_name,
                 product_name,
-                original_filename,
                 signature_verified,
                 signature_tampered,
+                ..
             } => {
-                if *signature_tampered {
-                    return false;
-                }
                 *signature_verified
-                    || publisher_name
+                    && !*signature_tampered
+                    && publisher_name
                         .as_deref()
                         .is_some_and(|s| !s.trim().is_empty())
-                    || product_name
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty())
-                    || original_filename
+                    && product_name
                         .as_deref()
                         .is_some_and(|s| !s.trim().is_empty())
             }
-            _ => true,
+            Self::Linux {
+                desktop_id,
+                flatpak_id,
+                exe_name,
+            } => {
+                flatpak_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || desktop_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || !exe_name.trim().is_empty()
+            }
         }
     }
 
@@ -1242,5 +1247,63 @@ mod tests {
             }),
             PolicyDecision::Denied { .. }
         ));
+    }
+
+    #[test]
+    fn audit_p0_4_fail_closed_corrupted_policy_case_duplicate_deny_wins_and_unsigned_key() {
+        // 1. Malformed enterprise TOML and malformed user JSON must fail-closed.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bad_user = tmp.path().join("bad-user.json");
+        let bad_ent = tmp.path().join("bad-ent.toml");
+        std::fs::write(&bad_user, "{ invalid json").expect("write bad json");
+        std::fs::write(&bad_ent, "allow_computer_use = [not valid toml").expect("write bad toml");
+        let loaded_ent = PolicyEngine::load_from_paths(&tmp.path().join("missing.json"), Some(&bad_ent));
+        assert!(
+            !loaded_ent.requirements().allow_computer_use,
+            "corrupted enterprise TOML must fail-closed"
+        );
+        let loaded_user = PolicyEngine::load_from_paths(&bad_user, None);
+        assert_eq!(
+            loaded_user.config().default_app_access,
+            AllowDeny::Deny,
+            "corrupted user JSON must fail-closed to default Deny"
+        );
+
+        // 2. Case-duplicate app rules must enforce Deny-Wins regardless of map key order.
+        let mut cfg = ComputerUseConfig::default();
+        cfg.macos
+            .bundle_ids
+            .insert("com.apple.Notes".to_owned(), AllowDeny::Allow);
+        cfg.macos
+            .bundle_ids
+            .insert("COM.APPLE.NOTES".to_owned(), AllowDeny::Deny);
+        let engine = PolicyEngine::new(ComputerUseRequirements::default(), cfg);
+        assert!(
+            matches!(
+                engine.evaluate_app(&AppIdentity::MacOs {
+                    bundle_id: "com.apple.Notes".to_owned(),
+                    team_id: Some("APPLE".to_owned()),
+                    code_signed: true,
+                }),
+                PolicyDecision::Denied { .. }
+            ),
+            "case-duplicate Deny rule must always override Allow"
+        );
+
+        // 3. Unsigned Windows executable without verified signature cannot persist session grants.
+        let unsigned_win = AppIdentity::WindowsExe {
+            publisher_name: None,
+            product_name: Some("tool".to_owned()),
+            original_filename: Some("tool.exe".to_owned()),
+            signature_verified: false,
+            signature_tampered: false,
+        };
+        assert!(!unsigned_win.can_persist_session_grant());
+        let mut engine = PolicyEngine::new(
+            ComputerUseRequirements::default(),
+            ComputerUseConfig::default(),
+        );
+        engine.grant_for_thread("th_1", &unsigned_win);
+        assert!(engine.list_session_grants("th_1").is_empty());
     }
 }

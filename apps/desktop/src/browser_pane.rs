@@ -1651,4 +1651,129 @@ mod dialog_tests {
         assert!(!pane.connected);
         assert!(pane.cmd_tx.is_none());
     }
+
+    #[test]
+    fn audit_p0_10_command_shortcuts_ime_blur_and_drop_tab_isolation() {
+        let mut pane = BrowserPaneState::default();
+        let (tx_cmd, mut rx_cmd) = tokio::sync::mpsc::unbounded_channel();
+        pane.cmd_tx = Some(tx_cmd);
+        pane.focused = true;
+        pane.desktop_owned_tabs.insert(pane.tab_id.clone());
+
+        let mut tx = Tx::default();
+        let cmd_mods = rune::Mods {
+            cmd: true,
+            logo: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Default::default()
+        };
+
+        // 1. Key::Command('r') reloads; Key::Command('c') forwards PhysicalKey with text=None.
+        assert!(pane.handle_key(
+            &KeyEvent {
+                key: Key::Command('r'),
+                mods: cmd_mods,
+            },
+            &mut tx
+        ));
+        assert!(matches!(rx_cmd.try_recv(), Ok(BrowserCommand::Reload { .. })));
+
+        assert!(pane.handle_key(
+            &KeyEvent {
+                key: Key::Command('c'),
+                mods: cmd_mods,
+            },
+            &mut tx
+        ));
+        assert!(matches!(
+            rx_cmd.try_recv(),
+            Ok(BrowserCommand::ForwardInput {
+                event: InputForwardEvent::PhysicalKey {
+                    dom_code,
+                    text: None,
+                    modifiers,
+                    ..
+                },
+                ..
+            }) if dom_code == "c" && modifiers != 0
+        ));
+
+        // 2. Navigation keys Home/End/PageUp/PageDown forward properly.
+        for (key, expected) in [
+            (Key::Home, "Home"),
+            (Key::End, "End"),
+            (Key::PageUp, "PageUp"),
+            (Key::PageDown, "PageDown"),
+        ] {
+            assert!(pane.handle_key(
+                &KeyEvent {
+                    key,
+                    mods: rune::Mods::default(),
+                },
+                &mut tx
+            ));
+            assert!(matches!(
+                rx_cmd.try_recv(),
+                Ok(BrowserCommand::ForwardInput {
+                    event: InputForwardEvent::PhysicalKey { dom_code, .. },
+                    ..
+                }) if dom_code == expected
+            ));
+        }
+
+        // 3. macOS empty Preedit("") clears local preedit without sending empty ImePreedit to CEF.
+        assert!(pane.handle_ime(&Ime::Preedit("ni".to_owned(), Some((0, 2)), Vec::new())));
+        assert!(matches!(
+            rx_cmd.try_recv(),
+            Ok(BrowserCommand::ForwardInput {
+                event: InputForwardEvent::ImePreedit { text, .. },
+                ..
+            }) if text == "ni"
+        ));
+        assert!(pane.handle_ime(&Ime::Preedit(String::new(), None, Vec::new())));
+        assert!(pane.ime_preedit.is_none());
+        assert!(rx_cmd.try_recv().is_err(), "empty Preedit must not cancel CEF composition");
+
+        // 4. Focus loss cancels IME, notifies CEF Focus(false), and stops intercepting future IME.
+        pane.handle_focus_change(false);
+        assert!(!pane.focused);
+        assert!(matches!(
+            rx_cmd.try_recv(),
+            Ok(BrowserCommand::ForwardInput {
+                event: InputForwardEvent::ImeCancel,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx_cmd.try_recv(),
+            Ok(BrowserCommand::ForwardInput {
+                event: InputForwardEvent::Focus { focused: false },
+                ..
+            })
+        ));
+        assert!(!pane.handle_ime(&Ime::Commit("你".to_owned())));
+
+        // 5. Dropping BrowserPaneState closes ONLY desktop-owned tabs, never broadcasts Shutdown.
+        pane.attach_agent_tab("agent-tab-99", Some("th_agent"), Some("https://example.com"));
+        while rx_cmd.try_recv().is_ok() {}
+        drop(pane);
+        let mut cmds = Vec::new();
+        while let Ok(cmd) = rx_cmd.try_recv() {
+            cmds.push(cmd);
+        }
+        assert!(
+            cmds.iter().all(|c| !matches!(c, BrowserCommand::Shutdown)),
+            "Drop must never broadcast Shutdown to shared sidecar: {cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, BrowserCommand::CloseTab { tab_id } if tab_id == "workbench-browser")),
+            "Drop should close desktop-owned tab: {cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .all(|c| !matches!(c, BrowserCommand::CloseTab { tab_id } if tab_id == "agent-tab-99")),
+            "Drop must NOT close agent-owned tabs: {cmds:?}"
+        );
+    }
 }

@@ -217,15 +217,15 @@ impl SitePolicy {
         match std::fs::read_to_string(&path) {
             Ok(raw) => serde_json::from_str::<Self>(&raw).unwrap_or_else(|_| Self {
                 http_https_only: true,
-                allowed_domains: vec!["__policy_parse_failed__".to_owned()],
-                denied_domains: Vec::new(),
+                allowed_domains: Vec::new(),
+                denied_domains: vec!["*".to_owned()],
                 sensitive_domains: Vec::new(),
             }),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(_) => Self {
                 http_https_only: true,
-                allowed_domains: vec!["__policy_read_failed__".to_owned()],
-                denied_domains: Vec::new(),
+                allowed_domains: Vec::new(),
+                denied_domains: vec!["*".to_owned()],
                 sensitive_domains: Vec::new(),
             },
         }
@@ -260,6 +260,9 @@ impl SitePolicy {
 
 fn host_matches(host: &str, pattern: &str) -> bool {
     let p = pattern.trim().to_ascii_lowercase();
+    if p == "*" {
+        return !host.trim().is_empty();
+    }
     let p = p
         .trim_start_matches("*.")
         .trim_start_matches('.')
@@ -548,5 +551,59 @@ mod tests {
 
         assert!(SitePolicy::validate_upload_path(ws.path(), &ok_file).is_ok());
         assert!(SitePolicy::validate_upload_path(ws.path(), &bad_file).is_err());
+    }
+
+    #[test]
+    fn audit_p0_1_p0_5_upload_symlink_escape_trailing_dot_fqdn_and_malformed_policy_fail_closed() {
+        // 1. Trailing-dot FQDN & wildcard `*.` normalization must never bypass deny/sensitive rules.
+        let policy = SitePolicy {
+            denied_domains: vec!["*.evil.example".to_owned()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            policy.evaluate_url("https://sub.evil.example./secret").unwrap(),
+            SiteAccessDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            policy.evaluate_url("https://evil.example./").unwrap(),
+            SiteAccessDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            policy.evaluate_url("https://dashboard.stripe.com./pay").unwrap(),
+            SiteAccessDecision::RequireConfirmation { .. }
+        ));
+
+        // 2. Malformed browser-site-policy.json must fail-closed.
+        let prof = tempfile::tempdir().unwrap();
+        std::fs::write(prof.path().join("browser-site-policy.json"), "{ broken json").unwrap();
+        let loaded = SitePolicy::load_from_profile(prof.path());
+        assert!(matches!(
+            loaded.evaluate_url("https://example.com").unwrap(),
+            SiteAccessDecision::Deny { .. }
+        ));
+
+        // 3. Symlink leaf and intermediate directory symlinks pointing outside workspace must fail.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let ws = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("id_rsa");
+            std::fs::write(&secret, b"private-key").unwrap();
+
+            let leaf_link = ws.path().join("leak.txt");
+            symlink(&secret, &leaf_link).unwrap();
+            assert!(
+                SitePolicy::validate_upload_path(ws.path(), &leaf_link).is_err(),
+                "leaf symlink escaping workspace must be rejected"
+            );
+
+            let dir_link = ws.path().join("subdir");
+            symlink(outside.path(), &dir_link).unwrap();
+            assert!(
+                SitePolicy::validate_upload_path(ws.path(), &dir_link.join("id_rsa")).is_err(),
+                "intermediate directory symlink escaping workspace must be rejected"
+            );
+        }
     }
 }

@@ -675,4 +675,27 @@ mod tests {
         assert!(snap.omitted_nodes > 0);
         assert!(snap.compact_text.len() <= 1024);
     }
+
+    #[test]
+    fn audit_p1_masks_password_input_type_property() {
+        let raw = json!({
+            "nodes": [
+                {
+                    "nodeId": "1",
+                    "role": { "value": "textbox" },
+                    "name": { "value": "Account Secret" },
+                    "value": { "value": "hunter2-super-secret" },
+                    "properties": [
+                        { "name": "inputType", "value": { "value": "password" } }
+                    ],
+                    "backendDOMNodeId": 77
+                }
+            ]
+        });
+        let snap = prune_cdp_ax_tree(&raw, "https://app.local/login", "Login", 2048);
+        assert_eq!(snap.nodes.len(), 1);
+        assert!(snap.nodes[0].is_password);
+        assert_eq!(snap.nodes[0].value.as_deref(), Some("[REDACTED]"));
+        assert!(!snap.compact_text.contains("hunter2-super-secret"));
+    }
 }

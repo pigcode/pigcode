@@ -2064,6 +2064,20 @@ fn scene_m3_settings_mcp_dark(s: &mut DesktopState) {
     s.open_settings(SettingsSection::Mcp);
 }
 
+fn scene_settings_browser_use_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::BrowserUse);
+    s.settings.cef_runtime_ready = true;
+}
+
+fn scene_settings_browser_use_advanced_light(s: &mut DesktopState) {
+    s.theme_mode = ThemeMode::Light;
+    s.open_settings(SettingsSection::BrowserUse);
+    s.settings.cef_runtime_ready = true;
+    s.settings.browser_advanced_open = true;
+    s.settings.browser_perm_kind_menu_open = true;
+}
+
 fn scene_settings_computer_use_light(s: &mut DesktopState) {
     s.theme_mode = ThemeMode::Light;
     s.open_settings(SettingsSection::ComputerUse);
@@ -3427,6 +3441,14 @@ fn main() {
         ("usage-detail-drawer-dark", scene_usage_detail_drawer_dark),
         ("usage-quotas-light", scene_usage_quotas_light),
         ("usage-quotas-dark", scene_usage_quotas_dark),
+        (
+            "settings-browser-use-light",
+            scene_settings_browser_use_light,
+        ),
+        (
+            "settings-browser-use-advanced-light",
+            scene_settings_browser_use_advanced_light,
+        ),
         (
             "settings-computer-use-light",
             scene_settings_computer_use_light,
@@ -16692,7 +16714,7 @@ new file mode 100644
         };
         state.workbench.open = false;
 
-        let mut rt = Runtime::new(state, view, (1320.0, 860.0), Env::new(true, 2.0));
+        let mut rt = Runtime::new(state, view, (1320.0, 1200.0), Env::new(true, 2.0));
         rt.frame(0.0);
         assert!(rt.find("automation-live-preview-card").is_none());
 
@@ -16815,5 +16837,132 @@ new file mode 100644
         rt.frame(0.0);
         assert!(rt.find("composer-context-popover").is_some());
         assert!(rt.find("composer-context-segmented-bar").is_some());
+    }
+
+    #[test]
+    fn audit_p0_10_pip_background_completion_dismissed_multihost_hotkey_and_perm_dropdown() {
+        use pigcode_protocol::{HostId, RunId, ThreadEvent, ThreadEventPayload, ThreadId};
+
+        let mut state = DesktopState::default();
+        let active_tid = match &state.home_view {
+            crate::state::HomeView::Thread(tid) => tid.clone(),
+            _ => panic!("expected default DesktopState on active thread"),
+        };
+        state.local_host_id = Some(HostId("host_local".into()));
+        state.workbench.open = false;
+
+        let mut rt = Runtime::new(state, view, (1320.0, 1200.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // 1. Remote host automation events are ignored and never mount local PiP.
+        let remote_ev = ThreadEvent {
+            seq: 1,
+            thread_id: ThreadId(active_tid.clone()),
+            run_id: Some(RunId("run_remote".into())),
+            created_at: "2026-12-07T00:00:00Z".into(),
+            payload: ThreadEventPayload::ToolStarted {
+                tool_id: "t_remote".into(),
+                tool_name: "mcp__pigcode-browser-use__browser_open".into(),
+                summary: None,
+                input: Some(serde_json::json!({ "url": "https://remote.example" })),
+                parent_tool_use_id: None,
+            },
+        };
+        rt.update(|s, _| {
+            s.observe_automation_thread_event_for_host(&HostId("host_remote".into()), &remote_ev);
+        });
+        assert!(rt.state.active_automation_preview.is_none());
+
+        // 2. Local host ToolStarted mounts PiP; dismissing persists across same run_id and resets on new run_id.
+        let run1_ev1 = ThreadEvent {
+            seq: 2,
+            thread_id: ThreadId(active_tid.clone()),
+            run_id: Some(RunId("run_1".into())),
+            created_at: "2026-12-07T00:00:01Z".into(),
+            payload: ThreadEventPayload::ToolStarted {
+                tool_id: "t_1".into(),
+                tool_name: "mcp__pigcode-browser-use__browser_open".into(),
+                summary: None,
+                input: Some(serde_json::json!({ "url": "https://example.com" })),
+                parent_tool_use_id: None,
+            },
+        };
+        rt.update(|s, _| {
+            s.observe_automation_thread_event_for_host(&HostId("host_local".into()), &run1_ev1);
+        });
+        assert!(rt.state.active_automation_preview.as_ref().is_some_and(|p| p.active && !p.dismissed));
+
+        rt.update(|s, _| s.dismiss_active_automation_preview());
+        let run1_ev2 = ThreadEvent {
+            seq: 3,
+            thread_id: ThreadId(active_tid.clone()),
+            run_id: Some(RunId("run_1".into())),
+            created_at: "2026-12-07T00:00:02Z".into(),
+            payload: ThreadEventPayload::ToolStarted {
+                tool_id: "t_2".into(),
+                tool_name: "mcp__pigcode-browser-use__browser_snapshot".into(),
+                summary: None,
+                input: None,
+                parent_tool_use_id: None,
+            },
+        };
+        rt.update(|s, _| s.observe_automation_thread_event(&run1_ev2));
+        assert!(
+            rt.state.active_automation_preview.as_ref().is_some_and(|p| p.dismissed),
+            "dismissing PiP must remain dismissed for subsequent tools in the same run"
+        );
+
+        let run2_ev = ThreadEvent {
+            seq: 4,
+            thread_id: ThreadId(active_tid.clone()),
+            run_id: Some(RunId("run_2".into())),
+            created_at: "2026-12-07T00:00:03Z".into(),
+            payload: ThreadEventPayload::ToolStarted {
+                tool_id: "t_3".into(),
+                tool_name: "mcp__pigcode-browser-use__browser_open".into(),
+                summary: None,
+                input: Some(serde_json::json!({ "url": "https://example.org" })),
+                parent_tool_use_id: None,
+            },
+        };
+        rt.update(|s, _| s.observe_automation_thread_event(&run2_ev));
+        assert!(
+            rt.state.active_automation_preview.as_ref().is_some_and(|p| p.active && !p.dismissed),
+            "new run_id must re-enable PiP visibility"
+        );
+
+        // 3. Switching away from active_tid mid-run still flips preview.active = false on RunCompleted.
+        rt.update(|s, _| s.home_view = crate::state::HomeView::NewThread);
+        let done_ev = ThreadEvent {
+            seq: 5,
+            thread_id: ThreadId(active_tid.clone()),
+            run_id: Some(RunId("run_2".into())),
+            created_at: "2026-12-07T00:00:04Z".into(),
+            payload: ThreadEventPayload::RunCompleted {
+                checkpoint_id: None,
+            },
+        };
+        rt.update(|s, _| s.observe_automation_thread_event(&done_ev));
+        assert!(
+            rt.state.active_automation_preview.as_ref().is_some_and(|p| !p.active),
+            "background thread RunCompleted must clear LIVE active state"
+        );
+
+        // 4. Kill-switch hotkey validation rejects bare/malformed keys and accepts modifier+key.
+        assert!(crate::state_sync::validate_kill_switch_hotkey("").is_err());
+        assert!(crate::state_sync::validate_kill_switch_hotkey("a").is_err());
+        assert!(crate::state_sync::validate_kill_switch_hotkey("Ctrl+").is_err());
+        assert!(crate::state_sync::validate_kill_switch_hotkey("Ctrl+Shift+Esc").is_ok());
+
+        // 5. Settings -> BrowserUse advanced view uses Capsule Dropdown for 5-option SitePermissionKind.
+        rt.update(|s, _| {
+            s.open_settings(SettingsSection::BrowserUse);
+            s.settings.browser_advanced_open = true;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("settings-bu-perm-kind-dd").is_some());
+        rt.click("settings-bu-perm-kind-dd");
+        rt.frame(0.0);
+        assert!(rt.find("settings-bu-perm-kind-popover").is_some());
     }
 }

@@ -1223,3 +1223,299 @@ fn acp_normalizer_formats_image_placeholder_without_raw_base64() {
     assert!(completed.contains("[image: image/png"));
     assert!(!completed.contains("CCCCCCCCCC"));
 }
+
+#[tokio::test]
+async fn audit_p0_2_p0_7_approval_redlines_plan_mode_origin_grants_and_kill_switch() {
+    use pigcode_browser_engine::{BrowserApprovalGate, BrowserApprovalOutcome, BrowserApprovalPrompt};
+    use pigcode_computer_use::{ApprovalGate, ApprovalOutcome, ApprovalPrompt, KillSwitchReason, RiskLevel};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = HostConfig::local_default();
+    config.profile_dir = dir.path().to_path_buf();
+    config.db_path = None;
+    let mut opts = HostStartOptions::new(config);
+    opts.lan_config_override = Some(None);
+    opts.mcp_scan_roots_override = Some(McpScanRoots::default());
+    opts.skill_scan_roots_override = Some(SkillScanRoots::default());
+    opts.computer_use_backend_override = Some(Arc::new(TestCuBackend {
+        app: AppIdentity::MacOs {
+            bundle_id: "com.apple.Notes".to_owned(),
+            team_id: Some("APPLE".to_owned()),
+            code_signed: true,
+        },
+    }));
+
+    let mut runtime = HostRuntime::start_with_options(opts)
+        .await
+        .expect("start host runtime");
+    let storage = runtime.storage().expect("storage").clone();
+    let project = storage
+        .create_project(NewProject {
+            id: None,
+            name: "AuditProj".to_owned(),
+            root_path: dir.path().to_string_lossy().into_owned(),
+            created_at: None,
+        })
+        .await
+        .expect("project");
+    let thread = storage
+        .create_thread(NewThread {
+            id: None,
+            project_id: project.id.clone(),
+            parent_thread_id: None,
+            worktree_id: None,
+            title: "Audit Security Test".to_owned(),
+            default_agent_id: "claude".to_owned(),
+            default_instance_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            plan_mode: false,
+            pinned: false,
+            created_at: None,
+        })
+        .await
+        .expect("thread");
+    let session = storage
+        .create_agent_session(NewAgentSession {
+            id: None,
+            thread_id: thread.id.clone(),
+            agent_id: "claude".to_owned(),
+            instance_id: None,
+            native_session_id: None,
+            cwd: dir.path().to_string_lossy().into_owned(),
+            status: AgentSessionStatus::Active,
+            created_at: None,
+        })
+        .await
+        .expect("session");
+    let run = storage
+        .create_run(NewRun {
+            id: None,
+            thread_id: thread.id.clone(),
+            agent_session_id: session.id,
+            status: RunStatus::Running,
+            started_at: None,
+        })
+        .await
+        .expect("run");
+
+    let approvals = runtime.scheduler().expect("scheduler").approvals().clone();
+    let mut events = runtime.scheduler().expect("scheduler").subscribe_events();
+    let (_owner, cancel) = pigcode_host::agents::CancelSignal::channel();
+    let base_gate = HostApprovalGate::new(approvals.clone(), cancel.clone()).with_storage(storage.clone());
+
+    async fn next_pending_id(
+        events: &mut tokio::sync::broadcast::Receiver<pigcode_protocol::HostEvent>,
+    ) -> pigcode_protocol::RequestId {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(pigcode_protocol::HostEvent::RequestPending { request }) =
+                    events.recv().await
+                {
+                    return request.id;
+                }
+            }
+        })
+        .await
+        .expect("expected RequestPending event")
+    }
+
+    // 1. Under FullAccess, hard L3 redline (`upload_file`) MUST still require explicit user approval.
+    let gate_full = base_gate.with_run_policy(cancel.clone(), Some(PermissionMode::FullAccess), false);
+    let upload_prompt = BrowserApprovalPrompt {
+        thread_id: thread.id.0.clone(),
+        run_id: run.id.0.clone(),
+        tab_id: "tab_1".to_owned(),
+        action_kind: "upload_file".to_owned(),
+        origin: Some("https://a.example".to_owned()),
+        reason: "upload file".to_owned(),
+        can_persist: false,
+    };
+    let gate_clone = gate_full.clone();
+    let upload_task =
+        tokio::spawn(async move { BrowserApprovalGate::request_approval(&gate_clone, upload_prompt).await });
+    let pending_req = next_pending_id(&mut events).await;
+    let state = approvals
+        .respond_approval(&pending_req, ApprovalDecision::Deny, Some("blocked".into()))
+        .await
+        .expect("respond deny");
+    assert_eq!(state, RequestActionState::Applied);
+    assert_eq!(
+        upload_task.await.expect("join").expect("outcome"),
+        BrowserApprovalOutcome::Deny
+    );
+
+    // 2. Plan Mode forces approval even for `browser_eval` when thread is FullAccess.
+    let gate_plan = base_gate.with_run_policy(cancel.clone(), Some(PermissionMode::FullAccess), true);
+    let eval_prompt = BrowserApprovalPrompt {
+        thread_id: thread.id.0.clone(),
+        run_id: run.id.0.clone(),
+        tab_id: "tab_1".to_owned(),
+        action_kind: "browser_eval".to_owned(),
+        origin: Some("https://a.example".to_owned()),
+        reason: "eval in plan mode".to_owned(),
+        can_persist: true,
+    };
+    let gate_clone = gate_plan.clone();
+    let plan_task =
+        tokio::spawn(async move { BrowserApprovalGate::request_approval(&gate_clone, eval_prompt).await });
+    let pending_plan = next_pending_id(&mut events).await;
+    approvals
+        .respond_approval(&pending_plan, ApprovalDecision::Deny, None)
+        .await
+        .expect("deny plan");
+    assert_eq!(
+        plan_task.await.expect("join").expect("outcome"),
+        BrowserApprovalOutcome::Deny
+    );
+
+    // 3. Per-run downgrade (`PermissionMode::ApprovalRequired`) overrides thread `FullAccess`, and
+    //    session grants are strictly scoped by origin (`https://a.example` does NOT authorize `https://b.example`).
+    let gate_ask =
+        base_gate.with_run_policy(cancel.clone(), Some(PermissionMode::ApprovalRequired), false);
+    let grant_a = BrowserApprovalPrompt {
+        thread_id: thread.id.0.clone(),
+        run_id: run.id.0.clone(),
+        tab_id: "tab_1".to_owned(),
+        action_kind: "browser_eval".to_owned(),
+        origin: Some("https://a.example".to_owned()),
+        reason: "eval on A".to_owned(),
+        can_persist: true,
+    };
+    let gate_clone = gate_ask.clone();
+    let task_a =
+        tokio::spawn(async move { BrowserApprovalGate::request_approval(&gate_clone, grant_a).await });
+    let pending_a = next_pending_id(&mut events).await;
+    approvals
+        .respond_approval(&pending_a, ApprovalDecision::AllowForSession, None)
+        .await
+        .expect("allow session A");
+    assert_eq!(
+        task_a.await.expect("join").expect("outcome"),
+        BrowserApprovalOutcome::Allow
+    );
+
+    // Same origin A now hits cached session grant immediately without prompting.
+    let cached_a = BrowserApprovalGate::request_approval(
+        &gate_ask,
+        BrowserApprovalPrompt {
+            thread_id: thread.id.0.clone(),
+            run_id: run.id.0.clone(),
+            tab_id: "tab_1".to_owned(),
+            action_kind: "browser_eval".to_owned(),
+            origin: Some("https://a.example".to_owned()),
+            reason: "eval on A again".to_owned(),
+            can_persist: true,
+        },
+    )
+    .await
+    .expect("cached A");
+    assert_eq!(cached_a, BrowserApprovalOutcome::Allow);
+
+    // Different origin B MUST still prompt (no cross-origin grant leakage).
+    let grant_b = BrowserApprovalPrompt {
+        thread_id: thread.id.0.clone(),
+        run_id: run.id.0.clone(),
+        tab_id: "tab_1".to_owned(),
+        action_kind: "browser_eval".to_owned(),
+        origin: Some("https://b.example".to_owned()),
+        reason: "eval on B".to_owned(),
+        can_persist: true,
+    };
+    let gate_clone = gate_ask.clone();
+    let task_b =
+        tokio::spawn(async move { BrowserApprovalGate::request_approval(&gate_clone, grant_b).await });
+    let pending_b = next_pending_id(&mut events).await;
+    approvals
+        .respond_approval(&pending_b, ApprovalDecision::Deny, None)
+        .await
+        .expect("deny B");
+    assert_eq!(
+        task_b.await.expect("join").expect("outcome"),
+        BrowserApprovalOutcome::Deny
+    );
+
+    // 4. Computer Use L3HighRisk action MUST prompt even under FullAccess.
+    let cu_l3 = ApprovalPrompt {
+        thread_id: thread.id.0.clone(),
+        run_id: run.id.0.clone(),
+        action_kind: "key".to_owned(),
+        risk_level: RiskLevel::L3HighRisk,
+        app_identity: Some(AppIdentity::MacOs {
+            bundle_id: "com.apple.Notes".to_owned(),
+            team_id: Some("APPLE".to_owned()),
+            code_signed: true,
+        }),
+        summary: "Cmd+Q destructive shortcut".to_owned(),
+        can_persist_app_grant: false,
+    };
+    let gate_clone = gate_full.clone();
+    let cu_task =
+        tokio::spawn(async move { ApprovalGate::request_approval(&gate_clone, cu_l3).await });
+    let pending_cu = next_pending_id(&mut events).await;
+    approvals
+        .respond_approval(&pending_cu, ApprovalDecision::Deny, None)
+        .await
+        .expect("deny CU L3");
+    assert_eq!(
+        cu_task.await.expect("join").expect("outcome"),
+        ApprovalOutcome::Deny
+    );
+
+    // 5. P0-7: Tripping KillSwitch must block CU AX/clipboard AND Browser MCP tools.
+    let cu_sub = runtime.computer_use().expect("cu subsystem").clone();
+    cu_sub.kill_switch().trip(KillSwitchReason::UserHotkey);
+    let bridge = runtime.mcp_bridge_handle().expect("bridge");
+    let ctx = pigcode_host::agents::ToolCallContext {
+        host_id: runtime.host_id(),
+        thread_id: thread.id.clone(),
+        run_id: run.id.clone(),
+        bot_id: None,
+        initiator_kind: "audit".into(),
+        root_run_id: None,
+        handoff_depth: 0,
+        permission_mode: Some(PermissionMode::FullAccess),
+        plan_mode: false,
+        workspace_path: Some(dir.path().to_path_buf()),
+        cancel,
+    };
+    let cu_lease = bridge
+        .issue_subroute_session(ctx.clone(), "computer-use")
+        .expect("cu lease");
+    let bu_lease = bridge
+        .issue_subroute_session(ctx, "browser-use")
+        .expect("bu lease");
+
+    let ax_resp = post_mcp_jsonrpc(
+        &cu_lease.endpoint().url,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "computer_ax_snapshot", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(
+        ax_resp["result"]["isError"],
+        json!(true),
+        "tripped KillSwitch must reject computer_ax_snapshot: {ax_resp}"
+    );
+
+    let bu_resp = post_mcp_jsonrpc(
+        &bu_lease.endpoint().url,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "browser_open", "arguments": { "url": "https://example.com" } }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bu_resp["result"]["isError"],
+        json!(true),
+        "tripped KillSwitch must reject browser_open: {bu_resp}"
+    );
+
+    runtime.shutdown().await;
+}
